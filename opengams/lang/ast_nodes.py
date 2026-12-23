@@ -1,0 +1,272 @@
+"""AST node definitions for the OpenGAMS algebraic modeling language."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+
+@dataclass
+class Node:
+    line: int = 0
+
+
+# ---------------------------------------------------------------------------
+# Expressions
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Expr(Node):
+    pass
+
+
+@dataclass
+class NumberLit(Expr):
+    value: float = 0.0
+
+
+@dataclass
+class StringLit(Expr):
+    value: str = ""
+
+
+@dataclass
+class IndexArg(Node):
+    """A single index argument such as i, 'seattle', t-1, t+1, t--1, t++1."""
+
+    expr: Expr = field(default_factory=Expr)
+    lag: int = 0
+    circular: bool = False
+    is_literal: bool = False
+
+
+@dataclass
+class SymbolRef(Expr):
+    """Reference to a set, parameter, scalar, variable, equation, or attribute (x.l, x.up)."""
+
+    name: str = ""
+    indices: list[IndexArg] = field(default_factory=list)
+    attr: Optional[str] = None  # 'l', 'm', 'lo', 'up', 'fx', 'scale', 'modelstat', etc.
+
+
+@dataclass
+class UnaryOp(Expr):
+    op: str = ""  # '+', '-', 'not'
+    operand: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class BinaryOp(Expr):
+    op: str = ""  # '+', '-', '*', '/', '**', '=', '<>', '<', '<=', '>', '>=', 'and', 'or', 'xor'
+    left: Expr = field(default_factory=Expr)
+    right: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class DollarCond(Expr):
+    """GAMS dollar conditional: expr$(cond)."""
+
+    expr: Expr = field(default_factory=Expr)
+    cond: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class DomainSpec(Node):
+    """Domain specification for aggregations/loops: e.g. (i, j)$(cond) or i."""
+
+    indices: list[str] = field(default_factory=list)
+    set_ref: Optional[str] = None  # Optional explicit subset/relation name like arc(i,j)
+    cond: Optional[Expr] = None
+
+
+@dataclass
+class AggregateExpr(Expr):
+    """sum(domain, body), prod(domain, body), smin(domain, body), smax(domain, body)."""
+
+    func: str = "sum"  # 'sum', 'prod', 'smin', 'smax'
+    domain: DomainSpec = field(default_factory=DomainSpec)
+    body: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class FuncCall(Expr):
+    """Built-in function call: exp(x), log(x), sqrt(x), ord(i), card(i), sameas(i,j), etc."""
+
+    name: str = ""
+    args: list[Expr] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Statements & Declarations
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Statement(Node):
+    pass
+
+
+@dataclass
+class SetEntry(Node):
+    key: tuple[str, ...] = field(default_factory=tuple)
+    description: str = ""
+
+
+@dataclass
+class SetDeclItem(Node):
+    name: str = ""
+    domain: list[str] = field(default_factory=list)
+    description: str = ""
+    elements: list[SetEntry] = field(default_factory=list)
+    has_data: bool = False
+
+
+@dataclass
+class SetDecl(Statement):
+    items: list[SetDeclItem] = field(default_factory=list)
+
+
+@dataclass
+class AliasDecl(Statement):
+    names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ScalarDeclItem(Node):
+    name: str = ""
+    description: str = ""
+    value: Optional[float] = None
+
+
+@dataclass
+class ScalarDecl(Statement):
+    items: list[ScalarDeclItem] = field(default_factory=list)
+
+
+@dataclass
+class ParamDeclItem(Node):
+    name: str = ""
+    domain: list[str] = field(default_factory=list)
+    description: str = ""
+    data: dict[tuple[str, ...], float] = field(default_factory=dict)
+    has_data: bool = False
+
+
+@dataclass
+class ParamDecl(Statement):
+    items: list[ParamDeclItem] = field(default_factory=list)
+
+
+@dataclass
+class TableDecl(Statement):
+    name: str = ""
+    domain: list[str] = field(default_factory=list)
+    description: str = ""
+    data: dict[tuple[str, ...], float] = field(default_factory=dict)
+
+
+@dataclass
+class VarDeclItem(Node):
+    name: str = ""
+    domain: list[str] = field(default_factory=list)
+    description: str = ""
+
+
+@dataclass
+class VarDecl(Statement):
+    var_type: str = "free"  # 'free', 'positive', 'negative', 'binary', 'integer'
+    items: list[VarDeclItem] = field(default_factory=list)
+
+
+@dataclass
+class EqDeclItem(Node):
+    name: str = ""
+    domain: list[str] = field(default_factory=list)
+    description: str = ""
+
+
+@dataclass
+class EqDecl(Statement):
+    items: list[EqDeclItem] = field(default_factory=list)
+
+
+@dataclass
+class EqDef(Statement):
+    """Equation definition: eq_name(i,j)$(cond).. lhs =e= rhs;"""
+
+    name: str = ""
+    indices: list[str] = field(default_factory=list)
+    cond: Optional[Expr] = None
+    lhs: Expr = field(default_factory=Expr)
+    sense: str = "=e="  # '=e=', '=l=', '=g=', '=n='
+    rhs: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class ModelDecl(Statement):
+    name: str = ""
+    description: str = ""
+    equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
+
+
+@dataclass
+class SolveStmt(Statement):
+    model_name: str = ""
+    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp
+    sense: str = "minimizing"  # minimizing, maximizing
+    objective: str = ""
+
+
+@dataclass
+class AssignStmt(Statement):
+    """Assignment: target(i,j)$(cond) = expr; or x.up(i,j) = expr;"""
+
+    target: SymbolRef = field(default_factory=SymbolRef)
+    cond: Optional[Expr] = None
+    expr: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class DisplayStmt(Statement):
+    items: list[Expr] = field(default_factory=list)
+
+
+@dataclass
+class OptionStmt(Statement):
+    options: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LoopStmt(Statement):
+    domain: DomainSpec = field(default_factory=DomainSpec)
+    body: list[Statement] = field(default_factory=list)
+
+
+@dataclass
+class IfStmt(Statement):
+    cond: Expr = field(default_factory=Expr)
+    then_body: list[Statement] = field(default_factory=list)
+    else_body: list[Statement] = field(default_factory=list)
+
+
+@dataclass
+class AbortStmt(Statement):
+    cond: Optional[Expr] = None
+    message: str = ""
+
+
+@dataclass
+class GdxStmt(Statement):
+    """execute_unload / execute_load for OGDX JSON/CSV files."""
+
+    action: str = "unload"  # 'unload' or 'load'
+    filename: str = ""
+    symbols: list[str] = field(default_factory=list)
+
+
+@dataclass
+class Program(Node):
+    title: str = ""
+    statements: list[Statement] = field(default_factory=list)
+    source: str = ""

@@ -1,0 +1,211 @@
+"""Command-line interface for OpenGAMS."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Optional
+
+from opengams.errors import OpenGAMSError
+from opengams.gdx.ogdx import save_ogdx
+from opengams.lang.runtime import GAMSRuntime
+from opengams.models import get_library_model_source, list_library_models
+from opengams.reporting.listing import context_to_dict, generate_listing
+from opengams.solvers.external import export_cplex_lp, export_mps
+from opengams.solvers.registry import DEFAULT_REGISTRY
+
+
+def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
+    overrides: dict[str, Any] = {}
+    for item in raw_params:
+        if "=" not in item:
+            raise OpenGAMSError(f"Invalid --param format {item!r}; expected name=value or name.idx=value")
+        lhs, rhs = item.split("=", 1)
+        val = float(rhs.strip())
+        if "." in lhs:
+            pname, idx = lhs.split(".", 1)
+            overrides.setdefault(pname.strip().lower(), {})[idx.strip().lower()] = val
+        else:
+            overrides[lhs.strip().lower()] = val
+    return overrides
+
+
+def _cmd_run(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    if not path.exists():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 1
+
+    overrides = _parse_param_overrides(args.param or [])
+    rt = GAMSRuntime(
+        forced_solver=args.solver,
+        base_dir=str(path.parent.resolve()),
+        param_overrides=overrides,
+    )
+    ctx = rt.run_source(path.read_text(encoding="utf-8"))
+    listing = generate_listing(ctx)
+
+    if args.lst:
+        Path(args.lst).write_text(listing, encoding="utf-8")
+    if args.ogdx:
+        save_ogdx(ctx, args.ogdx)
+
+    if args.json:
+        print(json.dumps(context_to_dict(ctx), indent=2))
+    else:
+        print(listing)
+    return 0
+
+
+def _cmd_check(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    if not path.exists():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 1
+
+    rt = GAMSRuntime(base_dir=str(path.parent.resolve()), check_only=True)
+    ctx = rt.run_source(path.read_text(encoding="utf-8"))
+    print(f"Syntax & instantiation OK: {path.name}")
+    print(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
+    for sr in ctx.solves:
+        p = sr.problem
+        print(
+            f"  Model {p.model_name!r} ({p.problem_type.value.upper()} {p.sense.value} {p.objective_var}): "
+            f"{p.num_vars} vars ({p.num_discrete_vars} discrete), {p.num_eqs} eqs, {p.num_nonzeros} nonzeros"
+        )
+    return 0
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    if not path.exists():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 1
+
+    rt = GAMSRuntime(base_dir=str(path.parent.resolve()), check_only=True)
+    ctx = rt.run_source(path.read_text(encoding="utf-8"))
+
+    fmt = args.format.lower()
+    if fmt == "json":
+        out_text = json.dumps(context_to_dict(ctx), indent=2)
+    else:
+        if not ctx.solves:
+            print("Error: model file contains no Solve statement to export", file=sys.stderr)
+            return 1
+        prob = ctx.solves[-1].problem
+        out_text = export_cplex_lp(prob) if fmt == "lp" else export_mps(prob)
+
+    if args.output:
+        Path(args.output).write_text(out_text, encoding="utf-8")
+        print(f"Exported {fmt.upper()} to {args.output}")
+    else:
+        print(out_text)
+    return 0
+
+
+def _cmd_solvers(args: argparse.Namespace) -> int:
+    solvers = DEFAULT_REGISTRY.list_solvers()
+    if args.json:
+        print(json.dumps(solvers, indent=2))
+        return 0
+    print(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
+    print("-" * 80)
+    for s in solvers:
+        status = "available" if s["available"] else "not installed"
+        types = ", ".join(s["supported_types"])  # type: ignore[arg-type]
+        print(f"{s['name']:<12} {status:<12} {types:<20} {s['description']}")
+    return 0
+
+
+def _cmd_library(args: argparse.Namespace) -> int:
+    action = args.lib_action
+    if action == "list":
+        models = list_library_models()
+        print(f"{'NAME':<15} {'TYPE':<6} {'CATEGORY':<20} DESCRIPTION")
+        print("-" * 80)
+        for m in models:
+            print(f"{m['name']:<15} {m['type']:<6} {m['category']:<20} {m['description']}")
+        return 0
+
+    if not args.name:
+        print("Error: please provide a model name (run `opengams library list` to see available models)", file=sys.stderr)
+        return 1
+
+    src = get_library_model_source(args.name)
+    if action == "show":
+        print(src)
+        return 0
+    if action == "run":
+        rt = GAMSRuntime(forced_solver=args.solver)
+        ctx = rt.run_source(src)
+        print(generate_listing(ctx))
+        return 0
+    return 1
+
+
+def _cmd_studio(args: argparse.Namespace) -> int:
+    from opengams.studio.server import run_studio_server
+
+    run_studio_server(host=args.host, port=args.port, open_browser=not args.no_open)
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="opengams",
+        description="OpenGAMS — Open-Source General Algebraic Modeling System",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_run = sub.add_parser("run", help="Compile and solve a .gms model file")
+    p_run.add_argument("file", help="Path to .gms model file")
+    p_run.add_argument("--solver", default=None, help="Solver backend (auto, simplex, bnb, auglag, highs, scipy, glpk)")
+    p_run.add_argument("--lst", default=None, help="Write GAMS-style .lst listing to path")
+    p_run.add_argument("--ogdx", default=None, help="Write OGDX JSON results to path")
+    p_run.add_argument("--json", action="store_true", help="Print structured JSON output instead of listing")
+    p_run.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
+    p_run.set_defaults(func=_cmd_run)
+
+    p_chk = sub.add_parser("check", help="Parse and instantiate a .gms file without solving")
+    p_chk.add_argument("file", help="Path to .gms model file")
+    p_chk.set_defaults(func=_cmd_check)
+
+    p_exp = sub.add_parser("export", help="Export a .gms model to LP, MPS, or JSON format")
+    p_exp.add_argument("file", help="Path to .gms model file")
+    p_exp.add_argument("--format", choices=["lp", "mps", "json"], default="lp")
+    p_exp.add_argument("-o", "--output", default=None, help="Output file path")
+    p_exp.set_defaults(func=_cmd_export)
+
+    p_slv = sub.add_parser("solvers", help="List built-in and detected external solvers")
+    p_slv.add_argument("--json", action="store_true")
+    p_slv.set_defaults(func=_cmd_solvers)
+
+    p_lib = sub.add_parser("library", help="Browse and run built-in GAMS Model Library examples")
+    p_lib.add_argument("lib_action", choices=["list", "show", "run"])
+    p_lib.add_argument("name", nargs="?", default=None, help="Model name (e.g. trnsport, knapsack, portfolio)")
+    p_lib.add_argument("--solver", default=None)
+    p_lib.set_defaults(func=_cmd_library)
+
+    p_stu = sub.add_parser("studio", help="Launch OpenGAMS Studio & MIRO interactive Web IDE")
+    p_stu.add_argument("--host", default="127.0.0.1")
+    p_stu.add_argument("--port", type=int, default=8765)
+    p_stu.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+    p_stu.set_defaults(func=_cmd_studio)
+
+    return parser
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return args.func(args)
+    except (OpenGAMSError, FileNotFoundError) as exc:
+        print(f"OpenGAMS Error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

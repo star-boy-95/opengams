@@ -1,0 +1,116 @@
+# OpenGAMS
+
+**OpenGAMS** is an MIT-licensed, zero-dependency, open-source implementation of the **General Algebraic Modeling System (GAMS)** ecosystem — combining a `.gms` algebraic modeling language compiler, built-in LP/MIP/NLP solvers with exact automatic differentiation, external open-source solver adapters, a GAMSPy-style Python API (`opengams.api`), an open data interchange format (`OGDX`), a classic Model Library, and an interactive **Studio & MIRO** web IDE.
+
+## Ecosystem Comparison with GAMS
+
+| GAMS Commercial Product | OpenGAMS Open-Source Equivalent |
+| --- | --- |
+| **GAMS Language (`.gms`)** | Full recursive-descent parser & algebraic instantiator (`opengams.lang`) supporting Sets, Aliases, Scalars, Parameters, Tables, Variables, Equations, `$` conditionals, `sum`/`prod`/`smin`/`smax`, lead/lag (`t-1`, `t++1`), `ord`/`card`/`sameas`, `Loop`, `If`, `Display`, `$title`, `$ontext`/`$offtext`, `$set`, `$include`. |
+| **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), and PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD) — plus auto-detected external adapters for **HiGHS**, **SciPy**, and **GLPK**, and standard `.lp` / `.mps` export. |
+| **GAMSPy** | Native Python modeling API (`Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum`) with operator overloading and `.to_gams()` export. |
+| **GAMS Studio + MIRO** | Built-in zero-dependency local web IDE (`opengams studio`) with model library, live `.lst` viewer, primal/dual solution tables, charts, and auto-generated MIRO scenario runner. |
+| **GDX (Binary)** | **OGDX** (`opengams.gdx`) — open, human-readable JSON & CSV data exchange (`execute_unload`, `execute_load`, `save_ogdx`, `load_ogdx`). |
+| **GAMS Listing (`.lst`)** | Authentic `.lst` report generator with equation listing, model statistics, solve summary, equation/variable levels & marginals, and formatted `Display` tables. |
+
+## Quickstart (Zero External Dependencies)
+
+Requires only **Python 3.10+**.
+
+```bash
+# Run the classic Dantzig Transportation Problem from the built-in Model Library
+python3 -m opengams library run trnsport
+
+# List all built-in models (LP, MIP, NLP)
+python3 -m opengams library list
+
+# Run any .gms file, write a .lst listing and OGDX JSON output
+python3 -m opengams run opengams/models/trnsport.gms --lst trnsport.lst --ogdx trnsport.ogdx.json
+
+# Override a parameter from the CLI (MIRO-style sensitivity run)
+python3 -m opengams run opengams/models/trnsport.gms --param f=120
+
+# Export any linear/MIP model to CPLEX LP or MPS format
+python3 -m opengams export opengams/models/knapsack.gms --format lp
+python3 -m opengams export opengams/models/knapsack.gms --format mps
+
+# List built-in and detected external solvers
+python3 -m opengams solvers
+
+# Launch OpenGAMS Studio & MIRO Web IDE at http://127.0.0.1:8765
+python3 -m opengams studio
+```
+
+Optional high-performance external solvers (auto-detected automatically when installed):
+
+```bash
+pip install highspy scipy
+```
+
+## Python Modeling API (`OpenGAMSPy`)
+
+```python
+from opengams import Container, Set, Parameter, Variable, Equation, Model, Sum
+
+m = Container()
+i = Set(m, "i", records=["seattle", "san-diego"])
+j = Set(m, "j", records=["new-york", "chicago", "topeka"])
+
+a = Parameter(m, "a", [i], records={"seattle": 350, "san-diego": 600})
+b = Parameter(m, "b", [j], records={"new-york": 325, "chicago": 300, "topeka": 275})
+c = Parameter(m, "c", [i, j], records={
+    ("seattle", "new-york"): 0.225, ("seattle", "chicago"): 0.153, ("seattle", "topeka"): 0.162,
+    ("san-diego", "new-york"): 0.225, ("san-diego", "chicago"): 0.162, ("san-diego", "topeka"): 0.126,
+})
+
+x = Variable(m, "x", type="positive", domain=[i, j])
+z = Variable(m, "z", type="free")
+
+cost = Equation(m, "cost")
+cost.define(z == Sum(c[ii, jj] * x[ii, jj] for ii in i for jj in j))
+
+supply = Equation(m, "supply", [i])
+for ii in i:
+    supply[ii] = Sum(x[ii, jj] for jj in j) <= a[ii]
+
+demand = Equation(m, "demand", [j])
+for jj in j:
+    demand[jj] = Sum(x[ii, jj] for ii in i) >= b[jj]
+
+transport = Model(m, "transport", problem="LP", sense="MIN", objective=z)
+res = transport.solve()
+print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
+print(transport.to_gams())  # Export directly to .gms syntax!
+```
+
+## Architecture
+
+```
+opengams/
+├── lang/
+│   ├── lexer.py         # Preprocessor ($title, $ontext, $set, $include, col-1 *) + Tokenizer
+│   ├── parser.py        # Recursive-descent GAMS parser (incl. column-aligned Table & /data/)
+│   ├── ast_nodes.py     # Typed AST definitions
+│   ├── ad.py            # Exact Affine expressions + Reverse-mode Automatic Differentiation DAG
+│   └── runtime.py       # Symbol table, domain iterator, symbolic instantiator, executor
+├── solvers/
+│   ├── simplex.py       # Pure-Python Two-Phase Simplex LP solver (exact primals & duals)
+│   ├── mip.py           # Pure-Python Branch-and-Bound MIP solver
+│   ├── nlp.py           # Pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP solver
+│   ├── external.py      # HiGHS, SciPy, GLPK adapters + CPLEX LP & MPS exporters
+│   └── registry.py      # Pluggable solver registry & auto-selection
+├── reporting/
+│   └── listing.py       # GAMS-style .lst report generator & JSON serializer
+├── gdx/
+│   └── ogdx.py          # Open GAMS Data Exchange (JSON & CSV)
+├── studio/
+│   ├── server.py        # Local HTTP server & REST API for Studio + MIRO
+│   └── static/index.html# Single-page OpenGAMS Studio & MIRO web IDE
+├── models/              # Built-in Model Library (trnsport, diet, production, knapsack, facility, portfolio, cobb_douglas)
+├── api.py               # OpenGAMSPy Python modeling API
+└── cli.py               # CLI entrypoint (`opengams` / `python3 -m opengams`)
+```
+
+## License
+
+MIT License — see [LICENSE](LICENSE).

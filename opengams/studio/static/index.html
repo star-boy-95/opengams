@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>OpenGAMS Studio &amp; MIRO</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --bg-panel: #161b22;
+    --bg-elev: #1f2631;
+    --border: #2d3644;
+    --text: #e6edf3;
+    --text-dim: #8b949e;
+    --accent: #3b82f6;
+    --accent-hover: #2563eb;
+    --ok: #22c55e;
+    --warn: #f59e0b;
+    --err: #ef4444;
+    --lp: #38bdf8;
+    --mip: #a78bfa;
+    --nlp: #fb923c;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: var(--sans); font-size: 13px;
+    overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100vh; }
+
+  /* Header */
+  header {
+    height: 48px; background: var(--bg-panel);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 0 14px; gap: 12px; flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; }
+  .logo {
+    width: 24px; height: 24px; border-radius: 6px;
+    background: linear-gradient(135deg, #3b82f6, #8b5cf6);
+    display: grid; place-items: center; font-weight: 800; font-size: 12px; color: #fff;
+  }
+  .tag { font-size: 10px; font-weight: 600; padding: 2px 6px; border-radius: 999px; background: var(--bg-elev); color: var(--text-dim); border: 1px solid var(--border); }
+  .toolbar { display: flex; align-items: center; gap: 8px; }
+  select, button, input[type="number"], input[type="text"] {
+    font-family: var(--sans); font-size: 12px;
+    background: var(--bg-elev); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; outline: none;
+  }
+  select:focus, input:focus { border-color: var(--accent); }
+  button { cursor: pointer; font-weight: 500; transition: background 0.12s; }
+  button:hover { background: #293241; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  button.primary:hover { background: var(--accent-hover); }
+  button.sm { padding: 4px 8px; font-size: 11px; }
+
+  /* Main layout */
+  .main { display: grid; grid-template-columns: 230px 1fr 1.15fr; flex: 1; min-height: 0; }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--bg-panel); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column; overflow: hidden;
+  }
+  .pane-head {
+    padding: 9px 12px; font-size: 11px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: 0.06em; color: var(--text-dim);
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .model-list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
+  .model-card {
+    padding: 8px 10px; border-radius: 7px; border: 1px solid transparent;
+    cursor: pointer; transition: all 0.12s;
+  }
+  .model-card:hover { background: var(--bg-elev); }
+  .model-card.active { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.5); }
+  .model-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
+  .model-name { font-weight: 600; font-size: 12.5px; }
+  .badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
+  .badge.LP { background: rgba(56, 189, 248, 0.15); color: var(--lp); }
+  .badge.MIP { background: rgba(167, 139, 250, 0.15); color: var(--mip); }
+  .badge.NLP { background: rgba(251, 146, 60, 0.15); color: var(--nlp); }
+  .model-desc { font-size: 11px; color: var(--text-dim); line-height: 1.35; }
+
+  /* Editor */
+  .editor-pane {
+    display: flex; flex-direction: column; border-right: 1px solid var(--border); min-width: 0;
+  }
+  .editor-wrap { flex: 1; display: flex; min-height: 0; position: relative; }
+  textarea#code {
+    flex: 1; width: 100%; height: 100%; resize: none;
+    background: var(--bg); color: #e2e8f0; border: none; outline: none;
+    font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
+    padding: 12px 14px; tab-size: 3; white-space: pre; overflow: auto;
+  }
+  .status-bar {
+    padding: 6px 12px; font-size: 11px; color: var(--text-dim);
+    background: var(--bg-panel); border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+
+  /* Results pane */
+  .results-pane { display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .tabs {
+    display: flex; background: var(--bg-panel); border-bottom: 1px solid var(--border);
+    padding: 0 8px; gap: 2px;
+  }
+  .tab {
+    padding: 9px 12px; font-size: 12px; font-weight: 500; color: var(--text-dim);
+    cursor: pointer; border-bottom: 2px solid transparent;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  .tab-body { flex: 1; overflow-y: auto; padding: 14px; display: none; }
+  .tab-body.active { display: block; }
+
+  /* KPI Grid */
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; margin-bottom: 14px; }
+  .kpi {
+    background: var(--bg-panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  }
+  .kpi-label { font-size: 10.5px; color: var(--text-dim); text-transform: uppercase; letter-spacing: 0.05em; }
+  .kpi-val { font-size: 17px; font-weight: 700; margin-top: 4px; font-family: var(--mono); }
+  .kpi-val.ok { color: var(--ok); }
+  .kpi-val.err { color: var(--err); }
+  .kpi-sub { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+
+  /* Tables & Charts */
+  .card {
+    background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 8px; margin-bottom: 12px; overflow: hidden;
+  }
+  .card-head {
+    padding: 8px 12px; border-bottom: 1px solid var(--border);
+    display: flex; justify-content: space-between; align-items: center;
+    font-weight: 600; font-size: 12px;
+  }
+  table { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 11.5px; }
+  th, td { padding: 6px 10px; border-bottom: 1px solid rgba(45, 54, 68, 0.55); text-align: right; }
+  th:first-child, td:first-child { text-align: left; }
+  th { background: var(--bg-elev); color: var(--text-dim); font-weight: 600; font-size: 10.5px; text-transform: uppercase; }
+  tr:hover td { background: rgba(255, 255, 255, 0.02); }
+  .dim-zero { color: #525d6d; }
+  .bar-row { display: grid; grid-template-columns: 150px 1fr 76px; align-items: center; gap: 8px; padding: 4px 12px; font-family: var(--mono); font-size: 11.5px; }
+  .bar-track { height: 12px; background: var(--bg-elev); border-radius: 4px; overflow: hidden; }
+  .bar-fill { height: 100%; background: linear-gradient(90deg, #3b82f6, #38bdf8); border-radius: 4px; }
+
+  pre.listing {
+    margin: 0; padding: 12px; font-family: var(--mono); font-size: 11.5px;
+    line-height: 1.5; background: var(--bg-panel); border: 1px solid var(--border);
+    border-radius: 8px; overflow-x: auto; white-space: pre;
+  }
+  .error-box {
+    background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5; padding: 12px; border-radius: 8px; font-family: var(--mono);
+    font-size: 12px; white-space: pre-wrap; margin-bottom: 12px;
+  }
+  .miro-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; padding: 12px; }
+  .miro-field { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
+  .miro-field label { display: block; font-size: 11px; color: var(--text-dim); margin-bottom: 4px; }
+  .miro-field input { width: 100%; font-family: var(--mono); }
+  .empty { color: var(--text-dim); text-align: center; padding: 36px 16px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <div class="logo">OG</div>
+      <span>OpenGAMS Studio</span>
+      <span class="tag">MIT Open Source</span>
+      <span class="tag">MIRO Scenarios</span>
+    </div>
+    <div class="toolbar">
+      <label for="solverSelect" style="color:var(--text-dim);font-size:11.5px;">Solver:</label>
+      <select id="solverSelect">
+        <option value="auto">Auto (Best Available)</option>
+      </select>
+      <button class="sm" onclick="exportModel('lp')" title="Download CPLEX LP">Export .LP</button>
+      <button class="sm" onclick="exportModel('mps')" title="Download MPS">Export .MPS</button>
+      <button class="sm" onclick="exportModel('json')" title="Download OGDX JSON">Export OGDX</button>
+      <button class="primary" id="runBtn" onclick="runModel()">&#9654; Solve (⌘↵)</button>
+    </div>
+  </header>
+
+  <div class="main">
+    <aside class="sidebar">
+      <div class="pane-head">
+        <span>Model Library</span>
+        <span id="modelCount">0</span>
+      </div>
+      <div class="model-list" id="modelList"></div>
+    </aside>
+
+    <section class="editor-pane">
+      <div class="pane-head">
+        <span id="activeFileName">trnsport.gms</span>
+        <span style="font-weight:400;text-transform:none;letter-spacing:0;">GAMS Algebraic Modeling Language</span>
+      </div>
+      <div class="editor-wrap">
+        <textarea id="code" spellcheck="false" placeholder="Write GAMS (.gms) model code here..."></textarea>
+      </div>
+      <div class="status-bar">
+        <span id="statusText">Ready</span>
+        <span>Press Cmd/Ctrl + Enter to solve</span>
+      </div>
+    </section>
+
+    <section class="results-pane">
+      <div class="tabs">
+        <div class="tab active" data-tab="solution" onclick="switchTab('solution')">Solution</div>
+        <div class="tab" data-tab="miro" onclick="switchTab('miro')">MIRO Scenarios</div>
+        <div class="tab" data-tab="listing" onclick="switchTab('listing')">Listing (.lst)</div>
+        <div class="tab" data-tab="display" onclick="switchTab('display')">Display</div>
+      </div>
+
+      <div id="tab-solution" class="tab-body active">
+        <div class="empty">Click <strong>Solve</strong> to run the model and inspect primal levels, dual shadow prices, and charts.</div>
+      </div>
+
+      <div id="tab-miro" class="tab-body">
+        <div class="card">
+          <div class="card-head">
+            <span>Interactive Parameter Inputs (MIRO)</span>
+            <div style="display:flex;gap:6px;">
+              <button class="sm" onclick="resetMiro()">Reset</button>
+              <button class="sm primary" onclick="runMiroScenario()">Run Scenario</button>
+            </div>
+          </div>
+          <div id="miroInputs" class="miro-grid">
+            <div class="empty" style="grid-column:1/-1;">Solve a model first to auto-discover editable scalar and parameter inputs.</div>
+          </div>
+        </div>
+        <div class="card" id="scenarioCard" style="display:none;">
+          <div class="card-head">
+            <span>Scenario Comparison</span>
+            <button class="sm" onclick="clearScenarios()">Clear</button>
+          </div>
+          <div id="scenarioTable"></div>
+        </div>
+      </div>
+
+      <div id="tab-listing" class="tab-body">
+        <div class="empty">GAMS-style .lst output will appear here after solving.</div>
+      </div>
+
+      <div id="tab-display" class="tab-body">
+        <div class="empty">Outputs from GAMS Display statements will appear here.</div>
+      </div>
+    </section>
+  </div>
+</div>
+
+<script>
+let currentModel = "trnsport";
+let lastData = null;
+let scenarios = [];
+
+async function init() {
+  const [mRes, sRes] = await Promise.all([
+    fetch("/api/models").then(r => r.json()),
+    fetch("/api/solvers").then(r => r.json()),
+  ]);
+
+  const sel = document.getElementById("solverSelect");
+  for (const s of sRes.solvers) {
+    const opt = document.createElement("option");
+    opt.value = s.name;
+    opt.disabled = !s.available;
+    opt.textContent = `${s.name.toUpperCase()} (${s.supported_types.join("/")})${s.available ? "" : " [not installed]"}`;
+    sel.appendChild(opt);
+  }
+
+  const list = document.getElementById("modelList");
+  document.getElementById("modelCount").textContent = mRes.models.length;
+  list.innerHTML = "";
+  for (const m of mRes.models) {
+    const el = document.createElement("div");
+    el.className = "model-card";
+    el.dataset.name = m.name;
+    el.innerHTML = `
+      <div class="model-top">
+        <span class="model-name">${m.name}.gms</span>
+        <span class="badge ${m.type}">${m.type}</span>
+      </div>
+      <div class="model-desc">${m.description}</div>
+    `;
+    el.onclick = () => loadModel(m.name);
+    list.appendChild(el);
+  }
+
+  await loadModel("trnsport");
+  await runModel();
+}
+
+async function loadModel(name) {
+  currentModel = name;
+  scenarios = [];
+  renderScenarios();
+  document.querySelectorAll(".model-card").forEach(c => c.classList.toggle("active", c.dataset.name === name));
+  const res = await fetch(`/api/models/${encodeURIComponent(name)}`).then(r => r.json());
+  document.getElementById("code").value = res.source || "";
+  document.getElementById("activeFileName").textContent = `${name}.gms`;
+  document.getElementById("statusText").textContent = `Loaded ${name}.gms`;
+}
+
+function switchTab(name) {
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
+  document.querySelectorAll(".tab-body").forEach(b => b.classList.toggle("active", b.id === `tab-${name}`));
+}
+
+function fmt(v) {
+  if (v === null || v === undefined) return "—";
+  if (typeof v === "string") return v;
+  if (Math.abs(v) < 1e-10) return ".";
+  return Number(v).toLocaleString(undefined, { maximumFractionDigits: 4 });
+}
+
+async function runModel(paramOverrides = null, scenarioLabel = null) {
+  const btn = document.getElementById("runBtn");
+  btn.disabled = true;
+  document.getElementById("statusText").textContent = "Solving...";
+
+  try {
+    const res = await fetch("/api/run", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source: document.getElementById("code").value,
+        solver: document.getElementById("solverSelect").value,
+        param_overrides: paramOverrides || {},
+      }),
+    });
+    const data = await res.json();
+    if (!data.ok) {
+      renderError(data.error || "Unknown error");
+      document.getElementById("statusText").textContent = "Error";
+      return;
+    }
+    lastData = data;
+    renderSolution(data);
+    renderListing(data);
+    renderDisplays(data);
+    if (!paramOverrides) {
+      buildMiroInputs(data);
+    }
+    if (scenarioLabel && data.solves.length) {
+      const s = data.solves[data.solves.length - 1];
+      scenarios.push({
+        label: scenarioLabel,
+        overrides: paramOverrides,
+        status: s.model_status,
+        objective: s.objective_value,
+        solver: s.solver,
+        time: s.solve_time,
+      });
+      renderScenarios();
+    }
+    const lastSolve = data.solves[data.solves.length - 1];
+    document.getElementById("statusText").textContent = lastSolve
+      ? `${lastSolve.model_status} | obj = ${fmt(lastSolve.objective_value)} | ${(lastSolve.solve_time * 1000).toFixed(1)} ms`
+      : "Completed (no solve statement)";
+  } catch (err) {
+    renderError(String(err));
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderError(msg) {
+  document.getElementById("tab-solution").innerHTML = `<div class="error-box">${escapeHtml(msg)}</div>`;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+function renderSolution(data) {
+  const container = document.getElementById("tab-solution");
+  if (!data.solves || !data.solves.length) {
+    container.innerHTML = `<div class="empty">Program executed with no Solve statements.</div>`;
+    return;
+  }
+  const s = data.solves[data.solves.length - 1];
+  const nonzeroVars = s.variables.filter(v => v.symbol !== s.objective_var && typeof v.level === "number" && Math.abs(v.level) > 1e-9);
+  const maxVal = Math.max(...nonzeroVars.map(v => Math.abs(v.level)), 1e-9);
+
+  let barsHtml = "";
+  if (nonzeroVars.length) {
+    barsHtml = `
+      <div class="card">
+        <div class="card-head"><span>Active Decision Variables (.l)</span><span>${nonzeroVars.length} non-zero</span></div>
+        <div style="padding:8px 0;">
+          ${nonzeroVars.slice(0, 16).map(v => `
+            <div class="bar-row">
+              <span title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</span>
+              <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, (Math.abs(v.level) / maxVal) * 100).toFixed(1)}%"></div></div>
+              <span style="text-align:right;">${fmt(v.level)}</span>
+            </div>
+          `).join("")}
+        </div>
+      </div>`;
+  }
+
+  container.innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Objective (${escapeHtml(s.objective_var)})</div>
+        <div class="kpi-val ${s.is_optimal ? "ok" : "err"}">${fmt(s.objective_value)}</div>
+        <div class="kpi-sub">${escapeHtml(s.type)} &middot; ${escapeHtml(s.sense)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Model Status</div>
+        <div class="kpi-val ${s.is_optimal ? "ok" : "err"}" style="font-size:13px;">${escapeHtml(s.model_status)}</div>
+        <div class="kpi-sub">${escapeHtml(s.solve_status)}</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Solver</div>
+        <div class="kpi-val" style="font-size:14px;">${escapeHtml(s.solver.toUpperCase())}</div>
+        <div class="kpi-sub">${(s.solve_time * 1000).toFixed(2)} ms &middot; ${s.iterations} iters</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Matrix Size</div>
+        <div class="kpi-val" style="font-size:14px;">${s.stats.num_vars} &times; ${s.stats.num_eqs}</div>
+        <div class="kpi-sub">${s.stats.num_nonzeros} nz &middot; ${s.stats.num_discrete} discrete</div>
+      </div>
+    </div>
+    ${barsHtml}
+    <div class="card">
+      <div class="card-head"><span>Variables (${s.variables.length})</span></div>
+      <table>
+        <thead><tr><th>Variable</th><th>Type</th><th>Lower</th><th>Level (.l)</th><th>Upper</th><th>Marginal (.m)</th></tr></thead>
+        <tbody>
+          ${s.variables.map(v => `
+            <tr>
+              <td>${escapeHtml(v.name)}</td>
+              <td>${escapeHtml(v.type)}</td>
+              <td class="${v.lower === 0 ? "dim-zero" : ""}">${fmt(v.lower)}</td>
+              <td class="${Math.abs(v.level) < 1e-10 ? "dim-zero" : ""}"><strong>${fmt(v.level)}</strong></td>
+              <td>${fmt(v.upper)}</td>
+              <td class="${Math.abs(v.marginal) < 1e-10 ? "dim-zero" : ""}">${fmt(v.marginal)}</td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    </div>
+    <div class="card">
+      <div class="card-head"><span>Equations (${s.equations.length})</span></div>
+      <table>
+        <thead><tr><th>Equation</th><th>Lower</th><th>Level (.l)</th><th>Upper</th><th>Marginal (.m)</th></tr></thead>
+        <tbody>
+          ${s.equations.map(e => `
+            <tr>
+              <td title="${escapeHtml(e.expr)}">${escapeHtml(e.name)}</td>
+              <td>${fmt(e.lower)}</td>
+              <td>${fmt(e.level)}</td>
+              <td>${fmt(e.upper)}</td>
+              <td class="${Math.abs(e.marginal) < 1e-10 ? "dim-zero" : ""}"><strong>${fmt(e.marginal)}</strong></td>
+            </tr>
+          `).join("")}
+        </tbody>
+      </table>
+    </div>
+  `;
+}
+
+function renderListing(data) {
+  document.getElementById("tab-listing").innerHTML = `<pre class="listing">${escapeHtml(data.listing || "")}</pre>`;
+}
+
+function renderDisplays(data) {
+  const el = document.getElementById("tab-display");
+  if (!data.displays || !data.displays.length) {
+    el.innerHTML = `<div class="empty">No Display statements in this model.</div>`;
+    return;
+  }
+  el.innerHTML = data.displays.map(d => `
+    <div class="card">
+      <div class="card-head"><span>${escapeHtml(d.label || "Display")}</span><span>line ${d.line}</span></div>
+      <pre class="listing" style="border:none;border-radius:0;">${escapeHtml(JSON.stringify(d.data, null, 2))}</pre>
+    </div>
+  `).join("");
+}
+
+function buildMiroInputs(data) {
+  const box = document.getElementById("miroInputs");
+  const fields = [];
+  for (const [name, p] of Object.entries(data.parameters || {})) {
+    if (p.is_scalar && typeof p.values === "number") {
+      fields.push({ key: name, label: `${name} — ${p.description || "Scalar"}`, val: p.values, param: name, idx: null });
+    } else if (p.domain && p.domain.length === 1 && typeof p.values === "object") {
+      for (const [k, v] of Object.entries(p.values)) {
+        if (typeof v === "number") {
+          fields.push({ key: `${name}.${k}`, label: `${name}('${k}')`, val: v, param: name, idx: k });
+        }
+      }
+    }
+  }
+  if (!fields.length) {
+    box.innerHTML = `<div class="empty" style="grid-column:1/-1;">No scalar or 1D parameters detected in this model.</div>`;
+    return;
+  }
+  box.innerHTML = fields.slice(0, 24).map(f => `
+    <div class="miro-field">
+      <label>${escapeHtml(f.label)}</label>
+      <input type="number" step="any" data-param="${escapeHtml(f.param)}" data-idx="${escapeHtml(f.idx || "")}" data-orig="${f.val}" value="${f.val}" />
+    </div>
+  `).join("");
+}
+
+function resetMiro() {
+  document.querySelectorAll("#miroInputs input").forEach(inp => { inp.value = inp.dataset.orig; });
+}
+
+function runMiroScenario() {
+  const overrides = {};
+  const changes = [];
+  document.querySelectorAll("#miroInputs input").forEach(inp => {
+    const val = parseFloat(inp.value);
+    const orig = parseFloat(inp.dataset.orig);
+    if (!Number.isFinite(val)) return;
+    const p = inp.dataset.param;
+    const idx = inp.dataset.idx;
+    if (Math.abs(val - orig) > 1e-12) {
+      changes.push(idx ? `${p}(${idx})=${val}` : `${p}=${val}`);
+    }
+    if (idx) {
+      overrides[p] = overrides[p] || {};
+      overrides[p][idx] = val;
+    } else {
+      overrides[p] = val;
+    }
+  });
+  const label = changes.length ? changes.join(", ") : `Baseline #${scenarios.length + 1}`;
+  runModel(overrides, label);
+}
+
+function clearScenarios() {
+  scenarios = [];
+  renderScenarios();
+}
+
+function renderScenarios() {
+  const card = document.getElementById("scenarioCard");
+  if (!scenarios.length) {
+    card.style.display = "none";
+    return;
+  }
+  card.style.display = "block";
+  document.getElementById("scenarioTable").innerHTML = `
+    <table>
+      <thead><tr><th>Scenario</th><th>Status</th><th>Objective</th><th>Solver</th><th>Time (ms)</th></tr></thead>
+      <tbody>
+        ${scenarios.map(sc => `
+          <tr>
+            <td>${escapeHtml(sc.label)}</td>
+            <td>${escapeHtml(sc.status)}</td>
+            <td><strong>${fmt(sc.objective)}</strong></td>
+            <td>${escapeHtml(sc.solver)}</td>
+            <td>${(sc.time * 1000).toFixed(2)}</td>
+          </tr>
+        `).join("")}
+      </tbody>
+    </table>
+  `;
+}
+
+async function exportModel(fmtType) {
+  const res = await fetch("/api/export", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ source: document.getElementById("code").value, format: fmtType }),
+  }).then(r => r.json());
+  if (!res.ok) {
+    renderError(res.error || "Export failed");
+    switchTab("solution");
+    return;
+  }
+  const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${currentModel}.${res.extension}`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+}
+
+document.addEventListener("keydown", e => {
+  if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+    e.preventDefault();
+    runModel();
+  }
+});
+
+init();
+</script>
+</body>
+</html>
