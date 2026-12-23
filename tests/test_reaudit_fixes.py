@@ -744,6 +744,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             "Positive Variable x; Variable z; Equation f; f.. z =e= x - exp(x/1e18); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= power(log(2+x),5)/(1+power(log(2+x)/1000,5)); Model m /all/; Solve m using NLP maximizing z;",
             "Positive Variable x; Variable z; Equation f; f.. z =e= x - power(x/1e300, 100); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= x - 0.5*power(1+x, 1.0000000000005); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= ((power(1+x,0.1)*power(1+x,0.2))*power(1+x,0.3))/(1+1e-12*power(1+x,0.1)*(power(1+x,0.2)*power(1+x,0.3))); Model m /all/; Solve m using NLP maximizing z;",
         ):
             c_asym = run_gams(bounded_asym_src)
             self.assertEqual(
