@@ -312,20 +312,25 @@ def verify_primal_feasibility(
     max_viol = 0.0
     worst_msg = ""
 
+    max_abs_x = max((abs(val) for val in x if math.isfinite(val)), default=1.0)
     for v in problem.variables:
         val = x[v.col]
         if not math.isfinite(val):
             return False, float("inf"), f"Non-finite value {val} for {v.full_name}"
-        if math.isfinite(v.lower) and val < v.lower - feas_tol:
-            viol = v.lower - val
-            if viol > max_viol:
-                max_viol = viol
-                worst_msg = f"Lower bound violated on {v.full_name}: {val} < {v.lower}"
-        if math.isfinite(v.upper) and val > v.upper + feas_tol:
-            viol = val - v.upper
-            if viol > max_viol:
-                max_viol = viol
-                worst_msg = f"Upper bound violated on {v.full_name}: {val} > {v.upper}"
+        if math.isfinite(v.lower):
+            lo_tol = max(feas_tol, 1e-9 * max(abs(v.lower), abs(val)))
+            if val < v.lower - lo_tol:
+                viol = v.lower - val
+                if viol > max_viol:
+                    max_viol = viol
+                    worst_msg = f"Lower bound violated on {v.full_name}: {val} < {v.lower}"
+        if math.isfinite(v.upper):
+            up_tol = max(feas_tol, 1e-9 * max(abs(v.upper), abs(val)))
+            if val > v.upper + up_tol:
+                viol = val - v.upper
+                if viol > max_viol:
+                    max_viol = viol
+                    worst_msg = f"Upper bound violated on {v.full_name}: {val} > {v.upper}"
         if check_integrality and problem.problem_type == ProblemType.MIP and v.var_type in (VarType.BINARY, VarType.INTEGER):
             frac = abs(val - round(val))
             if frac > int_tol:
@@ -366,9 +371,9 @@ def verify_primal_feasibility(
         else:
             row_norm = 1.0
 
-        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_norm))
+        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_norm * max(1.0, max_abs_x)))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
-        is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > feas_tol)
+        is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > max(feas_tol, 1e-9 * max(1.0, max_abs_x)))
 
         if is_violated:
             eff_viol = max(viol, norm_viol if row_norm < 1.0 else viol)

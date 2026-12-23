@@ -391,6 +391,63 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertIn("= 6.0", exp["content"])
 
+    def test_final_round_numerical_edge_cases(self) -> None:
+        import time
+        from opengams import Sum, sqr
+
+        # Redundant y>=0 does not distort Ruiz column scaling
+        c1 = run_gams("Positive Variables x, y; Variable z; Equations f, c1, c2; f.. z=e=y; c1.. x+1e-11*y=l=1; c2.. y=g=0; Model m/all/; Solve m using LP maximizing z;")
+        self.assertEqual(c1.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c1.solves[0].result.objective_value, 1e11, delta=1e6)
+
+        c2 = run_gams("Positive Variables x, y; x.up=1; y.up=1e17; Variable z; Equations f, c2; f.. z=e=x+1e-15*y; c2.. y=g=0; Model m/all/; Solve m using LP maximizing z;")
+        self.assertEqual(c2.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c2.solves[0].result.objective_value, 101.0, places=3)
+
+        # MIP optca=optcr=0 on tiny objective 1e-9*y finds 2e-10
+        c3 = run_gams("Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; Equations f, c1, c2; f.. z=e=1e-9*y; c1.. y=l=x; c2.. y=l=1.2-x; Model m/all/; Solve m using MIP maximizing z;")
+        self.assertEqual(c3.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c3.solves[0].result.objective_value, 2e-10, places=12)
+
+        # Constraint-capped NLP ray max x s.t. x <= 5e9 -> LOCALLY_OPTIMAL 5e9
+        c4 = run_gams("Positive Variable x; Variable z; Equations f, c; f.. z=e=x; c.. x=l=5e9; Model m/all/; Solve m using NLP maximizing z;")
+        self.assertEqual(c4.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(c4.solves[0].result.objective_value, 5e9, delta=1e4)
+
+        # Large-offset saddle max 1e8 + x*y -> 1e8 + 1
+        c5 = run_gams("Variables x, y, z; x.lo=-1; x.up=1; y.lo=-1; y.up=1; Equation f; f.. z=e=1e8+x*y; Model m/all/; Solve m using NLP maximizing z;")
+        self.assertEqual(c5.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(c5.solves[0].result.objective_value, 1e8 + 1.0, places=3)
+
+        # Tiny-curvature concave box max 1e-6*sqr(x) on [0, 1e11] -> 1e16
+        c6 = run_gams("Positive Variable x; x.up=1e11; Variable z; Equation f; f.. z=e=1e-6*sqr(x); Model m/all/; Solve m using NLP maximizing z;")
+        self.assertEqual(c6.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(c6.solves[0].result.objective_value, 1e16, delta=1e11)
+
+        # Tiny linear slope max 1e-10*x -> UNBOUNDED
+        c7 = run_gams("Variables x, z; Equation f; f.. z=e=1e-10*x; Model m/all/; Solve m using NLP maximizing z;")
+        self.assertEqual(c7.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+
+        # Saddle check respects reslim on 250-var NLP
+        t0 = time.perf_counter()
+        c8 = run_gams("Option reslim=0.05; Set i /i1*i250/; Variable x(i), z; Equation f; f.. z=e=sum(i, sqr(x(i)-1)); Model m/all/; Solve m using NLP minimizing z;")
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual(c8.solves[0].result.solve_status, SolveStatus.RESOURCE_INTERRUPT)
+
+        # 120-term exported NLP round-trips without RecursionError (flattened '+' chains)
+        m = Container()
+        s = Set(m, "i", records=[f"i{k}" for k in range(120)])
+        x = Variable(m, "x", domain=[s])
+        z = Variable(m, "z")
+        Equation(m, "f").define(z == Sum(sqr(x[k] - 1) for k in s))
+        gms = Model(m, "big", problem="NLP", sense="MIN", objective=z).to_gams()
+        c9 = run_gams(gms, check_only=True)
+        self.assertEqual(c9.solves[0].problem.num_vars, 121)
+
+        # Invalid numeric option raises EvaluationError (not raw ValueError)
+        with self.assertRaises(EvaluationError):
+            run_gams("Option iterlim = abc;")
+
 
 if __name__ == "__main__":
     unittest.main()

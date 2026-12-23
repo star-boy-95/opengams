@@ -394,6 +394,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
         else:
             _enqueue_children(base_bounds, frac_root[0], frac_root[1], root_bound)
 
+        zero_gap_requested = (optca == 0.0 and optcr == 0.0)
+        proof_tol = 0.0 if zero_gap_requested else OPT_PROOF_TOL
+
         hit_limit = False
 
         while heap:
@@ -405,13 +408,14 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             # Bound pruning with optcr / optca
             if best_result is not None:
-                if node.priority >= best_incumbent_obj - OPT_PROOF_TOL:
+                eff_proof = (1e-15 * max(1.0, abs(best_incumbent_obj))) if zero_gap_requested else proof_tol
+                if node.priority >= best_incumbent_obj - eff_proof:
                     # Strictly fathomed: all remaining nodes in min-heap have priority >= node.priority
                     heap.clear()
                     break
                 gap_abs = best_incumbent_obj - node.priority
                 gap_rel = gap_abs / max(1.0, abs(best_incumbent_obj))
-                if gap_abs <= optca or gap_rel <= optcr:
+                if (optca > 0.0 and gap_abs <= optca) or (optcr > 0.0 and gap_rel <= optcr):
                     # Pruned due to positive optimality gap tolerance: track true global lower bound
                     min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node.priority)
                     pruned_by_tol = True
@@ -438,11 +442,12 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             node_obj = sense_sign * res.objective_value
             if best_result is not None:
-                if node_obj >= best_incumbent_obj - OPT_PROOF_TOL:
+                eff_proof = (1e-15 * max(1.0, abs(best_incumbent_obj))) if zero_gap_requested else proof_tol
+                if node_obj >= best_incumbent_obj - eff_proof:
                     continue
                 gap_abs = best_incumbent_obj - node_obj
                 gap_rel = gap_abs / max(1.0, abs(best_incumbent_obj))
-                if gap_abs <= optca or gap_rel <= optcr:
+                if (optca > 0.0 and gap_abs <= optca) or (optcr > 0.0 and gap_rel <= optcr):
                     min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node_obj)
                     pruned_by_tol = True
                     continue
@@ -452,9 +457,14 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 verified_res, branch = _fix_and_verify(node.bounds, res, node_obj)
                 if verified_res is not None and verified_res.objective_value is not None:
                     fixed_obj = sense_sign * verified_res.objective_value
-                    if fixed_obj < best_incumbent_obj - 1e-12:
+                    if best_result is None:
                         best_incumbent_obj = fixed_obj
                         best_result = verified_res
+                    else:
+                        imp_tol = 1e-15 * max(1.0, abs(best_incumbent_obj)) if zero_gap_requested else 1e-12
+                        if fixed_obj < best_incumbent_obj - imp_tol:
+                            best_incumbent_obj = fixed_obj
+                            best_result = verified_res
                 if branch is not None:
                     _enqueue_children(node.bounds, branch[0], branch[1], node_obj)
             else:

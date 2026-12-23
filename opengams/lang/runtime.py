@@ -500,6 +500,21 @@ class GAMSRuntime:
                 self._clear_symbol(val.lower(), key, stmt.line)
                 continue
 
+            if key in ("decimals", "iterlim", "nodlim", "limrow", "limcol", "threads"):
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    raise EvaluationError(f"Option {key!r} requires a finite integer value, got {val!r}", stmt.line)
+                ival = int(val)
+                if ival < 0:
+                    raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
+                val = ival
+            elif key in ("optcr", "optca", "reslim"):
+                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                    raise EvaluationError(f"Option {key!r} requires a finite numeric value, got {val!r}", stmt.line)
+                fval = float(val)
+                if fval < 0.0:
+                    raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
+                val = fval
+
             self.ctx.options[key] = val
 
     def _clear_symbol(self, sym_name: str, op: str, line: int) -> None:

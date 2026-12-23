@@ -30,7 +30,7 @@ from opengams.solvers.base import SolverBackend
 
 
 TOL = 1e-9
-PHASE2_TOL = 1e-13
+PHASE2_TOL = 1e-9
 PIVOT_TOL = 1e-11
 FEAS_TOL = 1e-7
 
@@ -180,6 +180,14 @@ class SimplexLPSolver(SolverBackend):
                         message=f"Infeasible empty equation {eq.full_name} (viol={viol:.3e}, norm={norm_viol:.3e})",
                     )
                 continue
+
+            # Skip trivially redundant non-negativity rows `a * y[sc] >= 0` (a > 0, rhs == 0)
+            # or `-a * y[sc] <= 0` (a > 0, rhs == 0) since y[sc] >= 0 is already structural;
+            # keeping them would distort Ruiz column scaling on mixed-scale models.
+            if len(row_coeffs) == 1 and rhs == 0.0:
+                only_sc, only_a = next(iter(row_coeffs.items()))
+                if (eq.sense == EqSense.GE and only_a > 0.0) or (eq.sense == EqSense.LE and only_a < 0.0):
+                    continue
 
             raw_eq_rows.append((row_coeffs, rhs, eq.row, eq.sense, eq.rhs))
 

@@ -162,6 +162,11 @@ class NLNode:
                 rstr = rendered[id(node.right)]
                 if node.op in ("min", "max"):
                     rendered[nid] = f"{node.op}({lstr}, {rstr})"
+                elif node.op == "+":
+                    # Flatten associative '+' chains so exported large sums do not deeply nest parentheses
+                    l_flat = lstr[1:-1] if (isinstance(node.left, NLBinOp) and node.left.op == "+" and lstr.startswith("(") and lstr.endswith(")")) else lstr
+                    r_flat = rstr[1:-1] if (isinstance(node.right, NLBinOp) and node.right.op == "+" and rstr.startswith("(") and rstr.endswith(")")) else rstr
+                    rendered[nid] = f"({l_flat} + {r_flat})"
                 else:
                     rendered[nid] = f"({lstr} {node.op} {rstr})"
             else:

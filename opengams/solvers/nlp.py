@@ -302,23 +302,33 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 eval_failed = True
                 break
 
-            # Escape saddle/local-maximum stationary point (e.g., max x*y at (0,0) or min -x^2 at 0)
+            # Escape saddle/local-maximum stationary point (e.g., max 1e8+x*y at (0,0) or max 1e-6*x^2 at 0)
             if (
                 pgrad_norm <= max(inner_tol, 1e-6)
                 and viol_raw < 1e-6
                 and viol_scaled < 1e-6
                 and saddle_escapes < 2
             ):
-                escaped = _try_escape_saddle(x, lo, up, free_mask, lambda xv: eval_aug_lag(xv, rho))
+                if time.perf_counter() >= deadline:
+                    hit_reslim = True
+                    break
+                escaped = _try_escape_saddle(
+                    x, lo, up, free_mask, lambda xv: eval_aug_lag(xv, rho), deadline=deadline
+                )
+                if time.perf_counter() >= deadline:
+                    hit_reslim = True
+                    break
                 if escaped is not None:
                     x = escaped
                     saddle_escapes += 1
                     continue
 
-            # Detect unboundedness ONLY when feasible AND at least one active coordinate has NO
-            # finite bound in its direction of motion (so max x on [0, 1e11] is NEVER unbounded!).
+            # Detect unboundedness ONLY when feasible, an active coordinate is unbounded in its
+            # descent direction, AND stepping further along that ray stays feasible across ALL
+            # constraint rows while strictly improving the objective (fixes constraint-capped rays!).
             if viol_raw < 1e-3 and viol_scaled < 1e-3:
                 has_unbounded_blowup = False
+                ray_dir = [0.0] * n
                 for j in range(n):
                     if not free_mask[j]:
                         continue
@@ -330,11 +340,35 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             or cur_obj_min < -1e10
                             or (cur_obj_min < init_obj_val - 1e3 and x[j] * cur_obj_grad[j] < -1.0)
                         ):
+                            ray_dir[j] = 1.0 if cur_obj_grad[j] < 0.0 else -1.0
                             has_unbounded_blowup = True
+                if lbfgs_status == "unbounded" and not has_unbounded_blowup:
+                    for j in range(n):
+                        if not free_mask[j]:
+                            continue
+                        if cur_obj_grad[j] < 0.0 and not math.isfinite(up[j]):
+                            ray_dir[j] = 1.0
+                            has_unbounded_blowup = True
+                        elif cur_obj_grad[j] > 0.0 and not math.isfinite(lo[j]):
+                            ray_dir[j] = -1.0
+                            has_unbounded_blowup = True
+
+                if has_unbounded_blowup:
+                    ray_step = max(1e6, 100.0 * max((abs(v) for v in x), default=1.0))
+                    x_probe = _project([x[j] + ray_step * ray_dir[j] for j in range(n)], lo, up, free_mask)
+                    try:
+                        p_obj, _ = eval_objective_raw(x_probe)
+                        p_vraw, p_vscl = compute_violations(x_probe)
+                        if (
+                            math.isfinite(p_obj)
+                            and p_vraw < 1e-4
+                            and p_vscl < 1e-4
+                            and p_obj < cur_obj_min - 1e-12 * max(1.0, abs(cur_obj_min))
+                        ):
+                            unbounded_detected = True
                             break
-                if lbfgs_status == "unbounded" or has_unbounded_blowup:
-                    unbounded_detected = True
-                    break
+                    except (EvaluationError, OverflowError, ValueError):
+                        pass
 
             # Escape degenerate infeasible stationary point (e.g., x=y=0 on 1e-5*x*y >= 5e-5)
             if max(viol_raw, viol_scaled) > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
@@ -673,8 +707,11 @@ def _try_escape_saddle(
     up: list[float],
     free_mask: list[bool],
     func: Callable[[list[float]], tuple[float, list[float]]],
+    deadline: Optional[float] = None,
 ) -> Optional[list[float]]:
-    """Probe axis, pairwise-diagonal, and full-diagonal perturbations to escape saddles/local maxima."""
+    """Probe axis, pairwise-diagonal, and full-diagonal perturbations (deadline-guarded) to escape saddles."""
+    if deadline is not None and time.perf_counter() >= deadline:
+        return None
     try:
         f0, _ = func(x)
     except (EvaluationError, OverflowError, ValueError):
@@ -687,7 +724,7 @@ def _try_escape_saddle(
         return None
 
     best_cand: Optional[list[float]] = None
-    best_f = f0 - 1e-12 * max(1.0, abs(f0))
+    best_f = f0 - 1e-15 * max(1.0, abs(f0))
 
     def _test(cand: list[float]) -> None:
         nonlocal best_cand, best_f
@@ -704,52 +741,65 @@ def _try_escape_saddle(
             return min(eps, 0.25 * (up[j] - lo[j]))
         return eps
 
-    eps = 1e-3
+    # Test 0.05 (handles large offsets like 1e8 + x*y) and 1.0 (handles tiny curvatures like 1e-6*x^2)
+    step_sizes = (0.05, 1.0) if len(free_cols) <= 16 else (0.05,)
+    axis_cols = free_cols if len(free_cols) <= 32 else free_cols[:32]
 
-    # 1. Axis perturbations +-e_j
-    for j in free_cols:
-        ej = _step_for(j, eps)
-        if ej <= 0.0:
-            continue
-        for sgn in (1.0, -1.0):
-            nj = x[j] + sgn * ej
-            if lo[j] <= nj <= up[j]:
-                cand = list(x)
-                cand[j] = nj
-                _test(cand)
-
-    # 2. Pairwise diagonal perturbations (+-e_i +- e_j) — escapes off-diagonal saddles like max x*y
-    diag_cols = free_cols[:24]
-    for idx_a in range(len(diag_cols)):
-        ia = diag_cols[idx_a]
-        ea = _step_for(ia, eps)
-        if ea <= 0.0:
-            continue
-        for idx_b in range(idx_a + 1, len(diag_cols)):
-            ib = diag_cols[idx_b]
-            eb = _step_for(ib, eps)
-            if eb <= 0.0:
+    # 1. Axis perturbations +-e_j (capped and deadline-guarded for large n)
+    for eps in step_sizes:
+        for j in axis_cols:
+            if deadline is not None and time.perf_counter() >= deadline:
+                return best_cand
+            ej = _step_for(j, eps)
+            if ej <= 0.0:
                 continue
-            for sa in (1.0, -1.0):
-                na = x[ia] + sa * ea
-                if not (lo[ia] <= na <= up[ia]):
-                    continue
-                for sb in (1.0, -1.0):
-                    nb = x[ib] + sb * eb
-                    if not (lo[ib] <= nb <= up[ib]):
-                        continue
+            for sgn in (1.0, -1.0):
+                nj = x[j] + sgn * ej
+                if lo[j] <= nj <= up[j]:
                     cand = list(x)
-                    cand[ia] = na
-                    cand[ib] = nb
+                    cand[j] = nj
                     _test(cand)
+        if best_cand is not None:
+            return best_cand
 
-    # 3. Full diagonal perturbations (+1,+1,...), (-1,-1,...), alternating
+    # 2. Pairwise diagonal perturbations (+-e_i +- e_j) for small n — escapes off-diagonal saddles
+    if len(free_cols) <= 16:
+        for idx_a in range(len(free_cols)):
+            ia = free_cols[idx_a]
+            ea = _step_for(ia, 0.05)
+            if ea <= 0.0:
+                continue
+            for idx_b in range(idx_a + 1, len(free_cols)):
+                if deadline is not None and time.perf_counter() >= deadline:
+                    return best_cand
+                ib = free_cols[idx_b]
+                eb = _step_for(ib, 0.05)
+                if eb <= 0.0:
+                    continue
+                for sa in (1.0, -1.0):
+                    na = x[ia] + sa * ea
+                    if not (lo[ia] <= na <= up[ia]):
+                        continue
+                    for sb in (1.0, -1.0):
+                        nb = x[ib] + sb * eb
+                        if not (lo[ib] <= nb <= up[ib]):
+                            continue
+                        cand = list(x)
+                        cand[ia] = na
+                        cand[ib] = nb
+                        _test(cand)
+        if best_cand is not None:
+            return best_cand
+
+    # 3. Full diagonal perturbations (+1,+1,...), (-1,-1,...), alternating (O(n), fast for large n)
     if len(free_cols) >= 2:
         for pattern in (1, -1, 0):
+            if deadline is not None and time.perf_counter() >= deadline:
+                return best_cand
             cand = list(x)
             moved = False
             for k, j in enumerate(free_cols):
-                ej = _step_for(j, eps)
+                ej = _step_for(j, 0.05)
                 if ej <= 0.0:
                     continue
                 sgn = (1.0 if (k % 2 == 0) else -1.0) if pattern == 0 else float(pattern)
@@ -823,7 +873,11 @@ def _projected_lbfgs(
     rho_hist: list[float] = []
 
     pnorm = _projected_grad_norm(x, g, lo, up, free_mask)
-    if pnorm <= tol:
+    if pnorm == 0.0:
+        return x, 0, pnorm, "converged"
+    # Never stop immediately at iter 0 on a tiny non-zero linear slope (e.g., max 1e-10*x)
+    eff_tol = min(tol, 1e-4 * pnorm) if pnorm <= tol else tol
+    if pnorm <= eff_tol:
         return x, 0, pnorm, "converged"
 
     iters = 0
@@ -922,18 +976,18 @@ def _projected_lbfgs(
                 free_mask[j] and abs((x[j] + step * d[j]) - x_new[j]) > 1e-12
                 for j in range(n)
             )
-            if not hit_box and g0_d < -1e-12 and g1_d < 0.9 * g0_d:
+            if not hit_box and g0_d < 0.0 and g1_d < 0.9 * g0_d:
                 unbounded_coords: list[int] = []
                 step_max_bnd = 0.0
                 for j in range(n):
                     if not free_mask[j]:
                         continue
-                    if d[j] > 1e-15:
+                    if d[j] > 0.0:
                         if math.isfinite(up[j]):
                             step_max_bnd = max(step_max_bnd, (up[j] - x[j]) / d[j])
                         else:
                             unbounded_coords.append(j)
-                    elif d[j] < -1e-15:
+                    elif d[j] < 0.0:
                         if math.isfinite(lo[j]):
                             step_max_bnd = max(step_max_bnd, (lo[j] - x[j]) / d[j])
                         else:
@@ -983,6 +1037,7 @@ def _projected_lbfgs(
                 elif unbounded_coords:
                     max_exp = 24 if iters >= 3 else 10
                     exp_step = 4.0
+                    expanded_all = 0
                     for _ in range(max_exp):
                         cand_raw = [x[j] + exp_step * d[j] for j in range(n)]
                         cand = _project(cand_raw, lo, up, free_mask)
@@ -995,6 +1050,7 @@ def _projected_lbfgs(
                         dir_deriv = sum(g[j] * (cand[j] - x[j]) for j in range(n))
                         if fc < f_new and fc <= f + 1e-4 * dir_deriv:
                             x_new, f_new, g_new = cand, fc, gc
+                            expanded_all += 1
                             if iters >= 3:
                                 max_unb_x = max(abs(x_new[j]) for j in unbounded_coords)
                                 unb_xg = sum(x_new[j] * g_new[j] for j in unbounded_coords)
@@ -1009,6 +1065,9 @@ def _projected_lbfgs(
                             exp_step *= 4.0
                         else:
                             break
+                    if iters >= 3 and expanded_all == max_exp:
+                        pnorm = _projected_grad_norm(x_new, g_new, lo, up, free_mask)
+                        return x_new, iters, pnorm, "unbounded"
 
         s_vec = [x_new[j] - x[j] for j in range(n)]
         y_vec = [g_new[j] - g[j] for j in range(n)]
@@ -1037,7 +1096,7 @@ def _projected_lbfgs(
                 ) and x[j] * g[j] < -1.0:
                     return x, iters, pnorm, "unbounded"
 
-        if pnorm <= tol:
+        if pnorm <= eff_tol:
             return x, iters, pnorm, "converged"
         if step_norm <= 1e-12:
             return x, iters, pnorm, "stalled"

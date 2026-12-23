@@ -344,7 +344,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (OpenGAMSError, FileNotFoundError, RecursionError, json.JSONDecodeError) as exc:
+    except (OpenGAMSError, FileNotFoundError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
         return 2
 

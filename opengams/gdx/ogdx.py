@@ -189,7 +189,15 @@ def load_ogdx(
     target = Path(path)
     if not target.exists():
         raise OpenGAMSError(f"OGDX file not found: {target}")
-    data = json.loads(target.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise OpenGAMSError(f"Malformed OGDX file {target}: root JSON value must be an object")
+        for sec in ("sets", "parameters", "variables", "equations"):
+            if sec in data and not isinstance(data[sec], dict):
+                raise OpenGAMSError(f"Malformed OGDX file {target}: {sec!r} must be an object")
+    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError) as exc:
+        raise OpenGAMSError(f"Invalid OGDX JSON file {target}: {exc}") from exc
 
     sets_map = {name.lower(): sdata for name, sdata in data.get("sets", {}).items()}
     params_map = {name.lower(): pdata for name, pdata in data.get("parameters", {}).items()}

@@ -56,17 +56,44 @@ class SolverRegistry:
             raise SolverError(f"Solver {name!r} is registered but not installed/available on this machine.")
         return backend
 
+    def _needs_high_precision_builtin(self, problem: OptimizationProblem) -> bool:
+        """Detect extreme scaling or Big-M magnitudes where external defaults (1e-6/1e-9 drops) lose accuracy."""
+        if problem.num_vars > 250 or problem.num_eqs > 250:
+            return False
+        import math as _math
+
+        min_nz = float("inf")
+        max_nz = 0.0
+        for eq in problem.equations:
+            for c in eq.linear_coeffs.values():
+                ac = abs(c)
+                if ac > 0.0:
+                    if ac < min_nz:
+                        min_nz = ac
+                    if ac > max_nz:
+                        max_nz = ac
+        if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) > 1e7):
+            return True
+        for v in problem.variables:
+            for b in (v.lower, v.upper):
+                if _math.isfinite(b) and b != 0.0:
+                    ab = abs(b)
+                    if ab < 1e-7 or ab > 1e8:
+                        return True
+        return False
+
     def select_default(self, problem: OptimizationProblem) -> SolverBackend:
         ptype = problem.problem_type
 
-        # Prefer high-performance external solvers if available, else built-in pure-Python solvers
         if ptype in (ProblemType.LP, ProblemType.RMIP):
-            for pref in ("highs", "scipy", "simplex"):
+            prefs = ("simplex",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "simplex")
+            for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
         elif ptype == ProblemType.MIP:
-            for pref in ("highs", "scipy", "bnb"):
+            prefs = ("bnb",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "bnb")
+            for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
@@ -80,8 +107,9 @@ class SolverRegistry:
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         validate_problem(problem)
-        if solver_name and solver_name.lower() != "auto":
-            backend = self.get(solver_name)
+        is_auto = not solver_name or solver_name.lower() == "auto"
+        if not is_auto:
+            backend = self.get(solver_name)  # type: ignore[arg-type]
             if not backend.supports(problem.problem_type):
                 raise SolverError(
                     f"Solver {backend.name!r} does not support {problem.problem_type.value.upper()} models"
@@ -97,6 +125,12 @@ class SolverRegistry:
                 check_integrality=(problem.problem_type == ProblemType.MIP),
             )
             if not is_feas:
+                # In auto mode, fall back to built-in exact solver if an external backend violates feasibility
+                if is_auto and not backend.is_builtin and problem.num_vars <= 250:
+                    fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
+                    fb = self._solvers.get(fallback_name)
+                    if fb and fb.supports(problem.problem_type):
+                        return self.solve(problem, solver_name=fallback_name)
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.ERROR_UNKNOWN
                 prefix = f"{result.message}; " if result.message else ""

@@ -341,6 +341,10 @@ class HiGHSSolver(SolverBackend):
         h.silent()
 
         opts = problem.options or {}
+        h.setOptionValue("primal_feasibility_tolerance", 1e-9)
+        h.setOptionValue("dual_feasibility_tolerance", 1e-9)
+        h.setOptionValue("mip_feasibility_tolerance", 1e-9)
+        h.setOptionValue("small_matrix_value", 1e-16)
         if "reslim" in opts and opts["reslim"] is not None:
             h.setOptionValue("time_limit", float(opts["reslim"]))
         if "optcr" in opts and opts["optcr"] is not None:
