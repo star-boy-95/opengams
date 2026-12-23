@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Scaled NLP KKT stationarity tolerance by objective gradient norm (rather than `|obj_val|`), added inequality complementary slackness verification in both outer AL loop and final KKT certification, added escalating ray probes (up to `1e60`) and gradient-based saddle escape, and detected sublinear unbounded rays (`max log(x)`).
+- Restricted `verify_primal_feasibility` row tolerances strictly to variables appearing in each row (preventing unrelated large variables or zeroed Big-M columns from masking violations).
+- Upgraded Simplex Ruiz column equilibration to geometric-mean scaling and skipped redundant `y >= -c` rows; removed offset-scaled MIP proof slack when `optca = optcr = 0`; fixed HiGHS `small_matrix_value` lower bound (`1e-12`) and MIP high-precision routing; wrapped non-numeric OGDX values in `OpenGAMSError`.
 - Added 4-sweep Ruiz row and continuous-column equilibration to `SciPySolver` and `HiGHSSolver` so explicit `--solver scipy` and `--solver highs` runs solve extreme mixed-scale models accurately.
 - Enforced declared-domain key validation in `OpenGAMSPy` `Equation.__setitem__`.
 - Added live `glpsol` (GLPK) coverage alongside `highspy` and `scipy` in GitHub Actions CI.

@@ -354,21 +354,37 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             has_unbounded_blowup = True
 
                 if has_unbounded_blowup:
-                    ray_step = max(1e6, 100.0 * max((abs(v) for v in x), default=1.0))
-                    x_probe = _project([x[j] + ray_step * ray_dir[j] for j in range(n)], lo, up, free_mask)
-                    try:
-                        p_obj, _ = eval_objective_raw(x_probe)
-                        p_vraw, p_vscl = compute_violations(x_probe)
-                        if (
-                            math.isfinite(p_obj)
-                            and p_vraw < 1e-4
-                            and p_vscl < 1e-4
-                            and p_obj < cur_obj_min - 1e-12 * max(1.0, abs(cur_obj_min))
-                        ):
-                            unbounded_detected = True
+                    # Escalating ray-feasibility probes (up to 1e60) so finite large constraint caps
+                    # like x <= 1e14 are NEVER falsely certified as UNBOUNDED!
+                    base_x_mag = max((abs(v) for v in x), default=1.0)
+                    ray_steps = (
+                        max(1e6, 100.0 * base_x_mag),
+                        max(1e15, 1e6 * base_x_mag),
+                        max(1e30, 1e12 * base_x_mag),
+                        1e60,
+                    )
+                    all_probes_unbounded = True
+                    prev_p_obj = cur_obj_min
+                    for rstep in ray_steps:
+                        x_probe = _project([x[j] + rstep * ray_dir[j] for j in range(n)], lo, up, free_mask)
+                        try:
+                            p_obj, _ = eval_objective_raw(x_probe)
+                            p_vraw, p_vscl = compute_violations(x_probe)
+                            if not (
+                                math.isfinite(p_obj)
+                                and p_vraw < 1e-4
+                                and p_vscl < 1e-4
+                                and p_obj < prev_p_obj - 1e-12 * max(1.0, abs(prev_p_obj))
+                            ):
+                                all_probes_unbounded = False
+                                break
+                            prev_p_obj = p_obj
+                        except (EvaluationError, OverflowError, ValueError):
+                            all_probes_unbounded = False
                             break
-                    except (EvaluationError, OverflowError, ValueError):
-                        pass
+                    if all_probes_unbounded:
+                        unbounded_detected = True
+                        break
 
             # Escape degenerate infeasible stationary point (e.g., x=y=0 on 1e-5*x*y >= 5e-5)
             if max(viol_raw, viol_scaled) > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
@@ -381,9 +397,21 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     prev_viol = float("inf")
                     continue
 
+            # Compute outer complementary slackness before breaking early so stale inequality
+            # multipliers on slack constraints are driven to zero before stopping!
+            outer_comp = 0.0
+            for idx, (eq, sgn) in enumerate(ineq_constraints):
+                r_c, _ = eq.eval_residual(x)
+                slack_c = max(0.0, -(sgn * r_c))
+                lam_u_c = abs((obj_scale / ineq_scales[idx]) * lam_in[idx])
+                if lam_u_c * slack_c > outer_comp:
+                    outer_comp = lam_u_c * slack_c
+
+            cur_grad_norm = max((abs(gv) for gv in cur_obj_grad), default=0.0)
             if (
                 viol_raw < 1e-6
                 and viol_scaled < 1e-6
+                and outer_comp <= 1e-5 * max(1.0, cur_grad_norm)
                 and pgrad_norm < 1e-7
                 and lbfgs_status == "converged"
             ):
@@ -517,8 +545,15 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         )
 
         # Final KKT stationarity residual on UNSCALED original Lagrangian gradient projected onto [lo, up].
-        # NEVER divide by initial_grad_norm or frozen obj_scale!
+        # Scale tolerance by objective gradient norm (NEVER by abs(obj_val), which masks large-offset non-optima!).
+        try:
+            _, final_obj_grad = eval_objective_raw(x)
+            obj_grad_norm = max((abs(g) for g in final_obj_grad), default=0.0)
+        except (EvaluationError, OverflowError, ValueError):
+            obj_grad_norm = 0.0
+
         kkt_inf = 0.0
+        sublinear_unbounded = False
         for j in range(n):
             if math.isfinite(lo[j]) and math.isfinite(up[j]) and lo[j] >= up[j]:
                 continue
@@ -540,9 +575,46 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 viol_j = 0.0
             if viol_j > kkt_inf:
                 kkt_inf = viol_j
+            # Detect sublinear unbounded rays like max log(x) where grad = -1/x shrinks but x * grad = -1 stays O(1)!
+            if (x[j] > 1e5 and not math.isfinite(up[j]) and grad_l < 0.0 and x[j] * grad_l < -0.1) or (
+                x[j] < -1e5 and not math.isfinite(lo[j]) and grad_l > 0.0 and x[j] * grad_l < -0.1
+            ):
+                ray_d = 1.0 if grad_l < 0.0 else -1.0
+                ray_ok = True
+                prev_o = sense_sign * obj_val
+                for rs in (1e15, 1e30, 1e60):
+                    xp = list(x)
+                    xp[j] = x[j] + rs * ray_d
+                    try:
+                        po, _ = eval_objective_raw(xp)
+                        pv1, pv2 = compute_violations(xp)
+                        if not (math.isfinite(po) and pv1 < 1e-4 and pv2 < 1e-4 and po < prev_o - 1e-9):
+                            ray_ok = False
+                            break
+                        prev_o = po
+                    except (EvaluationError, OverflowError, ValueError):
+                        ray_ok = False
+                        break
+                if ray_ok:
+                    sublinear_unbounded = True
 
-        kkt_tol = 1e-5 if abs(obj_val) <= 1.0 else 1e-4 * abs(obj_val)
-        kkt_ok = kkt_inf <= kkt_tol
+        # Complementary slackness check on inequality constraints: |lam_k * g_k(x)| must be small!
+        comp_viol = 0.0
+        for idx, (eq, sgn) in enumerate(ineq_constraints):
+            try:
+                r_raw, _ = eq.eval_residual(x)
+            except (EvaluationError, OverflowError, ValueError):
+                r_raw = 0.0
+            g_raw = sgn * r_raw  # <= 0 when feasible
+            slack = max(0.0, -g_raw)
+            lam_u = abs((obj_scale / ineq_scales[idx]) * lam_in[idx])
+            cv = lam_u * slack
+            if cv > comp_viol:
+                comp_viol = cv
+
+        kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
+        comp_tol = 1e-4 * max(1.0, obj_grad_norm)
+        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol)
         inner_converged = (
             converged
             or last_lbfgs_status == "converged"
@@ -550,7 +622,11 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         )
 
         elapsed = time.perf_counter() - t0
-        if hit_reslim:
+        if sublinear_unbounded:
+            sstat = SolveStatus.NORMAL_COMPLETION
+            mstat = ModelStatus.UNBOUNDED
+            msg = "Model appears unbounded along a verified feasible ray"
+        elif hit_reslim:
             sstat = SolveStatus.RESOURCE_INTERRUPT
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_feas else ModelStatus.INTERMEDIATE_INFEASIBLE
             msg = f"Time limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_inf:.2e})"
@@ -561,11 +637,11 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         elif is_feas and kkt_ok and inner_converged:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.LOCALLY_OPTIMAL
-            msg = f"Locally optimal NLP solution found (max violation={max_feas_viol:.2e}, kkt={kkt_inf:.2e})"
+            msg = f"Locally optimal NLP solution found (max violation={max_feas_viol:.2e}, kkt={kkt_inf:.2e}, comp={comp_viol:.2e})"
         elif is_feas:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
-            msg = f"Feasible NLP point found but KKT optimality not reached (kkt={kkt_inf:.2e}, inner={last_lbfgs_status})"
+            msg = f"Feasible NLP point found but KKT optimality not reached (kkt={kkt_inf:.2e}, comp={comp_viol:.2e}, inner={last_lbfgs_status})"
         else:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.LOCALLY_INFEASIBLE
@@ -725,16 +801,30 @@ def _try_escape_saddle(
 
     best_cand: Optional[list[float]] = None
     best_f = f0 - 1e-15 * max(1.0, abs(f0))
+    best_grad_drop = 0.0
 
     def _test(cand: list[float]) -> None:
-        nonlocal best_cand, best_f
+        nonlocal best_cand, best_f, best_grad_drop
         try:
-            fc, _ = func(cand)
+            fc, gc = func(cand)
         except (EvaluationError, OverflowError, ValueError):
             return
-        if math.isfinite(fc) and fc < best_f:
+        if not math.isfinite(fc):
+            return
+        if fc < best_f:
             best_f = fc
             best_cand = cand
+            return
+        # Gradient-based saddle detection (immune to float64 offset cancellation like max 1e13 + x*y!):
+        # If cand moves along a direction where f does not increase and grad(cand) points further along (cand - x),
+        # we have found a strict negative-curvature escape direction!
+        if fc <= f0 + 1e-12 * max(1.0, abs(f0)):
+            dx_g = sum(gc[j] * (cand[j] - x[j]) for j in free_cols)
+            dx_norm = math.sqrt(sum((cand[j] - x[j]) ** 2 for j in free_cols))
+            if dx_norm > 0.0 and dx_g < -1e-9 * dx_norm and -dx_g > best_grad_drop:
+                best_grad_drop = -dx_g
+                if best_cand is None or fc <= best_f + 1e-12 * max(1.0, abs(f0)):
+                    best_cand = cand
 
     def _step_for(j: int, eps: float) -> float:
         if math.isfinite(lo[j]) and math.isfinite(up[j]):

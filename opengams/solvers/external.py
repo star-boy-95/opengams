@@ -462,7 +462,8 @@ class HiGHSSolver(SolverBackend):
         h.setOptionValue("primal_feasibility_tolerance", 1e-9)
         h.setOptionValue("dual_feasibility_tolerance", 1e-9)
         h.setOptionValue("mip_feasibility_tolerance", 1e-9)
-        h.setOptionValue("small_matrix_value", 1e-16)
+        # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
+        h.setOptionValue("small_matrix_value", 1e-12)
         if "reslim" in opts and opts["reslim"] is not None:
             h.setOptionValue("time_limit", float(opts["reslim"]))
         if "optcr" in opts and opts["optcr"] is not None:

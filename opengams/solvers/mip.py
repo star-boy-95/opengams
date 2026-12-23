@@ -408,7 +408,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             # Bound pruning with optcr / optca
             if best_result is not None:
-                eff_proof = (1e-15 * max(1.0, abs(best_incumbent_obj))) if zero_gap_requested else proof_tol
+                eff_proof = 0.0 if zero_gap_requested else proof_tol
                 if node.priority >= best_incumbent_obj - eff_proof:
                     # Strictly fathomed: all remaining nodes in min-heap have priority >= node.priority
                     heap.clear()
@@ -442,7 +442,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             node_obj = sense_sign * res.objective_value
             if best_result is not None:
-                eff_proof = (1e-15 * max(1.0, abs(best_incumbent_obj))) if zero_gap_requested else proof_tol
+                eff_proof = 0.0 if zero_gap_requested else proof_tol
                 if node_obj >= best_incumbent_obj - eff_proof:
                     continue
                 gap_abs = best_incumbent_obj - node_obj
@@ -461,7 +461,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                         best_incumbent_obj = fixed_obj
                         best_result = verified_res
                     else:
-                        imp_tol = 1e-15 * max(1.0, abs(best_incumbent_obj)) if zero_gap_requested else 1e-12
+                        imp_tol = 0.0 if zero_gap_requested else 1e-12
                         if fixed_obj < best_incumbent_obj - imp_tol:
                             best_incumbent_obj = fixed_obj
                             best_result = verified_res

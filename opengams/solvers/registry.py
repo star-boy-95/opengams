@@ -72,7 +72,10 @@ class SolverRegistry:
                         min_nz = ac
                     if ac > max_nz:
                         max_nz = ac
-        if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) > 1e7):
+        ratio_limit = 1e5 if problem.problem_type == ProblemType.MIP else 1e7
+        if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) >= ratio_limit):
+            return True
+        if problem.problem_type == ProblemType.MIP and max_nz >= 1e5:
             return True
         for v in problem.variables:
             for b in (v.lower, v.upper):
