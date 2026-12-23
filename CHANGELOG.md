@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Added 4-sweep Ruiz row and continuous-column equilibration to `SciPySolver` and `HiGHSSolver` so explicit `--solver scipy` and `--solver highs` runs solve extreme mixed-scale models accurately.
+- Enforced declared-domain key validation in `OpenGAMSPy` `Equation.__setitem__`.
+- Added live `glpsol` (GLPK) coverage alongside `highspy` and `scipy` in GitHub Actions CI.
+
 ## [0.1.0] - 2026-12-23
 
 ### Added

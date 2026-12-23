@@ -448,6 +448,70 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         with self.assertRaises(EvaluationError):
             run_gams("Option iterlim = abc;")
 
+        # Python API Equation.__setitem__ rejects out-of-domain keys
+        c_eq = Container()
+        s_eq = Set(c_eq, "s", records=["a", "b"])
+        v_eq = Variable(c_eq, "v", domain=[s_eq])
+        eq_dom = Equation(c_eq, "cap", domain=[s_eq])
+        with self.assertRaises(EvaluationError):
+            eq_dom["typo"] = v_eq["a"] <= 5
+
+        # GAMS equation attribute lookup rejects out-of-domain keys
+        with self.assertRaises(EvaluationError):
+            run_gams("""
+            Set i / a, b /;
+            Positive Variable x(i); Variable z;
+            Equations obj, cap(i);
+            obj.. z =e= sum(i, x(i));
+            cap(i).. x(i) =l= 1;
+            Model m /all/; Solve m using LP maximizing z;
+            Scalar bad; bad = cap.m('typo');
+            """)
+
+    def test_external_ruiz_scaling_and_live_backends(self) -> None:
+        from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver, _compute_ruiz_scales, _tighten_discrete_bounds
+
+        mixed_cases = [
+            ("Positive Variables x, y; x.up=1; y.up=1e12; Variable z; Equation f; f.. z=e=x+1e-10*y; Model m/all/; Solve m using LP maximizing z;", ModelStatus.OPTIMAL, 101.0),
+            ("Positive Variables x, y; Variable z; Equation f; f.. z=e=1e-10*y-x; Model m/all/; Solve m using LP maximizing z;", ModelStatus.UNBOUNDED, None),
+            ("Positive Variables x, y; Variable z; Equations f, c; f.. z=e=y; c.. x+1e-11*y=l=1; Model m/all/; Solve m using LP maximizing z;", ModelStatus.OPTIMAL, 1e11),
+            ("Positive Variable x; x.up=1e-13; Variable z; Equation f; f.. z=e=1e15*x; Model m/all/; Solve m using LP maximizing z;", ModelStatus.OPTIMAL, 100.0),
+        ]
+
+        # Verify Ruiz scaling brings all mixed-scale coefficients/bounds to well-conditioned magnitudes
+        for src, expected_status, expected_obj in mixed_cases:
+            ctx_chk = run_gams(src, check_only=True)
+            prob = ctx_chk.solves[0].problem
+            tb, inf_st = _tighten_discrete_bounds(prob)
+            self.assertIsNone(inf_st)
+            rscales, cscales = _compute_ruiz_scales(prob, tb)
+            for eq in prob.equations:
+                if eq.linear_coeffs:
+                    scaled_vals = [abs(v) / (rscales[eq.row] * cscales[col]) for col, v in eq.linear_coeffs.items() if v != 0.0]
+                    self.assertGreater(min(scaled_vals), 1e-6)
+                    self.assertLessEqual(max(scaled_vals), 1.0 + 1e-9)
+
+        # If real external solvers are installed (e.g., GitHub Actions CI), exercise them explicitly!
+        for backend_cls in (HiGHSSolver, SciPySolver):
+            backend = backend_cls()
+            if not backend.is_available():
+                continue
+            for src, expected_status, expected_obj in mixed_cases:
+                ctx = run_gams(src, solver=backend.name)
+                res = ctx.solves[0].result
+                self.assertEqual(res.model_status, expected_status, f"{backend.name}: {res}")
+                if expected_obj is not None:
+                    self.assertAlmostEqual(res.objective_value, expected_obj, delta=max(1e-3, 1e-5 * abs(expected_obj)))
+
+        glpk = GLPKCliSolver()
+        if glpk.is_available():
+            from opengams.models import get_library_model_source
+            ctx_t = run_gams(get_library_model_source("trnsport"), solver="glpk")
+            self.assertEqual(ctx_t.solves[0].result.model_status, ModelStatus.OPTIMAL)
+            self.assertAlmostEqual(ctx_t.solves[0].result.objective_value, 153.675, places=4)
+            ctx_k = run_gams(get_library_model_source("knapsack"), solver="glpk")
+            self.assertEqual(ctx_k.solves[0].result.model_status, ModelStatus.OPTIMAL)
+
 
 if __name__ == "__main__":
     unittest.main()
