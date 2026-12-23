@@ -181,12 +181,14 @@ class SimplexLPSolver(SolverBackend):
                     )
                 continue
 
-            # Skip trivially redundant non-negativity rows `a * y[sc] >= 0` (a > 0, rhs == 0)
-            # or `-a * y[sc] <= 0` (a > 0, rhs == 0) since y[sc] >= 0 is already structural;
-            # keeping them would distort Ruiz column scaling on mixed-scale models.
-            if len(row_coeffs) == 1 and rhs == 0.0:
+            # Skip trivially redundant single-variable non-negativity rows `a * y[sc] >= rhs`
+            # (with a > 0, rhs <= 0) or `-a * y[sc] <= rhs` (with a > 0, rhs >= 0) since y[sc] >= 0
+            # is already structural; keeping them distorts Ruiz column scaling on mixed-scale models.
+            if len(row_coeffs) == 1:
                 only_sc, only_a = next(iter(row_coeffs.items()))
-                if (eq.sense == EqSense.GE and only_a > 0.0) or (eq.sense == EqSense.LE and only_a < 0.0):
+                if (eq.sense == EqSense.GE and only_a > 0.0 and rhs <= 0.0) or (
+                    eq.sense == EqSense.LE and only_a < 0.0 and rhs >= 0.0
+                ):
                     continue
 
             raw_eq_rows.append((row_coeffs, rhs, eq.row, eq.sense, eq.rhs))
@@ -213,9 +215,11 @@ class SimplexLPSolver(SolverBackend):
                     if not entries:
                         continue
                     cs = col_scale[sc]
-                    cmax = max(abs(v) / (row_scale[r_idx] * cs) for r_idx, v in entries)
-                    if cmax > 0.0:
-                        col_scale[sc] *= cmax
+                    vals = [abs(v) / (row_scale[r_idx] * cs) for r_idx, v in entries]
+                    # Geometric mean balances mixed-scale entries (e.g. 1e-11 in one row, 1.0 in another)
+                    cscale = math.sqrt(max(vals) * min(vals))
+                    if cscale > 0.0:
+                        col_scale[sc] *= cscale
             # Final row normalization so max structural |A_scaled[i, sc]| == 1.0 (matches +-1 slack)
             for r_idx, (rc, _, _, _, _) in enumerate(raw_eq_rows):
                 rs = row_scale[r_idx]

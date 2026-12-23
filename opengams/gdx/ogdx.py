@@ -25,6 +25,8 @@ def _clean_num(val: float) -> Any:
 def _parse_num(val: Any) -> Optional[float]:
     if val is None:
         return None
+    if isinstance(val, bool):
+        raise OpenGAMSError(f"Invalid non-numeric OGDX value: {val!r}")
     if isinstance(val, str):
         up = val.strip().upper()
         if up in ("+INF", "INF"):
@@ -33,7 +35,10 @@ def _parse_num(val: Any) -> Optional[float]:
             return float("-inf")
         if up == "NA":
             return float("nan")
-    return float(val)
+    try:
+        return float(val)
+    except (TypeError, ValueError) as exc:
+        raise OpenGAMSError(f"Invalid non-numeric OGDX value: {val!r}") from exc
 
 
 def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:

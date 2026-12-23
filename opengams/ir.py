@@ -312,7 +312,6 @@ def verify_primal_feasibility(
     max_viol = 0.0
     worst_msg = ""
 
-    max_abs_x = max((abs(val) for val in x if math.isfinite(val)), default=1.0)
     for v in problem.variables:
         val = x[v.col]
         if not math.isfinite(val):
@@ -362,18 +361,25 @@ def verify_primal_feasibility(
         else:
             viol = 0.0
 
-        # Check BOTH unscaled residual (tight relative cap for large RHS) AND row-normalized residual
-        # (so tiny-coefficient rows like `1e-8*x >= 1e-8` cannot hide full-unit violations).
+        # Use ONLY variables present in THIS row for magnitude scaling (never global max_abs_x!),
+        # so unrelated large variables or zeroed Big-M columns cannot mask real row violations.
         if eq.is_linear and eq.linear_coeffs:
             row_norm = max(abs(c) for c in eq.linear_coeffs.values())
+            row_max_ax = max((abs(c * x[col]) for col, c in eq.linear_coeffs.items()), default=0.0)
+            row_max_x = max((abs(x[col]) for col in eq.linear_coeffs), default=1.0)
         elif grad:
             row_norm = max(abs(g) for g in grad.values())
+            row_max_ax = max((abs(g * x[col]) for col, g in grad.items()), default=0.0)
+            row_max_x = max((abs(x[col]) for col in grad), default=1.0)
         else:
             row_norm = 1.0
+            row_max_ax = 0.0
+            row_max_x = 1.0
 
-        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_norm * max(1.0, max_abs_x)))
+        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_max_ax))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
-        is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > max(feas_tol, 1e-9 * max(1.0, max_abs_x)))
+        norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
+        is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
 
         if is_violated:
             eff_viol = max(viol, norm_viol if row_norm < 1.0 else viol)

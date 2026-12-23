@@ -64,7 +64,11 @@ class SolverRegistry:
 
         min_nz = float("inf")
         max_nz = 0.0
+        max_rhs = 0.0
         for eq in problem.equations:
+            ar = abs(eq.rhs)
+            if _math.isfinite(ar) and ar > max_rhs:
+                max_rhs = ar
             for c in eq.linear_coeffs.values():
                 ac = abs(c)
                 if ac > 0.0:
@@ -72,7 +76,12 @@ class SolverRegistry:
                         min_nz = ac
                     if ac > max_nz:
                         max_nz = ac
-        if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) > 1e7):
+        ratio_limit = 1e4 if problem.problem_type == ProblemType.MIP else 1e7
+        if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) >= 0.999 * ratio_limit):
+            return True
+        if max_rhs > 1e8 or (max_rhs > 0.0 and _math.isfinite(min_nz) and (max_rhs / min_nz) >= 1e9):
+            return True
+        if problem.problem_type == ProblemType.MIP and max_nz >= 1e5:
             return True
         for v in problem.variables:
             for b in (v.lower, v.upper):
