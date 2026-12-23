@@ -491,6 +491,44 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                     self.assertGreater(min(scaled_vals), 1e-6)
                     self.assertLessEqual(max(scaled_vals), 1.0 + 1e-9)
 
+        # Verify unscaling preserves tiny primal values (1e-13) and large objective offsets (1e10)
+        from types import SimpleNamespace
+        from opengams.solvers.external import _compute_obj_shift, _interpret_highs_result
+
+        ctx_tiny = run_gams(mixed_cases[3][0], check_only=True)
+        prob_tiny = ctx_tiny.solves[0].problem
+        tb_tiny, _ = _tighten_discrete_bounds(prob_tiny)
+        rs_tiny, cs_tiny = _compute_ruiz_scales(prob_tiny, tb_tiny)
+        fake_highs = SimpleNamespace(
+            HighsModelStatus=SimpleNamespace(kOptimal=1, kInfeasible=2, kUnbounded=3, kUnboundedOrInfeasible=4),
+            SolutionStatus=SimpleNamespace(kSolutionStatusFeasible=2),
+        )
+        res_tiny = _interpret_highs_result(
+            problem=prob_tiny,
+            highspy_mod=fake_highs,
+            status=1,
+            sol=SimpleNamespace(col_value=[1.0, 1.0], col_dual=[0.0, 100.0], row_dual=[100.0]),
+            info=SimpleNamespace(primal_solution_status=2, objective_function_value=100.0, simplex_iteration_count=1, mip_node_count=0),
+            elapsed=0.0,
+            solver_name="highs",
+            row_scales=rs_tiny,
+            col_scales=cs_tiny,
+        )
+        self.assertAlmostEqual(res_tiny.primal[0], 100.0, places=9)
+        self.assertAlmostEqual(res_tiny.primal[1], 1e-13, places=20)
+        self.assertAlmostEqual(res_tiny.equation_levels[0], 0.0, places=12)
+
+        ctx_off_chk = run_gams(
+            "Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; "
+            "Equations f, c1, c2; f.. z=e=1e10+1e-5*y; c1.. y=l=x; c2.. y=l=1.2-x; "
+            "Model m/all/; Solve m using MIP maximizing z;",
+            check_only=True,
+        )
+        tb_off, _ = _tighten_discrete_bounds(ctx_off_chk.solves[0].problem)
+        shift_row, shift_val = _compute_obj_shift(ctx_off_chk.solves[0].problem, tb_off)
+        self.assertIsNotNone(shift_row)
+        self.assertAlmostEqual(shift_val, 1e10, places=6)
+
         # If real external solvers are installed (e.g., GitHub Actions CI), exercise them explicitly!
         for backend_cls in (HiGHSSolver, SciPySolver):
             backend = backend_cls()
@@ -502,6 +540,14 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 self.assertEqual(res.model_status, expected_status, f"{backend.name}: {res}")
                 if expected_obj is not None:
                     self.assertAlmostEqual(res.objective_value, expected_obj, delta=max(1e-3, 1e-5 * abs(expected_obj)))
+            ctx_off_ext = run_gams(
+                "Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; "
+                "Equations f, c1, c2; f.. z=e=1e10+1e-5*y; c1.. y=l=x; c2.. y=l=1.2-x; "
+                "Model m/all/; Solve m using MIP maximizing z;",
+                solver=backend.name,
+            )
+            self.assertEqual(ctx_off_ext.solves[0].result.model_status, ModelStatus.OPTIMAL)
+            self.assertAlmostEqual(ctx_off_ext.solves[0].result.objective_value, 1e10 + 2e-6, places=9)
 
         glpk = GLPKCliSolver()
         if glpk.is_available():
