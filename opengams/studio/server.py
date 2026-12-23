@@ -3,19 +3,23 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import math
 import secrets
+import socket
 import threading
 import webbrowser
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterable, Optional
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx import ogdx as ogdx_mod
+from opengams.lang import ast_nodes as ast
+from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict
@@ -31,6 +35,37 @@ LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 def _is_loopback_host(host: str) -> bool:
     return host.strip().lower().strip("[]") in LOOPBACK_HOSTS
+
+
+def _is_ipv6_host(host: str) -> bool:
+    norm = host.strip().strip("[]")
+    if ":" not in norm:
+        return False
+    addr_part = norm.split("%", 1)[0]
+    try:
+        return isinstance(ipaddress.ip_address(addr_part), ipaddress.IPv6Address)
+    except ValueError:
+        return True
+
+
+def _normalize_extra_host(raw: str, bound_port: int) -> set[str]:
+    cleaned = raw.strip().lower()
+    if not cleaned:
+        return set()
+    if cleaned.startswith("["):
+        if "]:" in cleaned:
+            return {cleaned}
+        if cleaned.endswith("]"):
+            return {cleaned, f"{cleaned}:{bound_port}"}
+        return {cleaned}
+    if cleaned.count(":") > 1:
+        bracketed = f"[{cleaned}]"
+        return {bracketed, f"{bracketed}:{bound_port}"}
+    if ":" in cleaned:
+        _, port_part = cleaned.rsplit(":", 1)
+        if port_part.isdigit():
+            return {cleaned}
+    return {cleaned, f"{cleaned}:{bound_port}"}
 
 
 def _build_allowed_hosts(
@@ -55,10 +90,61 @@ def _build_allowed_hosts(
 
     if extra_hosts:
         for h in extra_hosts:
-            cleaned = h.strip().lower()
-            if cleaned:
-                allowed.add(cleaned)
+            allowed.update(_normalize_extra_host(h, bound_port))
     return allowed
+
+
+def _program_needs_full_execution(program: ast.Program) -> bool:
+    """Return True if LP/MPS export requires full execution (solving intermediate models)."""
+    solve_count = 0
+    needs_full = False
+
+    def _walk(stmts: list[ast.Statement], in_control: bool) -> None:
+        nonlocal solve_count, needs_full
+        for stmt in stmts:
+            if needs_full:
+                return
+            if isinstance(stmt, ast.SolveStmt):
+                solve_count += 1
+                if solve_count > 1 or in_control:
+                    needs_full = True
+                    return
+            elif isinstance(stmt, (ast.LoopStmt, ast.ForStmt, ast.WhileStmt)):
+                if solve_count > 0:
+                    needs_full = True
+                    return
+                _walk(stmt.body, True)
+            elif isinstance(stmt, ast.IfStmt):
+                if solve_count > 0:
+                    needs_full = True
+                    return
+                _walk(stmt.then_body, True)
+                elif_branches = getattr(stmt, "elif_branches", None)
+                if elif_branches:
+                    for branch in elif_branches:
+                        if isinstance(branch, tuple) and len(branch) >= 2:
+                            _walk(branch[1], True)
+                        elif hasattr(branch, "body"):
+                            _walk(branch.body, True)
+                _walk(stmt.else_body, True)
+            elif isinstance(stmt, (ast.AssignStmt, ast.AbortStmt, ast.GdxStmt)):
+                if solve_count > 0:
+                    needs_full = True
+                    return
+
+    _walk(program.statements, False)
+    return needs_full
+
+
+def _needs_full_execution_for_export(
+    source: str,
+    *,
+    base_dir: Optional[str] = None,
+    allow_file_io: bool = True,
+) -> bool:
+    """Parse GAMS source and return True if LP/MPS export requires full solve execution."""
+    program = parse_gams(source, base_dir=base_dir, allow_file_io=allow_file_io)
+    return _program_needs_full_execution(program)
 
 
 def _clean_ogdx_num(val: float) -> Any:
@@ -208,6 +294,8 @@ def handle_run_request(payload: Any) -> tuple[int, dict[str, Any]]:
         return 200, data
     except OpenGAMSError as exc:
         return 400, {"ok": False, "error": str(exc)}
+    except RecursionError:
+        return 400, {"ok": False, "error": "Input is too deeply nested"}
     except Exception as exc:
         return 500, {"ok": False, "error": f"Internal error: {exc}"}
 
@@ -236,21 +324,16 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
             content = json.dumps(_context_to_ogdx(ctx), indent=2)
             ext = "ogdx.json"
         else:
+            check_only = not _needs_full_execution_for_export(
+                source, allow_file_io=False
+            )
             rt = GAMSRuntime(
                 forced_solver=solver,
                 param_overrides=param_overrides,
-                check_only=True,
+                check_only=check_only,
                 allow_file_io=False,
             )
             ctx = rt.run_source(source)
-            if len(ctx.solves) > 1:
-                rt = GAMSRuntime(
-                    forced_solver=solver,
-                    param_overrides=param_overrides,
-                    check_only=False,
-                    allow_file_io=False,
-                )
-                ctx = rt.run_source(source)
             if not ctx.solves:
                 return 400, {"ok": False, "error": "No Solve statement found in model"}
             prob = ctx.solves[-1].problem
@@ -259,6 +342,8 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
         return 200, {"ok": True, "format": fmt, "extension": ext, "content": content}
     except OpenGAMSError as exc:
         return 400, {"ok": False, "error": str(exc)}
+    except RecursionError:
+        return 400, {"ok": False, "error": "Input is too deeply nested"}
     except Exception as exc:
         return 500, {"ok": False, "error": f"Internal error: {exc}"}
 
@@ -276,13 +361,25 @@ class StudioHTTPServer(ThreadingHTTPServer):
         session_token: Optional[str] = None,
         allowed_hosts: Optional[Iterable[str]] = None,
     ) -> None:
-        super().__init__(server_address, RequestHandlerClass)
+        host, port = server_address
+        bind_host = host.strip()
+        if bind_host.startswith("[") and bind_host.endswith("]"):
+            bind_host = bind_host[1:-1]
+        if _is_ipv6_host(bind_host):
+            self.address_family = socket.AF_INET6
+        super().__init__((bind_host, port), RequestHandlerClass)
         self.session_token: str = session_token or secrets.token_urlsafe(24)
         bound_host = str(self.server_address[0])
         bound_port = int(self.server_address[1])
         self.allowed_hosts: set[str] = _build_allowed_hosts(
             bound_host, bound_port, extra_hosts=allowed_hosts
         )
+
+
+class StudioHTTPServerV6(StudioHTTPServer):
+    """IPv6 variant of StudioHTTPServer."""
+
+    address_family = socket.AF_INET6
 
 
 class StudioRequestHandler(BaseHTTPRequestHandler):
@@ -332,7 +429,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
     def _validate_token(self) -> bool:
         expected = getattr(self.server, "session_token", "")
         provided = self.headers.get("X-OpenGAMS-Token", "")
-        if not expected or not provided or not secrets.compare_digest(provided, expected):
+        if not expected or not provided:
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"ok": False, "error": "Missing or invalid X-OpenGAMS-Token"},
+            )
+            return False
+        try:
+            valid = secrets.compare_digest(provided, expected)
+        except (TypeError, ValueError):
+            valid = False
+        if not valid:
             self._send_json(
                 HTTPStatus.FORBIDDEN,
                 {"ok": False, "error": "Missing or invalid X-OpenGAMS-Token"},
@@ -372,10 +479,24 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/models/"):
-            name = path.removeprefix("/api/models/").strip("/")
+            raw_name = path.removeprefix("/api/models/")
+            decoded_name = unquote(raw_name)
+            if (
+                not raw_name
+                or not decoded_name
+                or "/" in raw_name
+                or "\\" in raw_name
+                or ".." in raw_name
+                or "/" in decoded_name
+                or "\\" in decoded_name
+                or ".." in decoded_name
+                or "\x00" in decoded_name
+            ):
+                self._send_json(400, {"ok": False, "error": "Invalid model name"})
+                return
             try:
-                src = get_library_model_source(name)
-                self._send_json(200, {"name": name, "source": src})
+                src = get_library_model_source(decoded_name)
+                self._send_json(200, {"name": decoded_name, "source": src})
             except FileNotFoundError as exc:
                 self._send_json(404, {"error": str(exc)})
             return
@@ -421,7 +542,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
         try:
             payload = json.loads(decoded)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError):
             self._send_json(400, {"ok": False, "error": "Invalid JSON body"})
             return
 
@@ -457,13 +578,17 @@ def create_studio_server(
             f"Refusing to bind OpenGAMS Studio to non-loopback host {host!r} "
             "without allow_remote=True (--allow-remote)."
         )
-    server = StudioHTTPServer(
-        (host, port),
+    bind_host = host.strip()
+    if bind_host.startswith("[") and bind_host.endswith("]"):
+        bind_host = bind_host[1:-1]
+    server_cls = StudioHTTPServerV6 if _is_ipv6_host(bind_host) else StudioHTTPServer
+    server = server_cls(
+        (bind_host, port),
         StudioRequestHandler,
         allowed_hosts=allowed_hosts,
     )
     bound_port = int(server.server_address[1])
-    norm_req = host.strip().lower().strip("[]")
+    norm_req = bind_host.lower()
     if norm_req and norm_req not in ("0.0.0.0", "::", *LOOPBACK_HOSTS):
         fmt_req = f"[{norm_req}]" if ":" in norm_req else norm_req
         server.allowed_hosts.add(f"{fmt_req}:{bound_port}")
@@ -486,14 +611,22 @@ def run_studio_server(
         allow_remote=allow_remote,
     )
     actual_port = int(server.server_address[1])
-    display_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    norm_host = host.strip().strip("[]")
+    display_host = f"[{norm_host}]" if ":" in norm_host else norm_host
     url = f"http://{display_host}:{actual_port}"
     if allow_remote and not _is_loopback_host(host):
         print(
             "WARNING: OpenGAMS Studio is bound to a non-loopback interface "
-            f"({host}:{actual_port}). Only expose Studio on trusted networks!"
+            f"({display_host}:{actual_port}). Only expose Studio on trusted networks!"
         )
         print(f"Session token (X-OpenGAMS-Token): {server.session_token}")
+        if norm_host in ("0.0.0.0", "::") and not allowed_hosts:
+            print(
+                "Note: Wildcard bind without --allowed-host only allows loopback Host headers. "
+                "Pass --allowed-host <hostname> to allow remote Host headers."
+            )
+        elif allowed_hosts:
+            print(f"Allowed Host headers: {', '.join(sorted(server.allowed_hosts))}")
     print(f"OpenGAMS Studio & MIRO running at {url}  (Press Ctrl+C to stop)")
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()

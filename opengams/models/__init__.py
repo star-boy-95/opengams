@@ -70,9 +70,21 @@ def list_library_models() -> list[dict[str, str]]:
 
 
 def get_library_model_source(name: str) -> str:
+    avail = ", ".join(sorted(MODEL_METADATA.keys()))
+    if (
+        not isinstance(name, str)
+        or not name
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or "\x00" in name
+    ):
+        raise FileNotFoundError(f"Model {name!r} not found in library. Available: {avail}")
     key = name.lower().removesuffix(".gms")
-    p = MODELS_DIR / f"{key}.gms"
-    if not p.exists():
-        avail = ", ".join(sorted(MODEL_METADATA.keys()))
+    if key not in MODEL_METADATA:
+        raise FileNotFoundError(f"Model {name!r} not found in library. Available: {avail}")
+    models_root = MODELS_DIR.resolve()
+    p = (MODELS_DIR / f"{key}.gms").resolve()
+    if p.parent != models_root or not p.is_file():
         raise FileNotFoundError(f"Model {name!r} not found in library. Available: {avail}")
     return p.read_text(encoding="utf-8")

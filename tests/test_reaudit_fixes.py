@@ -1,0 +1,396 @@
+"""Regression tests for every blocker & confirmed defect from the Opus 5.6 & Astra 6.3 re-audits."""
+
+from __future__ import annotations
+
+import json
+import math
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from opengams import (
+    Container,
+    Equation,
+    Model,
+    ModelStatus,
+    Parameter,
+    Set,
+    SolveStatus,
+    Variable,
+    run_gams,
+)
+from opengams.cli import main as cli_main
+from opengams.errors import EvaluationError, LexError, ModelError, OpenGAMSError, ParseError
+from opengams.gdx.ogdx import load_ogdx, save_ogdx
+from opengams.ir import ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType
+from opengams.lang.ad import NLBinOp, NLVar
+from opengams.models import get_library_model_source
+from opengams.solvers.external import (
+    _interpret_highs_result,
+    _interpret_scipy_mip_result,
+    _parse_glpk_solution,
+    export_cplex_lp,
+    export_mps,
+)
+from opengams.studio.server import handle_export_request
+
+
+class TestReAuditSolvers(unittest.TestCase):
+    def test_simplex_mixed_scale_and_exact_bounds(self) -> None:
+        # max x + 1e-10*y s.t. 0<=x<=1, 0<=y<=1e12 -> 101
+        c1 = run_gams("""
+        Positive Variables x, y;
+        x.up = 1; y.up = 1e12;
+        Variable z; Equation f;
+        f.. z =e= x + 1e-10*y;
+        Model m /all/; Solve m using LP maximizing z;
+        """)
+        self.assertEqual(c1.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c1.solves[0].result.objective_value, 101.0, places=3)
+
+        # max 1e-10*y - x (unbounded)
+        c2 = run_gams("""
+        Positive Variables x, y;
+        Variable z; Equation f;
+        f.. z =e= 1e-10*y - x;
+        Model m /all/; Solve m using LP maximizing z;
+        """)
+        self.assertEqual(c2.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+
+        # max y s.t. x + 1e-11*y <= 1 -> 1e11
+        c3 = run_gams("""
+        Positive Variables x, y;
+        Variable z; Equations f, c;
+        f.. z =e= y;
+        c.. x + 1e-11*y =l= 1;
+        Model m /all/; Solve m using LP maximizing z;
+        """)
+        self.assertEqual(c3.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c3.solves[0].result.objective_value, 1e11, delta=1e5)
+
+        # max 1e15*x with 0<=x<=1e-13 -> 100 (exact bound, not collapsed to fx=0)
+        c4 = run_gams("""
+        Positive Variable x;
+        x.up = 1e-13;
+        Variable z; Equation f;
+        f.. z =e= 1e15*x;
+        Model m /all/; Solve m using LP maximizing z;
+        """)
+        self.assertEqual(c4.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c4.solves[0].result.objective_value, 100.0, places=4)
+
+    def test_simplex_normalized_infeasibility_and_invalid_inf_bounds(self) -> None:
+        # x <= 0 and 1e-8*x >= 1e-8 must be INFEASIBLE in LP and MIP
+        for ptype, vtype in [("LP", "Positive"), ("MIP", "Binary")]:
+            ctx = run_gams(f"""
+            {vtype} Variable x;
+            Variable z; Equations f, c1, c2;
+            f..  z =e= x;
+            c1.. x =l= 0;
+            c2.. 1e-8*x =g= 1e-8;
+            Model m /all/; Solve m using {ptype} maximizing z;
+            """)
+            self.assertIn(
+                ctx.solves[0].result.model_status,
+                (ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE),
+            )
+
+        # Invalid lower=+inf bound raises ModelError
+        with self.assertRaises(ModelError):
+            run_gams("""
+            Variable x, z;
+            x.lo = inf; x.up = 1;
+            Equation f; f.. z =e= x;
+            Model m /all/; Solve m using LP maximizing z;
+            """)
+
+    def test_opus_b8_redundant_degenerate_lp_strong_duality(self) -> None:
+        ctx = run_gams("""
+        Positive Variables x, y;
+        Variable z;
+        Equations obj, e1, e2, e3, e4;
+        obj.. z =e= 4*x + y;
+        e1..  -2*x + 2*y =e= 4;
+        e2..   x - 2*y   =e= -4;
+        e3..  -x - y     =l= -2;
+        e4..   x         =e= 0;
+        Model m /all/;
+        Solve m using LP minimizing z;
+        """)
+        res = ctx.solves[0].result
+        self.assertEqual(res.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(res.objective_value, 2.0, places=6)
+        dual_obj = (
+            4.0 * ctx.eqs["e1"].marginal[()]
+            + (-4.0) * ctx.eqs["e2"].marginal[()]
+            + (-2.0) * ctx.eqs["e3"].marginal[()]
+            + 0.0 * ctx.eqs["e4"].marginal[()]
+        )
+        self.assertAlmostEqual(dual_obj, 2.0, places=5)
+
+    def test_mip_offset_gap_and_unbounded_integer_infeasible(self) -> None:
+        # Large objective offset with default optcr must NOT report OPTIMAL gap 0 on suboptimal x=0
+        c1 = run_gams("""
+        Binary Variable x;
+        Positive Variable y;
+        Variable z;
+        Equations obj, c1, c2;
+        obj.. z =e= 1e10 + y;
+        c1..  y =l= x;
+        c2..  y =l= 1.2 - x;
+        Model m /all/;
+        Solve m using MIP maximizing z;
+        """)
+        r1 = c1.solves[0].result
+        if r1.objective_value < 1e10 + 0.19:
+            self.assertEqual(r1.model_status, ModelStatus.INTEGER_SOLUTION)
+            self.assertGreater(r1.mip_gap, 0.0)
+        else:
+            self.assertAlmostEqual(r1.objective_value, 1e10 + 0.2, places=4)
+
+        # Unbounded root relaxation with no integer solution must return INTEGER_INFEASIBLE
+        c2 = run_gams("""
+        Binary Variable x;
+        Positive Variable y;
+        Variable z;
+        Equations obj, c;
+        obj.. z =e= x + y;
+        c..   2*x =e= 1;
+        Model m /all/;
+        Solve m using MIP maximizing z;
+        """)
+        self.assertEqual(c2.solves[0].result.model_status, ModelStatus.INTEGER_INFEASIBLE)
+
+    def test_nlp_steep_starts_unbounded_saddle_and_infeasible(self) -> None:
+        # Opus B1: steep starts converge accurately
+        for start in (20, 50):
+            ctx = run_gams(f"""
+            Variables x, z;
+            x.l = {start};
+            Equation f; f.. z =e= exp(x) - x;
+            Model m /all/; Solve m using NLP minimizing z;
+            """)
+            self.assertEqual(ctx.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+            self.assertAlmostEqual(ctx.solves[0].result.objective_value, 1.0, places=3)
+
+        # Rosenbrock from (-100, 1000)
+        ctx_r = run_gams("""
+        Variables x, y, z;
+        x.l = -100; y.l = 1000;
+        Equation f; f.. z =e= sqr(1 - x) + 100*sqr(y - sqr(x));
+        Model m /all/; Solve m using NLP minimizing z;
+        """)
+        self.assertEqual(ctx_r.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(ctx_r.solves[0].result.objective_value, 0.0, places=3)
+
+        # Opus B2 / Astra #4: iterlim=1 on max 0.0001*x must NOT be LOCALLY_OPTIMAL
+        ctx_i = run_gams("""
+        Option iterlim = 1;
+        Variables x, z;
+        Equation f; f.. z =e= 0.0001*x;
+        Model m /all/; Solve m using NLP maximizing z;
+        """)
+        self.assertNotEqual(ctx_i.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertEqual(ctx_i.solves[0].result.solve_status, SolveStatus.ITERATION_INTERRUPT)
+
+        # max sqrt(x) unbounded
+        ctx_s = run_gams("""
+        Positive Variable x; Variable z;
+        Equation f; f.. z =e= sqrt(x);
+        Model m /all/; Solve m using NLP maximizing z;
+        """)
+        self.assertEqual(ctx_s.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+
+        # max x on [0, 1e11] is LOCALLY_OPTIMAL at 1e11 (NOT UNBOUNDED)
+        ctx_b = run_gams("""
+        Positive Variable x; x.up = 1e11; Variable z;
+        Equation f; f.. z =e= x;
+        Model m /all/; Solve m using NLP maximizing z;
+        """)
+        self.assertEqual(ctx_b.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(ctx_b.solves[0].result.objective_value, 1e11, delta=1e5)
+
+        # max x*y on [-1, 1]^2 escapes saddle at (0,0) -> 1.0
+        ctx_sad = run_gams("""
+        Variables x, y, z;
+        x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;
+        Equation f; f.. z =e= x*y;
+        Model m /all/; Solve m using NLP maximizing z;
+        """)
+        self.assertEqual(ctx_sad.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(ctx_sad.solves[0].result.objective_value, 1.0, places=3)
+
+        # Infeasible NLPs must not claim LOCALLY_OPTIMAL
+        for bad_src in (
+            "Variables x, z; Equations f, c; f.. z =e= x; c.. sqr(x) + 1e-5 =l= 0; Model m /all/; Solve m using NLP minimizing z;",
+            "Positive Variables x, y; Variable z; Equations f, c1, c2; f.. z =e= x+y; c1.. x+y =e= 1e8; c2.. x+y =e= 1e8 + 500; Model m /all/; Solve m using NLP minimizing z;",
+        ):
+            ctx_inf = run_gams(bad_src)
+            self.assertNotEqual(ctx_inf.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+
+        # Tiny-coeff nonlinear constraint 1e-5*x*y >= 5e-5 -> min x+y = 2*sqrt(5) ~ 4.4721
+        ctx_tiny = run_gams("""
+        Positive Variables x, y; Variable z;
+        Equations f, c;
+        f.. z =e= x + y;
+        c.. 1e-5*x*y =g= 5e-5;
+        Model m /all/; Solve m using NLP minimizing z;
+        """)
+        self.assertEqual(ctx_tiny.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(ctx_tiny.solves[0].result.objective_value, 2.0 * math.sqrt(5.0), places=2)
+
+
+class TestReAuditLanguageADAndExporters(unittest.TestCase):
+    def test_ad_division_underflow_and_2000_term_sum(self) -> None:
+        # x/y at x=y=1e-200 must not raise ZeroDivisionError
+        expr = NLBinOp("/", NLVar(0), NLVar(1))
+        val, grad = expr.eval_and_grad([1e-200, 1e-200])
+        self.assertAlmostEqual(val, 1.0, places=9)
+        self.assertAlmostEqual(grad[0], 1e200, delta=1e194)
+        self.assertAlmostEqual(grad[1], -1e200, delta=1e194)
+
+        # 2,000-term nonlinear sum instantiates & formats iteratively without RecursionError
+        ctx = run_gams("""
+        Set i / i1*i2000 /;
+        Variable x(i), z;
+        Equation f;
+        f.. z =e= sum(i, sqr(x(i) - 1));
+        Model m /all/;
+        Solve m using NLP minimizing z;
+        """, check_only=True)
+        self.assertEqual(ctx.solves[0].problem.num_vars, 2001)
+        s = ctx.solves[0].problem.equations[0].nl_node.to_gams_str([v.lp_name for v in ctx.solves[0].problem.variables])
+        self.assertIn("v1", s)
+
+    def test_opus_b3_b4_directives_model_exclusions_var_blocks_round_options(self) -> None:
+        # Unsupported directives rejected
+        for bad in ("$gdxin foo.gdx\n", "$load d\n", "$stop\n", "$abort\n", "$onecho > x\n"):
+            with self.assertRaises(LexError):
+                run_gams(bad)
+
+        # Model m / all - c2 / excludes c2
+        ctx_ex = run_gams("""
+        Positive Variable x; Variable z;
+        Equations obj, c1, c2;
+        obj.. z =e= x;
+        c1..  x =g= 3;
+        c2..  x =g= 5;
+        Model m / all - c2 /;
+        Solve m using LP minimizing z;
+        """)
+        self.assertAlmostEqual(ctx_ex.solves[0].result.objective_value, 3.0, places=6)
+
+        # Positive Variable x / up 10 / applies bound
+        ctx_vb = run_gams("""
+        Positive Variable x / up 10 /;
+        Variable z; Equation f;
+        f.. z =e= x;
+        Model m /all/; Solve m using LP maximizing z;
+        """)
+        self.assertAlmostEqual(ctx_vb.solves[0].result.objective_value, 10.0, places=6)
+
+        # GAMS half-away-from-zero round() and option clear=p
+        ctx_ro = run_gams("""
+        Scalar a, b, c / 5 /;
+        a = round(2.5);
+        b = round(0.5);
+        Option clear = c;
+        """)
+        self.assertAlmostEqual(ctx_ro.params["a"].get(()), 3.0)
+        self.assertAlmostEqual(ctx_ro.params["b"].get(()), 1.0)
+        self.assertAlmostEqual(ctx_ro.params["c"].get(()), 0.0)
+
+        with self.assertRaises(EvaluationError):
+            run_gams("Option bogus_option = 1;")
+
+        # Incomplete domain checks now caught
+        with self.assertRaises(EvaluationError):
+            run_gams("Set i /a,b/, j /c/; Positive Variable x; Equation cap(i); cap(j).. x =l= ord(j);")
+        with self.assertRaises(EvaluationError):
+            run_gams("Set i /a,b/; Set arc(i,i) /a.b/; Scalar s; s = sum(arc(bad,zz), 1);")
+        with self.assertRaises(EvaluationError):
+            run_gams("Set i /a,b/; Set arc(i,i) /a.b/; Scalar s; s = arc('typo','b');")
+
+    def test_mps_fixed_binary_no_duplicate_bv_and_adapter_statuses(self) -> None:
+        ctx = run_gams("""
+        Binary Variable x; x.fx = 0;
+        Variable z; Equation f; f.. z =e= 5*x;
+        Model m /all/; Solve m using MIP maximizing z;
+        """)
+        mps = export_mps(ctx.solves[0].problem)
+        self.assertIn("FX BND1", mps)
+        self.assertNotIn("BV BND1", mps)
+
+        # GLPK timeout does NOT claim proven UNBOUNDED or INFEASIBLE
+        prob = OptimizationProblem("t", ProblemType.LP, ObjSense.MAX, "z", 0, [VariableIR(0, "z", (), VarType.FREE)], [])
+        r_to = _parse_glpk_solution(prob, "s bas 1 1 f i 0\nj 1 b 10 0\n", 0.5, "glpk", timed_out=True)
+        self.assertEqual(r_to.solve_status, SolveStatus.RESOURCE_INTERRUPT)
+        self.assertNotEqual(r_to.model_status, ModelStatus.UNBOUNDED)
+
+        # SciPy MIP positive mip_gap returns INTEGER_SOLUTION, not OPTIMAL
+        prob_mip = OptimizationProblem("t", ProblemType.MIP, ObjSense.MAX, "z", 0, [VariableIR(0, "z", (), VarType.FREE)], [])
+        r_gap = _interpret_scipy_mip_result(
+            prob_mip,
+            SimpleNamespace(success=True, status=0, x=[106.0], fun=-106.0, mip_gap=0.264, message="gap"),
+            0.01,
+            "scipy",
+        )
+        self.assertEqual(r_gap.model_status, ModelStatus.INTEGER_SOLUTION)
+        self.assertFalse(r_gap.is_optimal)
+
+    def test_python_api_scoping_domain_ogdx_eps_and_path_traversal(self) -> None:
+        # Opus B6: unrelated binary in same Container does not block LP
+        c = Container()
+        b = Variable(c, "b", type="binary")
+        x = Variable(c, "x", type="positive")
+        x.set_upper((), 12)
+        z = Variable(c, "z", type="free")
+        e_other = Equation(c, "other")
+        e_other.define(b <= 1)
+        e_obj = Equation(c, "obj")
+        e_obj.define(z == x)
+        m = Model(c, "lp_only", equations=[e_obj], problem="LP", sense="MAX", objective=z)
+        res = m.solve()
+        self.assertEqual(res.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(res.objective_value, 12.0, places=6)
+
+        # API .fix() release and domain validation
+        s = Set(c, "s", records=["a", "b"])
+        v = Variable(c, "v", type="positive", domain=[s])
+        with self.assertRaises(EvaluationError):
+            _ = v["typo"]
+        x.fix((), 2)
+        x.set_upper((), 5)
+        self.assertAlmostEqual(x._effective_bounds(())[1], 5.0)
+
+        # OGDX preserves EPS and loads equations
+        ctx_eps = run_gams("Scalar a / eps /; Variable z; Equation f; f.. z =e= 1; Model m /all/; Solve m using LP minimizing z;")
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "eps.ogdx.json"
+            save_ogdx(ctx_eps, p)
+            ctx2 = run_gams("Scalar a / 0 /; Variable z; Equation f;")
+            load_ogdx(ctx2, p, symbols=["a", "f"])
+            self.assertIn((), ctx2.params["a"].eps_keys)
+            self.assertIn((), ctx2.eqs["f"].level)
+
+        # Path traversal blocked on library loader
+        with self.assertRaises(FileNotFoundError):
+            get_library_model_source("../../etc/passwd")
+
+        # Dependent conditional Studio export runs solve #1 first
+        src_dep = """
+        Scalar a / 3 /;
+        Variable z; Equation f;
+        f.. z =e= a;
+        Model m /all/;
+        Solve m using LP minimizing z;
+        if(z.l > 0, a = z.l + 1; Solve m using LP minimizing z;);
+        """
+        st, exp = handle_export_request({"source": src_dep, "format": "lp", "param_overrides": {"a": 5}})
+        self.assertEqual(st, 200)
+        self.assertIn("= 6.0", exp["content"])
+
+
+if __name__ == "__main__":
+    unittest.main()

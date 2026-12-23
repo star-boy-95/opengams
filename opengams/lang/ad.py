@@ -9,7 +9,7 @@ from typing import Optional, Union
 from opengams.errors import EvaluationError
 
 
-EPS_COEFF = 1e-15
+EPS_COEFF = 0.0
 
 
 @dataclass
@@ -26,8 +26,8 @@ class AffineExpr:
         return AffineExpr(self.const, dict(self.coeffs))
 
     def prune(self) -> AffineExpr:
-        self.coeffs = {k: v for k, v in self.coeffs.items() if abs(v) > EPS_COEFF}
-        if abs(self.const) <= EPS_COEFF:
+        self.coeffs = {k: v for k, v in self.coeffs.items() if v != 0.0}
+        if self.const == 0.0:
             self.const = 0.0
         return self
 
@@ -126,8 +126,47 @@ class NLNode:
         return out
 
     def to_gams_str(self, var_names: list[str]) -> str:
-        """Render this expression DAG as valid GAMS expression text using var_names."""
-        raise NotImplementedError
+        """Render this expression DAG iteratively as valid GAMS expression text using var_names."""
+        order: list[NLNode] = []
+        visited: set[int] = set()
+        stack: list[tuple[NLNode, bool]] = [(self, False)]
+        while stack:
+            node, expanded = stack.pop()
+            nid = id(node)
+            if expanded:
+                order.append(node)
+                continue
+            if nid in visited:
+                continue
+            visited.add(nid)
+            stack.append((node, True))
+            for child in reversed(node.children()):
+                if id(child) not in visited:
+                    stack.append((child, False))
+
+        rendered: dict[int, str] = {}
+        for node in order:
+            nid = id(node)
+            if isinstance(node, NLConst):
+                rendered[nid] = repr(node.value)
+            elif isinstance(node, NLVar):
+                rendered[nid] = var_names[node.col]
+            elif isinstance(node, NLUnaryOp):
+                inner = rendered[id(node.arg)]
+                if node.op in ("+", "-"):
+                    rendered[nid] = f"({node.op}{inner})"
+                else:
+                    rendered[nid] = f"{node.op}({inner})"
+            elif isinstance(node, NLBinOp):
+                lstr = rendered[id(node.left)]
+                rstr = rendered[id(node.right)]
+                if node.op in ("min", "max"):
+                    rendered[nid] = f"{node.op}({lstr}, {rstr})"
+                else:
+                    rendered[nid] = f"({lstr} {node.op} {rstr})"
+            else:
+                raise EvaluationError(f"Unsupported NLNode for to_gams_str: {type(node).__name__}")
+        return rendered[id(self)]
 
     def _forward(self, x: list[float], values: dict[int, float]) -> float:
         raise NotImplementedError
@@ -151,9 +190,6 @@ class NLConst(NLNode):
             raise EvaluationError(f"Non-finite constant ({val}) in algebraic expression")
         self.value = 0.0 if abs(val) <= EPS_COEFF else val
 
-    def to_gams_str(self, var_names: list[str]) -> str:
-        return repr(self.value)
-
     def _forward(self, x: list[float], values: dict[int, float]) -> float:
         return self.value
 
@@ -166,9 +202,6 @@ class NLVar(NLNode):
 
     def __init__(self, col: int) -> None:
         self.col = col
-
-    def to_gams_str(self, var_names: list[str]) -> str:
-        return var_names[self.col]
 
     def _forward(self, x: list[float], values: dict[int, float]) -> float:
         return x[self.col]
@@ -186,12 +219,6 @@ class NLUnaryOp(NLNode):
 
     def children(self) -> tuple[NLNode, ...]:
         return (self.arg,)
-
-    def to_gams_str(self, var_names: list[str]) -> str:
-        inner = self.arg.to_gams_str(var_names)
-        if self.op in ("+", "-"):
-            return f"({self.op}{inner})"
-        return f"{self.op}({inner})"
 
     def _forward(self, x: list[float], values: dict[int, float]) -> float:
         v = values[id(self.arg)]
@@ -309,13 +336,6 @@ class NLBinOp(NLNode):
     def children(self) -> tuple[NLNode, ...]:
         return (self.left, self.right)
 
-    def to_gams_str(self, var_names: list[str]) -> str:
-        lstr = self.left.to_gams_str(var_names)
-        rstr = self.right.to_gams_str(var_names)
-        if self.op in ("min", "max"):
-            return f"{self.op}({lstr}, {rstr})"
-        return f"({lstr} {self.op} {rstr})"
-
     def _forward(self, x: list[float], values: dict[int, float]) -> float:
         a = values[id(self.left)]
         b = values[id(self.right)]
@@ -327,7 +347,7 @@ class NLBinOp(NLNode):
         if op == "*":
             return a * b
         if op == "/":
-            if abs(b) <= 1e-300:
+            if b == 0.0:
                 raise EvaluationError("Division by zero in nonlinear expression")
             return a / b
         if op == "**":
@@ -369,10 +389,11 @@ class NLBinOp(NLNode):
             adjoints[lid] = adjoints.get(lid, 0.0) + adj * b
             adjoints[rid] = adjoints.get(rid, 0.0) + adj * a
         elif op == "/":
-            if abs(b) <= 1e-300:
+            if b == 0.0:
                 raise EvaluationError("Division by zero in derivative")
             adjoints[lid] = adjoints.get(lid, 0.0) + adj / b
-            adjoints[rid] = adjoints.get(rid, 0.0) - adj * a / (b * b)
+            # Compute -(adj * (a / b)) / b to avoid spurious b*b underflow when |b| ~ 1e-200
+            adjoints[rid] = adjoints.get(rid, 0.0) - (adj * (a / b)) / b
         elif op == "**":
             if isinstance(self.right, NLConst):
                 if abs(b) < 1e-15:
@@ -432,76 +453,95 @@ def extract_linear_var_from_nl(node: NLNode, target_col: int) -> Optional[tuple[
     return coef, rest
 
 
-def _decompose_linear_var(node: NLNode, target_col: int) -> Optional[tuple[float, NLNode]]:
-    """Return (coef, rest_node) where node == coef * x[target_col] + rest_node, or None if nonlinear in target_col."""
-    if isinstance(node, NLConst):
-        return (0.0, node)
-    if isinstance(node, NLVar):
-        if node.col == target_col:
-            return (1.0, NLConst(0.0))
-        return (0.0, node)
-    if isinstance(node, NLUnaryOp):
-        if node.op == "+":
-            return _decompose_linear_var(node.arg, target_col)
-        if node.op == "-":
-            sub = _decompose_linear_var(node.arg, target_col)
-            if sub is None:
-                return None
-            c, r = sub
-            return (-c, NLUnaryOp("-", r))
-        # Any nonlinear unary op is valid only if target_col does NOT appear inside it
-        if target_col in node.referenced_vars():
-            return None
-        return (0.0, node)
-    if isinstance(node, NLBinOp):
-        if node.op == "+":
-            l_res = _decompose_linear_var(node.left, target_col)
-            r_res = _decompose_linear_var(node.right, target_col)
-            if l_res is None or r_res is None:
-                return None
-            return (l_res[0] + r_res[0], NLBinOp("+", l_res[1], r_res[1]))
-        if node.op == "-":
-            l_res = _decompose_linear_var(node.left, target_col)
-            r_res = _decompose_linear_var(node.right, target_col)
-            if l_res is None or r_res is None:
-                return None
-            return (l_res[0] - r_res[0], NLBinOp("-", l_res[1], r_res[1]))
-        if node.op == "*":
-            l_has = target_col in node.left.referenced_vars()
-            r_has = target_col in node.right.referenced_vars()
-            if not l_has and not r_has:
-                return (0.0, node)
-            # Only linear if multiplied by a pure constant (not another variable!)
-            if l_has and not r_has and isinstance(node.right, NLConst):
-                l_res = _decompose_linear_var(node.left, target_col)
-                if l_res is None:
-                    return None
-                k = node.right.value
-                return (l_res[0] * k, NLBinOp("*", l_res[1], node.right))
-            if r_has and not l_has and isinstance(node.left, NLConst):
-                r_res = _decompose_linear_var(node.right, target_col)
-                if r_res is None:
-                    return None
-                k = node.left.value
-                return (r_res[0] * k, NLBinOp("*", node.left, r_res[1]))
-            return None
-        if node.op == "/":
-            l_has = target_col in node.left.referenced_vars()
-            r_has = target_col in node.right.referenced_vars()
-            if not l_has and not r_has:
-                return (0.0, node)
-            if l_has and not r_has and isinstance(node.right, NLConst) and abs(node.right.value) > EPS_COEFF:
-                l_res = _decompose_linear_var(node.left, target_col)
-                if l_res is None:
-                    return None
-                k = node.right.value
-                return (l_res[0] / k, NLBinOp("/", l_res[1], node.right))
-            return None
-        # **, min, max: only valid if target_col does not appear
-        if target_col in node.referenced_vars():
-            return None
-        return (0.0, node)
-    return None
+def _decompose_linear_var(root: NLNode, target_col: int) -> Optional[tuple[float, NLNode]]:
+    """Iteratively return (coef, rest_node) where root == coef * x[target_col] + rest_node, or None if nonlinear."""
+    order: list[NLNode] = []
+    visited: set[int] = set()
+    stack: list[tuple[NLNode, bool]] = [(root, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if expanded:
+            order.append(node)
+            continue
+        if nid in visited:
+            continue
+        visited.add(nid)
+        stack.append((node, True))
+        for child in reversed(node.children()):
+            if id(child) not in visited:
+                stack.append((child, False))
+
+    has_target: dict[int, bool] = {}
+    decomp: dict[int, Optional[tuple[float, NLNode]]] = {}
+
+    for node in order:
+        nid = id(node)
+        if isinstance(node, NLConst):
+            has_target[nid] = False
+            decomp[nid] = (0.0, node)
+        elif isinstance(node, NLVar):
+            if node.col == target_col:
+                has_target[nid] = True
+                decomp[nid] = (1.0, NLConst(0.0))
+            else:
+                has_target[nid] = False
+                decomp[nid] = (0.0, node)
+        elif isinstance(node, NLUnaryOp):
+            aid = id(node.arg)
+            ht = has_target[aid]
+            has_target[nid] = ht
+            if not ht:
+                decomp[nid] = (0.0, node)
+            elif node.op == "+":
+                decomp[nid] = decomp[aid]
+            elif node.op == "-":
+                sub = decomp[aid]
+                decomp[nid] = None if sub is None else (-sub[0], NLUnaryOp("-", sub[1]))
+            else:
+                decomp[nid] = None
+        elif isinstance(node, NLBinOp):
+            lid = id(node.left)
+            rid = id(node.right)
+            l_has = has_target[lid]
+            r_has = has_target[rid]
+            has_target[nid] = l_has or r_has
+            if not (l_has or r_has):
+                decomp[nid] = (0.0, node)
+            elif node.op == "+":
+                ld, rd = decomp[lid], decomp[rid]
+                if ld is None or rd is None:
+                    decomp[nid] = None
+                else:
+                    decomp[nid] = (ld[0] + rd[0], NLBinOp("+", ld[1], rd[1]))
+            elif node.op == "-":
+                ld, rd = decomp[lid], decomp[rid]
+                if ld is None or rd is None:
+                    decomp[nid] = None
+                else:
+                    decomp[nid] = (ld[0] - rd[0], NLBinOp("-", ld[1], rd[1]))
+            elif node.op == "*":
+                if l_has and not r_has and isinstance(node.right, NLConst):
+                    ld = decomp[lid]
+                    decomp[nid] = None if ld is None else (ld[0] * node.right.value, NLBinOp("*", ld[1], node.right))
+                elif r_has and not l_has and isinstance(node.left, NLConst):
+                    rd = decomp[rid]
+                    decomp[nid] = None if rd is None else (rd[0] * node.left.value, NLBinOp("*", node.left, rd[1]))
+                else:
+                    decomp[nid] = None
+            elif node.op == "/":
+                if l_has and not r_has and isinstance(node.right, NLConst) and node.right.value != 0.0:
+                    ld = decomp[lid]
+                    decomp[nid] = None if ld is None else (ld[0] / node.right.value, NLBinOp("/", ld[1], node.right))
+                else:
+                    decomp[nid] = None
+            else:
+                decomp[nid] = None
+        else:
+            has_target[nid] = False
+            decomp[nid] = None
+
+    return decomp[id(root)]
 
 
 SymExpr = Union[float, AffineExpr, NLNode]
@@ -649,10 +689,10 @@ def format_affine_equation(
         name = var_names[col]
         sign = "+" if c >= 0 else "-"
         ac = abs(c)
-        if abs(ac - 1.0) < 1e-12:
-            coef_str = ""
+        if full_precision:
+            coef_str = "" if ac == 1.0 else f"{repr(ac)}*"
         else:
-            coef_str = f"{repr(ac)}*" if full_precision else f"{ac:g}*"
+            coef_str = "" if abs(ac - 1.0) < 1e-12 else f"{ac:g}*"
         if idx == 0:
             prefix = "-" if c < 0 else ""
             parts.append(f"{prefix}{coef_str}{name}")

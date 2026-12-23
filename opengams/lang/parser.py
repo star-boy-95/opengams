@@ -522,13 +522,18 @@ class GAMSParser:
 
             name_tok = self.expect("IDENT")
             domain = self._parse_optional_domain()
-            desc = self._read_description_until_delim(stop_on_slash=False)
+            desc = self._read_description_until_delim(stop_on_slash=True)
+            initial_attrs: list[tuple[tuple[str, ...], str, float]] = []
+            if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
+                raw = self._extract_slash_block()
+                initial_attrs = _parse_var_data(raw, name_tok.line)
             items.append(
                 ast.VarDeclItem(
                     line=name_tok.line,
                     name=name_tok.value.lower(),
                     domain=domain,
                     description=desc,
+                    initial_attrs=initial_attrs,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -627,21 +632,17 @@ class GAMSParser:
             name_tok = self.expect("IDENT")
             desc = self._read_description_until_delim(stop_on_slash=True)
             eqs: list[str] = ["all"]
+            excluded_eqs: list[str] = []
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block()
-                eqs = [
-                    e.strip().lower()
-                    for e in re.split(r"[\s,]+", raw.strip())
-                    if e.strip()
-                ]
-                if not eqs:
-                    eqs = ["all"]
+                eqs, excluded_eqs = _parse_model_equations(raw, name_tok.line)
             items.append(
                 ast.ModelDeclItem(
                     line=name_tok.line,
                     name=name_tok.value.lower(),
                     description=desc,
                     equations=eqs,
+                    excluded_equations=excluded_eqs,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -656,6 +657,7 @@ class GAMSParser:
             name=first.name,
             description=first.description,
             equations=first.equations,
+            excluded_equations=first.excluded_equations,
             items=items,
         )
 
@@ -727,6 +729,7 @@ class GAMSParser:
     def parse_option_stmt(self) -> ast.OptionStmt:
         kw = self.advance()
         opts: dict[str, Any] = {}
+        items: list[tuple[str, str, Any]] = []
         while True:
             self.skip_newlines()
             if self.peek().kind == "PUNCT" and self.peek().value == ";":
@@ -736,7 +739,9 @@ class GAMSParser:
                 break
             key = self.expect("IDENT").value.lower()
             val: Any = True
+            kind = "flag"
             if self.match("OP", "="):
+                kind = "assign"
                 self.skip_newlines()
                 neg = False
                 if self.peek().kind == "OP" and self.peek().value == "-":
@@ -754,6 +759,7 @@ class GAMSParser:
                     raise ParseError(f"Invalid option value {t.value!r}", t.line, t.col)
             elif self.peek().kind == "PUNCT" and self.peek().value == ":":
                 # GAMS symbol display format specifier: option x:2; or option x:2:1:1;
+                kind = "format"
                 fmt_parts: list[int] = []
                 while self.peek().kind == "PUNCT" and self.peek().value == ":":
                     self.advance()
@@ -762,13 +768,14 @@ class GAMSParser:
                     fmt_parts.append(int(float(num_tok.value)))
                 val = fmt_parts[0] if len(fmt_parts) == 1 else tuple(fmt_parts)
             opts[key] = val
+            items.append((key, kind, val))
             self.skip_newlines()
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
                 self.advance()
                 continue
             self.consume_optional_semicolon()
             break
-        return ast.OptionStmt(line=kw.line, options=opts)
+        return ast.OptionStmt(line=kw.line, options=opts, items=items)
 
     def parse_loop_stmt(self) -> ast.LoopStmt:
         kw = self.advance()
@@ -1589,7 +1596,7 @@ def _parse_param_data(
         val = _parse_gams_number(val_token, line)
 
         for tup in tuples:
-            if len(tup) != dim:
+            if len(tup) < dim:
                 raise ParseError(
                     f"Parameter data entry {'.'.join(tup)!r} has dimension {len(tup)}, expected {dim}",
                     line,
@@ -1601,6 +1608,111 @@ def _parse_param_data(
                 eps_keys.discard(tup)
 
     return data, eps_keys
+
+
+VALID_VAR_DATA_ATTRS = {"lo", "up", "fx", "l", "m"}
+
+
+def _parse_var_data(
+    raw: str,
+    line: int,
+) -> list[tuple[tuple[str, ...], str, float]]:
+    """Parse contents inside `/ ... /` for a Variable declaration.
+
+    Supports scalar attributes (`up 10`, `lo 1, up 10, l 5, fx 3`) and indexed
+    attributes (`a.lo 1, a.up 5`, `'a'.up 10`, `(a,b).up 10`).
+    """
+    entries: list[tuple[tuple[str, ...], str, float]] = []
+    n = len(raw)
+    pos = 0
+    while pos < n:
+        while pos < n and raw[pos] in (" ", "\t", "\r", "\n", ","):
+            pos += 1
+        if pos >= n:
+            break
+
+        tuples, pos = _consume_label_expr(raw, pos, line)
+
+        while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
+            pos += 1
+        if pos < n and raw[pos] == "=":
+            pos += 1
+            while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
+                pos += 1
+
+        val_start = pos
+        while pos < n and raw[pos] not in (" ", "\t", "\r", "\n", ","):
+            pos += 1
+        val_token = raw[val_start:pos].strip()
+        if not val_token:
+            raise ParseError(
+                f"Malformed variable data entry: missing value after {'.'.join(tuples[0])!r}",
+                line,
+            )
+
+        val = _parse_gams_number(val_token, line)
+        for tup in tuples:
+            attr = tup[-1]
+            if attr not in VALID_VAR_DATA_ATTRS:
+                raise ParseError(
+                    f"Unknown variable attribute {attr!r} in variable data block (expected lo, up, fx, l, or m)",
+                    line,
+                )
+            entries.append((tup[:-1], attr, val))
+
+    return entries
+
+
+def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str]]:
+    """Parse contents inside `/ ... /` for a Model declaration.
+
+    Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), and
+    exclusions (`all - c2`, `all -c2 -c3`).
+    """
+    eqs: list[str] = []
+    excluded_eqs: list[str] = []
+    n = len(raw)
+    pos = 0
+    while pos < n:
+        while pos < n and raw[pos] in (" ", "\t", "\r", "\n", ","):
+            pos += 1
+        if pos >= n:
+            break
+
+        sign = "+"
+        if raw[pos] in ("+", "-"):
+            sign = raw[pos]
+            pos += 1
+            while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
+                pos += 1
+            if pos >= n:
+                raise ParseError(f"Expected equation name after {sign!r} in Model declaration", line)
+
+        if not (raw[pos].isalpha() or raw[pos] == "_"):
+            raise ParseError(f"Unexpected token {raw[pos]!r} in Model equation list", line)
+
+        start = pos
+        while pos < n and (raw[pos].isalnum() or raw[pos] == "_"):
+            pos += 1
+        ident = raw[start:pos].lower()
+
+        if sign == "-":
+            if ident == "all":
+                raise ParseError("Cannot exclude 'all' in Model declaration", line)
+            if ident not in excluded_eqs:
+                excluded_eqs.append(ident)
+        else:
+            if ident not in eqs:
+                eqs.append(ident)
+
+    if not eqs and not excluded_eqs:
+        eqs = ["all"]
+    elif not eqs and excluded_eqs:
+        raise ParseError(
+            "Model declaration excludes equations without specifying base equations (e.g. 'all - eq')",
+            line,
+        )
+    return eqs, excluded_eqs
 
 
 _TABLE_TOKEN_RE = re.compile(r"(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
@@ -1692,7 +1804,7 @@ def _parse_table_body(
 
             h_tup = col_headers[best_idx][0]
             full_key = row_tup + h_tup
-            if dim > 0 and len(full_key) != dim:
+            if dim > 0 and len(full_key) < dim:
                 raise ParseError(
                     f"Table entry {'.'.join(full_key)!r} has dimension {len(full_key)}, expected {dim}",
                     line,

@@ -176,6 +176,7 @@ class VarDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    initial_attrs: list[tuple[tuple[str, ...], str, float]] = field(default_factory=list)
 
 
 @dataclass
@@ -213,6 +214,7 @@ class ModelDeclItem(Node):
     name: str = ""
     description: str = ""
     equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
+    excluded_equations: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -220,6 +222,7 @@ class ModelDecl(Statement):
     name: str = ""
     description: str = ""
     equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
+    excluded_equations: list[str] = field(default_factory=list)
     items: list[ModelDeclItem] = field(default_factory=list)
 
 
@@ -248,6 +251,7 @@ class DisplayStmt(Statement):
 @dataclass
 class OptionStmt(Statement):
     options: dict[str, Any] = field(default_factory=dict)
+    items: list[tuple[str, str, Any]] = field(default_factory=list)
 
 
 @dataclass

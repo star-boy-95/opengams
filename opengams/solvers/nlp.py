@@ -71,8 +71,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         # Build initial point inside box bounds
         x = [0.0] * n
         for j, v in enumerate(problem.variables):
-            if math.isfinite(lo[j]) and math.isfinite(up[j]) and abs(up[j] - lo[j]) <= 1e-12:
-                x[j] = lo[j]
+            if math.isfinite(lo[j]) and math.isfinite(up[j]) and lo[j] >= up[j]:
+                x[j] = lo[j] if lo[j] == up[j] else 0.5 * (lo[j] + up[j])
                 free_mask[j] = False
                 continue
             xj = v.initial
@@ -99,6 +99,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 ineq_constraints.append((eq, 1.0))
             elif eq.sense == EqSense.GE:
                 ineq_constraints.append((eq, -1.0))
+
+        is_unconstrained = (not eq_constraints and not ineq_constraints)
 
         def eval_objective_raw(xv: list[float]) -> tuple[float, list[float]]:
             """Return (sense_sign * obj_val, gradient w.r.t. xv) without mutating xv."""
@@ -138,7 +140,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     r, rg = eq.eval_residual(xv)
                     if not math.isfinite(r) or any(not math.isfinite(g) for g in rg.values()):
                         return False
-            except EvaluationError:
+            except (EvaluationError, OverflowError, ValueError):
                 return False
             return True
 
@@ -155,31 +157,30 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 )
             x = repaired
 
-        # 4. Objective and constraint scaling for badly-scaled NLPs
+        # 4. Dynamic objective & constraint scaling.
+        # For unconstrained problems, keep obj_scale = 1.0 (L-BFGS scales its own steps natively;
+        # freezing a huge initial_grad_norm like exp(50) ~ 5e21 would cause premature termination!).
         init_obj_val, init_obj_grad = eval_objective_raw(x)
         init_grad_norm = math.sqrt(sum(g * g for g in init_obj_grad))
-        obj_scale = max(1.0, init_grad_norm)
+        obj_scale = 1.0 if is_unconstrained else max(1.0, min(1e6, init_grad_norm))
 
-        eq_scales: list[float] = []
-        for eq in eq_constraints:
-            r0, g0 = eq.eval_residual(x)
-            gnorm = math.sqrt(sum(v * v for v in g0.values()))
-            s = max(1.0, min(1e4, math.sqrt(abs(r0))), min(1e6, gnorm))
-            eq_scales.append(s)
+        # Probe point for detecting tiny-coefficient nonlinear constraints (e.g., 1e-5*x*y >= 5e-5 at (0,0))
+        x_probe_cand = _nudge_interior(x, lo, up, free_mask, step=1.0)
+        x_probe = x_probe_cand if _try_eval_all(x_probe_cand) else None
 
-        ineq_scales: list[float] = []
-        for eq, _ in ineq_constraints:
-            r0, g0 = eq.eval_residual(x)
-            gnorm = math.sqrt(sum(v * v for v in g0.values()))
-            s = max(1.0, min(1e4, math.sqrt(abs(r0))), min(1e6, gnorm))
-            ineq_scales.append(s)
+        eq_scales: list[float] = [
+            _estimate_constraint_scale(eq, x, x_probe) for eq in eq_constraints
+        ]
+        ineq_scales: list[float] = [
+            _estimate_constraint_scale(eq, x, x_probe) for eq, _ in ineq_constraints
+        ]
 
         # PHR Augmented Lagrangian parameters (in scaled objective & constraint space)
         lam_eq = [0.0] * len(eq_constraints)
         lam_in = [0.0] * len(ineq_constraints)
         rho = 10.0
         rho_max = 1e12
-        max_outer = 60
+        max_outer = 10 if is_unconstrained else 60
         total_inner_iters = 0
         prev_viol = float("inf")
 
@@ -240,6 +241,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         eval_failed = False
         infeas_escapes = 0
         saddle_escapes = 0
+        last_lbfgs_status = "max_iter"
+        last_pgrad_norm = float("inf")
 
         for outer in range(max_outer):
             if time.perf_counter() >= deadline:
@@ -250,8 +253,26 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 hit_iterlim = True
                 break
 
-            inner_tol = max(1e-10, 1e-4 / (3.0 ** min(outer, 20)))
-            inner_budget = min(300, rem_iters)
+            # Dynamically relax obj_scale downward on constrained problems as gradient shrinks
+            if not is_unconstrained and outer > 0:
+                try:
+                    _, cur_g = eval_objective_raw(x)
+                    cur_gnorm = math.sqrt(sum(g * g for g in cur_g))
+                    new_scale = max(1.0, min(1e6, cur_gnorm))
+                    if new_scale < obj_scale * 0.5:
+                        ratio = obj_scale / new_scale
+                        lam_eq = [max(-1e12, min(1e12, lv * ratio)) for lv in lam_eq]
+                        lam_in = [max(0.0, min(1e12, lv * ratio)) for lv in lam_in]
+                        obj_scale = new_scale
+                except (EvaluationError, OverflowError, ValueError):
+                    pass
+
+            if is_unconstrained:
+                inner_tol = 1e-8
+                inner_budget = min(2000, rem_iters)
+            else:
+                inner_tol = max(1e-10, 1e-4 / (3.0 ** min(outer, 20)))
+                inner_budget = min(300, rem_iters)
 
             x, inner_iters, pgrad_norm, lbfgs_status = _projected_lbfgs(
                 func=lambda xv: eval_aug_lag(xv, rho),
@@ -264,6 +285,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 deadline=deadline,
             )
             total_inner_iters += inner_iters
+            last_lbfgs_status = lbfgs_status
+            last_pgrad_norm = pgrad_norm
 
             if lbfgs_status == "eval_error":
                 eval_failed = True
@@ -273,17 +296,17 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 break
 
             try:
-                cur_obj_min, _ = eval_objective_raw(x)
+                cur_obj_min, cur_obj_grad = eval_objective_raw(x)
                 viol_raw, viol_scaled = compute_violations(x)
-            except EvaluationError:
+            except (EvaluationError, OverflowError, ValueError):
                 eval_failed = True
                 break
 
-            # Escape saddle/local-maximum stationary point at start (e.g., min -x^2 at x = 0)
+            # Escape saddle/local-maximum stationary point (e.g., max x*y at (0,0) or min -x^2 at 0)
             if (
-                inner_iters == 0
-                and pgrad_norm <= inner_tol
+                pgrad_norm <= max(inner_tol, 1e-6)
                 and viol_raw < 1e-6
+                and viol_scaled < 1e-6
                 and saddle_escapes < 2
             ):
                 escaped = _try_escape_saddle(x, lo, up, free_mask, lambda xv: eval_aug_lag(xv, rho))
@@ -292,18 +315,29 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     saddle_escapes += 1
                     continue
 
-            # Detect unboundedness / divergence while feasible
-            max_abs_x = max((abs(v) for j, v in enumerate(x) if free_mask[j]), default=0.0)
-            if viol_raw < 1e-3 and (
-                lbfgs_status == "unbounded"
-                or (cur_obj_min < -1e10 and (max_abs_x > 1e8 or pgrad_norm > 1e-3))
-                or (cur_obj_min - init_obj_val < -1e10 and max_abs_x > 1e8 and pgrad_norm > 1e-3)
-            ):
-                unbounded_detected = True
-                break
+            # Detect unboundedness ONLY when feasible AND at least one active coordinate has NO
+            # finite bound in its direction of motion (so max x on [0, 1e11] is NEVER unbounded!).
+            if viol_raw < 1e-3 and viol_scaled < 1e-3:
+                has_unbounded_blowup = False
+                for j in range(n):
+                    if not free_mask[j]:
+                        continue
+                    if (x[j] > 1e9 and not math.isfinite(up[j]) and cur_obj_grad[j] < 0.0) or (
+                        x[j] < -1e9 and not math.isfinite(lo[j]) and cur_obj_grad[j] > 0.0
+                    ):
+                        if (
+                            lbfgs_status == "unbounded"
+                            or cur_obj_min < -1e10
+                            or (cur_obj_min < init_obj_val - 1e3 and x[j] * cur_obj_grad[j] < -1.0)
+                        ):
+                            has_unbounded_blowup = True
+                            break
+                if lbfgs_status == "unbounded" or has_unbounded_blowup:
+                    unbounded_detected = True
+                    break
 
-            # Escape degenerate infeasible stationary point (e.g., x=y=0 on x*y >= 1e6 where grad(x*y) == 0)
-            if viol_raw > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
+            # Escape degenerate infeasible stationary point (e.g., x=y=0 on 1e-5*x*y >= 5e-5)
+            if max(viol_raw, viol_scaled) > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
                 infeas_escapes += 1
                 nudge_step = 10.0 ** (infeas_escapes - 1)
                 cand = _nudge_interior(x, lo, up, free_mask, step=nudge_step)
@@ -313,13 +347,24 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     prev_viol = float("inf")
                     continue
 
-            if viol_raw < 1e-6 and pgrad_norm < 1e-7:
+            if (
+                viol_raw < 1e-6
+                and viol_scaled < 1e-6
+                and pgrad_norm < 1e-7
+                and lbfgs_status == "converged"
+            ):
                 converged = True
                 break
 
             if total_inner_iters >= iterlim:
                 hit_iterlim = True
                 break
+
+            if is_unconstrained:
+                # Unconstrained already got up to 2000 iters; if stalled or max_iter, stop
+                if lbfgs_status == "stalled":
+                    break
+                continue
 
             # Update Lagrange multipliers in scaled space
             for idx, eq in enumerate(eq_constraints):
@@ -331,7 +376,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 g_s = (sgn * r_raw) / ineq_scales[idx]
                 lam_in[idx] = max(0.0, min(1e12, lam_in[idx] + rho * g_s))
 
-            if viol_raw > 1e-6 and viol_scaled > 0.25 * prev_viol:
+            if (viol_raw > 1e-6 or viol_scaled > 1e-6) and viol_scaled > 0.25 * prev_viol:
                 rho = min(rho_max, rho * 5.0)
             prev_viol = viol_scaled
 
@@ -357,7 +402,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     assert obj_rest_node is not None
                     r_val, _ = obj_rest_node.eval_and_grad(x)
                 x[obj_col] = -r_val / obj_eq_coef
-            except EvaluationError as exc:
+            except (EvaluationError, OverflowError, ValueError) as exc:
                 return SolveResult(
                     solver_name=self.name,
                     solve_status=SolveStatus.EVALUATION_ERROR,
@@ -393,14 +438,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         # Evaluate all original equations once (for levels, duals, reduced costs, and KKT check)
         eq_levels = [0.0] * m
         eq_grads: list[dict[int, float]] = [{} for _ in range(m)]
-        eq_residuals = [0.0] * m
         try:
             for eq in problem.equations:
                 r_val, g_dict = eq.eval_residual(x)
-                eq_residuals[eq.row] = r_val
                 eq_levels[eq.row] = r_val + eq.rhs
                 eq_grads[eq.row] = g_dict
-        except EvaluationError as exc:
+        except (EvaluationError, OverflowError, ValueError) as exc:
             return SolveResult(
                 solver_name=self.name,
                 solve_status=SolveStatus.EVALUATION_ERROR,
@@ -411,10 +454,6 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             )
 
         # Compute duals (GAMS convention: eq.m = d(obj*)/d(rhs))
-        # In AL: L_s = (sense_sign / obj_scale) * obj + sum lam_eq * (lhs-rhs)/c_s + sum lam_in * sgn*(lhs-rhs)/c_s
-        # Unscaled multipliers: lam_unscaled = (obj_scale / c_s) * lam_scaled
-        # Envelope theorem: d(sense_sign * obj*)/d(rhs) = -lam_eq_unscaled (eq), -sgn * lam_in_unscaled (ineq)
-        # => eq.m = d(obj*)/d(rhs) = -sense_sign * lam_eq_unscaled (eq), -sense_sign * sgn * lam_in_unscaled (ineq)
         duals = [0.0] * m
         if obj_eq_idx is not None:
             duals[obj_eq_idx] = 1.0 / obj_eq_coef
@@ -425,8 +464,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             lam_unscaled = (obj_scale / ineq_scales[idx]) * lam_in[idx]
             duals[eq.row] = -sense_sign * sgn * lam_unscaled
 
-        # Compute variable reduced costs from original Lagrangian gradient:
+        # Compute unscaled variable reduced costs from original Lagrangian gradient:
         # rc[j] = d(obj)/d(x_j) - sum_i duals[i] * d(eq_i)/d(x_j)
+        raw_reduced_costs = [0.0] * n
         reduced_costs = [0.0] * n
         for j in range(n):
             rc = 1.0 if j == obj_col else 0.0
@@ -434,23 +474,28 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 g_j = eq_grads[eq.row].get(j, 0.0)
                 if g_j != 0.0:
                     rc -= duals[eq.row] * g_j
-            if abs(rc) < 1e-8:
-                rc = 0.0
-            reduced_costs[j] = rc
+            raw_reduced_costs[j] = rc
+            reduced_costs[j] = 0.0 if abs(rc) < 1e-8 else rc
 
-        # Independent primal feasibility verification on ALL original equations & bounds
+        # Mandatory independent primal feasibility gate (tight 1e-6 with normalized residual checks)
         is_feas, max_feas_viol, feas_msg = verify_primal_feasibility(
-            problem, x, feas_tol=1e-4, check_integrality=False
+            problem, x, feas_tol=1e-6, check_integrality=False
         )
 
-        # Final KKT stationarity residual projected onto original box bounds [lo, up]
-        kkt_stat = 0.0
+        # Final KKT stationarity residual on UNSCALED original Lagrangian gradient projected onto [lo, up].
+        # NEVER divide by initial_grad_norm or frozen obj_scale!
+        kkt_inf = 0.0
         for j in range(n):
-            if math.isfinite(lo[j]) and math.isfinite(up[j]) and abs(up[j] - lo[j]) <= 1e-12:
+            if math.isfinite(lo[j]) and math.isfinite(up[j]) and lo[j] >= up[j]:
                 continue
-            grad_l = sense_sign * reduced_costs[j]
-            at_lo = math.isfinite(lo[j]) and x[j] <= lo[j] + 1e-5
-            at_up = math.isfinite(up[j]) and x[j] >= up[j] - 1e-5
+            grad_l = sense_sign * raw_reduced_costs[j]
+            bnd_tol = (
+                min(1e-5, 0.25 * (up[j] - lo[j]))
+                if (math.isfinite(lo[j]) and math.isfinite(up[j]))
+                else 1e-5
+            )
+            at_lo = math.isfinite(lo[j]) and x[j] <= lo[j] + bnd_tol
+            at_up = math.isfinite(up[j]) and x[j] >= up[j] - bnd_tol
             if at_lo and not at_up:
                 viol_j = max(0.0, -grad_l)
             elif at_up and not at_lo:
@@ -459,30 +504,34 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 viol_j = abs(grad_l)
             else:
                 viol_j = 0.0
-            if viol_j > kkt_stat:
-                kkt_stat = viol_j
+            if viol_j > kkt_inf:
+                kkt_inf = viol_j
 
-        kkt_scale = max(1.0, obj_scale, max((abs(d) for d in duals), default=0.0))
-        kkt_rel = kkt_stat / kkt_scale
-        kkt_ok = (converged and kkt_rel < 1e-2) or (kkt_rel < 1e-3)
+        kkt_tol = 1e-5 if abs(obj_val) <= 1.0 else 1e-4 * abs(obj_val)
+        kkt_ok = kkt_inf <= kkt_tol
+        inner_converged = (
+            converged
+            or last_lbfgs_status == "converged"
+            or (last_lbfgs_status == "stalled" and last_pgrad_norm <= 1e-5 and kkt_ok)
+        )
 
         elapsed = time.perf_counter() - t0
         if hit_reslim:
             sstat = SolveStatus.RESOURCE_INTERRUPT
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_feas else ModelStatus.INTERMEDIATE_INFEASIBLE
-            msg = f"Time limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_rel:.2e})"
-        elif hit_iterlim and not (is_feas and kkt_ok):
+            msg = f"Time limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_inf:.2e})"
+        elif hit_iterlim:
             sstat = SolveStatus.ITERATION_INTERRUPT
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_feas else ModelStatus.INTERMEDIATE_INFEASIBLE
-            msg = f"Iteration limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_rel:.2e})"
-        elif is_feas and kkt_ok:
+            msg = f"Iteration limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_inf:.2e})"
+        elif is_feas and kkt_ok and inner_converged:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.LOCALLY_OPTIMAL
-            msg = f"Locally optimal NLP solution found (max violation={max_feas_viol:.2e}, kkt={kkt_rel:.2e})"
+            msg = f"Locally optimal NLP solution found (max violation={max_feas_viol:.2e}, kkt={kkt_inf:.2e})"
         elif is_feas:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
-            msg = f"Feasible NLP point found but KKT optimality not reached (kkt={kkt_rel:.2e})"
+            msg = f"Feasible NLP point found but KKT optimality not reached (kkt={kkt_inf:.2e}, inner={last_lbfgs_status})"
         else:
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.LOCALLY_INFEASIBLE
@@ -501,6 +550,29 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             solve_time=elapsed,
             message=msg,
         )
+
+
+def _estimate_constraint_scale(
+    eq: EquationIR,
+    x: list[float],
+    x_probe: Optional[list[float]],
+) -> float:
+    """Estimate characteristic constraint scale so both tiny (1e-5*x*y>=5e-5) and huge rows scale to O(1)."""
+    r0, g0 = eq.eval_residual(x)
+    if eq.is_linear and eq.linear_coeffs:
+        gnorm = max((abs(c) for c in eq.linear_coeffs.values()), default=0.0)
+    else:
+        gnorm = max((abs(v) for v in g0.values()), default=0.0)
+        if gnorm < 1e-12 and x_probe is not None:
+            try:
+                _, gp = eq.eval_residual(x_probe)
+                gnorm = max((abs(v) for v in gp.values()), default=0.0)
+            except (EvaluationError, OverflowError, ValueError):
+                pass
+    ref = max(gnorm, abs(eq.rhs))
+    if 0.0 < ref < 1.0:
+        return max(1e-12, ref)
+    return max(1.0, min(1e4, math.sqrt(abs(r0))), min(1e6, gnorm))
 
 
 def _find_eliminable_obj_eq(
@@ -602,28 +674,93 @@ def _try_escape_saddle(
     free_mask: list[bool],
     func: Callable[[list[float]], tuple[float, list[float]]],
 ) -> Optional[list[float]]:
-    """Test tiny coordinate perturbations from a 0-iteration stationary point to escape local maxima/saddles."""
+    """Probe axis, pairwise-diagonal, and full-diagonal perturbations to escape saddles/local maxima."""
     try:
         f0, _ = func(x)
-    except EvaluationError:
+    except (EvaluationError, OverflowError, ValueError):
         return None
-    eps = 1e-4
-    for j in range(len(x)):
-        if not free_mask[j]:
+    if not math.isfinite(f0):
+        return None
+
+    free_cols = [j for j in range(len(x)) if free_mask[j]]
+    if not free_cols:
+        return None
+
+    best_cand: Optional[list[float]] = None
+    best_f = f0 - 1e-12 * max(1.0, abs(f0))
+
+    def _test(cand: list[float]) -> None:
+        nonlocal best_cand, best_f
+        try:
+            fc, _ = func(cand)
+        except (EvaluationError, OverflowError, ValueError):
+            return
+        if math.isfinite(fc) and fc < best_f:
+            best_f = fc
+            best_cand = cand
+
+    def _step_for(j: int, eps: float) -> float:
+        if math.isfinite(lo[j]) and math.isfinite(up[j]):
+            return min(eps, 0.25 * (up[j] - lo[j]))
+        return eps
+
+    eps = 1e-3
+
+    # 1. Axis perturbations +-e_j
+    for j in free_cols:
+        ej = _step_for(j, eps)
+        if ej <= 0.0:
             continue
-        for sign in (1.0, -1.0):
+        for sgn in (1.0, -1.0):
+            nj = x[j] + sgn * ej
+            if lo[j] <= nj <= up[j]:
+                cand = list(x)
+                cand[j] = nj
+                _test(cand)
+
+    # 2. Pairwise diagonal perturbations (+-e_i +- e_j) — escapes off-diagonal saddles like max x*y
+    diag_cols = free_cols[:24]
+    for idx_a in range(len(diag_cols)):
+        ia = diag_cols[idx_a]
+        ea = _step_for(ia, eps)
+        if ea <= 0.0:
+            continue
+        for idx_b in range(idx_a + 1, len(diag_cols)):
+            ib = diag_cols[idx_b]
+            eb = _step_for(ib, eps)
+            if eb <= 0.0:
+                continue
+            for sa in (1.0, -1.0):
+                na = x[ia] + sa * ea
+                if not (lo[ia] <= na <= up[ia]):
+                    continue
+                for sb in (1.0, -1.0):
+                    nb = x[ib] + sb * eb
+                    if not (lo[ib] <= nb <= up[ib]):
+                        continue
+                    cand = list(x)
+                    cand[ia] = na
+                    cand[ib] = nb
+                    _test(cand)
+
+    # 3. Full diagonal perturbations (+1,+1,...), (-1,-1,...), alternating
+    if len(free_cols) >= 2:
+        for pattern in (1, -1, 0):
             cand = list(x)
-            nj = x[j] + sign * eps
-            if nj < lo[j] or nj > up[j]:
-                continue
-            cand[j] = nj
-            try:
-                fc, _ = func(cand)
-            except EvaluationError:
-                continue
-            if math.isfinite(fc) and fc < f0 - 1e-12 * max(1.0, abs(f0)):
-                return cand
-    return None
+            moved = False
+            for k, j in enumerate(free_cols):
+                ej = _step_for(j, eps)
+                if ej <= 0.0:
+                    continue
+                sgn = (1.0 if (k % 2 == 0) else -1.0) if pattern == 0 else float(pattern)
+                nj = x[j] + sgn * ej
+                if lo[j] <= nj <= up[j]:
+                    cand[j] = nj
+                    moved = True
+            if moved:
+                _test(cand)
+
+    return best_cand
 
 
 def _project(x: list[float], lo: list[float], up: list[float], free_mask: list[bool]) -> list[float]:
@@ -670,16 +807,17 @@ def _projected_lbfgs(
     memory: int = 10,
     deadline: Optional[float] = None,
 ) -> tuple[list[float], int, float, str]:
-    """Projected L-BFGS with Armijo backtracking, domain-error safety, and Wolfe step expansion."""
+    """Projected L-BFGS with Armijo backtracking, domain-error safety, and bounded/unbounded step expansion."""
     n = len(x0)
     x = _project(x0, lo, up, free_mask)
     try:
         f, g = func(x)
-    except EvaluationError:
+    except (EvaluationError, OverflowError, ValueError):
         return x, 0, float("inf"), "eval_error"
     if not math.isfinite(f) or any(not math.isfinite(gv) for gv in g):
         return x, 0, float("inf"), "eval_error"
 
+    f0 = f
     s_hist: list[list[float]] = []
     y_hist: list[list[float]] = []
     rho_hist: list[float] = []
@@ -746,7 +884,7 @@ def _projected_lbfgs(
             y_hist.clear()
             rho_hist.clear()
 
-        # Projected Armijo backtracking line search with EvaluationError handling
+        # Projected Armijo backtracking line search with EvaluationError/OverflowError handling
         step = 1.0
         accepted = False
         x_new = x
@@ -756,7 +894,7 @@ def _projected_lbfgs(
             cand = _project([x[j] + step * d[j] for j in range(n)], lo, up, free_mask)
             try:
                 fc, gc = func(cand)
-            except EvaluationError:
+            except (EvaluationError, OverflowError, ValueError):
                 step *= 0.3
                 continue
             if not math.isfinite(fc) or any(not math.isfinite(gv) for gv in gc):
@@ -770,10 +908,13 @@ def _projected_lbfgs(
             step *= 0.5
 
         if not accepted:
-            break
+            return x, iters, pnorm, "stalled"
 
-        # Wolfe-style step expansion when curvature along step is flat/negative (accelerates
-        # large-scale travel and quickly reveals unbounded linear/concave directions)
+        # Wolfe-style step expansion when curvature along step is flat/negative:
+        # - If ALL moving coordinates have finite bounds along d, jump cleanly toward step_max
+        #   so large bounded boxes (e.g. max x on [0, 1e11]) reach the boundary in 1-2 steps!
+        # - Only declare "unbounded" when at least one moving coordinate has NO finite bound
+        #   in the direction of motion!
         if step == 1.0:
             g0_d = sum(g[j] * d[j] for j in range(n))
             g1_d = sum(g_new[j] * d[j] for j in range(n))
@@ -782,33 +923,92 @@ def _projected_lbfgs(
                 for j in range(n)
             )
             if not hit_box and g0_d < -1e-12 and g1_d < 0.9 * g0_d:
-                exp_step = 4.0
-                for _ in range(18):
-                    cand_raw = [x[j] + exp_step * d[j] for j in range(n)]
+                unbounded_coords: list[int] = []
+                step_max_bnd = 0.0
+                for j in range(n):
+                    if not free_mask[j]:
+                        continue
+                    if d[j] > 1e-15:
+                        if math.isfinite(up[j]):
+                            step_max_bnd = max(step_max_bnd, (up[j] - x[j]) / d[j])
+                        else:
+                            unbounded_coords.append(j)
+                    elif d[j] < -1e-15:
+                        if math.isfinite(lo[j]):
+                            step_max_bnd = max(step_max_bnd, (lo[j] - x[j]) / d[j])
+                        else:
+                            unbounded_coords.append(j)
+
+                if not unbounded_coords and step_max_bnd > 1.0:
+                    # All moving directions are bounded: try exact boundary step first, then geometric steps
+                    trial_steps = [step_max_bnd]
+                    es = 4.0
+                    for _ in range(18):
+                        if es >= step_max_bnd:
+                            break
+                        trial_steps.append(es)
+                        es *= 4.0
+                    # Try geometric expansion or direct boundary jump
+                    # Check direct boundary jump first for fast linear/concave box convergence
+                    jumped = False
+                    cand_raw = [x[j] + step_max_bnd * d[j] for j in range(n)]
                     cand = _project(cand_raw, lo, up, free_mask)
                     try:
                         fc, gc = func(cand)
-                    except EvaluationError:
-                        break
-                    if not math.isfinite(fc) or any(not math.isfinite(gv) for gv in gc):
-                        break
-                    dir_deriv = sum(g[j] * (cand[j] - x[j]) for j in range(n))
-                    if fc < f_new and fc <= f + 1e-4 * dir_deriv:
-                        x_new, f_new, g_new = cand, fc, gc
-                        max_x_c = max((abs(v) for j, v in enumerate(x_new) if free_mask[j]), default=0.0)
-                        if f_new < -1e11 and max_x_c > 1e8:
-                            pnorm = _projected_grad_norm(x_new, g_new, lo, up, free_mask)
-                            return x_new, iters, pnorm, "unbounded"
-                        hit_box_c = any(
-                            free_mask[j] and abs(cand_raw[j] - cand[j]) > 1e-12
-                            for j in range(n)
-                        )
-                        gc_d = sum(gc[j] * d[j] for j in range(n))
-                        if hit_box_c or gc_d >= 0.9 * g0_d:
+                        if math.isfinite(fc) and all(math.isfinite(gv) for gv in gc):
+                            dir_deriv = sum(g[j] * (cand[j] - x[j]) for j in range(n))
+                            if fc < f_new and fc <= f + 1e-4 * dir_deriv:
+                                x_new, f_new, g_new = cand, fc, gc
+                                jumped = True
+                    except (EvaluationError, OverflowError, ValueError):
+                        pass
+                    if not jumped:
+                        for es in trial_steps[1:]:
+                            cand_raw = [x[j] + es * d[j] for j in range(n)]
+                            cand = _project(cand_raw, lo, up, free_mask)
+                            try:
+                                fc, gc = func(cand)
+                            except (EvaluationError, OverflowError, ValueError):
+                                break
+                            if not math.isfinite(fc) or any(not math.isfinite(gv) for gv in gc):
+                                break
+                            dir_deriv = sum(g[j] * (cand[j] - x[j]) for j in range(n))
+                            if fc < f_new and fc <= f + 1e-4 * dir_deriv:
+                                x_new, f_new, g_new = cand, fc, gc
+                                gc_d = sum(gc[j] * d[j] for j in range(n))
+                                if gc_d >= 0.9 * g0_d:
+                                    break
+                            else:
+                                break
+                elif unbounded_coords:
+                    max_exp = 24 if iters >= 3 else 10
+                    exp_step = 4.0
+                    for _ in range(max_exp):
+                        cand_raw = [x[j] + exp_step * d[j] for j in range(n)]
+                        cand = _project(cand_raw, lo, up, free_mask)
+                        try:
+                            fc, gc = func(cand)
+                        except (EvaluationError, OverflowError, ValueError):
                             break
-                        exp_step *= 4.0
-                    else:
-                        break
+                        if not math.isfinite(fc) or any(not math.isfinite(gv) for gv in gc):
+                            break
+                        dir_deriv = sum(g[j] * (cand[j] - x[j]) for j in range(n))
+                        if fc < f_new and fc <= f + 1e-4 * dir_deriv:
+                            x_new, f_new, g_new = cand, fc, gc
+                            if iters >= 3:
+                                max_unb_x = max(abs(x_new[j]) for j in unbounded_coords)
+                                unb_xg = sum(x_new[j] * g_new[j] for j in unbounded_coords)
+                                if (f_new < -1e11 and max_unb_x > 1e8) or (
+                                    max_unb_x > 1e11 and f_new < -1e2 and f_new < f0 - 1e2 and unb_xg < -1.0
+                                ):
+                                    pnorm = _projected_grad_norm(x_new, g_new, lo, up, free_mask)
+                                    return x_new, iters, pnorm, "unbounded"
+                            gc_d = sum(gc[j] * d[j] for j in range(n))
+                            if gc_d >= 0.9 * g0_d:
+                                break
+                            exp_step *= 4.0
+                        else:
+                            break
 
         s_vec = [x_new[j] - x[j] for j in range(n)]
         y_vec = [g_new[j] - g[j] for j in range(n)]
@@ -825,7 +1025,21 @@ def _projected_lbfgs(
         step_norm = max((abs(v) for v in s_vec), default=0.0)
         x, f, g = x_new, f_new, g_new
         pnorm = _projected_grad_norm(x, g, lo, up, free_mask)
-        if pnorm <= tol or step_norm <= 1e-12:
+
+        # Detect sublinear unbounded divergence (e.g., max sqrt(x) where g -> 0 but x*g -> -inf)
+        if iters >= 5 and f < -1e3 and f < f0 - 1e3:
+            for j in range(n):
+                if not free_mask[j]:
+                    continue
+                if (
+                    (x[j] > 1e12 and not math.isfinite(up[j]) and g[j] < 0.0)
+                    or (x[j] < -1e12 and not math.isfinite(lo[j]) and g[j] > 0.0)
+                ) and x[j] * g[j] < -1.0:
+                    return x, iters, pnorm, "unbounded"
+
+        if pnorm <= tol:
             return x, iters, pnorm, "converged"
+        if step_norm <= 1e-12:
+            return x, iters, pnorm, "stalled"
 
     return x, iters, pnorm, "max_iter"

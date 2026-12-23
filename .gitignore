@@ -10,3 +10,4 @@ venv/
 *.lst
 *.ogdx.json
 .DS_Store
+.serena/

@@ -97,7 +97,7 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
             else:
                 sign = "+" if c >= 0.0 else "-"
                 terms.append(f"{sign} {_fmt_float(abs(c))} {vname}")
-        lhs = " ".join(terms) if terms else "0"
+        lhs = " ".join(terms) if terms else f"0 {obj_var.lp_name}"
         rel = {"=e=": "=", "=l=": "<=", "=g=": ">="}[eq.sense.value]
         lines.append(f" {eq.lp_name}: {lhs} {rel} {_fmt_float(eq.rhs)}")
 
@@ -116,7 +116,7 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
         if not math.isfinite(lo) and not math.isfinite(up):
             lines.append(f" {name} free")
         elif math.isfinite(lo) and math.isfinite(up):
-            if abs(lo - up) <= 1e-12:
+            if lo == up:
                 lines.append(f" {name} = {_fmt_float(lo)}")
             else:
                 lines.append(f" {_fmt_float(lo)} <= {name} <= {_fmt_float(up)}")
@@ -194,16 +194,21 @@ def export_mps(problem: OptimizationProblem) -> str:
     for v in problem.variables:
         lo, up = v.lower, v.upper
         name = v.lp_name
-        is_fixed = math.isfinite(lo) and math.isfinite(up) and abs(lo - up) <= 1e-12
+        is_fixed = math.isfinite(lo) and math.isfinite(up) and lo == up
         if include_integrality and v.var_type == VarType.BINARY:
-            lines.append(f" BV BND1         {name}")
             if is_fixed:
                 lines.append(f" FX BND1         {name:<12} {_fmt_float(lo)}")
+            elif lo == 0.0 and up == 1.0:
+                lines.append(f" BV BND1         {name}")
             else:
-                if math.isfinite(lo) and lo > 0.0:
+                if math.isfinite(lo):
                     lines.append(f" LO BND1         {name:<12} {_fmt_float(lo)}")
-                if math.isfinite(up) and up < 1.0:
+                else:
+                    lines.append(f" MI BND1         {name}")
+                if math.isfinite(up):
                     lines.append(f" UP BND1         {name:<12} {_fmt_float(up)}")
+                else:
+                    lines.append(f" PL BND1         {name}")
         elif not math.isfinite(lo) and not math.isfinite(up):
             lines.append(f" FR BND1         {name}")
         elif is_fixed:
@@ -221,6 +226,85 @@ def export_mps(problem: OptimizationProblem) -> str:
 
     lines.append("ENDATA")
     return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# Pre-solve Discrete Bound Tightening, Row Equilibration, & Gap Helpers
+# ---------------------------------------------------------------------------
+
+
+def _tighten_discrete_bounds(
+    problem: OptimizationProblem,
+) -> tuple[list[tuple[float, float]], Optional[ModelStatus]]:
+    """Intersect binary domains with [0, 1], tighten MIP discrete bounds, and detect bound infeasibility."""
+    is_mip = problem.problem_type == ProblemType.MIP
+    infeas_status = (
+        ModelStatus.INTEGER_INFEASIBLE
+        if (is_mip and problem.has_discrete_vars)
+        else ModelStatus.INFEASIBLE
+    )
+    tightened: list[tuple[float, float]] = []
+    for v in problem.variables:
+        lo = float(v.lower)
+        up = float(v.upper)
+        if v.var_type == VarType.BINARY:
+            lo = max(0.0, lo)
+            up = min(1.0, up)
+        if is_mip and v.var_type in (VarType.BINARY, VarType.INTEGER):
+            if math.isfinite(lo):
+                lo = float(math.ceil(lo - 1e-9))
+            if math.isfinite(up):
+                up = float(math.floor(up + 1e-9))
+        if lo > up + 1e-9:
+            return tightened, infeas_status
+        if lo > up:
+            mid = 0.5 * (lo + up)
+            lo = mid
+            up = mid
+        tightened.append((lo, up))
+    return tightened, None
+
+
+def _compute_row_scales(problem: OptimizationProblem) -> list[float]:
+    """Compute per-row equilibration scale = max_j |a_ij| (or 1.0 for empty/free rows)."""
+    scales: list[float] = []
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE or not eq.linear_coeffs:
+            scales.append(1.0)
+        else:
+            max_abs = max(abs(float(c)) for c in eq.linear_coeffs.values())
+            scales.append(max_abs if max_abs > 0.0 else 1.0)
+    return scales
+
+
+def _extract_mip_gap(
+    obj: Any,
+    dual_attr: str = "mip_dual_bound",
+    obj_attr: str = "fun",
+) -> Optional[float]:
+    """Extract relative MIP gap from solver result/info, falling back to dual bound vs objective."""
+    raw_gap = getattr(obj, "mip_gap", None)
+    if raw_gap is not None:
+        try:
+            g = float(raw_gap)
+            if math.isfinite(g):
+                return max(0.0, g)
+        except (TypeError, ValueError):
+            pass
+    dual_b = getattr(obj, dual_attr, None)
+    primal_obj = getattr(obj, obj_attr, None)
+    if dual_b is not None and primal_obj is not None:
+        try:
+            db = float(dual_b)
+            po = float(primal_obj)
+            if math.isfinite(db) and math.isfinite(po):
+                diff = abs(po - db)
+                if diff <= 1e-12:
+                    return 0.0
+                return diff / max(1e-10, abs(po))
+        except (TypeError, ValueError):
+            pass
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +327,16 @@ class HiGHSSolver(SolverBackend):
         import highspy  # type: ignore
 
         t0 = time.perf_counter()
+        tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
+        if infeas_status is not None:
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=SolveStatus.NORMAL_COMPLETION,
+                model_status=infeas_status,
+                solve_time=time.perf_counter() - t0,
+                message="Infeasible variable bounds or discrete domain",
+            )
+
         h = highspy.Highs()
         h.silent()
 
@@ -256,6 +350,12 @@ class HiGHSSolver(SolverBackend):
         if "iterlim" in opts and opts["iterlim"] is not None:
             h.setOptionValue("simplex_iteration_limit", int(opts["iterlim"]))
 
+        k_error = getattr(getattr(highspy, "HighsStatus", None), "kError", None)
+
+        def _check_status(st: Any, op_name: str) -> None:
+            if k_error is not None and st == k_error:
+                raise SolverError(f"HiGHS {op_name} returned error status: {st}")
+
         inf = highspy.kHighsInf
         h.changeObjectiveSense(
             highspy.ObjSense.kMinimize
@@ -263,32 +363,41 @@ class HiGHSSolver(SolverBackend):
             else highspy.ObjSense.kMaximize
         )
 
-        # Build directly in exact IR column order 0..n-1
+        # Build directly in exact IR column order 0..n-1 with tightened bounds
         is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
-        for v in problem.variables:
-            lo = float(v.lower) if math.isfinite(v.lower) else -inf
-            up = float(v.upper) if math.isfinite(v.upper) else inf
-            h.addVar(lo, up)
-        h.changeColCost(problem.objective_col, 1.0)
+        for v, (tlo, tup) in zip(problem.variables, tight_bounds):
+            lo = tlo if math.isfinite(tlo) else -inf
+            up = tup if math.isfinite(tup) else inf
+            _check_status(h.addVar(lo, up), f"addVar({v.full_name})")
+        _check_status(h.changeColCost(problem.objective_col, 1.0), "changeColCost")
 
         if is_mip:
             for v in problem.variables:
                 if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                    h.changeColIntegrality(v.col, highspy.HighsVarType.kInteger)
+                    _check_status(
+                        h.changeColIntegrality(v.col, highspy.HighsVarType.kInteger),
+                        f"changeColIntegrality({v.full_name})",
+                    )
 
-        # Build directly in exact IR row order 0..m-1 (including =n= rows as free rows)
+        # Build directly in exact IR row order 0..m-1 with row equilibration
+        row_scales = _compute_row_scales(problem)
         for eq in problem.equations:
+            scale = row_scales[eq.row]
             if eq.sense == EqSense.EQ:
-                rlo, rup = float(eq.rhs), float(eq.rhs)
+                rhs_s = float(eq.rhs) / scale
+                rlo, rup = rhs_s, rhs_s
             elif eq.sense == EqSense.LE:
-                rlo, rup = -inf, float(eq.rhs)
+                rlo, rup = -inf, float(eq.rhs) / scale
             elif eq.sense == EqSense.GE:
-                rlo, rup = float(eq.rhs), inf
+                rlo, rup = float(eq.rhs) / scale, inf
             else:
                 rlo, rup = -inf, inf
             cols = [int(c) for c, val in eq.linear_coeffs.items() if float(val) != 0.0]
-            vals = [float(eq.linear_coeffs[c]) for c in cols]
-            h.addRow(rlo, rup, len(cols), cols, vals)
+            vals = [float(eq.linear_coeffs[c]) / scale for c in cols]
+            _check_status(
+                h.addRow(rlo, rup, len(cols), cols, vals),
+                f"addRow({eq.full_name})",
+            )
 
         h.run()
         status = h.getModelStatus()
@@ -303,6 +412,7 @@ class HiGHSSolver(SolverBackend):
             info=info,
             elapsed=time.perf_counter() - t0,
             solver_name=self.name,
+            row_scales=row_scales,
         )
 
 
@@ -314,6 +424,7 @@ def _interpret_highs_result(
     info: Any,
     elapsed: float,
     solver_name: str,
+    row_scales: Optional[list[float]] = None,
 ) -> SolveResult:
     """Translate HiGHS status, primal, dual, and reduced cost vectors to SolveResult."""
     is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
@@ -329,6 +440,12 @@ def _interpret_highs_result(
     col_duals = list(getattr(sol, "col_dual", ()))
     row_duals = list(getattr(sol, "row_dual", ()))
 
+    mip_gap = (
+        _extract_mip_gap(info, dual_attr="mip_dual_bound", obj_attr="objective_function_value")
+        if is_mip
+        else None
+    )
+
     sol_status_enum = getattr(highspy_mod, "SolutionStatus", None)
     if sol_status_enum is not None and hasattr(info, "primal_solution_status"):
         has_primal = (
@@ -340,11 +457,16 @@ def _interpret_highs_result(
 
     solve_status = SolveStatus.NORMAL_COMPLETION
     if status == k_opt:
-        mstat = ModelStatus.OPTIMAL
+        if is_mip and mip_gap is not None and mip_gap > 1e-9:
+            mstat = ModelStatus.INTEGER_SOLUTION
+        else:
+            mstat = ModelStatus.OPTIMAL
     elif status == k_infeas:
         mstat = ModelStatus.INTEGER_INFEASIBLE if is_mip else ModelStatus.INFEASIBLE
-    elif status in (k_unbnd, k_unbnd_inf):
+    elif status == k_unbnd:
         mstat = ModelStatus.UNBOUNDED
+    elif status == k_unbnd_inf:
+        mstat = ModelStatus.ERROR_UNKNOWN
     elif k_time is not None and status == k_time:
         solve_status = SolveStatus.RESOURCE_INTERRUPT
         if has_primal:
@@ -380,18 +502,18 @@ def _interpret_highs_result(
         if len(col_duals) == problem.num_vars:
             rc = [_clean_zero(v, 1e-10) for v in col_duals]
         if len(row_duals) == problem.num_eqs:
+            scales = row_scales if (row_scales is not None and len(row_scales) == problem.num_eqs) else [1.0] * problem.num_eqs
             duals = [
-                0.0 if eq.sense == EqSense.FREE else _clean_zero(row_duals[eq.row], 1e-11)
+                0.0
+                if eq.sense == EqSense.FREE
+                else _clean_zero(row_duals[eq.row], 1e-11) / scales[eq.row]
                 for eq in problem.equations
             ]
-
-    mip_gap_raw = getattr(info, "mip_gap", None) if is_mip else None
-    mip_gap = float(mip_gap_raw) if mip_gap_raw is not None and math.isfinite(float(mip_gap_raw)) else None
 
     obj_val: Optional[float] = None
     if primal:
         obj_val = primal[problem.objective_col]
-    elif mstat == ModelStatus.OPTIMAL and hasattr(info, "objective_function_value"):
+    elif mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and hasattr(info, "objective_function_value"):
         obj_val = float(info.objective_function_value)
 
     return SolveResult(
@@ -417,22 +539,24 @@ def _extract_scipy_lp_duals(
     sense_sign: float,
     eq_row_indices: list[int],
     ub_row_info: list[tuple[int, float]],
+    row_scales: Optional[list[float]] = None,
 ) -> tuple[list[float], list[float]]:
     """Extract GAMS-convention equation duals and variable reduced costs from SciPy linprog result."""
+    scales = row_scales if (row_scales is not None and len(row_scales) == problem.num_eqs) else [1.0] * problem.num_eqs
     duals = [0.0] * problem.num_eqs
     eqlin = getattr(res, "eqlin", None)
     if eqlin is not None and getattr(eqlin, "marginals", None) is not None:
         eq_margs = eqlin.marginals
         for k, ir_row in enumerate(eq_row_indices):
             if k < len(eq_margs):
-                duals[ir_row] = _clean_zero(sense_sign * float(eq_margs[k]), 1e-11)
+                duals[ir_row] = _clean_zero(sense_sign * float(eq_margs[k]), 1e-11) / scales[ir_row]
 
     ineqlin = getattr(res, "ineqlin", None)
     if ineqlin is not None and getattr(ineqlin, "marginals", None) is not None:
         ub_margs = ineqlin.marginals
         for k, (ir_row, row_sign) in enumerate(ub_row_info):
             if k < len(ub_margs):
-                duals[ir_row] = _clean_zero(sense_sign * row_sign * float(ub_margs[k]), 1e-11)
+                duals[ir_row] = _clean_zero(sense_sign * row_sign * float(ub_margs[k]), 1e-11) / scales[ir_row]
 
     # Ensure =n= (FREE) rows always have 0.0 dual
     for eq in problem.equations:
@@ -462,10 +586,14 @@ def _interpret_scipy_mip_result(
     """Map SciPy milp OptimizeResult status codes accurately to OpenGAMS SolveResult."""
     status = int(getattr(res, "status", -1))
     has_x = getattr(res, "x", None) is not None and len(res.x) == problem.num_vars
+    mip_gap = _extract_mip_gap(res, dual_attr="mip_dual_bound", obj_attr="fun")
 
     if status == 0:
         sstat = SolveStatus.NORMAL_COMPLETION
-        mstat = ModelStatus.OPTIMAL
+        if mip_gap is not None and mip_gap > 1e-9:
+            mstat = ModelStatus.INTEGER_SOLUTION
+        else:
+            mstat = ModelStatus.OPTIMAL
     elif status == 1:
         sstat = SolveStatus.RESOURCE_INTERRUPT
         mstat = ModelStatus.INTEGER_SOLUTION if has_x else ModelStatus.NO_SOLUTION
@@ -489,8 +617,6 @@ def _interpret_scipy_mip_result(
         if primal
         else []
     )
-    mip_gap_raw = getattr(res, "mip_gap", None)
-    mip_gap = float(mip_gap_raw) if mip_gap_raw is not None and math.isfinite(float(mip_gap_raw)) else None
 
     return SolveResult(
         solver_name=solver_name,
@@ -521,6 +647,16 @@ class SciPySolver(SolverBackend):
         from scipy.optimize import Bounds, LinearConstraint, linprog, milp  # type: ignore
 
         t0 = time.perf_counter()
+        tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
+        if infeas_status is not None:
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=SolveStatus.NORMAL_COMPLETION,
+                model_status=infeas_status,
+                solve_time=time.perf_counter() - t0,
+                message="Infeasible variable bounds or discrete domain",
+            )
+
         n = problem.num_vars
         m = problem.num_eqs
         sense_sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
@@ -529,8 +665,9 @@ class SciPySolver(SolverBackend):
         c = np.zeros(n)
         c[problem.objective_col] = sense_sign
 
-        lo = np.array([v.lower for v in problem.variables], dtype=float)
-        up = np.array([v.upper for v in problem.variables], dtype=float)
+        lo = np.array([b[0] for b in tight_bounds], dtype=float)
+        up = np.array([b[1] for b in tight_bounds], dtype=float)
+        row_scales = _compute_row_scales(problem)
 
         has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
         if has_int:
@@ -538,15 +675,16 @@ class SciPySolver(SolverBackend):
             lb = np.full(m, -np.inf)
             ub = np.full(m, np.inf)
             for eq in problem.equations:
+                scale = row_scales[eq.row]
                 for col, coef in eq.linear_coeffs.items():
-                    A[eq.row, col] = coef
+                    A[eq.row, col] = coef / scale
                 if eq.sense == EqSense.EQ:
-                    lb[eq.row] = eq.rhs
-                    ub[eq.row] = eq.rhs
+                    lb[eq.row] = eq.rhs / scale
+                    ub[eq.row] = eq.rhs / scale
                 elif eq.sense == EqSense.LE:
-                    ub[eq.row] = eq.rhs
+                    ub[eq.row] = eq.rhs / scale
                 elif eq.sense == EqSense.GE:
-                    lb[eq.row] = eq.rhs
+                    lb[eq.row] = eq.rhs / scale
 
             integrality = np.array([
                 1 if v.var_type in (VarType.BINARY, VarType.INTEGER) else 0
@@ -568,7 +706,7 @@ class SciPySolver(SolverBackend):
             )
             return _interpret_scipy_mip_result(problem, res, time.perf_counter() - t0, self.name)
 
-        # LP via linprog (HiGHS)
+        # LP via linprog (HiGHS) with row equilibration
         A_ub_rows: list[list[float]] = []
         b_ub_vals: list[float] = []
         ub_row_info: list[tuple[int, float]] = []
@@ -579,18 +717,20 @@ class SciPySolver(SolverBackend):
         for eq in problem.equations:
             if eq.sense == EqSense.FREE:
                 continue
-            row = [eq.linear_coeffs.get(j, 0.0) for j in range(n)]
+            scale = row_scales[eq.row]
+            row = [eq.linear_coeffs.get(j, 0.0) / scale for j in range(n)]
+            rhs_s = eq.rhs / scale
             if eq.sense == EqSense.EQ:
                 A_eq_rows.append(row)
-                b_eq_vals.append(eq.rhs)
+                b_eq_vals.append(rhs_s)
                 eq_row_indices.append(eq.row)
             elif eq.sense == EqSense.LE:
                 A_ub_rows.append(row)
-                b_ub_vals.append(eq.rhs)
+                b_ub_vals.append(rhs_s)
                 ub_row_info.append((eq.row, 1.0))
             elif eq.sense == EqSense.GE:
                 A_ub_rows.append([-x for x in row])
-                b_ub_vals.append(-eq.rhs)
+                b_ub_vals.append(-rhs_s)
                 ub_row_info.append((eq.row, -1.0))
 
         lp_options: dict[str, Any] = {}
@@ -642,7 +782,7 @@ class SciPySolver(SolverBackend):
         reduced_costs: list[float] = []
         if mstat == ModelStatus.OPTIMAL:
             duals, reduced_costs = _extract_scipy_lp_duals(
-                problem, res, sense_sign, eq_row_indices, ub_row_info
+                problem, res, sense_sign, eq_row_indices, ub_row_info, row_scales=row_scales
             )
 
         return SolveResult(
@@ -692,14 +832,33 @@ class GLPKCliSolver(SolverBackend):
         if not self.is_available():
             raise SolverError("glpsol executable not found in PATH")
         t0 = time.perf_counter()
+        tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
+        if infeas_status is not None:
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=SolveStatus.NORMAL_COMPLETION,
+                model_status=infeas_status,
+                solve_time=time.perf_counter() - t0,
+                message="Infeasible variable bounds or discrete domain",
+            )
+
         opts = problem.options or {}
         is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
+
+        # Export using tightened bounds so GLPK respects intersected binary/integer domains
+        from dataclasses import replace
+
+        tight_vars = [
+            replace(v, lower=tlo, upper=tup)
+            for v, (tlo, tup) in zip(problem.variables, tight_bounds)
+        ]
+        tight_problem = replace(problem, variables=tight_vars)
 
         with tempfile.TemporaryDirectory() as tmp:
             lp_path = Path(tmp) / "model.lp"
             sol_path = Path(tmp) / "solution.txt"
             out_path = Path(tmp) / "report.txt"
-            lp_path.write_text(export_cplex_lp(problem), encoding="utf-8")
+            lp_path.write_text(export_cplex_lp(tight_problem), encoding="utf-8")
 
             cmd = ["glpsol", "--lp", str(lp_path), "-w", str(sol_path), "-o", str(out_path)]
             if "reslim" in opts and opts["reslim"] is not None:
@@ -769,20 +928,30 @@ def _parse_glpk_solution(
                 # Format: s bas <m> <n> <p_stat> <d_stat> <obj_val>
                 p_stat = parts[4].lower()
                 d_stat = parts[5].lower() if len(parts) >= 6 else ""
-                if p_stat == "o" or (p_stat == "f" and d_stat == "f"):
+                if timed_out:
+                    if p_stat == "f":
+                        mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                    else:
+                        mstat = ModelStatus.INTERMEDIATE_INFEASIBLE
+                elif p_stat == "o" or (p_stat == "f" and d_stat == "f"):
                     mstat = ModelStatus.OPTIMAL
-                elif p_stat == "f" and d_stat in ("i", "n"):
+                elif p_stat == "f" and d_stat in ("n", "i"):
                     mstat = ModelStatus.UNBOUNDED
                 elif p_stat == "f":
                     mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
-                elif p_stat in ("i", "n"):
+                elif p_stat in ("n", "i"):
                     mstat = ModelStatus.INFEASIBLE
                 else:
                     mstat = ModelStatus.NO_SOLUTION
             elif sol_kind == "mip":
                 # Format: s mip <m> <n> <status> <obj_val>
                 st = parts[4].lower()
-                if st == "o":
+                if timed_out:
+                    if st == "f":
+                        mstat = ModelStatus.INTEGER_SOLUTION
+                    else:
+                        mstat = ModelStatus.INTERMEDIATE_INFEASIBLE
+                elif st == "o":
                     mstat = ModelStatus.OPTIMAL
                 elif st == "f":
                     mstat = ModelStatus.INTEGER_SOLUTION
@@ -793,9 +962,15 @@ def _parse_glpk_solution(
             else:
                 # Fallback for unknown solution header
                 st = parts[4].lower()
-                if st == "o":
+                if timed_out:
+                    mstat = (
+                        ModelStatus.INTERMEDIATE_NONOPTIMAL
+                        if st == "f"
+                        else ModelStatus.INTERMEDIATE_INFEASIBLE
+                    )
+                elif st == "o":
                     mstat = ModelStatus.OPTIMAL
-                elif st in ("i", "n"):
+                elif st in ("n", "i"):
                     mstat = ModelStatus.INFEASIBLE
                 else:
                     mstat = ModelStatus.NO_SOLUTION

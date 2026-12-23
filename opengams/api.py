@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence, Union
 
-from opengams.errors import ModelError
+from opengams.errors import EvaluationError, ModelError
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -25,7 +25,11 @@ from opengams.ir import (
 )
 from opengams.lang.ad import (
     AffineExpr,
+    NLBinOp,
+    NLConst,
     NLNode,
+    NLUnaryOp,
+    NLVar,
     SymExpr,
     format_affine_equation,
     sym_add,
@@ -191,6 +195,89 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     return (str(key).lower(),)
 
 
+_SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
+
+
+def _quote_gams_label(label: str) -> str:
+    """Quote GAMS set element labels containing special characters cleanly for .gms export."""
+    if not label or any(ch in _SPECIAL_LABEL_CHARS for ch in label):
+        if "'" in label and '"' not in label:
+            return f'"{label}"'
+        escaped = label.replace("'", "''")
+        return f"'{escaped}'"
+    return label
+
+
+def _set_dim(s: Set) -> int:
+    if s.records:
+        first = s.records[0]
+        return len(first) if isinstance(first, tuple) else 1
+    if s.domain:
+        return sum(_set_dim(d) for d in s.domain)
+    return 1
+
+
+def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ...]) -> None:
+    """Validate index key arity and membership against declared non-empty Set records."""
+    if not domain:
+        if key != ():
+            raise EvaluationError(f"Scalar symbol {symbol_name!r} cannot be indexed with {key!r}")
+        return
+    expected_dim = sum(_set_dim(d) for d in domain)
+    if len(key) != expected_dim:
+        raise EvaluationError(
+            f"Symbol {symbol_name!r} expects {expected_dim} index(es), got {len(key)}: {key!r}"
+        )
+    offset = 0
+    for d in domain:
+        dim = _set_dim(d)
+        sub_key = key[offset : offset + dim]
+        offset += dim
+        if d.records:
+            members = {r if isinstance(r, tuple) else (r,) for r in d.records}
+            if sub_key not in members:
+                display_key = sub_key if dim > 1 else sub_key[0]
+                raise EvaluationError(
+                    f"Index {display_key!r} is not a member of domain set {d.name!r} "
+                    f"for symbol {symbol_name!r}"
+                )
+
+
+def _remap_nl_node(root: NLNode, col_map: dict[int, int]) -> NLNode:
+    """Iteratively clone an NLNode DAG with variable columns remapped via col_map."""
+    order: list[NLNode] = []
+    visited: set[int] = set()
+    stack: list[tuple[NLNode, bool]] = [(root, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if expanded:
+            order.append(node)
+            continue
+        if nid in visited:
+            continue
+        visited.add(nid)
+        stack.append((node, True))
+        for child in reversed(node.children()):
+            if id(child) not in visited:
+                stack.append((child, False))
+
+    cloned: dict[int, NLNode] = {}
+    for node in order:
+        nid = id(node)
+        if isinstance(node, NLConst):
+            cloned[nid] = NLConst(node.value)
+        elif isinstance(node, NLVar):
+            cloned[nid] = NLVar(col_map[node.col])
+        elif isinstance(node, NLUnaryOp):
+            cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
+        elif isinstance(node, NLBinOp):
+            cloned[nid] = NLBinOp(node.op, cloned[id(node.left)], cloned[id(node.right)])
+        else:
+            raise ModelError(f"Unsupported NLNode type during variable remapping: {type(node).__name__}")
+    return cloned[id(root)]
+
+
 class Container:
     """GAMSPy-compatible container holding Sets, Parameters, Variables, Equations, and Models."""
 
@@ -284,14 +371,20 @@ class Parameter:
                 self.records[()] = float(records)
             elif isinstance(records, dict):
                 for k, v in records.items():
-                    self.records[_norm_key(k)] = float(v)
+                    nk = _norm_key(k)
+                    _validate_domain_key(self.name, self.domain, nk)
+                    self.records[nk] = float(v)
         container.parameters[self.name] = self
 
     def __getitem__(self, key: Any) -> float:
-        return self.records.get(_norm_key(key), 0.0)
+        nk = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, nk)
+        return self.records.get(nk, 0.0)
 
     def __setitem__(self, key: Any, value: float) -> None:
-        self.records[_norm_key(key)] = float(value)
+        nk = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, nk)
+        self.records[nk] = float(value)
 
     def _as_scalar_expr(self) -> PyExpr:
         if self.domain:
@@ -356,7 +449,6 @@ class Variable:
         self.description = description
         self.lo: dict[tuple[str, ...], float] = {}
         self.up: dict[tuple[str, ...], float] = {}
-        self.fx: dict[tuple[str, ...], float] = {}
         self.l: dict[tuple[str, ...], float] = {}
         self.m: dict[tuple[str, ...], float] = {}
         container.variables[self.name] = self
@@ -377,38 +469,39 @@ class Variable:
         return val if val is not None else 0.0
 
     def _effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
-        fx = self._lookup_attr(self.fx, key)
-        if fx is not None:
-            return (fx, fx)
         dlo, dup = _default_var_bounds(self.var_type)
         lo = self._lookup_attr(self.lo, key)
         up = self._lookup_attr(self.up, key)
         lo_val = dlo if lo is None else lo
         up_val = dup if up is None else up
-        if self.var_type == VarType.BINARY:
-            lo_val = max(0.0, lo_val)
-            up_val = min(1.0, up_val)
         return (lo_val, up_val)
 
     def __getitem__(self, key: Any) -> PyExpr:
         k = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, k)
         col = self.container._alloc_var_col(self, k)
         idx_str = f"({','.join(k)})" if k else ""
         return PyExpr(sym_var(col), f"{self.name}{idx_str}")
 
     def set_lower(self, key: Any, value: float) -> None:
         k = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, k)
         self.lo[k] = float(value)
         self._sync_bounds(k)
 
     def set_upper(self, key: Any, value: float) -> None:
         k = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, k)
         self.up[k] = float(value)
         self._sync_bounds(k)
 
     def fix(self, key: Any, value: float) -> None:
         k = _norm_key(key)
-        self.fx[k] = float(value)
+        _validate_domain_key(self.name, self.domain, k)
+        fval = float(value)
+        self.lo[k] = fval
+        self.up[k] = fval
+        self.l[k] = fval
         self._sync_bounds(k)
 
     def _sync_bounds(self, k: tuple[str, ...]) -> None:
@@ -418,6 +511,7 @@ class Variable:
             lo, up = self._effective_bounds(k)
             self.container._col_to_var[col].lower = lo
             self.container._col_to_var[col].upper = up
+            self.container._col_to_var[col].initial = self._initial_level(k)
 
     @property
     def records(self) -> list[dict[str, Any]]:
@@ -427,7 +521,6 @@ class Variable:
             | {_norm_key(k) for k in self.m}
             | {_norm_key(k) for k in self.lo}
             | {_norm_key(k) for k in self.up}
-            | {_norm_key(k) for k in self.fx}
         )
         for k in keys:
             lo, up = self._effective_bounds(k)
@@ -538,6 +631,7 @@ class Model:
         self.options: dict[str, Any] = dict(options or {})
         self.last_result: Optional[SolveResult] = None
         self.last_problem: Optional[OptimizationProblem] = None
+        self._col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
         container.models[self.name] = self
 
     def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
@@ -551,58 +645,90 @@ class Model:
             else list(self.equations_spec)  # type: ignore[arg-type]
         )
 
-        # Ensure all variable bounds and starting levels (.l) are synced
-        for v in self.container.variables.values():
-            for (vname, key), col in self.container._var_key_to_col.items():
-                if vname == v.name:
-                    lo, up = v._effective_bounds(key)
-                    vir = self.container._col_to_var[col]
-                    vir.lower = lo
-                    vir.upper = up
-                    vir.initial = v._initial_level(key)
-
-        eq_irs: list[EquationIR] = []
+        # Evaluate equation expressions and collect the exact set of referenced variable columns
+        raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
+        referenced_cols: set[int] = {obj_col}
         for eq in eq_objs:
             for key, spec in eq.instances.items():
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
-                row = len(eq_irs)
                 if isinstance(diff, AffineExpr):
                     diff.prune()
-                    rhs_val = 0.0 if abs(diff.const) < 1e-15 else -diff.const
-                    eq_irs.append(
-                        EquationIR(
-                            row=row,
-                            symbol=eq.name,
-                            indices=key,
-                            sense=spec.sense,
-                            linear_coeffs=dict(diff.coeffs),
-                            rhs=rhs_val,
-                            is_linear=True,
-                            description=eq.description,
-                        )
-                    )
+                    referenced_cols.update(diff.coeffs.keys())
                 else:
                     assert isinstance(diff, NLNode)
-                    node = diff
-                    rhs_const = 0.0
-                    if isinstance(spec.rhs.inner, AffineExpr) and spec.rhs.inner.is_constant():
-                        rhs_const = 0.0 if abs(spec.rhs.inner.const) < 1e-15 else float(spec.rhs.inner.const)
-                    eq_irs.append(
-                        EquationIR(
-                            row=row,
-                            symbol=eq.name,
-                            indices=key,
-                            sense=spec.sense,
-                            rhs=rhs_const,
-                            is_linear=False,
-                            nl_node=node,
-                            nl_eval=lambda xv, n=node: n.eval_and_grad(xv),
-                            description=eq.description,
-                            expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
-                        )
-                    )
+                    referenced_cols.update(diff.referenced_vars())
+                raw_eqs.append((eq, key, spec, diff))
 
-        var_names = [v.full_name for v in self.container._col_to_var]
+        # Build dense 0..k-1 remapping strictly scoped to variables referenced by this model
+        sorted_old_cols = sorted(referenced_cols)
+        col_map = {old_col: new_col for new_col, old_col in enumerate(sorted_old_cols)}
+        new_obj_col = col_map[obj_col]
+
+        model_vars: list[VariableIR] = []
+        col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
+        for new_col, old_col in enumerate(sorted_old_cols):
+            orig_vir = self.container._col_to_var[old_col]
+            vsym = self.container.variables[orig_vir.symbol]
+            lo, up = vsym._effective_bounds(orig_vir.indices)
+            init = vsym._initial_level(orig_vir.indices)
+            orig_vir.lower = lo
+            orig_vir.upper = up
+            orig_vir.initial = init
+            model_vars.append(
+                VariableIR(
+                    col=new_col,
+                    symbol=orig_vir.symbol,
+                    indices=orig_vir.indices,
+                    var_type=vsym.var_type,
+                    lower=lo,
+                    upper=up,
+                    initial=init,
+                    description=vsym.description,
+                )
+            )
+            col_to_orig_var.append((vsym, orig_vir.indices))
+        self._col_to_orig_var = col_to_orig_var
+
+        eq_irs: list[EquationIR] = []
+        for eq, key, spec, diff in raw_eqs:
+            row = len(eq_irs)
+            if isinstance(diff, AffineExpr):
+                rhs_val = 0.0 if abs(diff.const) < 1e-15 else -diff.const
+                remapped_coeffs = {col_map[c]: val for c, val in diff.coeffs.items()}
+                eq_irs.append(
+                    EquationIR(
+                        row=row,
+                        symbol=eq.name,
+                        indices=key,
+                        sense=spec.sense,
+                        linear_coeffs=remapped_coeffs,
+                        rhs=rhs_val,
+                        is_linear=True,
+                        description=eq.description,
+                    )
+                )
+            else:
+                assert isinstance(diff, NLNode)
+                remapped_node = _remap_nl_node(diff, col_map)
+                rhs_const = 0.0
+                if isinstance(spec.rhs.inner, AffineExpr) and spec.rhs.inner.is_constant():
+                    rhs_const = 0.0 if abs(spec.rhs.inner.const) < 1e-15 else float(spec.rhs.inner.const)
+                eq_irs.append(
+                    EquationIR(
+                        row=row,
+                        symbol=eq.name,
+                        indices=key,
+                        sense=spec.sense,
+                        rhs=rhs_const,
+                        is_linear=False,
+                        nl_node=remapped_node,
+                        nl_eval=lambda xv, n=remapped_node: n.eval_and_grad(xv),
+                        description=eq.description,
+                        expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
+                    )
+                )
+
+        var_names = [v.full_name for v in model_vars]
         for eir in eq_irs:
             if eir.is_linear:
                 eir.expr_text = format_affine_equation(eir.linear_coeffs, eir.rhs, eir.sense.value, var_names)
@@ -616,8 +742,8 @@ class Model:
             problem_type=self.problem_type,
             sense=self.sense,
             objective_var=self.objective.name,
-            objective_col=obj_col,
-            variables=list(self.container._col_to_var),
+            objective_col=new_obj_col,
+            variables=model_vars,
             equations=eq_irs,
             options=merged_options,
         )
@@ -634,19 +760,33 @@ class Model:
         self.last_problem = prob
         self.last_result = res
 
-        if res.primal:
-            for v in prob.variables:
-                vsym = self.container.variables[v.symbol]
-                vsym.l[v.indices] = res.primal[v.col]
-                if v.col < len(res.reduced_costs):
-                    vsym.m[v.indices] = res.reduced_costs[v.col]
+        if not res.has_feasible_solution:
+            for vsym, indices in self._col_to_orig_var:
+                vsym.l.pop(indices, None)
+                vsym.m.pop(indices, None)
+            for eq in prob.equations:
+                esym = self.container.equations[eq.symbol]
+                esym.l.pop(eq.indices, None)
+                esym.m.pop(eq.indices, None)
+            return res
+
+        for v, (vsym, indices) in zip(prob.variables, self._col_to_orig_var):
+            vsym.l[indices] = res.primal[v.col]
+            if v.col < len(res.reduced_costs):
+                vsym.m[indices] = res.reduced_costs[v.col]
+            else:
+                vsym.m.pop(indices, None)
 
         for eq in prob.equations:
             esym = self.container.equations[eq.symbol]
             if eq.row < len(res.equation_levels):
                 esym.l[eq.indices] = res.equation_levels[eq.row]
+            else:
+                esym.l.pop(eq.indices, None)
             if eq.row < len(res.duals):
                 esym.m[eq.indices] = res.duals[eq.row]
+            else:
+                esym.m.pop(eq.indices, None)
 
         return res
 
@@ -661,7 +801,9 @@ class Model:
                 desc = s.description.replace("'", "")
                 if s.records:
                     elems = ", ".join(
-                        ".".join(r) if isinstance(r, tuple) else str(r)
+                        ".".join(_quote_gams_label(str(x)) for x in r)
+                        if isinstance(r, tuple)
+                        else _quote_gams_label(str(r))
                         for r in s.records
                     )
                     lines.append(f"   {s.name}{dom}  '{desc}' / {elems} /")
@@ -685,7 +827,7 @@ class Model:
         for v in prob.variables:
             lo, up = v.lower, v.upper
             dlo, dup = _default_var_bounds(v.var_type)
-            if math.isfinite(lo) and math.isfinite(up) and abs(lo - up) <= 1e-12:
+            if math.isfinite(lo) and math.isfinite(up) and lo == up:
                 lines.append(f"{v.lp_name}.fx = {_fmt_gams_float(lo)};")
             else:
                 if math.isfinite(lo):

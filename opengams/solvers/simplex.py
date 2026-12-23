@@ -4,8 +4,9 @@ Zero third-party dependencies. Supports:
 - Free, positive, negative, box-bounded, and fixed variables
 - Equality (=e=), <= (=l=), and >= (=g=) constraints
 - Minimizing and maximizing objectives
-- Row equilibration scaling & objective normalization for numerical stability
+- Ruiz-style row + column equilibration scaling & objective normalization
 - Phase I feasibility + Phase II optimality with Bland's anti-cycling safeguard
+- Exact shadow-multiplier dual extraction (works even on degenerate redundant LPs)
 - Exact GAMS-convention primals (.l), equation duals (.m), and reduced costs (.m)
 """
 
@@ -29,7 +30,8 @@ from opengams.solvers.base import SolverBackend
 
 
 TOL = 1e-9
-PIVOT_TOL = 1e-10
+PHASE2_TOL = 1e-13
+PIVOT_TOL = 1e-11
 FEAS_TOL = 1e-7
 
 
@@ -61,15 +63,15 @@ class SimplexLPSolver(SolverBackend):
                 )
 
         # 1b. Structural elimination of a free objective variable defined by a single linear equality.
-        # This keeps objective coefficients directly in c_obj so objective normalization works even
-        # when objective coefficients are tiny (e.g. max 1e-10 * x s.t. x <= 1e12).
+        # This keeps objective coefficients directly in c_obj so scaling works even when objective
+        # coefficients are tiny or mixed-scale (e.g. max x + 1e-10*y s.t. y <= 1e12).
         obj_eq_idx: Optional[int] = None
         obj_eq_coef = 1.0
         v_obj = problem.variables[obj_col]
         if not math.isfinite(v_obj.lower) and not math.isfinite(v_obj.upper):
             containing = [
                 eq for eq in problem.equations
-                if abs(eq.linear_coeffs.get(obj_col, 0.0)) > 1e-15
+                if abs(eq.linear_coeffs.get(obj_col, 0.0)) > 0.0
             ]
             if (
                 len(containing) == 1
@@ -81,6 +83,7 @@ class SimplexLPSolver(SolverBackend):
 
         # Build variable mapping:
         #   x_j = shift_j + sum_k (coef * y_k),  y_k >= 0
+        # Only fix a variable when lo == up (or tiny infeasible noise lo > up within FEAS_TOL).
         var_shift = [0.0] * n_orig
         var_terms: list[list[tuple[int, float]]] = [[] for _ in range(n_orig)]
         # Upper bound extra rows: (std_col, bound_val) -> y[std_col] <= bound_val
@@ -92,8 +95,11 @@ class SimplexLPSolver(SolverBackend):
                 # Eliminated free objective variable; recovered from obj_eq after solve
                 continue
             lo, up = v.lower, v.upper
-            if math.isfinite(lo) and math.isfinite(up) and abs(up - lo) <= 1e-12:
+            if math.isfinite(lo) and math.isfinite(up) and lo == up:
                 var_shift[v.col] = lo
+            elif math.isfinite(lo) and math.isfinite(up) and lo > up:
+                # Within FEAS_TOL numerical noise (already rejected lo > up + FEAS_TOL above)
+                var_shift[v.col] = 0.5 * (lo + up)
             elif math.isfinite(lo) and not math.isfinite(up):
                 # x = lo + y, y >= 0
                 var_shift[v.col] = lo
@@ -105,7 +111,7 @@ class SimplexLPSolver(SolverBackend):
                 var_terms[v.col].append((n_struct, -1.0))
                 n_struct += 1
             elif math.isfinite(lo) and math.isfinite(up):
-                # lo <= x <= up -> x = lo + y, 0 <= y <= up - lo
+                # lo < up -> x = lo + y, 0 <= y <= up - lo
                 var_shift[v.col] = lo
                 var_terms[v.col].append((n_struct, 1.0))
                 ub_rows.append((n_struct, up - lo))
@@ -116,10 +122,25 @@ class SimplexLPSolver(SolverBackend):
                 var_terms[v.col].append((n_struct + 1, -1.0))
                 n_struct += 2
 
-        # 2. Build row-equilibrated standard-form constraint rows: M y = d, y >= 0
-        # Tuple: (row_coeffs, rhs, orig_eq_idx_or_None, flipped, slack_col, row_scale, orig_rhs)
-        std_rows: list[tuple[dict[int, float], float, Optional[int], bool, Optional[int], float, float]] = []
-        n_cols = n_struct
+        # Raw structural objective in minimization form: minimize c_obj_struct^T y
+        sense_sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+        c_obj_struct = [0.0] * n_struct
+        if obj_eq_idx is not None:
+            obj_eq = problem.equations[obj_eq_idx]
+            scale_obj = -sense_sign / obj_eq_coef
+            for orig_col, a in obj_eq.linear_coeffs.items():
+                if orig_col == obj_col:
+                    continue
+                coef = scale_obj * a
+                for sc, mult in var_terms[orig_col]:
+                    c_obj_struct[sc] += coef * mult
+        else:
+            for sc, mult in var_terms[obj_col]:
+                c_obj_struct[sc] += sense_sign * mult
+
+        # 2. Collect raw structural rows (before row/column equilibration)
+        # Tuple: (row_coeffs, rhs, orig_eq_row, sense, orig_rhs)
+        raw_eq_rows: list[tuple[dict[int, float], float, int, EqSense, float]] = []
 
         for eq in problem.equations:
             if eq.sense == EqSense.FREE or eq.row == obj_eq_idx:
@@ -130,84 +151,129 @@ class SimplexLPSolver(SolverBackend):
                 rhs -= a * var_shift[orig_col]
                 for sc, mult in var_terms[orig_col]:
                     nv = row_coeffs.get(sc, 0.0) + a * mult
-                    if abs(nv) <= 1e-15:
+                    if nv == 0.0:
                         row_coeffs.pop(sc, None)
                     else:
                         row_coeffs[sc] = nv
 
-            # Handle empty row (all fixed/zero coefficients) before scaling
+            # Handle empty row (all fixed/zero coefficients) using BOTH absolute & normalized checks
             if not row_coeffs:
-                rhs_tol = FEAS_TOL * max(1.0, abs(eq.rhs))
-                infeas = False
-                if eq.sense == EqSense.EQ and abs(rhs) > rhs_tol:
-                    infeas = True
-                elif eq.sense == EqSense.LE and 0.0 > rhs + rhs_tol:
-                    infeas = True
-                elif eq.sense == EqSense.GE and 0.0 < rhs - rhs_tol:
-                    infeas = True
-                if infeas:
+                orig_row_scale = max((abs(a) for a in eq.linear_coeffs.values()), default=1.0)
+                if orig_row_scale == 0.0:
+                    orig_row_scale = 1.0
+                if eq.sense == EqSense.EQ:
+                    viol = abs(rhs)
+                elif eq.sense == EqSense.LE:
+                    viol = max(0.0, -rhs)
+                elif eq.sense == EqSense.GE:
+                    viol = max(0.0, rhs)
+                else:
+                    viol = 0.0
+                abs_tol = FEAS_TOL * max(1.0, abs(eq.rhs))
+                norm_viol = viol / orig_row_scale
+                if viol > abs_tol or (orig_row_scale < 1.0 and norm_viol > FEAS_TOL):
                     return SolveResult(
                         solver_name=self.name,
                         solve_status=SolveStatus.NORMAL_COMPLETION,
                         model_status=ModelStatus.INFEASIBLE,
                         solve_time=time.perf_counter() - t0,
-                        message=f"Infeasible empty equation {eq.full_name}",
+                        message=f"Infeasible empty equation {eq.full_name} (viol={viol:.3e}, norm={norm_viol:.3e})",
                     )
                 continue
 
-            # Equilibrate structural row coefficients BEFORE adding slack/surplus so that
-            # max structural |a_ij| = 1.0 and the slack/surplus column has unit entry +-1.0.
-            row_scale = max(abs(v) for v in row_coeffs.values())
-            if row_scale > 0.0:
-                inv_scale = 1.0 / row_scale
-                row_coeffs = {k: v * inv_scale for k, v in row_coeffs.items()}
-                rhs *= inv_scale
-            else:
-                row_scale = 1.0
+            raw_eq_rows.append((row_coeffs, rhs, eq.row, eq.sense, eq.rhs))
+
+        # 2b. Ruiz-style row + column equilibration on structural matrix A
+        # Substitute y[sc] = z[sc] / col_scale[sc] (z[sc] = col_scale[sc] * y[sc]).
+        m_raw = len(raw_eq_rows)
+        row_scale = [1.0] * m_raw
+        col_scale = [1.0] * n_struct
+        col_rows: list[list[tuple[int, float]]] = [[] for _ in range(n_struct)]
+        for r_idx, (rc, _, _, _, _) in enumerate(raw_eq_rows):
+            for sc, val in rc.items():
+                col_rows[sc].append((r_idx, val))
+
+        if m_raw > 0:
+            for _ in range(4):
+                for r_idx, (rc, _, _, _, _) in enumerate(raw_eq_rows):
+                    rs = row_scale[r_idx]
+                    rmax = max(abs(v) / (rs * col_scale[sc]) for sc, v in rc.items())
+                    if rmax > 0.0:
+                        row_scale[r_idx] *= rmax
+                for sc in range(n_struct):
+                    entries = col_rows[sc]
+                    if not entries:
+                        continue
+                    cs = col_scale[sc]
+                    cmax = max(abs(v) / (row_scale[r_idx] * cs) for r_idx, v in entries)
+                    if cmax > 0.0:
+                        col_scale[sc] *= cmax
+            # Final row normalization so max structural |A_scaled[i, sc]| == 1.0 (matches +-1 slack)
+            for r_idx, (rc, _, _, _, _) in enumerate(raw_eq_rows):
+                rs = row_scale[r_idx]
+                rmax = max(abs(v) / (rs * col_scale[sc]) for sc, v in rc.items())
+                if rmax > 0.0:
+                    row_scale[r_idx] *= rmax
+
+        # Scale structural columns that do NOT appear in structural rows using their upper bound
+        # or objective coefficient so mixed-scale bounded/unconstrained variables stay O(1).
+        ub_map = {sc: bval for sc, bval in ub_rows}
+        for sc in range(n_struct):
+            if col_rows[sc]:
+                continue
+            bval = ub_map.get(sc)
+            if bval is not None and bval > 0.0:
+                col_scale[sc] = 1.0 / bval
+            elif abs(c_obj_struct[sc]) > 0.0:
+                col_scale[sc] = abs(c_obj_struct[sc])
+
+        # 2c. Build equilibrated standard-form rows: M z = d, z >= 0
+        # Tuple: (row_coeffs, rhs, orig_eq_idx_or_None, flipped, slack_col, row_scale, orig_rhs)
+        std_rows: list[tuple[dict[int, float], float, Optional[int], bool, Optional[int], float, float]] = []
+        n_cols = n_struct
+
+        for r_idx, (rc, rhs, orig_row, sense, orig_rhs) in enumerate(raw_eq_rows):
+            rscale = row_scale[r_idx]
+            scaled_rc: dict[int, float] = {}
+            for sc, val in rc.items():
+                sv = val / (rscale * col_scale[sc])
+                if sv != 0.0:
+                    scaled_rc[sc] = sv
+            scaled_rhs = rhs / rscale
 
             slack_col: Optional[int] = None
-            if eq.sense == EqSense.LE:
+            if sense == EqSense.LE:
                 slack_col = n_cols
-                row_coeffs[slack_col] = 1.0
+                scaled_rc[slack_col] = 1.0
                 n_cols += 1
-            elif eq.sense == EqSense.GE:
+            elif sense == EqSense.GE:
                 surplus_col = n_cols
-                row_coeffs[surplus_col] = -1.0
+                scaled_rc[surplus_col] = -1.0
                 n_cols += 1
 
             flipped = False
-            if rhs < -1e-15:
+            if scaled_rhs < -1e-15:
                 flipped = True
-                rhs = -rhs
-                row_coeffs = {k: -v for k, v in row_coeffs.items()}
+                scaled_rhs = -scaled_rhs
+                scaled_rc = {k: -v for k, v in scaled_rc.items()}
                 # If we had a +1 slack, it is now -1, so not an initial basis column
                 slack_col = None
 
-            std_rows.append((row_coeffs, rhs, eq.row, flipped, slack_col, row_scale, eq.rhs))
+            std_rows.append((scaled_rc, scaled_rhs, orig_row, flipped, slack_col, rscale, orig_rhs))
 
-        # Add upper-bound rows: y[sc] + s_ub = bound_val
+        # Add scaled upper-bound rows: z[sc] + s_ub = bound_val * col_scale[sc]
         for sc, bound_val in ub_rows:
             s_ub = n_cols
             n_cols += 1
-            std_rows.append(({sc: 1.0, s_ub: 1.0}, bound_val, None, False, s_ub, 1.0, bound_val))
+            scaled_bound = bound_val * col_scale[sc]
+            std_rows.append(({sc: 1.0, s_ub: 1.0}, scaled_bound, None, False, s_ub, 1.0, bound_val))
 
         m_std = len(std_rows)
 
-        # Objective in standard form: minimize sense_sign * x[obj_col]
-        sense_sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+        # Scaled objective in z-space: c_obj[sc] = c_obj_struct[sc] / col_scale[sc]
         c_obj = [0.0] * n_cols
-        if obj_eq_idx is not None:
-            obj_eq = problem.equations[obj_eq_idx]
-            scale_obj = -sense_sign / obj_eq_coef
-            for orig_col, a in obj_eq.linear_coeffs.items():
-                if orig_col == obj_col:
-                    continue
-                coef = scale_obj * a
-                for sc, mult in var_terms[orig_col]:
-                    c_obj[sc] += coef * mult
-        else:
-            for sc, mult in var_terms[obj_col]:
-                c_obj[sc] += sense_sign * mult
+        for sc in range(n_struct):
+            c_obj[sc] = c_obj_struct[sc] / col_scale[sc]
 
         c_norm = max((abs(c) for c in c_obj), default=0.0)
 
@@ -215,7 +281,7 @@ class SimplexLPSolver(SolverBackend):
         if m_std == 0:
             if c_norm > 0.0:
                 for col in range(n_cols):
-                    if c_obj[col] / c_norm < -TOL:
+                    if c_obj[col] / c_norm < -PHASE2_TOL:
                         return SolveResult(
                             solver_name=self.name,
                             solve_status=SolveStatus.NORMAL_COMPLETION,
@@ -236,7 +302,7 @@ class SimplexLPSolver(SolverBackend):
             duals = [0.0] * m_orig
             if obj_eq_idx is not None:
                 duals[obj_eq_idx] = 1.0 / obj_eq_coef
-            reduced_costs = _compute_reduced_costs(problem, duals, c_norm)
+            reduced_costs = _compute_reduced_costs(problem, duals)
 
             is_feas, _, feas_msg = verify_primal_feasibility(
                 problem, primal, feas_tol=1e-5, check_integrality=False
@@ -270,7 +336,9 @@ class SimplexLPSolver(SolverBackend):
                 message="Optimal solution found",
             )
 
-        # 3. Build Phase I tableau with artificial variables where needed
+        # 3. Build Phase I tableau + shadow row-combination matrix U (m_std x m_std = I)
+        # Invariant across ALL Phase I & II pivots: row r of tableau = sum_i U[r][i] * std_row[i].
+        # This guarantees exact simplex multipliers even when redundant rows are dropped!
         art_cols: list[int] = []
         basis: list[int] = []
         n_total_p1 = n_cols
@@ -284,6 +352,7 @@ class SimplexLPSolver(SolverBackend):
 
         # Tableau T has (m_std + 1) rows and (n_total_p1 + 1) cols; last col is RHS, last row is reduced costs
         T: list[list[float]] = [[0.0] * (n_total_p1 + 1) for _ in range(m_std + 1)]
+        U: list[list[float]] = [[0.0] * m_std for _ in range(m_std)]
         for i, (rc, rhs, _, _, slack_col, _, _) in enumerate(std_rows):
             row_i = T[i]
             for col, val in rc.items():
@@ -291,6 +360,7 @@ class SimplexLPSolver(SolverBackend):
             if slack_col is None:
                 row_i[basis[i]] = 1.0
             row_i[n_total_p1] = rhs
+            U[i][i] = 1.0
 
         art_set = set(art_cols)
         total_iters = 0
@@ -306,7 +376,10 @@ class SimplexLPSolver(SolverBackend):
                     for j in range(n_total_p1 + 1):
                         obj_row[j] -= row_i[j]
 
-            status, iters = _run_simplex(T, basis, m_std, n_total_p1, iter_limit, deadline=deadline)
+            status, iters = _run_simplex(
+                T, basis, m_std, n_total_p1, iter_limit,
+                deadline=deadline, U=U, u_rows=m_std, u_cols=m_std, enter_tol=TOL,
+            )
             total_iters += iters
             if status == "reslim":
                 return SolveResult(
@@ -327,26 +400,20 @@ class SimplexLPSolver(SolverBackend):
                     message="Iteration limit reached in Phase I",
                 )
 
+            # Check Phase I infeasibility directly in normalized equilibrated coordinates.
+            # NEVER multiply back by tiny row_scale (which would mask tiny-coeff infeasibility!).
             p1_obj = -T[m_std][n_total_p1]
-            if p1_obj > FEAS_TOL:
-                # Verify violation in unscaled row space (guards against large scaled RHS roundoff)
-                genuinely_infeas = False
-                for i in range(m_std):
-                    if basis[i] in art_set:
-                        aval = max(0.0, T[i][n_total_p1])
-                        _, _, _, _, _, rscale, orig_rhs = std_rows[i]
-                        if aval * rscale > FEAS_TOL * max(1.0, abs(orig_rhs)):
-                            genuinely_infeas = True
-                            break
-                if genuinely_infeas:
-                    return SolveResult(
-                        solver_name=self.name,
-                        solve_status=SolveStatus.NORMAL_COMPLETION,
-                        model_status=ModelStatus.INFEASIBLE,
-                        iterations=total_iters,
-                        solve_time=time.perf_counter() - t0,
-                        message=f"Model is infeasible (Phase I residual = {p1_obj:.3e})",
-                    )
+            max_rhs_scaled = max((abs(r[1]) for r in std_rows), default=1.0)
+            p1_tol = max(FEAS_TOL, 1e-13 * max_rhs_scaled)
+            if p1_obj > p1_tol:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.NORMAL_COMPLETION,
+                    model_status=ModelStatus.INFEASIBLE,
+                    iterations=total_iters,
+                    solve_time=time.perf_counter() - t0,
+                    message=f"Model is infeasible (Phase I residual = {p1_obj:.3e})",
+                )
 
             # Drive any degenerate basic artificial variables out of the basis
             active_rows: list[int] = []
@@ -360,7 +427,7 @@ class SimplexLPSolver(SolverBackend):
                             best_abs = abs(row_i[j])
                             piv_col = j
                     if piv_col != -1:
-                        _pivot(T, basis, m_std, n_total_p1, i, piv_col)
+                        _pivot(T, basis, m_std, n_total_p1, i, piv_col, U=U, u_rows=m_std, u_cols=m_std)
                         active_rows.append(i)
                     # else: row i is redundant (0 = 0), omit from Phase II
                 else:
@@ -378,19 +445,18 @@ class SimplexLPSolver(SolverBackend):
                 message="Time limit reached before Phase II",
             )
 
-        # 4. Build Phase II tableau (dropping artificial cols and redundant rows)
+        # 4. Build Phase II tableau + shadow matrix U2 (m_p2 + 1 rows x m_std cols)
         m_p2 = len(active_rows)
         T2: list[list[float]] = []
+        U2: list[list[float]] = []
         basis2: list[int] = []
-        active_std_rows = []
         for idx in active_rows:
             old_row = T[idx]
-            new_row = old_row[:n_cols] + [old_row[n_total_p1]]
-            T2.append(new_row)
+            T2.append(old_row[:n_cols] + [old_row[n_total_p1]])
+            U2.append(U[idx][:])
             basis2.append(basis[idx])
-            active_std_rows.append(std_rows[idx])
 
-        # Normalize c_obj during Phase II pivots so tiny objective coefficients are not masked by TOL
+        # Normalize c_obj during Phase II pivots so tiny objective coefficients are not masked
         if c_norm > 0.0:
             inv_c_norm = 1.0 / c_norm
             c_p2 = [c * inv_c_norm for c in c_obj]
@@ -398,17 +464,91 @@ class SimplexLPSolver(SolverBackend):
             c_p2 = list(c_obj)
 
         obj_row2 = list(c_p2) + [0.0]
+        u_obj2 = [0.0] * m_std
         for i in range(m_p2):
             cb = c_p2[basis2[i]]
-            if abs(cb) > 1e-15:
+            if cb != 0.0:
                 row_i = T2[i]
                 for j in range(n_cols + 1):
                     obj_row2[j] -= cb * row_i[j]
+                u_i = U2[i]
+                for k in range(m_std):
+                    u_obj2[k] -= cb * u_i[k]
         T2.append(obj_row2)
+        U2.append(u_obj2)
 
         rem_iters = max(0, iter_limit - total_iters)
-        status2, iters2 = _run_simplex(T2, basis2, m_p2, n_cols, rem_iters, deadline=deadline)
+        status2, iters2 = _run_simplex(
+            T2, basis2, m_p2, n_cols, rem_iters,
+            deadline=deadline, U=U2, u_rows=m_p2 + 1, u_cols=m_std, enter_tol=PHASE2_TOL,
+        )
         total_iters += iters2
+
+        # Helper to extract primal, duals, and reduced costs from current Phase II tableau
+        def _extract_solution() -> tuple[list[float], list[float], list[float]]:
+            z_vec = [0.0] * n_cols
+            for i in range(m_p2):
+                val = T2[i][n_cols]
+                if abs(val) < 1e-15:
+                    val = 0.0
+                z_vec[basis2[i]] = val
+
+            y_vec = [z_vec[sc] / col_scale[sc] for sc in range(n_struct)]
+            prim = [0.0] * n_orig
+            for j in range(n_orig):
+                if obj_eq_idx is not None and j == obj_col:
+                    continue
+                xj = var_shift[j]
+                tscale = abs(xj)
+                for sc, mult in var_terms[j]:
+                    term = mult * y_vec[sc]
+                    xj += term
+                    tscale = max(tscale, abs(term))
+                if tscale > 0.0 and abs(xj) < 1e-14 * tscale:
+                    xj = 0.0
+                prim[j] = xj
+
+            if obj_eq_idx is not None:
+                obj_eq = problem.equations[obj_eq_idx]
+                rem = obj_eq.rhs - sum(
+                    a * prim[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
+                )
+                val_obj = rem / obj_eq_coef
+                prim[obj_col] = 0.0 if abs(val_obj) < 1e-15 else val_obj
+
+            # Exact duals directly from shadow objective row U2[m_p2]:
+            # At optimality: c_p2 - pi_p2^T A = T2[m_p2] >= 0 with pi_p2 = -U2[m_p2],
+            # so pi_scaled = -c_norm * U2[m_p2] and duals[orig_row] = sign * pi_scaled[i] / rscale[i].
+            d_vec = [0.0] * m_orig
+            if obj_eq_idx is not None:
+                d_vec[obj_eq_idx] = 1.0 / obj_eq_coef
+            if m_p2 > 0 and c_norm > 0.0:
+                u_final = U2[m_p2]
+                for i in range(m_std):
+                    u_val = u_final[i]
+                    if abs(u_val) < 1e-13:
+                        continue
+                    _, _, orig_row, flipped, _, rscale, _ = std_rows[i]
+                    if orig_row is not None:
+                        pi_i = -c_norm * u_val
+                        sign = -sense_sign if flipped else sense_sign
+                        d_vec[orig_row] = (sign * pi_i) / rscale
+
+            rc_vec = _compute_reduced_costs(problem, d_vec)
+            return prim, d_vec, rc_vec
+
+        # Dual feasibility verification: if any nonbasic variable still has a wrong-sign
+        # reduced cost (e.g., extreme mixed scale < 1e-13), continue pivoting with 1e-15 tolerance.
+        if status2 == "optimal" and total_iters < iter_limit:
+            primal_chk, _, rc_chk = _extract_solution()
+            dual_ok = _check_dual_feasibility(problem, primal_chk, rc_chk, sense_sign, obj_eq_idx)
+            if not dual_ok and any(T2[m_p2][j] < -1e-15 for j in range(n_cols)):
+                rem_iters2 = max(0, iter_limit - total_iters)
+                status2, iters3 = _run_simplex(
+                    T2, basis2, m_p2, n_cols, rem_iters2,
+                    deadline=deadline, U=U2, u_rows=m_p2 + 1, u_cols=m_std, enter_tol=1e-15,
+                )
+                total_iters += iters3
 
         if status2 == "unbounded":
             return SolveResult(
@@ -438,33 +578,8 @@ class SimplexLPSolver(SolverBackend):
                 message="Iteration limit reached in Phase II",
             )
 
-        # 5. Extract primal values
-        y = [0.0] * n_cols
-        for i in range(m_p2):
-            val = T2[i][n_cols]
-            if abs(val) < 1e-15:
-                val = 0.0
-            y[basis2[i]] = val
-
-        primal = [0.0] * n_orig
-        for j in range(n_orig):
-            if obj_eq_idx is not None and j == obj_col:
-                continue
-            xj = var_shift[j]
-            for sc, mult in var_terms[j]:
-                xj += mult * y[sc]
-            if abs(xj) < 1e-15:
-                xj = 0.0
-            primal[j] = xj
-
-        if obj_eq_idx is not None:
-            obj_eq = problem.equations[obj_eq_idx]
-            rem = obj_eq.rhs - sum(
-                a * primal[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
-            )
-            val_obj = rem / obj_eq_coef
-            primal[obj_col] = 0.0 if abs(val_obj) < 1e-15 else val_obj
-
+        # 5. Extract final primal, duals, reduced costs, and equation levels
+        primal, duals, reduced_costs = _extract_solution()
         obj_val = primal[obj_col]
         eq_levels = _compute_equation_levels(problem, primal)
 
@@ -485,33 +600,6 @@ class SimplexLPSolver(SolverBackend):
                 message=f"Simplex solution failed feasibility verification: {feas_msg}",
             )
 
-        # 7. Extract exact duals by solving B_scaled^T * pi = c_B (using unscaled c_obj)
-        # and unscaling pi_orig[i] = pi_scaled[i] / row_scale[i].
-        duals = [0.0] * m_orig
-        if obj_eq_idx is not None:
-            duals[obj_eq_idx] = 1.0 / obj_eq_coef
-        if m_p2 > 0:
-            bt_mat = [[0.0] * m_p2 for _ in range(m_p2)]
-            cb_vec = [c_obj[basis2[k]] for k in range(m_p2)]
-            for r_idx, (rc, _, _, _, _, _, _) in enumerate(active_std_rows):
-                for b_idx, b_col in enumerate(basis2):
-                    val = rc.get(b_col, 0.0)
-                    if val != 0.0:
-                        bt_mat[b_idx][r_idx] = val
-            pi_vec = _solve_linear_system(bt_mat, cb_vec)
-            if pi_vec is not None:
-                for r_idx, (_, _, orig_row, flipped, _, rscale, _) in enumerate(active_std_rows):
-                    if orig_row is not None:
-                        sign = -sense_sign if flipped else sense_sign
-                        dval = (sign * pi_vec[r_idx]) / rscale
-                        clean_tol = 1e-12 * max(1e-15, (c_norm / rscale) if c_norm > 0.0 else 1.0)
-                        if abs(dval) < clean_tol:
-                            dval = 0.0
-                        duals[orig_row] = dval
-
-        # Reduced costs (GAMS convention: d(obj_val)/d(x_j) = e_obj - A^T * duals)
-        reduced_costs = _compute_reduced_costs(problem, duals, c_norm)
-
         return SolveResult(
             solver_name=self.name,
             solve_status=SolveStatus.NORMAL_COMPLETION,
@@ -527,6 +615,48 @@ class SimplexLPSolver(SolverBackend):
         )
 
 
+def _check_dual_feasibility(
+    problem: OptimizationProblem,
+    primal: list[float],
+    reduced_costs: list[float],
+    sense_sign: float,
+    obj_eq_idx: Optional[int],
+) -> bool:
+    """Verify nonbasic reduced costs have dual-feasible signs relative to variable bounds."""
+    obj_col = problem.objective_col
+    for v in problem.variables:
+        if obj_eq_idx is not None and v.col == obj_col:
+            continue
+        lo, up = v.lower, v.upper
+        if math.isfinite(lo) and math.isfinite(up) and lo == up:
+            continue
+        val = primal[v.col]
+        rc_min = sense_sign * reduced_costs[v.col]
+        tol = 1e-9
+        at_lo = math.isfinite(lo) and val <= lo + 1e-7 * max(1.0, abs(lo))
+        at_up = math.isfinite(up) and val >= up - 1e-7 * max(1.0, abs(up))
+        if at_lo and not at_up:
+            # Increasing x from lo must not strictly improve min objective
+            if rc_min < -tol:
+                return False
+            if math.isfinite(up) and rc_min * (up - lo) < -tol:
+                return False
+            if not math.isfinite(up) and rc_min < -1e-15:
+                return False
+        elif at_up and not at_lo:
+            # Decreasing x from up must not strictly improve min objective
+            if rc_min > tol:
+                return False
+            if math.isfinite(lo) and rc_min * (up - lo) > tol:
+                return False
+            if not math.isfinite(lo) and rc_min > 1e-15:
+                return False
+        elif not at_lo and not at_up:
+            if abs(rc_min) > tol:
+                return False
+    return True
+
+
 def _compute_equation_levels(problem: OptimizationProblem, primal: list[float]) -> list[float]:
     eq_levels = [0.0] * problem.num_eqs
     for eq in problem.equations:
@@ -540,19 +670,20 @@ def _compute_equation_levels(problem: OptimizationProblem, primal: list[float]) 
 def _compute_reduced_costs(
     problem: OptimizationProblem,
     duals: list[float],
-    c_norm: float,
 ) -> list[float]:
     n_orig = problem.num_vars
     obj_col = problem.objective_col
-    clean_tol = 1e-11 * max(1e-15, c_norm if c_norm > 0.0 else 1.0)
     reduced_costs = [0.0] * n_orig
     for j in range(n_orig):
         rc_j = 1.0 if j == obj_col else 0.0
+        term_scale = abs(rc_j)
         for eq in problem.equations:
             a_ij = eq.linear_coeffs.get(j, 0.0)
             if a_ij != 0.0:
-                rc_j -= duals[eq.row] * a_ij
-        if abs(rc_j) < clean_tol:
+                term = duals[eq.row] * a_ij
+                rc_j -= term
+                term_scale = max(term_scale, abs(term))
+        if term_scale > 0.0 and abs(rc_j) < 1e-12 * term_scale:
             rc_j = 0.0
         reduced_costs[j] = rc_j
     return reduced_costs
@@ -565,6 +696,10 @@ def _run_simplex(
     n: int,
     iter_limit: int,
     deadline: Optional[float] = None,
+    U: Optional[list[list[float]]] = None,
+    u_rows: int = 0,
+    u_cols: int = 0,
+    enter_tol: float = TOL,
 ) -> tuple[str, int]:
     """Run tableau simplex iterations. Uses Dantzig rule and switches to Bland's rule on degeneracy."""
     iters = 0
@@ -585,11 +720,11 @@ def _run_simplex(
         enter_col = -1
         if use_bland:
             for j in range(n):
-                if obj_row[j] < -TOL:
+                if obj_row[j] < -enter_tol:
                     enter_col = j
                     break
         else:
-            best_rc = -TOL
+            best_rc = -enter_tol
             for j in range(n):
                 if obj_row[j] < best_rc:
                     best_rc = obj_row[j]
@@ -598,7 +733,7 @@ def _run_simplex(
         if enter_col == -1:
             return "optimal", iters
 
-        # Minimum ratio test
+        # Minimum ratio test (relative tie-breaking so 0.0 strictly beats tiny positive ratios)
         leave_row = -1
         min_ratio = float("inf")
         for i in range(m):
@@ -608,10 +743,11 @@ def _run_simplex(
                 if rhs_i < 0.0 and rhs_i > -1e-11:
                     rhs_i = 0.0
                 ratio = rhs_i / a_ik
-                if ratio < min_ratio - 1e-12:
+                tie_tol = 1e-12 * max(1e-15, min(ratio, min_ratio) if math.isfinite(min_ratio) else ratio)
+                if ratio < min_ratio - tie_tol:
                     min_ratio = ratio
                     leave_row = i
-                elif abs(ratio - min_ratio) <= 1e-12:
+                elif abs(ratio - min_ratio) <= tie_tol:
                     # Tie-breaking: Bland's rule (smallest basic variable index)
                     if leave_row == -1 or basis[i] < basis[leave_row]:
                         leave_row = i
@@ -619,7 +755,7 @@ def _run_simplex(
         if leave_row == -1:
             return "unbounded", iters
 
-        if min_ratio <= 1e-12:
+        if min_ratio <= 1e-14:
             degenerate_streak += 1
             if degenerate_streak >= 8:
                 use_bland = True
@@ -627,7 +763,7 @@ def _run_simplex(
             degenerate_streak = 0
             use_bland = False
 
-        _pivot(T, basis, m, n, leave_row, enter_col)
+        _pivot(T, basis, m, n, leave_row, enter_col, U=U, u_rows=u_rows, u_cols=u_cols)
         iters += 1
 
     return "iterlim", iters
@@ -640,8 +776,11 @@ def _pivot(
     n: int,
     leave_row: int,
     enter_col: int,
+    U: Optional[list[list[float]]] = None,
+    u_rows: int = 0,
+    u_cols: int = 0,
 ) -> None:
-    """Perform a Gauss-Jordan pivot on (leave_row, enter_col)."""
+    """Perform a Gauss-Jordan pivot on (leave_row, enter_col), mirroring ops on shadow matrix U."""
     piv_row = T[leave_row]
     piv_val = piv_row[enter_col]
     inv_piv = 1.0 / piv_val
@@ -649,6 +788,12 @@ def _pivot(
     for j in range(n + 1):
         piv_row[j] *= inv_piv
     piv_row[enter_col] = 1.0
+
+    u_piv_row = None
+    if U is not None:
+        u_piv_row = U[leave_row]
+        for k in range(u_cols):
+            u_piv_row[k] *= inv_piv
 
     for i in range(m + 1):
         if i == leave_row:
@@ -660,39 +805,10 @@ def _pivot(
         for j in range(n + 1):
             row_i[j] -= factor * piv_row[j]
         row_i[enter_col] = 0.0
+        if U is not None and i < u_rows:
+            u_row_i = U[i]
+            assert u_piv_row is not None
+            for k in range(u_cols):
+                u_row_i[k] -= factor * u_piv_row[k]
 
     basis[leave_row] = enter_col
-
-
-def _solve_linear_system(A: list[list[float]], b: list[float]) -> Optional[list[float]]:
-    """Solve dense n x n linear system A x = b via Gaussian elimination with partial pivoting."""
-    n = len(b)
-    M = [A[i][:] + [b[i]] for i in range(n)]
-
-    for col in range(n):
-        piv = col
-        max_val = abs(M[col][col])
-        for r in range(col + 1, n):
-            v = abs(M[r][col])
-            if v > max_val:
-                max_val = v
-                piv = r
-        if max_val < 1e-14:
-            return None
-        if piv != col:
-            M[col], M[piv] = M[piv], M[col]
-        diag = M[col][col]
-        for r in range(col + 1, n):
-            f = M[r][col] / diag
-            if f == 0.0:
-                continue
-            for c in range(col, n + 1):
-                M[r][c] -= f * M[col][c]
-
-    x = [0.0] * n
-    for i in range(n - 1, -1, -1):
-        s = M[i][n]
-        for c in range(i + 1, n):
-            s -= M[i][c] * x[c]
-        x[i] = s / M[i][i]
-    return x

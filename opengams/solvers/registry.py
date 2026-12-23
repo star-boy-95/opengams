@@ -5,7 +5,15 @@ from __future__ import annotations
 from typing import Optional
 
 from opengams.errors import SolverError
-from opengams.ir import OptimizationProblem, ProblemType, SolveResult, validate_problem
+from opengams.ir import (
+    ModelStatus,
+    OptimizationProblem,
+    ProblemType,
+    SolveResult,
+    SolveStatus,
+    validate_problem,
+    verify_primal_feasibility,
+)
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
@@ -80,7 +88,23 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        return backend.solve(problem)
+        result = backend.solve(problem)
+        if result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION:
+            is_feas, max_viol, feas_msg = verify_primal_feasibility(
+                problem,
+                result.primal,
+                feas_tol=1e-5,
+                check_integrality=(problem.problem_type == ProblemType.MIP),
+            )
+            if not is_feas:
+                result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                result.model_status = ModelStatus.ERROR_UNKNOWN
+                prefix = f"{result.message}; " if result.message else ""
+                result.message = (
+                    f"{prefix}Post-solve feasibility gate failed "
+                    f"(max violation={max_viol:.3e}): {feas_msg}"
+                )
+        return result
 
 
 DEFAULT_REGISTRY = SolverRegistry()

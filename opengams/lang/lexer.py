@@ -35,6 +35,24 @@ MULTI_OPS = (
 
 SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%")
 
+SUPPORTED_DIRECTIVES = {
+    "$title",
+    "$stitle",
+    "$ontext",
+    "$offtext",
+    "$set",
+    "$setglobal",
+    "$setlocal",
+    "$eolcom",
+    "$include",
+    "$onempty",
+    "$offempty",
+    "$onlisting",
+    "$offlisting",
+    "$onsymlist",
+    "$offsymlist",
+}
+
 SUPPORTED_NOOP_DIRECTIVES = {
     "$stitle",
     "$ontext",
@@ -45,21 +63,6 @@ SUPPORTED_NOOP_DIRECTIVES = {
     "$offlisting",
     "$onsymlist",
     "$offsymlist",
-}
-
-UNSUPPORTED_DIRECTIVES = {
-    "$ifthen",
-    "$iftheni",
-    "$ifthene",
-    "$else",
-    "$elseif",
-    "$endif",
-    "$if",
-    "$ifi",
-    "$ife",
-    "$goto",
-    "$label",
-    "$exit",
 }
 
 
@@ -105,12 +108,12 @@ def preprocess_gams(
         low_stripped = stripped.lower()
 
         if in_block_comment:
-            if low_stripped.startswith("$offtext"):
+            if low_stripped == "$offtext" or low_stripped.startswith(("$offtext ", "$offtext\t")):
                 in_block_comment = False
             out_lines.append("")
             continue
 
-        if low_stripped.startswith("$ontext"):
+        if low_stripped == "$ontext" or low_stripped.startswith(("$ontext ", "$ontext\t")):
             in_block_comment = True
             out_lines.append("")
             continue
@@ -125,9 +128,8 @@ def preprocess_gams(
         if stripped.startswith("$") and len(stripped) > 1 and stripped[1].isalpha():
             parts = stripped.split(None, 2)
             directive = parts[0].lower()
-            base_directive = directive.split(".", 1)[0]
 
-            if base_directive in UNSUPPORTED_DIRECTIVES:
+            if directive not in SUPPORTED_DIRECTIVES:
                 raise LexError(f"Unsupported GAMS directive {directive!r}", line_no, 1)
 
             if directive == "$title":
@@ -180,10 +182,7 @@ def preprocess_gams(
                 # Recognized benign GAMS directives ignored safely
                 out_lines.append("")
                 continue
-            else:
-                # Unknown dollar directive: skip line gracefully
-                out_lines.append("")
-                continue
+            raise LexError(f"Unsupported GAMS directive {directive!r}", line_no, 1)
 
         # Substitute %macro% variables
         if macros and "%" in line:

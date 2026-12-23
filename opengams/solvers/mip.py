@@ -16,6 +16,7 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    VariableIR,
     VarType,
     verify_primal_feasibility,
 )
@@ -160,6 +161,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
         interrupted_solve_status: Optional[SolveStatus] = None
         min_unresolved_bound = float("inf")
         min_pruned_by_tol_bound = float("inf")
+        pruned_by_tol = False
 
         def _record_interrupted(sstat: SolveStatus, bound_val: float) -> None:
             nonlocal had_interrupted_node, interrupted_solve_status, min_unresolved_bound
@@ -277,14 +279,71 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 message="Root LP relaxation is infeasible",
             )
         if root_res.model_status == ModelStatus.UNBOUNDED:
+            # An unbounded LP relaxation does NOT prove the MIP is unbounded if no integer
+            # feasible solution exists (e.g. max x + y, x binary, y >= 0, 2*x = 1).
+            # Run a zero-objective feasibility MIP to distinguish INTEGER_INFEASIBLE vs UNBOUNDED.
+            rem_time = max(0.0, reslim - (time.perf_counter() - t0))
+            dummy_col = len(problem.variables)
+            feas_vars = [copy.copy(v) for v in problem.variables]
+            feas_vars.append(
+                VariableIR(
+                    col=dummy_col,
+                    symbol="__feas_obj__",
+                    indices=(),
+                    var_type=VarType.FREE,
+                    lower=0.0,
+                    upper=0.0,
+                    initial=0.0,
+                )
+            )
+            feas_opts = dict(problem.options)
+            feas_opts["optcr"] = 0.0
+            feas_opts["optca"] = 0.0
+            feas_opts["nodlim"] = min(nodlim, 5000)
+            feas_opts["reslim"] = rem_time
+            feas_prob = OptimizationProblem(
+                model_name=f"{problem.model_name}__feas",
+                problem_type=ProblemType.MIP,
+                sense=ObjSense.MIN,
+                objective_var="__feas_obj__",
+                objective_col=dummy_col,
+                variables=feas_vars,
+                equations=problem.equations,
+                options=feas_opts,
+            )
+            feas_res = self.solve(feas_prob)
+            total_iters += feas_res.iterations
+            nodes_explored += feas_res.nodes
+            elapsed = time.perf_counter() - t0
+
+            if feas_res.model_status == ModelStatus.INTEGER_INFEASIBLE:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.NORMAL_COMPLETION,
+                    model_status=ModelStatus.INTEGER_INFEASIBLE,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="Root LP relaxation is unbounded, but no feasible integer solution exists",
+                )
+            if feas_res.has_feasible_solution:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.NORMAL_COMPLETION,
+                    model_status=ModelStatus.UNBOUNDED,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="MIP is unbounded (unbounded LP relaxation with verified feasible integer point)",
+                )
             return SolveResult(
                 solver_name=self.name,
-                solve_status=SolveStatus.NORMAL_COMPLETION,
-                model_status=ModelStatus.UNBOUNDED,
+                solve_status=SolveStatus.RESOURCE_INTERRUPT,
+                model_status=ModelStatus.NO_SOLUTION,
                 iterations=total_iters,
                 nodes=nodes_explored,
-                solve_time=time.perf_counter() - t0,
-                message="Root LP relaxation is unbounded",
+                solve_time=elapsed,
+                message=f"Root LP relaxation is unbounded and integer feasibility could not be determined: {feas_res.message}",
             )
         if not root_res.is_optimal or root_res.objective_value is None:
             return SolveResult(
@@ -355,6 +414,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 if gap_abs <= optca or gap_rel <= optcr:
                     # Pruned due to positive optimality gap tolerance: track true global lower bound
                     min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node.priority)
+                    pruned_by_tol = True
                     heap.clear()
                     break
 
@@ -384,6 +444,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 gap_rel = gap_abs / max(1.0, abs(best_incumbent_obj))
                 if gap_abs <= optca or gap_rel <= optcr:
                     min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node_obj)
+                    pruned_by_tol = True
                     continue
 
             frac = _most_fractional(res.primal, node.bounds, tol=INT_TOL)
@@ -442,11 +503,13 @@ class BranchAndBoundMIPSolver(SolverBackend):
         gap_abs = max(0.0, best_incumbent_obj - true_bound)
         mip_gap = gap_abs / max(1.0, abs(best_incumbent_obj))
 
+        # Return OPTIMAL ONLY when absolute gap is proven within OPT_PROOF_TOL (1e-9)
+        # (never overwrite a positive absolute gap like 0.6 on a 1e10 offset to OPTIMAL / gap=0!).
         proven_optimal = (
             not hit_limit
             and not had_interrupted_node
             and not heap
-            and mip_gap <= OPT_PROOF_TOL
+            and gap_abs <= OPT_PROOF_TOL
         )
 
         if proven_optimal:
@@ -458,13 +521,16 @@ class BranchAndBoundMIPSolver(SolverBackend):
             mstat = ModelStatus.INTEGER_SOLUTION
             if hit_limit:
                 sstat = SolveStatus.RESOURCE_INTERRUPT
-                msg = f"Feasible integer solution found at node/time limit (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+                msg = f"Feasible integer solution found at node/time limit (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
             elif had_interrupted_node:
                 sstat = interrupted_solve_status or SolveStatus.ITERATION_INTERRUPT
-                msg = f"Feasible integer solution found with interrupted node(s) (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+                msg = f"Feasible integer solution found with interrupted node(s) (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
+            elif pruned_by_tol or gap_abs > OPT_PROOF_TOL:
+                sstat = SolveStatus.NORMAL_COMPLETION
+                msg = f"Feasible integer solution within optcr/optca tolerance (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
             else:
                 sstat = SolveStatus.NORMAL_COMPLETION
-                msg = f"Feasible integer solution within optcr/optca tolerance (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+                msg = f"Feasible integer solution found (gap={mip_gap:.4%}, {nodes_explored} nodes)"
 
         return SolveResult(
             solver_name=self.name,

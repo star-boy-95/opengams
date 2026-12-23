@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.ir import VarType
-from opengams.lang.runtime import ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
+from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
 
 def _clean_num(val: float) -> Any:
@@ -79,14 +79,24 @@ def context_to_ogdx_dict(
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
+        eps_keys = getattr(sym, "eps_keys", set())
+        ordered_keys = list(sym.values.keys())
+        seen_keys = set(ordered_keys)
+        for ek in sorted(eps_keys):
+            if ek not in seen_keys:
+                ordered_keys.append(ek)
+                seen_keys.add(ek)
+        entries: list[dict[str, Any]] = []
+        for k in ordered_keys:
+            if k in eps_keys:
+                entries.append({"key": list(k), "value": "EPS"})
+            else:
+                entries.append({"key": list(k), "value": _clean_num(sym.values[k])})
         payload["parameters"][name] = {
             "domain": sym.domain,
             "description": sym.description,
             "is_scalar": sym.is_scalar,
-            "values": [
-                {"key": list(k), "value": _clean_num(v)}
-                for k, v in sym.values.items()
-            ],
+            "values": entries,
         }
 
     for name, sym in ctx.vars.items():
@@ -142,12 +152,40 @@ def save_ogdx(
     return target
 
 
+def _validate_param_key_domain(
+    ctx: ExecutionContext,
+    param_name: str,
+    domain: list[str],
+    key: tuple[str, ...],
+) -> None:
+    """Validate parameter key against declared domain sets in ctx (skipping '*')."""
+    if not domain:
+        if key != ():
+            raise OpenGAMSError(
+                f"Scalar parameter {param_name!r} cannot load indexed key {key!r}"
+            )
+        return
+    if len(key) != len(domain):
+        raise OpenGAMSError(
+            f"Parameter {param_name!r} expects {len(domain)} index(es) for domain {domain}, got {key!r}"
+        )
+    for pos, dom_name in enumerate(domain):
+        if dom_name == "*":
+            continue
+        dset = ctx.resolve_set(dom_name)
+        if dset is not None and (key[pos],) not in dset.element_set:
+            raise OpenGAMSError(
+                f"Domain violation loading parameter {param_name!r}: "
+                f"element {key[pos]!r} is not in set {dom_name!r}"
+            )
+
+
 def load_ogdx(
     ctx: ExecutionContext,
     path: str | Path,
     symbols: Optional[list[str]] = None,
 ) -> None:
-    """Load sets, parameters, and variables from an OGDX JSON file into an ExecutionContext."""
+    """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext."""
     target = Path(path)
     if not target.exists():
         raise OpenGAMSError(f"OGDX file not found: {target}")
@@ -156,7 +194,8 @@ def load_ogdx(
     sets_map = {name.lower(): sdata for name, sdata in data.get("sets", {}).items()}
     params_map = {name.lower(): pdata for name, pdata in data.get("parameters", {}).items()}
     vars_map = {name.lower(): vdata for name, vdata in data.get("variables", {}).items()}
-    all_available = set(sets_map) | set(params_map) | set(vars_map)
+    eqs_map = {name.lower(): edata for name, edata in data.get("equations", {}).items()}
+    all_available = set(sets_map) | set(params_map) | set(vars_map) | set(eqs_map)
 
     want: Optional[set[str]] = None
     if symbols is not None:
@@ -188,7 +227,8 @@ def load_ogdx(
     for low, pdata in params_map.items():
         if want is not None and low not in want:
             continue
-        sym = ctx.params.get(low)
+        existing_sym = ctx.params.get(low)
+        sym = existing_sym
         if sym is None:
             sym = ParamSymbol(
                 name=low,
@@ -196,14 +236,30 @@ def load_ogdx(
                 description=pdata.get("description", ""),
                 is_scalar=bool(pdata.get("is_scalar", False)),
             )
-        else:
-            sym.values.clear()
-            if hasattr(sym, "eps_keys"):
-                sym.eps_keys.clear()
+        # Validate all entries against declared domain of existing ctx parameter before mutating state
+        parsed_entries: list[tuple[tuple[str, ...], bool, Optional[float]]] = []
         for rec in pdata.get("values", []):
             key = tuple(str(x).lower() for x in rec.get("key", []))
-            val = _parse_num(rec.get("value"))
-            if val is not None:
+            if existing_sym is not None and sym.domain:
+                _validate_param_key_domain(ctx, low, sym.domain, key)
+            raw_val = rec.get("value")
+            is_eps = bool(rec.get("eps")) or (
+                isinstance(raw_val, str) and raw_val.strip().upper() == "EPS"
+            )
+            if is_eps:
+                parsed_entries.append((key, True, None))
+            else:
+                val = _parse_num(raw_val)
+                parsed_entries.append((key, False, val))
+
+        sym.values.clear()
+        if hasattr(sym, "eps_keys"):
+            sym.eps_keys.clear()
+        for key, is_eps, val in parsed_entries:
+            if is_eps:
+                sym.eps_keys.add(key)
+                sym.values.pop(key, None)
+            elif val is not None:
                 sym.set(key, val)
         ctx.params[low] = sym
 
@@ -246,7 +302,7 @@ def load_ogdx(
                 and up is not None
                 and math.isfinite(lo)
                 and math.isfinite(up)
-                and abs(lo - up) <= 1e-12
+                and lo == up
             ):
                 sym.lower[key] = lo
                 sym.upper[key] = up
@@ -258,6 +314,29 @@ def load_ogdx(
                 if up is not None and up != dup:
                     sym.upper[key] = up
         ctx.vars[low] = sym
+
+    for low, edata in eqs_map.items():
+        if want is not None and low not in want:
+            continue
+        sym = ctx.eqs.get(low)
+        if sym is None:
+            sym = EqSymbol(
+                name=low,
+                domain=edata.get("domain", []),
+                description=edata.get("description", ""),
+            )
+        else:
+            sym.level.clear()
+            sym.marginal.clear()
+        for rec in edata.get("records", []):
+            key = tuple(str(x).lower() for x in rec.get("key", []))
+            lvl = _parse_num(rec.get("level"))
+            mrg = _parse_num(rec.get("marginal"))
+            if lvl is not None:
+                sym.level[key] = lvl
+            if mrg is not None:
+                sym.marginal[key] = mrg
+        ctx.eqs[low] = sym
 
 
 def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:

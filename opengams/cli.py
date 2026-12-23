@@ -12,13 +12,12 @@ from typing import Any, Optional
 from opengams.errors import OpenGAMSError
 from opengams.gdx import ogdx as ogdx_mod
 from opengams.gdx.ogdx import save_ogdx
-from opengams.lang import ast_nodes as ast
-from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.solvers.registry import DEFAULT_REGISTRY
+from opengams.studio.server import _needs_full_execution_for_export
 
 
 def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
@@ -65,27 +64,6 @@ def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) 
         raise OpenGAMSError(
             f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
         )
-
-
-def _count_solves(stmts: list[ast.Statement]) -> tuple[int, bool]:
-    """Return (solve_count, has_control_flow_solve)."""
-    count = 0
-    in_control = False
-    for stmt in stmts:
-        if isinstance(stmt, ast.SolveStmt):
-            count += 1
-        elif isinstance(stmt, ast.LoopStmt):
-            sub_c, _ = _count_solves(stmt.body)
-            count += sub_c
-            if sub_c:
-                in_control = True
-        elif isinstance(stmt, ast.IfStmt):
-            c1, _ = _count_solves(stmt.then_body)
-            c2, _ = _count_solves(stmt.else_body)
-            count += c1 + c2
-            if c1 or c2:
-                in_control = True
-    return count, in_control
 
 
 def _clean_ogdx_num(val: float) -> Any:
@@ -215,14 +193,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
     overrides = _parse_param_overrides(args.param or [])
     base_dir = str(path.parent.resolve())
     source = path.read_text(encoding="utf-8")
-    program = parse_gams(source, base_dir=base_dir)
 
     fmt = args.format.lower()
     if fmt == "json":
         check_only = False
     else:
-        solve_count, in_control = _count_solves(program.statements)
-        check_only = not (solve_count > 1 or in_control)
+        check_only = not _needs_full_execution_for_export(
+            source, base_dir=base_dir, allow_file_io=True
+        )
 
     rt = GAMSRuntime(
         forced_solver=getattr(args, "solver", None),
@@ -230,7 +208,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         param_overrides=overrides,
         check_only=check_only,
     )
-    ctx = rt.run_program(program)
+    ctx = rt.run_source(source)
     _validate_param_overrides(overrides, ctx)
 
     if fmt == "json":
@@ -298,6 +276,7 @@ def _cmd_studio(args: argparse.Namespace) -> int:
         port=args.port,
         open_browser=not args.no_open,
         allow_remote=args.allow_remote,
+        allowed_hosts=args.allowed_host,
     )
     return 0
 
@@ -349,6 +328,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow binding Studio to a non-loopback network interface",
     )
+    p_stu.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Additional allowed Host header value(s) for remote Studio access (repeatable)",
+    )
     p_stu.set_defaults(func=_cmd_studio)
 
     return parser
@@ -359,7 +344,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
     try:
         return args.func(args)
-    except (OpenGAMSError, FileNotFoundError) as exc:
+    except (OpenGAMSError, FileNotFoundError, RecursionError, json.JSONDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
         return 2
 

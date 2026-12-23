@@ -278,10 +278,14 @@ def validate_problem(problem: OptimizationProblem) -> None:
                 + f". {hint}."
             )
 
-    # Validate finite numeric data (reject NaN everywhere; reject +/-inf in coefficients/RHS/initial)
+    # Validate finite numeric data (reject NaN everywhere; reject invalid +/-inf bound directions & non-finite coeffs/RHS)
     for v in problem.variables:
         if math.isnan(v.lower) or math.isnan(v.upper):
             raise ModelError(f"Variable {v.full_name} has NaN bound ([{v.lower}, {v.upper}])")
+        if v.lower == INF:
+            raise ModelError(f"Variable {v.full_name} has invalid lower bound +INF")
+        if v.upper == -INF:
+            raise ModelError(f"Variable {v.full_name} has invalid upper bound -INF")
         if not math.isfinite(v.initial):
             raise ModelError(f"Variable {v.full_name} has non-finite initial level ({v.initial})")
 
@@ -338,13 +342,12 @@ def verify_primal_feasibility(
         if eq.sense == EqSense.FREE:
             continue
         try:
-            res, _ = eq.eval_residual(x)
+            res, grad = eq.eval_residual(x)
         except Exception as exc:
             return False, float("inf"), f"Evaluation error in {eq.full_name}: {exc}"
         if not math.isfinite(res):
             return False, float("inf"), f"Non-finite residual in {eq.full_name}: {res}"
 
-        scale = max(1.0, abs(eq.rhs))
         if eq.sense == EqSense.EQ:
             viol = abs(res)
         elif eq.sense == EqSense.LE:
@@ -354,8 +357,23 @@ def verify_primal_feasibility(
         else:
             viol = 0.0
 
-        if viol > feas_tol * scale and viol > max_viol:
-            max_viol = viol
-            worst_msg = f"Equation {eq.full_name} violated by {viol:.3e}"
+        # Check BOTH unscaled residual (tight relative cap for large RHS) AND row-normalized residual
+        # (so tiny-coefficient rows like `1e-8*x >= 1e-8` cannot hide full-unit violations).
+        if eq.is_linear and eq.linear_coeffs:
+            row_norm = max(abs(c) for c in eq.linear_coeffs.values())
+        elif grad:
+            row_norm = max(abs(g) for g in grad.values())
+        else:
+            row_norm = 1.0
 
-    return (max_viol <= feas_tol and not worst_msg), max_viol, worst_msg
+        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_norm))
+        norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
+        is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > feas_tol)
+
+        if is_violated:
+            eff_viol = max(viol, norm_viol if row_norm < 1.0 else viol)
+            if eff_viol > max_viol or not worst_msg:
+                max_viol = max(max_viol, eff_viol)
+                worst_msg = f"Equation {eq.full_name} violated by {viol:.3e} (norm {norm_viol:.3e})"
+
+    return (not worst_msg), max_viol, worst_msg
