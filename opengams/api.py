@@ -7,7 +7,7 @@ independence, and direct export to .gms GAMS source code.
 
 from __future__ import annotations
 
-import itertools
+import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence, Union
 
@@ -21,6 +21,7 @@ from opengams.ir import (
     SolveResult,
     VariableIR,
     VarType,
+    validate_problem,
 )
 from opengams.lang.ad import (
     AffineExpr,
@@ -41,6 +42,25 @@ from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
 
+def _fmt_gams_float(val: float) -> str:
+    f = float(val)
+    if f == 0.0:
+        f = 0.0
+    return repr(f)
+
+
+def _default_var_bounds(var_type: VarType) -> tuple[float, float]:
+    if var_type == VarType.POSITIVE:
+        return (0.0, float("inf"))
+    if var_type == VarType.NEGATIVE:
+        return (float("-inf"), 0.0)
+    if var_type == VarType.BINARY:
+        return (0.0, 1.0)
+    if var_type == VarType.INTEGER:
+        return (0.0, float("inf"))
+    return (float("-inf"), float("inf"))
+
+
 # ---------------------------------------------------------------------------
 # Python Algebraic Expression Wrapper
 # ---------------------------------------------------------------------------
@@ -58,7 +78,7 @@ class PyExpr:
         if isinstance(val, PyExpr):
             return val
         if isinstance(val, (int, float)):
-            return PyExpr(sym_const(float(val)), f"{val:g}")
+            return PyExpr(sym_const(float(val)), _fmt_gams_float(float(val)))
         if isinstance(val, Variable) and not val.domain:
             return val[()]
         if isinstance(val, Parameter) and not val.domain:
@@ -104,6 +124,9 @@ class PyExpr:
         o = PyExpr.wrap(other)
         return PyExpr(sym_pow(self.inner, o.inner), f"({self.gams_text} ** {o.gams_text})")
 
+    def __rpow__(self, other: Any) -> PyExpr:
+        return PyExpr.wrap(other).__pow__(self)
+
     def __le__(self, other: Any) -> ConstraintSpec:  # type: ignore[override]
         return ConstraintSpec(self, EqSense.LE, PyExpr.wrap(other))
 
@@ -119,6 +142,11 @@ class ConstraintSpec:
     lhs: PyExpr
     sense: EqSense
     rhs: PyExpr
+
+    def __bool__(self) -> bool:
+        raise TypeError(
+            "Chained comparisons like '2 <= x <= 5' are not supported; define two separate constraints instead."
+        )
 
 
 def Sum(iterable: Iterable[Any]) -> PyExpr:
@@ -190,7 +218,7 @@ class Container:
             var_type=var.var_type,
             lower=lo,
             upper=up,
-            initial=var.l.get(key, 0.0),
+            initial=var._initial_level(key),
             description=var.description,
         )
         self._col_to_var.append(vir)
@@ -221,7 +249,10 @@ class Set:
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        self.records: list[str] = [str(r).lower() for r in (records or [])]
+        self.records: list[Union[str, tuple[str, ...]]] = [
+            tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
+            for r in (records or [])
+        ]
         container.sets[self.name] = self
 
     def __iter__(self):
@@ -262,6 +293,52 @@ class Parameter:
     def __setitem__(self, key: Any, value: float) -> None:
         self.records[_norm_key(key)] = float(value)
 
+    def _as_scalar_expr(self) -> PyExpr:
+        if self.domain:
+            raise TypeError(f"Indexed parameter {self.name!r} must be indexed before arithmetic operations")
+        return PyExpr.wrap(self)
+
+    def __float__(self) -> float:
+        if self.domain:
+            raise TypeError(f"Cannot convert indexed parameter {self.name!r} to float")
+        return float(self.records.get((), 0.0))
+
+    def __neg__(self) -> PyExpr:
+        return -self._as_scalar_expr()
+
+    def __pos__(self) -> PyExpr:
+        return +self._as_scalar_expr()
+
+    def __add__(self, other: Any) -> PyExpr:
+        return self._as_scalar_expr() + other
+
+    def __radd__(self, other: Any) -> PyExpr:
+        return other + self._as_scalar_expr()
+
+    def __sub__(self, other: Any) -> PyExpr:
+        return self._as_scalar_expr() - other
+
+    def __rsub__(self, other: Any) -> PyExpr:
+        return other - self._as_scalar_expr()
+
+    def __mul__(self, other: Any) -> PyExpr:
+        return self._as_scalar_expr() * other
+
+    def __rmul__(self, other: Any) -> PyExpr:
+        return other * self._as_scalar_expr()
+
+    def __truediv__(self, other: Any) -> PyExpr:
+        return self._as_scalar_expr() / other
+
+    def __rtruediv__(self, other: Any) -> PyExpr:
+        return other / self._as_scalar_expr()
+
+    def __pow__(self, other: Any) -> PyExpr:
+        return self._as_scalar_expr() ** other
+
+    def __rpow__(self, other: Any) -> PyExpr:
+        return other ** self._as_scalar_expr()
+
 
 class Variable:
     def __init__(
@@ -284,21 +361,34 @@ class Variable:
         self.m: dict[tuple[str, ...], float] = {}
         container.variables[self.name] = self
 
+    @staticmethod
+    def _lookup_attr(mapping: dict[Any, float], key: tuple[str, ...]) -> Optional[float]:
+        if key in mapping:
+            return float(mapping[key])
+        if len(key) == 1 and key[0] in mapping:
+            return float(mapping[key[0]])
+        for mk, mv in mapping.items():
+            if _norm_key(mk) == key:
+                return float(mv)
+        return None
+
+    def _initial_level(self, key: tuple[str, ...]) -> float:
+        val = self._lookup_attr(self.l, key)
+        return val if val is not None else 0.0
+
     def _effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
-        if key in self.fx:
-            v = self.fx[key]
-            return (v, v)
-        if self.var_type == VarType.POSITIVE:
-            dlo, dup = 0.0, float("inf")
-        elif self.var_type == VarType.NEGATIVE:
-            dlo, dup = float("-inf"), 0.0
-        elif self.var_type == VarType.BINARY:
-            dlo, dup = 0.0, 1.0
-        elif self.var_type == VarType.INTEGER:
-            dlo, dup = 0.0, float("inf")
-        else:
-            dlo, dup = float("-inf"), float("inf")
-        return (self.lo.get(key, dlo), self.up.get(key, dup))
+        fx = self._lookup_attr(self.fx, key)
+        if fx is not None:
+            return (fx, fx)
+        dlo, dup = _default_var_bounds(self.var_type)
+        lo = self._lookup_attr(self.lo, key)
+        up = self._lookup_attr(self.up, key)
+        lo_val = dlo if lo is None else lo
+        up_val = dup if up is None else up
+        if self.var_type == VarType.BINARY:
+            lo_val = max(0.0, lo_val)
+            up_val = min(1.0, up_val)
+        return (lo_val, up_val)
 
     def __getitem__(self, key: Any) -> PyExpr:
         k = _norm_key(key)
@@ -332,19 +422,33 @@ class Variable:
     @property
     def records(self) -> list[dict[str, Any]]:
         out = []
-        keys = sorted(set(self.l.keys()) | set(self.m.keys()))
+        keys = sorted(
+            {_norm_key(k) for k in self.l}
+            | {_norm_key(k) for k in self.m}
+            | {_norm_key(k) for k in self.lo}
+            | {_norm_key(k) for k in self.up}
+            | {_norm_key(k) for k in self.fx}
+        )
         for k in keys:
             lo, up = self._effective_bounds(k)
+            lvl = self._lookup_attr(self.l, k)
+            mrg = self._lookup_attr(self.m, k)
             out.append({
                 "key": k,
                 "lower": lo,
-                "level": self.l.get(k, 0.0),
+                "level": lvl if lvl is not None else 0.0,
                 "upper": up,
-                "marginal": self.m.get(k, 0.0),
+                "marginal": mrg if mrg is not None else 0.0,
             })
         return out
 
-    # Support using scalar Variable directly in expressions (e.g. `z == Sum(...)`)
+    # Support using scalar Variable directly in expressions (e.g. `z == Sum(...)`, `-z`, `z/2`, `z**2`)
+    def __neg__(self) -> PyExpr:
+        return -self[()]
+
+    def __pos__(self) -> PyExpr:
+        return +self[()]
+
     def __add__(self, other: Any) -> PyExpr:
         return self[()] + other
 
@@ -362,6 +466,18 @@ class Variable:
 
     def __rmul__(self, other: Any) -> PyExpr:
         return other * self[()]
+
+    def __truediv__(self, other: Any) -> PyExpr:
+        return self[()] / other
+
+    def __rtruediv__(self, other: Any) -> PyExpr:
+        return other / self[()]
+
+    def __pow__(self, other: Any) -> PyExpr:
+        return self[()] ** other
+
+    def __rpow__(self, other: Any) -> PyExpr:
+        return other ** self[()]
 
     def __le__(self, other: Any) -> ConstraintSpec:  # type: ignore[override]
         return self[()] <= other
@@ -410,6 +526,7 @@ class Model:
         sense: str = "MIN",
         objective: Optional[Variable] = None,
         description: str = "",
+        options: Optional[dict[str, Any]] = None,
     ) -> None:
         self.container = container
         self.name = name.lower()
@@ -418,11 +535,12 @@ class Model:
         self.sense = ObjSense.MIN if sense.lower().startswith("min") else ObjSense.MAX
         self.objective = objective
         self.description = description
+        self.options: dict[str, Any] = dict(options or {})
         self.last_result: Optional[SolveResult] = None
         self.last_problem: Optional[OptimizationProblem] = None
         container.models[self.name] = self
 
-    def build_ir(self) -> OptimizationProblem:
+    def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
         if self.objective is None:
             raise ModelError(f"Model {self.name!r} has no objective variable set")
         obj_col = self.container._alloc_var_col(self.objective, ())
@@ -433,13 +551,15 @@ class Model:
             else list(self.equations_spec)  # type: ignore[arg-type]
         )
 
-        # Ensure all variable bounds are synced
+        # Ensure all variable bounds and starting levels (.l) are synced
         for v in self.container.variables.values():
             for (vname, key), col in self.container._var_key_to_col.items():
                 if vname == v.name:
                     lo, up = v._effective_bounds(key)
-                    self.container._col_to_var[col].lower = lo
-                    self.container._col_to_var[col].upper = up
+                    vir = self.container._col_to_var[col]
+                    vir.lower = lo
+                    vir.upper = up
+                    vir.initial = v._initial_level(key)
 
         eq_irs: list[EquationIR] = []
         for eq in eq_objs:
@@ -464,13 +584,18 @@ class Model:
                 else:
                     assert isinstance(diff, NLNode)
                     node = diff
+                    rhs_const = 0.0
+                    if isinstance(spec.rhs.inner, AffineExpr) and spec.rhs.inner.is_constant():
+                        rhs_const = 0.0 if abs(spec.rhs.inner.const) < 1e-15 else float(spec.rhs.inner.const)
                     eq_irs.append(
                         EquationIR(
                             row=row,
                             symbol=eq.name,
                             indices=key,
                             sense=spec.sense,
+                            rhs=rhs_const,
                             is_linear=False,
+                            nl_node=node,
                             nl_eval=lambda xv, n=node: n.eval_and_grad(xv),
                             description=eq.description,
                             expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
@@ -482,7 +607,11 @@ class Model:
             if eir.is_linear:
                 eir.expr_text = format_affine_equation(eir.linear_coeffs, eir.rhs, eir.sense.value, var_names)
 
-        return OptimizationProblem(
+        merged_options: dict[str, object] = dict(self.options)
+        if options:
+            merged_options.update(options)
+
+        prob = OptimizationProblem(
             model_name=self.name,
             problem_type=self.problem_type,
             sense=self.sense,
@@ -490,10 +619,17 @@ class Model:
             objective_col=obj_col,
             variables=list(self.container._col_to_var),
             equations=eq_irs,
+            options=merged_options,
         )
+        validate_problem(prob)
+        return prob
 
-    def solve(self, solver: Optional[str] = None) -> SolveResult:
-        prob = self.build_ir()
+    def solve(
+        self,
+        solver: Optional[str] = None,
+        options: Optional[dict[str, Any]] = None,
+    ) -> SolveResult:
+        prob = self.build_ir(options=options)
         res = solve_problem(prob, solver_name=solver)
         self.last_problem = prob
         self.last_result = res
@@ -521,8 +657,16 @@ class Model:
         if self.container.sets:
             lines.append("Sets")
             for s in self.container.sets.values():
-                elems = ", ".join(s.records)
-                lines.append(f"   {s.name}  '{s.description}' / {elems} /")
+                dom = f"({','.join(d.name for d in s.domain)})" if s.domain else ""
+                desc = s.description.replace("'", "")
+                if s.records:
+                    elems = ", ".join(
+                        ".".join(r) if isinstance(r, tuple) else str(r)
+                        for r in s.records
+                    )
+                    lines.append(f"   {s.name}{dom}  '{desc}' / {elems} /")
+                else:
+                    lines.append(f"   {s.name}{dom}  '{desc}'")
             lines.append(";\n")
 
         # Emit scalar variables matching instantiated IR for exact fidelity
@@ -537,18 +681,27 @@ class Model:
                 lines.append(f"   {v.lp_name}")
             lines.append(";\n")
 
-        # Variable bounds
+        # Emit all effective variable bounds and non-zero initial levels at full precision
         for v in prob.variables:
-            if v.var_type == VarType.FREE:
-                if v.lower != float("-inf"):
-                    lines.append(f"{v.lp_name}.lo = {v.lower:g};")
-                if v.upper != float("inf"):
-                    lines.append(f"{v.lp_name}.up = {v.upper:g};")
-            elif v.var_type == VarType.POSITIVE:
-                if v.lower > 0:
-                    lines.append(f"{v.lp_name}.lo = {v.lower:g};")
-                if v.upper != float("inf"):
-                    lines.append(f"{v.lp_name}.up = {v.upper:g};")
+            lo, up = v.lower, v.upper
+            dlo, dup = _default_var_bounds(v.var_type)
+            if math.isfinite(lo) and math.isfinite(up) and abs(lo - up) <= 1e-12:
+                lines.append(f"{v.lp_name}.fx = {_fmt_gams_float(lo)};")
+            else:
+                if math.isfinite(lo):
+                    if lo != dlo:
+                        lines.append(f"{v.lp_name}.lo = {_fmt_gams_float(lo)};")
+                elif math.isfinite(dlo):
+                    lines.append(f"{v.lp_name}.lo = -inf;")
+
+                if math.isfinite(up):
+                    if up != dup:
+                        lines.append(f"{v.lp_name}.up = {_fmt_gams_float(up)};")
+                elif math.isfinite(dup):
+                    lines.append(f"{v.lp_name}.up = +inf;")
+
+            if v.initial != 0.0:
+                lines.append(f"{v.lp_name}.l = {_fmt_gams_float(v.initial)};")
 
         lines.append("\nEquations")
         for eq in prob.equations:
@@ -558,8 +711,18 @@ class Model:
         lp_var_names = [v.lp_name for v in prob.variables]
         for eq in prob.equations:
             if eq.is_linear:
-                txt = format_affine_equation(eq.linear_coeffs, eq.rhs, eq.sense.value, lp_var_names, max_terms=10000)
+                txt = format_affine_equation(
+                    eq.linear_coeffs,
+                    eq.rhs,
+                    eq.sense.value,
+                    lp_var_names,
+                    max_terms=10000,
+                    full_precision=True,
+                )
                 lines.append(f"{eq.lp_name}..  {txt} ;")
+            elif eq.nl_node is not None:
+                nl_txt = eq.nl_node.to_gams_str(lp_var_names)
+                lines.append(f"{eq.lp_name}..  {nl_txt} {eq.sense.value} 0 ;")
             else:
                 lines.append(f"{eq.lp_name}..  {eq.expr_text} ;")
 

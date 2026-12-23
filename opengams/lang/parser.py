@@ -17,7 +17,7 @@ DECL_KEYWORDS = {
     "parameter", "parameters",
     "table",
     "variable", "variables",
-    "free", "positive", "negative", "binary", "integer",
+    "free", "positive", "nonnegative", "negative", "binary", "integer",
     "equation", "equations",
     "model", "models",
     "solve",
@@ -25,18 +25,24 @@ DECL_KEYWORDS = {
     "option", "options",
     "loop",
     "if",
+    "while",
+    "for",
     "abort",
     "execute_unload", "execute_load",
 }
 
-VAR_TYPE_KEYWORDS = {"free", "positive", "negative", "binary", "integer"}
+VAR_TYPE_KEYWORDS = {"free", "positive", "nonnegative", "negative", "binary", "integer"}
 AGGREGATE_FUNCS = {"sum", "prod", "smin", "smax"}
 PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "mcp", "cns"}
 
 
-def parse_gams(source: str, base_dir: Optional[str] = None) -> ast.Program:
+def parse_gams(
+    source: str,
+    base_dir: Optional[str] = None,
+    allow_file_io: bool = True,
+) -> ast.Program:
     """Parse GAMS source text into a Program AST."""
-    pre = preprocess_gams(source, base_dir=base_dir)
+    pre = preprocess_gams(source, base_dir=base_dir, allow_file_io=allow_file_io)
     tokens = tokenize(pre)
     parser = GAMSParser(tokens, pre)
     return parser.parse_program()
@@ -160,6 +166,10 @@ class GAMSParser:
             return self.parse_loop_stmt()
         if kw == "if":
             return self.parse_if_stmt()
+        if kw == "while":
+            return self.parse_while_stmt()
+        if kw == "for":
+            return self.parse_for_stmt()
         if kw == "abort":
             return self.parse_abort_stmt()
         if kw in ("execute_unload", "execute_load"):
@@ -368,9 +378,11 @@ class GAMSParser:
             name_tok = self.expect("IDENT")
             desc = self._read_description_until_delim(stop_on_slash=True)
             val: Optional[float] = None
+            is_eps = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block().strip()
                 if raw:
+                    is_eps = raw.lower() == "eps"
                     val = _parse_gams_number(raw, name_tok.line)
             items.append(
                 ast.ScalarDeclItem(
@@ -378,6 +390,7 @@ class GAMSParser:
                     name=name_tok.value.lower(),
                     description=desc,
                     value=val,
+                    is_eps=is_eps,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -408,10 +421,11 @@ class GAMSParser:
             desc = self._read_description_until_delim(stop_on_slash=True)
 
             data: dict[tuple[str, ...], float] = {}
+            eps_keys: set[tuple[str, ...]] = set()
             has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block()
-                data = _parse_param_data(raw, len(domain), name_tok.line)
+                data, eps_keys = _parse_param_data(raw, len(domain), name_tok.line)
                 has_data = True
 
             items.append(
@@ -421,6 +435,7 @@ class GAMSParser:
                     domain=domain,
                     description=desc,
                     data=data,
+                    eps_keys=eps_keys,
                     has_data=has_data,
                 )
             )
@@ -457,13 +472,14 @@ class GAMSParser:
         end_off = semi_tok.raw_offset
         raw_table = self.pre.text[start_off:end_off]
 
-        data = _parse_table_body(raw_table, len(domain), name_tok.line)
+        data, eps_keys = _parse_table_body(raw_table, len(domain), name_tok.line)
         return ast.TableDecl(
             line=kw.line,
             name=name_tok.value.lower(),
             domain=domain,
             description=desc,
             data=data,
+            eps_keys=eps_keys,
         )
 
     # ------------------------------------------------------------------
@@ -475,6 +491,8 @@ class GAMSParser:
         var_type = "free"
         if first.value.lower() in VAR_TYPE_KEYWORDS:
             var_type = first.value.lower()
+            if var_type == "nonnegative":
+                var_type = "positive"
             # Expect 'variable' or 'variables'
             self.skip_newlines()
             nxt = self.peek()
@@ -590,22 +608,55 @@ class GAMSParser:
 
     def parse_model_decl(self) -> ast.ModelDecl:
         kw = self.advance()
-        name_tok = self.expect("IDENT")
-        desc = self._read_description_until_delim(stop_on_slash=True)
-        raw = self._extract_slash_block()
-        eqs = [
-            e.strip().lower()
-            for e in re.split(r"[\s,]+", raw.strip())
-            if e.strip()
-        ]
-        if not eqs:
-            eqs = ["all"]
-        self.consume_optional_semicolon()
+        items: list[ast.ModelDeclItem] = []
+
+        while True:
+            self.skip_newlines()
+            tok = self.peek()
+            if tok.kind == "EOF":
+                break
+            if tok.kind == "PUNCT" and tok.value == ";":
+                self.advance()
+                break
+            if tok.kind == "PUNCT" and tok.value == ",":
+                self.advance()
+                continue
+            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
+                break
+
+            name_tok = self.expect("IDENT")
+            desc = self._read_description_until_delim(stop_on_slash=True)
+            eqs: list[str] = ["all"]
+            if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
+                raw = self._extract_slash_block()
+                eqs = [
+                    e.strip().lower()
+                    for e in re.split(r"[\s,]+", raw.strip())
+                    if e.strip()
+                ]
+                if not eqs:
+                    eqs = ["all"]
+            items.append(
+                ast.ModelDeclItem(
+                    line=name_tok.line,
+                    name=name_tok.value.lower(),
+                    description=desc,
+                    equations=eqs,
+                )
+            )
+            if self.peek().kind == "PUNCT" and self.peek().value == ",":
+                self.advance()
+
+        if not items:
+            raise ParseError("Empty Model declaration", kw.line, kw.col)
+
+        first = items[0]
         return ast.ModelDecl(
             line=kw.line,
-            name=name_tok.value.lower(),
-            description=desc,
-            equations=eqs,
+            name=first.name,
+            description=first.description,
+            equations=first.equations,
+            items=items,
         )
 
     def parse_solve_stmt(self) -> ast.SolveStmt:
@@ -687,15 +738,29 @@ class GAMSParser:
             val: Any = True
             if self.match("OP", "="):
                 self.skip_newlines()
+                neg = False
+                if self.peek().kind == "OP" and self.peek().value == "-":
+                    self.advance()
+                    neg = True
                 t = self.peek()
                 if t.kind == "NUMBER":
                     self.advance()
-                    val = float(t.value) if ("." in t.value or "e" in t.value.lower()) else int(t.value)
-                elif t.kind in ("IDENT", "STRING"):
+                    num = float(t.value) if ("." in t.value or "e" in t.value.lower()) else int(t.value)
+                    val = -num if neg else num
+                elif not neg and t.kind in ("IDENT", "STRING"):
                     self.advance()
                     val = t.value.lower() if t.kind == "IDENT" else t.value
                 else:
                     raise ParseError(f"Invalid option value {t.value!r}", t.line, t.col)
+            elif self.peek().kind == "PUNCT" and self.peek().value == ":":
+                # GAMS symbol display format specifier: option x:2; or option x:2:1:1;
+                fmt_parts: list[int] = []
+                while self.peek().kind == "PUNCT" and self.peek().value == ":":
+                    self.advance()
+                    self.skip_newlines()
+                    num_tok = self.expect("NUMBER")
+                    fmt_parts.append(int(float(num_tok.value)))
+                val = fmt_parts[0] if len(fmt_parts) == 1 else tuple(fmt_parts)
             opts[key] = val
             self.skip_newlines()
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -713,6 +778,9 @@ class GAMSParser:
         body: list[ast.Statement] = []
         while True:
             self.skip_newlines()
+            if self.peek().kind == "PUNCT" and self.peek().value == ";":
+                self.advance()
+                continue
             if self.peek().kind == "PUNCT" and self.peek().value == ")":
                 self.advance()
                 break
@@ -727,22 +795,128 @@ class GAMSParser:
         self.expect("PUNCT", "(")
         cond = self.parse_expr()
         self.expect("PUNCT", ",")
-        then_body: list[ast.Statement] = []
+
+        def _parse_branch_body() -> list[ast.Statement]:
+            stmts: list[ast.Statement] = []
+            while True:
+                self.skip_newlines()
+                tok = self.peek()
+                if tok.kind == "PUNCT" and tok.value == ";":
+                    self.advance()
+                    continue
+                if tok.kind == "PUNCT" and tok.value == ")":
+                    break
+                if tok.kind == "IDENT" and tok.value.lower() in ("elseif", "else"):
+                    break
+                if tok.kind == "EOF":
+                    raise ParseError("Unterminated if(...) statement", kw.line, kw.col)
+                stmts.append(self.parse_statement())
+            return stmts
+
+        then_body = _parse_branch_body()
+        elif_branches: list[tuple[int, ast.Expr, list[ast.Statement]]] = []
+        else_body: list[ast.Statement] = []
+        had_internal_else = False
+
         while True:
             self.skip_newlines()
+            tok = self.peek()
+            if tok.kind == "IDENT" and tok.value.lower() == "elseif":
+                etok = self.advance()
+                e_cond = self.parse_expr()
+                self.expect("PUNCT", ",")
+                e_body = _parse_branch_body()
+                elif_branches.append((etok.line, e_cond, e_body))
+            elif tok.kind == "IDENT" and tok.value.lower() == "else":
+                self.advance()
+                had_internal_else = True
+                else_body = _parse_branch_body()
+                break
+            else:
+                break
+
+        self.expect("PUNCT", ")")
+
+        # Also support legacy/outside-paren syntax: if(cond, ...;) else stmt;
+        if not had_internal_else:
+            self.skip_newlines()
+            if self.peek().kind == "IDENT" and self.peek().value.lower() == "else":
+                self.advance()
+                else_body = [self.parse_statement()]
+
+        self.consume_optional_semicolon()
+
+        # Fold elseif branches right-to-left into nested IfStmt nodes
+        tail_else = else_body
+        for eline, e_cond, e_body in reversed(elif_branches):
+            tail_else = [ast.IfStmt(line=eline, cond=e_cond, then_body=e_body, else_body=tail_else)]
+
+        return ast.IfStmt(line=kw.line, cond=cond, then_body=then_body, else_body=tail_else)
+
+    def parse_while_stmt(self) -> ast.WhileStmt:
+        kw = self.advance()
+        self.expect("PUNCT", "(")
+        cond = self.parse_expr()
+        self.expect("PUNCT", ",")
+        body: list[ast.Statement] = []
+        while True:
+            self.skip_newlines()
+            if self.peek().kind == "PUNCT" and self.peek().value == ";":
+                self.advance()
+                continue
             if self.peek().kind == "PUNCT" and self.peek().value == ")":
                 self.advance()
                 break
             if self.peek().kind == "EOF":
-                raise ParseError("Unterminated if(...) statement", kw.line, kw.col)
-            then_body.append(self.parse_statement())
-        else_body: list[ast.Statement] = []
-        self.skip_newlines()
-        if self.peek().kind == "IDENT" and self.peek().value.lower() == "else":
-            self.advance()
-            else_body.append(self.parse_statement())
+                raise ParseError("Unterminated while(...) statement", kw.line, kw.col)
+            body.append(self.parse_statement())
         self.consume_optional_semicolon()
-        return ast.IfStmt(line=kw.line, cond=cond, then_body=then_body, else_body=else_body)
+        return ast.WhileStmt(line=kw.line, cond=cond, body=body)
+
+    def parse_for_stmt(self) -> ast.ForStmt:
+        kw = self.advance()
+        self.expect("PUNCT", "(")
+        var_tok = self.expect("IDENT")
+        self.expect("OP", "=")
+        start = self.parse_expr()
+        dir_tok = self.expect("IDENT")
+        dir_low = dir_tok.value.lower()
+        if dir_low not in ("to", "downto"):
+            raise ParseError(
+                f"Expected 'to' or 'downto' in for(...) header, got {dir_tok.value!r}",
+                dir_tok.line,
+                dir_tok.col,
+            )
+        downto = dir_low == "downto"
+        end = self.parse_expr()
+        step: Optional[ast.Expr] = None
+        self.skip_newlines()
+        if self.peek().kind == "IDENT" and self.peek().value.lower() == "by":
+            self.advance()
+            step = self.parse_expr()
+        self.expect("PUNCT", ",")
+        body: list[ast.Statement] = []
+        while True:
+            self.skip_newlines()
+            if self.peek().kind == "PUNCT" and self.peek().value == ";":
+                self.advance()
+                continue
+            if self.peek().kind == "PUNCT" and self.peek().value == ")":
+                self.advance()
+                break
+            if self.peek().kind == "EOF":
+                raise ParseError("Unterminated for(...) statement", kw.line, kw.col)
+            body.append(self.parse_statement())
+        self.consume_optional_semicolon()
+        return ast.ForStmt(
+            line=kw.line,
+            var_name=var_tok.value.lower(),
+            start=start,
+            end=end,
+            step=step,
+            downto=downto,
+            body=body,
+        )
 
     def parse_abort_stmt(self) -> ast.AbortStmt:
         kw = self.advance()
@@ -887,21 +1061,38 @@ class GAMSParser:
         return self._parse_power()
 
     def _parse_power(self) -> ast.Expr:
+        # GAMS exponentiation (** and ^) is LEFT-associative: 2**3**2 == (2**3)**2 == 64
         base = self._parse_dollar()
+        while True:
+            tok = self.peek_non_nl()
+            if tok.kind == "OP" and tok.value in ("**", "^"):
+                self.skip_newlines()
+                self.advance()
+                exp = self._parse_power_operand()
+                base = ast.BinaryOp(line=tok.line, op="**", left=base, right=exp)
+            else:
+                break
+        return base
+
+    def _parse_power_operand(self) -> ast.Expr:
         tok = self.peek_non_nl()
-        if tok.kind == "OP" and tok.value in ("**", "^"):
+        if tok.kind == "OP" and tok.value in ("+", "-"):
             self.skip_newlines()
             self.advance()
-            exp = self._parse_unary()
-            return ast.BinaryOp(line=tok.line, op="**", left=base, right=exp)
-        return base
+            return ast.UnaryOp(line=tok.line, op=tok.value, operand=self._parse_power_operand())
+        return self._parse_dollar()
 
     def _parse_dollar(self) -> ast.Expr:
         expr = self._parse_primary()
-        while self.peek().kind == "OP" and self.peek().value == "$":
-            tok = self.advance()
-            cond = self._parse_dollar_cond_expr()
-            expr = ast.DollarCond(line=tok.line, expr=expr, cond=cond)
+        while True:
+            tok = self.peek_non_nl()
+            if tok.kind == "OP" and tok.value == "$":
+                self.skip_newlines()
+                tok = self.advance()
+                cond = self._parse_dollar_cond_expr()
+                expr = ast.DollarCond(line=tok.line, expr=expr, cond=cond)
+            else:
+                break
         return expr
 
     def _parse_dollar_cond_expr(self) -> ast.Expr:
@@ -939,10 +1130,16 @@ class GAMSParser:
                 return ast.NumberLit(line=tok.line, value=float("inf"))
             if low == "eps":
                 self.advance()
-                return ast.NumberLit(line=tok.line, value=0.0)
+                return ast.NumberLit(line=tok.line, value=0.0, is_eps=True)
             if low == "pi":
                 self.advance()
                 return ast.NumberLit(line=tok.line, value=3.141592653589793)
+            if low == "yes":
+                self.advance()
+                return ast.NumberLit(line=tok.line, value=1.0)
+            if low == "no":
+                self.advance()
+                return ast.NumberLit(line=tok.line, value=0.0)
 
             # Aggregation: sum(domain, expr), prod(...), smin(...), smax(...)
             # Disambiguate e.g. variable `prod(t)` from aggregate `prod(t, expr)` by checking
@@ -1104,21 +1301,42 @@ class GAMSParser:
                 is_literal=True,
             )
 
-        # Identifier with optional lead/lag: t-1, t+1, t--1, t++1
+        # Identifier with optional lead/lag: t-1, t+1, t--1, t++1, t-k, t+k
         if tok.kind == "IDENT":
             ident = self.advance()
             nxt = self.peek()
             if nxt.kind == "OP" and nxt.value in ("+", "-", "++", "--"):
                 op = self.advance().value
-                # Parse lag integer or simple expression
-                num_tok = self.expect("NUMBER")
-                offset = int(float(num_tok.value))
                 circular = op in ("++", "--")
-                signed_lag = -offset if op in ("-", "--") else offset
+                is_neg = op in ("-", "--")
+                self.skip_newlines()
+                rhs_expr = self._parse_multiplicative()
+                lag_expr: ast.Expr = (
+                    ast.UnaryOp(line=ident.line, op="-", operand=rhs_expr)
+                    if is_neg
+                    else rhs_expr
+                )
+                # Handle chained additive terms like t - k + 1
+                while self.peek().kind == "OP" and self.peek().value in ("+", "-"):
+                    op2 = self.advance().value
+                    rhs2 = self._parse_multiplicative()
+                    lag_expr = ast.BinaryOp(line=ident.line, op=op2, left=lag_expr, right=rhs2)
+
+                static_lag = 0
+                if isinstance(rhs_expr, ast.NumberLit) and lag_expr is rhs_expr:
+                    static_lag = int(round(rhs_expr.value))
+                elif (
+                    isinstance(lag_expr, ast.UnaryOp)
+                    and lag_expr.op == "-"
+                    and isinstance(lag_expr.operand, ast.NumberLit)
+                ):
+                    static_lag = -int(round(lag_expr.operand.value))
+
                 return ast.IndexArg(
                     line=ident.line,
                     expr=ast.SymbolRef(line=ident.line, name=ident.value.lower()),
-                    lag=signed_lag,
+                    lag=static_lag,
+                    lag_expr=lag_expr,
                     circular=circular,
                 )
             return ast.IndexArg(
@@ -1159,6 +1377,10 @@ def _parse_gams_number(text: str, line: int) -> float:
         return float("-inf")
     if s == "eps":
         return 0.0
+    if s == "yes":
+        return 1.0
+    if s == "no":
+        return 0.0
     if s in ("na", "undf"):
         return float("nan")
     try:
@@ -1167,7 +1389,10 @@ def _parse_gams_number(text: str, line: int) -> float:
         raise ParseError(f"Invalid numeric literal {text!r}", line) from exc
 
 
-def _expand_range_label(token: str) -> list[str]:
+MAX_RANGE_EXPANSION = 10000
+
+
+def _expand_range_label(token: str, line: int = 0) -> list[str]:
     """Expand GAMS range syntax like t1*t5 or 1*10 -> ['t1','t2','t3','t4','t5']."""
     if "*" not in token:
         return [token]
@@ -1181,181 +1406,314 @@ def _expand_range_label(token: str) -> list[str]:
         prefix = m1.group(1)
         start = int(m1.group(2))
         end = int(m2.group(2))
-        width = len(m1.group(2)) if (m1.group(2).startswith("0") and len(m1.group(2)) == len(m2.group(2))) else 0
-        if start <= end and (end - start) <= 10000:
-            out = []
-            for k in range(start, end + 1):
-                num_str = str(k).zfill(width) if width else str(k)
-                out.append(f"{prefix}{num_str}")
-            return out
+        if start > end:
+            raise ParseError(f"Invalid descending set range {token!r}", line)
+        if (end - start) > MAX_RANGE_EXPANSION:
+            raise ParseError(
+                f"Set range {token!r} expands to {end - start + 1} elements, exceeding maximum of {MAX_RANGE_EXPANSION}",
+                line,
+            )
+        width = (
+            len(m1.group(2))
+            if (m1.group(2).startswith("0") and len(m1.group(2)) == len(m2.group(2)))
+            else 0
+        )
+        out = []
+        for k in range(start, end + 1):
+            num_str = str(k).zfill(width) if width else str(k)
+            out.append(f"{prefix}{num_str}")
+        return out
     return [token]
 
 
-def _split_label_tuple(raw_label: str) -> list[tuple[str, ...]]:
-    """Split a possibly dotted tuple with optional ranges, e.g. 'a.b' or 't1*t3'."""
-    # Remove outer quotes from each dotted segment
-    segs: list[list[str]] = []
-    # Split by '.' outside quotes
-    parts: list[str] = []
-    cur: list[str] = []
-    in_q: Optional[str] = None
-    for ch in raw_label:
-        if in_q:
-            if ch == in_q:
-                in_q = None
-            else:
-                cur.append(ch)
-        else:
-            if ch in ("'", '"'):
-                in_q = ch
-            elif ch == ".":
-                parts.append("".join(cur).strip().lower())
-                cur = []
-            else:
-                cur.append(ch)
-    parts.append("".join(cur).strip().lower())
+def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str, ...]], int]:
+    """Consume a GAMS label/tuple expression starting at `pos`.
 
-    for p in parts:
-        segs.append(_expand_range_label(p))
+    Supports:
+    - Quoted single labels preserving internal dots: 'v1.0' -> [('v1.0',)]
+    - Dotted tuples: 'a'.'b' -> [('a', 'b')], a.b -> [('a', 'b')]
+    - Tuple grouping: a.(b,c) -> [('a', 'b'), ('a', 'c')]
+    - Cartesian tuple grouping: (a,b).(c,d) -> [('a','c'), ('a','d'), ('b','c'), ('b','d')]
+    - Unquoted ranges: t1*t3 -> [('t1',), ('t2',), ('t3',)]
+    """
+    n = len(text)
 
-    # Cartesian product of segments
-    result: list[tuple[str, ...]] = [()]
-    for seg in segs:
-        result = [r + (item,) for r in result for item in seg]
-    return result
+    def _parse_factor(idx: int) -> tuple[list[tuple[str, ...]], int]:
+        if idx >= n:
+            raise ParseError("Expected label in data block", line)
+        ch = text[idx]
+
+        # Quoted label (literal: do NOT split on '.' or expand '*')
+        if ch in ("'", '"'):
+            quote = ch
+            idx += 1
+            buf: list[str] = []
+            while idx < n:
+                c = text[idx]
+                if c == quote:
+                    if idx + 1 < n and text[idx + 1] == quote:
+                        buf.append(quote)
+                        idx += 2
+                        continue
+                    idx += 1
+                    break
+                buf.append(c)
+                idx += 1
+            else:
+                raise ParseError("Unterminated quoted label in data block", line)
+            return [(("".join(buf)).lower(),)], idx
+
+        # Parenthesized tuple group: (b, c, d1*d3)
+        if ch == "(":
+            idx += 1
+            group_tuples: list[tuple[str, ...]] = []
+            while idx < n:
+                while idx < n and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < n and text[idx] == ")":
+                    idx += 1
+                    break
+                sub_tuples, idx = _consume_label_expr(text, idx, line)
+                group_tuples.extend(sub_tuples)
+                while idx < n and text[idx] in (" ", "\t", "\r", "\n"):
+                    idx += 1
+                if idx < n and text[idx] == ",":
+                    idx += 1
+                    continue
+                if idx < n and text[idx] == ")":
+                    idx += 1
+                    break
+                raise ParseError(f"Expected ',' or ')' in tuple group at {text[idx:idx+10]!r}", line)
+            else:
+                raise ParseError("Unterminated '(' in tuple group", line)
+            if not group_tuples:
+                raise ParseError("Empty tuple group '()' in data block", line)
+            return group_tuples, idx
+
+        # Unquoted label atom (runs until whitespace or structural delimiter)
+        start = idx
+        while idx < n and text[idx] not in (" ", "\t", "\r", "\n", ".", ",", "(", ")", "=", "'", '"'):
+            idx += 1
+        if idx == start:
+            raise ParseError(f"Unexpected character {text[idx]!r} in data label", line)
+        atom = text[start:idx].lower()
+        expanded = _expand_range_label(atom, line)
+        return [(item,) for item in expanded], idx
+
+    tuples, pos = _parse_factor(pos)
+    while pos < n and text[pos] == ".":
+        pos += 1
+        next_factor, pos = _parse_factor(pos)
+        tuples = [lhs + rhs for lhs in tuples for rhs in next_factor]
+    return tuples, pos
+
+
+def _split_label_tuple(raw_label: str, line: int = 0) -> list[tuple[str, ...]]:
+    """Split a GAMS label/tuple expression into a list of element tuples."""
+    s = raw_label.strip()
+    if not s:
+        return []
+    tuples, end_pos = _consume_label_expr(s, 0, line)
+    if s[end_pos:].strip():
+        raise ParseError(f"Unexpected trailing text {s[end_pos:]!r} in label {raw_label!r}", line)
+    return tuples
 
 
 def _parse_set_data(raw: str, line: int) -> list[ast.SetEntry]:
     """Parse contents inside `/ ... /` for a Set declaration."""
     entries: list[ast.SetEntry] = []
-    # Split by newlines first, then by commas outside quotes
+    # Split by newlines first, then by commas outside quotes and parentheses
     for raw_line in raw.split("\n"):
         s = raw_line.strip()
         if not s:
             continue
-        chunks = _split_outside_quotes(s, ",")
+        chunks = _split_outside_quotes_and_parens(s, ",")
         for chunk in chunks:
             c = chunk.strip()
             if not c:
                 continue
-            # First token is label (may be quoted or unquoted with hyphens/dots/*);
-            # remainder on the same chunk is optional description
-            label, desc = _split_first_label_and_rest(c)
-            if not label:
-                continue
-            desc = desc.strip().strip("'\"")
-            for tup in _split_label_tuple(label):
+            tuples, next_pos = _consume_label_expr(c, 0, line)
+            desc = c[next_pos:].strip().strip("'\"")
+            for tup in tuples:
                 entries.append(ast.SetEntry(line=line, key=tup, description=desc))
     return entries
 
 
-def _parse_param_data(raw: str, dim: int, line: int) -> dict[tuple[str, ...], float]:
+def _parse_param_data(
+    raw: str,
+    dim: int,
+    line: int,
+) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
     """Parse contents inside `/ ... /` for a Parameter declaration."""
     data: dict[tuple[str, ...], float] = {}
+    eps_keys: set[tuple[str, ...]] = set()
     if dim == 0:
         s = raw.strip()
         if s:
-            data[()] = _parse_gams_number(s, line)
-        return data
+            if s.lower() == "eps":
+                data[()] = 0.0
+                eps_keys.add(())
+            else:
+                data[()] = _parse_gams_number(s, line)
+        return data, eps_keys
 
-    # Split by newlines and commas outside quotes
-    items: list[str] = []
-    for raw_line in raw.split("\n"):
-        s = raw_line.strip()
-        if not s:
-            continue
-        items.extend(_split_outside_quotes(s, ","))
+    n = len(raw)
+    pos = 0
+    while pos < n:
+        # Skip whitespace and commas
+        while pos < n and raw[pos] in (" ", "\t", "\r", "\n", ","):
+            pos += 1
+        if pos >= n:
+            break
 
-    for item in items:
-        s = item.strip()
-        if not s:
-            continue
-        # Expect "<label> <value>" (optionally with '=' between them)
-        label, rest = _split_first_label_and_rest(s)
-        rest = rest.strip()
-        if rest.startswith("="):
-            rest = rest[1:].strip()
-        if not label or not rest:
-            raise ParseError(f"Malformed parameter data entry: {s!r}", line)
-        # Value is the first whitespace token of rest
-        val_token = rest.split()[0]
+        # Consume label/tuple expression
+        tuples, pos = _consume_label_expr(raw, pos, line)
+
+        # Skip whitespace and optional '='
+        while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
+            pos += 1
+        if pos < n and raw[pos] == "=":
+            pos += 1
+            while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
+                pos += 1
+
+        # Read numeric value token up to whitespace or comma
+        val_start = pos
+        while pos < n and raw[pos] not in (" ", "\t", "\r", "\n", ","):
+            pos += 1
+        val_token = raw[val_start:pos].strip()
+        if not val_token:
+            raise ParseError(f"Malformed parameter data entry: missing value after {tuples[0]!r}", line)
+
+        is_eps = val_token.lower() == "eps"
         val = _parse_gams_number(val_token, line)
-        for tup in _split_label_tuple(label):
+
+        for tup in tuples:
+            if len(tup) != dim:
+                raise ParseError(
+                    f"Parameter data entry {'.'.join(tup)!r} has dimension {len(tup)}, expected {dim}",
+                    line,
+                )
             data[tup] = val
-    return data
+            if is_eps:
+                eps_keys.add(tup)
+            else:
+                eps_keys.discard(tup)
+
+    return data, eps_keys
 
 
-def _parse_table_body(raw: str, dim: int, line: int) -> dict[tuple[str, ...], float]:
-    """Parse a column-aligned GAMS Table body into {(row..., col...): value}."""
-    lines = [ln for ln in raw.split("\n") if ln.strip()]
+_TABLE_TOKEN_RE = re.compile(r"(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
+
+
+def _parse_table_body(
+    raw: str,
+    dim: int,
+    line: int,
+) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
+    """Parse a column-aligned GAMS Table body into ({(row..., col...): value}, eps_keys)."""
+    lines = [ln.expandtabs(8) for ln in raw.split("\n") if ln.strip()]
     if not lines:
-        return {}
+        return {}, set()
 
-    # First non-empty line contains column headers (with column start/end spans)
-    header_line = lines[0]
-    col_matches = list(re.finditer(r"'(?:[^']*)'|\"(?:[^\"]*)\"|[^\s]+", header_line))
-    if not col_matches:
-        return {}
+    def _parse_headers(hdr_line: str, offset: int = 0) -> tuple[list[tuple[tuple[str, ...], int, int]], list[float]]:
+        matches = list(_TABLE_TOKEN_RE.finditer(hdr_line))
+        headers: list[tuple[tuple[str, ...], int, int]] = []
+        for m in matches:
+            tuples = _split_label_tuple(m.group(0), line)
+            if len(tuples) != 1:
+                raise ParseError(f"Invalid table column header {m.group(0)!r}", line)
+            headers.append((tuples[0], m.start() + offset, m.end() + offset))
+        centers = [(s + e) / 2.0 for _, s, e in headers]
+        return headers, centers
 
-    col_headers: list[tuple[tuple[str, ...], int, int]] = []
-    for m in col_matches:
-        raw_h = m.group(0).strip().strip("'\"")
-        # Handle dotted column headers like a.b
-        h_tup = tuple(p.strip().lower() for p in raw_h.split("."))
-        col_headers.append((h_tup, m.start(), m.end()))
-
-    # Compute column midpoints / boundaries for accurate alignment even with missing cells
-    col_centers = [(s + e) / 2.0 for _, s, e in col_headers]
+    col_headers, col_centers = _parse_headers(lines[0])
+    if not col_headers:
+        return {}, set()
 
     data: dict[tuple[str, ...], float] = {}
+    eps_keys: set[tuple[str, ...]] = set()
+
     for row_line in lines[1:]:
         # Continuation table headers with '+' at start (GAMS multi-panel tables)
         stripped = row_line.lstrip()
         if stripped.startswith("+"):
-            # Re-parse column headers for continuation panel
             panel_line = stripped[1:]
             offset = len(row_line) - len(panel_line)
-            col_matches = list(re.finditer(r"'(?:[^']*)'|\"(?:[^\"]*)\"|[^\s]+", panel_line))
-            col_headers = []
-            for m in col_matches:
-                raw_h = m.group(0).strip().strip("'\"")
-                h_tup = tuple(p.strip().lower() for p in raw_h.split("."))
-                col_headers.append((h_tup, m.start() + offset, m.end() + offset))
-            col_centers = [(s + e) / 2.0 for _, s, e in col_headers]
+            col_headers, col_centers = _parse_headers(panel_line, offset=offset)
             continue
 
-        toks = list(re.finditer(r"'(?:[^']*)'|\"(?:[^\"]*)\"|[^\s]+", row_line))
+        toks = list(_TABLE_TOKEN_RE.finditer(row_line))
         if len(toks) < 2:
             continue
 
-        row_label_raw = toks[0].group(0).strip().strip("'\"")
-        row_tup = tuple(p.strip().lower() for p in row_label_raw.split("."))
+        row_tuples = _split_label_tuple(toks[0].group(0), line)
+        if len(row_tuples) != 1:
+            raise ParseError(f"Invalid table row label {toks[0].group(0)!r}", line)
+        row_tup = row_tuples[0]
         val_toks = toks[1:]
 
-        # If exact count matches number of columns, map 1-to-1;
-        # otherwise use column alignment proximity (supports sparse tables!)
-        if len(val_toks) == len(col_headers):
-            for vt, (h_tup, _, _) in zip(val_toks, col_headers):
-                val = _parse_gams_number(vt.group(0), line)
-                data[row_tup + h_tup] = val
-        else:
-            for vt in val_toks:
-                center = (vt.start() + vt.end()) / 2.0
-                best_idx = min(
-                    range(len(col_centers)),
-                    key=lambda idx: abs(col_centers[idx] - center),
+        used_cols: set[int] = set()
+        for vt in val_toks:
+            v_start, v_end = vt.start(), vt.end()
+            # 1. Horizontal span overlap with header spans
+            overlaps = [
+                idx
+                for idx, (_, h_start, h_end) in enumerate(col_headers)
+                if v_start < h_end and h_start < v_end
+            ]
+            if len(overlaps) > 1:
+                raise ParseError(
+                    f"Ambiguous table value {vt.group(0)!r} on row {'.'.join(row_tup)!r} overlaps multiple column headers",
+                    line,
                 )
-                h_tup = col_headers[best_idx][0]
-                val = _parse_gams_number(vt.group(0), line)
-                data[row_tup + h_tup] = val
+            elif len(overlaps) == 1:
+                best_idx = overlaps[0]
+            else:
+                # 2. Fall back to nearest header center if unambiguous
+                center = (v_start + v_end) / 2.0
+                dists = sorted(
+                    (abs(col_centers[idx] - center), idx)
+                    for idx in range(len(col_headers))
+                )
+                if len(dists) >= 2 and abs(dists[0][0] - dists[1][0]) < 1e-9:
+                    raise ParseError(
+                        f"Ambiguous table value {vt.group(0)!r} on row {'.'.join(row_tup)!r} is equidistant between two column headers",
+                        line,
+                    )
+                best_idx = dists[0][1]
 
-    return data
+            if best_idx in used_cols:
+                raise ParseError(
+                    f"Multiple table values map to the same column {'.'.join(col_headers[best_idx][0])!r} on row {'.'.join(row_tup)!r}",
+                    line,
+                )
+            used_cols.add(best_idx)
+
+            h_tup = col_headers[best_idx][0]
+            full_key = row_tup + h_tup
+            if dim > 0 and len(full_key) != dim:
+                raise ParseError(
+                    f"Table entry {'.'.join(full_key)!r} has dimension {len(full_key)}, expected {dim}",
+                    line,
+                )
+            raw_val = vt.group(0)
+            is_eps = raw_val.strip().lower() == "eps"
+            val = _parse_gams_number(raw_val, line)
+            data[full_key] = val
+            if is_eps:
+                eps_keys.add(full_key)
+            else:
+                eps_keys.discard(full_key)
+
+    return data, eps_keys
 
 
-def _split_outside_quotes(text: str, sep: str) -> list[str]:
+def _split_outside_quotes_and_parens(text: str, sep: str) -> list[str]:
     parts: list[str] = []
     cur: list[str] = []
     in_q: Optional[str] = None
+    depth = 0
     for ch in text:
         if in_q:
             cur.append(ch)
@@ -1365,27 +1723,16 @@ def _split_outside_quotes(text: str, sep: str) -> list[str]:
             if ch in ("'", '"'):
                 in_q = ch
                 cur.append(ch)
-            elif ch == sep:
+            elif ch == "(":
+                depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                depth = max(0, depth - 1)
+                cur.append(ch)
+            elif ch == sep and depth == 0:
                 parts.append("".join(cur))
                 cur = []
             else:
                 cur.append(ch)
     parts.append("".join(cur))
     return parts
-
-
-def _split_first_label_and_rest(text: str) -> tuple[str, str]:
-    s = text.strip()
-    if not s:
-        return "", ""
-    if s[0] in ("'", '"'):
-        q = s[0]
-        end = s.find(q, 1)
-        if end == -1:
-            return s[1:], ""
-        return s[1:end], s[end + 1 :].strip()
-    # Unquoted label runs until first whitespace
-    m = re.match(r"^([^\s]+)\s*(.*)$", s)
-    if not m:
-        return s, ""
-    return m.group(1), m.group(2)

@@ -33,7 +33,45 @@ MULTI_OPS = (
     "..", "**", "++", "--", "<>", "<=", ">=",
 )
 
-SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.")
+SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%")
+
+SUPPORTED_NOOP_DIRECTIVES = {
+    "$stitle",
+    "$ontext",
+    "$offtext",
+    "$onempty",
+    "$offempty",
+    "$onlisting",
+    "$offlisting",
+    "$onsymlist",
+    "$offsymlist",
+}
+
+UNSUPPORTED_DIRECTIVES = {
+    "$ifthen",
+    "$iftheni",
+    "$ifthene",
+    "$else",
+    "$elseif",
+    "$endif",
+    "$if",
+    "$ifi",
+    "$ife",
+    "$goto",
+    "$label",
+    "$exit",
+}
+
+
+def _expand_macros(text: str, macros: dict[str, str]) -> str:
+    if not macros or "%" not in text:
+        return text
+
+    def _sub(match: re.Match[str]) -> str:
+        key = match.group(1).lower()
+        return macros.get(key, match.group(0))
+
+    return re.sub(r"%([A-Za-z0-9_]+)%", _sub, text)
 
 
 @dataclass
@@ -47,13 +85,13 @@ class PreprocessedSource:
 def preprocess_gams(
     source: str,
     base_dir: Optional[str] = None,
-    _seen_includes: Optional[set[str]] = None,
+    allow_file_io: bool = True,
+    _include_stack: Optional[tuple[str, ...]] = None,
+    _macros: Optional[dict[str, str]] = None,
 ) -> PreprocessedSource:
     """Preprocess GAMS source: handle $ontext/$offtext, $title, $set, $include, $eolcom, and col-1 '*'."""
-    if _seen_includes is None:
-        _seen_includes = set()
-
-    macros: dict[str, str] = {}
+    include_stack: tuple[str, ...] = _include_stack if _include_stack is not None else ()
+    macros: dict[str, str] = _macros if _macros is not None else {}
     title = ""
     eolcom: Optional[str] = None
     in_block_comment = False
@@ -61,7 +99,7 @@ def preprocess_gams(
 
     raw_lines = source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
 
-    for line in raw_lines:
+    for line_no, line in enumerate(raw_lines, start=1):
         # Handle $ontext / $offtext
         stripped = line.strip()
         low_stripped = stripped.lower()
@@ -82,17 +120,24 @@ def preprocess_gams(
             out_lines.append("")
             continue
 
-        # Dollar control directives (column 1 or leading whitespace)
-        if stripped.startswith("$"):
+        # Dollar control directives ONLY when '$' is followed by an alphabetic character
+        # (so indented continuation lines like `$(0)` or `$(ord(i) > 1)` are never discarded!)
+        if stripped.startswith("$") and len(stripped) > 1 and stripped[1].isalpha():
             parts = stripped.split(None, 2)
             directive = parts[0].lower()
+            base_directive = directive.split(".", 1)[0]
+
+            if base_directive in UNSUPPORTED_DIRECTIVES:
+                raise LexError(f"Unsupported GAMS directive {directive!r}", line_no, 1)
+
             if directive == "$title":
-                title = stripped[6:].strip()
+                title = _expand_macros(stripped[6:].strip(), macros)
                 out_lines.append("")
                 continue
             elif directive in ("$set", "$setglobal", "$setlocal"):
                 if len(parts) >= 3:
-                    macros[parts[1].lower()] = parts[2].strip()
+                    val = _expand_macros(parts[2].strip(), macros)
+                    macros[parts[1].lower()] = val
                 elif len(parts) == 2:
                     macros[parts[1].lower()] = ""
                 out_lines.append("")
@@ -103,46 +148,46 @@ def preprocess_gams(
                 out_lines.append("")
                 continue
             elif directive == "$include":
-                if len(parts) >= 2:
-                    inc_name = parts[1].strip().strip("'\"")
-                    inc_path = (
-                        os.path.join(base_dir, inc_name)
-                        if base_dir and not os.path.isabs(inc_name)
-                        else inc_name
-                    )
-                    inc_abs = os.path.abspath(inc_path)
-                    if inc_abs in _seen_includes:
-                        raise LexError(f"Circular $include detected: {inc_name}")
-                    if not os.path.exists(inc_abs):
-                        raise LexError(f"$include file not found: {inc_path}")
-                    _seen_includes.add(inc_abs)
-                    with open(inc_abs, "r", encoding="utf-8") as fh:
-                        inc_src = fh.read()
-                    inc_pre = preprocess_gams(
-                        inc_src,
-                        base_dir=os.path.dirname(inc_abs),
-                        _seen_includes=_seen_includes,
-                    )
-                    if inc_pre.title and not title:
-                        title = inc_pre.title
-                    out_lines.extend(inc_pre.lines)
-                    continue
-            elif directive in ("$stitle", "$if", "$endif", "$ontext", "$offtext", "$onempty", "$offempty", "$onlisting", "$offlisting", "$onsymlist", "$offsymlist"):
-                # Recognized GAMS directives ignored safely
+                if not allow_file_io:
+                    raise LexError("$include is disabled in restricted/Studio mode", line_no, 1)
+                if len(parts) < 2:
+                    raise LexError("$include directive missing filename", line_no, 1)
+                inc_name = _expand_macros(parts[1].strip().strip("'\""), macros)
+                inc_path = (
+                    os.path.join(base_dir, inc_name)
+                    if base_dir and not os.path.isabs(inc_name)
+                    else inc_name
+                )
+                inc_abs = os.path.abspath(inc_path)
+                if inc_abs in include_stack:
+                    raise LexError(f"Circular $include detected: {inc_name}", line_no, 1)
+                if not os.path.exists(inc_abs):
+                    raise LexError(f"$include file not found: {inc_path}", line_no, 1)
+                with open(inc_abs, "r", encoding="utf-8") as fh:
+                    inc_src = fh.read()
+                inc_pre = preprocess_gams(
+                    inc_src,
+                    base_dir=os.path.dirname(inc_abs),
+                    allow_file_io=allow_file_io,
+                    _include_stack=include_stack + (inc_abs,),
+                    _macros=macros,
+                )
+                if inc_pre.title and not title:
+                    title = inc_pre.title
+                out_lines.extend(inc_pre.lines)
+                continue
+            elif directive in SUPPORTED_NOOP_DIRECTIVES:
+                # Recognized benign GAMS directives ignored safely
                 out_lines.append("")
                 continue
             else:
-                # Unknown dollar directive at col 1: skip line gracefully
+                # Unknown dollar directive: skip line gracefully
                 out_lines.append("")
                 continue
 
         # Substitute %macro% variables
         if macros and "%" in line:
-            def _sub(match: re.Match[str]) -> str:
-                key = match.group(1).lower()
-                return macros.get(key, match.group(0))
-
-            line = re.sub(r"%([A-Za-z0-9_]+)%", _sub, line)
+            line = _expand_macros(line, macros)
 
         # Strip inline eolcom comment (respecting quotes)
         if eolcom and eolcom in line:
@@ -288,7 +333,7 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
 
         # Single-character punctuation / operators
         if ch in SINGLE_CHARS:
-            kind = "PUNCT" if ch in "()[]{},;:" else "OP"
+            kind = "PUNCT" if ch in "()[]{},;:%" else "OP"
             tokens.append(Token(kind, ch, line, col, i))
             i += 1
             col += 1

@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="opengams-token" content="__OPENGAMS_SESSION_TOKEN__" />
 <title>OpenGAMS Studio &amp; MIRO</title>
 <style>
   :root {
@@ -162,6 +163,11 @@
     color: #fca5a5; padding: 12px; border-radius: 8px; font-family: var(--mono);
     font-size: 12px; white-space: pre-wrap; margin-bottom: 12px;
   }
+  .miro-toolbar {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 8px 12px; border-bottom: 1px solid var(--border); background: var(--bg-panel);
+  }
+  .miro-toolbar input[type="text"] { flex: 1; max-width: 280px; }
   .miro-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; padding: 12px; }
   .miro-field { background: var(--bg-elev); border: 1px solid var(--border); border-radius: 6px; padding: 8px 10px; }
   .miro-field label { display: block; font-size: 11px; color: var(--text-dim); margin-bottom: 4px; }
@@ -234,6 +240,10 @@
               <button class="sm primary" onclick="runMiroScenario()">Run Scenario</button>
             </div>
           </div>
+          <div class="miro-toolbar">
+            <input type="text" id="miroFilter" placeholder="Filter parameters..." oninput="filterMiroInputs()" />
+            <span id="miroCount" class="tag">0 parameters</span>
+          </div>
           <div id="miroInputs" class="miro-grid">
             <div class="empty" style="grid-column:1/-1;">Solve a model first to auto-discover editable scalar and parameter inputs.</div>
           </div>
@@ -259,9 +269,13 @@
 </div>
 
 <script>
+const SESSION_TOKEN =
+  document.querySelector('meta[name="opengams-token"]')?.getAttribute("content") || "";
+
 let currentModel = "trnsport";
 let lastData = null;
 let scenarios = [];
+let activeOverrides = {};
 
 async function init() {
   const [mRes, sRes] = await Promise.all([
@@ -287,10 +301,10 @@ async function init() {
     el.dataset.name = m.name;
     el.innerHTML = `
       <div class="model-top">
-        <span class="model-name">${m.name}.gms</span>
-        <span class="badge ${m.type}">${m.type}</span>
+        <span class="model-name">${escapeHtml(m.name)}.gms</span>
+        <span class="badge ${escapeHtml(m.type)}">${escapeHtml(m.type)}</span>
       </div>
-      <div class="model-desc">${m.description}</div>
+      <div class="model-desc">${escapeHtml(m.description)}</div>
     `;
     el.onclick = () => loadModel(m.name);
     list.appendChild(el);
@@ -303,6 +317,7 @@ async function init() {
 async function loadModel(name) {
   currentModel = name;
   scenarios = [];
+  activeOverrides = {};
   renderScenarios();
   document.querySelectorAll(".model-card").forEach(c => c.classList.toggle("active", c.dataset.name === name));
   const res = await fetch(`/api/models/${encodeURIComponent(name)}`).then(r => r.json());
@@ -329,13 +344,17 @@ async function runModel(paramOverrides = null, scenarioLabel = null) {
   document.getElementById("statusText").textContent = "Solving...";
 
   try {
+    const overridesToSend = paramOverrides || {};
     const res = await fetch("/api/run", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-OpenGAMS-Token": SESSION_TOKEN,
+      },
       body: JSON.stringify({
         source: document.getElementById("code").value,
         solver: document.getElementById("solverSelect").value,
-        param_overrides: paramOverrides || {},
+        param_overrides: overridesToSend,
       }),
     });
     const data = await res.json();
@@ -345,6 +364,7 @@ async function runModel(paramOverrides = null, scenarioLabel = null) {
       return;
     }
     lastData = data;
+    activeOverrides = paramOverrides ? overridesToSend : {};
     renderSolution(data);
     renderListing(data);
     renderDisplays(data);
@@ -379,7 +399,12 @@ function renderError(msg) {
 }
 
 function escapeHtml(s) {
-  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 function renderSolution(data) {
@@ -491,11 +516,13 @@ function renderDisplays(data) {
 
 function buildMiroInputs(data) {
   const box = document.getElementById("miroInputs");
+  const filterInput = document.getElementById("miroFilter");
+  const paramSource = data.initial_parameters || data.parameters || {};
   const fields = [];
-  for (const [name, p] of Object.entries(data.parameters || {})) {
+  for (const [name, p] of Object.entries(paramSource)) {
     if (p.is_scalar && typeof p.values === "number") {
       fields.push({ key: name, label: `${name} — ${p.description || "Scalar"}`, val: p.values, param: name, idx: null });
-    } else if (p.domain && p.domain.length === 1 && typeof p.values === "object") {
+    } else if (p.domain && p.domain.length === 1 && p.values && typeof p.values === "object") {
       for (const [k, v] of Object.entries(p.values)) {
         if (typeof v === "number") {
           fields.push({ key: `${name}.${k}`, label: `${name}('${k}')`, val: v, param: name, idx: k });
@@ -503,19 +530,41 @@ function buildMiroInputs(data) {
       }
     }
   }
+  if (filterInput) filterInput.value = "";
   if (!fields.length) {
     box.innerHTML = `<div class="empty" style="grid-column:1/-1;">No scalar or 1D parameters detected in this model.</div>`;
+    updateMiroCount(0, 0);
     return;
   }
-  box.innerHTML = fields.slice(0, 24).map(f => `
-    <div class="miro-field">
+  box.innerHTML = fields.map(f => `
+    <div class="miro-field" data-search="${escapeHtml((f.label + " " + f.key).toLowerCase())}">
       <label>${escapeHtml(f.label)}</label>
-      <input type="number" step="any" data-param="${escapeHtml(f.param)}" data-idx="${escapeHtml(f.idx || "")}" data-orig="${f.val}" value="${f.val}" />
+      <input type="number" step="any" data-param="${escapeHtml(f.param)}" data-idx="${escapeHtml(f.idx || "")}" data-orig="${escapeHtml(f.val)}" value="${escapeHtml(f.val)}" />
     </div>
   `).join("");
+  updateMiroCount(fields.length, fields.length);
+}
+
+function updateMiroCount(shown, total) {
+  const badge = document.getElementById("miroCount");
+  if (!badge) return;
+  badge.textContent = total === 0 ? "0 parameters" : `Showing ${shown} of ${total} parameters`;
+}
+
+function filterMiroInputs() {
+  const q = (document.getElementById("miroFilter")?.value || "").trim().toLowerCase();
+  const items = document.querySelectorAll("#miroInputs .miro-field");
+  let shown = 0;
+  items.forEach(el => {
+    const match = !q || (el.dataset.search || "").includes(q);
+    el.style.display = match ? "" : "none";
+    if (match) shown += 1;
+  });
+  updateMiroCount(shown, items.length);
 }
 
 function resetMiro() {
+  activeOverrides = {};
   document.querySelectorAll("#miroInputs input").forEach(inp => { inp.value = inp.dataset.orig; });
 }
 
@@ -526,11 +575,10 @@ function runMiroScenario() {
     const val = parseFloat(inp.value);
     const orig = parseFloat(inp.dataset.orig);
     if (!Number.isFinite(val)) return;
+    if (Math.abs(val - orig) <= 1e-12) return;
     const p = inp.dataset.param;
     const idx = inp.dataset.idx;
-    if (Math.abs(val - orig) > 1e-12) {
-      changes.push(idx ? `${p}(${idx})=${val}` : `${p}=${val}`);
-    }
+    changes.push(idx ? `${p}(${idx})=${val}` : `${p}=${val}`);
     if (idx) {
       overrides[p] = overrides[p] || {};
       overrides[p][idx] = val;
@@ -573,22 +621,35 @@ function renderScenarios() {
 }
 
 async function exportModel(fmtType) {
-  const res = await fetch("/api/export", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ source: document.getElementById("code").value, format: fmtType }),
-  }).then(r => r.json());
-  if (!res.ok) {
-    renderError(res.error || "Export failed");
+  try {
+    const res = await fetch("/api/export", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-OpenGAMS-Token": SESSION_TOKEN,
+      },
+      body: JSON.stringify({
+        source: document.getElementById("code").value,
+        format: fmtType,
+        solver: document.getElementById("solverSelect").value,
+        param_overrides: activeOverrides,
+      }),
+    }).then(r => r.json());
+    if (!res.ok) {
+      renderError(res.error || "Export failed");
+      switchTab("solution");
+      return;
+    }
+    const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${currentModel}.${res.extension}`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  } catch (err) {
+    renderError(String(err));
     switchTab("solution");
-    return;
   }
-  const blob = new Blob([res.content], { type: "text/plain;charset=utf-8" });
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `${currentModel}.${res.extension}`;
-  a.click();
-  URL.revokeObjectURL(a.href);
 }
 
 document.addEventListener("keydown", e => {

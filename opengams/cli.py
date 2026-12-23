@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx import ogdx as ogdx_mod
 from opengams.gdx.ogdx import save_ogdx
-from opengams.lang.runtime import GAMSRuntime
+from opengams.lang import ast_nodes as ast
+from opengams.lang.parser import parse_gams
+from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
@@ -23,13 +27,136 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
         if "=" not in item:
             raise OpenGAMSError(f"Invalid --param format {item!r}; expected name=value or name.idx=value")
         lhs, rhs = item.split("=", 1)
-        val = float(rhs.strip())
-        if "." in lhs:
-            pname, idx = lhs.split(".", 1)
-            overrides.setdefault(pname.strip().lower(), {})[idx.strip().lower()] = val
+        lhs_clean = lhs.strip()
+        if not lhs_clean:
+            raise OpenGAMSError(f"Invalid --param format {item!r}; missing parameter name")
+        try:
+            val = float(rhs.strip())
+        except ValueError as exc:
+            raise OpenGAMSError(f"Invalid numeric value for --param {item!r}") from exc
+        if not math.isfinite(val):
+            raise OpenGAMSError(f"Invalid non-finite numeric value for --param {item!r}")
+        if "." in lhs_clean:
+            pname, idx = lhs_clean.split(".", 1)
+            pname_low = pname.strip().lower()
+            idx_low = idx.strip().lower()
+            if not pname_low or not idx_low:
+                raise OpenGAMSError(f"Invalid --param format {item!r}; expected name.idx=value")
+            existing = overrides.get(pname_low)
+            if existing is not None and not isinstance(existing, dict):
+                raise OpenGAMSError(f"Conflicting scalar and indexed --param overrides for {pname_low!r}")
+            overrides.setdefault(pname_low, {})[idx_low] = val
         else:
-            overrides[lhs.strip().lower()] = val
+            pname_low = lhs_clean.lower()
+            existing = overrides.get(pname_low)
+            if isinstance(existing, dict):
+                raise OpenGAMSError(f"Conflicting scalar and indexed --param overrides for {pname_low!r}")
+            overrides[pname_low] = val
     return overrides
+
+
+def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) -> None:
+    if not overrides:
+        return
+    unknown = [name for name in overrides if name not in ctx.params]
+    if unknown:
+        available = ", ".join(sorted(ctx.params.keys())) or "(none)"
+        names_str = ", ".join(repr(n) for n in unknown)
+        raise OpenGAMSError(
+            f"Unknown parameter(s) in --param: {names_str}. Available parameters: {available}"
+        )
+
+
+def _count_solves(stmts: list[ast.Statement]) -> tuple[int, bool]:
+    """Return (solve_count, has_control_flow_solve)."""
+    count = 0
+    in_control = False
+    for stmt in stmts:
+        if isinstance(stmt, ast.SolveStmt):
+            count += 1
+        elif isinstance(stmt, ast.LoopStmt):
+            sub_c, _ = _count_solves(stmt.body)
+            count += sub_c
+            if sub_c:
+                in_control = True
+        elif isinstance(stmt, ast.IfStmt):
+            c1, _ = _count_solves(stmt.then_body)
+            c2, _ = _count_solves(stmt.else_body)
+            count += c1 + c2
+            if c1 or c2:
+                in_control = True
+    return count, in_control
+
+
+def _clean_ogdx_num(val: float) -> Any:
+    if math.isnan(val):
+        return None
+    if math.isinf(val):
+        return "+INF" if val > 0 else "-INF"
+    return val
+
+
+def _context_to_ogdx(ctx: ExecutionContext) -> dict[str, Any]:
+    if hasattr(ogdx_mod, "context_to_ogdx_dict"):
+        return ogdx_mod.context_to_ogdx_dict(ctx)
+
+    payload: dict[str, Any] = {
+        "format": "ogdx",
+        "version": "1.0",
+        "title": ctx.title,
+        "sets": {},
+        "parameters": {},
+        "variables": {},
+        "equations": {},
+    }
+    for name, sym in ctx.sets.items():
+        payload["sets"][name] = {
+            "domain": sym.domain,
+            "description": sym.description,
+            "elements": [list(e) for e in sym.elements],
+        }
+    for name, sym in ctx.params.items():
+        payload["parameters"][name] = {
+            "domain": sym.domain,
+            "description": sym.description,
+            "is_scalar": sym.is_scalar,
+            "values": [
+                {"key": list(k), "value": _clean_ogdx_num(v)}
+                for k, v in sym.values.items()
+            ],
+        }
+    for name, sym in ctx.vars.items():
+        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
+        payload["variables"][name] = {
+            "domain": sym.domain,
+            "type": sym.var_type.value,
+            "description": sym.description,
+            "records": [
+                {
+                    "key": list(k),
+                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
+                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
+                    "lower": _clean_ogdx_num(sym.effective_bounds(k)[0]),
+                    "upper": _clean_ogdx_num(sym.effective_bounds(k)[1]),
+                }
+                for k in keys
+            ],
+        }
+    for name, sym in ctx.eqs.items():
+        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
+        payload["equations"][name] = {
+            "domain": sym.domain,
+            "description": sym.description,
+            "records": [
+                {
+                    "key": list(k),
+                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
+                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
+                }
+                for k in keys
+            ],
+        }
+    return payload
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
@@ -45,6 +172,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         param_overrides=overrides,
     )
     ctx = rt.run_source(path.read_text(encoding="utf-8"))
+    _validate_param_overrides(overrides, ctx)
     listing = generate_listing(ctx)
 
     if args.lst:
@@ -84,12 +212,29 @@ def _cmd_export(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
-    rt = GAMSRuntime(base_dir=str(path.parent.resolve()), check_only=True)
-    ctx = rt.run_source(path.read_text(encoding="utf-8"))
+    overrides = _parse_param_overrides(args.param or [])
+    base_dir = str(path.parent.resolve())
+    source = path.read_text(encoding="utf-8")
+    program = parse_gams(source, base_dir=base_dir)
 
     fmt = args.format.lower()
     if fmt == "json":
-        out_text = json.dumps(context_to_dict(ctx), indent=2)
+        check_only = False
+    else:
+        solve_count, in_control = _count_solves(program.statements)
+        check_only = not (solve_count > 1 or in_control)
+
+    rt = GAMSRuntime(
+        forced_solver=getattr(args, "solver", None),
+        base_dir=base_dir,
+        param_overrides=overrides,
+        check_only=check_only,
+    )
+    ctx = rt.run_program(program)
+    _validate_param_overrides(overrides, ctx)
+
+    if fmt == "json":
+        out_text = json.dumps(_context_to_ogdx(ctx), indent=2)
     else:
         if not ctx.solves:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
@@ -148,7 +293,12 @@ def _cmd_library(args: argparse.Namespace) -> int:
 def _cmd_studio(args: argparse.Namespace) -> int:
     from opengams.studio.server import run_studio_server
 
-    run_studio_server(host=args.host, port=args.port, open_browser=not args.no_open)
+    run_studio_server(
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+        allow_remote=args.allow_remote,
+    )
     return 0
 
 
@@ -172,10 +322,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_chk.add_argument("file", help="Path to .gms model file")
     p_chk.set_defaults(func=_cmd_check)
 
-    p_exp = sub.add_parser("export", help="Export a .gms model to LP, MPS, or JSON format")
+    p_exp = sub.add_parser("export", help="Export a .gms model to LP, MPS, or OGDX JSON format")
     p_exp.add_argument("file", help="Path to .gms model file")
     p_exp.add_argument("--format", choices=["lp", "mps", "json"], default="lp")
     p_exp.add_argument("-o", "--output", default=None, help="Output file path")
+    p_exp.add_argument("--solver", default=None, help="Solver backend (used for multi-solve or OGDX JSON export)")
+    p_exp.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
     p_exp.set_defaults(func=_cmd_export)
 
     p_slv = sub.add_parser("solvers", help="List built-in and detected external solvers")
@@ -192,6 +344,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_stu.add_argument("--host", default="127.0.0.1")
     p_stu.add_argument("--port", type=int, default=8765)
     p_stu.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+    p_stu.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding Studio to a non-loopback network interface",
+    )
     p_stu.set_defaults(func=_cmd_studio)
 
     return parser

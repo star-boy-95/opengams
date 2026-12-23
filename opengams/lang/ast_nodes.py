@@ -24,6 +24,7 @@ class Expr(Node):
 @dataclass
 class NumberLit(Expr):
     value: float = 0.0
+    is_eps: bool = False
 
 
 @dataclass
@@ -33,10 +34,11 @@ class StringLit(Expr):
 
 @dataclass
 class IndexArg(Node):
-    """A single index argument such as i, 'seattle', t-1, t+1, t--1, t++1."""
+    """A single index argument such as i, 'seattle', t-1, t+1, t--1, t++1, t-k."""
 
     expr: Expr = field(default_factory=Expr)
     lag: int = 0
+    lag_expr: Optional[Expr] = None
     circular: bool = False
     is_literal: bool = False
 
@@ -137,6 +139,7 @@ class ScalarDeclItem(Node):
     name: str = ""
     description: str = ""
     value: Optional[float] = None
+    is_eps: bool = False
 
 
 @dataclass
@@ -150,6 +153,7 @@ class ParamDeclItem(Node):
     domain: list[str] = field(default_factory=list)
     description: str = ""
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
+    eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     has_data: bool = False
 
 
@@ -164,6 +168,7 @@ class TableDecl(Statement):
     domain: list[str] = field(default_factory=list)
     description: str = ""
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
+    eps_keys: set[tuple[str, ...]] = field(default_factory=set)
 
 
 @dataclass
@@ -204,10 +209,18 @@ class EqDef(Statement):
 
 
 @dataclass
+class ModelDeclItem(Node):
+    name: str = ""
+    description: str = ""
+    equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
+
+
+@dataclass
 class ModelDecl(Statement):
     name: str = ""
     description: str = ""
     equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
+    items: list[ModelDeclItem] = field(default_factory=list)
 
 
 @dataclass
@@ -248,6 +261,22 @@ class IfStmt(Statement):
     cond: Expr = field(default_factory=Expr)
     then_body: list[Statement] = field(default_factory=list)
     else_body: list[Statement] = field(default_factory=list)
+
+
+@dataclass
+class WhileStmt(Statement):
+    cond: Expr = field(default_factory=Expr)
+    body: list[Statement] = field(default_factory=list)
+
+
+@dataclass
+class ForStmt(Statement):
+    var_name: str = ""
+    start: Expr = field(default_factory=Expr)
+    end: Expr = field(default_factory=Expr)
+    step: Optional[Expr] = None
+    downto: bool = False
+    body: list[Statement] = field(default_factory=list)
 
 
 @dataclass

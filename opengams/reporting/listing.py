@@ -55,6 +55,13 @@ def _fmt_num_strict(val: float, decimals: int = 4) -> str:
     return f"{val:.{decimals}f}"
 
 
+def _format_eq_expr(eq: Any, var_names: list[str]) -> str:
+    expr_txt = getattr(eq, "expr_text", "")
+    if (not expr_txt or expr_txt == "<nonlinear expression>") and getattr(eq, "nl_node", None) is not None:
+        return f"{eq.nl_node.to_gams_str(var_names)} {eq.sense.value} 0"
+    return expr_txt
+
+
 def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
     """Render a classic GAMS-style .lst listing report."""
     decimals = int(ctx.options.get("decimals", 3))
@@ -90,6 +97,7 @@ def _format_solve_record(
     prob = sr.problem
     res = sr.result
     lines: list[str] = []
+    var_names = [v.full_name for v in prob.variables]
 
     lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line})")
     lines.append("")
@@ -103,7 +111,7 @@ def _format_solve_record(
             cur_block = eq.symbol
             desc = f"  {eq.description}" if eq.description else ""
             lines.append(f"---- {eq.symbol.upper()}  ={eq.sense.value[1].upper()}={desc}")
-        lines.append(f"  {eq.full_name}..  {eq.expr_text} ;")
+        lines.append(f"  {eq.full_name}..  {_format_eq_expr(eq, var_names)} ;")
         shown += 1
     lines.append("")
 
@@ -232,7 +240,39 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
             return "NA"
         if math.isinf(v):
             return "+INF" if v > 0 else "-INF"
-        return v
+        return 0.0 if v == 0.0 else v
+
+    def _serialize_params(pmap: dict[str, Any]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for name, p in pmap.items():
+            if hasattr(p, "is_scalar") and hasattr(p, "values"):
+                out[name] = {
+                    "description": p.description,
+                    "domain": p.domain,
+                    "is_scalar": p.is_scalar,
+                    "values": (
+                        _safe_float(p.get(()))
+                        if p.is_scalar
+                        else {".".join(k): _safe_float(v) for k, v in p.values.items()}
+                    ),
+                }
+            elif isinstance(p, dict):
+                base = ctx.params.get(name)
+                is_sc = base.is_scalar if base is not None else (list(p.keys()) == [()])
+                out[name] = {
+                    "description": base.description if base is not None else "",
+                    "domain": base.domain if base is not None else [],
+                    "is_scalar": is_sc,
+                    "values": (
+                        _safe_float(p.get((), 0.0))
+                        if is_sc
+                        else {
+                            ".".join(k) if isinstance(k, tuple) else str(k): _safe_float(v)
+                            for k, v in p.items()
+                        }
+                    ),
+                }
+        return out
 
     sets_out = {
         name: {
@@ -243,24 +283,14 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         for name, s in ctx.sets.items()
     }
 
-    params_out = {
-        name: {
-            "description": p.description,
-            "domain": p.domain,
-            "is_scalar": p.is_scalar,
-            "values": (
-                _safe_float(p.get(()))
-                if p.is_scalar
-                else {".".join(k): _safe_float(v) for k, v in p.values.items()}
-            ),
-        }
-        for name, p in ctx.params.items()
-    }
+    params_out = _serialize_params(ctx.params)
+    initial_params_out = _serialize_params(getattr(ctx, "initial_params", ctx.params))
 
     solves_out = []
     for sr in ctx.solves:
         prob = sr.problem
         res = sr.result
+        var_names = [v.full_name for v in prob.variables]
         var_rows = []
         for v in prob.variables:
             var_rows.append({
@@ -292,7 +322,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
                 "level": _safe_float(res.equation_levels[eq.row]) if eq.row < len(res.equation_levels) else 0.0,
                 "upper": _safe_float(up),
                 "marginal": _safe_float(res.duals[eq.row]) if eq.row < len(res.duals) else 0.0,
-                "expr": eq.expr_text,
+                "expr": _format_eq_expr(eq, var_names),
             })
 
         solves_out.append({
@@ -307,6 +337,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
             "model_status": MODEL_STATUS_LABELS.get(res.model_status, str(res.model_status)),
             "model_status_code": res.model_status.value,
             "is_optimal": res.is_optimal,
+            "has_feasible_solution": res.has_feasible_solution,
             "objective_value": _safe_float(res.objective_value),
             "iterations": res.iterations,
             "nodes": res.nodes,
@@ -339,6 +370,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         "title": ctx.title,
         "sets": sets_out,
         "parameters": params_out,
+        "initial_parameters": initial_params_out,
         "solves": solves_out,
         "displays": displays_out,
         "listing": generate_listing(ctx),

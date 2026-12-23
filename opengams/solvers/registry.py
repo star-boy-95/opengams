@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Optional
 
 from opengams.errors import SolverError
-from opengams.ir import OptimizationProblem, ProblemType, SolveResult
+from opengams.ir import OptimizationProblem, ProblemType, SolveResult, validate_problem
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
@@ -71,6 +71,7 @@ class SolverRegistry:
         raise SolverError(f"No available solver supports problem type {ptype.value.upper()}")
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+        validate_problem(problem)
         if solver_name and solver_name.lower() != "auto":
             backend = self.get(solver_name)
             if not backend.supports(problem.problem_type):

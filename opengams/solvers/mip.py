@@ -17,12 +17,16 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     VarType,
+    verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.simplex import SimplexLPSolver
 
 
 INT_TOL = 1e-6
+STRICT_INT_TOL = 1e-12
+BRANCH_EPS = 1e-14
+OPT_PROOF_TOL = 1e-9
 
 
 @dataclass(order=True)
@@ -56,20 +60,47 @@ class BranchAndBoundMIPSolver(SolverBackend):
             if v.var_type in (VarType.BINARY, VarType.INTEGER)
         ]
 
+        # Validate & tighten variable bounds upfront (especially discrete integer/binary domains)
+        base_bounds: dict[int, tuple[float, float]] = {}
+        for v in problem.variables:
+            lo, up = v.lower, v.upper
+            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                if v.var_type == VarType.BINARY:
+                    lo = max(lo, 0.0)
+                    up = min(up, 1.0)
+                int_lo = float(math.ceil(lo - 1e-9)) if math.isfinite(lo) else lo
+                int_up = float(math.floor(up + 1e-9)) if math.isfinite(up) else up
+                if math.isfinite(int_lo) and math.isfinite(int_up) and int_lo > int_up:
+                    return SolveResult(
+                        solver_name=self.name,
+                        solve_status=SolveStatus.NORMAL_COMPLETION,
+                        model_status=ModelStatus.INTEGER_INFEASIBLE,
+                        iterations=0,
+                        nodes=0,
+                        solve_time=time.perf_counter() - t0,
+                        message=f"Conflicting discrete bounds on {v.full_name}: [{v.lower}, {v.upper}]",
+                    )
+                base_bounds[v.col] = (int_lo, int_up)
+            else:
+                if math.isfinite(lo) and math.isfinite(up) and lo > up + 1e-7:
+                    return SolveResult(
+                        solver_name=self.name,
+                        solve_status=SolveStatus.NORMAL_COMPLETION,
+                        model_status=ModelStatus.INTEGER_INFEASIBLE,
+                        iterations=0,
+                        nodes=0,
+                        solve_time=time.perf_counter() - t0,
+                        message=f"Conflicting bounds on {v.full_name}: [{lo}, {up}]",
+                    )
+                base_bounds[v.col] = (lo, up)
+
         # If no discrete variables, solve directly as LP
         if not discrete_cols:
             res = self.lp_solver.solve(problem)
             res.solver_name = self.name
             return res
 
-        # Base bounds for discrete variables
-        base_bounds = {
-            v.col: (v.lower, v.upper)
-            for v in problem.variables
-        }
-
         def solve_node(bounds_override: dict[int, tuple[float, float]]) -> SolveResult:
-            # Shallow clone problem with updated variable bounds
             vars_copy = []
             for v in problem.variables:
                 lo, up = bounds_override.get(v.col, (v.lower, v.upper))
@@ -77,6 +108,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 vc.lower = lo
                 vc.upper = up
                 vars_copy.append(vc)
+            rem_time = max(0.0, reslim - (time.perf_counter() - t0))
+            sub_opts = dict(problem.options)
+            sub_opts["reslim"] = rem_time
             sub_prob = OptimizationProblem(
                 model_name=problem.model_name,
                 problem_type=ProblemType.LP,
@@ -85,15 +119,153 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 objective_col=problem.objective_col,
                 variables=vars_copy,
                 equations=problem.equations,
-                options=problem.options,
+                options=sub_opts,
             )
             return self.lp_solver.solve(sub_prob)
 
+        def _most_fractional(
+            primal: list[float],
+            bounds: dict[int, tuple[float, float]],
+            tol: float = INT_TOL,
+        ) -> Optional[tuple[int, float]]:
+            best_col = None
+            best_score = -1.0
+            for c in discrete_cols:
+                val = primal[c]
+                frac = abs(val - round(val))
+                if frac > tol:
+                    lo, up = bounds[c]
+                    fl = float(math.floor(val))
+                    cl = float(math.ceil(val))
+                    # Only branch if at least one child strictly tightens the current node bounds
+                    can_left = fl >= lo - 1e-12 and fl < up - 1e-12
+                    can_right = cl <= up + 1e-12 and cl > lo + 1e-12
+                    if not (can_left or can_right):
+                        continue
+                    # For normal fractionality (> INT_TOL), prefer closest to 0.5;
+                    # for tiny Big-M leakage (<= INT_TOL), prefer largest fractionality.
+                    score = (0.5 - abs(frac - 0.5)) if tol >= INT_TOL else frac
+                    if best_col is None or score > best_score:
+                        best_score = score
+                        best_col = c
+            if best_col is None:
+                return None
+            return best_col, primal[best_col]
+
+        total_iters = 0
+        nodes_explored = 0
+        best_incumbent_obj = float("inf")  # in minimization space
+        best_result: Optional[SolveResult] = None
+        had_interrupted_node = False
+        interrupted_solve_status: Optional[SolveStatus] = None
+        min_unresolved_bound = float("inf")
+        min_pruned_by_tol_bound = float("inf")
+
+        def _record_interrupted(sstat: SolveStatus, bound_val: float) -> None:
+            nonlocal had_interrupted_node, interrupted_solve_status, min_unresolved_bound
+            had_interrupted_node = True
+            if interrupted_solve_status is None or sstat == SolveStatus.RESOURCE_INTERRUPT:
+                interrupted_solve_status = sstat
+            if bound_val < min_unresolved_bound:
+                min_unresolved_bound = bound_val
+
+        def _fix_and_verify(
+            node_bounds: dict[int, tuple[float, float]],
+            lp_res: SolveResult,
+            node_obj: float,
+        ) -> tuple[Optional[SolveResult], Optional[tuple[int, float]]]:
+            """Verify an integer-candidate LP relaxation by fixing discrete variables and re-solving.
+
+            Returns (verified_result_or_None, branch_var_or_None).
+            Prevents Big-M feasibility leakage (e.g., 2e6*x >= 1 with relaxation x = 5e-7).
+            """
+            nonlocal total_iters
+
+            max_frac = 0.0
+            for c in discrete_cols:
+                frac = abs(lp_res.primal[c] - round(lp_res.primal[c]))
+                if frac > max_frac:
+                    max_frac = frac
+
+            # Build fixed-integer bounds
+            fixed_bounds = dict(node_bounds)
+            snapped = list(lp_res.primal)
+            for c in discrete_cols:
+                lo, up = node_bounds[c]
+                rv = float(round(lp_res.primal[c]))
+                if math.isfinite(lo) and rv < lo:
+                    rv = lo
+                if math.isfinite(up) and rv > up:
+                    rv = up
+                fixed_bounds[c] = (rv, rv)
+                snapped[c] = rv
+
+            # If already exact integer within STRICT_INT_TOL, check feasibility directly first
+            if max_frac <= STRICT_INT_TOL:
+                ok, _, _ = verify_primal_feasibility(
+                    problem, snapped, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
+                )
+                if ok:
+                    cand = copy.copy(lp_res)
+                    cand.primal = snapped
+                    return cand, None
+
+            # Re-solve continuous LP with discrete variables fixed to rounded integers
+            fixed_res = solve_node(fixed_bounds)
+            total_iters += fixed_res.iterations
+
+            if fixed_res.solve_status in (
+                SolveStatus.ITERATION_INTERRUPT,
+                SolveStatus.RESOURCE_INTERRUPT,
+            ):
+                _record_interrupted(fixed_res.solve_status, node_obj)
+                branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                return None, branch
+
+            if fixed_res.is_optimal and fixed_res.objective_value is not None:
+                fixed_primal = list(fixed_res.primal)
+                for c in discrete_cols:
+                    fixed_primal[c] = float(round(fixed_primal[c]))
+                ok, _, _ = verify_primal_feasibility(
+                    problem, fixed_primal, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
+                )
+                if ok:
+                    fixed_res.primal = fixed_primal
+                    fixed_obj = sense_sign * fixed_res.objective_value
+                    # If rounding worsened the objective relative to node relaxation AND
+                    # some discrete variable had tiny fractionality, we MUST still branch
+                    # so we don't miss a strictly better integer solution (e.g. x=1 vs x=0)!
+                    branch = None
+                    if fixed_obj > node_obj + OPT_PROOF_TOL:
+                        branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                    return fixed_res, branch
+
+            # Fixing failed (infeasible or violated original constraints -> Big-M leakage!):
+            # Branch on the discrete variable with the largest nonzero fractionality > BRANCH_EPS.
+            branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+            if branch is None:
+                # Could not fix AND could not branch -> conservatively mark unresolved
+                _record_interrupted(SolveStatus.TERMINATED_BY_SOLVER, node_obj)
+            return None, branch
+
         # Solve root LP relaxation
         root_res = solve_node(base_bounds)
-        total_iters = root_res.iterations
+        total_iters += root_res.iterations
         nodes_explored = 1
 
+        if root_res.solve_status in (
+            SolveStatus.ITERATION_INTERRUPT,
+            SolveStatus.RESOURCE_INTERRUPT,
+        ):
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=root_res.solve_status,
+                model_status=ModelStatus.NO_SOLUTION,
+                iterations=total_iters,
+                nodes=nodes_explored,
+                solve_time=time.perf_counter() - t0,
+                message=f"Root LP relaxation interrupted: {root_res.message}",
+            )
         if root_res.model_status == ModelStatus.INFEASIBLE:
             return SolveResult(
                 solver_name=self.name,
@@ -118,58 +290,18 @@ class BranchAndBoundMIPSolver(SolverBackend):
             return SolveResult(
                 solver_name=self.name,
                 solve_status=root_res.solve_status,
-                model_status=root_res.model_status,
+                model_status=ModelStatus.NO_SOLUTION,
                 iterations=total_iters,
                 nodes=nodes_explored,
                 solve_time=time.perf_counter() - t0,
                 message=root_res.message,
             )
 
-        best_incumbent_obj = float("inf")  # in minimization space
-        best_result: Optional[SolveResult] = None
-
-        def _most_fractional(primal: list[float]) -> Optional[tuple[int, float]]:
-            best_col = None
-            best_dist = 0.0
-            for c in discrete_cols:
-                val = primal[c]
-                frac = abs(val - round(val))
-                if frac > INT_TOL:
-                    # Prefer closest to 0.5 (most fractional)
-                    dist_from_half = 0.5 - abs(frac - 0.5)
-                    if best_col is None or dist_from_half > best_dist:
-                        best_dist = dist_from_half
-                        best_col = c
-            if best_col is None:
-                return None
-            return best_col, primal[best_col]
-
-        frac_root = _most_fractional(root_res.primal)
-        if frac_root is None:
-            # Root LP is already integer feasible!
-            primal = list(root_res.primal)
-            for c in discrete_cols:
-                primal[c] = float(round(primal[c]))
-            return SolveResult(
-                solver_name=self.name,
-                solve_status=SolveStatus.NORMAL_COMPLETION,
-                model_status=ModelStatus.OPTIMAL,
-                objective_value=root_res.objective_value,
-                primal=primal,
-                reduced_costs=root_res.reduced_costs,
-                equation_levels=root_res.equation_levels,
-                duals=root_res.duals,
-                iterations=total_iters,
-                nodes=1,
-                solve_time=time.perf_counter() - t0,
-                mip_gap=0.0,
-                message="Optimal integer solution found at root",
-            )
+        root_bound = sense_sign * root_res.objective_value
 
         # Priority queue of open nodes ordered by best relaxation bound
         heap: list[_BBNode] = []
         next_node_id = 1
-        root_bound = sense_sign * root_res.objective_value
 
         def _enqueue_children(
             parent_bounds: dict[int, tuple[float, float]],
@@ -179,23 +311,31 @@ class BranchAndBoundMIPSolver(SolverBackend):
         ) -> None:
             nonlocal next_node_id
             lo, up = parent_bounds[branch_col]
-            fl = math.floor(branch_val)
-            cl = math.ceil(branch_val)
-            if fl >= lo - 1e-12:
+            fl = float(math.floor(branch_val))
+            cl = float(math.ceil(branch_val))
+            if fl >= lo - 1e-12 and fl < up - 1e-12:
                 b_left = dict(parent_bounds)
-                b_left[branch_col] = (lo, min(up, float(fl)))
+                b_left[branch_col] = (lo, min(up, fl))
                 heapq.heappush(heap, _BBNode(parent_bound, next_node_id, b_left))
                 next_node_id += 1
-            if cl <= up + 1e-12:
+            if cl <= up + 1e-12 and cl > lo + 1e-12:
                 b_right = dict(parent_bounds)
-                b_right[branch_col] = (max(lo, float(cl)), up)
+                b_right[branch_col] = (max(lo, cl), up)
                 heapq.heappush(heap, _BBNode(parent_bound, next_node_id, b_right))
                 next_node_id += 1
 
-        _enqueue_children(base_bounds, frac_root[0], frac_root[1], root_bound)
+        frac_root = _most_fractional(root_res.primal, base_bounds, tol=INT_TOL)
+        if frac_root is None:
+            verified_root, root_branch = _fix_and_verify(base_bounds, root_res, root_bound)
+            if verified_root is not None and verified_root.objective_value is not None:
+                best_incumbent_obj = sense_sign * verified_root.objective_value
+                best_result = verified_root
+            if root_branch is not None:
+                _enqueue_children(base_bounds, root_branch[0], root_branch[1], root_bound)
+        else:
+            _enqueue_children(base_bounds, frac_root[0], frac_root[1], root_bound)
 
         hit_limit = False
-        best_global_bound = root_bound
 
         while heap:
             if nodes_explored >= nodlim or (time.perf_counter() - t0) >= reslim:
@@ -203,65 +343,128 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 break
 
             node = heapq.heappop(heap)
-            best_global_bound = node.priority
 
             # Bound pruning with optcr / optca
             if best_result is not None:
+                if node.priority >= best_incumbent_obj - OPT_PROOF_TOL:
+                    # Strictly fathomed: all remaining nodes in min-heap have priority >= node.priority
+                    heap.clear()
+                    break
                 gap_abs = best_incumbent_obj - node.priority
                 gap_rel = gap_abs / max(1.0, abs(best_incumbent_obj))
                 if gap_abs <= optca or gap_rel <= optcr:
-                    # All remaining nodes in min-heap have priority >= node.priority -> done!
+                    # Pruned due to positive optimality gap tolerance: track true global lower bound
+                    min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node.priority)
+                    heap.clear()
                     break
 
             res = solve_node(node.bounds)
             nodes_explored += 1
             total_iters += res.iterations
 
+            if res.solve_status in (
+                SolveStatus.ITERATION_INTERRUPT,
+                SolveStatus.RESOURCE_INTERRUPT,
+            ):
+                _record_interrupted(res.solve_status, node.priority)
+                continue
+
+            if res.model_status == ModelStatus.INFEASIBLE:
+                continue
+
             if not res.is_optimal or res.objective_value is None:
+                _record_interrupted(res.solve_status, node.priority)
                 continue
 
             node_obj = sense_sign * res.objective_value
             if best_result is not None:
+                if node_obj >= best_incumbent_obj - OPT_PROOF_TOL:
+                    continue
                 gap_abs = best_incumbent_obj - node_obj
                 gap_rel = gap_abs / max(1.0, abs(best_incumbent_obj))
                 if gap_abs <= optca or gap_rel <= optcr:
+                    min_pruned_by_tol_bound = min(min_pruned_by_tol_bound, node_obj)
                     continue
 
-            frac = _most_fractional(res.primal)
+            frac = _most_fractional(res.primal, node.bounds, tol=INT_TOL)
             if frac is None:
-                if node_obj < best_incumbent_obj - 1e-12:
-                    best_incumbent_obj = node_obj
-                    primal = list(res.primal)
-                    for c in discrete_cols:
-                        primal[c] = float(round(primal[c]))
-                    res.primal = primal
-                    best_result = res
+                verified_res, branch = _fix_and_verify(node.bounds, res, node_obj)
+                if verified_res is not None and verified_res.objective_value is not None:
+                    fixed_obj = sense_sign * verified_res.objective_value
+                    if fixed_obj < best_incumbent_obj - 1e-12:
+                        best_incumbent_obj = fixed_obj
+                        best_result = verified_res
+                if branch is not None:
+                    _enqueue_children(node.bounds, branch[0], branch[1], node_obj)
             else:
                 _enqueue_children(node.bounds, frac[0], frac[1], node_obj)
 
         elapsed = time.perf_counter() - t0
         if best_result is None:
+            if hit_limit:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.RESOURCE_INTERRUPT,
+                    model_status=ModelStatus.NO_SOLUTION,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="Node/time limit reached before finding integer solution",
+                )
+            if had_interrupted_node:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=interrupted_solve_status or SolveStatus.ITERATION_INTERRUPT,
+                    model_status=ModelStatus.NO_SOLUTION,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="Search incomplete due to interrupted node LP relaxation(s); no integer solution found",
+                )
             return SolveResult(
                 solver_name=self.name,
-                solve_status=SolveStatus.RESOURCE_INTERRUPT if hit_limit else SolveStatus.NORMAL_COMPLETION,
-                model_status=ModelStatus.NO_SOLUTION if hit_limit else ModelStatus.INTEGER_INFEASIBLE,
+                solve_status=SolveStatus.NORMAL_COMPLETION,
+                model_status=ModelStatus.INTEGER_INFEASIBLE,
                 iterations=total_iters,
                 nodes=nodes_explored,
                 solve_time=elapsed,
-                message="Node/time limit reached before finding integer solution" if hit_limit else "No feasible integer solution exists",
+                message="No feasible integer solution exists",
             )
 
-        if not heap or not hit_limit:
+        # Compute true global lower bound across ALL remaining, tol-pruned, and interrupted nodes
+        open_bound = heap[0].priority if heap else float("inf")
+        min_other_bound = min(open_bound, min_pruned_by_tol_bound, min_unresolved_bound)
+        if math.isfinite(min_other_bound):
+            true_bound = min(best_incumbent_obj, min_other_bound)
+        else:
+            true_bound = best_incumbent_obj
+
+        gap_abs = max(0.0, best_incumbent_obj - true_bound)
+        mip_gap = gap_abs / max(1.0, abs(best_incumbent_obj))
+
+        proven_optimal = (
+            not hit_limit
+            and not had_interrupted_node
+            and not heap
+            and mip_gap <= OPT_PROOF_TOL
+        )
+
+        if proven_optimal:
             mip_gap = 0.0
             mstat = ModelStatus.OPTIMAL
             sstat = SolveStatus.NORMAL_COMPLETION
             msg = f"Optimal MIP solution found ({nodes_explored} nodes)"
         else:
-            gap_abs = max(0.0, best_incumbent_obj - best_global_bound)
-            mip_gap = gap_abs / max(1.0, abs(best_incumbent_obj))
             mstat = ModelStatus.INTEGER_SOLUTION
-            sstat = SolveStatus.RESOURCE_INTERRUPT
-            msg = f"Feasible integer solution found (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+            if hit_limit:
+                sstat = SolveStatus.RESOURCE_INTERRUPT
+                msg = f"Feasible integer solution found at node/time limit (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+            elif had_interrupted_node:
+                sstat = interrupted_solve_status or SolveStatus.ITERATION_INTERRUPT
+                msg = f"Feasible integer solution found with interrupted node(s) (gap={mip_gap:.4%}, {nodes_explored} nodes)"
+            else:
+                sstat = SolveStatus.NORMAL_COMPLETION
+                msg = f"Feasible integer solution within optcr/optca tolerance (gap={mip_gap:.4%}, {nodes_explored} nodes)"
 
         return SolveResult(
             solver_name=self.name,
