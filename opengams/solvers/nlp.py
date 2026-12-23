@@ -247,23 +247,33 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         def _asymptotic_leading_term(
             root: NLNode, base_x: list[float], ray_dir: list[float]
-        ) -> Optional[tuple[Fraction, Fraction, int, float]]:
-            """Return proven asymptotic leading term `(deg_lo, deg_hi, sign, log_abs_coef)` of
+        ) -> Optional[tuple[Fraction, Fraction, int, float, float]]:
+            """Return proven asymptotic leading term `(deg_lo, deg_hi, sign, log_lo, log_hi)` of
             `root(base_x + t * ray_dir)` as `t -> +inf` using exact rational (`Fraction`)
-            interval arithmetic on degrees and log-magnitude arithmetic on coefficients.
+            interval arithmetic on degrees and outward-rounded interval arithmetic on log|coef|.
 
-            - Exact integers and dyadic fractions (e.g. `1`, `2`, `3`, `5`, `sqrt` = `1/2`) have
-              zero-width point intervals `[d, d]`.
-            - General floating-point exponents `p` carry a conservative rational ULP band
-              `[fp - eps, fp + eps]` so float roundoff (such as `(0.1+0.2)+0.3` vs `0.1+(0.2+0.3)`
-              or `1 + 5e-13` vs `1`) can NEVER falsely certify divergence.
-            - Any overlapping non-identical degree intervals in `+`/`-`, any moving transcendental
-              (`exp`, `log`, trig), or any cancellation ambiguity conservatively returns `None`.
+            - Exact integers and small dyadics (`denominator <= 16`) have zero-width degree bands.
+            - General floating-point exponents carry conservative rational ULP bands.
+            - Coefficient log-magnitudes carry outward-rounded intervals `[log_lo, log_hi]` so
+              amplified float errors (e.g. `(0.5 * ((1+20*x)/(1+10*x))) ** 1e16`) widen the
+              interval instead of flipping the leading sign.
+            - Any overlapping non-identical degree intervals, overlapping opposing-sign coefficient
+              intervals, or moving transcendentals (`exp`, `log`, trig) conservatively return `None`.
             """
             F0 = Fraction(0)
             F1 = Fraction(1)
             F_HALF = Fraction(1, 2)
             F_ULP_SCALE = Fraction(1, 10**14)
+
+            def _pad(lo_v: float, hi_v: float) -> Optional[tuple[float, float]]:
+                if not (math.isfinite(lo_v) and math.isfinite(hi_v)) or lo_v > hi_v:
+                    return None
+                u = max(1e-14, 1e-13 * max(abs(lo_v), abs(hi_v)))
+                out_lo = lo_v - u
+                out_hi = hi_v + u
+                if not (math.isfinite(out_lo) and math.isfinite(out_hi)):
+                    return None
+                return out_lo, out_hi
 
             order: list[NLNode] = []
             visited: set[int] = set()
@@ -282,14 +292,19 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if id(ch) not in visited:
                         stack.append((ch, False))
 
-            def _const_term(val: float) -> Optional[tuple[Fraction, Fraction, int, float]]:
+            def _const_term(val: float) -> Optional[tuple[Fraction, Fraction, int, float, float]]:
                 if not math.isfinite(val):
                     return None
                 if val == 0.0:
-                    return (F0, F0, 0, float("-inf"))
-                return (F0, F0, 1 if val > 0.0 else -1, math.log(abs(val)))
+                    return (F0, F0, 0, float("-inf"), float("-inf"))
+                av = abs(val)
+                lv = math.log(av)
+                padded = _pad(lv, lv)
+                if padded is None:
+                    return None
+                return (F0, F0, 1 if val > 0.0 else -1, padded[0], padded[1])
 
-            terms: dict[int, Optional[tuple[Fraction, Fraction, int, float]]] = {}
+            terms: dict[int, Optional[tuple[Fraction, Fraction, int, float, float]]] = {}
             moving: dict[int, bool] = {}
             for node in order:
                 nid = id(node)
@@ -301,7 +316,13 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     d_k = ray_dir[node.col]
                     if d_k != 0.0:
                         moving[nid] = True
-                        terms[nid] = (F1, F1, 1 if d_k > 0.0 else -1, math.log(abs(d_k)))
+                        lv = math.log(abs(d_k))
+                        padded = _pad(lv, lv)
+                        terms[nid] = (
+                            None
+                            if padded is None
+                            else (F1, F1, 1 if d_k > 0.0 else -1, padded[0], padded[1])
+                        )
                     else:
                         moving[nid] = False
                         terms[nid] = _const_term(float(base_x[node.col]))
@@ -323,21 +344,30 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if ta is None:
                         terms[nid] = None
                         continue
-                    da_lo, da_hi, sa, la = ta
+                    da_lo, da_hi, sa, la_lo, la_hi = ta
                     op = node.op
                     if op == "+":
                         terms[nid] = ta
                     elif op == "-":
-                        terms[nid] = (da_lo, da_hi, -sa, la)
+                        terms[nid] = (da_lo, da_hi, -sa, la_lo, la_hi)
                     elif op == "sqr":
-                        terms[nid] = (F0, F0, 0, float("-inf")) if sa == 0 else (2 * da_lo, 2 * da_hi, 1, 2.0 * la)
+                        if sa == 0:
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
+                        else:
+                            padded = _pad(2.0 * la_lo, 2.0 * la_hi)
+                            terms[nid] = None if padded is None else (2 * da_lo, 2 * da_hi, 1, padded[0], padded[1])
                     elif op == "abs":
-                        terms[nid] = (da_lo, da_hi, 1 if sa != 0 else 0, la)
+                        terms[nid] = (da_lo, da_hi, 1 if sa != 0 else 0, la_lo, la_hi)
                     elif op == "sqrt":
                         if sa > 0:
-                            terms[nid] = (F_HALF * da_lo, F_HALF * da_hi, 1, 0.5 * la)
+                            padded = _pad(0.5 * la_lo, 0.5 * la_hi)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (F_HALF * da_lo, F_HALF * da_hi, 1, padded[0], padded[1])
+                            )
                         elif sa == 0:
-                            terms[nid] = (F0, F0, 0, float("-inf"))
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
                         else:
                             terms[nid] = None
                     else:
@@ -350,66 +380,96 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if ta is None or tb is None:
                         terms[nid] = None
                         continue
-                    da_lo, da_hi, sa, la = ta
-                    db_lo, db_hi, sb, lb = tb
+                    da_lo, da_hi, sa, la_lo, la_hi = ta
+                    db_lo, db_hi, sb, lb_lo, lb_hi = tb
                     op = node.op
                     if op in ("+", "-"):
                         if op == "-":
                             sb = -sb
                         if sa == 0:
-                            terms[nid] = (db_lo, db_hi, sb, lb)
+                            terms[nid] = (db_lo, db_hi, sb, lb_lo, lb_hi)
                         elif sb == 0:
-                            terms[nid] = (da_lo, da_hi, sa, la)
+                            terms[nid] = (da_lo, da_hi, sa, la_lo, la_hi)
                         elif da_lo > db_hi:
-                            terms[nid] = (da_lo, da_hi, sa, la)
+                            terms[nid] = (da_lo, da_hi, sa, la_lo, la_hi)
                         elif db_lo > da_hi:
-                            terms[nid] = (db_lo, db_hi, sb, lb)
+                            terms[nid] = (db_lo, db_hi, sb, lb_lo, lb_hi)
                         elif da_lo == da_hi == db_lo == db_hi:
                             if sa == sb:
-                                hi, lo_l = (la, lb) if la >= lb else (lb, la)
-                                terms[nid] = (da_lo, da_hi, sa, hi + math.log1p(math.exp(lo_l - hi)))
+                                hi_lo, lo_lo = (la_lo, lb_lo) if la_lo >= lb_lo else (lb_lo, la_lo)
+                                hi_hi, lo_hi = (la_hi, lb_hi) if la_hi >= lb_hi else (lb_hi, la_hi)
+                                new_lo = hi_lo + math.log1p(math.exp(lo_lo - hi_lo))
+                                new_hi = hi_hi + math.log1p(math.exp(lo_hi - hi_hi))
+                                padded = _pad(new_lo, new_hi)
+                                terms[nid] = None if padded is None else (da_lo, da_hi, sa, padded[0], padded[1])
                             else:
-                                if abs(la - lb) < 1e-11:
-                                    terms[nid] = None
-                                elif la > lb:
-                                    terms[nid] = (da_lo, da_hi, sa, la + math.log1p(-math.exp(lb - la)))
+                                # Strict non-overlapping intervals required when opposing signs meet
+                                if la_lo > lb_hi + 1e-11:
+                                    new_lo = la_lo + math.log1p(-math.exp(lb_hi - la_lo))
+                                    new_hi = la_hi + math.log1p(-math.exp(lb_lo - la_hi))
+                                    padded = _pad(new_lo, new_hi)
+                                    terms[nid] = None if padded is None else (da_lo, da_hi, sa, padded[0], padded[1])
+                                elif lb_lo > la_hi + 1e-11:
+                                    new_lo = lb_lo + math.log1p(-math.exp(la_hi - lb_lo))
+                                    new_hi = lb_hi + math.log1p(-math.exp(la_lo - lb_hi))
+                                    padded = _pad(new_lo, new_hi)
+                                    terms[nid] = None if padded is None else (db_lo, db_hi, sb, padded[0], padded[1])
                                 else:
-                                    terms[nid] = (db_lo, db_hi, sb, lb + math.log1p(-math.exp(la - lb)))
+                                    terms[nid] = None
                         else:
-                            # Overlapping non-identical degree intervals -> cannot prove dominance
                             terms[nid] = None
                     elif op == "*":
                         if sa == 0 or sb == 0:
-                            terms[nid] = (F0, F0, 0, float("-inf"))
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
                         else:
-                            terms[nid] = (da_lo + db_lo, da_hi + db_hi, sa * sb, la + lb)
+                            padded = _pad(la_lo + lb_lo, la_hi + lb_hi)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (da_lo + db_lo, da_hi + db_hi, sa * sb, padded[0], padded[1])
+                            )
                     elif op == "/":
                         if sb == 0:
                             terms[nid] = None
                         elif sa == 0:
-                            terms[nid] = (F0, F0, 0, float("-inf"))
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
                         else:
-                            terms[nid] = (da_lo - db_hi, da_hi - db_lo, sa * sb, la - lb)
+                            padded = _pad(la_lo - lb_hi, la_hi - lb_lo)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (da_lo - db_hi, da_hi - db_lo, sa * sb, padded[0], padded[1])
+                            )
                     elif op == "**":
                         if isinstance(node.right, NLConst):
                             p = float(node.right.value)
                             if not math.isfinite(p):
                                 terms[nid] = None
                             elif p == 0.0:
-                                terms[nid] = (F0, F0, 1, 0.0)
+                                terms[nid] = (F0, F0, 1, 0.0, 0.0)
                             elif sa == 0:
-                                terms[nid] = (F0, F0, 0, float("-inf")) if p > 0.0 else None
+                                terms[nid] = (F0, F0, 0, float("-inf"), float("-inf")) if p > 0.0 else None
                             else:
                                 fp = Fraction(p)
                                 eps = F0 if fp.denominator <= 16 else max(abs(fp) * F_ULP_SCALE, F_ULP_SCALE)
                                 p_lo, p_hi = fp - eps, fp + eps
                                 prods = (da_lo * p_lo, da_lo * p_hi, da_hi * p_lo, da_hi * p_hi)
                                 new_lo, new_hi = min(prods), max(prods)
-                                if sa > 0:
-                                    terms[nid] = (new_lo, new_hi, 1, la * p)
+                                p_lo_f, p_hi_f = float(p_lo), float(p_hi)
+                                l_prods = (
+                                    la_lo * p_lo_f,
+                                    la_lo * p_hi_f,
+                                    la_hi * p_lo_f,
+                                    la_hi * p_hi_f,
+                                )
+                                padded = _pad(min(l_prods), max(l_prods))
+                                if padded is None:
+                                    terms[nid] = None
+                                elif sa > 0:
+                                    terms[nid] = (new_lo, new_hi, 1, padded[0], padded[1])
                                 elif fp.denominator == 1:
                                     ip = fp.numerator
-                                    terms[nid] = (new_lo, new_hi, -1 if (ip % 2 != 0) else 1, la * ip)
+                                    terms[nid] = (new_lo, new_hi, -1 if (ip % 2 != 0) else 1, padded[0], padded[1])
                                 else:
                                     terms[nid] = None
                         else:
@@ -487,7 +547,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             lead = _asymptotic_leading_term(obj_rest_node, base_x, ray_dir)
             if lead is None:
                 return False
-            deg_lo, _, sign, _ = lead
+            deg_lo, _, sign, _, _ = lead
             final_sign = sign * (1 if scale > 0.0 else -1)
             return deg_lo > Fraction(0) and final_sign < 0
 
