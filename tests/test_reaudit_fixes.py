@@ -748,10 +748,10 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             self.assertEqual(r_fl.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 
         # Astra #2: Continuous-column-first Ruiz scaling solves k=1e6 and k=1e9 MIPs in explicit SciPy/HiGHS
-        # (including with >250 rows so auto-routing is never the only safeguard).
-        for k_str in ("1e6", "1e9"):
+        # (including with >250 rows and redundant y.up=1 so auto-routing is never the only safeguard).
+        for k_str, extra_bnd in (("1e6", ""), ("1e9", ""), ("1e9", "y.up = 1;")):
             src_k = (
-                f"Option optca=0, optcr=0; Set r / r1*r250 /; Binary Variable x; Positive Variable y; "
+                f"Option optca=0, optcr=0; Set r / r1*r250 /; Binary Variable x; Positive Variable y; {extra_bnd} "
                 f"Variable z; Equations f, c1, c2, pad(r); "
                 f"f.. z =e= {k_str}*y; c1.. {k_str}*y =l= x; c2.. {k_str}*y =l= 1.4 - x; pad(r).. x =l= 1; "
                 f"Model m /all/; Solve m using MIP maximizing z;"
@@ -768,6 +768,72 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             ctx_auto = run_gams(src_k)
             self.assertEqual(ctx_auto.solves[0].result.model_status, ModelStatus.OPTIMAL)
             self.assertAlmostEqual(ctx_auto.solves[0].result.objective_value, 0.4, places=5)
+
+        # Opus B1: SciPy MIP presolve + scaling regressions (must match exact optimum, never false 0 / 1080)
+        scipy_backend = SciPySolver()
+        b1_cases = [
+            ("Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; Equations f, c1, c2; "
+             "f.. z =e= 1080*x + 4390*y; c1.. -9490*x + 0.00722*y =l= 9.5; c2.. 0.009*y =l= 0.00939; "
+             "Model m /all/; Solve m using MIP maximizing z;", 5660.233333333333),
+            ("Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; Equations f, c1, c2; "
+             "f.. z =e= 0.0059*x + 7720*y; c1.. -919*x + 0.0444*y =l= 41.6; c2.. 12.9*y =l= 0.0287; "
+             "Model m /all/; Solve m using MIP maximizing z;", 17.181441860465116),
+            ("Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; Equations f, c1, c2; "
+             "f.. z =e= 0.867*x + 134*y; c1.. 3700*x + 0.078*y =l= 0.095; c2.. 64.3*y =l= 0.4; "
+             "Model m /all/; Solve m using MIP maximizing z;", 0.833592534992224),
+        ]
+        for src_b1, expected_b1 in b1_cases:
+            c_bnb = run_gams(src_b1, solver="bnb")
+            self.assertEqual(c_bnb.solves[0].result.model_status, ModelStatus.OPTIMAL)
+            self.assertAlmostEqual(c_bnb.solves[0].result.objective_value, expected_b1, delta=1e-2)
+            if scipy_backend.is_available():
+                c_sp = run_gams(src_b1, solver="scipy")
+                self.assertEqual(c_sp.solves[0].result.model_status, ModelStatus.OPTIMAL)
+                self.assertAlmostEqual(c_sp.solves[0].result.objective_value, expected_b1, delta=1e-2)
+
+        # Opus B2: Unbounded polynomial NLPs & QCPs must remain UNBOUNDED
+        for poly_src in (
+            "Variables x, z; Equation f; f.. z =e= sqr(x); Model m /all/; Solve m using NLP maximizing z;",
+            "Variables x, z; Equation f; f.. z =e= sqr(x); Model m /all/; Solve m using QCP maximizing z;",
+            "Variables x, z; Equation f; f.. z =e= power(x, 3); Model m /all/; Solve m using NLP maximizing z;",
+            "Variables x, z; Equation f; f.. z =e= power(x, 5); Model m /all/; Solve m using NLP maximizing z;",
+            "Variables x, y, z; Equation f; f.. z =e= sqr(x) - sqr(y); Model m /all/; Solve m using NLP minimizing z;",
+        ):
+            c_poly = run_gams(poly_src)
+            self.assertEqual(c_poly.solves[0].result.model_status, ModelStatus.UNBOUNDED, poly_src)
+
+        # Astra deeper re-check cases: 100*log(1+x)/(500+log(1+x)), 1e6+log(x) with x.up=1e12, 1e-13 LP pivot
+        c_a2_nlp = run_gams(
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(500+log(1+x)); "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        self.assertEqual(c_a2_nlp.solves[0].result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        c_a3_nlp = run_gams(
+            "Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e6 + log(x); "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        r_a3 = c_a3_nlp.solves[0].result
+        if r_a3.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(r_a3.objective_value, 1e6 + math.log(1e12), delta=1e-2)
+        else:
+            self.assertEqual(r_a3.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        c_a4_lp = run_gams(
+            "Positive Variables x, y; Variable z; Equations f, c1, c2; "
+            "f.. z =e= y; c1.. x + 1e-13*y =l= 1; c2.. 1e-13*x + y =g= 1; "
+            "Model m /all/; Solve m using LP maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_a4_lp.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_a4_lp.solves[0].result.objective_value, 1e13, delta=1e8)
+
+        # Opus Note 4: max log(x) with distant cap log(x) <= 500 must NOT return UNBOUNDED
+        c_cap500 = run_gams(
+            "Positive Variable x; Variable z; Equations f, c; f.. z =e= log(x); c.. log(x) =l= 500; "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        self.assertNotEqual(c_cap500.solves[0].result.model_status, ModelStatus.UNBOUNDED)
 
 
 if __name__ == "__main__":

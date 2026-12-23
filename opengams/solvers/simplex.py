@@ -775,9 +775,9 @@ def _run_simplex(
         if leave_row == -1:
             for i in range(m):
                 a_ik = T[i][enter_col]
-                if a_ik > 1e-13:
+                if a_ik > 1e-14:
                     row_max_i = max((abs(v) for v in T[i][:n]), default=1.0)
-                    if a_ik <= 1e-13 * max(1.0, row_max_i):
+                    if a_ik <= 1e-14 * max(1.0, row_max_i):
                         continue
                     rhs_i = T[i][n]
                     if rhs_i < 0.0 and rhs_i > -1e-11:

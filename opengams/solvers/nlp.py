@@ -323,17 +323,24 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     saddle_escapes += 1
                     continue
 
+            def _is_overflow_err(exc: Exception) -> bool:
+                if isinstance(exc, OverflowError) or isinstance(getattr(exc, "__cause__", None), OverflowError):
+                    return True
+                msg = str(exc).lower()
+                return "overflow" in msg or "non-finite" in msg or "math range error" in msg
+
             def _verify_divergent_ray(
                 base_x: list[float], ray_dir: list[float], base_obj: float
             ) -> bool:
                 """Verify feasibility and genuine divergence along `ray_dir`.
 
-                Uses doubly-exponential probe distances (10^10, 10^20, 10^40, 10^80, 10^160) so:
-                - Bounded asymptotes (e.g. `100*log(1+x)/(1+log(1+x))`) have halving gains (~0.5x)
-                  and are rejected (never falsely certified as UNBOUNDED).
-                - True unbounded objectives (even `0.01*log(x)`, `sqrt(x)`, linear, polynomial) have
-                  doubling-or-faster gains (>= 1.25x) across every step and stay feasible.
-                - Finite constraint caps (e.g. `x <= 1e14`) violate constraints and are rejected.
+                Uses exact exponent-doubling probes (10^9, 10^18, 10^36, 10^72, 10^144, 10^288) so:
+                - Bounded asymptotes (even `100*log(1+x)/(500+log(1+x))`) bend over with gain ratio
+                  strictly below 1.90x and are rejected (never falsely certified as UNBOUNDED).
+                - True unbounded objectives (`0.01*log(x)` at 2.00x, `sqrt(x)`, linear, polynomials
+                  `sqr(x)`, `power(x,3)`, `power(x,5)`) exhibit >= 1.90x gain growth or verified
+                  feasible overflow blowup.
+                - Finite constraint caps (e.g. `x <= 1e14`, `log(x) <= 500`) violate constraints.
                 """
                 if not any(d != 0.0 for d in ray_dir):
                     return False
@@ -341,15 +348,16 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     1.0, max((abs(base_x[k]) for k in range(n) if ray_dir[k] != 0.0), default=1.0)
                 )
                 probe_steps = (
-                    max(1e10, base_mag * 1e4),
-                    max(1e20, base_mag * 1e8),
-                    max(1e40, base_mag * 1e16),
-                    max(1e80, base_mag * 1e32),
-                    max(1e160, base_mag * 1e64),
+                    max(1e9, base_mag * 1e4),
+                    max(1e18, base_mag * 1e8),
+                    max(1e36, base_mag * 1e16),
+                    max(1e72, base_mag * 1e32),
+                    max(1e144, base_mag * 1e64),
+                    max(1e288, base_mag * 1e128),
                 )
                 prev_o = base_obj
                 deltas: list[float] = []
-                for idx_s, rstep in enumerate(probe_steps):
+                for rstep in probe_steps:
                     if not math.isfinite(rstep):
                         break
                     xp = _project([base_x[k] + rstep * ray_dir[k] for k in range(n)], lo, up, free_mask)
@@ -361,13 +369,13 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                         return False
                     try:
                         po, _ = eval_objective_raw(xp)
-                    except OverflowError:
+                    except (EvaluationError, OverflowError) as exc:
                         # Feasible point where objective itself overflowed past float64 max after
                         # already exhibiting superlinear divergence -> genuinely unbounded.
-                        if len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                        if _is_overflow_err(exc) and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
                             return True
                         return False
-                    except (EvaluationError, ValueError):
+                    except ValueError:
                         return False
                     if not math.isfinite(po):
                         if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
@@ -378,10 +386,10 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                         return False
                     deltas.append(gain)
                     prev_o = po
-                if len(deltas) < 4:
+                if len(deltas) < 5:
                     return False
                 for k in range(2, len(deltas)):
-                    if deltas[k] < 1.25 * deltas[k - 1]:
+                    if deltas[k] < 1.90 * deltas[k - 1]:
                         return False
                 return True
 
@@ -629,22 +637,32 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     (up[j] - x[j]) if d_sign > 0.0 else (x[j] - lo[j])
                 )
                 if dist_to_bnd > 1e-3 and large_checks_done < 32:
-                    # Only probe large multiplicative steps when |grad_l| is small or |x[j]| is large
+                    # Only probe multiplicative steps when |grad_l| is small or |x[j]| is large.
+                    # Require monotone descent at BOTH a small local step (0.01 * max_step) and a
+                    # larger step (0.5 * max_step), with an offset-invariant threshold (1e-6 vs float
+                    # cancellation floor), so flat tails (1e6 + log(x), sqrt(x) - 1e-6*x) are caught
+                    # without demoting genuine nonconvex local minima by jumping over an uphill barrier.
                     if abs(x[j]) > 10.0 or abs(grad_l) < 1e-3:
                         large_checks_done += 1
                         max_step = min(max(1.0, abs(x[j])), dist_to_bnd)
-                        for frac in (0.5, 1.0):
-                            xp = list(x)
-                            xp[j] = x[j] + frac * max_step * d_sign
-                            try:
-                                pv1, pv2 = compute_violations(xp)
-                                if pv1 <= max(1e-6, base_vraw + 1e-9) and pv2 <= max(1e-6, base_vscl + 1e-9):
-                                    po, _ = eval_objective_raw(xp)
-                                    if math.isfinite(po) and po < cur_min_obj - 1e-6 * max(1e-4, abs(cur_min_obj)):
-                                        has_feasible_large_descent = True
-                                        break
-                            except (EvaluationError, OverflowError, ValueError):
-                                pass
+                        imp_tol = max(1e-6, 1e-12 * abs(cur_min_obj))
+                        local_tol = max(1e-9, 1e-13 * abs(cur_min_obj))
+                        try:
+                            xp_small = list(x)
+                            xp_small[j] = x[j] + 0.01 * max_step * d_sign
+                            sv1, sv2 = compute_violations(xp_small)
+                            if sv1 <= max(1e-6, base_vraw + 1e-9) and sv2 <= max(1e-6, base_vscl + 1e-9):
+                                po_small, _ = eval_objective_raw(xp_small)
+                                if math.isfinite(po_small) and po_small < cur_min_obj - local_tol:
+                                    xp_big = list(x)
+                                    xp_big[j] = x[j] + 0.5 * max_step * d_sign
+                                    bv1, bv2 = compute_violations(xp_big)
+                                    if bv1 <= max(1e-6, base_vraw + 1e-9) and bv2 <= max(1e-6, base_vscl + 1e-9):
+                                        po_big, _ = eval_objective_raw(xp_big)
+                                        if math.isfinite(po_big) and po_big < min(cur_min_obj - imp_tol, po_small):
+                                            has_feasible_large_descent = True
+                        except (EvaluationError, OverflowError, ValueError):
+                            pass
 
                 # Asymptote-aware unboundedness test along unbounded descent coordinates
                 if (
@@ -654,20 +672,19 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     and (has_feasible_large_descent or abs(x[j]) > 1e4)
                 ):
                     ray_checks_done += 1
-                    ray_d = [0.0] * n
-                    ray_d[j] = d_sign
-                    # Doubly-exponential probe separates c*log(x) (2x gain) from 100*log(1+x)/(1+log(1+x)) (0.5x gain)
                     base_mag = max(1.0, abs(x[j]))
                     probe_steps = (
-                        max(1e10, base_mag * 1e4),
-                        max(1e20, base_mag * 1e8),
-                        max(1e40, base_mag * 1e16),
-                        max(1e80, base_mag * 1e32),
-                        max(1e160, base_mag * 1e64),
+                        max(1e9, base_mag * 1e4),
+                        max(1e18, base_mag * 1e8),
+                        max(1e36, base_mag * 1e16),
+                        max(1e72, base_mag * 1e32),
+                        max(1e144, base_mag * 1e64),
+                        max(1e288, base_mag * 1e128),
                     )
                     prev_o = cur_min_obj
                     deltas: list[float] = []
                     ray_ok = True
+                    overflow_unbounded = False
                     for rstep in probe_steps:
                         if not math.isfinite(rstep):
                             break
@@ -683,16 +700,26 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             break
                         try:
                             po, _ = eval_objective_raw(xp)
-                        except OverflowError:
-                            if len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                        except (EvaluationError, OverflowError) as exc:
+                            msg = str(exc).lower()
+                            is_ovf = (
+                                isinstance(exc, OverflowError)
+                                or isinstance(getattr(exc, "__cause__", None), OverflowError)
+                                or "overflow" in msg
+                                or "non-finite" in msg
+                                or "math range error" in msg
+                            )
+                            if is_ovf and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                                overflow_unbounded = True
                                 break
                             ray_ok = False
                             break
-                        except (EvaluationError, ValueError):
+                        except ValueError:
                             ray_ok = False
                             break
                         if not math.isfinite(po):
                             if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                                overflow_unbounded = True
                                 break
                             ray_ok = False
                             break
@@ -702,8 +729,10 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             break
                         deltas.append(gain)
                         prev_o = po
-                    if ray_ok and len(deltas) >= 4 and all(
-                        deltas[k] >= 1.25 * deltas[k - 1] for k in range(2, len(deltas))
+                    if overflow_unbounded or (
+                        ray_ok
+                        and len(deltas) >= 5
+                        and all(deltas[k] >= 1.90 * deltas[k - 1] for k in range(2, len(deltas)))
                     ):
                         sublinear_unbounded = True
 

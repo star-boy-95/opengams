@@ -76,7 +76,12 @@ class SolverRegistry:
                         min_nz = ac
                     if ac > max_nz:
                         max_nz = ac
-        ratio_limit = 1e7
+        highs_backend = self._solvers.get("highs")
+        scipy_only_mip = (
+            problem.problem_type == ProblemType.MIP
+            and not (highs_backend and highs_backend.is_available())
+        )
+        ratio_limit = 1e4 if scipy_only_mip else 1e7
         if max_nz > 0.0 and (min_nz < 1e-7 or (max_nz / min_nz) >= 0.999 * ratio_limit):
             return True
         if max_rhs > 1e8 or (max_rhs > 0.0 and _math.isfinite(min_nz) and (max_rhs / min_nz) >= 1e9):

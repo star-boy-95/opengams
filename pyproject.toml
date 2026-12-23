@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opengams"
-version = "0.1.1"
+dynamic = ["version"]
 description = "Open-source General Algebraic Modeling System (GAMS) compatible optimization engine, Python API, and Web Studio"
 readme = "README.md"
 license = { text = "MIT" }
@@ -31,6 +31,9 @@ opengams = "opengams.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["opengams*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "opengams._version.__version__" }
 
 [tool.setuptools.package-data]
 opengams = ["studio/static/*", "models/*.gms"]

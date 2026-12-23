@@ -420,8 +420,12 @@ def _compute_ruiz_scales(
                     abs(lo) if (math.isfinite(lo) and lo != 0.0) else 0.0,
                     abs(up) if (math.isfinite(up) and up != 0.0) else 0.0,
                 )
-                if finite_mag > 0.0 and (finite_mag * new_cs > 1e8 or finite_mag * new_cs < 1e-8):
-                    new_cs = 1.0 / finite_mag
+                if finite_mag > 0.0:
+                    scaled_bnd = finite_mag * new_cs
+                    if scaled_bnd > 1e11:
+                        new_cs = 1e11 / finite_mag
+                    elif scaled_bnd < 1e-8:
+                        new_cs = 1e-8 / finite_mag
                 col_scales[j] = new_cs
         for r in active_rows:
             eq = problem.equations[r]
@@ -885,7 +889,7 @@ class SciPySolver(SolverBackend):
                 1 if v.var_type in (VarType.BINARY, VarType.INTEGER) else 0
                 for v in problem.variables
             ])
-            mip_options: dict[str, Any] = {}
+            mip_options: dict[str, Any] = {"presolve": False}
             if "reslim" in opts and opts["reslim"] is not None:
                 mip_options["time_limit"] = float(opts["reslim"])
             if "optcr" in opts and opts["optcr"] is not None:
@@ -897,7 +901,7 @@ class SciPySolver(SolverBackend):
                 integrality=integrality,
                 bounds=Bounds(lo, up),
                 constraints=constraints,
-                options=mip_options or None,
+                options=mip_options,
             )
             return _interpret_scipy_mip_result(
                 problem,
