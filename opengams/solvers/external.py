@@ -277,6 +277,124 @@ def _compute_row_scales(problem: OptimizationProblem) -> list[float]:
     return scales
 
 
+def _compute_ruiz_scales(
+    problem: OptimizationProblem,
+    tight_bounds: list[tuple[float, float]],
+) -> tuple[list[float], list[float]]:
+    """Compute 4-sweep Ruiz row + continuous-column equilibration scales (x_j = z_j / col_scale[j]).
+
+    Discrete variables (BINARY/INTEGER in MIP) keep col_scale = 1.0 so integrality is preserved.
+    Continuous variables with extreme bounds or mixed-scale matrix entries are scaled to O(1) so
+    external solvers (HiGHS, SciPy) never drop tiny decisive coefficients (e.g. 1e-11*y, 1e-15*y).
+    """
+    n = problem.num_vars
+    m = problem.num_eqs
+    is_mip = problem.problem_type == ProblemType.MIP
+    obj_col = problem.objective_col
+
+    row_scales = [1.0] * m
+    col_scales = [1.0] * n
+
+    scalable = [True] * n
+    if is_mip:
+        for v in problem.variables:
+            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                scalable[v.col] = False
+
+    # Identify single defining equality for free objective variable (if any) so constraint rows
+    # determine structural column scales first, then obj_col adapts cleanly to the objective row.
+    obj_eq_row: Optional[int] = None
+    if scalable[obj_col] and not math.isfinite(tight_bounds[obj_col][0]) and not math.isfinite(tight_bounds[obj_col][1]):
+        obj_containing = [
+            eq.row for eq in problem.equations
+            if eq.sense != EqSense.FREE and abs(float(eq.linear_coeffs.get(obj_col, 0.0))) > 0.0
+        ]
+        if len(obj_containing) == 1 and problem.equations[obj_containing[0]].sense == EqSense.EQ:
+            obj_eq_row = obj_containing[0]
+
+    for j in range(n):
+        if not scalable[j]:
+            continue
+        lo, up = tight_bounds[j]
+        finite_mag = 0.0
+        if math.isfinite(lo) and lo != 0.0:
+            finite_mag = max(finite_mag, abs(lo))
+        if math.isfinite(up) and up != 0.0:
+            finite_mag = max(finite_mag, abs(up))
+        if finite_mag > 0.0 and (finite_mag > 1e4 or finite_mag < 1e-4):
+            col_scales[j] = 1.0 / finite_mag
+
+    col_rows_constr: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    col_rows_all: list[list[tuple[int, float]]] = [[] for _ in range(n)]
+    active_rows: list[int] = []
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE or not eq.linear_coeffs:
+            continue
+        is_triv_nonneg = False
+        if len(eq.linear_coeffs) == 1 and eq.rhs == 0.0:
+            only_c, only_a = next(iter(eq.linear_coeffs.items()))
+            lo_c = tight_bounds[only_c][0]
+            if lo_c >= 0.0 and ((eq.sense == EqSense.GE and only_a > 0.0) or (eq.sense == EqSense.LE and only_a < 0.0)):
+                is_triv_nonneg = True
+        active_rows.append(eq.row)
+        if not is_triv_nonneg:
+            for col, val in eq.linear_coeffs.items():
+                if val != 0.0:
+                    col_rows_all[col].append((eq.row, float(val)))
+                    if eq.row != obj_eq_row:
+                        col_rows_constr[col].append((eq.row, float(val)))
+
+    for _ in range(4):
+        for r in active_rows:
+            eq = problem.equations[r]
+            rs = row_scales[r]
+            rmax = max(abs(float(val)) / (rs * col_scales[col]) for col, val in eq.linear_coeffs.items() if val != 0.0)
+            if rmax > 0.0:
+                row_scales[r] *= rmax
+        for j in range(n):
+            if not scalable[j] or j == obj_col:
+                continue
+            # Prefer constraint rows over obj_eq_row so tiny constraint coeffs (1e-11*y <= 1) are equilibrated!
+            entries = col_rows_constr[j] if col_rows_constr[j] else col_rows_all[j]
+            if not entries:
+                continue
+            cs = col_scales[j]
+            vals = [abs(val) / (row_scales[r] * cs) for r, val in entries]
+            cscale_factor = math.sqrt(max(vals) * min(vals))
+            if cscale_factor > 0.0:
+                new_cs = cs * cscale_factor
+                lo, up = tight_bounds[j]
+                finite_mag = max(
+                    abs(lo) if (math.isfinite(lo) and lo != 0.0) else 0.0,
+                    abs(up) if (math.isfinite(up) and up != 0.0) else 0.0,
+                )
+                if finite_mag > 0.0 and (finite_mag * new_cs > 1e8 or finite_mag * new_cs < 1e-8):
+                    new_cs = 1.0 / finite_mag
+                col_scales[j] = new_cs
+
+    # Scale free objective variable to match the geometric magnitude of other terms in obj_eq_row
+    if obj_eq_row is not None:
+        obj_eq = problem.equations[obj_eq_row]
+        other_mags = [
+            abs(float(val)) / col_scales[col]
+            for col, val in obj_eq.linear_coeffs.items()
+            if col != obj_col and val != 0.0
+        ]
+        obj_a = abs(float(obj_eq.linear_coeffs.get(obj_col, 1.0)))
+        if other_mags and obj_a > 0.0:
+            target_mag = math.sqrt(max(other_mags) * min(other_mags))
+            col_scales[obj_col] = obj_a / target_mag
+
+    for r in active_rows:
+        eq = problem.equations[r]
+        rs = row_scales[r]
+        rmax = max(abs(float(val)) / (rs * col_scales[col]) for col, val in eq.linear_coeffs.items() if val != 0.0)
+        if rmax > 0.0:
+            row_scales[r] *= rmax
+
+    return row_scales, col_scales
+
+
 def _extract_mip_gap(
     obj: Any,
     dual_attr: str = "mip_dual_bound",
@@ -367,13 +485,18 @@ class HiGHSSolver(SolverBackend):
             else highspy.ObjSense.kMaximize
         )
 
-        # Build directly in exact IR column order 0..n-1 with tightened bounds
+        # Build directly in exact IR column order 0..n-1 with Ruiz row + column equilibration
+        row_scales, col_scales = _compute_ruiz_scales(problem, tight_bounds)
         is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
         for v, (tlo, tup) in zip(problem.variables, tight_bounds):
-            lo = tlo if math.isfinite(tlo) else -inf
-            up = tup if math.isfinite(tup) else inf
+            cs = col_scales[v.col]
+            lo = (tlo * cs) if math.isfinite(tlo) else -inf
+            up = (tup * cs) if math.isfinite(tup) else inf
             _check_status(h.addVar(lo, up), f"addVar({v.full_name})")
-        _check_status(h.changeColCost(problem.objective_col, 1.0), "changeColCost")
+        _check_status(
+            h.changeColCost(problem.objective_col, 1.0 / col_scales[problem.objective_col]),
+            "changeColCost",
+        )
 
         if is_mip:
             for v in problem.variables:
@@ -383,8 +506,7 @@ class HiGHSSolver(SolverBackend):
                         f"changeColIntegrality({v.full_name})",
                     )
 
-        # Build directly in exact IR row order 0..m-1 with row equilibration
-        row_scales = _compute_row_scales(problem)
+        # Build directly in exact IR row order 0..m-1 with row + column equilibration
         for eq in problem.equations:
             scale = row_scales[eq.row]
             if eq.sense == EqSense.EQ:
@@ -397,7 +519,7 @@ class HiGHSSolver(SolverBackend):
             else:
                 rlo, rup = -inf, inf
             cols = [int(c) for c, val in eq.linear_coeffs.items() if float(val) != 0.0]
-            vals = [float(eq.linear_coeffs[c]) / scale for c in cols]
+            vals = [float(eq.linear_coeffs[c]) / (scale * col_scales[c]) for c in cols]
             _check_status(
                 h.addRow(rlo, rup, len(cols), cols, vals),
                 f"addRow({eq.full_name})",
@@ -417,6 +539,7 @@ class HiGHSSolver(SolverBackend):
             elapsed=time.perf_counter() - t0,
             solver_name=self.name,
             row_scales=row_scales,
+            col_scales=col_scales,
         )
 
 
@@ -429,6 +552,7 @@ def _interpret_highs_result(
     elapsed: float,
     solver_name: str,
     row_scales: Optional[list[float]] = None,
+    col_scales: Optional[list[float]] = None,
 ) -> SolveResult:
     """Translate HiGHS status, primal, dual, and reduced cost vectors to SolveResult."""
     is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
@@ -486,11 +610,12 @@ def _interpret_highs_result(
     else:
         mstat = ModelStatus.NO_SOLUTION
 
+    cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     keep_primal = (
         mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.INTERMEDIATE_NONOPTIMAL)
         and len(col_values) == problem.num_vars
     )
-    primal = [_clean_zero(v) for v in col_values] if keep_primal else []
+    primal = [_clean_zero(v / cscales[j]) for j, v in enumerate(col_values)] if keep_primal else []
     eq_levels = (
         [
             _clean_zero(sum(c * primal[col] for col, c in eq.linear_coeffs.items()))
@@ -504,7 +629,7 @@ def _interpret_highs_result(
     duals: list[float] = []
     if mstat == ModelStatus.OPTIMAL and not is_mip:
         if len(col_duals) == problem.num_vars:
-            rc = [_clean_zero(v, 1e-10) for v in col_duals]
+            rc = [_clean_zero(v * cscales[j], 1e-10) for j, v in enumerate(col_duals)]
         if len(row_duals) == problem.num_eqs:
             scales = row_scales if (row_scales is not None and len(row_scales) == problem.num_eqs) else [1.0] * problem.num_eqs
             duals = [
@@ -544,9 +669,11 @@ def _extract_scipy_lp_duals(
     eq_row_indices: list[int],
     ub_row_info: list[tuple[int, float]],
     row_scales: Optional[list[float]] = None,
+    col_scales: Optional[list[float]] = None,
 ) -> tuple[list[float], list[float]]:
     """Extract GAMS-convention equation duals and variable reduced costs from SciPy linprog result."""
     scales = row_scales if (row_scales is not None and len(row_scales) == problem.num_eqs) else [1.0] * problem.num_eqs
+    cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     duals = [0.0] * problem.num_eqs
     eqlin = getattr(res, "eqlin", None)
     if eqlin is not None and getattr(eqlin, "marginals", None) is not None:
@@ -576,7 +703,7 @@ def _extract_scipy_lp_duals(
         for j in range(problem.num_vars):
             lm = float(lo_margs[j]) if (lo_margs is not None and j < len(lo_margs)) else 0.0
             um = float(up_margs[j]) if (up_margs is not None and j < len(up_margs)) else 0.0
-            reduced_costs[j] = _clean_zero(sense_sign * (lm + um), 1e-10)
+            reduced_costs[j] = _clean_zero(sense_sign * (lm + um) * cscales[j], 1e-10)
 
     return duals, reduced_costs
 
@@ -586,8 +713,10 @@ def _interpret_scipy_mip_result(
     res: Any,
     elapsed: float,
     solver_name: str,
+    col_scales: Optional[list[float]] = None,
 ) -> SolveResult:
     """Map SciPy milp OptimizeResult status codes accurately to OpenGAMS SolveResult."""
+    cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     status = int(getattr(res, "status", -1))
     has_x = getattr(res, "x", None) is not None and len(res.x) == problem.num_vars
     mip_gap = _extract_mip_gap(res, dual_attr="mip_dual_bound", obj_attr="fun")
@@ -612,7 +741,7 @@ def _interpret_scipy_mip_result(
         mstat = ModelStatus.NO_SOLUTION if not has_x else ModelStatus.ERROR_UNKNOWN
 
     keep_primal = mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and has_x
-    primal = [_clean_zero(float(x)) for x in res.x] if keep_primal else []
+    primal = [_clean_zero(float(x) / cscales[j]) for j, x in enumerate(res.x)] if keep_primal else []
     eq_levels = (
         [
             _clean_zero(sum(coef * primal[col] for col, coef in eq.linear_coeffs.items()))
@@ -666,12 +795,18 @@ class SciPySolver(SolverBackend):
         sense_sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
         opts = problem.options or {}
 
+        row_scales, col_scales = _compute_ruiz_scales(problem, tight_bounds)
         c = np.zeros(n)
-        c[problem.objective_col] = sense_sign
+        c[problem.objective_col] = sense_sign / col_scales[problem.objective_col]
 
-        lo = np.array([b[0] for b in tight_bounds], dtype=float)
-        up = np.array([b[1] for b in tight_bounds], dtype=float)
-        row_scales = _compute_row_scales(problem)
+        lo = np.array(
+            [b[0] * col_scales[j] if math.isfinite(b[0]) else b[0] for j, b in enumerate(tight_bounds)],
+            dtype=float,
+        )
+        up = np.array(
+            [b[1] * col_scales[j] if math.isfinite(b[1]) else b[1] for j, b in enumerate(tight_bounds)],
+            dtype=float,
+        )
 
         has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
         if has_int:
@@ -681,7 +816,7 @@ class SciPySolver(SolverBackend):
             for eq in problem.equations:
                 scale = row_scales[eq.row]
                 for col, coef in eq.linear_coeffs.items():
-                    A[eq.row, col] = coef / scale
+                    A[eq.row, col] = coef / (scale * col_scales[col])
                 if eq.sense == EqSense.EQ:
                     lb[eq.row] = eq.rhs / scale
                     ub[eq.row] = eq.rhs / scale
@@ -708,9 +843,11 @@ class SciPySolver(SolverBackend):
                 constraints=constraints,
                 options=mip_options or None,
             )
-            return _interpret_scipy_mip_result(problem, res, time.perf_counter() - t0, self.name)
+            return _interpret_scipy_mip_result(
+                problem, res, time.perf_counter() - t0, self.name, col_scales=col_scales
+            )
 
-        # LP via linprog (HiGHS) with row equilibration
+        # LP via linprog (HiGHS) with Ruiz row + column equilibration
         A_ub_rows: list[list[float]] = []
         b_ub_vals: list[float] = []
         ub_row_info: list[tuple[int, float]] = []
@@ -722,7 +859,7 @@ class SciPySolver(SolverBackend):
             if eq.sense == EqSense.FREE:
                 continue
             scale = row_scales[eq.row]
-            row = [eq.linear_coeffs.get(j, 0.0) / scale for j in range(n)]
+            row = [eq.linear_coeffs.get(j, 0.0) / (scale * col_scales[j]) for j in range(n)]
             rhs_s = eq.rhs / scale
             if eq.sense == EqSense.EQ:
                 A_eq_rows.append(row)
@@ -737,7 +874,10 @@ class SciPySolver(SolverBackend):
                 b_ub_vals.append(-rhs_s)
                 ub_row_info.append((eq.row, -1.0))
 
-        lp_options: dict[str, Any] = {}
+        lp_options: dict[str, Any] = {
+            "primal_feasibility_tolerance": 1e-9,
+            "dual_feasibility_tolerance": 1e-9,
+        }
         if "reslim" in opts and opts["reslim"] is not None:
             lp_options["time_limit"] = float(opts["reslim"])
         if "iterlim" in opts and opts["iterlim"] is not None:
@@ -751,7 +891,7 @@ class SciPySolver(SolverBackend):
             b_eq=b_eq_vals or None,
             bounds=list(zip(lo.tolist(), up.tolist())),
             method="highs",
-            options=lp_options or None,
+            options=lp_options,
         )
 
         status = int(getattr(res, "status", -1))
@@ -773,7 +913,11 @@ class SciPySolver(SolverBackend):
             sstat = SolveStatus.TERMINATED_BY_SOLVER
             mstat = ModelStatus.ERROR_UNKNOWN
 
-        primal = [_clean_zero(float(x)) for x in res.x] if (mstat == ModelStatus.OPTIMAL and has_x) else []
+        primal = (
+            [_clean_zero(float(x) / col_scales[j]) for j, x in enumerate(res.x)]
+            if (mstat == ModelStatus.OPTIMAL and has_x)
+            else []
+        )
         eq_levels = (
             [
                 _clean_zero(sum(coef * primal[col] for col, coef in eq.linear_coeffs.items()))
@@ -786,7 +930,13 @@ class SciPySolver(SolverBackend):
         reduced_costs: list[float] = []
         if mstat == ModelStatus.OPTIMAL:
             duals, reduced_costs = _extract_scipy_lp_duals(
-                problem, res, sense_sign, eq_row_indices, ub_row_info, row_scales=row_scales
+                problem,
+                res,
+                sense_sign,
+                eq_row_indices,
+                ub_row_info,
+                row_scales=row_scales,
+                col_scales=col_scales,
             )
 
         return SolveResult(

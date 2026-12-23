@@ -602,7 +602,9 @@ class Equation:
     def __setitem__(self, key: Any, spec: ConstraintSpec) -> None:
         if not isinstance(spec, ConstraintSpec):
             raise ModelError("Equation assignment expects a comparison (==, <=, >=)")
-        self.instances[_norm_key(key)] = spec
+        k = _norm_key(key)
+        _validate_domain_key(self.name, self.domain, k)
+        self.instances[k] = spec
 
     def define(self, spec: ConstraintSpec) -> None:
         """Define a scalar (unindexed) equation."""
