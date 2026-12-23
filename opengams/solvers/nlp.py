@@ -23,7 +23,7 @@ from opengams.ir import (
     SolveStatus,
     verify_primal_feasibility,
 )
-from opengams.lang.ad import NLNode, extract_linear_var_from_nl
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
 
 
@@ -244,6 +244,234 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         last_lbfgs_status = "max_iter"
         last_pgrad_norm = float("inf")
 
+        def _asymptotic_leading_term(
+            root: NLNode, base_x: list[float], ray_dir: list[float]
+        ) -> Optional[tuple[float, int, float]]:
+            """Return proven asymptotic leading term `(deg, sign, log_abs_coef)` of
+            `root(base_x + t * ray_dir)` as `t -> +inf` (meaning `sign * exp(log_abs_coef) * t^deg`),
+            or `None` whenever divergence cannot be proved symbolically (e.g., any moving
+            transcendental `exp`/`log`/trig, cancellation ambiguity, or invalid domain).
+
+            Uses iterative post-order traversal and log-magnitude arithmetic so extreme
+            powers like `(x / 1e300)**100` never underflow or hit RecursionError.
+            """
+            order: list[NLNode] = []
+            visited: set[int] = set()
+            stack: list[tuple[NLNode, bool]] = [(root, False)]
+            while stack:
+                node, expanded = stack.pop()
+                nid = id(node)
+                if expanded:
+                    order.append(node)
+                    continue
+                if nid in visited:
+                    continue
+                visited.add(nid)
+                stack.append((node, True))
+                for ch in reversed(node.children()):
+                    if id(ch) not in visited:
+                        stack.append((ch, False))
+
+            def _const_term(val: float) -> Optional[tuple[float, int, float]]:
+                if not math.isfinite(val):
+                    return None
+                if val == 0.0:
+                    return (0.0, 0, float("-inf"))
+                return (0.0, 1 if val > 0.0 else -1, math.log(abs(val)))
+
+            terms: dict[int, Optional[tuple[float, int, float]]] = {}
+            moving: dict[int, bool] = {}
+            for node in order:
+                nid = id(node)
+                if isinstance(node, NLConst):
+                    moving[nid] = False
+                    terms[nid] = _const_term(float(node.value))
+                    continue
+                if isinstance(node, NLVar):
+                    d_k = ray_dir[node.col]
+                    if d_k != 0.0:
+                        moving[nid] = True
+                        terms[nid] = (1.0, 1 if d_k > 0.0 else -1, math.log(abs(d_k)))
+                    else:
+                        moving[nid] = False
+                        terms[nid] = _const_term(float(base_x[node.col]))
+                    continue
+
+                ch_moving = any(moving.get(id(ch), False) for ch in node.children())
+                moving[nid] = ch_moving
+                if not ch_moving:
+                    try:
+                        val, _ = node.eval_and_grad(base_x)
+                    except (EvaluationError, OverflowError, ValueError):
+                        terms[nid] = None
+                    else:
+                        terms[nid] = _const_term(val)
+                    continue
+
+                if isinstance(node, NLUnaryOp):
+                    ta = terms.get(id(node.arg))
+                    if ta is None:
+                        terms[nid] = None
+                        continue
+                    da, sa, la = ta
+                    op = node.op
+                    if op == "+":
+                        terms[nid] = ta
+                    elif op == "-":
+                        terms[nid] = (da, -sa, la)
+                    elif op == "sqr":
+                        terms[nid] = (0.0, 0, float("-inf")) if sa == 0 else (2.0 * da, 1, 2.0 * la)
+                    elif op == "abs":
+                        terms[nid] = (da, 1 if sa != 0 else 0, la)
+                    elif op == "sqrt":
+                        if sa > 0:
+                            terms[nid] = (0.5 * da, 1, 0.5 * la)
+                        elif sa == 0:
+                            terms[nid] = (0.0, 0, float("-inf"))
+                        else:
+                            terms[nid] = None
+                    else:
+                        terms[nid] = None
+                    continue
+
+                if isinstance(node, NLBinOp):
+                    ta = terms.get(id(node.left))
+                    tb = terms.get(id(node.right))
+                    if ta is None or tb is None:
+                        terms[nid] = None
+                        continue
+                    da, sa, la = ta
+                    db, sb, lb = tb
+                    op = node.op
+                    if op in ("+", "-"):
+                        if op == "-":
+                            sb = -sb
+                        if sa == 0:
+                            terms[nid] = (db, sb, lb)
+                        elif sb == 0:
+                            terms[nid] = (da, sa, la)
+                        elif da > db + 1e-12:
+                            terms[nid] = (da, sa, la)
+                        elif db > da + 1e-12:
+                            terms[nid] = (db, sb, lb)
+                        else:
+                            if sa == sb:
+                                hi, lo_l = (la, lb) if la >= lb else (lb, la)
+                                terms[nid] = (da, sa, hi + math.log1p(math.exp(lo_l - hi)))
+                            else:
+                                if abs(la - lb) < 1e-11:
+                                    terms[nid] = None
+                                elif la > lb:
+                                    terms[nid] = (da, sa, la + math.log1p(-math.exp(lb - la)))
+                                else:
+                                    terms[nid] = (db, sb, lb + math.log1p(-math.exp(la - lb)))
+                    elif op == "*":
+                        if sa == 0 or sb == 0:
+                            terms[nid] = (0.0, 0, float("-inf"))
+                        else:
+                            terms[nid] = (da + db, sa * sb, la + lb)
+                    elif op == "/":
+                        if sb == 0:
+                            terms[nid] = None
+                        elif sa == 0:
+                            terms[nid] = (0.0, 0, float("-inf"))
+                        else:
+                            terms[nid] = (da - db, sa * sb, la - lb)
+                    elif op == "**":
+                        if isinstance(node.right, NLConst):
+                            p = float(node.right.value)
+                            if not math.isfinite(p):
+                                terms[nid] = None
+                            elif p == 0.0:
+                                terms[nid] = (0.0, 1, 0.0)
+                            elif sa == 0:
+                                terms[nid] = (0.0, 0, float("-inf")) if p > 0.0 else None
+                            elif sa > 0:
+                                terms[nid] = (da * p, 1, la * p)
+                            elif abs(p - round(p)) < 1e-12:
+                                ip = int(round(p))
+                                terms[nid] = (da * ip, -1 if (ip % 2 != 0) else 1, la * ip)
+                            else:
+                                terms[nid] = None
+                        else:
+                            terms[nid] = None
+                    else:
+                        terms[nid] = None
+                    continue
+
+                terms[nid] = None
+
+            return terms.get(id(root))
+
+        def _verify_divergent_ray(
+            base_x: list[float], ray_dir: list[float], base_obj: float
+        ) -> bool:
+            """Symbolically prove that `base_x + t * ray_dir` is feasible for ALL `t >= 0`
+            and that `sense_sign * obj(base_x + t * ray_dir) -> -inf` as `t -> +inf`.
+
+            Never guesses from finite numerical probes or intermediate overflows, so bounded
+            functions such as `x - exp(x/1e18)`, `10*(1-(1+x)^(-0.0001))`, and
+            `power(log(2+x),5)/(1+power(log(2+x)/1000,5))` can NEVER be falsely certified
+            as UNBOUNDED.
+            """
+            if not any(d != 0.0 for d in ray_dir):
+                return False
+            for k in range(n):
+                dk = ray_dir[k]
+                if dk == 0.0:
+                    continue
+                if not free_mask[k]:
+                    return False
+                if dk > 0.0 and math.isfinite(up[k]):
+                    return False
+                if dk < 0.0 and math.isfinite(lo[k]):
+                    return False
+            try:
+                bv1, bv2 = compute_violations(base_x)
+            except (EvaluationError, OverflowError, ValueError):
+                return False
+            if bv1 > 1e-6 or bv2 > 1e-6:
+                return False
+            for eq in eq_constraints:
+                if eq.is_linear:
+                    slope = sum(float(c) * ray_dir[col] for col, c in eq.linear_coeffs.items())
+                    if slope != 0.0:
+                        return False
+                else:
+                    if eq.nl_node is None or any(ray_dir[col] != 0.0 for col in eq.nl_node.referenced_vars()):
+                        return False
+            for eq, sgn in ineq_constraints:
+                if eq.is_linear:
+                    slope = sum(float(c) * ray_dir[col] for col, c in eq.linear_coeffs.items())
+                    if sgn * slope > 0.0:
+                        return False
+                else:
+                    if eq.nl_node is None or any(ray_dir[col] != 0.0 for col in eq.nl_node.referenced_vars()):
+                        return False
+            if obj_eq_idx is None:
+                return (sense_sign * ray_dir[obj_col]) < 0.0
+            obj_eq = problem.equations[obj_eq_idx]
+            scale = -sense_sign / obj_eq_coef
+            if obj_eq.is_linear:
+                terms_l = [
+                    float(a) * ray_dir[col]
+                    for col, a in obj_eq.linear_coeffs.items()
+                    if col != obj_col and ray_dir[col] != 0.0
+                ]
+                if not terms_l:
+                    return False
+                slope = scale * sum(terms_l)
+                max_term = max(abs(scale * v) for v in terms_l)
+                return slope < -1e-12 * max_term
+            if obj_rest_node is None:
+                return False
+            lead = _asymptotic_leading_term(obj_rest_node, base_x, ray_dir)
+            if lead is None:
+                return False
+            deg, sign, _ = lead
+            final_sign = sign * (1 if scale > 0.0 else -1)
+            return deg > 0.0 and final_sign < 0
+
         for outer in range(max_outer):
             if time.perf_counter() >= deadline:
                 hit_reslim = True
@@ -323,85 +551,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     saddle_escapes += 1
                     continue
 
-            def _is_overflow_err(exc: Exception) -> bool:
-                if isinstance(exc, OverflowError) or isinstance(getattr(exc, "__cause__", None), OverflowError):
-                    return True
-                msg = str(exc).lower()
-                return "overflow" in msg or "non-finite" in msg or "math range error" in msg
-
-            def _verify_divergent_ray(
-                base_x: list[float], ray_dir: list[float], base_obj: float
-            ) -> bool:
-                """Verify feasibility and genuine divergence along `ray_dir`.
-
-                Uses exact exponent-doubling probes (10^9, 10^18, 10^36, 10^72, 10^144, 10^288) so:
-                - Bounded asymptotes (even `100*log(1+x)/(500+log(1+x))`) bend over with gain ratio
-                  strictly below 1.90x and are rejected (never falsely certified as UNBOUNDED).
-                - True unbounded objectives (`0.01*log(x)` at 2.00x, `sqrt(x)`, linear, polynomials
-                  `sqr(x)`, `power(x,3)`, `power(x,5)`) exhibit >= 1.90x gain growth or verified
-                  feasible overflow blowup.
-                - Finite constraint caps (e.g. `x <= 1e14`, `log(x) <= 500`) violate constraints.
-                """
-                if not any(d != 0.0 for d in ray_dir):
-                    return False
-                base_mag = max(
-                    1.0, max((abs(base_x[k]) for k in range(n) if ray_dir[k] != 0.0), default=1.0)
-                )
-                probe_steps = (
-                    max(1e9, base_mag * 1e4),
-                    max(1e18, base_mag * 1e8),
-                    max(1e36, base_mag * 1e16),
-                    max(1e72, base_mag * 1e32),
-                    max(1e144, base_mag * 1e64),
-                    max(1e288, base_mag * 1e128),
-                )
-                prev_o = base_obj
-                deltas: list[float] = []
-                for rstep in probe_steps:
-                    if not math.isfinite(rstep):
-                        break
-                    xp = _project([base_x[k] + rstep * ray_dir[k] for k in range(n)], lo, up, free_mask)
-                    try:
-                        pv1, pv2 = compute_violations(xp)
-                    except (EvaluationError, OverflowError, ValueError):
-                        return False
-                    if not (pv1 < 1e-4 and pv2 < 1e-4):
-                        return False
-                    try:
-                        po, _ = eval_objective_raw(xp)
-                    except (EvaluationError, OverflowError) as exc:
-                        # Feasible point where objective itself overflowed past float64 max after
-                        # already exhibiting superlinear divergence -> genuinely unbounded.
-                        if _is_overflow_err(exc) and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
-                            return True
-                        return False
-                    except ValueError:
-                        return False
-                    if not math.isfinite(po):
-                        if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
-                            return True
-                        return False
-                    gain = prev_o - po
-                    if gain <= 1e-12:
-                        return False
-                    deltas.append(gain)
-                    prev_o = po
-                if len(deltas) < 5:
-                    return False
-                # Require genuine super-logarithmic blowup (objective magnitude >= 1e12 and >= 10x
-                # gain growth per exponent doubling) so sub-algebraic/asymptotic objectives like
-                # `10*(1 - (1+x)^(-0.0001))` or `100*log(1+x)/(10000+log(1+x))` are never falsely
-                # certified as UNBOUNDED; when asymptotic divergence cannot be proved in float64,
-                # the solver honestly returns INTERMEDIATE_NONOPTIMAL instead.
-                if prev_o > min(base_obj - 1e12, -1e12):
-                    return False
-                for k in range(2, len(deltas)):
-                    if deltas[k] < 10.0 * deltas[k - 1]:
-                        return False
-                return True
-
             # Detect unboundedness ONLY when feasible, an active coordinate is unbounded in its
-            # descent direction, AND doubly-exponential ray probing confirms feasible divergence.
+            # descent direction, AND symbolic asymptotic analysis proves feasible divergence.
             if viol_raw < 1e-3 and viol_scaled < 1e-3:
                 has_unbounded_blowup = False
                 ray_dir = [0.0] * n
@@ -671,7 +822,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                         except (EvaluationError, OverflowError, ValueError):
                             pass
 
-                # Asymptote-aware unboundedness test along unbounded descent coordinates
+                # Symbolic unboundedness check along unbounded descent coordinate
                 if (
                     not sublinear_unbounded
                     and not math.isfinite(dist_to_bnd)
@@ -679,69 +830,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     and (has_feasible_large_descent or abs(x[j]) > 1e4)
                 ):
                     ray_checks_done += 1
-                    base_mag = max(1.0, abs(x[j]))
-                    probe_steps = (
-                        max(1e9, base_mag * 1e4),
-                        max(1e18, base_mag * 1e8),
-                        max(1e36, base_mag * 1e16),
-                        max(1e72, base_mag * 1e32),
-                        max(1e144, base_mag * 1e64),
-                        max(1e288, base_mag * 1e128),
-                    )
-                    prev_o = cur_min_obj
-                    deltas: list[float] = []
-                    ray_ok = True
-                    overflow_unbounded = False
-                    for rstep in probe_steps:
-                        if not math.isfinite(rstep):
-                            break
-                        xp = list(x)
-                        xp[j] = x[j] + rstep * d_sign
-                        try:
-                            pv1, pv2 = compute_violations(xp)
-                        except (EvaluationError, OverflowError, ValueError):
-                            ray_ok = False
-                            break
-                        if not (pv1 < 1e-4 and pv2 < 1e-4):
-                            ray_ok = False
-                            break
-                        try:
-                            po, _ = eval_objective_raw(xp)
-                        except (EvaluationError, OverflowError) as exc:
-                            msg = str(exc).lower()
-                            is_ovf = (
-                                isinstance(exc, OverflowError)
-                                or isinstance(getattr(exc, "__cause__", None), OverflowError)
-                                or "overflow" in msg
-                                or "non-finite" in msg
-                                or "math range error" in msg
-                            )
-                            if is_ovf and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
-                                overflow_unbounded = True
-                                break
-                            ray_ok = False
-                            break
-                        except ValueError:
-                            ray_ok = False
-                            break
-                        if not math.isfinite(po):
-                            if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
-                                overflow_unbounded = True
-                                break
-                            ray_ok = False
-                            break
-                        gain = prev_o - po
-                        if gain <= 1e-12:
-                            ray_ok = False
-                            break
-                        deltas.append(gain)
-                        prev_o = po
-                    if overflow_unbounded or (
-                        ray_ok
-                        and len(deltas) >= 5
-                        and prev_o <= min(cur_min_obj - 1e12, -1e12)
-                        and all(deltas[k] >= 10.0 * deltas[k - 1] for k in range(2, len(deltas)))
-                    ):
+                    coord_ray = [0.0] * n
+                    coord_ray[j] = d_sign
+                    if _verify_divergent_ray(x, coord_ray, cur_min_obj):
                         sublinear_unbounded = True
 
         # Complementary slackness check on inequality constraints: |lam_k * g_k(x)| must be small!
