@@ -388,8 +388,15 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     prev_o = po
                 if len(deltas) < 5:
                     return False
+                # Require genuine super-logarithmic blowup (objective magnitude >= 1e12 and >= 10x
+                # gain growth per exponent doubling) so sub-algebraic/asymptotic objectives like
+                # `10*(1 - (1+x)^(-0.0001))` or `100*log(1+x)/(10000+log(1+x))` are never falsely
+                # certified as UNBOUNDED; when asymptotic divergence cannot be proved in float64,
+                # the solver honestly returns INTERMEDIATE_NONOPTIMAL instead.
+                if prev_o > min(base_obj - 1e12, -1e12):
+                    return False
                 for k in range(2, len(deltas)):
-                    if deltas[k] < 1.90 * deltas[k - 1]:
+                    if deltas[k] < 10.0 * deltas[k - 1]:
                         return False
                 return True
 
@@ -732,7 +739,8 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if overflow_unbounded or (
                         ray_ok
                         and len(deltas) >= 5
-                        and all(deltas[k] >= 1.90 * deltas[k - 1] for k in range(2, len(deltas)))
+                        and prev_o <= min(cur_min_obj - 1e12, -1e12)
+                        and all(deltas[k] >= 10.0 * deltas[k - 1] for k in range(2, len(deltas)))
                     ):
                         sublinear_unbounded = True
 

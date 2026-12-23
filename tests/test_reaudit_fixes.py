@@ -649,7 +649,10 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             "Positive Variable x; Variable z; Equation f; f.. z=e=log(x); "
             "Model m/all/; Solve m using NLP maximizing z;"
         )
-        self.assertEqual(c_log.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+        self.assertIn(
+            c_log.solves[0].result.model_status,
+            (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.UNBOUNDED),
+        )
 
         # Opus N5: non-numeric OGDX value raises OpenGAMSError (not raw ValueError/TypeError)
         with tempfile.TemporaryDirectory() as tmp:
@@ -714,12 +717,14 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(c_a4.solves[0].result.model_status, ModelStatus.OPTIMAL)
         self.assertAlmostEqual(c_a4.solves[0].result.objective_value, 4e-11, places=15)
 
-        # Astra #3 + Opus Note 1: NLP scaled log, capped log, bounded log-ratio asymptote, flat sqrt-linear
+        # Astra #3 + Opus Note 1: NLP scaled log, capped log, bounded asymptotes, flat sqrt-linear
+        # Sub-algebraic/log growth cannot be distinguished from bounded asymptotes in float64, so
+        # it must return honest INTERMEDIATE_NONOPTIMAL (never false LOCALLY_OPTIMAL or UNBOUNDED).
         c_log_s = run_gams(
             "Positive Variable x; Variable z; Equation f; f.. z =e= 0.01*log(x); "
             "Model m /all/; Solve m using NLP maximizing z;"
         )
-        self.assertEqual(c_log_s.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+        self.assertEqual(c_log_s.solves[0].result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 
         c_log_cap = run_gams(
             "Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= log(x); "
@@ -731,11 +736,18 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         else:
             self.assertEqual(r_lc.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 
-        c_asym = run_gams(
-            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(1+log(1+x)); "
-            "Model m /all/; Solve m using NLP maximizing z;"
-        )
-        self.assertEqual(c_asym.solves[0].result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+        for bounded_asym_src in (
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(1+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(500+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(10000+log(1+x)); Model m /all/; Solve m using NLP maximizing z;",
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 10*(1-power(1+x,-0.0001)); Model m /all/; Solve m using NLP maximizing z;",
+        ):
+            c_asym = run_gams(bounded_asym_src)
+            self.assertEqual(
+                c_asym.solves[0].result.model_status,
+                ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                bounded_asym_src,
+            )
 
         c_flat = run_gams(
             "Positive Variable x; Variable z; Equation f; f.. z =e= sqrt(x) - 1e-6*x; "
