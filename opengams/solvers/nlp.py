@@ -323,9 +323,70 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     saddle_escapes += 1
                     continue
 
+            def _verify_divergent_ray(
+                base_x: list[float], ray_dir: list[float], base_obj: float
+            ) -> bool:
+                """Verify feasibility and genuine divergence along `ray_dir`.
+
+                Uses doubly-exponential probe distances (10^10, 10^20, 10^40, 10^80, 10^160) so:
+                - Bounded asymptotes (e.g. `100*log(1+x)/(1+log(1+x))`) have halving gains (~0.5x)
+                  and are rejected (never falsely certified as UNBOUNDED).
+                - True unbounded objectives (even `0.01*log(x)`, `sqrt(x)`, linear, polynomial) have
+                  doubling-or-faster gains (>= 1.25x) across every step and stay feasible.
+                - Finite constraint caps (e.g. `x <= 1e14`) violate constraints and are rejected.
+                """
+                if not any(d != 0.0 for d in ray_dir):
+                    return False
+                base_mag = max(
+                    1.0, max((abs(base_x[k]) for k in range(n) if ray_dir[k] != 0.0), default=1.0)
+                )
+                probe_steps = (
+                    max(1e10, base_mag * 1e4),
+                    max(1e20, base_mag * 1e8),
+                    max(1e40, base_mag * 1e16),
+                    max(1e80, base_mag * 1e32),
+                    max(1e160, base_mag * 1e64),
+                )
+                prev_o = base_obj
+                deltas: list[float] = []
+                for idx_s, rstep in enumerate(probe_steps):
+                    if not math.isfinite(rstep):
+                        break
+                    xp = _project([base_x[k] + rstep * ray_dir[k] for k in range(n)], lo, up, free_mask)
+                    try:
+                        pv1, pv2 = compute_violations(xp)
+                    except (EvaluationError, OverflowError, ValueError):
+                        return False
+                    if not (pv1 < 1e-4 and pv2 < 1e-4):
+                        return False
+                    try:
+                        po, _ = eval_objective_raw(xp)
+                    except OverflowError:
+                        # Feasible point where objective itself overflowed past float64 max after
+                        # already exhibiting superlinear divergence -> genuinely unbounded.
+                        if len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                            return True
+                        return False
+                    except (EvaluationError, ValueError):
+                        return False
+                    if not math.isfinite(po):
+                        if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                            return True
+                        return False
+                    gain = prev_o - po
+                    if gain <= 1e-12:
+                        return False
+                    deltas.append(gain)
+                    prev_o = po
+                if len(deltas) < 4:
+                    return False
+                for k in range(2, len(deltas)):
+                    if deltas[k] < 1.25 * deltas[k - 1]:
+                        return False
+                return True
+
             # Detect unboundedness ONLY when feasible, an active coordinate is unbounded in its
-            # descent direction, AND stepping further along that ray stays feasible across ALL
-            # constraint rows while strictly improving the objective (fixes constraint-capped rays!).
+            # descent direction, AND doubly-exponential ray probing confirms feasible divergence.
             if viol_raw < 1e-3 and viol_scaled < 1e-3:
                 has_unbounded_blowup = False
                 ray_dir = [0.0] * n
@@ -353,38 +414,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             ray_dir[j] = -1.0
                             has_unbounded_blowup = True
 
-                if has_unbounded_blowup:
-                    # Escalating ray-feasibility probes (up to 1e60) so finite large constraint caps
-                    # like x <= 1e14 are NEVER falsely certified as UNBOUNDED!
-                    base_x_mag = max((abs(v) for v in x), default=1.0)
-                    ray_steps = (
-                        max(1e6, 100.0 * base_x_mag),
-                        max(1e15, 1e6 * base_x_mag),
-                        max(1e30, 1e12 * base_x_mag),
-                        1e60,
-                    )
-                    all_probes_unbounded = True
-                    prev_p_obj = cur_obj_min
-                    for rstep in ray_steps:
-                        x_probe = _project([x[j] + rstep * ray_dir[j] for j in range(n)], lo, up, free_mask)
-                        try:
-                            p_obj, _ = eval_objective_raw(x_probe)
-                            p_vraw, p_vscl = compute_violations(x_probe)
-                            if not (
-                                math.isfinite(p_obj)
-                                and p_vraw < 1e-4
-                                and p_vscl < 1e-4
-                                and p_obj < prev_p_obj - 1e-12 * max(1.0, abs(prev_p_obj))
-                            ):
-                                all_probes_unbounded = False
-                                break
-                            prev_p_obj = p_obj
-                        except (EvaluationError, OverflowError, ValueError):
-                            all_probes_unbounded = False
-                            break
-                    if all_probes_unbounded:
-                        unbounded_detected = True
-                        break
+                if has_unbounded_blowup and _verify_divergent_ray(x, ray_dir, cur_obj_min):
+                    unbounded_detected = True
+                    break
 
             # Escape degenerate infeasible stationary point (e.g., x=y=0 on 1e-5*x*y >= 5e-5)
             if max(viol_raw, viol_scaled) > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
@@ -554,6 +586,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_inf = 0.0
         sublinear_unbounded = False
+        has_feasible_large_descent = False
+        cur_min_obj = sense_sign * obj_val
+        base_vraw, base_vscl = compute_violations(x)
+        ray_checks_done = 0
+        large_checks_done = 0
+
         for j in range(n):
             if math.isfinite(lo[j]) and math.isfinite(up[j]) and lo[j] >= up[j]:
                 continue
@@ -575,28 +613,99 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 viol_j = 0.0
             if viol_j > kkt_inf:
                 kkt_inf = viol_j
-            # Detect sublinear unbounded rays like max log(x) where grad = -1/x shrinks but x * grad = -1 stays O(1)!
-            if (x[j] > 1e5 and not math.isfinite(up[j]) and grad_l < 0.0 and x[j] * grad_l < -0.1) or (
-                x[j] < -1e5 and not math.isfinite(lo[j]) and grad_l > 0.0 and x[j] * grad_l < -0.1
+
+            # Check for flat-tail premature stops (e.g., max 0.01*log(x), max log(x) s.t. x<=1e12,
+            # max sqrt(x)-1e-6*x) where |grad_l| < 1e-5 ONLY because |x[j]| is large, yet a feasible
+            # multiplicative step along -grad_l strictly improves the objective.
+            if (
+                is_feas
+                and not hit_reslim
+                and not hit_iterlim
+                and grad_l != 0.0
+                and time.perf_counter() < deadline
             ):
-                ray_d = 1.0 if grad_l < 0.0 else -1.0
-                ray_ok = True
-                prev_o = sense_sign * obj_val
-                for rs in (1e15, 1e30, 1e60):
-                    xp = list(x)
-                    xp[j] = x[j] + rs * ray_d
-                    try:
-                        po, _ = eval_objective_raw(xp)
-                        pv1, pv2 = compute_violations(xp)
-                        if not (math.isfinite(po) and pv1 < 1e-4 and pv2 < 1e-4 and po < prev_o - 1e-9):
+                d_sign = -1.0 if grad_l > 0.0 else 1.0
+                dist_to_bnd = (
+                    (up[j] - x[j]) if d_sign > 0.0 else (x[j] - lo[j])
+                )
+                if dist_to_bnd > 1e-3 and large_checks_done < 32:
+                    # Only probe large multiplicative steps when |grad_l| is small or |x[j]| is large
+                    if abs(x[j]) > 10.0 or abs(grad_l) < 1e-3:
+                        large_checks_done += 1
+                        max_step = min(max(1.0, abs(x[j])), dist_to_bnd)
+                        for frac in (0.5, 1.0):
+                            xp = list(x)
+                            xp[j] = x[j] + frac * max_step * d_sign
+                            try:
+                                pv1, pv2 = compute_violations(xp)
+                                if pv1 <= max(1e-6, base_vraw + 1e-9) and pv2 <= max(1e-6, base_vscl + 1e-9):
+                                    po, _ = eval_objective_raw(xp)
+                                    if math.isfinite(po) and po < cur_min_obj - 1e-6 * max(1e-4, abs(cur_min_obj)):
+                                        has_feasible_large_descent = True
+                                        break
+                            except (EvaluationError, OverflowError, ValueError):
+                                pass
+
+                # Asymptote-aware unboundedness test along unbounded descent coordinates
+                if (
+                    not sublinear_unbounded
+                    and not math.isfinite(dist_to_bnd)
+                    and ray_checks_done < 16
+                    and (has_feasible_large_descent or abs(x[j]) > 1e4)
+                ):
+                    ray_checks_done += 1
+                    ray_d = [0.0] * n
+                    ray_d[j] = d_sign
+                    # Doubly-exponential probe separates c*log(x) (2x gain) from 100*log(1+x)/(1+log(1+x)) (0.5x gain)
+                    base_mag = max(1.0, abs(x[j]))
+                    probe_steps = (
+                        max(1e10, base_mag * 1e4),
+                        max(1e20, base_mag * 1e8),
+                        max(1e40, base_mag * 1e16),
+                        max(1e80, base_mag * 1e32),
+                        max(1e160, base_mag * 1e64),
+                    )
+                    prev_o = cur_min_obj
+                    deltas: list[float] = []
+                    ray_ok = True
+                    for rstep in probe_steps:
+                        if not math.isfinite(rstep):
+                            break
+                        xp = list(x)
+                        xp[j] = x[j] + rstep * d_sign
+                        try:
+                            pv1, pv2 = compute_violations(xp)
+                        except (EvaluationError, OverflowError, ValueError):
                             ray_ok = False
                             break
+                        if not (pv1 < 1e-4 and pv2 < 1e-4):
+                            ray_ok = False
+                            break
+                        try:
+                            po, _ = eval_objective_raw(xp)
+                        except OverflowError:
+                            if len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                                break
+                            ray_ok = False
+                            break
+                        except (EvaluationError, ValueError):
+                            ray_ok = False
+                            break
+                        if not math.isfinite(po):
+                            if po < 0.0 and len(deltas) >= 2 and deltas[-1] > 10.0 * deltas[-2]:
+                                break
+                            ray_ok = False
+                            break
+                        gain = prev_o - po
+                        if gain <= 1e-12:
+                            ray_ok = False
+                            break
+                        deltas.append(gain)
                         prev_o = po
-                    except (EvaluationError, OverflowError, ValueError):
-                        ray_ok = False
-                        break
-                if ray_ok:
-                    sublinear_unbounded = True
+                    if ray_ok and len(deltas) >= 4 and all(
+                        deltas[k] >= 1.25 * deltas[k - 1] for k in range(2, len(deltas))
+                    ):
+                        sublinear_unbounded = True
 
         # Complementary slackness check on inequality constraints: |lam_k * g_k(x)| must be small!
         comp_viol = 0.0
@@ -614,7 +723,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
         comp_tol = 1e-4 * max(1.0, obj_grad_norm)
-        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol)
+        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
         inner_converged = (
             converged
             or last_lbfgs_status == "converged"

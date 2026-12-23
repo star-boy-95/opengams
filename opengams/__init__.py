@@ -8,7 +8,7 @@ from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 
-__version__ = "0.1.0"
+from opengams._version import __version__
 
 __all__ = [
     "__version__",

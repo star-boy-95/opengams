@@ -507,7 +507,11 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             problem=prob_tiny,
             highspy_mod=fake_highs,
             status=1,
-            sol=SimpleNamespace(col_value=[1.0, 1.0], col_dual=[0.0, 100.0], row_dual=[100.0]),
+            sol=SimpleNamespace(
+                col_value=[100.0 * cs_tiny[0], 1e-13 * cs_tiny[1]],
+                col_dual=[0.0, 1e15 / cs_tiny[1]],
+                row_dual=[1.0 * rs_tiny[0]],
+            ),
             info=SimpleNamespace(primal_solution_status=2, objective_function_value=100.0, simplex_iteration_count=1, mip_node_count=0),
             elapsed=0.0,
             solver_name="highs",
@@ -656,6 +660,114 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             }), encoding="utf-8")
             with self.assertRaises(OpenGAMSError):
                 load_ogdx(run_gams("Scalar a / 0 /;"), bad_p)
+
+    def test_v011_signoff_blockers_simplex_mip_nlp_and_external(self) -> None:
+        from opengams.solvers.external import HiGHSSolver, SciPySolver
+
+        # Opus R1: non-compounding Ruiz scaling (1e4*x + 1e-4*y <= 1e4) must solve to ~2000, not 0
+        c_r1 = run_gams(
+            "Positive Variables x, y; Variable z; Equations f, c0, c1; "
+            "f.. z =e= 1000*x + 1000*y; "
+            "c0.. 1e4*x + 1e-4*y =l= 1e4; "
+            "c1.. 1e-4*x + 1e4*y =l= 1e4; "
+            "Model m /all/; Solve m using LP maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_r1.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_r1.solves[0].result.objective_value, 2000.0, delta=0.05)
+
+        # Opus R1 infeasible LP + MIP fathoming
+        c_r1_inf = run_gams(
+            "Positive Variables x, y; Variable z; Equations f, c0, c1, c2; "
+            "f.. z =e= x + y; c0.. x + 1e-4*y =g= 1; c1.. 1e-4*x + y =g= 1; c2.. x + y =l= 1.5; "
+            "Model m /all/; Solve m using LP minimizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_r1_inf.solves[0].result.model_status, ModelStatus.INFEASIBLE)
+
+        c_r1_mip = run_gams(
+            "Positive Variables x, y; Binary Variable b; Variable z; Equations f, c0, c1, c2; "
+            "f.. z =e= x + y + b; c0.. x + 1e-4*y =g= 1; c1.. 1e-4*x + y =g= 1; c2.. x + y =l= 1.5 + b; "
+            "Model m /all/; Solve m using MIP minimizing z;",
+            solver="bnb",
+        )
+        self.assertEqual(c_r1_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_r1_mip.solves[0].result.objective_value, 3.0, delta=1e-3)
+
+        # Astra #1: Simplex x + 1e-11*y <= 1 and 1e-11*x + y >= 1 -> OPTIMAL 1e11 (not UNBOUNDED)
+        c_a1 = run_gams(
+            "Positive Variables x, y; Variable z; Equations f, c1, c2; "
+            "f.. z =e= y; c1.. x + 1e-11*y =l= 1; c2.. 1e-11*x + y =g= 1; "
+            "Model m /all/; Solve m using LP maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_a1.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_a1.solves[0].result.objective_value, 1e11, delta=1e6)
+
+        # Astra #4: BnB optca=optcr=0 with tiny objective 1e-10*y s.t. y<=1e7*x, y<=1.4-x -> OPTIMAL 4e-11
+        c_a4 = run_gams(
+            "Option optca=0, optcr=0; Binary Variable x; Positive Variable y; Variable z; "
+            "Equations f, c1, c2; f.. z =e= 1e-10*y; c1.. y =l= 1e7*x; c2.. y =l= 1.4 - x; "
+            "Model m /all/; Solve m using MIP maximizing z;",
+            solver="bnb",
+        )
+        self.assertEqual(c_a4.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_a4.solves[0].result.objective_value, 4e-11, places=15)
+
+        # Astra #3 + Opus Note 1: NLP scaled log, capped log, bounded log-ratio asymptote, flat sqrt-linear
+        c_log_s = run_gams(
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 0.01*log(x); "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        self.assertEqual(c_log_s.solves[0].result.model_status, ModelStatus.UNBOUNDED)
+
+        c_log_cap = run_gams(
+            "Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= log(x); "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        r_lc = c_log_cap.solves[0].result
+        if r_lc.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(r_lc.objective_value, math.log(1e12), delta=1e-2)
+        else:
+            self.assertEqual(r_lc.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        c_asym = run_gams(
+            "Positive Variable x; Variable z; Equation f; f.. z =e= 100*log(1+x)/(1+log(1+x)); "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        self.assertEqual(c_asym.solves[0].result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        c_flat = run_gams(
+            "Positive Variable x; Variable z; Equation f; f.. z =e= sqrt(x) - 1e-6*x; "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        r_fl = c_flat.solves[0].result
+        if r_fl.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(r_fl.objective_value, 250000.0, delta=10.0)
+        else:
+            self.assertEqual(r_fl.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        # Astra #2: Continuous-column-first Ruiz scaling solves k=1e6 and k=1e9 MIPs in explicit SciPy/HiGHS
+        # (including with >250 rows so auto-routing is never the only safeguard).
+        for k_str in ("1e6", "1e9"):
+            src_k = (
+                f"Option optca=0, optcr=0; Set r / r1*r250 /; Binary Variable x; Positive Variable y; "
+                f"Variable z; Equations f, c1, c2, pad(r); "
+                f"f.. z =e= {k_str}*y; c1.. {k_str}*y =l= x; c2.. {k_str}*y =l= 1.4 - x; pad(r).. x =l= 1; "
+                f"Model m /all/; Solve m using MIP maximizing z;"
+            )
+            for backend_cls in (HiGHSSolver, SciPySolver):
+                backend = backend_cls()
+                if not backend.is_available():
+                    continue
+                ctx_k = run_gams(src_k, solver=backend.name)
+                res_k = ctx_k.solves[0].result
+                self.assertEqual(res_k.model_status, ModelStatus.OPTIMAL, f"{backend.name} k={k_str}: {res_k}")
+                self.assertAlmostEqual(res_k.objective_value, 0.4, places=5)
+            # Also verify auto mode solves cleanly
+            ctx_auto = run_gams(src_k)
+            self.assertEqual(ctx_auto.solves[0].result.model_status, ModelStatus.OPTIMAL)
+            self.assertAlmostEqual(ctx_auto.solves[0].result.objective_value, 0.4, places=5)
 
 
 if __name__ == "__main__":

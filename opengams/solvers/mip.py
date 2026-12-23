@@ -237,8 +237,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     # If rounding worsened the objective relative to node relaxation AND
                     # some discrete variable had tiny fractionality, we MUST still branch
                     # so we don't miss a strictly better integer solution (e.g. x=1 vs x=0)!
+                    round_proof_tol = 0.0 if (optca == 0.0 and optcr == 0.0) else OPT_PROOF_TOL
                     branch = None
-                    if fixed_obj > node_obj + OPT_PROOF_TOL:
+                    if fixed_obj > node_obj + round_proof_tol:
                         branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
                     return fixed_res, branch
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opengams"
-version = "0.1.0"
+version = "0.1.1"
 description = "Open-source General Algebraic Modeling System (GAMS) compatible optimization engine, Python API, and Web Studio"
 readme = "README.md"
 license = { text = "MIT" }

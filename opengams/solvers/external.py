@@ -377,6 +377,7 @@ def _compute_ruiz_scales(
         if finite_mag > 0.0 and (finite_mag > 1e4 or finite_mag < 1e-4):
             col_scales[j] = 1.0 / finite_mag
 
+    col_rows_constr_multi: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     col_rows_constr: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     col_rows_all: list[list[tuple[int, float]]] = [[] for _ in range(n)]
     active_rows: list[int] = []
@@ -391,29 +392,27 @@ def _compute_ruiz_scales(
                 is_triv_nonneg = True
         active_rows.append(eq.row)
         if not is_triv_nonneg:
+            nnz_in_row = sum(1 for v in eq.linear_coeffs.values() if v != 0.0)
             for col, val in eq.linear_coeffs.items():
                 if val != 0.0:
                     col_rows_all[col].append((eq.row, float(val)))
                     if eq.row != obj_eq_row:
                         col_rows_constr[col].append((eq.row, float(val)))
+                        if nnz_in_row > 1:
+                            col_rows_constr_multi[col].append((eq.row, float(val)))
 
+    # Run continuous-column infinity-norm sweep BEFORE row sweep so continuous variables
+    # (e.g. 1e6*y or 1e9*y in MIPs) absorb their own scale before row scaling shrinks fixed
+    # discrete columns (which must keep col_scale=1.0) or small RHS values.
     for _ in range(4):
-        for r in active_rows:
-            eq = problem.equations[r]
-            rs = row_scales[r]
-            rmax = max(abs(float(val)) / (rs * col_scales[col]) for col, val in eq.linear_coeffs.items() if val != 0.0)
-            if rmax > 0.0:
-                row_scales[r] *= rmax
         for j in range(n):
             if not scalable[j] or j == obj_col:
                 continue
-            # Prefer constraint rows over obj_eq_row so tiny constraint coeffs (1e-11*y <= 1) are equilibrated!
-            entries = col_rows_constr[j] if col_rows_constr[j] else col_rows_all[j]
+            entries = col_rows_constr_multi[j] or col_rows_constr[j] or col_rows_all[j]
             if not entries:
                 continue
             cs = col_scales[j]
-            vals = [abs(val) / (row_scales[r] * cs) for r, val in entries]
-            cscale_factor = math.sqrt(max(vals) * min(vals))
+            cscale_factor = max(abs(val) / (row_scales[r] * cs) for r, val in entries)
             if cscale_factor > 0.0:
                 new_cs = cs * cscale_factor
                 lo, up = tight_bounds[j]
@@ -424,8 +423,14 @@ def _compute_ruiz_scales(
                 if finite_mag > 0.0 and (finite_mag * new_cs > 1e8 or finite_mag * new_cs < 1e-8):
                     new_cs = 1.0 / finite_mag
                 col_scales[j] = new_cs
+        for r in active_rows:
+            eq = problem.equations[r]
+            rs = row_scales[r]
+            rmax = max(abs(float(val)) / (rs * col_scales[col]) for col, val in eq.linear_coeffs.items() if val != 0.0)
+            if rmax > 0.0:
+                row_scales[r] *= rmax
 
-    # Scale free objective variable to match the geometric magnitude of other terms in obj_eq_row
+    # Scale free objective variable to match the magnitude of other terms in obj_eq_row
     if obj_eq_row is not None:
         obj_eq = problem.equations[obj_eq_row]
         other_mags = [
@@ -435,7 +440,7 @@ def _compute_ruiz_scales(
         ]
         obj_a = abs(float(obj_eq.linear_coeffs.get(obj_col, 1.0)))
         if other_mags and obj_a > 0.0:
-            target_mag = math.sqrt(max(other_mags) * min(other_mags))
+            target_mag = max(other_mags)
             col_scales[obj_col] = obj_a / target_mag
 
     for r in active_rows:
