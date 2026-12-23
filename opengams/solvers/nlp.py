@@ -305,17 +305,14 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 return (F0, F0, 1 if val > 0.0 else -1, padded[0], padded[1])
 
             terms: dict[int, Optional[tuple[Fraction, Fraction, int, float, float]]] = {}
-            moving: dict[int, bool] = {}
             for node in order:
                 nid = id(node)
                 if isinstance(node, NLConst):
-                    moving[nid] = False
                     terms[nid] = _const_term(float(node.value))
                     continue
                 if isinstance(node, NLVar):
                     d_k = ray_dir[node.col]
                     if d_k != 0.0:
-                        moving[nid] = True
                         lv = math.log(abs(d_k))
                         padded = _pad(lv, lv)
                         terms[nid] = (
@@ -324,19 +321,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             else (F1, F1, 1 if d_k > 0.0 else -1, padded[0], padded[1])
                         )
                     else:
-                        moving[nid] = False
                         terms[nid] = _const_term(float(base_x[node.col]))
-                    continue
-
-                ch_moving = any(moving.get(id(ch), False) for ch in node.children())
-                moving[nid] = ch_moving
-                if not ch_moving:
-                    try:
-                        val, _ = node.eval_and_grad(base_x)
-                    except (EvaluationError, OverflowError, ValueError):
-                        terms[nid] = None
-                    else:
-                        terms[nid] = _const_term(val)
                     continue
 
                 if isinstance(node, NLUnaryOp):
