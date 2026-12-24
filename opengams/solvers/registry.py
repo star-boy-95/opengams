@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
 
+# What solvers for linear models also take: QCP is solved by the default for nonlinear models
+LINEAR_TYPES = (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP, ProblemType.QCP)
+
 # Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
 IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
 
@@ -80,6 +83,15 @@ class SolverRegistry:
         if not backend.is_available():
             raise SolverError(f"Solver {name!r} is registered but not installed/available on this machine.")
         return backend
+
+    def applies(self, name: str, problem_type: ProblemType) -> bool:
+        """Whether ``option solver = name`` concerns models of this type; an unknown name does, to be reported."""
+        name = name.lower()
+        types = set(self._solvers[name].supported_types) if name in self._solvers else set()
+        for names, group in ((OTHER_LP_SOLVERS, LINEAR_TYPES), (IPOPT_STANDS_IN_FOR, NONLINEAR_TYPES),
+                             (PROPRIETARY_MCP_SOLVERS, (ProblemType.MCP,))):
+            types |= set(group) if name in names else set()
+        return not types or problem_type in types
 
     def _needs_high_precision_builtin(self, problem: OptimizationProblem) -> bool:
         """Detect extreme scaling or Big-M magnitudes where external defaults (1e-6/1e-9 drops) lose accuracy."""
@@ -218,7 +230,7 @@ class SolverRegistry:
         if (
             solver_name
             and solver_name.lower() in OTHER_LP_SOLVERS - self._solvers.keys()
-            and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP, ProblemType.QCP)
+            and problem.problem_type in LINEAR_TYPES
         ):
             result = self._solve(problem, None)
             notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"

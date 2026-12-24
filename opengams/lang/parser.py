@@ -127,8 +127,9 @@ class GAMSParser:
         if idx >= len(self.tokens):
             return self.tokens[-1]
         tok = self.tokens[idx]
-        if tok.kind == "APOSTROPHE":
-            raise LexError("Unterminated string literal", tok.line, tok.col)
+        if tok.kind == "STRAY":
+            raise LexError("Unterminated string literal" if tok.value in "'\"" else f"Unexpected character {tok.value!r}",
+                           tok.line, tok.col)
         return tok
 
     def peek_non_nl(self) -> Token:
@@ -327,7 +328,8 @@ class GAMSParser:
 
     def _parse_optional_domain(self) -> list[str]:
         """Parse optional (i, j, k) domain list on the current item (without crossing newline)."""
-        if self.peek().kind == "PUNCT" and self.peek().value == "(":
+        first = self.tokens[self.pos]  # or the text, which may start with any character
+        if first.kind == "PUNCT" and first.value == "(":
             self.advance()
             dom: list[str] = []
             while True:
@@ -354,14 +356,14 @@ class GAMSParser:
 
     def _read_description_until_delim(self, stop_on_slash: bool = True) -> str:
         """Read optional GAMS description (quoted string or unquoted text until newline, ',', ';', or '/')."""
-        tok = self.peek()
+        tok = self.tokens[self.pos]
         if tok.kind == "STRING":
             self.advance()
             return tok.value
 
         parts: list[str] = []
         while self.pos < len(self.tokens):
-            t = self.tokens[self.pos]  # not peek(), which refuses the apostrophe in "j's share"
+            t = self.tokens[self.pos]  # not peek(), which refuses "j's" and "O&M"
             if t.kind in ("NEWLINE", "EOF"):
                 break
             if t.kind == "PUNCT" and t.value in (",", ";"):
@@ -879,7 +881,7 @@ class GAMSParser:
             low = nxt.value.lower() if nxt.kind == "IDENT" else ""
             if low in ("using", "use", "us"):
                 part = "using"
-            elif re.fullmatch(r"(min|max)(imi[zs](e|ing)|imum)?", low):
+            elif low.startswith(("min", "max")):  # minimizing, maximize, max, ...
                 part = "direction"
             else:
                 break
@@ -1838,7 +1840,8 @@ _SET_NAME = re.compile(r"\s*\.\s*([A-Za-z_]\w*)")
 _HASH_NAME = re.compile(r"#\s*([A-Za-z_]\w*)")
 _STAR = re.compile(r"[ \t]*\*")
 _RANGE_END = re.compile(r"""[ \t]*(?:'([^']+)'|"([^"]+)"|([^\s.,()='"*]+))""")
-_DOT = re.compile(r"\.\s*|[ \t]+\.(?=\s)\s*")  # blanks may surround the dot of a tuple, "a .5" is a value
+_DOT = re.compile(r"\.\s*|[ \t]+\.(?=[\s'\"(#A-Za-z_])\s*")  # blanks may surround the dot of a tuple, "a .5" is a value
+_DOT_DIGIT = re.compile(r"[ \t]+\.(?=\d)")  # except where the dimension asks for another label
 
 
 def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
@@ -2025,6 +2028,9 @@ def _parse_param_data(
 
         # Consume label/tuple expression
         tuples, pos = _consume_label_expr(raw, pos, line, fold)
+        while len(tuples[0]) < dim and (dot := _DOT_DIGIT.match(raw, pos)):
+            more, pos = _consume_label_expr(raw, dot.end(), line, fold)
+            tuples = [left + right for left in tuples for right in more]
 
         # Skip whitespace and optional '='
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):

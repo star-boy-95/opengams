@@ -91,7 +91,8 @@ _CONSTANTS = {
         "capabilityproblems licensingproblems userinterrupt setupfailure solverfailure internalsolverfailure "
         "solveprocessingskipped systemfailure"),
     "solprint": _numbered("summary report quiet", 0),
-    "solvelink": _numbered("chainscript callscript callmodule asyncgrid asyncsimulate loadlibrary", 0),
+    "solvelink": _numbered("chainscript callscript callmodule asyncgrid asyncsimulate loadlibrary "
+                           "asyncthreads threadssimulate", 0),
 }
 # Conditions of $if that $ifE understands, too
 _PREDICATES = frozenset(

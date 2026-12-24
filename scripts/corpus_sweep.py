@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import contextlib
 import json
 import os
 import re
@@ -177,8 +178,9 @@ def check(path: str) -> dict[str, Any]:
                     parser.advance()
         if not errors:
             stage = "run"
-            run_gams(source, base_dir=str(file.parent), filename=file.name, check_only=True)
-            print(json.dumps({"stage": "solve", "errors": ["time limit of the sweep"]}), flush=True)
+            with contextlib.suppress(OpenGAMSError):  # without solutions, a program may well divide by zero
+                run_gams(source, base_dir=str(file.parent), filename=file.name, check_only=True)
+                print(json.dumps({"stage": "solve", "errors": ["time limit of the sweep"]}), flush=True)
             context = run_gams(source, base_dir=str(file.parent), filename=file.name)
             stage = "ok"
             return {"stage": stage, "errors": [], "solves": [str(s.result.model_status) for s in context.solves]}

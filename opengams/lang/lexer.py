@@ -21,7 +21,8 @@ __all__ = ["PreprocessedSource", "Token", "preprocess_gams", "tokenize"]
 
 @dataclass
 class Token:
-    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, CODE (embeddedCode block, by first line), APOSTROPHE (a lone quote), EOF
+    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, CODE (embeddedCode block, by first line), EOF,
+    # STRAY (a lone quote or another character that only descriptive text and data may contain)
     value: str
     line: int
     col: int
@@ -76,8 +77,7 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             start_off = i
             end = src.find("\n", i)
             if src.find(quote, i + 1, n if end < 0 else end) < 0 or APOSTROPHE.match(src, i):
-                # Fine in descriptive text ("j's share"); the parser refuses it everywhere else
-                tokens.append(Token("APOSTROPHE", quote, line, col, i))
+                tokens.append(Token("STRAY", quote, line, col, i))  # as in "j's share"
                 i += 1
                 col += 1
                 continue
@@ -183,7 +183,9 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             col += 1
             continue
 
-        raise LexError(f"Unexpected character {ch!r}", line, col)
+        tokens.append(Token("STRAY", ch, line, col, i))  # as in "O&M cost"
+        i += 1
+        col += 1
 
     tokens.append(Token("EOF", "", line, col, n))
     return tokens

@@ -102,6 +102,8 @@ SUPPORTED_OPTIONS = {
     "cns",
     "mcp",
     "minlp",
+    "rminlp",
+    "rmiqcp",
     "limrow",
     "limcol",
     "solprint",
@@ -2151,7 +2153,12 @@ class GAMSRuntime:
             return
 
         # Pick solver override: CLI forced_solver > GAMS option <problem_type> > default registry
-        solver_pref = self.forced_solver or problem.options.get(stmt.problem_type, problem.options.get("solver"))
+        solver_pref = self.forced_solver or problem.options.get(stmt.problem_type)
+        general = problem.options.get("solver")
+        if general and not solver_pref:
+            from opengams.solvers.registry import DEFAULT_REGISTRY
+
+            solver_pref = general if DEFAULT_REGISTRY.applies(str(general), problem.problem_type) else None
         if self.solve_callback is not None:
             result = self.solve_callback(problem, str(solver_pref) if solver_pref else None)
         else:
