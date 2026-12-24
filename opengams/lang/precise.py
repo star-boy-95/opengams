@@ -24,11 +24,13 @@ _SHARP = Decimal("1e-20")  # an interval this narrow needs no more digits
 _KNOWN = 1e-9  # and one this narrow stands for a number
 
 _ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
-_EXP_MAX = 710  # exp of more overflows a float
+_EXP_MAX = 711  # exp, sinh and cosh of more overflow a float
 _TINY = Decimal("1e-400")  # bounds what underflows a float by far
 _PI = (Decimal("3.14159265358979323846264338327950288419716939937510"), Decimal("3.14159265358979323846264338327950288419716939937511"))
 _EXACT = Context(prec=5000)  # more digits than any float or sum of two floats has
 _LIBM = Decimal(2) ** -49  # generous bound on the relative error of the functions of the C library
+
+_COARSE = Decimal(2) ** -44  # the same for gamma, whose error grows with its argument
 
 
 class _Undecided(Exception):
@@ -330,6 +332,53 @@ class _Rules:
         return (self.down.subtract(low, self.up.multiply(_LIBM, max(abs(low), _ONE))),
                 self.up.add(high, self.up.multiply(_LIBM, max(abs(high), _ONE))))
 
+    def valley(self, f: Callable[[float], float], a: _Range, bottom: float, least: float) -> _Range:
+        """gamma or loggamma, which fall up to ``bottom`` and rise from there, where their value is ``least``."""
+        if not (1e-300 < a[0] and a[1] < Decimal("1e300")):
+            raise _Undecided("a pole or an overflow")
+        ends = [f(_outward(a[0], -math.inf)), f(_outward(a[0], math.inf)),
+                f(_outward(a[1], -math.inf)), f(_outward(a[1], math.inf))]
+        low, high = min(ends), max(ends)
+        if a[0] <= bottom + 1e-6 and a[1] >= bottom - 1e-6:
+            low = min(low, least)
+        return self.around(low)[0], self.around(high)[1]
+
+    def around(self, value: float) -> _Range:
+        """A result of the C library for a function that it computes less sharply than exp or sin."""
+        exact = Decimal(value)
+        error = self.up.multiply(_COARSE, max(abs(exact), _ONE))
+        return self.down.subtract(exact, error), self.up.add(exact, error)
+
+    def gamma(self, a: _Range) -> _Range:
+        if a[0] == a[1] == _whole(a[0], "trunc") and 1 <= a[0] <= 171:
+            return (Decimal(math.factorial(int(a[0]) - 1)),) * 2
+        return self.valley(math.gamma, a, 1.4616321449683623, 0.8856031944108886)
+
+    def loggamma(self, a: _Range) -> _Range:
+        return self.valley(math.lgamma, a, 1.4616321449683623, -0.12148629053584962)
+
+    def binomial(self, n: _Range, k: _Range) -> _Range:
+        if not (n[0] > -1 and k[0] > -1 and self.sub(n, k)[0] > -1):
+            raise _Undecided("binomial outside its domain")
+        if n[0] == n[1] == _whole(n[0], "trunc") and k[0] == k[1] == _whole(k[0], "trunc") and n[0] <= 1000:
+            return (Decimal(math.comb(int(n[0]), int(k[0]))),) * 2
+        one = (_ONE, _ONE)
+        below = self.add(self.loggamma(self.add(k, one)), self.loggamma(self.add(self.sub(n, k), one)))
+        return self.exp(self.sub(self.loggamma(self.add(n, one)), below))
+
+    def arctan2(self, y: _Range, x: _Range) -> _Range:
+        """Along each side of a rectangle the angle only rises or only falls, so its extremes are at the corners."""
+        if y[0] <= 0 <= y[1] and x[0] <= 0 and (x[1] >= 0 or y[0] < 0):
+            raise _Undecided("the origin, or a jump between -pi and pi")
+        corners = []
+        for v in y:
+            for u in x:
+                point = float(v) + 0.0, float(u) + 0.0
+                if not 1e-300 < max(map(abs, point)) < math.inf or (v and not point[0]) or (u and not point[1]):
+                    raise _Undecided("an angle too close to the origin, or a side that floats cannot tell")
+                corners.append(math.atan2(*point))
+        return self.around(min(corners))[0], self.around(max(corners))[1]
+
     def smooth_min(self, op: str, a: _Range, b: _Range, smoothing: _Range) -> _Range:
         """ncpvupow and ncpvusin increase in both arguments, and decrease in the smoothing parameter."""
         if smoothing[0] < 0:
@@ -405,6 +454,10 @@ class _Rules:
             return self.sub(a, self.mul(b, self.step(lambda v: _whole(v, "trunc"), self.div(a, b))))
         if name == "sign":
             return self.step(lambda v: Decimal((v > 0) - (v < 0)), a)
+        if name in ("gamma", "loggamma"):
+            return getattr(self, name)(a)
+        if name in ("binomial", "arctan2"):
+            return getattr(self, name)(a, b)
         if name == "div0":
             return (Decimal(1e299),) * 2 if b[0] == b[1] == 0 else self.div(a, b)
         if name == "fact" and a[0] == a[1] == _whole(a[0], "trunc") and 0 <= a[0] <= 170:

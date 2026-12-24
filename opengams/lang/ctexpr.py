@@ -35,7 +35,14 @@ def _power(x: float, y: float) -> float:
 def _divide(x: float, y: float) -> float:
     if y == 0.0:
         return NAN if x == 0.0 or math.isnan(x) else math.copysign(math.inf, x)
-    return x / y
+    return _checked(x / y, x, y)
+
+
+def _checked(value: float, *operands: float) -> float:
+    """An overflow is an error: as +INF it would make a bound or an inequality disappear."""
+    if math.isinf(value) and all(map(math.isfinite, operands)):
+        raise CTExprError("overflow")
+    return value
 
 
 def _log(x: float, base: Optional[float] = None) -> float:
@@ -182,14 +189,14 @@ class CTExpr:
             left = -left
         while op := self._operator(("+", "-"), glued=True):
             right = self._product()
-            left = left + right if op == "+" else left - right
+            left = _checked(left + right if op == "+" else left - right, left, right)
         return left
 
     def _product(self) -> float:
         left = self._factor()
         while not self.text.startswith("**", self.pos) and (op := self._operator(("*", "/"), glued=True)):
             right = self._factor()
-            left = left * right if op == "*" else _divide(left, right)
+            left = _checked(left * right, left, right) if op == "*" else _divide(left, right)
         return left
 
     def _factor(self) -> float:

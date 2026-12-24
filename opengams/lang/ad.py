@@ -62,8 +62,12 @@ class AffineExpr:
 class NLNode:
     """Base node in a differentiable expression graph."""
 
-    def eval_and_grad(self, x: list[float]) -> tuple[float, dict[int, float]]:
-        """Evaluate value and exact sparse gradient via iterative reverse-mode AD."""
+    def value_at(self, x: list[float]) -> float:
+        """The value alone, which may exist where the gradient does not."""
+        return self._sweep(x)[1][id(self)]
+
+    def _sweep(self, x: list[float]) -> tuple[list[NLNode], dict[int, float]]:
+        """All nodes below this one, children first, and their values."""
         # Iterative post-order topological sort (avoids Python RecursionError on large sums)
         order: list[NLNode] = []
         visited: set[int] = set()
@@ -89,7 +93,11 @@ class NLNode:
             if not math.isfinite(val):
                 raise EvaluationError(f"Non-finite value ({val}) during nonlinear evaluation")
             values[id(node)] = val
+        return order, values
 
+    def eval_and_grad(self, x: list[float]) -> tuple[float, dict[int, float]]:
+        """Evaluate value and exact sparse gradient via iterative reverse-mode AD."""
+        order, values = self._sweep(x)
         adjoints: dict[int, float] = {id(self): 1.0}
         grad: dict[int, float] = {}
 
@@ -325,9 +333,10 @@ class NLUnaryOp(NLNode):
         if op == "sigmoid":
             return sigmoid(v)
         if op in ("sinh", "cosh"):
-            if abs(v) > 709.0:
-                raise EvaluationError(f"Overflow in {op}({v})")
-            return math.sinh(v) if op == "sinh" else math.cosh(v)
+            try:
+                return math.sinh(v) if op == "sinh" else math.cosh(v)
+            except OverflowError as exc:
+                raise EvaluationError(f"Overflow in {op}({v})") from exc
         if op == "tanh":
             return math.tanh(v)
         if op == "errorf":

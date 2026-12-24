@@ -38,10 +38,19 @@ def _nan(a: float, b: float = 0.0) -> float:
     return NA if all(v == v or is_na(v) for v in (a, b)) else UNDF
 
 
+def _infinite(r: float, op: str, a: float, b: float) -> float:
+    """INF as the result of an operation that has it as an operand. An overflow must not pass for it."""
+    if math.isfinite(a) and math.isfinite(b):
+        raise EvaluationError(f"Overflow in {a} {op} {b}")
+    return r
+
+
 def add(a: float, b: float) -> float:
     r = a + b
-    if r and r == r:
+    if r and r - r == 0.0:
         return r
+    if r in (INF, -INF):
+        return _infinite(r, "+", a, b)
     if r != r:
         return 0.0 if a == a and b == b else _nan(a, b)  # INF - INF is 0 in GAMS
     return EPS if a == 0.0 and (is_eps(a) or is_eps(b)) else 0.0
@@ -49,8 +58,10 @@ def add(a: float, b: float) -> float:
 
 def sub(a: float, b: float) -> float:
     r = a - b
-    if r and r == r:
+    if r and r - r == 0.0:
         return r
+    if r in (INF, -INF):
+        return _infinite(r, "-", a, b)
     if r != r:
         return 0.0 if a == a and b == b else _nan(a, b)
     return EPS if a == 0.0 and (is_eps(a) or is_eps(b)) else 0.0
@@ -62,8 +73,10 @@ def neg(a: float) -> float:
 
 def mul(a: float, b: float) -> float:
     r = a * b
-    if r and r == r:
+    if r and r - r == 0.0:
         return r
+    if r in (INF, -INF):
+        return _infinite(r, "*", a, b)
     if r != r:
         if a == a and b == b:
             raise EvaluationError("Undefined multiplication of zero and infinity")
@@ -76,8 +89,10 @@ def div(a: float, b: float) -> float:
     if abs(b) <= 1e-300:
         raise EvaluationError("Division by EPS" if is_eps(b) else "Division by zero")
     r = a / b
-    if r and r == r:
+    if r and r - r == 0.0:
         return r
+    if r in (INF, -INF):
+        return _infinite(r, "/", a, b)
     if r != r:
         if a == a and b == b:  # INF / INF
             return 1.0 if (a > 0.0) == (b > 0.0) else -1.0
@@ -221,7 +236,7 @@ def _poly(x: float, *coefficients: float) -> float:
 def _binomial(n: float, k: float) -> float:
     if not (n > -1.0 and -1.0 < k < n + 1.0):
         raise ValueError("binomial(n,k) needs n > -1 and -1 < k < n + 1")
-    if n == n // 1 and k == k // 1:
+    if n == n // 1 and k == k // 1 and n <= 1000.0:
         return float(math.comb(int(n), int(k)))
     return math.exp(math.lgamma(n + 1.0) - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0))
 
@@ -252,7 +267,7 @@ FUNCTIONS: dict[str, tuple[Callable[..., float], int, int]] = {
     "edist": (lambda *xs: math.sqrt(math.fsum(x * x for x in xs)), 1, 99),
     "entropy": (lambda x: -x * math.log(x) if x else 0.0, 1, 1), "centropy": (_centropy, 2, 3),
     "signpower": (_signpower, 2, 2), "vcpower": (_vcpower, 2, 2), "rpower": (_vcpower, 2, 2),
-    "poly": (_poly, 4, 22), "arctan2": (math.atan2, 2, 2),
+    "poly": (_poly, 4, 22), "arctan2": (lambda y, x: math.atan2(y + 0.0, x + 0.0), 2, 2),  # EPS is -0.0, which has another angle
     "gamma": (math.gamma, 1, 1), "loggamma": (_loggamma, 1, 1), "binomial": (_binomial, 2, 2),
     "cvpower": (lambda x, y: power(x, y) if x else 0.0, 2, 2), "slexp": (_slexp, 1, 2), "sqexp": (_sqexp, 1, 2),
     **{name: (_smooth(name), 2, 3) for name in SMOOTH_MIN_FUNCS},
@@ -282,6 +297,8 @@ def function(name: str, argc: int, line: int) -> Callable[..., float]:
                     return _nan(*args[:2])
         try:
             result = float(func(*args))
+            if math.isinf(result) and all(map(math.isfinite, args)):
+                raise OverflowError("math range error")
             return result if own else result or (EPS if name in _KEEPS_EPS and is_eps(args[0]) else 0.0)
         except EvaluationError as exc:
             raise EvaluationError(exc.message, line) from exc

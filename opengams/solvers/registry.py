@@ -9,12 +9,14 @@ from typing import Optional
 
 from opengams.errors import SolverError
 from opengams.ir import (
+    NO_OBJECTIVE_TYPES,
     ModelStatus,
     OptimizationProblem,
     ProblemType,
     SolveResult,
     SolveStatus,
     check_constant_rows,
+    misjudged_rows,
     validate_problem,
     verify_primal_feasibility,
 )
@@ -45,6 +47,13 @@ PROPRIETARY_MCP_SOLVERS = {"path", "pathc", "pathnlp", "miles", "nlpec"}
 
 # Above this many rows the pure Python MCP solver is slow
 LARGE_MCP = 500
+
+
+# Statements about the model, which are only true if the solver saw the right one
+_DEFINITE = (
+    ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
+    ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
+)
 
 
 class SolverRegistry:
@@ -193,6 +202,21 @@ class SolverRegistry:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         result = self._solve(problem, solver_name)
+        if (
+            problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
+            and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
+            and misjudged_rows(problem, result.primal)
+        ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
+            exact = self._solve(problem, "mcp")
+            result = exact if exact.is_optimal else result
+        # The verdict on an MCP or CNS solution already rests on the equations as written
+        certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
+        if result.model_status in _DEFINITE and not certified and (rows := misjudged_rows(problem, result.primal)):
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; {', '.join(rows[:5])}: constants cancel or are rounded away, so the solver did not see the equation as "
+                "written: scale the model")
         if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL

@@ -14,6 +14,7 @@ from typing import Any, Callable, Optional
 
 import numpy as np
 
+from opengams.errors import EvaluationError
 from opengams.ir import EqSense, ObjSense, OptimizationProblem
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
 
@@ -210,7 +211,9 @@ class CompiledNLSystem:
         jac_rows, jac_cols: COO structure of `jacobian(x)`.
         hess_rows, hess_cols: COO structure of `hessian(x, lam)` (lower triangle, row >= col).
 
-    Non-finite results mark points outside the domain; no exception is raised.
+    Non-finite values of ``constraints`` mark points outside the domain. ``jacobian`` and ``hessian`` raise an
+    EvaluationError where a derivative does not exist, as the scalar graphs do; ``raw_jacobian`` and
+    ``raw_hessian``, for solvers that test their input, return NaN or infinity there.
     """
 
     def __init__(self, problem: OptimizationProblem) -> None:
@@ -440,10 +443,10 @@ class CompiledNLSystem:
         """
         if not {op for op, *_ in self._forward} <= {"sum", "sqr", "*", "powc"}:
             return False
-        vals = self.hessian(x, lam)
+        vals = self.raw_hessian(x, lam)
         # A polynomial's Hessian is constant iff it agrees at a random second point
         other = np.asarray(x) + np.random.default_rng(1).uniform(1.0, 2.0, self.n)
-        if not np.array_equal(vals, self.hessian(other, lam)):
+        if not np.array_equal(vals, self.raw_hessian(other, lam)):
             return False
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
@@ -514,9 +517,21 @@ class CompiledNLSystem:
         return self._values(x)[self._roots]
 
     def jacobian(self, x: Any) -> Any:
-        return self._gradients(x)[self._jac_slots]
+        return self._finite(self.raw_jacobian(x), "first")
 
     def hessian(self, x: Any, lam: Any) -> Any:
+        return self._finite(self.raw_hessian(x, lam), "second")
+
+    @staticmethod
+    def _finite(values: Any, which: str) -> Any:
+        if not np.all(np.isfinite(values)):
+            raise EvaluationError(f"A {which} derivative is singular or undefined at this point")
+        return values
+
+    def raw_jacobian(self, x: Any) -> Any:
+        return self._gradients(x)[self._jac_slots]
+
+    def raw_hessian(self, x: Any, lam: Any) -> Any:
         """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
         g = self._gradients(x)
         v, d, size = self._v, self._d, self._num_nodes

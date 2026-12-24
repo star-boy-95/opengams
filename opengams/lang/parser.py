@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import itertools
+import math
 import re
 from typing import Any, Mapping, NamedTuple, Optional
 
@@ -1461,7 +1462,7 @@ class GAMSParser:
 
         if tok.kind == "NUMBER":
             self.advance()
-            return ast.NumberLit(line=tok.line, value=float(tok.value))
+            return ast.NumberLit(line=tok.line, value=_parse_gams_number(tok.value, tok.line))
 
         if tok.kind == "STRING":
             self.advance()
@@ -1726,9 +1727,12 @@ def _parse_gams_number(text: str, line: int, acronyms: Mapping[str, float] = {})
     if s in ("na", "undf"):
         return NA if s == "na" else UNDF
     try:
-        return float(s)
+        value = float(s)
     except ValueError as exc:
         raise ParseError(f"Invalid numeric literal {text!r}", line) from exc
+    if not math.isfinite(value):  # "1e400" or a word that Python reads as infinity
+        raise ParseError(f"Invalid numeric literal {text!r}: too large for a number", line)
+    return value
 
 
 def _is_scalar_data(raw: str) -> bool:

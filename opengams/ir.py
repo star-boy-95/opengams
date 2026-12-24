@@ -458,6 +458,75 @@ def accurate_residual(eq: EquationIR, x: Sequence[float]) -> tuple[float, dict[i
     return value, grad
 
 
+def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
+    """Whether the equation has a value at x. A row that always holds, such as ``log(x) =l= inf``, still needs one."""
+    if eq.nl_node is None and eq.nl_eval is None:
+        return True
+    try:
+        value = eq.nl_node.value_at(x) if eq.nl_node is not None else eq.nl_eval(x)[0]  # type: ignore[misc,arg-type]
+        if math.isfinite(value):
+            return True
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        pass
+    return residual_interval(eq, x) != (-INF, INF)  # floats may miss a point that the equation as written allows
+
+
+def misjudged_rows(problem: OptimizationProblem, x: Sequence[float]) -> list[str]:
+    """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
+
+    (1e16 + 1) - 1e16 is 0 in floats. Compared are the row of the problem and the equation as written, at x and at a
+    point without zeros. The difference counts if it is above the tolerance for a violation of the row.
+    """
+    start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
+    found: list[str] = []
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        for point in (start, x) if eq.nl_node is not None and len(x) == problem.num_vars else (start,):
+            try:
+                value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
+                exact = exact_residual(eq, point)
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                continue
+            if exact is not None and abs(value - exact) > _float_slack(eq, grad, point):
+                found.append(eq.full_name)
+                break
+    return found
+
+
+def _float_slack(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) -> float:
+    """How far floats may be off in a row: 1e-6, or 1e-9 of its largest term; for small coefficients, that of a variable."""
+    slack = max(STRICT_TOLERANCE, 1e-9 * max([abs(eq.rhs), *(abs(g * x[col]) for col, g in grad.items())]))
+    norm = max(map(abs, grad.values()), default=1.0)
+    return min(slack, norm * max(STRICT_TOLERANCE, 1e-9 * max(abs(x[col]) for col in grad))) if 0.0 < norm < 1.0 else slack
+
+
+def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
+    """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
+    for v in problem.variables:
+        outside = max(v.lower - x[v.col], x[v.col] - v.upper)
+        if outside > STRICT_TOLERANCE:
+            yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    for eq in problem.equations:
+        if not is_defined(eq, x):
+            yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
+            continue
+        if eq.sense == EqSense.FREE:
+            continue
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        allowed = min(STRICT_TOLERANCE, _float_slack(eq, grad, x))
+        if last_digit:
+            allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
+                           if problem.variables[col].lower < problem.variables[col].upper)
+        low, high = residual_interval(eq, x)
+        verdict = _settle((low, high), (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed))
+        if verdict is None:
+            yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
+        elif not verdict:
+            gap = low if eq.sense == EqSense.LE else -high if eq.sense == EqSense.GE else max(low, -high)
+            yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
+
+
 def holds(sense: EqSense, residual: Interval) -> Optional[bool]:
     """Whether an equation that no variable can repair is satisfied. None if the interval does not settle it."""
     allowed = (
@@ -539,7 +608,7 @@ def zero_tolerance(
 def complementarity_failures(
     problem: OptimizationProblem, x: Sequence[float], tol: float = STRICT_TOLERANCE
 ) -> Optional[list[tuple[float, str]]]:
-    """Where x fails to solve an MCP, as (amount, message); None if the equations cannot be evaluated at x.
+    """Where x fails to solve an MCP or CNS, as (amount, message); None if the equations cannot be evaluated at x.
 
     Every variable has to be within its bounds, exactly: solvers can always move it there. With F = lhs - rhs,
     a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound. F is known as
@@ -574,6 +643,9 @@ def _failures(
 ) -> Iterator[tuple[float, str]]:
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         raise ValueError("not a point")
+    if problem.problem_type == ProblemType.CNS:
+        yield from _square_failures(problem, x, last_digit)
+        return
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > 0.0:
@@ -639,7 +711,7 @@ def verify_primal_feasibility(
     """Independently verify bounds, equation residuals, finiteness, and integrality for primal vector x."""
     if len(x) != problem.num_vars:
         return False, float("inf"), f"Primal vector length {len(x)} != {problem.num_vars}"
-    if problem.problem_type == ProblemType.MCP:
+    if problem.problem_type in NO_OBJECTIVE_TYPES:
         failures = complementarity_failures(problem, x, min(feas_tol, 1e-6))
         if failures is None:
             return False, float("inf"), "The equations cannot be evaluated at the point"
@@ -680,6 +752,8 @@ def verify_primal_feasibility(
 
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
+            if not is_defined(eq, x):
+                return False, float("inf"), f"Equation {eq.full_name} is undefined at the point"
             continue
         try:
             res, grad = eq.eval_residual(x)
@@ -712,9 +786,7 @@ def verify_primal_feasibility(
             row_max_ax = 0.0
             row_max_x = 1.0
 
-        # A CNS is judged by its residuals alone, so allow only rounding error beyond feas_tol there
-        rel_tol = 1e-14 if problem.problem_type == ProblemType.CNS else 1e-9
-        abs_tol = max(feas_tol, rel_tol * max(abs(eq.rhs), row_max_ax))
+        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_max_ax))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
         norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)

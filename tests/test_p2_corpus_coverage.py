@@ -16,11 +16,14 @@ from pathlib import Path
 
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.model import is_eps
-from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveStatus, VariableIR
-from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
+from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR
+from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLUnaryOp, NLVar
+from opengams.lang.arith import FUNCTIONS
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.base import SolverBackend
+from opengams.solvers.registry import SolverRegistry
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_IPOPT = HAS_NUMPY and importlib.util.find_spec("cyipopt") is not None
@@ -883,6 +886,204 @@ class SquareSystemTests(Case):
         result = SemismoothMCPSolver().solve(problem)
         self.assertEqual((result.model_status, result.primal, result.equation_levels), (ModelStatus.SOLVED, [3.0], [6.0]))
         self.assertEqual((variables[0].lower, variables[0].upper, problem.problem_type), (0.0, 9.0, ProblemType.CNS))
+
+
+class CertificationTests(Case):
+    """Findings of the audit of PR #38: no verdict may rest on an equation that floats changed, or on a loose tolerance."""
+
+    LOST = "((1e16 + 1) - 1e16)"  # 1, but 0 in floats
+
+    def verdicts(self, source, solvers):
+        """Results for every solver, and with holdfixed off and on."""
+        for solver, hold in itertools.product(solvers, (0, 1)):
+            with self.subTest(source.strip()[:150], solver=solver, holdfixed=hold):
+                yield self.run_source(source.replace("Solve m", f"m.holdfixed = {hold}; Solve m"), solver)
+
+    def refused(self, source, solvers=(None, *SQUARE_SOLVERS), expected=None):
+        for ctx in self.verdicts(source, solvers):
+            status = ctx.solves[-1].result.model_status
+            self.assertNotIn(status, GOOD, ctx.solves[-1].result.message)
+            if expected is not None:
+                self.assertIn(status, expected, ctx.solves[-1].result.message)
+
+    def accepted(self, source, value, solvers=(None, *SQUARE_SOLVERS), places=7):
+        for ctx in self.verdicts(source, solvers):
+            self.assertIn(ctx.solves[-1].result.model_status, GOOD, ctx.solves[-1].result.message)
+            self.assertAlmostEqual(level(ctx, "x"), value, places=places)
+
+    # -- 1: bounds and inequalities of a CNS ---------------------------------
+
+    def test_cns_bounds_are_absolute(self):
+        model = "Variable x; {} Equation e; e.. x =e= {}; Model m /all/; Solve m using cns;"
+        for bound, value in (("x.up = 999999999.5;", "1e9"), ("x.lo = 1000000000.5;", "1e9"), ("x.up = 1e16 - 8;", "1e16"),
+                             ("x.lo = -1e12;", "-1e12 - 0.01")):
+            self.refused(model.format(bound, value))
+        self.accepted(model.format("x.up = 1e9;", "1e9"), 1e9)
+
+    def test_cns_inequalities_are_exact(self):
+        model = "Variables x, y; {} Equations e, f; e.. x =e= 1e16; f.. {}; Model m / e, f /; Solve m using cns;"
+        for row in ("x =l= 1e16 - 8", "x =g= 1e16 + 8", "x + 8 =l= 1e16", "x - 1e16 =g= 8", "x + y =l= 1e16"):
+            self.refused(model.format("y.fx = 8;", row))
+        for row in ("x =l= 1e16", "x =g= 1e16 - 8", "x + y =g= 1e16 + 8"):
+            self.accepted(model.format("y.fx = 8;", row), 1e16, ("mcp",))
+
+    # -- 2: overflow is not infinity -------------------------------------------
+
+    def test_an_overflow_does_not_remove_a_row(self):
+        head = "Set i / 1*3 /; Parameter p(i) / 1 1e308, 2 1e308, 3 0 /; Scalar big / 1e308 /; "
+        for bound in ("1e308*2/1e308", "(1e308 + 1e308)/1e308", "-(-1e308 - 1e308)/1e308", "1e308/1e-10/1e318", "sum(i, p(i))/1e308",
+                      "prod(i$(ord(i) < 3), p(i))/1e308", "sqr(1e200)/1e400", "sqr(1e200)", "big*10", "poly(1e200,0,0,1)", "1e400"):
+            for kind in ("lp min x", "mip min x", "nlp min x", "cns", "mcp"):
+                with self.subTest(bound, kind=kind):
+                    self.rejects("[Oo]verflow|too large", f"{head}Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; "
+                                                          f"Model m /all/; Solve m using {kind};")
+        self.rejects("Overflow|Non-finite", "Variable x; Equation e; e.. x*1e308*10 =g= 1; Model m /all/; Solve m using lp min x;")
+        for statement in ("r = 1e308*10;", "r = 1e308; r = r + r;", "r = 1e400;", "Parameter q / 1e400 /;", "Parameter q / infinity /;"):
+            with self.subTest(statement):
+                self.rejects("[Oo]verflow|too large", f"Scalar r; {statement}")
+        self.rejects("overflow", "$eval big 1e308*10\nScalar r / %big% /;", LexError)
+
+    def test_a_genuine_infinity_still_does(self):
+        for bound in ("inf", "2*inf", "up", "inf + 1e308", "smin(i$(ord(i) > 5), 1)", "sum(i, up)"):
+            source = f"Set i / 1*2 /; Scalar up / inf /; Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; Model m /all/; "
+            self.accepted(source + "Solve m using cns;", 1000.0)
+            self.accepted(source + "Solve m using lp min x;", 1000.0, (None,))
+
+    # -- 3: rows that always hold still need a value -----------------------------
+
+    def test_undefined_rows_are_no_solution(self):
+        model = "Variable x; {} Equations e, f; e.. x =e= 1; f.. {}; Model m /all/; Solve m using {};"
+        rows = ("log(-x) =l= inf", "sqrt(x - 2) =g= -inf", "-inf =l= 1/(x - 1)", "log(-x) =n= 0", "log(x - 1) =l= 5")
+        for row in rows:
+            self.refused(model.format("", row, "cns"))
+            self.refused(model.format("x.l = -1;", row, "nlp minimizing x"), (None, *NLP_SOLVERS))
+        self.accepted(model.format("", "log(x) =l= inf", "cns"), 1.0, places=6)
+        for row in ("sqrt(x - 1) =g= -inf", "entropy(x - 1) =l= inf"):  # defined, if only just, without a derivative
+            self.accepted(model.format("", row, "cns"), 1.0, ("mcp",))
+        self.rejects("log|Domain|domain", "Variable x; Equations e, f; x.fx = 1; Variable y; e.. y =e= x; f.. log(-x) =l= inf; "
+                                          "Model m /all/; m.holdfixed = 1; Solve m using lp min y;")
+
+    # -- 4: constants that floats lose --------------------------------------------
+
+    def test_lost_constants(self):
+        for text, value in ((self.LOST, 1.0), (f"signpower({self.LOST},2)", 1.0), (f"entropy({self.LOST}/2)", 0.5 * math.log(2)),
+                            (f"sqr({self.LOST})", 1.0), (f"tanh({self.LOST})", math.tanh(1.0)), (f"poly({self.LOST},1,1,1)", 3.0)):
+            for kind in ("cns", "mcp"):
+                source = f"Variable x; Equation e; e.. x =e= {text}; Model m /all/; Solve m using {kind};"
+                self.accepted(source, value, (None, "mcp"))
+                for ctx in self.verdicts(source, SQUARE_SOLVERS):  # a solver that only knows floats must not call it infeasible
+                    result = ctx.solves[0].result
+                    self.assertNotEqual(result.model_status, ModelStatus.LOCALLY_INFEASIBLE, result.message)
+                    if result.model_status in GOOD:
+                        self.assertAlmostEqual(level(ctx, "x"), value, places=6)
+            for sense, goal in (("=g=", "min"), ("=l=", "max"), ("=e=", "min")):
+                for kind in ("lp", "mip", "rmip", "nlp", "qcp"):
+                    self.refused(f"Variable x; Equation e; e.. x {sense} {text}; Model m /all/; Solve m using {kind} {goal} x;",
+                                 (None,), (ModelStatus.INTERMEDIATE_NONOPTIMAL,))
+            self.refused(f"Variable x; Equations e, f; e.. x =g= {text}; f.. x =e= 0; Model m /all/; Solve m using cns;")
+
+    def test_the_builtin_solver_steps_in_for_ipopt(self):
+        class FloatsOnly(SolverBackend):
+            name = "ipopt"
+            supported_types = (ProblemType.CNS,)
+
+            def is_available(self):
+                return True
+
+            def solve(self, problem):
+                return SolveResult(self.name, SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN, primal=[0.0])
+
+        registry = SolverRegistry()
+        registry.register(FloatsOnly())
+        for text, expected in ((self.LOST, "mcp"), ("1", "ipopt")):  # only where floats are to blame
+            problem = GAMSRuntime(check_only=True).run_source(
+                f"Variable x; Equation e; e.. x =e= {text}; Model m /all/; Solve m using cns;").solves[0].problem
+            self.assertEqual(registry.solve(problem).solver_name, expected)
+            self.assertEqual(registry.solve(problem, "ipopt").solver_name, "ipopt")
+
+    def test_lost_constants_in_other_verdicts(self):
+        doubt = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)
+        # feasible, but not in floats; and a coefficient whose sign floats change, which does not show at x = 0
+        self.refused(f"Variable x; x.lo = 0.5; Equation e; e.. x =l= {self.LOST}; Model m /all/; Solve m using lp min x;", (None,), doubt)
+        self.refused(f"Positive Variable x; Variable z; x.up = 9; Equation e; e.. z =e= (0.5 - {self.LOST})*x; Model m /all/; "
+                     "Solve m using lp min z;", (None,), doubt)
+        # ordinary data keep their verdicts, also large ones
+        for text, value in (("1e16 + 4", 1e16), ("(1e9 + 0.25) - 1e9", 0.25), ("0.1 + 0.2 - 0.3 + 5", 5.0), ("1e-9*3", 3e-9)):
+            self.accepted(f"Variable x; Equation e; e.. x =g= {text}; Model m /all/; Solve m using lp min x;", value, (None,), 6 if value < 1e9 else -2)
+
+    # -- 5 to 7: derivatives and intervals ------------------------------------------
+
+    @unittest.skipUnless(HAS_NUMPY, "numpy not installed")
+    def test_compiled_derivatives_reject_singular_points(self):
+        from opengams.solvers.nlsystem import CompiledNLSystem
+
+        def system(node):
+            row = EquationIR(0, "e", (), EqSense.EQ, is_linear=False, nl_node=node)
+            return CompiledNLSystem(OptimizationProblem("m", ProblemType.CNS, ObjSense.MIN, "", -1, [VariableIR(0, "x", ())], [row]))
+
+        x = NLVar(0)
+        smooth, steep, entropy = (system(n) for n in (NLBinOp("signpower", x, NLConst(1.5)), NLBinOp("signpower", x, NLConst(0.5)),
+                                                      NLUnaryOp("entropy", x)))
+        self.assertEqual((smooth.constraints([0.0])[0], smooth.jacobian([0.0])[0], entropy.constraints([0.0])[0]), (0.0, 0.0, 0.0))
+        for call in (lambda: smooth.hessian([0.0], [1.0]), lambda: steep.jacobian([0.0]), lambda: entropy.jacobian([0.0]),
+                     lambda: entropy.hessian([0.0], [1.0]), lambda: entropy.jacobian([-1.0])):
+            with self.assertRaisesRegex(EvaluationError, "singular or undefined"):
+                call()
+        self.assertAlmostEqual(entropy.hessian([2.0], [1.0])[0], -0.5)
+
+    def test_hyperbolic_functions_up_to_the_largest_float(self):
+        for name, function in (("sinh", math.sinh), ("cosh", math.cosh)):
+            node = NLUnaryOp(name, NLVar(0))
+            for at in (710.0, -710.0, 709.5):
+                value, grad = node.eval_and_grad([at])
+                self.assertEqual(value, function(at))
+                self.assertEqual(grad[0], math.cosh(at) if name == "sinh" else math.sinh(at))
+                low, high = precise_interval(node, [at])
+                self.assertTrue(low <= value * (1 + 1e-12) and value * (1 - 1e-12) <= high or value < 0 and low <= value * (1 - 1e-12))
+            with self.assertRaisesRegex(EvaluationError, "Overflow"):
+                node.eval_and_grad([711.0])
+
+    def test_constant_calls_certify(self):
+        for text, value in (("gamma(5)", 24.0), ("gamma(2.5)", 0.75 * math.sqrt(math.pi)), ("gamma(0.3)", math.gamma(0.3)),
+                            ("loggamma(5)", math.log(24)), ("loggamma(1)", 0.0), ("binomial(5,2)", 10.0), ("binomial(4.5,1.5)", None),
+                            ("arctan2(1,1)", math.pi / 4), ("arctan2(-1,-1)", -0.75 * math.pi), ("arctan2(0,-1)", math.pi),
+                            ("arctan2(eps,-1)", math.pi)):
+            if value is None:
+                value = math.gamma(5.5) / math.gamma(2.5) / math.gamma(4.0)
+            for kind in ("cns", "mcp"):
+                self.accepted(f"Variable x; Equation e; e.. x =e= {text}; Model m /all/; Solve m using {kind};", value, places=6)
+            self.accepted(f"Variable x; Equation e; e.. x =g= {text}; Model m /all/; Solve m using lp min x;", value, (None,), 6)
+
+    def test_new_intervals_are_sound(self):
+        rng = random.Random(2)
+
+        def interval(name, *ranges):
+            return precise_interval(NLFunction(name, tuple(NLVar(n) for n in range(len(ranges))), 0.0), list(ranges))
+
+        def widen(value):
+            return value, value + rng.choice((0.0, 1e-12, 1e-3, 1.0))
+
+        for _ in range(300):
+            a, b = widen(rng.uniform(0.05, 30.0)), widen(rng.uniform(0.0, 5.0))
+            y, x = widen(rng.uniform(-3.0, 3.0)), widen(rng.uniform(-3.0, 3.0))
+            n = (a[0] + 6.0, a[1] + 6.0)
+            for name, function, ranges in (("gamma", math.gamma, (a,)), ("loggamma", math.lgamma, (a,)), ("arctan2", math.atan2, (y, x)),
+                                           ("binomial", FUNCTIONS["binomial"][0], (n, b))):
+                low, high = interval(name, *ranges)
+                for point in itertools.product(*((lo, 0.5 * (lo + hi), hi) for lo, hi in ranges)):
+                    value = function(*point)
+                    slack = 1e-12 * max(1.0, abs(value))
+                    self.assertTrue(low - slack <= value <= high + slack, (name, ranges, point, low, high))
+        self.assertLessEqual(interval("gamma", (1.0, 2.0))[0], 0.8856031944108887)
+        unknown = (-math.inf, math.inf)
+        for name, ranges in (("gamma", ((-0.5, -0.4),)), ("gamma", ((0.0, 1.0),)), ("gamma", ((180.0, 180.0),)), ("loggamma", ((0.0, 0.0),)),
+                             ("binomial", ((2.0, 2.0), (4.0, 4.0))), ("arctan2", ((0.0, 0.0), (0.0, 0.0))),
+                             ("arctan2", ((-1.0, 1.0), (-2.0, -1.0))), ("arctan2", ((-1.0, 1.0), (-1.0, 1.0)))):
+            with self.subTest(name, ranges=ranges):
+                self.assertEqual(interval(name, *ranges), unknown)
+        # -1e-400 is 0 as a float, but on the other side of the jump
+        tiny = NLBinOp("*", NLConst(-1e-200), NLConst(1e-200))
+        self.assertEqual(precise_interval(NLFunction("arctan2", (tiny, NLConst(-1.0)), 0.0), ()), unknown)
 
 
 if __name__ == "__main__":

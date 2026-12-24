@@ -11,7 +11,6 @@ Only ``complementarity_failures`` on the unscaled problem decides whether a poin
 
 from __future__ import annotations
 
-import contextlib
 import heapq
 import itertools
 import math
@@ -33,7 +32,6 @@ from opengams.ir import (
     exact_residual,
     is_undecided,
     solves_mcp,
-    verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
 
@@ -483,13 +481,26 @@ class SemismoothMCPSolver(SolverBackend):
         result.reduced_costs, result.duals, result.equation_levels = [], [], []
         if not result.primal:
             return result
-        with contextlib.suppress(*_EVALUATION_ERRORS):
-            result.equation_levels = [eq.eval_residual(result.primal)[0] + eq.rhs for eq in problem.equations]
-        if result.is_optimal:
-            feasible, worst, why = verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)
-            result.model_status = ModelStatus.SOLVED if feasible else ModelStatus.LOCALLY_INFEASIBLE
-            if not feasible:
-                result.message = f"The solution of the equations violates a bound or an inequality by {worst:.3g}: {why}"
+        for eq in problem.equations:
+            try:
+                result.equation_levels.append(eq.eval_residual(result.primal)[0] + eq.rhs)
+            except _EVALUATION_ERRORS:
+                result.equation_levels.append(math.nan)  # and no solution, see below
+        if not result.is_optimal:
+            return result
+        failures = complementarity_failures(problem, result.primal)
+        if not failures and failures is not None:
+            result.model_status = ModelStatus.SOLVED
+            return result
+        worst, why = max(failures or [(math.inf, "An equation is undefined at the solution of the others")])
+        result.message = f"The solution of the equations is not one of the model: {why}"
+        if worst == math.inf:
+            result.solve_status, result.model_status = SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN
+        elif is_undecided(problem, result.primal):
+            result.solve_status, result.model_status = (
+                SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+        else:
+            result.model_status = ModelStatus.LOCALLY_INFEASIBLE
         return result
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:

@@ -483,23 +483,23 @@ class Evaluator:
         return chain
 
     def _operator(self, node: ast.BinaryOp, left: Number, right: Number) -> Number:
-        """The four hot operators inline their ordinary case; zero and NaN results take the exact path."""
+        """The four hot operators inline their ordinary case; zero, infinite and NaN results take the exact path."""
         exact = _operation(node.op, node.line)
         if node.op == "+":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a + b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "-":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a - b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "*":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a * b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "/":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
@@ -1084,6 +1084,8 @@ class Evaluator:
         walk, inner, body_expr = self.terms(expr, sc, ordered=expr.func in ("sum", "prod"))
         body = self.num(body_expr, inner)
         if expr.func == "sum":
+            plus = _located(add, expr.line)
+
             def total(f: Frame) -> float:
                 acc = 0.0
                 for _ in walk(f):
@@ -1092,11 +1094,11 @@ class Evaluator:
                         acc += v
                     elif not acc and is_eps(v):
                         acc = EPS
-                if acc == acc:
+                if acc - acc == 0.0:
                     return acc
-                acc = 0.0  # NA, UNDF or INF - INF: follow the tables term by term
+                acc = 0.0  # INF, NA, UNDF, INF - INF or an overflow: follow the tables term by term
                 for _ in walk(f):
-                    acc = add(acc, body(f))
+                    acc = plus(acc, body(f))
                 return acc
 
             return total

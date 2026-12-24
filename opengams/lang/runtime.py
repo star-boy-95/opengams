@@ -2026,6 +2026,8 @@ class GAMSRuntime:
                 )
                 if isinstance(diff, (float, AffineExpr)):
                     diff = AffineExpr(diff) if isinstance(diff, float) else diff.prune()
+                    if not all(map(math.isfinite, (diff.const, *diff.coeffs.values()))):
+                        raise EvaluationError(f"Overflow in equation {row.full_name}")
                     row.linear_coeffs = diff.coeffs
                     row.rhs = 0.0 if diff.const == 0.0 else -diff.const
                     if hold_fixed and not diff.coeffs and match is None:
