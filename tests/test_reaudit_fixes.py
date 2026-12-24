@@ -1148,27 +1148,28 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(c_fsum_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
         self.assertAlmostEqual(c_fsum_mip.solves[0].result.objective_value, 1.0, places=6)
 
-        # Astra #2: constrained NLP flat-tail with equation cap x =l= 1e12 starting at x.l = 1e10
-        for c_src, c_target in (
-            (
-                "Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
-                "f.. z =e= 1e14 + log(x); c.. x =l= 1e12; "
-                "Model m /all/; Solve m using NLP maximizing z;",
-                1e14 + math.log(1e12),
-            ),
-            (
-                "Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
-                "f.. z =e= 1e16*(power(x, 1e-16) - 1); c.. x =l= 1e12; "
-                "Model m /all/; Solve m using NLP maximizing z;",
-                math.log(1e12),
-            ),
-        ):
-            c_cnlp = run_gams(c_src)
-            r_cnlp = c_cnlp.solves[0].result
-            if r_cnlp.model_status == ModelStatus.LOCALLY_OPTIMAL:
-                self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
-            else:
-                self.assertEqual(r_cnlp.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+        # Astra #2: constrained NLP flat-tail with closer equation caps (1e12, 1.4e10, 1.1e10)
+        for cap_val in (1e12, 1.4e10, 1.1e10):
+            for c_src, c_target in (
+                (
+                    f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+                    f"f.. z =e= 1e14 + log(x); c.. x =l= {cap_val}; "
+                    f"Model m /all/; Solve m using NLP maximizing z;",
+                    1e14 + math.log(cap_val),
+                ),
+                (
+                    f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+                    f"f.. z =e= 1e16*(power(x, 1e-16) - 1); c.. x =l= {cap_val}; "
+                    f"Model m /all/; Solve m using NLP maximizing z;",
+                    math.log(cap_val),
+                ),
+            ):
+                c_cnlp = run_gams(c_src)
+                r_cnlp = c_cnlp.solves[0].result
+                if r_cnlp.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                    self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
+                else:
+                    self.assertEqual(r_cnlp.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 
 
 if __name__ == "__main__":
