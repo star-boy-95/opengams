@@ -1609,9 +1609,7 @@ class GAMSRuntime:
             elif self._session is None:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
             session = self._session
-            for key, value in session.run(block.body, self._env, args=block.args).items():
-                self._env.pop(key, None)
-                self._env[key] = value
+            changed = session.run(block.body, self._env, args=block.args)
             staged = [(item.target, *write) for item in block.outputs for write in session.writes(item.target)]
 
             def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
@@ -1619,6 +1617,9 @@ class GAMSRuntime:
                 return symbol, check == "checked", merge != "merge"
 
             self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
+            for key, value in changed.items():
+                self._env.pop(key, None)
+                self._env[key] = value
             if not block.pause:
                 self._session = None
 

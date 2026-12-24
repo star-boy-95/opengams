@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Merged variable and equation records** (`opengams/gdx/context.py`): a record merged from embedded Python or a compile-time load replaces the old one as a whole. A level of 0 or an infinite bound used to leave the old number in place.
+- **Equation data in OGDX JSON and CSV files** (`opengams/gdx/ogdx.py`): levels and marginals that were assigned as one constant to 100,000 records or more are written. They were left out.
 - A number times `EPS`, and `EPS` divided by a number, is `EPS`, as GAMS 55.2 computes it; it was 0. So are `abs`, `sqr`, `sqrt`, `sign`, `trunc`, `floor`, `ceil`, `mod`, `max` and `min` of `EPS`. In `SAMest.gms`, SAM cells with a split share of zero got a share of one instead.
 - Macros replace their parameters in quoted text and drop every `&` there. `"&total&"` became `"total-i&"`, a label that does not exist elsewhere.
 - Put files have no blanks at the end of a line, unless `.pc` is 7.

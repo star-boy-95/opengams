@@ -1464,9 +1464,7 @@ class Preprocessor:
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
                                      default_merge="replace" if self.modes.get("multi") == "r" else None)
-            for key, value in session.run(action.body, self.env, args=args.strip()).items():
-                self.env.pop(key, None)  # keeps the order in which variables were set
-                self.env[key] = value
+            changed = session.run(action.body, self.env, args=args.strip())
             staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
 
             def stored(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
@@ -1474,6 +1472,9 @@ class Preprocessor:
                 return (symbol, *modes(merge, check))
 
             self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], stored, "$offEmbeddedCode")
+            for key, value in changed.items():
+                self.env.pop(key, None)  # keeps the order in which variables were set
+                self.env[key] = value
         action.done = True
 
     def _require_outputs(self, items: list[LoadItem], written: list[str]) -> None:

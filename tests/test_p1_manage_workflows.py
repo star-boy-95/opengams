@@ -22,11 +22,13 @@ from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGA
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.connect import parse_yaml, run_block
 from opengams.gdx.model import EPS, GdxSymbol, is_eps
+from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv
 from opengams.ir import ModelStatus, row_violations
+from opengams.lang import evaluator
 from opengams.lang.external import _gams_command, start_command
 from opengams.lang.lhs import parse_input, run_lhs, sample
 from opengams.lang.parser import parse_gams
-from opengams.lang.preprocessor import preprocess_gams
+from opengams.lang.preprocessor import Preprocessor, preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.studio.server import handle_run_request
 
@@ -941,6 +943,53 @@ endEmbeddedCode sum1 last again
             with self.subTest(code=code):
                 x = self.gams("Set i / a, b /; Positive Variable x(i);\n" + code.format("replace", "merge")).vars["x"]
                 self.assertEqual((x.level, x.marginal, x.lower, x.upper), ({}, {}, {}, {}))
+
+    def test_merge_into_data_kept_as_one_default(self):
+        # a constant assigned to 100,000 tuples or more is stored once, as the default of all of them
+        head = ("Set i / i1*i1000 /, j / j1*j100 /; Positive Variable x(i,j), y(i,j); Equation e(i,j), f(i,j);\n"
+                "e(i,j).. x(i,j) =g= 0; f(i,j).. x(i,j) =g= 0;\nx.up(i,j) = 7;\n"
+                "{0}.l(i,j) = 5; {0}.m(i,j) = 6; {0}.scale(i,j) = 8;\n{1}.m('i1','j1') = 2;\n")
+        python = ("embeddedCode Python:\ngams.set('{0}', [('i1', 'j1', 0., 2., 0., float('inf'), 1.)], mergeType='merge')\n"
+                  "endEmbeddedCode {0}\n")
+        connect = ("embeddedCode Connect:\n- GAMSReader: {{symbols: [{{name: {1}}}]}}\n"
+                   "- GAMSWriter: {{symbols: [{{name: {1}, newName: {0}, mergeType: merge}}]}}\nendEmbeddedCode {0}\n")
+        for name, other in (("x", "y"), ("e", "f")):
+            for block in (python, connect):
+                with self.subTest(name=name, block=block):
+                    ctx = self.gams((head + block + "Parameter r(*);\nr('l') = {0}.l('i1','j1'); r('m') = {0}.m('i1','j1');\n"
+                                     "r('scale') = {0}.scale('i1','j1'); r('other') = {0}.l('i1','j2');\n").format(name, other))
+                    symbol = ctx.vars.get(name) or ctx.eqs[name]
+                    self.assertTrue(symbol.level.blanket and symbol.marginal.blanket and symbol.scale.blanket)
+                    self.assertEqual(self.values(ctx, "r"), {("m",): 2.0, ("scale",): 1.0, ("other",): 5.0})
+                    self.assertEqual((symbol.lower[("i1", "j1")], symbol.upper[("i1", "j1")]), (0.0, math.inf))
+
+    def test_equation_data_kept_as_one_default_is_exported(self):
+        with mock.patch.object(evaluator, "BLANKET_SIZE", 1):
+            for export in (lambda ctx: [r["level"] for r in context_to_ogdx_dict(ctx)["equations"]["e"]["records"]],
+                           lambda ctx: [float(line.split(",")[1]) for line in export_symbol_csv(ctx, "e").split()[1:]]):
+                ctx = self.gams("Set i / a, b /; Variable x(i); Equation e(i); e(i).. x(i) =g= 0;\ne.l(i) = 9;\n")
+                self.assertTrue(ctx.eqs["e"].level.blanket)
+                self.assertEqual(export(ctx), [9.0, 9.0])
+
+    def test_environment_changes_only_if_the_block_succeeds(self):
+        for output, message in (("gams.set('v', [('b', 1.0)], domCheck='checked')", "Domain violation"), ("pass", "never stored it"),
+                                ("gams.set('v', [('a', 1.0)])", None)):
+            code = f"import os\nos.environ['OG_PROBE'] = 'changed'\nos.environ.pop('OG_OLD')\n{output}\n"
+            head = "Set i / a, b /, one(i) / a /; Parameter v(one);\n"
+            before, after = {"OG_PROBE": "before", "OG_OLD": "x"}, {"OG_PROBE": "changed", "OG_OLD": None}
+            pre = Preprocessor(str(self.dir), allow_exec=True, env=before)
+            runtime = GAMSRuntime(base_dir=str(self.dir), allow_exec=True)
+            set_env = "$setEnv OG_PROBE before\n$setEnv OG_OLD x\n"
+            for run, env in ((lambda: pre.run(f"{head}$onEmbeddedCode Python:\n{code}$offEmbeddedCode v\n"), lambda: pre.env),
+                             (lambda: runtime.run_source(f"{set_env}{head}embeddedCode Python:\n{code}endEmbeddedCode v\n"),
+                              lambda: runtime._env)):
+                with self.subTest(output=output):
+                    if message:
+                        with self.assertRaisesRegex(OpenGAMSError, message):
+                            run()
+                    else:
+                        run()
+                    self.assertEqual({name: env().get(name) for name in before}, before if message else after)
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(
