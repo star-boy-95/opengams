@@ -930,7 +930,9 @@ class CertificationTests(Case):
                      f"10*(sqr(x) + 1 + 1e16 - 1e16)*{gone}", f"10*signpower({self.LOST}, 2)*{gone}", f"10*sum(i, p(i))*{gone}",
                      f"1e-20*{self.LOST}*1e21*{gone}", f"(1000 + 1e-14 - 1000)*(1e15*{gone})", f"10*round({self.LOST})*{gone}"):
             for kind in ("nlp", "qcp"):
-                self.refused(f"{head}e.. sqr(x) =g= 2 - {lost}; Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, UNDECIDED)
+                # IPOPT may also stop at x = 0, where sqr(x) is stationary, and says that this is no solution
+                self.refused(f"{head}e.. sqr(x) =g= 2 - {lost}; Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS,
+                             (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
 
     def test_lost_coefficients_in_nonlinear_rows(self):
         for factor in (f"1e-13*{self.LOST}*y", "1e-13*(y*1e16 + y - y*1e16)", "1e-17*(y*1e16 + y - y*1e16)"):
