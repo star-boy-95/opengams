@@ -18,6 +18,7 @@ from opengams.gdx.exchange import (
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
+    NO_OBJECTIVE_TYPES,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -28,11 +29,12 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    match_pairs,
     row_violations,
     validate_problem,
 )
 from opengams.lang import ast_nodes as ast
-from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
+from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_neg, sym_sub
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
     LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
@@ -169,12 +171,21 @@ def _drop_unused(
     return place.get(objective, -1), kept
 
 
+@dataclass(frozen=True)
+class Match:
+    """The variables an equation is matched with in an MCP, and whether it is flipped (`-eq.var`)."""
+
+    variables: tuple[str, ...]
+    flipped: bool = False
+
+
 @dataclass
 class ModelSymbol:
     name: str
     description: str = ""
     equations: list[str] = field(default_factory=list)
     excluded_equations: list[str] = field(default_factory=list)
+    pairs: dict[str, Match] = field(default_factory=dict)  # of an MCP, by equation
     options: dict[str, Any] = field(default_factory=dict)
     results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
     last_problem: Optional[OptimizationProblem] = None
@@ -1175,13 +1186,35 @@ class GAMSRuntime:
         for item in stmt.items:
             equations: dict[str, None] = {}
             excluded: dict[str, None] = {}
-            for name in item.equations:
+            pairs: dict[str, Match] = {}
+            for n, entry in enumerate(item.equations):
+                name, remove = entry.lstrip("-"), entry.startswith("-")
+                matches: Mapping[str, Match] = {}
+                if n in item.pairs:
+                    match = self._model_match(name, item.pairs[n], remove, item.line)
+                    if remove and pairs.get(name) != Match(match.variables):
+                        if name in equations or ("all" in equations and name not in excluded):
+                            raise EvaluationError(
+                                f"'-{name}.{'|'.join(match.variables)}' in model {item.name!r}: {name} is already in the "
+                                f"model, but not matched with that variable. Use '-{name}' to remove it", item.line)
+                        remove = False
+                    if not remove:
+                        matches = {name: match}
+                elif name in self.ctx.models and name not in self.ctx.eqs:
+                    matches = self.ctx.models[name].pairs
                 if name == "all":  # brings back what was removed before it
                     excluded.clear()
-                target, other = (excluded, equations) if name.startswith("-") else (equations, excluded)
-                for en in self._model_equations(name.lstrip("-")):
+                target, other = (excluded, equations) if remove else (equations, excluded)
+                for en in self._model_equations(name):
                     target[en] = None
                     other.pop(en, None)
+                    if remove:
+                        pairs.pop(en, None)
+                for en, match in matches.items():
+                    if not remove and pairs.setdefault(en, match) != match:
+                        raise EvaluationError(
+                            f"Model {item.name!r} matches equation {en!r} with {'|'.join(match.variables)!r} and "
+                            f"{'|'.join(pairs[en].variables)!r}. Use '-{en}' first to change the match", item.line)
             model = self.ctx.models.setdefault(item.name, ModelSymbol(name=item.name, equations=["all"]))
             model.description = model.description or item.description
             if not item.has_data:
@@ -1189,6 +1222,21 @@ class GAMSRuntime:
             if model.defined and self._mode("multi", item.line) != "r":
                 raise EvaluationError(f"Model {item.name!r} is already defined (use $onMultiR to replace it)", item.line)
             model.equations, model.excluded_equations, model.defined = list(equations), list(excluded), True
+            model.pairs = pairs
+
+    def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
+        """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
+        if equation not in self.ctx.eqs:
+            raise EvaluationError(f"{equation!r} is matched with a variable, but is not a declared equation", line)
+        esym = self.ctx.eqs[equation]
+        for name in variables:
+            if name not in self.ctx.vars:
+                raise EvaluationError(f"Equation {equation!r} is matched with {name!r}, which is not a variable", line)
+            vsym = self.ctx.vars[name]
+            known = all(s.domain or s.always_scalar for s in (esym, vsym))
+            if known and self.ctx.dimension(esym.domain) != self.ctx.dimension(vsym.domain):
+                raise EvaluationError(f"The dimensions of the match {equation}.{name} do not agree", line)
+        return Match(variables, flipped)
 
     def _model_equations(self, name: str) -> list[str]:
         """The equations a name in a model list stands for: itself, or those of another model."""
@@ -1685,11 +1733,12 @@ class GAMSRuntime:
         if m is None:
             raise ModelError(f"Undeclared model {model_name!r}")
 
-        is_cns = problem_type_str.lower() == "cns"
+        no_objective = problem_type_str.lower() in NO_OBJECTIVE_TYPES
+        pairs = m.pairs if problem_type_str.lower() == "mcp" else {}  # other model types ignore them
         obj_name = objective_var.lower()
-        if is_cns:
+        if no_objective:
             if obj_name:
-                raise ModelError(f"CNS model {model_name!r} cannot have an objective variable")
+                raise ModelError(f"{problem_type_str.upper()} model {model_name!r} cannot have an objective variable")
         elif obj_name not in self.ctx.vars:
             raise ModelError(f"Objective variable {objective_var!r} is not declared")
         elif self.ctx.vars[obj_name].domain:
@@ -1756,15 +1805,22 @@ class GAMSRuntime:
             vsym.columns[key] = col
             return col
 
-        # Ensure objective variable exists at column 0 (CNS has none)
-        obj_col = -1 if is_cns else add_column(self.ctx.vars[obj_name], ())
+        # Ensure objective variable exists at column 0 (CNS and MCP have none)
+        obj_col = -1 if no_objective else add_column(self.ctx.vars[obj_name], ())
 
         # Expand every equation over its index domain with endogenous-var numeric guard active
         equations_ir: list[EquationIR] = []
         self.ev.new_column = add_column
         for en in eq_names:
-            self._generate_rows(self.ctx.eqs[en], equations_ir, hold_fixed)
+            self._generate_rows(self.ctx.eqs[en], equations_ir, hold_fixed, pairs.get(en))
         obj_col, var_list = _drop_unused(var_list, equations_ir, obj_col)
+        if pairs:
+            def is_fixed(name: str, key: Key) -> bool:
+                low, up = self.ctx.vars[name].effective_bounds(key)
+                return low == up
+
+            equations_ir = match_pairs(
+                m.name, var_list, equations_ir, {en: match.variables for en, match in pairs.items()}, is_fixed)
 
         # Populate human-readable equation text (skip expensive rendering for huge nonlinear DAGs)
         var_names = [v.full_name for v in var_list]
@@ -1807,14 +1863,20 @@ class GAMSRuntime:
         validate_problem(problem)
         return problem
 
-    def _generate_rows(self, esym: EqSymbol, rows: list[EquationIR], hold_fixed: bool) -> None:
+    def _generate_rows(
+        self, esym: EqSymbol, rows: list[EquationIR], hold_fixed: bool, match: Optional[Match] = None
+    ) -> None:
         """Expand one equation over its sparse domain.
 
-        With holdfixed, rows left without variables are tested and not passed to the solver.
+        With holdfixed, rows left without variables are tested and not passed to the solver. Not so the rows
+        ``match`` pairs with a variable: their sign decides at which bound it is.
         """
         edef = esym.definition
         assert edef is not None
         sense = EqSense(edef.sense)
+        flipped = match is not None and match.flipped
+        if flipped:
+            sense = {EqSense.LE: EqSense.GE, EqSense.GE: EqSense.LE}.get(sense, sense)
 
         def compiled(scope: Scope) -> Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]:
             domain = self.ev.domain(edef.indices, conjuncts(edef.cond), scope, edef.line, strict=False)
@@ -1833,6 +1895,8 @@ class GAMSRuntime:
 
         try:
             for key, lhs, rhs in self.ev.unit(edef, "equation", {}, compiled, in_equation=True)({}):
+                if flipped:
+                    lhs, rhs = (-side if isinstance(side, float) else sym_neg(side) for side in (lhs, rhs))
                 diff = sym_sub(lhs, rhs)
                 row = EquationIR(
                     row=len(rows), symbol=esym.name, indices=key, sense=sense, description=esym.description,
@@ -1842,7 +1906,7 @@ class GAMSRuntime:
                     diff = AffineExpr(diff) if isinstance(diff, float) else diff.prune()
                     row.linear_coeffs = diff.coeffs
                     row.rhs = 0.0 if diff.const == 0.0 else -diff.const
-                    if hold_fixed and not diff.coeffs:
+                    if hold_fixed and not diff.coeffs and match is None:
                         gap = {EqSense.EQ: abs(row.rhs), EqSense.LE: -row.rhs, EqSense.GE: row.rhs}.get(sense, 0.0)
                         if gap > 1e-6 * max(1.0, abs(float(rhs)) if isinstance(rhs, float) else 1.0):
                             raise EvaluationError(
@@ -1952,7 +2016,13 @@ class GAMSRuntime:
     @staticmethod
     def _solve_results(problem: OptimizationProblem, result: SolveResult, generated: float) -> dict[str, float]:
         """Model attributes after a solve. Infeasibilities are NA when the solver returned no point."""
-        count, total, worst = 0.0, 0.0, 0.0
+        count, total, worst, redefined = 0.0, 0.0, 0.0, 0
+        if problem.problem_type == ProblemType.MCP and result.has_feasible_solution:
+            # rows that hold as complementarity, but not as the =e=, =g= or =l= they are written with
+            for eq in problem.equations:
+                if eq.pair_col >= 0:
+                    slack = result.reduced_costs[eq.pair_col]
+                    redefined += {EqSense.EQ: abs(slack), EqSense.GE: -slack, EqSense.LE: slack}.get(eq.sense, 0) > 1e-6
         if not result.has_feasible_solution:
             count = total = worst = NA
             violations = row_violations(problem, result.primal) if result.primal else None
@@ -1964,6 +2034,7 @@ class GAMSRuntime:
             "resusd": result.solve_time, "resgen": generated, "iterusd": float(result.iterations),
             "nodusd": float(result.nodes), "numvar": float(problem.num_vars), "numequ": float(problem.num_eqs),
             "numnz": float(problem.num_nonzeros), "numinfes": count, "suminfes": total, "maxinfes": worst,
+            "numredef": float(redefined),
         }
 
     # ------------------------------------------------------------------

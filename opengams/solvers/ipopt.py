@@ -1,4 +1,4 @@
-"""Optional IPOPT adapter (via cyipopt) for NLP, QCP, DNLP and CNS models."""
+"""Optional IPOPT adapter (via cyipopt) for NLP, QCP, DNLP, MCP and CNS models."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Optional
 
-from opengams.errors import EvaluationError
+from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -21,9 +21,13 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    VariableIR,
+    complementarity_failures,
     verify_primal_feasibility,
 )
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.mcp import is_solution, mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 
 # Ipopt ApplicationReturnStatus values
@@ -268,10 +272,103 @@ class _Session:
         return run, False, "kept finding better points near stationary points"
 
 
+def _gap_problem(problem: OptimizationProblem, x: list[float]) -> tuple[OptimizationProblem, list[float]]:
+    """An MCP as the minimum of sum((x - low)*above + (up - x)*below), where F = above - below with above, below >= 0.
+
+    Only a row whose variable has a lower bound has ``above``, and only one with an upper bound ``below``. The
+    solutions of the MCP are the points with objective 0. Returns the NLP and its start, with the slacks at F(x).
+    """
+    variables = [replace(v) for v in problem.variables]
+    start = list(x)
+    rows: list[EquationIR] = []
+    products: list[NLNode] = []
+
+    def slack(value: float) -> int:
+        variables.append(VariableIR(len(variables), "slack", (str(len(variables)),), lower=0.0))
+        start.append(max(value, 0.0))
+        return len(variables) - 1
+
+    for eq in problem.equations:
+        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
+        if var is not None and var.lower == var.upper:
+            continue
+        signs: dict[int, float] = {}
+        if var is not None and (var.lower > -math.inf or var.upper < math.inf):
+            try:
+                value = eq.eval_residual(x)[0]
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                value = 0.0
+            if var.lower > -math.inf:
+                above = slack(value)
+                signs[above] = -1.0
+                products.append(NLBinOp("*", NLBinOp("-", NLVar(var.col), NLConst(var.lower)), NLVar(above)))
+            if var.upper < math.inf:
+                below = slack(-value)
+                signs[below] = 1.0
+                products.append(NLBinOp("*", NLBinOp("-", NLConst(var.upper), NLVar(var.col)), NLVar(below)))
+        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1)
+        if row.nl_node is None:
+            row.linear_coeffs = {**eq.linear_coeffs, **signs}
+        for col, sign in signs.items() if row.nl_node is not None else ():
+            row.nl_node = NLBinOp("+" if sign > 0.0 else "-", row.nl_node, NLVar(col))
+        rows.append(row)
+    objective = -1
+    if products:
+        total = products[0]
+        for product in products[1:]:
+            total = NLBinOp("+", total, product)
+        objective = len(variables)
+        variables.append(VariableIR(objective, "gap", ()))
+        start.append(total.eval_and_grad(start)[0])
+        rows.append(EquationIR(
+            len(rows), "gap", (), EqSense.EQ, is_linear=False, nl_node=NLBinOp("-", NLVar(objective), total)))
+    return replace(
+        problem, problem_type=ProblemType.NLP if products else ProblemType.CNS, sense=ObjSense.MIN,
+        objective_col=objective, variables=variables, equations=rows), start
+
+
+def _reduced_problem(
+    problem: OptimizationProblem, x: list[float]
+) -> tuple[Optional[OptimizationProblem], frozenset[tuple[int, float]]]:
+    """The rows that must hold as equations if the variables at a bound at x stay there, and which these are."""
+    variables = list(problem.variables)
+    rows: list[EquationIR] = []
+    at_bound: set[tuple[int, float]] = set()
+    for eq in problem.equations:
+        if eq.pair_col >= 0:
+            var = problem.variables[eq.pair_col]
+            if var.lower == var.upper:
+                continue
+            try:
+                value, grad = eq.eval_residual(x)
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                return None, frozenset()
+            goal = x[var.col] - value / (max(map(abs, grad.values()), default=0.0) or 1.0)
+            if goal <= var.lower or goal >= var.upper:
+                bound = var.lower if goal <= var.lower else var.upper
+                at_bound.add((var.col, bound))
+                variables[var.col] = replace(var, lower=bound, upper=bound)
+                continue
+        rows.append(replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1))
+    for row in rows:  # IPOPT stops at an absolute residual, which means little in a row of tiny coefficients
+        try:
+            grad = row.eval_residual(x)[1]
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            return None, frozenset()
+        norm = max((abs(g) for col, g in grad.items() if variables[col].lower != variables[col].upper), default=0.0)
+        if 1e-12 < norm < 1.0:
+            row.linear_coeffs = {col: g / norm for col, g in row.linear_coeffs.items()}
+            row.rhs /= norm
+            if row.nl_node is not None:
+                row.nl_node = NLBinOp("*", NLConst(1.0 / norm), row.nl_node)
+    reduced = replace(problem, problem_type=ProblemType.CNS, variables=variables, equations=rows)
+    return reduced, frozenset(at_bound)
+
+
 class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
-    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
+    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.MCP, ProblemType.CNS)
     is_builtin = False
 
     def is_available(self) -> bool:
@@ -290,6 +387,8 @@ class IPOPTSolver(SolverBackend):
                     message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]",
                 )
 
+        if problem.problem_type == ProblemType.MCP:
+            return self._solve_mcp(problem, t0)
         is_cns = problem.problem_type == ProblemType.CNS
         deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         session = _Session(problem, deadline)
@@ -343,6 +442,55 @@ class IPOPTSolver(SolverBackend):
                 result.reduced_costs = (sign * (run.info["mult_x_L"] - run.info["mult_x_U"])).tolist()
         result.solve_time = time.perf_counter() - t0
         return result
+
+    def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:
+        """Minimize the complementarity gap, then solve the equations that remain with the variables at a bound fixed.
+
+        The interior point method ends close to the bounds, not on them. The second step removes that error; if
+        its solution moves a variable to a bound or away from it, it is repeated with the new choice.
+        """
+        import numpy as np
+
+        x = start_point(problem)
+        if is_solution(problem, x):
+            return mcp_result(problem, self.name, x, SolveStatus.NORMAL_COMPLETION, 0, "The start is a solution", t0)
+        deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+        iterations, points, tried = 0, [x], set()
+        first: Optional[_Run] = None
+        subproblem: Optional[OptimizationProblem] = None
+        while True:
+            model, start = (subproblem, points[-1]) if subproblem else _gap_problem(problem, x)
+            session = _Session(model, deadline)
+            session.iterations = iterations
+            run = session.solve(np.array(start))
+            iterations = session.iterations
+            first = first or run
+            point = run.x.tolist()[:problem.num_vars]
+            if not all(map(math.isfinite, point)):
+                break
+            points.append([min(max(value, v.lower), v.upper) for value, v in zip(point, problem.variables)])
+            if is_solution(problem, points[-1]) or iterations >= session.iterlim or time.perf_counter() > deadline:
+                break
+            subproblem, at_bound = _reduced_problem(problem, points[-1])
+            if subproblem is None or at_bound in tried or len(tried) == 5:
+                break
+            tried.add(at_bound)
+            if not subproblem.equations:
+                points.append([v.lower if v.lower == v.upper else value
+                               for value, v in zip(points[-1], subproblem.variables)])
+                break
+
+        def gap(point: list[float]) -> float:
+            failures = complementarity_failures(problem, point)
+            return math.inf if failures is None else sum(amount for amount, _ in failures)
+
+        raw_msg = first.info["status_msg"]
+        failure = SolveStatus.NORMAL_COMPLETION
+        if first.status not in (_SOLVED, _ACCEPTABLE, 2):
+            failure = _FAILURES.get(first.status, (SolveStatus.TERMINATED_BY_SOLVER, None))[0]
+        return mcp_result(
+            problem, self.name, min(points, key=gap), failure, iterations,
+            f"IPOPT: {raw_msg.decode() if isinstance(raw_msg, bytes) else raw_msg}", t0)
 
     @staticmethod
     def _is_proven_unbounded(problem: OptimizationProblem, deadline: float) -> bool:

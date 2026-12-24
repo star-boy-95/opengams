@@ -113,8 +113,28 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `NLP`, `QCP`, `DNLP` via built-in `auglag` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` (small/medium problems) | — |
 | `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
 | `CNS` (Constrained Nonlinear Systems) | Supported | `tests/test_m1_nonlinear.py` (solving requires `ipopt`) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
-| `MCP` (Mixed Complementarity Problems) | Not Supported | Post-MANAGE-WB Phase 1 | [#19](https://github.com/star-boy-95/opengams/issues/19) |
+| `MCP` (Mixed Complementarity Problems) via built-in `mcp` or optional `IPOPT`; see [MCP rules](#mcp-rules) | Supported | `tests/test_mcp.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `MINLP` (Mixed-Integer Nonlinear Programs) | Not Supported | Post-MANAGE-WB Phase 3 | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+
+### MCP rules
+
+With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `F = 0`, or `F > 0` and `x = lo`, or `F < 0` and `x = up`. This is the [definition of GAMS](https://www.gams.com/latest/docs/UG_ModelSolve.html): the sense of the equation (`=e=`, `=g=`, `=l=`, `=n=`) does not change `F`. It must only agree with the bounds:
+
+| Bounds of the variable | `=n=` | `=e=` | `=g=` | `=l=` |
+|---|---|---|---|---|
+| lower only | yes | yes, may be redefined | yes | error |
+| upper only | yes | yes, may be redefined | error | yes |
+| none | yes | yes | yes | yes |
+| both, or fixed | yes | yes, may be redefined | yes, may be redefined | yes, may be redefined |
+
+- A row is *redefined* if the solution satisfies the complementarity but not the equation as written; `m.numredef` counts these rows.
+- `supply.. 10 =l= price;` with a nonnegative `price` needs the flipped equation, `Model m / -supply.price /`.
+- `e.x` matches `e(k)` with `x(k)`. Several equations may share a variable (`e.x, f.x`) if no column gets two rows. A matched row whose column does not exist is an error, also if the variable appears in no equation of the model.
+- Fixing a variable obviates its row. With `m.holdfixed = 1` both leave the model.
+- What is not matched must be `=e=` rows and as many free variables. Bounded variables must be matched or fixed.
+- After the solve, `x.m` is `F` of the row of `x`, and `e.m` the level of the variable of `e`. The model status is `1 Optimal`; without a solution it is `5 Locally Infeasible` (not a proof) or, after a limit, `6 Intermediate Infeasible`.
+- In a list that already contains the match `e.x`, as in `/ m1 - e.x /`, the term `- e.x` removes the equation. The GAMS documentation describes `-e.x` only as the flipped equation, so prefer `- e`.
+- Not supported: `(e1,e2):(x1,x2)`; `mcprholdfx` prints no list.
 
 ---
 

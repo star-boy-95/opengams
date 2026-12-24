@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`MCP` models (mixed complementarity problems)**: `Solve m using MCP;` with matches in the model list: `eq.var`, `-eq.var` (the flipped equation), `eq:(var1|var2)` and `(eq1|eq2):var`. Models built from models keep their matches; `- eq + eq.var` changes one, and `- eq.var` removes an equation that the list matches with that variable. Rows, columns, bounds and senses follow the GAMS rules: `F = lhs - rhs` for every sense, the bounds of the variable decide which sign `F` may have, and an `=l=` row matched with a variable that has only a lower bound (or `=g=` and only an upper one) is an error. So are two rows for one column, a matched row without column, unmatched inequalities or bounded variables, and systems that are not square. `m.numredef` counts redefined rows.
+- **Built-in solver `mcp`** (`opengams/solvers/mcp.py`): a semismooth Newton method in pure Python with sparse elimination, for small and medium MCPs. With `cyipopt`, IPOPT solves MCPs with more than 500 rows and those the built-in solver cannot. A solution is reported as optimal only if the original, unscaled equations and bounds confirm it, with tolerances that neither tiny nor huge coefficients can loosen.
+- `option mcp = path`, `miles` or `nlpec` uses these solvers instead, with a logged warning.
+- MCP models in the Python API: `Model(c, "m", problem="MCP", matches={eq: x})`.
+
+### Fixed
+
+- The character `|` in a model list no longer stops the lexer. MANAGE-WB uses it for endogenous technical change (`e_einn:(einn | frontBGP)`).
+- Exporting a linear `CNS` model to `.lp` or `.mps` is an error. The last variable was written as its objective.
+
 ## [0.2.0] - 2026-12-24
 
 Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [roadmap](docs/ROADMAP.md)).

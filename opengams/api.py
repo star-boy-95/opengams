@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional, Sequence, Union
+from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError
 from opengams.ir import (
+    NO_OBJECTIVE_TYPES,
     EqSense,
     EquationIR,
     ObjSense,
@@ -21,6 +22,7 @@ from opengams.ir import (
     SolveResult,
     VariableIR,
     VarType,
+    match_pairs,
     validate_problem,
 )
 from opengams.lang.ad import (
@@ -625,10 +627,20 @@ class Model:
         objective: Optional[Variable] = None,
         description: str = "",
         options: Optional[dict[str, Any]] = None,
+        matches: Optional[Mapping[Equation, Union[Variable, Sequence[Variable]]]] = None,
     ) -> None:
+        """``matches`` pairs equations with variables in an MCP: {eq: x}, or {eq: (x, y)} if for each
+        instance of eq all but one of the variables are fixed. Matched equations are part of the model."""
         self.container = container
         self.name = name.lower()
         self.equations_spec = equations
+        self.matches = {
+            eq: (var,) if isinstance(var, Variable) else tuple(var) for eq, var in (matches or {}).items()
+        }
+        for eq, variables in self.matches.items():
+            for var in variables:
+                if len(var.domain) != len(eq.domain):
+                    raise ModelError(f"The dimensions of the match {eq.name}.{var.name} do not agree")
         self.problem_type = ProblemType(problem.lower())
         self.sense = ObjSense.MIN if sense.lower().startswith("min") else ObjSense.MAX
         self.objective = objective
@@ -640,11 +652,11 @@ class Model:
         container.models[self.name] = self
 
     def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
-        is_cns = self.problem_type == ProblemType.CNS
-        if self.objective is None and not is_cns:
+        no_objective = self.problem_type in NO_OBJECTIVE_TYPES
+        if self.objective is None and not no_objective:
             raise ModelError(f"Model {self.name!r} has no objective variable set")
-        if self.objective is not None and is_cns:
-            raise ModelError(f"CNS model {self.name!r} cannot have an objective variable")
+        if self.objective is not None and no_objective:
+            raise ModelError(f"{self.problem_type.value.upper()} model {self.name!r} cannot have an objective variable")
         obj_col = -1 if self.objective is None else self.container._alloc_var_col(self.objective, ())
 
         eq_objs = (
@@ -652,10 +664,11 @@ class Model:
             if self.equations_spec == "all"
             else list(self.equations_spec)  # type: ignore[arg-type]
         )
+        eq_objs += [eq for eq in self.matches if eq not in eq_objs]
 
         # Evaluate equation expressions and collect the exact set of referenced variable columns
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
-        referenced_cols: set[int] = set() if is_cns else {obj_col}
+        referenced_cols: set[int] = set() if no_objective else {obj_col}
         for eq in eq_objs:
             for key, spec in eq.instances.items():
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
@@ -670,7 +683,7 @@ class Model:
         # Build dense 0..k-1 remapping strictly scoped to variables referenced by this model
         sorted_old_cols = sorted(referenced_cols)
         col_map = {old_col: new_col for new_col, old_col in enumerate(sorted_old_cols)}
-        new_obj_col = -1 if is_cns else col_map[obj_col]
+        new_obj_col = -1 if no_objective else col_map[obj_col]
 
         model_vars: list[VariableIR] = []
         col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
@@ -735,6 +748,14 @@ class Model:
                         expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
                     )
                 )
+
+        if self.problem_type == ProblemType.MCP:
+            def is_fixed(name: str, key: tuple[str, ...]) -> bool:
+                low, up = self.container.variables[name]._effective_bounds(key)
+                return low == up
+
+            pairs = {eq.name: [var.name for var in variables] for eq, variables in self.matches.items()}
+            eq_irs = match_pairs(self.name, model_vars, eq_irs, pairs, is_fixed)
 
         var_names = [v.full_name for v in model_vars]
         for eir in eq_irs:
@@ -876,7 +897,9 @@ class Model:
             else:
                 lines.append(f"{eq.lp_name}..  {eq.expr_text} ;")
 
-        lines.append(f"\nModel {self.name} / all / ;")
+        rows = ", ".join(
+            eq.lp_name + (f".{prob.variables[eq.pair_col].lp_name}" if eq.pair_col >= 0 else "") for eq in prob.equations)
+        lines.append(f"\nModel {self.name} / {rows if self.matches else 'all'} / ;")
         goal = f" {self.sense.value} {prob.variables[prob.objective_col].lp_name}" if self.objective is not None else ""
         lines.append(f"Solve {self.name} using {self.problem_type.value.upper()}{goal} ;")
         return "\n".join(lines) + "\n"

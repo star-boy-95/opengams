@@ -32,7 +32,7 @@ MULTI_OPS = (
     "..", "**", "++", "--", "<=>", "->", "<>", "<=", ">=",
 )
 
-SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%@#")
+SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%|@#")
 OPENING = {")": "(", "]": "[", "}": "{"}
 # Runs matched at once: character-by-character scanning dominated the parse of long programs
 _BLANKS = re.compile(r"[ \t\r]+")
