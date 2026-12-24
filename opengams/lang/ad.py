@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Optional, Union
+from typing import Mapping, Optional, Union
 
 from opengams.errors import EvaluationError
 
@@ -68,11 +68,23 @@ class NLNode:
 
     def _sweep(self, x: list[float]) -> tuple[list[NLNode], dict[int, float]]:
         """All nodes below this one, children first, and their values."""
+        order: Optional[list[NLNode]] = self.__dict__.get("_order")
+        if order is None:  # graphs do not change, and solvers evaluate them thousands of times
+            order = self.__dict__["_order"] = self._post_order()
+
+        values: dict[int, float] = {}
+        for node in order:
+            val = node._forward(x, values)
+            if not math.isfinite(val):
+                raise EvaluationError(f"Non-finite value ({val}) during nonlinear evaluation")
+            values[id(node)] = val
+        return order, values
+
+    def _post_order(self) -> list[NLNode]:
         # Iterative post-order topological sort (avoids Python RecursionError on large sums)
         order: list[NLNode] = []
         visited: set[int] = set()
         stack: list[tuple[NLNode, bool]] = [(self, False)]
-
         while stack:
             node, expanded = stack.pop()
             nid = id(node)
@@ -86,14 +98,7 @@ class NLNode:
             for child in reversed(node.children()):
                 if id(child) not in visited:
                     stack.append((child, False))
-
-        values: dict[int, float] = {}
-        for node in order:
-            val = node._forward(x, values)
-            if not math.isfinite(val):
-                raise EvaluationError(f"Non-finite value ({val}) during nonlinear evaluation")
-            values[id(node)] = val
-        return order, values
+        return order
 
     def eval_and_grad(self, x: list[float]) -> tuple[float, dict[int, float]]:
         """Evaluate value and exact sparse gradient via iterative reverse-mode AD."""
@@ -564,6 +569,43 @@ class NLFunction(NLNode):
 
     def children(self) -> tuple[NLNode, ...]:
         return self.args
+
+
+def remap_columns(root: NLNode, col_map: Mapping[int, int], replaced: Mapping[int, NLNode] = {}) -> NLNode:
+    """Iteratively clone an NLNode DAG with variable columns remapped via col_map, or ``replaced`` by other nodes."""
+    order: list[NLNode] = []
+    visited: set[int] = set()
+    stack: list[tuple[NLNode, bool]] = [(root, False)]
+    while stack:
+        node, expanded = stack.pop()
+        nid = id(node)
+        if expanded:
+            order.append(node)
+            continue
+        if nid in visited:
+            continue
+        visited.add(nid)
+        stack.append((node, True))
+        for child in reversed(node.children()):
+            if id(child) not in visited:
+                stack.append((child, False))
+
+    cloned: dict[int, NLNode] = {}
+    for node in order:
+        nid = id(node)
+        if isinstance(node, NLConst):
+            cloned[nid] = NLConst(node.value)
+        elif isinstance(node, NLVar):
+            cloned[nid] = replaced.get(node.col) or NLVar(col_map[node.col])
+        elif isinstance(node, NLUnaryOp):
+            cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
+        elif isinstance(node, NLSmoothMin):
+            cloned[nid] = NLSmoothMin(node.op, cloned[id(node.left)], cloned[id(node.right)], node.mu)
+        elif isinstance(node, NLBinOp):
+            cloned[nid] = NLBinOp(node.op, cloned[id(node.left)], cloned[id(node.right)])
+        else:
+            raise EvaluationError(f"Unsupported NLNode type during variable remapping: {type(node).__name__}")
+    return cloned[id(root)]
 
 
 # ---------------------------------------------------------------------------

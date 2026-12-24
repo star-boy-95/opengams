@@ -30,14 +30,12 @@ from opengams.lang.ad import (
     AffineExpr,
     NLAbsent,
     NLBinOp,
-    NLConst,
     NLNode,
-    NLSmoothMin,
     NLUnaryOp,
-    NLVar,
     SymExpr,
     _to_nl,
     format_affine_equation,
+    remap_columns,
     sym_add,
     sym_const,
     sym_div,
@@ -253,43 +251,6 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
                     f"Index {display_key!r} is not a member of domain set {d.name!r} "
                     f"for symbol {symbol_name!r}"
                 )
-
-
-def _remap_nl_node(root: NLNode, col_map: dict[int, int], absent: Mapping[int, NLAbsent] = {}) -> NLNode:
-    """Iteratively clone an NLNode DAG with variable columns remapped via col_map, or replaced by ``absent``."""
-    order: list[NLNode] = []
-    visited: set[int] = set()
-    stack: list[tuple[NLNode, bool]] = [(root, False)]
-    while stack:
-        node, expanded = stack.pop()
-        nid = id(node)
-        if expanded:
-            order.append(node)
-            continue
-        if nid in visited:
-            continue
-        visited.add(nid)
-        stack.append((node, True))
-        for child in reversed(node.children()):
-            if id(child) not in visited:
-                stack.append((child, False))
-
-    cloned: dict[int, NLNode] = {}
-    for node in order:
-        nid = id(node)
-        if isinstance(node, NLConst):
-            cloned[nid] = NLConst(node.value)
-        elif isinstance(node, NLVar):
-            cloned[nid] = absent.get(node.col) or NLVar(col_map[node.col])
-        elif isinstance(node, NLUnaryOp):
-            cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
-        elif isinstance(node, NLSmoothMin):
-            cloned[nid] = NLSmoothMin(node.op, cloned[id(node.left)], cloned[id(node.right)], node.mu)
-        elif isinstance(node, NLBinOp):
-            cloned[nid] = NLBinOp(node.op, cloned[id(node.left)], cloned[id(node.right)])
-        else:
-            raise ModelError(f"Unsupported NLNode type during variable remapping: {type(node).__name__}")
-    return cloned[id(root)]
 
 
 class Container:
@@ -726,7 +687,7 @@ class Model:
             absent[col] = NLAbsent(-1 - col, *self.container.variables[var.symbol]._effective_bounds(var.indices))
 
         def original(spec: ConstraintSpec) -> NLNode:
-            return _remap_nl_node(NLBinOp("-", spec.lhs.exact, spec.rhs.exact), col_map, absent)
+            return remap_columns(NLBinOp("-", spec.lhs.exact, spec.rhs.exact), col_map, absent)
 
         eq_irs: list[EquationIR] = []
         for eq, key, spec, diff in raw_eqs:
@@ -749,7 +710,7 @@ class Model:
                 )
             else:
                 assert isinstance(diff, NLNode)
-                remapped_node = _remap_nl_node(diff, col_map)
+                remapped_node = remap_columns(diff, col_map)
                 rhs_const = 0.0
                 if isinstance(spec.rhs.inner, AffineExpr) and spec.rhs.inner.is_constant():
                     rhs_const = 0.0 if spec.rhs.inner.const == 0.0 else float(spec.rhs.inner.const)

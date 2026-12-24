@@ -9,6 +9,7 @@ from typing import Optional
 
 from opengams.errors import SolverError
 from opengams.ir import (
+    DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
     ModelStatus,
     OptimizationProblem,
@@ -21,19 +22,24 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
+from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 from opengams.solvers.simplex import SimplexLPSolver
 
 logger = logging.getLogger(__name__)
 
-NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
+NONLINEAR_TYPES = (
+    ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS, ProblemType.RMINLP, ProblemType.RMIQCP)
 
 # What solvers for linear models also take: QCP is solved by the default for nonlinear models
 LINEAR_TYPES = (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP, ProblemType.QCP)
+
+MINLP_TYPES = (ProblemType.MINLP, ProblemType.MIQCP, ProblemType.RMINLP, ProblemType.RMIQCP)
 
 # Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
 IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
@@ -41,6 +47,10 @@ IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt
 # Commercial and other solvers for linear and quadratic models; the automatic choice stands in for them, with a notice
 OTHER_LP_SOLVERS = {"cplex", "cplexd", "gurobi", "xpress", "mosek", "copt", "cbc", "soplex", "scip", "osicplex", "osigurobi",
                     "osixpress", "osimosek", "osl", "xa", "bdmlp", "bdmlpd", "cplexmip"}
+
+# The same for solvers of MINLP and MIQCP models and their relaxations
+OTHER_MINLP_SOLVERS = {"bonmin", "bonminh", "couenne", "dicopt", "sbb", "baron", "scip", "shot", "knitro", "antigone",
+                       "alphaecp", "lindo", "lindoglobal", "octeract", "xpress", "cplex", "gurobi", "mosek", "copt"}
 
 # The same for MCP solvers, which the automatic choice for MCP models replaces
 PROPRIETARY_MCP_SOLVERS = {"path", "pathc", "pathnlp", "miles", "nlpec"}
@@ -62,11 +72,13 @@ class SolverRegistry:
         self.register(SimplexLPSolver())
         self.register(BranchAndBoundMIPSolver())
         self.register(AugmentedLagrangianNLPSolver())
+        self.register(BranchAndBoundMINLPSolver())
         self.register(HiGHSSolver())
         self.register(SciPySolver())
         self.register(GLPKCliSolver())
         self.register(IPOPTSolver())
         self.register(SemismoothMCPSolver())
+        self.register(BonminSolver())
 
     def register(self, backend: SolverBackend) -> None:
         self._solvers[backend.name.lower()] = backend
@@ -98,7 +110,7 @@ class SolverRegistry:
         name = name.lower()
         types = set(self._solvers[name].supported_types) if name in self._solvers else set()
         for names, group in ((OTHER_LP_SOLVERS, LINEAR_TYPES), (IPOPT_STANDS_IN_FOR, NONLINEAR_TYPES),
-                             (PROPRIETARY_MCP_SOLVERS, (ProblemType.MCP,))):
+                             (PROPRIETARY_MCP_SOLVERS, (ProblemType.MCP,)), (OTHER_MINLP_SOLVERS, MINLP_TYPES)):
             types |= set(group) if name in names else set()
         return not types or problem_type in types
 
@@ -155,7 +167,9 @@ class SolverRegistry:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
-        elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP):
+        elif ptype in (ProblemType.MINLP, ProblemType.MIQCP):
+            return self._solvers["minlp"]
+        elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP):
             # auglag's dense pure-Python iterations are impractical beyond a few hundred rows or columns
             is_large = problem.num_vars > 500 or problem.num_eqs > 500
             for pref in ("ipopt", "auglag") if is_large else ("auglag",):
@@ -226,6 +240,18 @@ class SolverRegistry:
         return result
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
+        requested = self._solvers.get((solver_name or "").lower())
+        if (
+            solver_name
+            and problem.problem_type in MINLP_TYPES
+            and solver_name.lower() in OTHER_MINLP_SOLVERS
+            and not (requested and requested.is_available() and requested.supports(problem.problem_type))
+        ):
+            result = self._solve(problem, None)
+            notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
+            logger.warning("%s", notice)
+            result.message = f"{notice}; {result.message}"
+            return result
         if (
             solver_name
             and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()
@@ -264,6 +290,8 @@ class SolverRegistry:
         is_auto = not solver_name or solver_name.lower() == "auto"
         if is_auto and problem.problem_type == ProblemType.MCP:
             return self._solve_mcp(problem)
+        if is_auto and problem.problem_type in (ProblemType.MINLP, ProblemType.MIQCP) and problem.is_linear:
+            return self._solve(replace(problem, problem_type=ProblemType.MIP), None)
         if not is_auto:
             backend = self.get(solver_name)  # type: ignore[arg-type]
             if not backend.supports(problem.problem_type):
@@ -301,7 +329,7 @@ class SolverRegistry:
                 problem,
                 result.primal,
                 feas_tol=1e-5,
-                check_integrality=(problem.problem_type == ProblemType.MIP),
+                check_integrality=problem.problem_type in DISCRETE_TYPES,
             )
             if not is_feas:
                 # In auto mode, fall back to built-in exact solver if an external backend violates feasibility

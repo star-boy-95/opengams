@@ -10,6 +10,7 @@ from fractions import Fraction
 from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
+from opengams.lang.ad import NLBinOp, NLConst, NLVar, remap_columns
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
@@ -44,6 +45,9 @@ class ProblemType(str, Enum):
     QCP = "qcp"
     DNLP = "dnlp"
     MINLP = "minlp"
+    MIQCP = "miqcp"
+    RMINLP = "rminlp"
+    RMIQCP = "rmiqcp"
     MCP = "mcp"
     CNS = "cns"
 
@@ -55,9 +59,16 @@ SUPPORTED_PROBLEM_TYPES = {
     ProblemType.NLP,
     ProblemType.QCP,
     ProblemType.DNLP,
+    ProblemType.MINLP,
+    ProblemType.MIQCP,
+    ProblemType.RMINLP,
+    ProblemType.RMIQCP,
     ProblemType.MCP,
     ProblemType.CNS,
 }
+
+# In these, binary and integer variables must be integral
+DISCRETE_TYPES = (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
 
 # Square systems: "Solve m using MCP;" names no objective
 NO_OBJECTIVE_TYPES = (ProblemType.CNS, ProblemType.MCP)
@@ -269,7 +280,7 @@ def validate_problem(problem: OptimizationProblem) -> None:
     if ptype not in SUPPORTED_PROBLEM_TYPES:
         raise ModelError(
             f"Model type {ptype.value.upper()} is not supported by OpenGAMS "
-            f"(supported: LP, MIP, RMIP, NLP, QCP, DNLP, MCP, CNS)."
+            f"(supported: {', '.join(t.value.upper() for t in ProblemType if t in SUPPORTED_PROBLEM_TYPES)})."
         )
 
     if ptype in NO_OBJECTIVE_TYPES and problem.objective_col != -1:
@@ -306,7 +317,7 @@ def validate_problem(problem: OptimizationProblem) -> None:
                 v.full_name for v in problem.variables
                 if v.var_type in (VarType.BINARY, VarType.INTEGER)
             ]
-            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP/MCP/CNS (MINLP is unsupported)"
+            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP/MCP/CNS; use MINLP or MIQCP, or RMINLP or RMIQCP to relax them"
             raise ModelError(
                 f"Model {problem.model_name!r} solved as {ptype.value.upper()} contains discrete variable(s): "
                 + ", ".join(disc_names[:5])
@@ -571,6 +582,45 @@ def _float_slack(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) 
     return min(slack, norm * max(STRICT_TOLERANCE, 1e-9 * max(abs(x[col]) for col in grad))) if 0.0 < norm < 1.0 else slack
 
 
+def without_large_offsets(
+    problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]
+) -> SolveResult:
+    """Solve with the large fixed variables of linear rows counted from their value, and undo that in the result.
+
+    With y fixed at 1e16, y - x - 1e16 is 0 in floats for any x up to 1, so a solver may stop anywhere. The constant
+    that is left, as the equation is written, is exact. Coefficients stay, and with them all marginals.
+    """
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
+    linear = [eq for eq in problem.equations if eq.nl_node is None and eq.nl_eval is None]
+    large = {col: fixed[col] for eq in linear for col, c in eq.linear_coeffs.items()
+             if col in fixed and 1e-13 * abs(c * fixed[col]) > STRICT_TOLERANCE and col != problem.objective_col}
+    if not large or any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
+        return solve(problem)
+    written = {col: NLBinOp("+", NLVar(col), NLConst(value)) for col, value in large.items()}
+    rows: list[EquationIR] = []
+    for eq in problem.equations:
+        if eq.nl_node is not None:
+            used = eq.nl_node.referenced_vars()
+            if used & large.keys():
+                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
+                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
+        elif eq.linear_coeffs.keys() & large.keys():
+            known = exact_row(eq, fixed) if eq.exact is not None else None
+            constant = middle(known[0]) if known is not None else None
+            terms = {col: Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed}
+            rest = Fraction(eq.rhs) - sum(terms.values()) if constant is None else -Fraction(constant)
+            eq = replace(eq, rhs=float(rest + sum(term for col, term in terms.items() if col not in large)), exact=None)
+        rows.append(eq)
+    result = solve(replace(problem, equations=rows, variables=[
+        replace(v, lower=0.0, upper=0.0, initial=0.0) if v.col in large else v for v in problem.variables]))
+    if result.primal:
+        result.primal = [large.get(col, value) for col, value in enumerate(result.primal)]
+        for eq in linear:
+            if result.equation_levels and eq.linear_coeffs.keys() & large.keys():
+                result.equation_levels[eq.row] = math.fsum(c * result.primal[col] for col, c in eq.linear_coeffs.items())
+    return result
+
+
 def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
     """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
     for v in problem.variables:
@@ -771,6 +821,14 @@ def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e
     return [amount for amount in amounts if amount > tol]
 
 
+def _largest_term(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) -> float:
+    """The largest number that floats meet when they evaluate the row; its last digits are lost."""
+    terms = [abs(eq.rhs), *(abs(g * x[col]) for col, g in grad.items())]
+    if eq.nl_node is not None:
+        terms += map(abs, eq.nl_node._sweep(x)[1].values())  # type: ignore[arg-type]
+    return max(terms)
+
+
 def verify_primal_feasibility(
     problem: OptimizationProblem,
     x: list[float],
@@ -778,7 +836,11 @@ def verify_primal_feasibility(
     int_tol: float = 1e-6,
     check_integrality: bool = True,
 ) -> tuple[bool, float, str]:
-    """Independently verify bounds, equation residuals, finiteness, and integrality for primal vector x."""
+    """Independently verify bounds, equation residuals, finiteness, and integrality for primal vector x.
+
+    Large rows may be off by 1e-9 of their size, but only as far as variables that can still move would make up for
+    it. A constant or fixed variable of 1e16 excuses nothing, and there the equation as written is evaluated exactly.
+    """
     if len(x) != problem.num_vars:
         return False, float("inf"), f"Primal vector length {len(x)} != {problem.num_vars}"
     if problem.problem_type in NO_OBJECTIVE_TYPES:
@@ -789,6 +851,7 @@ def verify_primal_feasibility(
 
     max_viol = 0.0
     worst_msg = ""
+    discrete = problem.problem_type in DISCRETE_TYPES
 
     for v in problem.variables:
         val = x[v.col]
@@ -808,7 +871,7 @@ def verify_primal_feasibility(
                 if viol > max_viol:
                     max_viol = viol
                     worst_msg = f"Upper bound violated on {v.full_name}: {val} > {v.upper}"
-        if check_integrality and problem.problem_type == ProblemType.MIP and v.var_type in (VarType.BINARY, VarType.INTEGER):
+        if check_integrality and discrete and v.var_type in (VarType.BINARY, VarType.INTEGER):
             frac = abs(val - round(val))
             if frac > int_tol:
                 if frac > max_viol:
@@ -820,17 +883,31 @@ def verify_primal_feasibility(
                     max_viol = viol
                     worst_msg = f"Binary domain violated on {v.full_name}: {val}"
 
+    # Beyond a large bound, 1e-9 of it may be a lot, so the rows have to hold on the bound instead
+    x = [min(max(val, v.lower), v.upper) if max(v.lower - val, val - v.upper) > feas_tol else val
+         for v, val in zip(problem.variables, x)]
+
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
             if not is_defined(eq, x):
                 return False, float("inf"), f"Equation {eq.full_name} is undefined at the point"
             continue
         try:
-            res, grad = eq.eval_residual(x)
+            try:
+                res, grad = eq.eval_residual(x)
+            except OpenGAMSError:  # such as sqrt(0), which has a value but no derivative
+                if eq.nl_node is None:
+                    raise
+                res, grad = eq.nl_node.value_at(x), {}
         except Exception as exc:
             return False, float("inf"), f"Evaluation error in {eq.full_name}: {exc}"
         if not math.isfinite(res):
             return False, float("inf"), f"Non-finite residual in {eq.full_name}: {res}"
+        if 1e-13 * _largest_term(eq, grad, x) > feas_tol:
+            low, high = residual_interval(eq, x)
+            if not (math.isfinite(low) and math.isfinite(high)):
+                return False, float("inf"), f"{eq.full_name} is too uncertain to check it: its terms are too large"
+            res = low if eq.sense == EqSense.GE or eq.sense == EqSense.EQ and -low > high else high
 
         if eq.sense == EqSense.EQ:
             viol = abs(res)
@@ -856,9 +933,15 @@ def verify_primal_feasibility(
             row_max_ax = 0.0
             row_max_x = 1.0
 
-        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_max_ax))
+        excused = 0.0
+        for col, g in (eq.linear_coeffs if eq.is_linear and eq.linear_coeffs else grad).items():
+            v = problem.variables[col]
+            if not (discrete and v.var_type in (VarType.BINARY, VarType.INTEGER)):
+                room = x[col] - v.lower if (g > 0.0) == (res > 0.0) else v.upper - x[col]
+                excused += abs(g) * max(0.0, min(room, 1e-9 * abs(x[col])))
+        abs_tol = max(feas_tol, min(excused, 1e-9 * max(abs(eq.rhs), row_max_ax)))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
-        norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
+        norm_tol = max(feas_tol, min(excused / (row_norm or 1.0), 1e-9 * max(1.0, row_max_x)))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
         if viol > STRICT_TOLERANCE and _is_constant(eq, problem.variables):
             # No solver can repair such a row, so a tolerance relative to its terms would only hide that it is wrong

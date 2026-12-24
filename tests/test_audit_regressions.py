@@ -307,12 +307,12 @@ class TestSimplexAndModelValidationFixes(unittest.TestCase):
         self.assertAlmostEqual(ctx2.solves[0].result.objective_value, 100.0, places=4)
 
     def test_c4_c7_c9_model_class_and_nan_validation(self) -> None:
-        # MINLP rejected
+        # Discrete variable in NLP rejected
         with self.assertRaises(ModelError):
             run_gams("""
             Binary Variable x; Variable z; Equation f;
             f.. z =e= sqr(x - 0.5);
-            Model m /all/; Solve m using MINLP minimizing z;
+            Model m /all/; Solve m using NLP minimizing z;
             """)
         # Discrete variable in LP rejected
         with self.assertRaises(ModelError):

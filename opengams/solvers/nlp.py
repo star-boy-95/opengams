@@ -23,6 +23,7 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     verify_primal_feasibility,
+    without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
@@ -31,10 +32,13 @@ from opengams.solvers.base import SolverBackend
 class AugmentedLagrangianNLPSolver(SolverBackend):
     name = "auglag"
     description = "Built-in pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP/QCP solver"
-    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP)
+    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP)
     is_builtin = True
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        return without_large_offsets(problem, self._solve)
+
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
         n = problem.num_vars
         m = problem.num_eqs

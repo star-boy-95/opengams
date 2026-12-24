@@ -126,7 +126,7 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 | **M6. Scenarios & Speed** | Complete (`v0.2.0`) | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
 | **Post-MANAGE-WB P1** | Completed, not released | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
 | **Post-MANAGE-WB P2** | Completed, not released | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features; see the [results](CORPUS_SWEEP.md). |
-| **Post-MANAGE-WB P3** | Upcoming | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP`, `solvelink` & parallel solves, the other GAMS Connect agents, and wider option coverage. |
+| **Post-MANAGE-WB P3** | In progress | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP` (done), `solvelink` & parallel solves, the other GAMS Connect agents, and wider option coverage. |
 
 Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
 

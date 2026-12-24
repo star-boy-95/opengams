@@ -102,6 +102,7 @@ SUPPORTED_OPTIONS = {
     "cns",
     "mcp",
     "minlp",
+    "miqcp",
     "rminlp",
     "rmiqcp",
     "limrow",
@@ -1964,15 +1965,13 @@ class GAMSRuntime:
                 else:
                     eq.expr_text = "<nonlinear expression>"
 
-        # Map problem type strictly (no silent MINLP -> NLP coercion)
-        relaxed = {"rminlp": "nlp", "rmiqcp": "qcp"}.get(problem_type_str.lower())
         try:
-            ptype = ProblemType(relaxed or problem_type_str.lower())
+            ptype = ProblemType(problem_type_str.lower())
         except ValueError as exc:
             raise ModelError(f"Unsupported model type {problem_type_str!r}") from exc
 
         # The relaxed types make discrete variables continuous
-        if ptype == ProblemType.RMIP or relaxed:
+        if ptype in (ProblemType.RMIP, ProblemType.RMINLP, ProblemType.RMIQCP):
             for v in var_list:
                 if v.var_type in (VarType.BINARY, VarType.INTEGER):
                     v.var_type = VarType.POSITIVE

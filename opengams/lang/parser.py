@@ -51,8 +51,8 @@ VAR_TYPE_KEYWORDS = {
     "free", "positive", "nonnegative", "negative", "nonpositive", "binary", "integer", "sos1", "sos2", "semicont", "semiint",
 }
 AGGREGATE_FUNCS = {"sum", "prod", "smin", "smax"}
-PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "mcp", "cns", "rminlp", "rmiqcp"}
-KNOWN_PROBLEM_TYPES = {"miqcp", "mpec", "rmpec", "emp"}  # of GAMS, but not of OpenGAMS
+PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "miqcp", "mcp", "cns", "rminlp", "rmiqcp"}
+KNOWN_PROBLEM_TYPES = {"mpec", "rmpec", "emp"}  # of GAMS, but not of OpenGAMS
 
 
 # An unquoted Windows file name, set off by blanks. A POSIX folder substituted into it brings its own "/"
