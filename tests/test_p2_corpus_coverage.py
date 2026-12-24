@@ -634,7 +634,9 @@ keep('double')
 class EconomicModelTests(Case):
     def test_cge_as_cns_and_mcp(self):
         reports = {}
-        for solver, (kind, model) in itertools.product(SQUARE_SOLVERS, (("cns", "square"), ("mcp", "mcp"))):
+        # IPOPT minimizes the complementarity gap of an MCP and may end in a local minimum. It does here, and reports the
+        # model as unsolved. The automatic choice (None) asks it only where the built-in solver fails.
+        for solver, kind, model in [*((name, "cns", "square") for name in SQUARE_SOLVERS), *((name, "mcp", "mcp") for name in ("mcp", None))]:
             with self.subTest(kind, solver=solver):
                 ctx = self.solved(CGE.replace("MODEL", model).replace("TYPE", kind), solver)
                 r = reports[kind, solver] = ctx.params["report"].values
