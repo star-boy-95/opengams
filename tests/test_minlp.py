@@ -503,11 +503,12 @@ class ExtremeScaleTests(Case):
             self.assertEqual(Relaxation(*free).range(square), (0.0, math.inf))
             low, high = Relaxation([1.0], [2.0]).range(square)
             self.assertTrue(low <= Fraction(constant) ** 2 and 4 * Fraction(constant) ** 2 <= Fraction(high))
-        # 1e200*sqrt(1e-200*x) = 1e18 for x = 1e-164, but the square of 1e-182 is no float
-        root = NLBinOp("*", NLConst(1e200), NLUnaryOp("sqrt", NLBinOp("*", NLConst(1e-200), x)))
-        box = Box([0.0], [1.0])
-        tighten([Row(EquationIR(0, "e", (), EqSense.EQ), _minus(form_of(root, {}), 1e18))], box, 3, lambda: False)
-        self.assertTrue(box.low[0] <= 1e-164 <= box.high[0], (box.low, box.high))
+        # x = -100 solves 1e200*sqrt(3.4e-162/(-1e200*x)) = 1e200*sqrt(3.4e-364), but the square of the root is no float
+        root = NLUnaryOp("sqrt", NLBinOp("/", NLConst(3.4e-162), NLBinOp("*", NLConst(-1e200), x)))
+        box = Box([-math.inf], [0.0])
+        tighten([Row(EquationIR(0, "e", (), EqSense.EQ), _minus(form_of(NLBinOp("*", NLConst(1e200), root), {}), math.sqrt(3.4) * 1e18))],
+                box, 3, lambda: False)
+        self.assertTrue(box.low[0] <= -100.0 <= box.high[0], (box.low, box.high))
         low, high = Relaxation([1e200], [1e300]).range(form_of(NLUnaryOp("sqr", x), {}))
         self.assertTrue(math.isfinite(low) and high == math.inf)
 
