@@ -1604,13 +1604,41 @@ class DataBeforeAssignments(TreeCase):
                 with self.subTest(switch=switch, change=change):
                     self.assert_refused(f"Set i(*) /a/;\n{change}\n{switch}\nSet i /a,c/;")
 
-    def test_execute_load(self):
+    def test_domain_supplied_after_a_change(self):
+        for change in ("option clear=p;", "option kill=p;", "p = 0;"):
+            for switch in ("$onmulti", "$onmultir"):
+                for data in ("Parameter p(i) /x 2/;", "Table p(i,i)\n   x\nx  2\n;"):
+                    with self.subTest(change=change, switch=switch, data=data):
+                        self.assert_refused(f"Set i /x/;\nParameter p;\n{change}\n{switch}\n{data}")
+
+    def test_domain_supplied_with_data_and_no_change(self):
+        for switch in ("$onmulti", "$onmultir"):
+            with self.subTest(switch=switch):
+                ctx = run_gams(f"Set i /x/;\nParameter p;\n{switch}\nParameter p(i) /x 2/;")
+                self.assertEqual(ctx.params["p"].values, {("x",): 2.0})
+
+    def test_execute_load_marks_only_loaded_symbols(self):
         base = self.tree()
-        run_gams("Scalar A /5/;\nexecute_unload 'd.ogdx.json', A;", base_dir=base)
-        for symbols in (" A", ""):
-            with self.subTest(symbols=symbols), self.assertRaisesRegex(EvaluationError, "follows an assignment"):
-                run_gams(f"Scalar a /1/;\nexecute_load 'd.ogdx.json'{',' if symbols else ''}{symbols};\n"
-                         "$onmulti\nScalar a /2/;", base_dir=base)
+        run_gams("Set s /u/;\nScalar A /5/, other /6/;\nexecute_unload 'one.ogdx.json', A, s;\n"
+                 "execute_unload 'two.ogdx.json', A, s, other;", base_dir=base)
+        head = "Set i /x/, s /u/, r /v/;\nScalar a /1/, other /1/;\nParameter b(i) /x 1/;\nTable t(i,i)\n   x\nx  1\n;\n"
+        untouched = {
+            "other": "Scalar other /2/;",
+            "b": "Parameter b(i) /x 2/;",
+            "t": "Table t(i,i)\n   x\nx  2\n;",
+        }
+        for load in ("execute_load 'one.ogdx.json';", "execute_load 'two.ogdx.json', A, s;"):
+            for switch in ("$onmulti", "$onmultir"):
+                start = f"{head}{load}\n{switch}\n"
+                with self.subTest(load=load, switch=switch):
+                    for name, data in untouched.items():
+                        params = run_gams(start + data, base_dir=base).params
+                        self.assertEqual(list(params[name].values.values()), [2.0])
+                        self.assertEqual(params["a"].get(()), 5.0)
+                    self.assertIn(("w",), run_gams(start + "Set r /w/;", base_dir=base).sets["r"].elements)
+                    for data in ("Scalar a /2/;", "Set s /w/;"):
+                        with self.assertRaisesRegex(EvaluationError, "follows an assignment"):
+                            run_gams(start + data, base_dir=base)
 
 
 MANAGE_WB = os.environ.get("OPENGAMS_MANAGE_WB_DIR")

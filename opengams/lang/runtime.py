@@ -770,13 +770,13 @@ class GAMSRuntime:
         multi = self._mode("multi", item.line)
         if existing is None or (has_data and not multi):
             return None
+        if has_data:
+            self._check_data_order(item.name, item.line)
         domain = getattr(item, "domain", [])
         if domain and not existing.domain and not existing.values:
             return None  # "Parameter p; Parameter p(i);" supplies the domain later
         if domain and len(domain) != len(existing.domain):
             raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
-        if has_data:
-            self._check_data_order(item.name, item.line)
         if multi == "r" and has_data:
             return None
         existing.description = existing.description or item.description
@@ -977,8 +977,7 @@ class GAMSRuntime:
         if stmt.action == "unload":
             save_ogdx(self.ctx, path, symbols=stmt.symbols or None)
         else:
-            load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
-            self.ctx.assigned.update(stmt.symbols or (*self.ctx.sets, *self.ctx.params))
+            self.ctx.assigned |= load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays
