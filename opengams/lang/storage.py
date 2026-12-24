@@ -22,6 +22,17 @@ def subkey(positions: tuple[int, ...]) -> Callable[[Key], Key]:
     return itemgetter(*positions)
 
 
+def snapshot(symbol: Any) -> dict[str, Any]:
+    """The state of a symbol, for ``restore``."""
+    return {name: value.copy() if isinstance(value, (dict, list, set)) else value for name, value in vars(symbol).items()}
+
+
+def restore(symbol: Any, state: dict[str, Any]) -> None:
+    vars(symbol).update(state)
+    if hasattr(symbol, "keys"):
+        symbol.keys = Keys()  # it was updated in place
+
+
 class Bucket:
     """Keys with the same labels at some positions; listed in the order of the program's labels."""
 
@@ -279,6 +290,12 @@ class Field(dict[Key, float]):
     def __missing__(self, key: Key) -> float:
         return self.default
 
+    def copy(self) -> Field:
+        out = Field(self.base)
+        dict.update(out, self)
+        out.default, out.blanket, out.special = self.default, self.blanket, self.special
+        return out
+
     def clear(self) -> None:
         super().clear()
         self.default = self.base
@@ -327,6 +344,7 @@ class _Levels:
 
     def _make_fields(self, low: float, up: float) -> None:
         self.domain_inferred = False  # as in ParamSymbol
+        self.always_scalar = False  # assigned or defined without index, so its use cannot supply a domain
         for name, base in (("level", 0.0), ("marginal", 0.0), ("lower", low), ("upper", up), ("scale", 1.0)):
             setattr(self, name, Field(base, getattr(self, name)))
 

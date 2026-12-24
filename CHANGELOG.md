@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [roadmap](docs/ROADMAP.md)).
+
 ### Added
 
 - **Full GAMS preprocessor (`opengams/lang/preprocessor.py`)**: `$ifthen`/`$if` families with tags, scoped variables, `$eval`, `$macro`, `$batinclude`/`$libinclude`, `$onecho`, `$goto`, `$abort`/`$exit`, `$on`/`$off` switches and compile-time variables. MANAGE-WB's `gtapSamV6.gms` and `run.gms` preprocess completely.
@@ -15,7 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Binary GDX (`opengams/gdx/binary.py`)**: reads and writes GDX version 7 in pure Python, with set texts, variables, equations, domains, aliases, `EPS`, infinities, `NA` and `UNDF`. `$gdxin`, `$gdxout`, the `$load` family, `$unload`, `execute_load`, `execute_loaddc` and `execute_unload` use it, with renaming and projection (`a<b.dim1`). OGDX JSON files still work everywhere, and now store equation types. Each load statement checks domains against the sets it leaves behind, in whatever order the symbols are listed, and a failed `execute_load` changes nothing.
 - **Built-in `gdxxrw` (`opengams/gdx/excel.py`)**: `$call gdxxrw ...` and `execute 'gdxxrw ...'` run inside OpenGAMS on `openpyxl` (`pip install opengams[excel]`), for reading and writing `.xlsx`.
 - **Excel formulas without a stored result**: `gdxxrw` computes them when it reads a workbook that `openpyxl` or GAMS Connect saved, so LibreOffice or Excel is no longer needed in between. It covers arithmetic, `&`, comparisons, references across sheets, `IF`, `HLOOKUP`, `MAX`, `SUBSTITUTE`, `ADDRESS` and `COLUMN`; anything else still reads as blank with a warning.
-- **MANAGE-WB baseline test (`tests/test_m5_baseline.py`)**: `run.gms` for Ghana, 2015–2050, matches the GAMS reference run in all years. It needs private files and is skipped without them.
+- **MANAGE-WB baseline test (`tests/test_m5_baseline.py`)**: `run.gms` for Ghana, 2015–2050, started from the bridge file of the GAMS reference run, matches that run in all years: GDP within 1e-4, sector output within 1e-3. It needs private files and is skipped without them.
 - **Embedded Python (`opengams/lang/embedded.py`)** at compile and execution time with `--allow-exec`: `gams.get`, `gams.set`, `gams.db`, `gams.ws` and `gams.printLog`. Environment variables it sets reach `%sysenv.x%`. GAMS Connect raises `NotSupportedError`.
 - **Sparse execution engine (`opengams/lang/evaluator.py`, `storage.py`)**: statements and equations are compiled once into closures, and `$` conditions, set filters and zero factors are joined through hash indexes instead of walking the Cartesian product. MANAGE-WB's `gtapSamV6.gms` runs from start to finish for Ghana without GAMS, and its balancing problem has the same rows, coefficients, bounds and levels as the one GAMS generates. A loop sees changes its body makes to its `$` condition, and `0 * INF`, `0 * NA` and `0 * UNDF` are never skipped.
 - **Exact extended range arithmetic (`opengams/lang/arith.py`)** for `EPS`, `NA`, `UNDF` and infinities, following the GAMS tables, with `mapVal` and `$onUndf`.
@@ -40,10 +44,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `%name%` follows GAMS scoping: `$set` is visible in included files but no longer in the including file, and quotes around a value are removed.
 - `execute_load` leaves out records outside the declared domain, as GAMS does, and logs how many; use `execute_loaddc` to make them an error. `execute_unload` writes binary GDX unless the file name ends in `.json`.
 - `%sysenv.x%` and the names of included, GDX and Excel files match without case when there is no exact match.
+- Defining an equation or the list of a model twice is an error unless `$onMultiR` is active. The second definition replaced the first one silently.
+- A name can only be declared as one kind of symbol. `Alias (i,a); Set a / w /;` ignored the new set, and a parameter and a variable could share a name. `execute_load` without a list checks all names before it loads anything.
 - `$include` looks in the working directory before the including file's directory, and tries the `.gms` extension.
 
 ### Fixed
 
+- Redeclaring an equation (`Equation e(i);` after `e(i)..`) keeps its definition, attributes and type. It dropped the definition, so later solves left the equation out without an error. A redeclaration with another dimension or other domain sets is an error and changes nothing, and so is a definition whose labels or sets do not fit the domain, position by position in multi-dimensional sets ([#30](https://github.com/star-boy-95/opengams/issues/30)).
+- A declaration that fails changes none of its symbols. `Positive Variable x / m 9, u.l 3 /;` for a scalar `x` was an error, but left the new type and marginal behind.
+- `Model m;` after `Model m / e /;` keeps the equations and the options of the model. It silently became a model of all equations.
+- The names in a model list count in their order, so `/ m - e + e /` and `/ m - e + all /` contain `e`. It was left out, which MANAGE-WB's shock files `BalGrowth`, `redGhg` and `fixSectSpecFac` depend on.
+- `Alias` refuses to change an alias of another set. An acronym repeated in one statement no longer shifts the numbers of those after it.
+- An index list such as `p(m,mm)` over the domain `(i,m,i)` is tested. The halves of two tuples of `m` passed as one.
+- A variable or equation declared without domain cannot be used both with and without index. After `e.m = 7; e.l('u') = 2;` it held records of both kinds, and `execute_unload` failed.
 - Comparisons between two equal infinities, and `$` conditions on `NA`, gave the wrong result.
 - Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
 - An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.
@@ -112,7 +125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/star-boy-95/opengams/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/star-boy-95/opengams/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/star-boy-95/opengams/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/star-boy-95/opengams/releases/tag/v0.1.0

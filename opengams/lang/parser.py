@@ -94,7 +94,6 @@ class GAMSParser:
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
         self.files: set[str] = set()
-        self._more_aliases = False  # inside "alias (a,b), (c,d);"
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
@@ -205,8 +204,6 @@ class GAMSParser:
             self.advance()
             self.consume_optional_semicolon()
             return ast.EmbeddedCodeStmt(line=tok.line, block=self.pre.code_blocks[tok.line])
-        if self._more_aliases and tok.value == "(":
-            return self.parse_alias_decl()
         if tok.kind != "IDENT":
             raise ParseError(f"Unexpected token {tok.value!r} at start of statement", tok.line, tok.col)
 
@@ -438,25 +435,24 @@ class GAMSParser:
         return tok
 
     def parse_alias_decl(self) -> ast.AliasDecl:
-        first = self.peek()
-        if not self._more_aliases:
-            self.advance()
-        self.expect("PUNCT", "(")
-        names: list[str] = []
-        while True:
-            if self.match("OP", "*"):
-                names.append("*")
-            else:
-                names.append(self._expect_name().value.lower())
-            if not self.match("PUNCT", ","):
-                break
-        self.expect("PUNCT", ")")
-        # Each further group of the statement, with or without ",", is a declaration of its own
-        self.match("PUNCT", ",")
-        self._more_aliases = self.peek_non_nl().value == "("
-        if not self._more_aliases:
-            self.consume_optional_semicolon()
-        return ast.AliasDecl(line=first.line, names=names)
+        first = self.advance()
+        groups: list[list[str]] = []
+        while not groups or self.peek_non_nl().value == "(":
+            self.skip_newlines()
+            self.expect("PUNCT", "(")
+            names: list[str] = []
+            while True:
+                if self.match("OP", "*"):
+                    names.append("*")
+                else:
+                    names.append(self._expect_name().value.lower())
+                if not self.match("PUNCT", ","):
+                    break
+            self.expect("PUNCT", ")")
+            groups.append(names)
+            self.match("PUNCT", ",")  # optional between groups
+        self.consume_optional_semicolon()
+        return ast.AliasDecl(line=first.line, groups=groups)
 
     def parse_acronym_decl(self) -> ast.AcronymDecl:
         kw = self.advance()
@@ -784,19 +780,19 @@ class GAMSParser:
             name_tok = self._expect_name()
             desc = self._read_description_until_delim(stop_on_slash=True)
             eqs: list[str] = ["all"]
-            excluded_eqs: list[str] = []
             pairs: dict[str, str] = {}
-            if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
+            has_data = self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/"
+            if has_data:
                 raw = self._extract_slash_block()
-                eqs, excluded_eqs, pairs = _parse_model_equations(raw, name_tok.line)
+                eqs, pairs = _parse_model_equations(raw, name_tok.line)
             items.append(
                 ast.ModelDeclItem(
                     line=name_tok.line,
                     name=name_tok.value.lower(),
                     description=desc,
                     equations=eqs,
-                    excluded_equations=excluded_eqs,
                     pairs=pairs,
+                    has_data=has_data,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -805,15 +801,7 @@ class GAMSParser:
         if not items:
             raise ParseError("Empty Model declaration", kw.line, kw.col)
 
-        first = items[0]
-        return ast.ModelDecl(
-            line=kw.line,
-            name=first.name,
-            description=first.description,
-            equations=first.equations,
-            excluded_equations=first.excluded_equations,
-            items=items,
-        )
+        return ast.ModelDecl(line=kw.line, items=items)
 
     def parse_solve_stmt(self) -> ast.SolveStmt:
         kw = self.advance()
@@ -1910,14 +1898,14 @@ def _parse_var_data(
     return entries
 
 
-def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str], dict[str, str]]:
+def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, str]]:
     """Parse contents inside `/ ... /` for a Model declaration.
 
     Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), exclusions (`all - c2`,
-    `all -c2 -c3`) and the MCP pairs `eq.var`, returned as {equation: variable}.
+    `all -c2 -c3`) and the MCP pairs `eq.var`, returned as {equation: variable}. The names keep
+    their order, since a name may be removed and added again; "-" marks those to remove.
     """
     eqs: list[str] = []
-    excluded_eqs: list[str] = []
     pairs: dict[str, str] = {}
     n = len(raw)
     pos = 0
@@ -1950,20 +1938,18 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str], d
         if sign == "-":
             if ident == "all":
                 raise ParseError("Cannot exclude 'all' in Model declaration", line)
-            if ident not in excluded_eqs:
-                excluded_eqs.append(ident)
+            eqs.append(f"-{ident}")
         else:
-            if ident not in eqs:
-                eqs.append(ident)
+            eqs.append(ident)
 
-    if not eqs and not excluded_eqs:
+    if not eqs:
         eqs = ["all"]
-    elif not eqs and excluded_eqs:
+    elif all(ident.startswith("-") for ident in eqs):
         raise ParseError(
             "Model declaration excludes equations without specifying base equations (e.g. 'all - eq')",
             line,
         )
-    return eqs, excluded_eqs, pairs
+    return eqs, pairs
 
 
 _PAIR = re.compile(r"\.\s*([A-Za-z_]\w*)")

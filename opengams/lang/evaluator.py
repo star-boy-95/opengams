@@ -122,6 +122,7 @@ class KeyPart:
     index: str = ""  # the plain index that fills the position
     set: Optional[SetSymbol] = None
     literal: Optional[str] = None
+    offset: int = 0  # position within the tuple of a multi-dimensional set
 
 
 @dataclass
@@ -289,7 +290,9 @@ class Evaluator:
             raise EvaluationError(
                 f"Uncontrolled set/index {name!r} (quote literal labels like '{name}')", arg.line)
         if arg.lag_expr is None and not arg.lag:
-            plan.parts += [KeyPart(slot, name if len(bind.slots) == 1 else "", bind.set) for slot in bind.slots]
+            plan.parts += [
+                KeyPart(slot, name if len(bind.slots) == 1 else "", bind.set, offset=n) for n, slot in enumerate(bind.slots)
+            ]
             return
         if len(bind.slots) != 1:
             raise EvaluationError(f"Lag/lead not supported on multi-dimensional set {name!r}", arg.line)
@@ -363,8 +366,9 @@ class Evaluator:
             if all(p.literal is not None for p in here):
                 self._member(name, tuple([p.literal or "" for p in here]), symbol, d, line)
             elif not all(p.set is not None and (
-                    p.set is symbol or dim == 1 and self.rt._is_set_compatible_with_domain(p.set.name, symbol.name)
-            ) for p in here):
+                    p.set is symbol and p.offset == n
+                    or dim == 1 and self.rt._is_set_compatible_with_domain(p.set.name, symbol.name)
+            ) for n, p in enumerate(here)):
                 tests.append((at, at + dim, symbol, d))
             at += dim
         if not tests:
@@ -393,7 +397,7 @@ class Evaluator:
             if symbol.has_initial_data or symbol.always_scalar or symbol.values:
                 return
             symbol.is_scalar = False
-        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.level:
+        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.always_scalar or any(symbol.fields()):
             return
         symbol.domain = ["*"] * dim
         symbol.domain_inferred = True
@@ -808,6 +812,38 @@ class Evaluator:
 
         return stored
 
+    def settled(self, expr: ast.Expr) -> Optional[bool]:
+        """Truth of a condition that is the same whatever symbols and indices hold; None if they matter."""
+        if isinstance(expr, ast.BinaryOp) and expr.op in LOGICAL_OPS:
+            first, spine = unwind_left(expr, LOGICAL_OPS)
+            acc = self.settled(first)
+            for node in spine:
+                b = self.settled(node.right)
+                if node.op == "and" and False in (acc, b):
+                    acc = False
+                elif node.op == "or" and True in (acc, b) or node.op == "imp" and (acc is False or b is True):
+                    acc = True
+                elif acc is None or b is None:
+                    acc = None
+                else:
+                    acc = {"and": True, "or": False, "imp": False, "xor": acc != b, "eqv": acc == b}[node.op]
+            return acc
+        if isinstance(expr, ast.UnaryOp) and expr.op == "not":
+            value = self.settled(expr.operand)
+            return None if value is None else not value
+        if isinstance(expr, ast.DollarCond):
+            return self.settled(ast.BinaryOp(expr.line, "and", expr.cond, expr.expr))
+        for node in ast.walk(expr):
+            if isinstance(node, (ast.SymbolRef, ast.AggregateExpr)) or isinstance(node, ast.FuncCall) and not (
+                node.name in FUNCTIONS or node.name in ("sameas", "diag", "ifthen", "mapval")
+                or node.name.startswith(("rel_", "bool_"))
+            ):
+                return None
+        try:
+            return self.condition(expr, {})
+        except EvaluationError:  # an undefined operation, which the solve reports
+            return None
+
     def _logical(self, expr: ast.BinaryOp, sc: Scope) -> Test:
         """Both sides are evaluated, as in GAMS, unless the right one cannot fail."""
         first, spine = unwind_left(expr, LOGICAL_OPS)
@@ -1110,6 +1146,8 @@ class Evaluator:
         else:
             self.infer_domain(symbol, len(plan.parts))
             build = self.check(name, symbol.domain, plan, line, not symbol.domain)
+            if not plain and not symbol.domain:  # also when the value is the default, which leaves no record
+                symbol.always_scalar = True
         existing = [Atom(symbol, plan.parts)] if plain and plan.parts and not plan.lags else []
         constant = _constant(stmt.expr)
         erase = bool(existing) and constant == 0.0 and not is_eps(constant)

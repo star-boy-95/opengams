@@ -2,7 +2,8 @@
 
 > **Master Tracking Issue:** [#22](https://github.com/star-boy-95/opengams/issues/22)
 > **Live Feature Coverage Matrix:** [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md)
-> **Baseline:** `v0.1.1` (`51610a9`) / `v0.1.2` candidate (PR #4)
+> **Status:** M1–M6 are complete and ship in `v0.2.0`. Next: Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)).
+> **Starting point:** `v0.1.1` (`51610a9`)
 
 ## 1. Goal & Non-Goals
 
@@ -15,7 +16,9 @@
 
 ---
 
-## 2. Current Baseline & Diagnostic Root Causes
+## 2. Starting Point (`v0.1.1`) & Diagnostic Root Causes
+
+All of these are resolved in `v0.2.0`.
 
 | Check | OpenGAMS `v0.1.1` | Root Cause in Current Codebase | Tracking Issue |
 |---|---|---|---|
@@ -113,17 +116,19 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 
 ## 4. Milestones, Quantitative Targets & GitHub Issues
 
-| Milestone | GitHub Milestone | Tracking Issues | Quantitative Acceptance Gate |
-|---|---|---|---|
-| **M1. Solve Fixtures** | Milestone 1 | [#6](https://github.com/star-boy-95/opengams/issues/6), [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) | `qcp.gms` obj = `0.0033987966` (rel err `< 1e-5`); `cns.gms` solved with every scaled residual `< 1e-6`; each `< 60s` total. |
-| **M2. Preprocessor** | Milestone 2 | [#9](https://github.com/star-boy-95/opengams/issues/9), [#10](https://github.com/star-boy-95/opengams/issues/10), [#11](https://github.com/star-boy-95/opengams/issues/11) | `gtapSamV6.gms` & `run.gms` preprocess cleanly with accurate file/line errors; unit tests for nesting, `.tag`, `batinclude`, macro scope. |
-| **M3. Data & Embedded Python** | Milestone 3 | [#12](https://github.com/star-boy-95/opengams/issues/12), [#13](https://github.com/star-boy-95/opengams/issues/13), [#14](https://github.com/star-boy-95/opengams/issues/14) | Every bundled `dat/*.gdx` loads; write -> re-read preserves values, `EPS`, `±INF`, set text; `gdxxrw` Excel traps & `gams.*` bridge tested. |
-| **M4. Language & Data Step** | Milestone 4 | [#15](https://github.com/star-boy-95/opengams/issues/15), [#16](https://github.com/star-boy-95/opengams/issues/16) | `gtapSamV6.gms` runs for Ghana; balancing obj matches M1 (`0.0033987966`, `< 1e-5`); both Excel files written; speed benchmark completed. |
-| **M5. Baseline (2015–2050)** | Milestone 5 | [#17](https://github.com/star-boy-95/opengams/issues/17) | 2015 single-year then all 36 years solve (9,452 eqs each); `m_ghgInv` infeasibility reproduced; `rgdpmp`/`gdpmp`/`er` `< 1e-4` vs `macro.csv`; `xp` `< 1e-3` (> `1e-6`) vs `sector_output_xp.csv`. |
-| **M6. Scenarios & Speed** | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
-| **Post-MANAGE-WB P1** | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
-| **Post-MANAGE-WB P2** | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features. |
-| **Post-MANAGE-WB P3** | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP`, `solvelink` & parallel solves, GAMS Connect, and wider option coverage. |
+| Milestone | Status | GitHub Milestone | Tracking Issues | Quantitative Acceptance Gate |
+|---|---|---|---|---|
+| **M1. Solve Fixtures** | Complete (`v0.2.0`) | Milestone 1 | [#6](https://github.com/star-boy-95/opengams/issues/6), [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) | `qcp.gms` obj = `0.0033987966` (rel err `< 1e-5`); `cns.gms` solved with every scaled residual `< 1e-6`; each `< 60s` total. |
+| **M2. Preprocessor** | Complete (`v0.2.0`) | Milestone 2 | [#9](https://github.com/star-boy-95/opengams/issues/9), [#10](https://github.com/star-boy-95/opengams/issues/10), [#11](https://github.com/star-boy-95/opengams/issues/11) | `gtapSamV6.gms` & `run.gms` preprocess cleanly with accurate file/line errors; unit tests for nesting, `.tag`, `batinclude`, macro scope. |
+| **M3. Data & Embedded Python** | Complete (`v0.2.0`) | Milestone 3 | [#12](https://github.com/star-boy-95/opengams/issues/12), [#13](https://github.com/star-boy-95/opengams/issues/13), [#14](https://github.com/star-boy-95/opengams/issues/14) | Every bundled `dat/*.gdx` loads; write -> re-read preserves values, `EPS`, `±INF`, set text; `gdxxrw` Excel traps & `gams.*` bridge tested. |
+| **M4. Language & Data Step** | Complete (`v0.2.0`) | Milestone 4 | [#15](https://github.com/star-boy-95/opengams/issues/15), [#16](https://github.com/star-boy-95/opengams/issues/16) | `gtapSamV6.gms` runs for Ghana; balancing obj matches M1 (`0.0033987966`, `< 1e-5`); both Excel files written; speed benchmark completed. |
+| **M5. Baseline (2015–2050)** | Complete (`v0.2.0`) | Milestone 5 | [#17](https://github.com/star-boy-95/opengams/issues/17) | 2015 single-year then all 36 years solve (9,452 eqs each); `m_ghgInv` infeasibility reproduced; `rgdpmp`/`gdpmp`/`er` `< 1e-4` vs `macro.csv`; `xp` `< 1e-3` (> `1e-6`) vs `sector_output_xp.csv`. |
+| **M6. Scenarios & Speed** | Complete (`v0.2.0`) | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
+| **Post-MANAGE-WB P1** | Upcoming | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
+| **Post-MANAGE-WB P2** | Upcoming | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features. |
+| **Post-MANAGE-WB P3** | Upcoming | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP`, `solvelink` & parallel solves, GAMS Connect, and wider option coverage. |
+
+Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
 
 ### Reference Macro Targets (Ghana, GTAP 9 Baseline)
 

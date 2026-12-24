@@ -49,6 +49,8 @@ def store(
     data = zip(keys, records.values())
     target = {"set": ctx.sets, "par": ctx.params, "var": ctx.vars, "equ": ctx.eqs}[symbol.kind][name]
     if not target.domain and symbol.dim > (symbol.kind == "set"):  # declared without domain: the data decide
+        if isinstance(target, (VarSymbol, EqSymbol)) and (target.always_scalar or any(target.fields())):
+            raise OpenGAMSError(f"{name!r} is a scalar, but the loaded symbol has {symbol.dim} dimension(s)")
         target.domain = ["*"] * symbol.dim
         target.domain_inferred = True
     if isinstance(target, SetSymbol):
@@ -92,7 +94,7 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
         ctx.vars[name] = VarSymbol(name, domain, VarType(symbol.subtype), symbol.text)
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
-    declared = ctx.params.get(name) or ctx.vars.get(name)
+    declared = ctx.params.get(name) or ctx.vars.get(name) or ctx.eqs.get(name)
     if declared is not None and domain:
         declared.domain_inferred = True
 

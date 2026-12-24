@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.exchange import (
-    LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    KIND_NAMES, LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
@@ -43,7 +43,7 @@ from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
-from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol
+from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -179,6 +179,7 @@ class ModelSymbol:
     results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
     last_problem: Optional[OptimizationProblem] = None
     last_result: Optional[SolveResult] = None
+    defined: bool = False  # by a list; "Model m;" alone stands for all equations
 
 
 @dataclass
@@ -277,10 +278,11 @@ class LoopControl(Exception):
         self.leave = leave
 
 
-DECLARATIONS = (
-    ast.SetDecl, ast.AliasDecl, ast.ScalarDecl, ast.ParamDecl, ast.TableDecl, ast.VarDecl, ast.EqDecl, ast.EqDef,
-    ast.ModelDecl, ast.FileDecl, ast.AcronymDecl,
-)
+DECLARATIONS: dict[type[ast.Statement], str] = {
+    ast.SetDecl: "set", ast.AliasDecl: "alias", ast.ScalarDecl: "parameter", ast.ParamDecl: "parameter",
+    ast.TableDecl: "parameter", ast.VarDecl: "variable", ast.EqDecl: "equation", ast.EqDef: "equation",
+    ast.ModelDecl: "model", ast.FileDecl: "file", ast.AcronymDecl: "acronym",
+}
 
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
@@ -379,26 +381,10 @@ class GAMSRuntime:
         env maps active index variable name (e.g. 'i' or alias 'ip' or multi-dim 'arc')
         -> (canonical_set_name, element_tuple).
         """
-        if isinstance(stmt, DECLARATIONS):
+        if type(stmt) in DECLARATIONS:
             self.ev.epoch += 1
-        if isinstance(stmt, ast.SetDecl):
-            self._exec_set_decl(stmt)
-        elif isinstance(stmt, ast.AliasDecl):
-            self._exec_alias_decl(stmt)
-        elif isinstance(stmt, ast.ScalarDecl):
-            self._exec_scalar_decl(stmt)
-        elif isinstance(stmt, ast.ParamDecl):
-            self._exec_param_decl(stmt)
-        elif isinstance(stmt, ast.TableDecl):
-            self._exec_table_decl(stmt)
-        elif isinstance(stmt, ast.VarDecl):
-            self._exec_var_decl(stmt)
-        elif isinstance(stmt, ast.EqDecl):
-            self._exec_eq_decl(stmt)
-        elif isinstance(stmt, ast.EqDef):
-            self._exec_eq_def(stmt)
-        elif isinstance(stmt, ast.ModelDecl):
-            self._exec_model_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_declaration(stmt)
         elif isinstance(stmt, ast.OptionStmt):
             self._exec_option(stmt)
         elif isinstance(stmt, ast.AssignStmt):
@@ -442,11 +428,6 @@ class GAMSRuntime:
             if not self.check_only and (stmt.cond is None or self._eval_cond(stmt.cond, env)):
                 with self._errors(stmt.line):
                     self.put.execute(stmt, env)
-        elif isinstance(stmt, ast.FileDecl):
-            for file in stmt.items:
-                self.put.declare(file)
-        elif isinstance(stmt, ast.AcronymDecl):
-            self.ctx.acronyms += [name for name in stmt.names if name not in self.ctx.acronyms]
         elif isinstance(stmt, ast.RepeatStmt):
             self._exec_repeat(stmt, env)
         elif isinstance(stmt, (ast.BreakStmt, ast.ContinueStmt)):
@@ -454,6 +435,50 @@ class GAMSRuntime:
                 raise LoopControl(isinstance(stmt, ast.BreakStmt))
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
+
+    def _check_free(self, name: str, kind: str, line: int) -> None:
+        """A name stands for one symbol, so it cannot be declared again as another kind."""
+        ctx = self.ctx
+        tables: dict[str, Any] = {
+            "alias": ctx.aliases, "set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs,
+            "model": ctx.models, "acronym": ctx.acronyms, "file": self.put.files,
+        }
+        for other, table in tables.items():
+            if other != kind and name in table:
+                raise EvaluationError(f"{name!r} is already declared as {other}, so it cannot be declared as {kind}", line)
+
+    def _exec_declaration(self, stmt: ast.Statement) -> None:
+        kind = DECLARATIONS[type(stmt)]
+        if isinstance(stmt, ast.AcronymDecl):
+            for name in stmt.names:
+                self._check_free(name, kind, stmt.line)
+        elif not isinstance(stmt, ast.AliasDecl):  # which tests its new names
+            for item in getattr(stmt, "items", None) or (stmt,):
+                self._check_free(item.name, kind, item.line)
+        if isinstance(stmt, ast.SetDecl):
+            self._exec_set_decl(stmt)
+        elif isinstance(stmt, ast.AliasDecl):
+            for names in stmt.groups:
+                self._exec_alias_decl(names, stmt.line)
+        elif isinstance(stmt, ast.ScalarDecl):
+            self._exec_scalar_decl(stmt)
+        elif isinstance(stmt, ast.ParamDecl):
+            self._exec_param_decl(stmt)
+        elif isinstance(stmt, ast.TableDecl):
+            self._exec_table_decl(stmt)
+        elif isinstance(stmt, ast.VarDecl):
+            self._exec_var_decl(stmt)
+        elif isinstance(stmt, ast.EqDecl):
+            self._exec_eq_decl(stmt)
+        elif isinstance(stmt, ast.EqDef):
+            self._exec_eq_def(stmt)
+        elif isinstance(stmt, ast.ModelDecl):
+            self._exec_model_decl(stmt)
+        elif isinstance(stmt, ast.FileDecl):
+            for file in stmt.items:
+                self.put.declare(file)
+        elif isinstance(stmt, ast.AcronymDecl):
+            self.ctx.acronyms += [name for name in dict.fromkeys(stmt.names) if name not in self.ctx.acronyms]
 
     def _expr_uses_model_attr(self, expr: Optional[ast.Expr]) -> bool:
         if expr is None:
@@ -516,6 +541,7 @@ class GAMSRuntime:
                     stmt.line,
                 )
         else:
+            self._check_free(vname, "parameter", stmt.line)
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
             self.ev.epoch += 1
@@ -610,6 +636,31 @@ class GAMSRuntime:
             getattr(levels, FIELD_OPTIONS[attr]).clear()
         else:
             raise EvaluationError(f"Cannot {op} attribute '.{attr}' of {sym_name!r}", line)
+
+    @contextmanager
+    def _all_or_nothing(self, stmt: Any) -> Iterator[None]:
+        """If a declaration fails, undo what it did to its symbols: type, domain, records, all of it."""
+        ctx = self.ctx
+        names = [item.name for item in getattr(stmt, "items", None) or (stmt,) if hasattr(item, "name")]
+        tables: tuple[dict[str, Any], ...] = (
+            ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params, ctx.models, self.put.files)
+        states = [(table, name, table.get(name), snapshot(table[name]) if name in table else {})
+                  for table in tables for name in names]
+        loads, overrides = dict(self._loads), set(ctx.applied_overrides)
+        aliases, acronyms = dict(ctx.aliases), list(ctx.acronyms)
+        try:
+            yield
+        except Exception:
+            for table, name, symbol, state in states:
+                if symbol is None:
+                    table.pop(name, None)
+                else:
+                    restore(symbol, state)
+                    table[name] = symbol
+            self._loads, ctx.applied_overrides = loads, overrides
+            ctx.aliases, ctx.acronyms = aliases, acronyms
+            self.ev.epoch += 1
+            raise
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
@@ -708,36 +759,24 @@ class GAMSRuntime:
                     line,
                 )
 
-    def _exec_alias_decl(self, stmt: ast.AliasDecl) -> None:
-        if len(stmt.names) < 2:
-            raise EvaluationError("Alias requires at least 2 set names", stmt.line)
-        if "*" in stmt.names:  # aliases of the universe
-            for nm in stmt.names:
-                if nm != "*":
-                    if self.ctx.resolve_set(nm) is not None:
-                        raise EvaluationError(f"Alias({nm}, *): {nm!r} is already a set", stmt.line)
-                    self.ctx.aliases[nm] = "*"
-            return
-        roots: list[str] = []
-        for nm in stmt.names:
-            resolved = self.ctx.resolve_set_name(nm)
-            if resolved in self.ctx.sets:
-                roots.append(resolved)
-        unique_roots = list(dict.fromkeys(roots))
-        if not unique_roots:
-            raise EvaluationError(
-                f"Unknown set in Alias({', '.join(stmt.names)})",
-                stmt.line,
-            )
-        if len(unique_roots) > 1:
-            raise EvaluationError(
-                f"Alias({', '.join(stmt.names)}) references multiple distinct sets",
-                stmt.line,
-            )
-        root = unique_roots[0]
-        for nm in stmt.names:
-            if nm != root and self.ctx.resolve_set_name(nm) != root:
-                self.ctx.aliases[nm] = root
+    def _exec_alias_decl(self, names: list[str], line: int) -> None:
+        what = f"Alias({', '.join(names)})"
+        if len(names) < 2:
+            raise EvaluationError("Alias requires at least 2 set names", line)
+        ctx = self.ctx
+        known = {name: root for name in names if (root := ctx.resolve_set_name(name)) == "*" or root in ctx.sets}
+        roots = list(dict.fromkeys(known.values()))
+        if not roots:
+            raise EvaluationError(f"Unknown set in {what}", line)
+        if "*" in names and len(roots) > 1:
+            name = next(name for name, root in known.items() if root != "*")
+            raise EvaluationError(f"{what}: {name!r} is already a set", line)
+        if len(roots) > 1:
+            raise EvaluationError(f"{what} references multiple distinct sets", line)
+        new = [name for name in names if name not in known]
+        for name in new:
+            self._check_free(name, "alias", line)
+        ctx.aliases.update(dict.fromkeys(new, roots[0]))
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
@@ -825,17 +864,28 @@ class GAMSRuntime:
                     return matches[0]
         return parts
 
-    def _supply_domain(self, symbol: Union[ParamSymbol, VarSymbol], domain: list[str], line: int) -> None:
-        """A declared domain replaces one inferred from use or data; the dimension and the records must fit."""
+    def _supply_domain(self, symbol: Union[ParamSymbol, VarSymbol, EqSymbol], domain: list[str], line: int) -> None:
+        """A declared domain replaces one inferred from use or data; the dimension and the records must fit.
+
+        For an equation the definition must fit too, and a declared domain cannot change to other sets.
+        """
         if not domain:
             return
-        if symbol.domain and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
+        if (symbol.domain or symbol.always_scalar) and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
             raise EvaluationError(f"Redeclaration of {symbol.name!r} changes its dimension", line)
         if symbol.domain and not symbol.domain_inferred:
+            if isinstance(symbol, EqSymbol) and [*map(self.ctx.resolve_set_name, domain)] != [
+                *map(self.ctx.resolve_set_name, symbol.domain)
+            ]:
+                raise EvaluationError(
+                    f"Redeclaration of {symbol.name!r} changes its domain from ({','.join(symbol.domain)}) "
+                    f"to ({','.join(domain)})", line)
             return
-        if isinstance(symbol, VarSymbol):
+        if isinstance(symbol, EqSymbol) and symbol.definition:
+            self._check_equation_head(symbol.definition, domain, line)
+        if not isinstance(symbol, ParamSymbol):
             symbol.expand(lambda name: self.ev.find_set(name).elements)  # which knows the universe
-            records: Iterable[Key] = {key for values in symbol.fields() for key in values}
+            records: Iterable[Key] = dict.fromkeys(key for values in symbol.fields() for key in values)
         else:
             records = symbol.values
         for key in records:
@@ -956,8 +1006,8 @@ class GAMSRuntime:
             existing = self.ctx.vars.get(item.name)
             if existing is not None:
                 # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
-                existing.set_type(vtype)
                 self._supply_domain(existing, item.domain, item.line)
+                existing.set_type(vtype)
                 if item.description and not existing.description:
                     existing.description = item.description
                 vsym = existing
@@ -986,6 +1036,7 @@ class GAMSRuntime:
                         f"Variable bound {vsym.name}.fx must be finite, got {val}",
                         item.line,
                     )
+                vsym.always_scalar = not vsym.domain
                 if attr == "l":
                     vsym.level[key] = val
                 elif attr == "lo":
@@ -1009,29 +1060,39 @@ class GAMSRuntime:
         for item in stmt.items:
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
-            self.ctx.eqs[item.name] = EqSymbol(
-                name=item.name,
-                domain=item.domain,
-                description=item.description,
-            )
+            existing = self.ctx.eqs.get(item.name)
+            if existing is not None:  # keeps its definition, attributes and type
+                self._supply_domain(existing, item.domain, item.line)
+                existing.description = existing.description or item.description
+            else:
+                self.ctx.eqs[item.name] = EqSymbol(
+                    name=item.name,
+                    domain=item.domain,
+                    description=item.description,
+                )
             self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
-        eq = self.ctx.eqs.get(stmt.name)
-        if eq is None:
-            # Auto-declare if omitted (convenient extension)
-            eq = EqSymbol(name=stmt.name, domain=[])
-            self.ctx.eqs[stmt.name] = eq
+        # Auto-declare if omitted (convenient extension)
+        eq = self.ctx.eqs.get(stmt.name) or EqSymbol(name=stmt.name, domain=[])
+        if eq.definition is not None and self._mode("multi", stmt.line) != "r":
+            raise EvaluationError(f"Equation {stmt.name!r} is already defined (use $onMultiR to replace it)", stmt.line)
         if stmt.indices and not eq.domain:  # the definition supplies the domain
-            eq.domain = [
+            domain = [
                 arg.expr.name if isinstance(arg.expr, ast.SymbolRef) and not arg.expr.indices else "*"
                 for arg in stmt.indices
             ]
             if any(isinstance(arg.expr, ast.SymbolRef) and arg.expr.indices for arg in stmt.indices):
                 scope = self._equation_scope(stmt)
-                eq.domain = ["*"] * len(self.ev.key(stmt.indices, scope, filters=True).parts)
-            self._validate_domain_sets(eq.domain, stmt.line)
-        self._check_equation_head(eq, stmt)
+                domain = ["*"] * len(self.ev.key(stmt.indices, scope, filters=True).parts)
+            self._validate_domain_sets(domain, stmt.line)
+            self._check_equation_head(stmt, domain, stmt.line)
+            self._supply_domain(eq, domain, stmt.line)
+            eq.domain_inferred = True
+        else:
+            self._check_equation_head(stmt, eq.domain, stmt.line)
+            eq.always_scalar = not eq.domain
+        self.ctx.eqs[stmt.name] = eq
         eq.definition = stmt
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
@@ -1052,35 +1113,82 @@ class GAMSRuntime:
         self.ev._control(stmt.indices, scope, stmt.line, strict=False)
         return scope
 
-    def _check_equation_head(self, eq: EqSymbol, stmt: ast.EqDef) -> None:
-        """Validate number and domains of the indices in an equation definition."""
+    def _check_equation_head(self, stmt: ast.EqDef, domain: list[str], line: int) -> None:
+        """Validate number, domains and labels of the indices in an equation definition."""
         parts = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True).parts
-        expected = self._domain_expanded_dim(eq.domain, stmt.line)
+        expected = self._domain_expanded_dim(domain, line)
         if len(parts) != expected:
             raise EvaluationError(
-                f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", stmt.line)
-        for pos, (part, declared) in enumerate(zip(parts, self._expand_domain_atomic(eq.domain, stmt.line))):
-            if part.index and part.set is not None and not self._is_set_compatible_with_domain(part.set.name, declared):
+                f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", line)
+        own: list[Optional[str]] = []  # per position the set of its labels, as far as declarations tell
+        while len(own) < len(parts):
+            part = parts[len(own)]
+            if part.index or part.set is None:
+                own.append(part.set.name if part.set is not None else None)
+            else:  # one position of a multi-dimensional set
+                own += self._component_sets([part.set.name], line)
+        declared_sets = self._component_sets(domain, line)
+        open_ended = False  # whether only the tuples themselves can tell that they are in the domain
+        for pos, (part, name, declared) in enumerate(zip(parts, own, declared_sets)):
+            if name is None or declared == "*" or self._is_set_compatible_with_domain(name, declared):
+                continue
+            if name == "*" and not part.index:
+                open_ended = True
+                continue
+            raise EvaluationError(
+                f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
+                f"{part.index or name!r} is not compatible with declared domain {declared!r}", line)
+        at = 0
+        for d in domain:
+            found = self.ctx.resolve_set(d)  # None for "*"
+            dim = self.ctx.set_dimension(found) if found is not None else 1
+            here = parts[at:at + dim]
+            at += dim
+            if found is None:
+                continue
+            labels = [(n, part.literal) for n, part in enumerate(here) if part.literal is not None]
+            if labels and not any(all(key[n] == label for n, label in labels) for key in found.elements):
                 raise EvaluationError(
-                    f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
-                    f"{part.index!r} is not compatible with declared domain {declared!r}", stmt.line)
+                    f"Domain violation for {stmt.name!r}: {'.'.join(label for _, label in labels)!r} "
+                    f"is not a member of set {d!r}", line)
+            if dim > 1 and found.elements and any(  # without elements, data may still come
+                part.set is not found or part.offset != n for n, part in enumerate(here)
+            ):
+                open_ended = True
+        # A condition may leave out the tuples that do not fit. Only the solve can tell, unless it is always true.
+        if open_ended and (stmt.cond is None or self.ev.settled(stmt.cond)):
+            scope = Scope(Unit(), {}, {}, in_equation=True)
+            walk = self.ev.domain(stmt.indices, [], scope, line, strict=False).walk()
+            build = self.ev.check(stmt.name, domain, self.ev.key(stmt.indices, scope, filters=True), line)
+            frame = scope.unit.start({})
+            for _ in walk(frame):
+                build(frame)
+
+    def _component_sets(self, domain: list[str], line: int) -> list[str]:
+        """The one-dimensional set of every position; ``*`` where a multi-dimensional set declares none."""
+        return [
+            "*" if name == "*" or self._domain_expanded_dim([name], line) > 1 else name
+            for name in self._expand_domain_atomic(domain, line)
+        ]
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
-        items = stmt.items if stmt.items else [
-            ast.ModelDeclItem(
-                line=stmt.line,
-                name=stmt.name,
-                description=stmt.description,
-                equations=stmt.equations,
-                excluded_equations=stmt.excluded_equations,
-            )
-        ]
-        for item in items:
-            excluded = [en for name in item.excluded_equations for en in self._model_equations(name)]
-            equations = [en for name in item.equations for en in self._model_equations(name) if en not in excluded]
-            self.ctx.models[item.name] = ModelSymbol(
-                name=item.name, description=item.description, equations=equations, excluded_equations=excluded
-            )
+        for item in stmt.items:
+            equations: dict[str, None] = {}
+            excluded: dict[str, None] = {}
+            for name in item.equations:
+                if name == "all":  # brings back what was removed before it
+                    excluded.clear()
+                target, other = (excluded, equations) if name.startswith("-") else (equations, excluded)
+                for en in self._model_equations(name.lstrip("-")):
+                    target[en] = None
+                    other.pop(en, None)
+            model = self.ctx.models.setdefault(item.name, ModelSymbol(name=item.name, equations=["all"]))
+            model.description = model.description or item.description
+            if not item.has_data:
+                continue
+            if model.defined and self._mode("multi", item.line) != "r":
+                raise EvaluationError(f"Model {item.name!r} is already defined (use $onMultiR to replace it)", item.line)
+            model.equations, model.excluded_equations, model.defined = list(equations), list(excluded), True
 
     def _model_equations(self, name: str) -> list[str]:
         """The equations a name in a model list stands for: itself, or those of another model."""
@@ -1118,6 +1226,8 @@ class GAMSRuntime:
             items, new = stmt.items, []
             if not items:
                 known = [s for s in file.symbols.values() if s.kind != "alias"]
+                for symbol in known:
+                    self._check_free(symbol.name.lower(), KIND_NAMES[symbol.kind], stmt.line)
                 items = [LoadItem(s.name, s.name) for s in known]
                 new = [s for s in known if self._kind_of(s.name) is None]
             self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, True),
