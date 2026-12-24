@@ -192,6 +192,8 @@ def _centropy(x: float, y: float, z: float = 1e-20) -> float:
 
 
 def _signpower(x: float, y: float) -> float:
+    if y <= 0.0:
+        raise ValueError(f"the exponent {y} is not above 0")
     return math.copysign(power(abs(x), y), x)
 
 
@@ -207,6 +209,27 @@ def _slexp(x: float, s: float = 150.0) -> float:
 
 def _sqexp(x: float, s: float = 150.0) -> float:
     return math.exp(x) if x <= s else math.exp(s) * (1.0 + (x - s) + 0.5 * (x - s) ** 2)
+
+
+def _poly(x: float, *coefficients: float) -> float:
+    value = 0.0
+    for a in reversed(coefficients):
+        value = value * x + a
+    return value
+
+
+def _binomial(n: float, k: float) -> float:
+    if not (n > -1.0 and -1.0 < k < n + 1.0):
+        raise ValueError("binomial(n,k) needs n > -1 and -1 < k < n + 1")
+    if n == n // 1 and k == k // 1:
+        return float(math.comb(int(n), int(k)))
+    return math.exp(math.lgamma(n + 1.0) - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0))
+
+
+def _loggamma(x: float) -> float:
+    if x <= 0.0:
+        raise ValueError(f"loggamma needs an argument above 0, got {x}")
+    return math.lgamma(x)
 
 
 def _smooth(name: str) -> Callable[..., float]:
@@ -229,6 +252,8 @@ FUNCTIONS: dict[str, tuple[Callable[..., float], int, int]] = {
     "edist": (lambda *xs: math.sqrt(math.fsum(x * x for x in xs)), 1, 99),
     "entropy": (lambda x: -x * math.log(x) if x else 0.0, 1, 1), "centropy": (_centropy, 2, 3),
     "signpower": (_signpower, 2, 2), "vcpower": (_vcpower, 2, 2), "rpower": (_vcpower, 2, 2),
+    "poly": (_poly, 4, 22), "arctan2": (math.atan2, 2, 2),
+    "gamma": (math.gamma, 1, 1), "loggamma": (_loggamma, 1, 1), "binomial": (_binomial, 2, 2),
     "cvpower": (lambda x, y: power(x, y) if x else 0.0, 2, 2), "slexp": (_slexp, 1, 2), "sqexp": (_sqexp, 1, 2),
     **{name: (_smooth(name), 2, 3) for name in SMOOTH_MIN_FUNCS},
     # of the function library stodclib, see $funcLibIn; NormalDist refuses a deviation below 0

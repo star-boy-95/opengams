@@ -265,7 +265,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
 
     def test_opus_b3_b4_directives_model_exclusions_var_blocks_round_options(self) -> None:
         # Unsupported directives rejected
-        for bad in ("$gdxin foo.gdx\n", "$load d\n", "$stop\n", "$abort\n", "$onecho > x\n"):
+        for bad in ("$gdxin foo.gdx\n", "$load d\n", "$terminate\n", "$abort\n", "$onecho > x\n"):
             with self.assertRaises(LexError):
                 run_gams(bad)
 

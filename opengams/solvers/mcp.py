@@ -11,15 +11,18 @@ Only ``complementarity_failures`` on the unscaled problem decides whether a poin
 
 from __future__ import annotations
 
+import contextlib
 import heapq
 import itertools
 import math
 import random
 import time
+from dataclasses import replace
 from typing import Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.ir import (
+    EqSense,
     ModelStatus,
     OptimizationProblem,
     ProblemType,
@@ -30,6 +33,7 @@ from opengams.ir import (
     exact_residual,
     is_undecided,
     solves_mcp,
+    verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
 
@@ -465,10 +469,37 @@ class _Newton:
 
 class SemismoothMCPSolver(SolverBackend):
     name = "mcp"
-    description = "Built-in semismooth Newton solver for mixed complementarity problems (small and medium)"
-    supported_types = (ProblemType.MCP,)
+    description = "Built-in semismooth Newton solver for complementarity problems and square systems (small and medium)"
+    supported_types = (ProblemType.MCP, ProblemType.CNS)
+
+    def _solve_cns(self, problem: OptimizationProblem) -> SolveResult:
+        """The equations alone are an MCP in free variables. Bounds and inequalities only judge its solution."""
+        start = start_point(problem)
+        free = [
+            v if v.lower == v.upper else replace(v, lower=-math.inf, upper=math.inf, initial=start[v.col])
+            for v in problem.variables]
+        rows = [replace(eq, row=n) for n, eq in enumerate(eq for eq in problem.equations if eq.sense == EqSense.EQ)]
+        result = self.solve(replace(problem, problem_type=ProblemType.MCP, variables=free, equations=rows))
+        result.reduced_costs, result.duals, result.equation_levels = [], [], []
+        if not result.primal:
+            return result
+        with contextlib.suppress(*_EVALUATION_ERRORS):
+            result.equation_levels = [eq.eval_residual(result.primal)[0] + eq.rhs for eq in problem.equations]
+        if result.is_optimal:
+            feasible, worst, why = verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)
+            result.model_status = ModelStatus.SOLVED if feasible else ModelStatus.LOCALLY_INFEASIBLE
+            if not feasible:
+                result.message = f"The solution of the equations violates a bound or an inequality by {worst:.3g}: {why}"
+        return result
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        if problem.problem_type == ProblemType.CNS:
+            for v in problem.variables:
+                if v.lower > v.upper:
+                    return SolveResult(
+                        self.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE,
+                        message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]")
+            return self._solve_cns(problem)
         started = time.perf_counter()
         x = start_point(problem)
         for v in problem.variables:

@@ -32,11 +32,11 @@ from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import GdxSymbol
+from opengams.gdx.model import EPS, GdxSymbol
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
-from opengams.lang.external import ignore_case, run_command
-from opengams.lang.symbols import SymbolScanner
+from opengams.lang.external import ignore_case, read_source, run_command
+from opengams.lang.symbols import APOSTROPHE, SymbolScanner
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +50,7 @@ MAX_MACRO_EDITS = 1_000  # per line, catches recursive macros
 MODES = frozenset(
     "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps "
     "epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline "
-    "listing local log macro multi multir order recurse strictsingleton suffixalgebravars suffixdlvars "
+    "listing local log macro margin multi multir order recurse strictsingleton suffixalgebravars suffixdlvars "
     "symlist symxref troll uellist uelxref undf uni upper verbatim warning".split()
 )
 _DEFAULT_ON = frozenset(
@@ -60,18 +60,43 @@ _DEFAULT_ON = frozenset(
 _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
 # Documented directives without support: named so that their indented form is reported, too.
 _UNSUPPORTED = frozenset(
-    "calltool clear clearerror clearerrors comment compress decompress dollar double echo echon eject "
-    "encrypt error escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
-    "kill lines loadfiltered loadfilteredm loadfilteredr loadidx maxcol maxgoto mincol offexpand "
-    "offmargin offnestcom offput onexpand onmargin onnestcom onput onputs onputv phantom prefixpath "
-    "protect purge remark save scratchfilename setargs setcomps setddlist setnames shift show showfiles "
-    "showmacros showvariables single slice splitoption stars stop sysinclude terminate use205 use225 "
-    "use999 version xsave".split()
+    "calltool clear clearerror clearerrors compress decompress dollar "
+    "encrypt escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
+    "kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand "
+    "offnestcom offput onexpand onnestcom onput onputs onputv phantom prefixpath "
+    "protect purge save scratchfilename setcomps setddlist setnames "
+    "slice splitoption sysinclude terminate use205 use225 "
+    "version xsave".split()
 )
 # GAMS call options that are empty unless given; any other unset %gams.x% is an error.
 _EMPTY_GAMS_OPTIONS = frozenset(
     "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp "
     "rmiqcp minlp rminlp mpec rmpec emp".split()
+)
+
+
+
+def _numbered(names: str, first: int = 1) -> dict[str, int]:
+    return {name: n for n, name in enumerate(names.split(), first)}
+
+
+# %modelStat.optimal% and the like, from the chapter "Model and Solve Statements"
+_CONSTANTS = {
+    "modelstat": _numbered(
+        "optimal locallyoptimal unbounded infeasible locallyinfeasible intermediateinfeasible feasiblesolution "
+        "integersolution intermediatenoninteger integerinfeasible licensingproblem errorunknown errornosolution "
+        "nosolutionreturned solvedunique solved solvedsingular unboundednosolution infeasiblenosolution"),
+    "solvestat": _numbered(
+        "normalcompletion iterationinterrupt resourceinterrupt terminatedbysolver evaluationinterrupt "
+        "capabilityproblems licensingproblems userinterrupt setupfailure solverfailure internalsolverfailure "
+        "solveprocessingskipped systemfailure"),
+    "solprint": _numbered("summary report quiet", 0),
+    "solvelink": _numbered("chainscript callscript callmodule asyncgrid asyncsimulate loadlibrary", 0),
+}
+# Conditions of $if that $ifE understands, too
+_PREDICATES = frozenset(
+    "acrtype declared defined dexist dimension equtype errorfree exist filtype gamsversion mactype modtype partype set "
+    "setenv setglobal setlocal settype solver uelexist vartype".split()
 )
 
 _DIRECTIVE = re.compile(r"([ \t]*)(\$\$?)([ \t]*)([A-Za-z]\w*)((?:\.\w+)*)")
@@ -272,11 +297,12 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, Any]] = []  # code and state of $onMulti
+        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
         self.inline_markers = ("/*", "*/")
+        self.comment = "*"  # starts a comment line in column 1
         self.inline_open: Optional[int] = None  # line where an unclosed inline comment started
         self.frames: list[_Frame] = []
         self.out: list[str] = []
@@ -353,12 +379,13 @@ class Preprocessor:
         self.out.append(text)
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
-            self._unscanned.append((text, self.modes.get("multi", False)))
+            get = self.modes.get
+            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, self._scanner.multi in self._unscanned:
+        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
             self._scanner.feed(text)
         self._unscanned.clear()
         return self._scanner
@@ -381,7 +408,7 @@ class Preprocessor:
     def _skip_line(self, text: str) -> None:
         """Look only for the directives that can end the skipped branch."""
         self._emit("")
-        match = None if text.startswith("*") else _DIRECTIVE.match(text)
+        match = None if self._is_comment(text) else _DIRECTIVE.match(text)
         if not match:
             return
         name, tag = match[4].lower(), match[5][1:].lower()
@@ -392,9 +419,12 @@ class Preprocessor:
         elif _BRANCH.match(name):
             self._branch(name, tag, text, match.end(), raw=True)
 
+    def _is_comment(self, text: str) -> bool:
+        return text[:1].lower() == self.comment
+
     def _line(self, text: str) -> None:
         """Process one line of an active branch."""
-        if self.inline_open is None and text.startswith("*"):
+        if self.inline_open is None and self._is_comment(text):
             self._emit("")
             return
         match = _DIRECTIVE.match(text) if self.inline_open is None else None
@@ -414,7 +444,7 @@ class Preprocessor:
         first non-blank character as column 1. Code keeps its original column.
         """
         start = len(text) - len(text.lstrip()) if governed else 0
-        if governed and text[start:start + 1] == "*":
+        if governed and self._is_comment(text[start:]):
             self._emit("")
             return
         match = self._directive(text, start, at_start=governed or not text[:1].isspace())
@@ -458,7 +488,7 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", False))
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -531,7 +561,7 @@ class Preprocessor:
                 continue
             if quote:
                 quote = None if ch == quote else quote
-            elif ch in "'\"":
+            elif ch in "'\"" and text.find(ch, i + 1) > 0 and not APOSTROPHE.match(text, i):  # a lone apostrophe quotes nothing
                 quote = ch
             elif eol and text.startswith(eol, i):
                 break
@@ -585,6 +615,10 @@ class Preprocessor:
                 return self._system_variable(key)
             if family == "gams":
                 return self._gams_option(key)
+            if family in _CONSTANTS:
+                if key not in _CONSTANTS[family]:
+                    self._fail(f"Unknown constant {match[0]}")
+                return str(_CONSTANTS[family][key])
             return self._environment(match[3].partition(".")[2]) if family == "sysenv" else None
         if name in self.frame.local:
             return self.frame.local[name]
@@ -607,6 +641,8 @@ class Preprocessor:
             return os.sep
         if key == "filesys":
             return "MSNT" if os.name == "nt" else "UNIX"
+        if key == "nullfile":
+            return os.devnull
         if key == "gamsrelease":
             return GAMS_RELEASE
         if key in ("fn", "fp", "fe", "ifile", "incname"):
@@ -806,7 +842,15 @@ class Preprocessor:
         match = re.match(r"\s*not(?=[\s(\"'%])\s*", text, re.IGNORECASE)
         body = text[match.end():] if match else text.lstrip()
         unknown: list[str] = []
-        if variant == "e":
+        predicate = re.match(r"([A-Za-z]+)(?=\s+[\w'\"%\\/.]|\s*\Z)", body) if variant == "e" else None
+        if predicate and predicate[1].lower() in _PREDICATES:
+            result, rest = self._predicate(predicate[1].lower(), body[predicate.end():], unknown)
+        elif variant == "e" and (quoted := re.match(r"(['\"])(.*?)\1(?!\s*(?:=|<|>|!))", body)):  # $ifE '%n%=1' ...
+            value, pos = self._run_expr(quoted[2], unknown, embedded=True)
+            if quoted[2][pos:].strip():
+                self._fail(f"Invalid compile-time expression {quoted[0]}")
+            result, rest = value != 0.0, body[quoted.end():]
+        elif variant == "e":
             value, pos = self._run_expr(body, unknown, embedded=True)
             result, rest = value != 0.0, body[pos:]
         else:
@@ -861,7 +905,8 @@ class Preprocessor:
         if not arg:
             self._fail(f"Condition {name!r} needs an argument")
         low = arg.lower()
-        types = {"settype": "set", "partype": "par", "vartype": "var", "equtype": "equ", "modtype": "mod"}
+        types = {"settype": "set", "partype": "par", "vartype": "var", "equtype": "equ", "modtype": "mod",
+                 "filtype": "fil", "acrtype": "acr"}
         if name == "set":
             found = low in self.frame.local or self._scope_of(low) is not None or low in self.global_vars
         elif name == "setlocal":
@@ -878,6 +923,15 @@ class Preprocessor:
             found = self.symbols.kinds.get(low) == types[name]
         elif name == "mactype":
             found = low in self.macros
+        elif name == "dimension":
+            symbol, rest = _take_word(rest)
+            if not re.fullmatch(r"[0-9]{1,2}", arg) or self.symbols.resolve(symbol) not in self.symbols.kinds:
+                self._fail("Condition 'dimension' needs a number and a declared symbol")
+            found = (self.symbols.dimension(symbol) or 0) == int(arg)
+        elif name == "gamsversion":
+            if not re.fullmatch(r"[0-9]{1,9}", arg):
+                self._fail(f"gamsversion needs a number, got {arg!r}")
+            found = int(arg) <= int(GAMS_RELEASE.replace(".", ""))
         elif name in ("exist", "dexist"):
             self._require_file_io(f"$if {name}")
             found = self._exists(arg, name)
@@ -1015,15 +1069,14 @@ class Preprocessor:
             source = self.virtual_files[path]
         else:
             try:
-                with open(path, encoding="utf-8") as handle:
-                    source = handle.read()
-            except (OSError, UnicodeDecodeError) as exc:
+                source = read_source(path)
+            except OSError as exc:
                 self._fail(f"Cannot read {name}: {exc}")
         shown = os.path.relpath(path, self.work_dir)
         if shown.startswith(".."):
             shown = path
         chain = self.frame.chain + ((self.frame.name, self.frame.line),)
-        saved = (dict(self.modes), self.eolcom, self.eolcom_marker, self.inline_markers)
+        saved = (dict(self.modes), self.eolcom, self.eolcom_marker, self.inline_markers, self.comment)
         self.frames.append(_Frame(path, shown, self._split(source), chain, args or []))
         self._run_frame()
         self.frames.pop()
@@ -1052,6 +1105,36 @@ class Preprocessor:
         self._include(file, args, name, lib_dir)
 
     _do_batinclude = _do_libinclude = _batinclude
+
+    def _do_setargs(self, name: str, tag: str, text: str, end: int) -> None:
+        """Name the arguments of a $batInclude file: ``$setArgs a b`` makes %a% stand for %1."""
+        self._no_tag(name, tag)
+        args = self._arguments(name)
+        for n, word in enumerate(text[end:].split()):
+            if not re.fullmatch(r"[A-Za-z_]\w*", word):
+                self._fail(f"$setArgs: {word!r} is not a name")
+            self.frame.scoped[word.lower()] = args[n] if n < len(args) else ""
+        self._emit("")
+
+    def _do_shift(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        del self._arguments(name)[:1]
+        self._finish(text, end)
+
+    def _arguments(self, directive: str) -> list[str]:
+        if self.frame.args is None:
+            self._fail(f"${directive} is only possible in a file included with arguments")
+        return self.frame.args
+
+    def _do_stop(self, name: str, tag: str, text: str, end: int) -> None:
+        """End the input here, also that of the including files; what came before is run."""
+        for frame in self.frames:
+            frame.pos = len(frame.lines)
+            frame.ifs.clear()
+        self._emit("")
+
+    def _do_error(self, name: str, tag: str, text: str, end: int) -> None:
+        self._fail(f"$error: {_unquote(text[end:]) or 'compilation error'}")
 
     def _do_exit(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
@@ -1124,7 +1207,16 @@ class Preprocessor:
     def _do_stitle(self, name: str, tag: str, text: str, end: int) -> None:
         self._emit("")
 
-    _do_hidden = _do_stitle
+    # These only change the listing file of GAMS
+    _do_hidden = _do_double = _do_single = _do_eject = _do_lines = _do_stars = _do_remark = _do_stitle
+    _do_show = _do_showfiles = _do_showmacros = _do_showvariables = _do_use999 = _do_maxgoto = _do_stitle
+
+    def _do_comment(self, name: str, tag: str, text: str, end: int) -> None:
+        marker, rest = _take_word(text[end:])
+        if len(marker) != 1:
+            self._fail("$comment needs one character")
+        self.comment = marker.lower()
+        self._finish(rest, 0)
 
     def _do_log(self, name: str, tag: str, text: str, end: int) -> None:
         message = _unquote(text[end:])
@@ -1177,11 +1269,13 @@ class Preprocessor:
         self._switch(name, value)
         self._finish(text, end)
 
-    def _restore_modes(self, modes: dict[str, Any], eolcom: Optional[str], marker: str, inline: tuple[str, str]) -> None:
+    def _restore_modes(
+        self, modes: dict[str, Any], eolcom: Optional[str], marker: str, inline: tuple[str, str], comment: str
+    ) -> None:
         """Undo an include file's switches ($offglobal, the default)."""
         for name in list(self.modes):
             self._switch(name, modes.get(name, name in _DEFAULT_ON))
-        self.eolcom, self.eolcom_marker, self.inline_markers = eolcom, marker, inline
+        self.eolcom, self.eolcom_marker, self.inline_markers, self.comment = eolcom, marker, inline, comment
 
     # ------------------------------------------------------------------
     # Files, GDX, external code
@@ -1193,13 +1287,30 @@ class Preprocessor:
         file = _take_word(text[end + match.end():])[0] if match else ""
         if not match or not file:
             self._fail(f"${name} needs '> file' or '>> file'")
-        path = self._writable_path(file, name)
+        self._writable_path(file, name)  # an error belongs to this line
         self._emit("")
         lines, _ = self._read_block("offecho", tag, f"${name}")
         if name != "onechov":
             lines = [self._substitute(line) for line in lines]
-        content = "".join(line + "\n" for line in lines)
-        append = match[1] == ">>"
+        self._write_file(file, name, "".join(line + "\n" for line in lines), match[1] == ">>")
+
+    _do_onecho = _do_onechos = _do_onechov = _echo
+
+    def _echo_line(self, name: str, tag: str, text: str, end: int) -> None:
+        """``$echo text > file``; $echoN leaves the line open."""
+        self._no_tag(name, tag)
+        self._require_file_io(f"${name}")
+        match = re.match(r"""\s*("[^"]*"|'[^']*'|[^>]*?)\s*(>>?)\s*""", text[end:])
+        file = _take_word(text[end + match.end():])[0] if match else ""
+        if not match or not file:
+            self._fail(f"${name} needs a text and '> file' or '>> file'")
+        self._write_file(file, name, _unquote(match[1]) + ("" if name == "echon" else "\n"), match[2] == ">>")
+        self._emit("")
+
+    _do_echo = _do_echon = _echo_line
+
+    def _write_file(self, file: str, directive: str, content: str, append: bool) -> None:
+        path = self._writable_path(file, directive)
         if self._inert():
             self.virtual_files[path] = (self._current_text(path) if append else "") + content
             return
@@ -1208,8 +1319,6 @@ class Preprocessor:
                 handle.write(content)
         except OSError as exc:
             self._fail(f"Cannot write {file}: {exc}")
-
-    _do_onecho = _do_onechos = _do_onechov = _echo
 
     def _current_text(self, path: str) -> str:
         if path in self.virtual_files or not os.path.isfile(path):
@@ -1362,6 +1471,10 @@ class Preprocessor:
         if dropped:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
             logger.info("%s", self.result.log[-1])
+        if self.modes.get("eps") and symbol.dim:  # $onEps keeps the zeros of the data; scalars are left alone
+            records = {
+                key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
+                for key, value in records.items()}
         table.store(name, records, replace=mode == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide

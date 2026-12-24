@@ -33,6 +33,10 @@ NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemTy
 # Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
 IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
 
+# Commercial and other solvers for linear and quadratic models; the automatic choice stands in for them, with a notice
+OTHER_LP_SOLVERS = {"cplex", "cplexd", "gurobi", "xpress", "mosek", "copt", "cbc", "soplex", "scip", "osicplex", "osigurobi",
+                    "osixpress", "osimosek", "osl", "xa", "bdmlp", "bdmlpd", "cplexmip"}
+
 # The same for MCP solvers, which the automatic choice for MCP models replaces
 PROPRIETARY_MCP_SOLVERS = {"path", "pathc", "pathnlp", "miles", "nlpec"}
 
@@ -142,7 +146,11 @@ class SolverRegistry:
             ipopt = self._solvers.get("ipopt")
             if ipopt and ipopt.is_available():
                 return ipopt
-            raise SolverError("CNS models require the optional IPOPT solver: pip install 'opengams[ipopt]'")
+            if problem.num_eqs <= LARGE_MCP:
+                return self._solvers["mcp"]
+            raise SolverError(
+                f"CNS models with more than {LARGE_MCP} equations require the optional IPOPT solver: "
+                "pip install 'opengams[ipopt]'")
         elif ptype == ProblemType.MCP:
             return self._mcp_solvers(problem)[0]
 
@@ -203,6 +211,16 @@ class SolverRegistry:
             and solver_name.lower() in PROPRIETARY_MCP_SOLVERS - self._solvers.keys()
         ):
             result = self._solve_mcp(problem)
+            notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
+            logger.warning("%s", notice)
+            result.message = f"{notice}; {result.message}"
+            return result
+        if (
+            solver_name
+            and solver_name.lower() in OTHER_LP_SOLVERS - self._solvers.keys()
+            and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP, ProblemType.QCP)
+        ):
+            result = self._solve(problem, None)
             notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
             logger.warning("%s", notice)
             result.message = f"{notice}; {result.message}"

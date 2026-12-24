@@ -444,7 +444,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
 
         # Range limit raises ParseError
         with self.assertRaises(ParseError):
-            run_gams("Set big / i1*i20000 /;")
+            run_gams("Set big / i1*i2000000 /;")
 
 
 class TestExportersAPIOGDXAndStudioSecurity(unittest.TestCase):

@@ -168,7 +168,7 @@ class FunctionDecl(Statement):
 class FileDeclItem(Node):
     name: str = ""
     description: str = ""
-    path: str = ""  # external name; empty: <name>.put
+    path: Optional[str] = None  # external name; None: <name>.put, empty: the log
 
 
 @dataclass
@@ -326,6 +326,7 @@ class RepeatStmt(Statement):
 @dataclass
 class BreakStmt(Statement):
     cond: Optional[Expr] = None
+    levels: int = 1  # how many of the innermost loops end
 
 
 @dataclass

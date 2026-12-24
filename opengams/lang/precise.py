@@ -196,6 +196,8 @@ class _Rules:
             return max(a[0], b[0]), max(a[1], b[1])
         if op == "**":
             return self.power(a, b)
+        if op == "signpower":
+            return self.function(op, [a, b])
         raise _Undecided(op)
 
     def wider(self, low: Decimal, high: Decimal) -> _Range:
@@ -413,6 +415,8 @@ class _Rules:
             return a if a[0] == a[1] == 0 else self.power(a, b)
         if name == "signpower" and (a[0] >= 0 or a[1] <= 0):
             return self.power(a, b) if a[0] >= 0 else self.neg(self.power(self.neg(a), b))
+        if name == "signpower" and b[0] > 0:  # increasing in a
+            return self.neg(self.power((abs_exact(a[0]),) * 2, b))[0], self.power((a[1],) * 2, b)[1]
         if name in ("slexp", "sqexp"):
             s = args[1] if len(args) > 1 else (Decimal(150),) * 2
             if a[1] <= s[0]:

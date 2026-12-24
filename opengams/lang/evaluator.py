@@ -33,6 +33,7 @@ from opengams.lang.ad import (
     sym_mul,
     sym_neg,
     sym_pow,
+    sym_signpower,
     sym_smooth_min,
     sym_sub,
     sym_unary_func,
@@ -63,12 +64,12 @@ ADDITIVE_OPS = frozenset({"+", "-"})
 VALUE_OPS = frozenset({*ARITHMETIC, *COMPARISONS})
 FOLD = {"*": sym_mul, "/": sym_div}
 RELATIONS = {"eq": "=", "ne": "<>", "gt": ">", "ge": ">=", "lt": "<", "le": "<="}
-REWRITTEN = ("ifthen", "centropy", "edist", "div")  # by _sym_call
+REWRITTEN = ("ifthen", "centropy", "edist", "div", "poly")  # by _sym_call
 # Functions of variables: fewest and most arguments
 SYMBOLIC_ARGS = {
     **dict.fromkeys(("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos",
-                     "arctan", "sigmoid"), (1, 1)),
-    **dict.fromkeys(("power", "rpower", "vcpower"), (2, 2)), "min": (1, 99), "max": (1, 99),
+                     "arctan", "sigmoid", "sinh", "cosh", "tanh", "errorf", "entropy"), (1, 1)),
+    **dict.fromkeys(("signpower", "power", "rpower", "vcpower"), (2, 2)), "min": (1, 99), "max": (1, 99),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
@@ -1531,7 +1532,12 @@ class Evaluator:
             for arg in args[1:]:
                 total = ast.BinaryOp(line, "+", total, ast.FuncCall(line, "sqr", [arg]))
             return self.sym(ast.FuncCall(line, "sqrt", [total]), sc)
-        if fn == "div" and len(args) == 2:
+        if fn == "poly" and 4 <= len(args) <= 22:  # a0 + x*(a1 + x*(a2 + ..))
+            value = args[-1]
+            for coefficient in reversed(args[1:-1]):
+                value = ast.BinaryOp(line, "+", coefficient, ast.BinaryOp(line, "*", args[0], value))
+            return self.sym(value, sc)
+        if fn in ("div", "div0") and len(args) == 2:  # a variable divisor must not reach 0
             return self.sym(ast.BinaryOp(line, "/", args[0], args[1]), sc)
         if fn not in SYMBOLIC_ARGS:
             self.num(expr, sc)  # raises: a variable needs an attribute there
@@ -1547,6 +1553,10 @@ class Evaluator:
         if fn in SMOOTH_MIN_FUNCS:
             return lambda f: sym_smooth_min(
                 fn, parts[0](f), parts[1](f), parts[2](f) if len(parts) > 2 else 0.0)
+        if fn == "signpower":
+            if self._unfolded is not None:
+                return lambda f: NLBinOp(fn, _to_nl(parts[0](f)), _to_nl(parts[1](f)))
+            return lambda f: sym_signpower(parts[0](f), parts[1](f))
         if len(parts) == 2:
             return lambda f: sym_pow(parts[0](f), parts[1](f))
         only = parts[0]

@@ -8,6 +8,7 @@ Requires numpy, which every solver that uses this module already depends on.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from typing import Any, Callable, Optional
 
@@ -44,6 +45,26 @@ def _powc_d2(v: Any, f: Any, p: Any) -> Any:
     return np.where(coef == 0.0, 0.0, coef * np.power(v, p - 2.0))
 
 
+def _entropy(v: Any, p: Any) -> Any:
+    return np.where(v == 0.0, 0.0, -v * np.log(v))
+
+
+def _signpow_d1(v: Any, f: Any, p: Any) -> Any:
+    return p * np.power(np.abs(v), p - 1.0)
+
+
+def _signpow_d2(v: Any, f: Any, p: Any) -> Any:
+    coef = p * (p - 1.0)
+    return np.where(coef == 0.0, 0.0, coef * np.sign(v) * np.power(np.abs(v), p - 2.0))
+
+
+_errorf = np.vectorize(lambda v: 0.5 * math.erfc(-v / math.sqrt(2.0)), otypes=[float])
+
+
+def _errorf_d1(v: Any, f: Any, p: Any) -> Any:
+    return np.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
+
+
 # op -> (f(v, p), f'(v, f, p), f''(v, f, p) or None when identically zero); p is the opcode parameter
 UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "exp": (lambda v, p: np.exp(v), lambda v, f, p: f, lambda v, f, p: f),
@@ -72,6 +93,12 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
         lambda v, f, p: -v * (1.0 - v * v) ** -1.5,
     ),
     "sigmoid": (_sigmoid, _sigmoid_d1, lambda v, f, p: _sigmoid_d1(v, f, p) * -np.tanh(0.5 * v)),
+    "sinh": (lambda v, p: np.sinh(v), lambda v, f, p: np.cosh(v), lambda v, f, p: f),
+    "cosh": (lambda v, p: np.cosh(v), lambda v, f, p: np.sinh(v), lambda v, f, p: f),
+    "tanh": (lambda v, p: np.tanh(v), lambda v, f, p: 1.0 - f * f, lambda v, f, p: -2.0 * f * (1.0 - f * f)),
+    "errorf": (lambda v, p: _errorf(v), _errorf_d1, lambda v, f, p: -v * _errorf_d1(v, f, p)),
+    "entropy": (_entropy, lambda v, f, p: -1.0 - np.log(v), lambda v, f, p: -1.0 / v),
+    "signpowc": (lambda v, p: np.sign(v) * np.power(np.abs(v), p), _signpow_d1, _signpow_d2),  # signpower(v, p)
     "powc": (lambda v, p: np.power(v, p), _powc_d1, _powc_d2),  # v ** p with constant p
 }
 
@@ -280,8 +307,8 @@ class CompiledNLSystem:
                 memo[nid] = self._add_op(node.op, memo[id(node.arg)], -1, 0.0)
             elif isinstance(node, NLBinOp):
                 a, b = memo[id(node.left)], memo[id(node.right)]
-                if node.op == "**" and isinstance(node.right, NLConst):
-                    memo[nid] = self._add_op("powc", a, -1, node.right.value)
+                if node.op in ("**", "signpower") and isinstance(node.right, NLConst):
+                    memo[nid] = self._add_op("powc" if node.op == "**" else "signpowc", a, -1, node.right.value)
                 else:
                     memo[nid] = self._add_op(node.op, a, b, node.mu if isinstance(node, NLSmoothMin) else 0.0)
             else:

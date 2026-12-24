@@ -118,7 +118,17 @@ SUPPORTED_OPTIONS = {
     "mcprholdfx",
     "profile",
     "profiletol",
+    "solver",
+    "solveopt",
+    "intvarup",
 }
+# These only change reports, memory or numerical derivatives of GAMS, so nothing follows from them here
+IGNORED_OPTIONS = {
+    "asyncsollst", "bratio", "dispwidth", "dmpopt", "dmpsym", "dmpusersym", "dualcheck", "eject", "fddelta", "fdopt",
+    "maxgenericfiles", "measure", "memorystat", "reform", "solslack", "subsystems", "work", "workspace",
+}
+# Only these values mean what OpenGAMS does
+FIXED_OPTIONS = {"solveopt": ("merge", 1), "intvarup": (0,)}
 
 FIELD_OPTIONS = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 
@@ -221,6 +231,7 @@ class ModelSymbol:
     description: str = ""
     equations: list[str] = field(default_factory=list)
     excluded_equations: list[str] = field(default_factory=list)
+    from_all: frozenset[str] = frozenset()  # equations that `all` stood for when the model was declared
     pairs: dict[str, Match] = field(default_factory=dict)  # of an MCP, by equation
     options: dict[str, Any] = field(default_factory=dict)
     results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
@@ -318,11 +329,11 @@ class ExecutionContext:
 
 
 class LoopControl(Exception):
-    """break (``leave``) or continue."""
+    """break, which ends ``levels`` loops, or continue (0)."""
 
-    def __init__(self, leave: bool) -> None:
+    def __init__(self, levels: int) -> None:
         super().__init__()
-        self.leave = leave
+        self.levels = levels
 
 
 DECLARATIONS: dict[type[ast.Statement], str] = {
@@ -419,7 +430,7 @@ class GAMSRuntime:
                 raise
             raise exc.locate(program.source_map.origin(exc.line or stmt.line))
         except LoopControl as exc:
-            raise EvaluationError("break or continue outside a loop", stmt.line) from exc
+            raise EvaluationError("break or continue outside a loop, or break out of more loops than there are", stmt.line) from exc
 
     def _mode(self, name: str, line: int) -> Union[bool, str]:
         """State of the $on<name>/$off<name> switch at a preprocessed source line."""
@@ -488,7 +499,7 @@ class GAMSRuntime:
             self._exec_repeat(stmt, env)
         elif isinstance(stmt, (ast.BreakStmt, ast.ContinueStmt)):
             if stmt.cond is None or self._eval_cond(stmt.cond, env):
-                raise LoopControl(isinstance(stmt, ast.BreakStmt))
+                raise LoopControl(stmt.levels if isinstance(stmt, ast.BreakStmt) else 0)
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
 
@@ -573,7 +584,9 @@ class GAMSRuntime:
             for s in body:
                 self._exec_stmt(s, env)
         except LoopControl as control:
-            return not control.leave
+            if control.levels > 1:
+                raise LoopControl(control.levels - 1) from None
+            return not control.levels
         return True
 
     def _exec_repeat(self, stmt: ast.RepeatStmt, env: IndexEnv) -> None:
@@ -642,8 +655,13 @@ class GAMSRuntime:
                     continue
                 raise EvaluationError(f"Unknown or unsupported option {key!r}", stmt.line)
 
+            if key in IGNORED_OPTIONS and kind != "format":
+                continue
             if key not in SUPPORTED_OPTIONS:
                 raise EvaluationError(f"Unknown or unsupported option {key!r}", stmt.line)
+
+            if key in FIXED_OPTIONS and val not in FIXED_OPTIONS[key]:
+                raise EvaluationError(f"Option {key} = {val} is not supported, only {FIXED_OPTIONS[key][0]}", stmt.line)
 
             if key in ("clear", "kill"):
                 if kind != "assign" or not isinstance(val, str):
@@ -659,7 +677,7 @@ class GAMSRuntime:
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     raise EvaluationError(f"Option {key!r} requires a finite integer value, got {val!r}", stmt.line)
                 ival = int(val)
-                if ival < 0:
+                if ival < 0 and key != "threads":  # -n: all but n cores
                     raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
                 val = ival
             elif key in ("optcr", "optca", "reslim", "profiletol"):
@@ -980,6 +998,7 @@ class GAMSRuntime:
 
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:
         for item in stmt.items:
+            item = self._with_domain(item, item.data)
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             sym = ParamSymbol(
@@ -1024,7 +1043,17 @@ class GAMSRuntime:
                 sym.has_initial_data = True
                 self.ctx.initial_params[item.name] = sym.clone()
 
+    def _with_domain(self, item: Any, data: Mapping[Key, float]) -> Any:
+        """A data statement without domain uses the declared one, or else the universe."""
+        if item.domain or not data or () in data:
+            return item
+        existing = self.ctx.params.get(item.name)
+        domain = existing.domain if existing is not None else []
+        return replace(item, domain=list(domain) or ["*"] * max(
+            len(full) for key in data for full in self._expand_key(key, item.line)))
+
     def _exec_table_decl(self, stmt: ast.TableDecl) -> None:
+        stmt = self._with_domain(stmt, stmt.data)
         if stmt.domain:
             self._validate_domain_sets(stmt.domain, stmt.line)
         sym = ParamSymbol(
@@ -1232,12 +1261,13 @@ class GAMSRuntime:
             equations: dict[str, None] = {}
             excluded: dict[str, None] = {}
             pairs: dict[str, Match] = {}
+            from_all: set[str] = set()
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-")
                 matches: Mapping[str, Match] = {}
                 if n in item.pairs:  # "-eq.var" never removes an equation: it matches the flipped one
                     match = self._model_match(name, item.pairs[n], remove, item.line)
-                    if remove and (name in equations or ("all" in equations and name not in excluded)):
+                    if remove and name in equations:
                         raise EvaluationError(
                             f"Model {item.name!r}: '{match.text(name)}' adds the flipped equation, but {name!r} is already "
                             f"in the model. '-{name}' removes it, and '-{name}, {match.text(name)}' flips it", item.line)
@@ -1245,8 +1275,13 @@ class GAMSRuntime:
                     matches = {name: match}
                 elif name in self.ctx.models and name not in self.ctx.eqs:
                     matches = self.ctx.models[name].pairs
-                if name == "all":  # brings back what was removed before it
+                if name == "all" and "all" not in self.ctx.eqs:
+                    # The equations declared up to here, also those removed before, in the order of declaration
+                    equations = dict.fromkeys([*self.ctx.eqs, *equations])
+                    from_all.update(self.ctx.eqs)
                     excluded.clear()
+                    continue
+                from_all.discard(name)
                 target, other = (excluded, equations) if remove else (equations, excluded)
                 for en in self._model_equations(name):
                     target[en] = None
@@ -1265,7 +1300,7 @@ class GAMSRuntime:
             if model.defined and self._mode("multi", item.line) != "r":
                 raise EvaluationError(f"Model {item.name!r} is already defined (use $onMultiR to replace it)", item.line)
             model.equations, model.excluded_equations, model.defined = list(equations), list(excluded), True
-            model.pairs = pairs
+            model.pairs, model.from_all = pairs, frozenset(from_all)
 
     def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
         """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
@@ -1856,6 +1891,9 @@ class GAMSRuntime:
                 if en not in self.ctx.eqs:
                     raise ModelError(f"Model {model_name!r} references unknown equation {en!r}")
                 if self.ctx.eqs[en].definition is None:
+                    if en in m.from_all:
+                        self.notice(f"Model {m.name!r}: equation {en!r} of 'all' has no definition and is left out")
+                        continue
                     raise ModelError(f"Equation {en!r} declared but never defined with '..'")
                 if en not in eq_names:
                     eq_names.append(en)
@@ -1925,13 +1963,14 @@ class GAMSRuntime:
                     eq.expr_text = "<nonlinear expression>"
 
         # Map problem type strictly (no silent MINLP -> NLP coercion)
+        relaxed = {"rminlp": "nlp", "rmiqcp": "qcp"}.get(problem_type_str.lower())
         try:
-            ptype = ProblemType(problem_type_str.lower())
+            ptype = ProblemType(relaxed or problem_type_str.lower())
         except ValueError as exc:
             raise ModelError(f"Unsupported model type {problem_type_str!r}") from exc
 
-        # RMIP relaxes discrete variables to continuous
-        if ptype == ProblemType.RMIP:
+        # The relaxed types make discrete variables continuous
+        if ptype == ProblemType.RMIP or relaxed:
             for v in var_list:
                 if v.var_type in (VarType.BINARY, VarType.INTEGER):
                     v.var_type = VarType.POSITIVE
@@ -1972,12 +2011,15 @@ class GAMSRuntime:
 
         constant: dict[Key, EquationIR] = {}  # rows without variables
         try:
-            for key, lhs, rhs in self.ev.unit(edef, "equation", {}, self._equation_rows(esym), in_equation=True)({}):
+            for key, lhs, rhs, vacuous in self.ev.unit(edef, "equation", {}, self._equation_rows(esym), in_equation=True)({}):
+                if vacuous and match is not None:
+                    raise EvaluationError("An infinite side is not possible in an equation that is matched with a variable")
                 if flipped:
                     lhs, rhs = (-side if isinstance(side, float) else sym_neg(side) for side in (lhs, rhs))
                 diff = sym_sub(lhs, rhs)
                 row = EquationIR(
-                    row=len(rows), symbol=esym.name, indices=key, sense=sense, description=esym.description,
+                    row=len(rows), symbol=esym.name, indices=key, sense=EqSense.FREE if vacuous else sense,
+                    description=esym.description,
                     scale=esym.scale[key], exact=functools.partial(originals.get, esym.name, key),
                 )
                 if isinstance(diff, (float, AffineExpr)):
@@ -1985,7 +2027,8 @@ class GAMSRuntime:
                     row.linear_coeffs = diff.coeffs
                     row.rhs = 0.0 if diff.const == 0.0 else -diff.const
                     if hold_fixed and not diff.coeffs and match is None:
-                        constant[key] = row
+                        if not vacuous:
+                            constant[key] = row
                         continue
                 else:
                     assert isinstance(diff, NLNode)
@@ -2008,25 +2051,42 @@ class GAMSRuntime:
 
     def _equation_rows(
         self, esym: EqSymbol, keys: Optional[set[Key]] = None
-    ) -> Callable[[Scope], Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]]:
-        """Compiles the labels, left and right side of all rows of an equation, or of those in ``keys``."""
+    ) -> Callable[[Scope], Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr, bool]]]]:
+        """Compiles the labels, left and right side of all rows of an equation, or of those in ``keys``.
+
+        The last item tells that the row always holds, as ``x =l= inf`` does; its infinite side is given as 0.
+        """
         edef = esym.definition
         assert edef is not None
 
-        def compiled(scope: Scope) -> Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]:
+        def compiled(scope: Scope) -> Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr, bool]]]:
             domain = self.ev.domain(edef.indices, conjuncts(edef.cond), scope, edef.line, strict=False)
             walk = domain.walk(ordered=True)
             plan = self.ev.key(edef.indices, scope, filters=True)
-            if plan.lags:
-                raise EvaluationError(f"Lag/lead in the head of equation {esym.name!r} is not supported", edef.line)
             build = self.ev.check(esym.name, esym.domain, plan, edef.line, not esym.domain)
             left, right = self.ev.sym(edef.lhs, scope), self.ev.sym(edef.rhs, scope)
+            # The infinity that makes a side without variables hold for any finite value of the other one
+            limits = {"=l=": (-INF, INF), "=g=": (INF, -INF)}.get(edef.sense)
+            bounds = [
+                (n, self.ev.num(side, scope), limits[n]) for n, side in enumerate((edef.lhs, edef.rhs))
+                if not self.ev.has_variable(side)] if limits and self.ev.has_variable(
+                    ast.BinaryOp(edef.line, "-", edef.lhs, edef.rhs)) else []
 
-            def generate(f: Frame) -> Iterator[tuple[Key, SymExpr, SymExpr]]:
+            def generate(f: Frame) -> Iterator[tuple[Key, SymExpr, SymExpr, bool]]:
+                seen: set[Key] = set()
                 for _ in walk(f):
                     key = build(f)
-                    if keys is None or key in keys:
-                        yield key, left(f), right(f)
+                    if plan.lags:  # e(t+1) has a row wherever t+1 exists
+                        if None in key:
+                            continue
+                        if key in seen:
+                            raise EvaluationError(
+                                f"The lags in the head of equation {esym.name!r} give {'.'.join(key)!r} twice", edef.line)
+                        seen.add(key)
+                    if keys is not None and key not in keys:
+                        continue
+                    vacuous = next((n for n, value, limit in bounds if value(f) == limit), None)
+                    yield key, 0.0 if vacuous == 0 else left(f), 0.0 if vacuous == 1 else right(f), vacuous is not None
 
             return generate
 
@@ -2051,7 +2111,7 @@ class GAMSRuntime:
         with self.ev.unfolded(variable):
             generate = self._equation_rows(self.ctx.eqs[equation], keys)(scope)
         rows: dict[Key, NLNode] = {}
-        for key, lhs, rhs in generate(scope.unit.start({})):
+        for key, lhs, rhs, _ in generate(scope.unit.start({})):
             node: NLNode = NLBinOp("-", _to_nl(lhs), _to_nl(rhs))
             rows[key] = NLUnaryOp("-", node) if match is not None and match.flipped else node
         return rows
@@ -2091,7 +2151,7 @@ class GAMSRuntime:
             return
 
         # Pick solver override: CLI forced_solver > GAMS option <problem_type> > default registry
-        solver_pref = self.forced_solver or problem.options.get(problem.problem_type.value)
+        solver_pref = self.forced_solver or problem.options.get(stmt.problem_type, problem.options.get("solver"))
         if self.solve_callback is not None:
             result = self.solve_callback(problem, str(solver_pref) if solver_pref else None)
         else:

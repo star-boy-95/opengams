@@ -162,7 +162,7 @@ class NLNode:
                 rstr = rendered[id(node.right)]
                 if isinstance(node, NLSmoothMin):
                     rendered[nid] = f"{node.op}({lstr}, {rstr}, {node.mu!r})"
-                elif node.op in ("min", "max"):
+                elif node.op in ("min", "max", "signpower"):
                     rendered[nid] = f"{node.op}({lstr}, {rstr})"
                 elif node.op == "+":
                     # Flatten associative '+' chains so exported large sums do not deeply nest parentheses
@@ -324,6 +324,18 @@ class NLUnaryOp(NLNode):
             return math.acos(v)
         if op == "sigmoid":
             return sigmoid(v)
+        if op in ("sinh", "cosh"):
+            if abs(v) > 709.0:
+                raise EvaluationError(f"Overflow in {op}({v})")
+            return math.sinh(v) if op == "sinh" else math.cosh(v)
+        if op == "tanh":
+            return math.tanh(v)
+        if op == "errorf":
+            return 0.5 * math.erfc(-v / math.sqrt(2.0))
+        if op == "entropy":
+            if v < 0.0:
+                raise EvaluationError(f"Domain error in entropy({v}): argument must be >= 0")
+            return -v * math.log(v) if v else 0.0
         raise EvaluationError(f"Unsupported nonlinear unary op: {op}")
 
     def _backward(self, adj, values, adjoints, grad) -> None:
@@ -378,6 +390,18 @@ class NLUnaryOp(NLNode):
             d = -1.0 / math.sqrt(rem)
         elif op == "sigmoid":
             d = sigmoid(v) * sigmoid(-v)
+        elif op == "sinh":
+            d = math.cosh(v)
+        elif op == "cosh":
+            d = math.sinh(v)
+        elif op == "tanh":
+            d = 1.0 - values[id(self)] ** 2
+        elif op == "errorf":
+            d = math.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
+        elif op == "entropy":
+            if v <= 0.0:
+                raise EvaluationError(f"Singular derivative in entropy({v}) at 0")
+            d = -1.0 - math.log(v)
         else:
             d = 0.0
         aid = id(self.arg)
@@ -429,6 +453,11 @@ class NLBinOp(NLNode):
             return a if a <= b else b
         if op == "max":
             return a if a >= b else b
+        if op == "signpower":  # sign(a) * abs(a)**b, with a constant b > 0
+            try:
+                return math.copysign(math.pow(abs(a), b), a)
+            except OverflowError as exc:
+                raise EvaluationError(f"Overflow in signpower({a}, {b})") from exc
         raise EvaluationError(f"Unsupported nonlinear binary op: {op}")
 
     def _backward(self, adj, values, adjoints, grad) -> None:
@@ -479,6 +508,10 @@ class NLBinOp(NLNode):
                 val = values[id(self)]
                 adjoints[lid] = adjoints.get(lid, 0.0) + adj * b * math.pow(a, b - 1.0)
                 adjoints[rid] = adjoints.get(rid, 0.0) + adj * val * math.log(a)
+        elif op == "signpower":
+            if a == 0.0 and b < 1.0:
+                raise EvaluationError(f"Singular derivative at 0 for signpower with exponent {b}")
+            adjoints[lid] = adjoints.get(lid, 0.0) + adj * b * math.pow(abs(a), b - 1.0)
         elif op == "min":
             if a <= b:
                 adjoints[lid] = adjoints.get(lid, 0.0) + adj
@@ -749,6 +782,16 @@ def sym_unary_func(name: str, a: SymExpr) -> SymExpr:
         val = NLUnaryOp(name, node)._forward([], {id(node): aa.const})
         return sym_const(val)
     return NLUnaryOp(name, _to_nl(a))
+
+
+def sym_signpower(a: SymExpr, b: SymExpr) -> SymExpr:
+    """Symbolic signpower(x, p); as in GAMS, p must be a positive constant."""
+    aa, ab = _as_affine(a), _as_affine(b)
+    if ab is None or not ab.is_constant() or not ab.const > 0.0:
+        raise EvaluationError("signpower() needs a constant exponent above 0 inside an equation")
+    if aa is not None and aa.is_constant():
+        return sym_const(math.copysign(math.pow(abs(aa.const), ab.const), aa.const))
+    return NLBinOp("signpower", _to_nl(a), NLConst(ab.const))
 
 
 def sym_minmax(name: str, args: list[SymExpr]) -> SymExpr:

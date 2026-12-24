@@ -14,13 +14,14 @@ from dataclasses import dataclass
 
 from opengams.errors import LexError
 from opengams.lang.preprocessor import PreprocessedSource, preprocess_gams
+from opengams.lang.symbols import APOSTROPHE
 
 __all__ = ["PreprocessedSource", "Token", "preprocess_gams", "tokenize"]
 
 
 @dataclass
 class Token:
-    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, CODE (embeddedCode block, by first line), EOF
+    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, CODE (embeddedCode block, by first line), APOSTROPHE (a lone quote), EOF
     value: str
     line: int
     col: int
@@ -73,6 +74,13 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             quote = ch
             start_col = col
             start_off = i
+            end = src.find("\n", i)
+            if src.find(quote, i + 1, n if end < 0 else end) < 0 or APOSTROPHE.match(src, i):
+                # Fine in descriptive text ("j's share"); the parser refuses it everywhere else
+                tokens.append(Token("APOSTROPHE", quote, line, col, i))
+                i += 1
+                col += 1
+                continue
             i += 1
             col += 1
             buf: list[str] = []
