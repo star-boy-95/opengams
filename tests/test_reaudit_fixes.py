@@ -1148,8 +1148,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(c_fsum_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
         self.assertAlmostEqual(c_fsum_mip.solves[0].result.objective_value, 1.0, places=6)
 
-        # Astra #2: constrained NLP flat-tail with closer equation caps (1e12, 1.4e10, 1.1e10, 1.0004e10)
-        for cap_val in (1e12, 1.4e10, 1.1e10, 1.0004e10):
+        # Astra #2: constrained NLP flat-tail with closer equation caps (down to 1.000015e10)
+        for cap_val in (1e12, 1.4e10, 1.1e10, 1.0004e10, 1.000015e10):
             for c_src, c_target in (
                 (
                     f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "

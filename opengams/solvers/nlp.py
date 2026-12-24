@@ -896,6 +896,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                 1e-6 / max(abs(g_cur_j), 1e-18) if math.isfinite(g_cur_j) and g_cur_j != 0.0 else 0.0,
                             )
                             big_delta = 0.5 * max_step
+                            last_infeas: Optional[float] = None
                             for _ in range(48):
                                 if big_delta < min_step or time.perf_counter() >= deadline:
                                     break
@@ -903,12 +904,31 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                 xp_big[j] = x[j] + big_delta * d_sign
                                 bv1, bv2 = compute_violations(xp_big)
                                 if bv1 > feas_vraw_lim or bv2 > feas_vscl_lim:
+                                    last_infeas = big_delta
                                     big_delta *= 0.5
                                     continue
+                                if last_infeas is not None:
+                                    # Refine the feasible step toward the constraint boundary via bisection
+                                    lo_d, hi_d = big_delta, last_infeas
+                                    for _ in range(12):
+                                        if time.perf_counter() >= deadline:
+                                            break
+                                        mid_d = 0.5 * (lo_d + hi_d)
+                                        xp_mid = list(x)
+                                        xp_mid[j] = x[j] + mid_d * d_sign
+                                        mv1, mv2 = compute_violations(xp_mid)
+                                        if mv1 <= feas_vraw_lim and mv2 <= feas_vscl_lim:
+                                            lo_d = mid_d
+                                        else:
+                                            hi_d = mid_d
+                                    big_delta = lo_d
+                                    xp_big = list(x)
+                                    xp_big[j] = x[j] + big_delta * d_sign
                                 xp_small = list(x)
                                 xp_small[j] = x[j] + 0.1 * big_delta * d_sign
                                 sv1, sv2 = compute_violations(xp_small)
                                 if sv1 > feas_vraw_lim or sv2 > feas_vscl_lim:
+                                    last_infeas = big_delta
                                     big_delta *= 0.5
                                     continue
                                 po_small, g_small_vec = eval_objective_raw(xp_small)
