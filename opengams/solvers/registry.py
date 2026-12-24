@@ -240,11 +240,12 @@ class SolverRegistry:
         return result
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
+        requested = self._solvers.get((solver_name or "").lower())
         if (
             solver_name
             and problem.problem_type in MINLP_TYPES
             and solver_name.lower() in OTHER_MINLP_SOLVERS
-            and not (solver_name.lower() in self._solvers and self._solvers[solver_name.lower()].is_available())
+            and not (requested and requested.is_available() and requested.supports(problem.problem_type))
         ):
             result = self._solve(problem, None)
             notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"

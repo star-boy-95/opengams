@@ -506,6 +506,7 @@ def _minus(form, value):
 
 
 class BonminTests(Case):
+    SQUARE = DECLARE + "Equations o; o.. z =e= sqr(n - 2.6) + sqr(x - 1);" + END
     MODEL = (DECLARE + "Equations o, c, d, f; c.. x + n =g= 2.5; d.. log(x + 1) + b =l= 3 - entropy(y); y.lo = 0.1; y.up = 2; f.. x =n= 1;"
              " o.. z =e= sqr(n - 1) + 2*x*x - log2(x + 1) + max(x, y) + 3;" + END)
 
@@ -580,6 +581,8 @@ class BonminTests(Case):
         names = [self.problem().variables[col].symbol for col in order]
         with self.fake(self.solution([good[name] for name in names])):
             result = solve(source)
+            relaxed = solve("option rminlp = bonmin; " + self.SQUARE + "Solve m using RMINLP min z;")  # not one of its types
+        self.assertEqual((relaxed.solver_name, relaxed.model_status), ("auglag", LOCAL), relaxed.message)
         self.assertEqual((result.solver_name, result.model_status), ("bonmin", INTEGER), result.message)
         self.assertAlmostEqual(result.objective_value, 1 + 0.5 - math.log2(1.5) + 0.5 + 3, places=4)
         with self.fake(self.solution([good[name] for name in names], code=421)):
