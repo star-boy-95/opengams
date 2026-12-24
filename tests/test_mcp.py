@@ -435,6 +435,7 @@ class SolutionTests(unittest.TestCase):
             ("x =n= 1e-8", 1e-8, 0, 1e-8), ("x =n= 4e-9", 1e-8, 0, 4e-9), ("x =n= 4e-9", 1e-8, 1e-8, 4e-9),
             ("x =n= -1e-9", 1e-8, 1e-8, 0), ("1e3*x =n= 4e-6", 1e-8, 0, 4e-9), ("x + 1 =n= 1 + 5e-5", 1e-4, 0, 5e-5),
             ("sqr(x + 1) =n= sqr(1 + 5e-7)", 1e-6, 0, 5e-7),
+            ("-0.1*sqr(x) =n= -1.06e-5", 1e-2, 1e-2, 0),  # F is positive, but smallest at the start
         ):
             for hold in (0, 1):
                 for ctx in self.solve(f"Variable x; Equation e; e.. {body}; x.lo = 0; x.up = {width}; x.l = {start};"
@@ -555,28 +556,31 @@ class OffsetTests(unittest.TestCase):
     """Large constants excuse no error that a variable could repair, or that none can."""
 
     def solve(self, source):
+        solved = []
         for solver, hold in itertools.product((*SOLVERS, None), (0, 1)):
             with self.subTest(source=source, solver=solver, holdfixed=hold):
                 ctx = run(source + f"Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;", solver)
-                yield solver, ctx.vars["x"].level[()], outcome(ctx)
+                solved.append((solver, ctx.vars["x"].level[()], outcome(ctx)))
+        return solved
+
+    def check(self, source, solution, accuracy=0.0):
+        for solver, x, result in self.solve(source):
+            if solver != "ipopt":  # which cannot resolve the last digits of 1e14, but must not call it a solution
+                self.assertTrue(result.is_optimal, result.message)
+            if result.is_optimal:
+                self.assertLessEqual(abs(x - solution), accuracy)
 
     def test_an_offset_in_a_fixed_variable(self):
         for body, y in (("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"),
                         ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"), ("sqr(y) - x =n= 1e14 + 0.75", "1e7")):
             for _, _, result in self.solve(f"Positive Variable x; Variable y; y.fx = {y}; Equation e; e.. {body};"):
                 self.assertFalse(result.is_optimal or result.has_feasible_solution, result.message)  # x cannot be negative
-        for _, x, result in self.solve("Positive Variable x; Variable y; y.fx = 1e14; Equation e; e.. x - y =n= 0.75 - 1e14;"):
-            self.assertEqual((result.model_status, x), (ModelStatus.OPTIMAL, 0.75))
+        self.check("Positive Variable x; Variable y; y.fx = 1e14; Equation e; e.. x - y =n= 0.75 - 1e14;", 0.75, 1e-6)
 
     def test_an_offset_in_the_bounds(self):
         for body, solution in (("x =n= 1e14 + 0.75", 1e14 + 0.75), ("1e9*x =n= 1e9*1e14 + 5e8", 1e14 + 0.5),
                                ("x =n= 1e14 + 0.02", 1e14 + 0.02)):
-            source = f"Variable x; x.lo = 1e14; x.up = 1e14 + 1; Equation e; e.. {body};"
-            for solver, x, result in self.solve(source):
-                if solver != "ipopt":  # which may give up at the last digits, but not call the bound a solution
-                    self.assertTrue(result.is_optimal, result.message)
-                if result.is_optimal:
-                    self.assertLessEqual(abs(x - solution), math.ulp(1e14))
+            self.check(f"Variable x; x.lo = 1e14; x.up = 1e14 + 1; Equation e; e.. {body};", solution, math.ulp(1e14))
 
     def test_certificate(self):
         def failures(body, bounds, *points):

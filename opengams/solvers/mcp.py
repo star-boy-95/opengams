@@ -417,6 +417,8 @@ class _Newton:
                 if lo > -math.inf or up < math.inf:  # move off the bound
                     step = abs(step) if lo > -math.inf else -abs(step)
                 x[k] = min(max(x[k] + step, lo), up)
+                if up - lo < abs(step):  # the step would always end at the same bound
+                    x[k] = rng.choice((lo, up, rng.uniform(lo, up)))
             out.append((x, size == 1.0))
         return out
 
