@@ -14,8 +14,10 @@ from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
 
+# In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
+APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
 _TOKEN = re.compile(
-    r"""'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
+    APOSTROPHE.pattern + r"""|'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
 )
 _KINDS = {
     "set": "set", "sets": "set",
@@ -28,7 +30,7 @@ _KINDS = {
     "alias": "alias",
 }
 _PREFIXES = {
-    "singleton": "set", "free": "var", "positive": "var", "nonnegative": "var", "negative": "var",
+    "singleton": "set", "free": "var", "positive": "var", "nonnegative": "var", "negative": "var", "nonpositive": "var",
     "binary": "var", "integer": "var", "sos1": "var", "sos2": "var", "semicont": "var", "semiint": "var",
 }
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
@@ -47,6 +49,10 @@ class SymbolScanner:
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
+        self.delim = self.eps = False  # states of $onDelim and $onEps for the line being fed
+        self._delim_lines: set[int] = set()  # lines of _raw under these switches
+        self._eps_lines: set[int] = set()
+        self._raw_line = 0
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
         self.data: dict[str, Optional[Records]] = {}
@@ -222,7 +228,7 @@ class SymbolScanner:
 
     def _parse_data(self, raw: str) -> Optional[Records]:
         from opengams.errors import ParseError
-        from opengams.lang.parser import _parse_param_data, _parse_set_data, _parse_table_body
+        from opengams.lang.parser import DataSwitches, _parse_param_data, _parse_set_data, _parse_table_body, _undelimited
 
         if "%" in raw:  # unresolved %variables%
             return None
@@ -241,11 +247,14 @@ class SymbolScanner:
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
+        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines))
         try:
             if self._kind == "set":
+                raw = _undelimited(raw, dim, switches, "set", 0)
                 records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False)}
             else:
-                values, eps = (_parse_table_body if self._table else _parse_param_data)(raw, dim, 0, fold=False)
+                parse = _parse_table_body if self._table else _parse_param_data
+                values, eps = parse(raw, dim, 0, fold=False, switches=switches)
                 records = {key: EPS if key in eps else value for key, value in values.items()}
         except ParseError:
             return None
@@ -256,6 +265,8 @@ class SymbolScanner:
     def feed(self, line: str, partial: bool = False) -> None:
         end = 0
         self._line_start = True
+        if self._state in ("data", "table"):
+            self._mark_line()
         for match in _TOKEN.finditer(line if partial else line + "\n"):
             token = match.group()
             if self._state in ("data", "table"):
@@ -263,6 +274,17 @@ class SymbolScanner:
             end = match.end()
             self._scan(token)
             self._line_start = False
+
+    def _start_data(self) -> None:
+        self._raw, self._raw_line = "", 0
+        self._delim_lines.clear()
+        self._eps_lines.clear()
+
+    def _mark_line(self) -> None:
+        if self.delim:
+            self._delim_lines.add(self._raw_line)
+        if self.eps:
+            self._eps_lines.add(self._raw_line)
 
     def _begin(self, keyword: str) -> None:
         self._kind = _PREFIXES.get(keyword) or _KINDS[keyword]
@@ -304,7 +326,8 @@ class SymbolScanner:
                 self.kinds[low] = self._kind
                 self.spelled[low] = token
             if self._kind == "var" and (low not in self.types or self._keyword in _PREFIXES):
-                self.types[low] = {"variable": "free", "variables": "free", "nonnegative": "positive"}.get(
+                self.types[low] = {"variable": "free", "variables": "free", "nonnegative": "positive",
+                    "nonpositive": "negative"}.get(
                     self._keyword, self._keyword
                 )
             elif self._keyword in ("scalar", "scalars"):
@@ -329,12 +352,13 @@ class SymbolScanner:
                 self.domains[self._name].append(low if low != self._name else "*")  # "Set s(s)" occurs
         elif token == "/" and not self._table:
             self._state = "data"
-            self._raw = ""
+            self._start_data()
+            self._mark_line()
         elif token == ";":
             self._state = "start"
         elif token == "\n":
             self._state = "table" if self._table else "after"
-            self._raw = ""
+            self._start_data()
             if self._table and self._name:
                 self.defined.add(self._name)
         elif token == ",":
@@ -357,6 +381,7 @@ class SymbolScanner:
     def _in_data(self, token: str, low: str) -> None:
         if token != "/":
             self._raw += token
+            self._raw_line += token == "\n"
             return
         if self._name:
             self._add_data(self._name, self._raw)
@@ -365,6 +390,7 @@ class SymbolScanner:
     def _in_table(self, token: str, low: str) -> None:
         if token != ";":
             self._raw += token
+            self._raw_line += token == "\n"
             return
         if self._name:
             self._add_data(self._name, self._raw)

@@ -114,9 +114,9 @@ class ModelStatementTests(unittest.TestCase):
                 self.assertEqual(self.matches(f"Model m1 / e.x, f.y /, m2 / -e.x, f.y /, m / {text} /;"),
                                  (list(equations), pairs))
         equations, pairs = self.matches("Model m / all - e - e.x, f.y /;")
-        self.assertEqual((equations, pairs), (["all", "e", "f"], {"e": "-x", "f": "y"}))
+        self.assertEqual((equations, pairs), ([*"fghe"], {"e": "-x", "f": "y"}))
         equations, pairs = self.matches("Model m / all, e.x, f.y /;")
-        self.assertEqual((equations, pairs), (["all", "e", "f"], {"e": "x", "f": "y"}))
+        self.assertEqual((equations, pairs), ([*"efgh"], {"e": "x", "f": "y"}))
 
     def test_errors(self):
         for text, message in (

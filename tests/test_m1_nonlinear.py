@@ -218,9 +218,12 @@ class TestCNSModels(unittest.TestCase):
                     registry.solve(problem, name)
 
     @unittest.skipIf(HAS_IPOPT, "IPOPT installed")
-    def test_missing_ipopt_is_explained(self):
+    def test_cns_without_ipopt(self):
+        result = run(SQUARE + "Solve m using CNS;").solves[0].result
+        self.assertEqual((result.solver_name, result.model_status), ("mcp", ModelStatus.SOLVED))
+        large = "Set i / 1*501 /; Variable x(i); Equation e(i); e(i).. x(i) =e= 1; Model m / e /; Solve m using CNS;"
         with self.assertRaisesRegex(SolverError, r"opengams\[ipopt\]"):
-            run(SQUARE + "Solve m using CNS;")
+            run(large)
 
 
 def random_problem(rng: random.Random, n: int = 6, m: int = 25) -> OptimizationProblem:

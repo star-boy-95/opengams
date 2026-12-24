@@ -54,7 +54,7 @@ class _Area:
 class _File:
     def __init__(self, name: str, path: str) -> None:
         self.name = name
-        self.path = path  # as declared, or renamed
+        self.path = path  # as declared, or renamed; "" stands for the log
         self.target: Optional[str] = None  # resolved path while open
         self.attrs: dict[str, float] = dict(_DEFAULTS)
         self.areas = {kind: _Area() for kind in ("title", "header", "window")}
@@ -84,7 +84,7 @@ class PutFiles:
 
     def declare(self, item: ast.FileDeclItem) -> None:
         if item.name not in self.files:
-            self.files[item.name] = _File(item.name, item.path or f"{item.name}.put")
+            self.files[item.name] = _File(item.name, f"{item.name}.put" if item.path is None else item.path)
 
     def is_file(self, name: str) -> bool:
         """Whether ``name.attr`` is a put file attribute; "file" stands for the current file."""
@@ -189,7 +189,7 @@ class PutFiles:
 
     def _open(self, f: _File) -> None:
         if f.target is None:
-            f.target = self.open_path(f.path)
+            f.target = self.open_path(f.path) if f.path else ""
 
     def _put(self, f: _File, kind: str, item: ast.PutItem, env: Any) -> None:
         area = f.areas[kind]
@@ -324,13 +324,20 @@ class PutFiles:
         if f.attrs["pc"] != 7:  # GAMS drops blanks at the end of a line; run_sens.gms counts on it
             f.pages = [[ln.rstrip(" ") for ln in page] for page in f.pages]
         content = "".join(ln + "\n" for page in f.pages for ln in page)
+        if not f.target:
+            for line in content.splitlines():
+                self.utility("log", line, self._line)
+        else:
+            self._write_out(f, content)
+        f.target, f.pages, f.page_count = None, [], 0
+        f.areas = {kind: _Area() for kind in f.areas}
+
+    def _write_out(self, f: _File, content: str) -> None:
         try:
             with open(f.target, "a" if f.attrs["ap"] else "w", encoding="utf-8", newline="") as handle:
                 handle.write(content)
         except OSError as exc:
             raise EvaluationError(f"Cannot write put file {f.path!r}: {exc.strerror}", self._line) from exc
-        f.target, f.pages, f.page_count = None, [], 0
-        f.areas = {kind: _Area() for kind in f.areas}
 
     # -- put_utility --------------------------------------------------------
 

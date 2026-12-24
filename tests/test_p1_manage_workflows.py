@@ -23,13 +23,14 @@ from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.connect import parse_yaml, run_block
 from opengams.gdx.model import EPS, GdxSymbol, is_eps
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv
-from opengams.ir import ModelStatus, row_violations
+from opengams.ir import ModelStatus, misjudged_rows, row_violations
 from opengams.lang import evaluator
 from opengams.lang.external import _gams_command, start_command
 from opengams.lang.lhs import parse_input, run_lhs, sample
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import Preprocessor, preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.registry import SolverRegistry
 from opengams.studio.server import handle_run_request
 
 
@@ -153,7 +154,15 @@ class SamEstimation(WorkDir):
         # without IPOPT, the built-in solver stops at a feasible point
         solver, statuses = ("ipopt", (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL)) if HAS_IPOPT else (
             "auglag", (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL))
-        ctx = self.gams(source, forced_solver=solver)
+        solve_model = SolverRegistry.solve
+
+        def solve_and_check(registry, problem, solver_name=None):  # the equations as written are known only at the solve
+            result = solve_model(registry, problem, solver_name)
+            self.assertEqual(misjudged_rows(problem, result.primal), [], "a solver would lose its verdict")
+            return result
+
+        with mock.patch.object(SolverRegistry, "solve", solve_and_check):
+            ctx = self.gams(source, forced_solver=solver)
         self.assertEqual([(s.model_name, s.problem.num_eqs, s.problem.num_vars) for s in ctx.solves],
                          [("balance", 32, 35), ("split", 20, 20)])  # as GAMS generates them
         for solve in ctx.solves:

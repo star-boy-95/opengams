@@ -780,15 +780,26 @@ class Equations(Generator):
         out = []
         for env in self.oracle.tuples(items, {}):
             if cond is None or self.oracle.truth(cond, env):
-                diff = padd(self.poly(lhs, env, hold), self.poly(rhs, env, hold), -1.0)
+                always = self.always_holds(spec, env)
+                left = {} if always == "lhs" else self.poly(lhs, env, hold)
+                diff = padd(left, {} if always == "rhs" else self.poly(rhs, env, hold), -1.0)
                 terms = {t: c for t, c in diff.items() if t and c != 0.0}
                 const = diff.get((), 0.0)
                 if hold and not terms:
-                    if infeasible(sense, -const):
+                    if not always and infeasible(sense, -const):
                         raise EvaluationError("infeasible row without variables", 0)
                     continue
-                out.append((name, tuple(env[n] for n in names), sense, terms, const))
+                out.append((name, tuple(env[n] for n in names), "=n=" if always else sense, terms, const))
         return out
+
+    def always_holds(self, spec, env):
+        """The side without variables that is infinite and so makes the row hold, as in x =l= inf."""
+        _, _, _, _, lhs, rhs, sense = spec
+        if sense == "=e=" or not (degree(lhs) or degree(rhs)):
+            return ""
+        up = INF if sense == "=l=" else -INF
+        return next((side for side, x, limit in (("lhs", lhs, -up), ("rhs", rhs, up))
+                     if not degree(x) and self.oracle.eval(x, env) == limit), "")
 
 
 def degree(x):

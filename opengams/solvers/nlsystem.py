@@ -8,11 +8,13 @@ Requires numpy, which every solver that uses this module already depends on.
 
 from __future__ import annotations
 
+import math
 from collections import defaultdict
 from typing import Any, Callable, Optional
 
 import numpy as np
 
+from opengams.errors import EvaluationError
 from opengams.ir import EqSense, ObjSense, OptimizationProblem
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
 
@@ -44,6 +46,26 @@ def _powc_d2(v: Any, f: Any, p: Any) -> Any:
     return np.where(coef == 0.0, 0.0, coef * np.power(v, p - 2.0))
 
 
+def _entropy(v: Any, p: Any) -> Any:
+    return np.where(v == 0.0, 0.0, -v * np.log(v))
+
+
+def _signpow_d1(v: Any, f: Any, p: Any) -> Any:
+    return p * np.power(np.abs(v), p - 1.0)
+
+
+def _signpow_d2(v: Any, f: Any, p: Any) -> Any:
+    coef = p * (p - 1.0)
+    return np.where(coef == 0.0, 0.0, coef * np.sign(v) * np.power(np.abs(v), p - 2.0))
+
+
+_errorf = np.vectorize(lambda v: 0.5 * math.erfc(-v / math.sqrt(2.0)), otypes=[float])
+
+
+def _errorf_d1(v: Any, f: Any, p: Any) -> Any:
+    return np.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
+
+
 # op -> (f(v, p), f'(v, f, p), f''(v, f, p) or None when identically zero); p is the opcode parameter
 UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "exp": (lambda v, p: np.exp(v), lambda v, f, p: f, lambda v, f, p: f),
@@ -72,6 +94,12 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
         lambda v, f, p: -v * (1.0 - v * v) ** -1.5,
     ),
     "sigmoid": (_sigmoid, _sigmoid_d1, lambda v, f, p: _sigmoid_d1(v, f, p) * -np.tanh(0.5 * v)),
+    "sinh": (lambda v, p: np.sinh(v), lambda v, f, p: np.cosh(v), lambda v, f, p: f),
+    "cosh": (lambda v, p: np.cosh(v), lambda v, f, p: np.sinh(v), lambda v, f, p: f),
+    "tanh": (lambda v, p: np.tanh(v), lambda v, f, p: 1.0 - f * f, lambda v, f, p: -2.0 * f * (1.0 - f * f)),
+    "errorf": (lambda v, p: _errorf(v), _errorf_d1, lambda v, f, p: -v * _errorf_d1(v, f, p)),
+    "entropy": (_entropy, lambda v, f, p: -1.0 - np.log(v), lambda v, f, p: -1.0 / v),
+    "signpowc": (lambda v, p: np.sign(v) * np.power(np.abs(v), p), _signpow_d1, _signpow_d2),  # signpower(v, p)
     "powc": (lambda v, p: np.power(v, p), _powc_d1, _powc_d2),  # v ** p with constant p
 }
 
@@ -183,7 +211,9 @@ class CompiledNLSystem:
         jac_rows, jac_cols: COO structure of `jacobian(x)`.
         hess_rows, hess_cols: COO structure of `hessian(x, lam)` (lower triangle, row >= col).
 
-    Non-finite results mark points outside the domain; no exception is raised.
+    Non-finite values of ``constraints`` mark points outside the domain. ``jacobian`` and ``hessian`` raise an
+    EvaluationError where a derivative does not exist, as the scalar graphs do; ``raw_jacobian`` and
+    ``raw_hessian``, for solvers that test their input, return NaN or infinity there.
     """
 
     def __init__(self, problem: OptimizationProblem) -> None:
@@ -280,8 +310,8 @@ class CompiledNLSystem:
                 memo[nid] = self._add_op(node.op, memo[id(node.arg)], -1, 0.0)
             elif isinstance(node, NLBinOp):
                 a, b = memo[id(node.left)], memo[id(node.right)]
-                if node.op == "**" and isinstance(node.right, NLConst):
-                    memo[nid] = self._add_op("powc", a, -1, node.right.value)
+                if node.op in ("**", "signpower") and isinstance(node.right, NLConst):
+                    memo[nid] = self._add_op("powc" if node.op == "**" else "signpowc", a, -1, node.right.value)
                 else:
                     memo[nid] = self._add_op(node.op, a, b, node.mu if isinstance(node, NLSmoothMin) else 0.0)
             else:
@@ -413,10 +443,10 @@ class CompiledNLSystem:
         """
         if not {op for op, *_ in self._forward} <= {"sum", "sqr", "*", "powc"}:
             return False
-        vals = self.hessian(x, lam)
+        vals = self.raw_hessian(x, lam)
         # A polynomial's Hessian is constant iff it agrees at a random second point
         other = np.asarray(x) + np.random.default_rng(1).uniform(1.0, 2.0, self.n)
-        if not np.array_equal(vals, self.hessian(other, lam)):
+        if not np.array_equal(vals, self.raw_hessian(other, lam)):
             return False
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
@@ -487,9 +517,21 @@ class CompiledNLSystem:
         return self._values(x)[self._roots]
 
     def jacobian(self, x: Any) -> Any:
-        return self._gradients(x)[self._jac_slots]
+        return self._finite(self.raw_jacobian(x), "first")
 
     def hessian(self, x: Any, lam: Any) -> Any:
+        return self._finite(self.raw_hessian(x, lam), "second")
+
+    @staticmethod
+    def _finite(values: Any, which: str) -> Any:
+        if not np.all(np.isfinite(values)):
+            raise EvaluationError(f"A {which} derivative is singular or undefined at this point")
+        return values
+
+    def raw_jacobian(self, x: Any) -> Any:
+        return self._gradients(x)[self._jac_slots]
+
+    def raw_hessian(self, x: Any, lam: Any) -> Any:
         """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
         g = self._gradients(x)
         v, d, size = self._v, self._d, self._num_nodes

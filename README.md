@@ -47,7 +47,7 @@ Optional high-performance external solvers (auto-detected automatically when ins
 
 ```bash
 pip install highspy scipy
-pip install "opengams[ipopt]"   # large NLP/QCP/DNLP/MCP and all CNS models; needs the system IPOPT library (e.g. coinor-libipopt-dev >= 3.12)
+pip install "opengams[ipopt]"   # large NLP/QCP/DNLP/MCP/CNS models; needs the system IPOPT library (e.g. coinor-libipopt-dev >= 3.12)
 ```
 
 ## Python Modeling API (`OpenGAMSPy`)

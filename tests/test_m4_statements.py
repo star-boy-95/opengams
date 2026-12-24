@@ -85,7 +85,7 @@ class DomainTests(unittest.TestCase):
         self.assertEqual(show(last("a = x.l(i,j) + x(i,j).l;").expr), "[x.l(i,j) + x.l(i,j)]")
 
     def test_errors(self):
-        for source in ("a = sum(i+1, 1);", "a = sum('x', 1);", "Equation e(t); e(t+1).. a =e= b;",
+        for source in ("a = sum(i+1, 1);", "a = sum('x', 1);",
                        "a = sum((i,j, 1);"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 last(source)
@@ -151,9 +151,9 @@ class StatementTests(unittest.TestCase):
         self.assertTrue(stmts[0].items[0].singleton)
         self.assertEqual(stmts[1].names, ["red", "green", "blue"])
         self.assertEqual([(f.name, f.description, f.path) for f in stmts[2].items],
-                         [("f", "report", "out/a.txt"), ("g", "", "b.txt"), ("h", "", "")])
+                         [("f", "report", "out/a.txt"), ("g", "", "b.txt"), ("h", "", None)])
         self.assertEqual([s.groups for s in stmts[4:]], [[["uel", "*"]], [["i", "ii"], ["j", "jj"], ["k", "kk"]]])
-        for source in ("File f / dir/a.txt /;", "File f / '' /;", "singleton parameter p;"):
+        for source in ("File f / dir/a.txt /;", "singleton parameter p;"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 statements(source)
 
@@ -217,7 +217,7 @@ class StatementTests(unittest.TestCase):
         self.assertEqual((show(stmt.cond), show(stmt.body[1].cond), stmt.body[2].cond), ("[a > 3]", "[a > 2]", None))
         stmt = last("while(a, if(b, break; elseif c1, continue else a = 1));")
         self.assertIsInstance(stmt.body[0], ast.IfStmt)
-        for source in ("repeat( a = 1; );", "loop(i, break 2;);"):
+        for source in ("repeat( a = 1; );", "loop(i, break 0;);"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 last(source)
 

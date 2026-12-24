@@ -16,10 +16,12 @@ import itertools
 import math
 import random
 import time
+from dataclasses import replace
 from typing import Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.ir import (
+    EqSense,
     ModelStatus,
     OptimizationProblem,
     ProblemType,
@@ -28,9 +30,12 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     exact_residual,
+    exact_row,
+    misjudged_rows,
     is_undecided,
     solves_mcp,
 )
+from opengams.lang.precise import middle
 from opengams.solvers.base import SolverBackend
 
 Row = dict[int, float]
@@ -196,7 +201,8 @@ class _Newton:
         self.best: tuple[float, list[float]] = (math.inf, self.start)
         self.polished = self.start
         # Whether the rows lost constants when they were generated, and only the equations as written are right
-        self.exact = self._loses_constants()
+        self.exact = self._loses_constants() or bool(misjudged_rows(problem, self.start, rounding=False))
+        self.slopes = self._exact_slopes() if self.exact else {}
         # Proximal term: weight * (x - center) / col_scale is added to the matched rows
         self.weight = 0.0
         self.center = [0.0] * self.n
@@ -211,6 +217,17 @@ class _Newton:
                 return True
         return False
 
+    def _exact_slopes(self) -> dict[int, dict[int, float]]:
+        """The coefficients of the linear rows as written, by the position of the row."""
+        fixed = {v.col: v.lower for v in self.problem.variables if v.lower == v.upper}
+        out: dict[int, dict[int, float]] = {}
+        for n, eq in enumerate(self.rows):
+            row = exact_row(eq, fixed) if eq.nl_node is None and eq.nl_eval is None else None
+            slopes = {col: middle(factor) for col, factor in row[1].items() if col >= 0} if row is not None else {}
+            if slopes and None not in slopes.values():
+                out[n] = slopes  # type: ignore[assignment]
+        return out
+
     def full(self, x: list[float]) -> list[float]:
         """The point with the fixed variables."""
         out = list(self.start)
@@ -223,8 +240,9 @@ class _Newton:
         values, grads = [], []
         x = self.full(x)
         try:
-            for eq in self.rows:
+            for n, eq in enumerate(self.rows):
                 value, grad = accurate_residual(eq, x)
+                grad = self.slopes.get(n, grad)
                 if self.exact:
                     exact = exact_residual(eq, x)
                     value = value if exact is None else exact
@@ -465,10 +483,50 @@ class _Newton:
 
 class SemismoothMCPSolver(SolverBackend):
     name = "mcp"
-    description = "Built-in semismooth Newton solver for mixed complementarity problems (small and medium)"
-    supported_types = (ProblemType.MCP,)
+    description = "Built-in semismooth Newton solver for complementarity problems and square systems (small and medium)"
+    supported_types = certifies = (ProblemType.MCP, ProblemType.CNS)
+
+    def _solve_cns(self, problem: OptimizationProblem) -> SolveResult:
+        """The equations alone are an MCP in free variables. Bounds and inequalities only judge its solution."""
+        start = start_point(problem)
+        free = [
+            v if v.lower == v.upper else replace(v, lower=-math.inf, upper=math.inf, initial=start[v.col])
+            for v in problem.variables]
+        rows = [replace(eq, row=n) for n, eq in enumerate(eq for eq in problem.equations if eq.sense == EqSense.EQ)]
+        result = self.solve(replace(problem, problem_type=ProblemType.MCP, variables=free, equations=rows))
+        result.reduced_costs, result.duals, result.equation_levels = [], [], []
+        if not result.primal:
+            return result
+        for eq in problem.equations:
+            try:
+                result.equation_levels.append(eq.eval_residual(result.primal)[0] + eq.rhs)
+            except _EVALUATION_ERRORS:
+                result.equation_levels.append(math.nan)  # and no solution, see below
+        if not result.is_optimal:
+            return result
+        failures = complementarity_failures(problem, result.primal)
+        if not failures and failures is not None:
+            result.model_status = ModelStatus.SOLVED
+            return result
+        worst, why = max(failures or [(math.inf, "An equation is undefined at the solution of the others")])
+        result.message = f"The solution of the equations is not one of the model: {why}"
+        if worst == math.inf:
+            result.solve_status, result.model_status = SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN
+        elif is_undecided(problem, result.primal):
+            result.solve_status, result.model_status = (
+                SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+        else:
+            result.model_status = ModelStatus.LOCALLY_INFEASIBLE
+        return result
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        if problem.problem_type == ProblemType.CNS:
+            for v in problem.variables:
+                if v.lower > v.upper:
+                    return SolveResult(
+                        self.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE,
+                        message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]")
+            return self._solve_cns(problem)
         started = time.perf_counter()
         x = start_point(problem)
         for v in problem.variables:

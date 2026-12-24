@@ -9,12 +9,14 @@ from typing import Optional
 
 from opengams.errors import SolverError
 from opengams.ir import (
+    NO_OBJECTIVE_TYPES,
     ModelStatus,
     OptimizationProblem,
     ProblemType,
     SolveResult,
     SolveStatus,
     check_constant_rows,
+    misjudged_rows,
     validate_problem,
     verify_primal_feasibility,
 )
@@ -30,14 +32,28 @@ logger = logging.getLogger(__name__)
 
 NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
 
+# What solvers for linear models also take: QCP is solved by the default for nonlinear models
+LINEAR_TYPES = (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP, ProblemType.QCP)
+
 # Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
 IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
+
+# Commercial and other solvers for linear and quadratic models; the automatic choice stands in for them, with a notice
+OTHER_LP_SOLVERS = {"cplex", "cplexd", "gurobi", "xpress", "mosek", "copt", "cbc", "soplex", "scip", "osicplex", "osigurobi",
+                    "osixpress", "osimosek", "osl", "xa", "bdmlp", "bdmlpd", "cplexmip"}
 
 # The same for MCP solvers, which the automatic choice for MCP models replaces
 PROPRIETARY_MCP_SOLVERS = {"path", "pathc", "pathnlp", "miles", "nlpec"}
 
 # Above this many rows the pure Python MCP solver is slow
 LARGE_MCP = 500
+
+
+# Statements about the model, which are only true if the solver saw the right one
+_DEFINITE = (
+    ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
+    ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
+)
 
 
 class SolverRegistry:
@@ -76,6 +92,15 @@ class SolverRegistry:
         if not backend.is_available():
             raise SolverError(f"Solver {name!r} is registered but not installed/available on this machine.")
         return backend
+
+    def applies(self, name: str, problem_type: ProblemType) -> bool:
+        """Whether ``option solver = name`` concerns models of this type; an unknown name does, to be reported."""
+        name = name.lower()
+        types = set(self._solvers[name].supported_types) if name in self._solvers else set()
+        for names, group in ((OTHER_LP_SOLVERS, LINEAR_TYPES), (IPOPT_STANDS_IN_FOR, NONLINEAR_TYPES),
+                             (PROPRIETARY_MCP_SOLVERS, (ProblemType.MCP,))):
+            types |= set(group) if name in names else set()
+        return not types or problem_type in types
 
     def _needs_high_precision_builtin(self, problem: OptimizationProblem) -> bool:
         """Detect extreme scaling or Big-M magnitudes where external defaults (1e-6/1e-9 drops) lose accuracy."""
@@ -142,7 +167,11 @@ class SolverRegistry:
             ipopt = self._solvers.get("ipopt")
             if ipopt and ipopt.is_available():
                 return ipopt
-            raise SolverError("CNS models require the optional IPOPT solver: pip install 'opengams[ipopt]'")
+            if problem.num_eqs <= LARGE_MCP:
+                return self._solvers["mcp"]
+            raise SolverError(
+                f"CNS models with more than {LARGE_MCP} equations require the optional IPOPT solver: "
+                "pip install 'opengams[ipopt]'")
         elif ptype == ProblemType.MCP:
             return self._mcp_solvers(problem)[0]
 
@@ -173,6 +202,21 @@ class SolverRegistry:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         result = self._solve(problem, solver_name)
+        if (
+            problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
+            and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
+            and misjudged_rows(problem, result.primal, rounding=False)
+        ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
+            exact = self._solve(problem, "mcp")
+            result = exact if exact.is_optimal else result
+        # The verdict on an MCP or CNS solution already rests on the equations as written
+        certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
+        if result.model_status in _DEFINITE and not certified and (rows := misjudged_rows(problem, result.primal)):
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; {', '.join(rows[:5])}: constants cancel or are rounded away, so the solver did not see the equation as "
+                "written: scale the model, or give its variables bounds")
         if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
@@ -203,6 +247,16 @@ class SolverRegistry:
             and solver_name.lower() in PROPRIETARY_MCP_SOLVERS - self._solvers.keys()
         ):
             result = self._solve_mcp(problem)
+            notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
+            logger.warning("%s", notice)
+            result.message = f"{notice}; {result.message}"
+            return result
+        if (
+            solver_name
+            and solver_name.lower() in OTHER_LP_SOLVERS - self._solvers.keys()
+            and problem.problem_type in LINEAR_TYPES
+        ):
+            result = self._solve(problem, None)
             notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
             logger.warning("%s", notice)
             result.message = f"{notice}; {result.message}"
@@ -240,7 +294,9 @@ class SolverRegistry:
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
                 return self.solve(problem, solver_name=fallback_name)
-        if result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION:
+        if (
+            result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
+        ) and problem.problem_type not in backend.certifies:
             is_feas, max_viol, feas_msg = verify_primal_feasibility(
                 problem,
                 result.primal,

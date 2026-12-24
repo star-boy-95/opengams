@@ -139,7 +139,7 @@ class _Session:
             objective = staticmethod(system.objective)
             gradient = staticmethod(system.gradient)
             constraints = staticmethod(system.constraints)
-            jacobian = staticmethod(system.jacobian)
+            jacobian = staticmethod(system.raw_jacobian)  # IPOPT looks for NaN and infinity itself
 
             def jacobianstructure(self) -> Any:
                 return system.jac_rows, system.jac_cols
@@ -148,7 +148,7 @@ class _Session:
                 return system.hess_rows, system.hess_cols
 
             def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
-                return system.hessian(x, lam)
+                return system.raw_hessian(x, lam)
 
             def intermediate(
                 self, alg_mod: int, iter_count: int, obj: float, inf_pr: float, inf_du: float, mu: float,
@@ -224,7 +224,7 @@ class _Session:
         for sign in (1.0, -1.0):
             for scale in (1e-2, 1e-4, 1e-6, 1e-8):
                 point = np.clip(x + sign * scale * step, self.lb, self.ub)
-                if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.jacobian(point))):
+                if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.raw_jacobian(point))):
                     starts.append(point)
                     break
         return starts
@@ -371,6 +371,7 @@ class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
     supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.MCP, ProblemType.CNS)
+    certifies = (ProblemType.MCP, ProblemType.CNS)
     is_builtin = False
 
     def is_available(self) -> bool:

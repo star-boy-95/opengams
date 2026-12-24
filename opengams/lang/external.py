@@ -49,6 +49,16 @@ def ignore_case(path: str) -> Optional[str]:
     return os.path.join(folder, names[0]) if parent else names[0]
 
 
+def read_source(path: str) -> str:
+    """The text of a GAMS file: UTF-8, or the Windows code page that older models are written in."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", errors="replace")
+
+
 def fix_case(command: str, work_dir: str) -> str:
     """Correct the case of existing paths in a shell command, also of the folder part of ``dir/*.inc``."""
 

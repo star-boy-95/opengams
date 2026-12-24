@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.precise import Interval, middle, precise_interval
+from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
 INF = float("inf")
@@ -458,6 +459,144 @@ def accurate_residual(eq: EquationIR, x: Sequence[float]) -> tuple[float, dict[i
     return value, grad
 
 
+def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
+    """Whether the equation has a value at x. A row that always holds, such as ``log(x) =l= inf``, still needs one."""
+    if eq.nl_node is None and eq.nl_eval is None:
+        return True
+    try:
+        value = eq.nl_node.value_at(x) if eq.nl_node is not None else eq.nl_eval(x)[0]  # type: ignore[misc,arg-type]
+        if math.isfinite(value):
+            return True
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        pass
+    return residual_interval(eq, x) != (-INF, INF)  # floats may miss a point that the equation as written allows
+
+
+def misjudged_rows(problem: OptimizationProblem, x: Sequence[float], rounding: bool = True) -> list[str]:
+    """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
+
+    (1e16 + 1) - 1e16 is 0 in floats. Linear rows are compared by their constant and coefficients. In the others,
+    the constants and coefficients inside are compared, and their value at the start and at x, if a solver found it.
+    What counts is a difference above the tolerance for a violation. ``rounding`` includes coefficients that are only
+    rounded, such as 1/3, where terms of a nonlinear row may cancel. That matters for a verdict on all points, but not
+    if the equations as written confirm a solution.
+    """
+    solved = len(x) == problem.num_vars
+    start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
+    found: list[str] = []
+    rows = Counter(col for eq in problem.equations
+                   for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
+    results = {v.col for v in problem.variables if rows[v.col] == 1 and v.lower < v.upper
+               and not any(1e9 < abs(end) < INF for end in (v.lower, v.upper))}
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        if eq.nl_node is None and eq.nl_eval is None:
+            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
+                found.append(eq.full_name)
+        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding):
+            found.append(eq.full_name)
+    return found
+
+
+def _nonlinear_row_differs(
+    eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]],
+    results: Container[int] = (), rounding: bool = True,
+) -> bool:
+    slacks = [_slack_unless_different(eq, point) for point in points]
+    if None in slacks:
+        return True
+    node = eq.exact() if eq.exact is not None else None
+    return node is not None and loses_constants(
+        node, lambda col: (variables[col].lower, variables[col].upper), 1e-3 * min(STRICT_TOLERANCE, *slacks),  # type: ignore[type-var]
+        min(STRICT_TOLERANCE, max(slacks)) if rounding else INF, results)  # type: ignore[type-var]
+
+
+def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[float]:
+    """How far floats may be off in the row at a point; None if they are further off."""
+    try:
+        value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
+        exact = exact_residual(eq, point)
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return STRICT_TOLERANCE
+    slack = _float_slack(eq, grad, point)
+    # Away from a solution lhs - rhs may be large itself, and then its last digits are only rounded
+    return None if exact is not None and abs(value - exact) > max(slack, 1e-15 * abs(value)) else slack
+
+
+def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
+    """Constant and coefficients of lhs - rhs of a linear row as written, or None if they cannot be determined."""
+    node = eq.exact() if eq.exact is not None else None
+    if node is None:
+        constant = -eq.rhs + math.fsum(c * fixed[col] for col, c in eq.linear_coeffs.items() if col in fixed)
+        return (constant,) * 2, {col: (c, c) for col, c in eq.linear_coeffs.items() if col not in fixed}
+    return affine_intervals(node, fixed)
+
+
+def _linear_row_differs(
+    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float]
+) -> bool:
+    """Whether a linear row is, or may be, another one than the equation as written."""
+    if eq.exact is None:
+        return False
+    exact = exact_row(eq, fixed)
+    if exact is None:  # not linear as written, such as x**(1 - sum of shares), where the exponent is 0 in floats
+        return _nonlinear_row_differs(eq, variables, [x])
+    constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
+                         -Fraction(eq.rhs)))
+    slack = _float_slack(eq, eq.linear_coeffs, x)
+    if max(abs(end - constant) for end in exact[0]) > slack:
+        return True
+    absent: Optional[dict[int, Interval]] = None
+    for col in exact[1].keys() | eq.linear_coeffs.keys() - fixed.keys():
+        have, wanted = eq.linear_coeffs.get(col, 0.0), exact[1].get(col, (0.0, 0.0))
+        error = max(abs(end - have) for end in wanted)
+        # Ordinary rounding, or nothing but the last of 128 digits, as in x/3 - x/3
+        if error <= 1e-12 * abs(have) or wanted[0] <= have <= wanted[1] and error <= 1e-60:
+            continue
+        # The difference counts as much as the variable can make of it, also one that is no longer in the model
+        if col < 0 and absent is None:
+            absent = absent_bounds(eq.exact())
+        ends = absent[col] if col < 0 and absent is not None else (variables[col].lower, variables[col].upper)
+        if error * max(map(abs, ends)) > slack:  # without a bound, any difference does
+            return True
+    return False
+
+
+def _float_slack(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) -> float:
+    """How far floats may be off in a row: 1e-6, or 1e-9 of its largest term; for small coefficients, that of a variable."""
+    slack = max(STRICT_TOLERANCE, 1e-9 * max([abs(eq.rhs), *(abs(g * x[col]) for col, g in grad.items())]))
+    norm = max(map(abs, grad.values()), default=1.0)
+    return min(slack, norm * max(STRICT_TOLERANCE, 1e-9 * max(abs(x[col]) for col in grad))) if 0.0 < norm < 1.0 else slack
+
+
+def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
+    """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
+    for v in problem.variables:
+        outside = max(v.lower - x[v.col], x[v.col] - v.upper)
+        if outside > STRICT_TOLERANCE:
+            yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    for eq in problem.equations:
+        if not is_defined(eq, x):
+            yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
+            continue
+        if eq.sense == EqSense.FREE:
+            continue
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        allowed = min(STRICT_TOLERANCE, _float_slack(eq, grad, x))
+        if last_digit:
+            allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
+                           if problem.variables[col].lower < problem.variables[col].upper)
+        low, high = residual_interval(eq, x)
+        verdict = _settle((low, high), (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed))
+        if verdict is None:
+            yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
+        elif not verdict:
+            gap = low if eq.sense == EqSense.LE else -high if eq.sense == EqSense.GE else max(low, -high)
+            yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
+
+
 def holds(sense: EqSense, residual: Interval) -> Optional[bool]:
     """Whether an equation that no variable can repair is satisfied. None if the interval does not settle it."""
     allowed = (
@@ -539,7 +678,7 @@ def zero_tolerance(
 def complementarity_failures(
     problem: OptimizationProblem, x: Sequence[float], tol: float = STRICT_TOLERANCE
 ) -> Optional[list[tuple[float, str]]]:
-    """Where x fails to solve an MCP, as (amount, message); None if the equations cannot be evaluated at x.
+    """Where x fails to solve an MCP or CNS, as (amount, message); None if the equations cannot be evaluated at x.
 
     Every variable has to be within its bounds, exactly: solvers can always move it there. With F = lhs - rhs,
     a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound. F is known as
@@ -574,6 +713,9 @@ def _failures(
 ) -> Iterator[tuple[float, str]]:
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         raise ValueError("not a point")
+    if problem.problem_type == ProblemType.CNS:
+        yield from _square_failures(problem, x, last_digit)
+        return
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > 0.0:
@@ -639,7 +781,7 @@ def verify_primal_feasibility(
     """Independently verify bounds, equation residuals, finiteness, and integrality for primal vector x."""
     if len(x) != problem.num_vars:
         return False, float("inf"), f"Primal vector length {len(x)} != {problem.num_vars}"
-    if problem.problem_type == ProblemType.MCP:
+    if problem.problem_type in NO_OBJECTIVE_TYPES:
         failures = complementarity_failures(problem, x, min(feas_tol, 1e-6))
         if failures is None:
             return False, float("inf"), "The equations cannot be evaluated at the point"
@@ -680,6 +822,8 @@ def verify_primal_feasibility(
 
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
+            if not is_defined(eq, x):
+                return False, float("inf"), f"Equation {eq.full_name} is undefined at the point"
             continue
         try:
             res, grad = eq.eval_residual(x)
@@ -712,9 +856,7 @@ def verify_primal_feasibility(
             row_max_ax = 0.0
             row_max_x = 1.0
 
-        # A CNS is judged by its residuals alone, so allow only rounding error beyond feas_tol there
-        rel_tol = 1e-14 if problem.problem_type == ProblemType.CNS else 1e-9
-        abs_tol = max(feas_tol, rel_tol * max(abs(eq.rhs), row_max_ax))
+        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_max_ax))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
         norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)

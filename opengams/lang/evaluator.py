@@ -33,6 +33,7 @@ from opengams.lang.ad import (
     sym_mul,
     sym_neg,
     sym_pow,
+    sym_signpower,
     sym_smooth_min,
     sym_sub,
     sym_unary_func,
@@ -63,12 +64,12 @@ ADDITIVE_OPS = frozenset({"+", "-"})
 VALUE_OPS = frozenset({*ARITHMETIC, *COMPARISONS})
 FOLD = {"*": sym_mul, "/": sym_div}
 RELATIONS = {"eq": "=", "ne": "<>", "gt": ">", "ge": ">=", "lt": "<", "le": "<="}
-REWRITTEN = ("ifthen", "centropy", "edist", "div")  # by _sym_call
+REWRITTEN = ("ifthen", "centropy", "edist", "div", "poly")  # by _sym_call
 # Functions of variables: fewest and most arguments
 SYMBOLIC_ARGS = {
     **dict.fromkeys(("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos",
-                     "arctan", "sigmoid"), (1, 1)),
-    **dict.fromkeys(("power", "rpower", "vcpower"), (2, 2)), "min": (1, 99), "max": (1, 99),
+                     "arctan", "sigmoid", "sinh", "cosh", "tanh", "errorf", "entropy"), (1, 1)),
+    **dict.fromkeys(("signpower", "power", "rpower", "vcpower"), (2, 2)), "min": (1, 99), "max": (1, 99),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
@@ -482,23 +483,23 @@ class Evaluator:
         return chain
 
     def _operator(self, node: ast.BinaryOp, left: Number, right: Number) -> Number:
-        """The four hot operators inline their ordinary case; zero and NaN results take the exact path."""
+        """The four hot operators inline their ordinary case; zero, infinite and NaN results take the exact path."""
         exact = _operation(node.op, node.line)
         if node.op == "+":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a + b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "-":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a - b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "*":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
                 r = a * b
-                return r if r and r == r else exact(a, b)
+                return r if r and r - r == 0.0 else exact(a, b)
         elif node.op == "/":
             def run(f: Frame) -> float:
                 a, b = left(f), right(f)
@@ -1083,6 +1084,8 @@ class Evaluator:
         walk, inner, body_expr = self.terms(expr, sc, ordered=expr.func in ("sum", "prod"))
         body = self.num(body_expr, inner)
         if expr.func == "sum":
+            plus = _located(add, expr.line)
+
             def total(f: Frame) -> float:
                 acc = 0.0
                 for _ in walk(f):
@@ -1091,11 +1094,11 @@ class Evaluator:
                         acc += v
                     elif not acc and is_eps(v):
                         acc = EPS
-                if acc == acc:
+                if acc - acc == 0.0:
                     return acc
-                acc = 0.0  # NA, UNDF or INF - INF: follow the tables term by term
+                acc = 0.0  # INF, NA, UNDF, INF - INF or an overflow: follow the tables term by term
                 for _ in walk(f):
-                    acc = add(acc, body(f))
+                    acc = plus(acc, body(f))
                 return acc
 
             return total
@@ -1437,10 +1440,14 @@ class Evaluator:
             """
             acc: SymExpr = 1.0
             for op, combine, factor in fixed:
-                acc = combine(acc, factor(f))
+                part = factor(f)
+                # In a graph of the operations as written, 1*part would be one more
+                acc = part if type(acc) is float and op == "*" and isinstance(part, NLNode) else combine(acc, part)
             if isinstance(acc, AffineExpr):
                 acc = acc.const
-            if isinstance(acc, NLNode) and varying and precise_interval(acc, ()) == (0.0, 0.0):
+            if isinstance(acc, NLNode) and varying and (
+                acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
+            ):
                 return 0.0
             if not acc:
                 for check, safe, params in checks:
@@ -1487,7 +1494,8 @@ class Evaluator:
     def _sym_aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Callable[[Frame], SymExpr]:
         if self._unfolded is not None:
             expr = _conditions_inside(expr)
-        walk, inner, body_expr = self.terms(expr, sc, ordered=False)
+        # As written, a constant sum has to add in the order in which ``_aggregate`` does
+        walk, inner, body_expr = self.terms(expr, sc, ordered=self._unfolded is not None and not self.has_variable(expr))
         body = self.sym(body_expr, inner)
         if expr.func == "sum":
             def total(f: Frame) -> SymExpr:
@@ -1531,7 +1539,12 @@ class Evaluator:
             for arg in args[1:]:
                 total = ast.BinaryOp(line, "+", total, ast.FuncCall(line, "sqr", [arg]))
             return self.sym(ast.FuncCall(line, "sqrt", [total]), sc)
-        if fn == "div" and len(args) == 2:
+        if fn == "poly" and 4 <= len(args) <= 22:  # a0 + x*(a1 + x*(a2 + ..))
+            value = args[-1]
+            for coefficient in reversed(args[1:-1]):
+                value = ast.BinaryOp(line, "+", coefficient, ast.BinaryOp(line, "*", args[0], value))
+            return self.sym(value, sc)
+        if fn in ("div", "div0") and len(args) == 2:  # a variable divisor must not reach 0
             return self.sym(ast.BinaryOp(line, "/", args[0], args[1]), sc)
         if fn not in SYMBOLIC_ARGS:
             self.num(expr, sc)  # raises: a variable needs an attribute there
@@ -1547,6 +1560,10 @@ class Evaluator:
         if fn in SMOOTH_MIN_FUNCS:
             return lambda f: sym_smooth_min(
                 fn, parts[0](f), parts[1](f), parts[2](f) if len(parts) > 2 else 0.0)
+        if fn == "signpower":
+            if self._unfolded is not None:
+                return lambda f: NLBinOp(fn, _to_nl(parts[0](f)), _to_nl(parts[1](f)))
+            return lambda f: sym_signpower(parts[0](f), parts[1](f))
         if len(parts) == 2:
             return lambda f: sym_pow(parts[0](f), parts[1](f))
         only = parts[0]

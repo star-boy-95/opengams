@@ -14,6 +14,7 @@ from typing import Any, Optional
 from opengams.errors import OpenGAMSError
 from opengams.gdx import ogdx as ogdx_mod
 from opengams.gdx.ogdx import save_ogdx
+from opengams.lang.external import read_source
 from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
@@ -176,7 +177,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
         **_source_options(args, path),
     )
     try:
-        ctx = rt.run_source(path.read_text(encoding="utf-8"))
+        ctx = rt.run_source(read_source(str(path)))
         _validate_param_overrides(overrides, ctx)
     except OpenGAMSError as exc:
         if args.lst:  # a background run has no other place for its error
@@ -203,7 +204,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         return 1
 
     rt = GAMSRuntime(check_only=True, **_source_options(args, path))
-    ctx = rt.run_source(path.read_text(encoding="utf-8"))
+    ctx = rt.run_source(read_source(str(path)))
     print(f"Syntax & instantiation OK: {path.name}")
     print(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
     for sr in ctx.solves:
@@ -224,7 +225,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     overrides = _parse_param_overrides(args.param or [])
     options = _source_options(args, path)
-    program = parse_gams(path.read_text(encoding="utf-8"), **options)
+    program = parse_gams(read_source(str(path)), **options)
 
     fmt = args.format.lower()
     check_only = fmt != "json" and not _program_needs_full_execution(program)
