@@ -44,14 +44,17 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
 - `%name%` follows GAMS scoping: `$set` is visible in included files but no longer in the including file, and quotes around a value are removed.
 - `execute_load` leaves out records outside the declared domain, as GAMS does, and logs how many; use `execute_loaddc` to make them an error. `execute_unload` writes binary GDX unless the file name ends in `.json`.
 - `%sysenv.x%` and the names of included, GDX and Excel files match without case when there is no exact match.
-- Defining an equation twice is an error unless `$onMultiR` is active, as in GAMS. The second definition replaced the first one silently.
+- Defining an equation or the list of a model twice is an error unless `$onMultiR` is active. The second definition replaced the first one silently.
+- A name can only be declared as one kind of symbol. `Alias (i,a); Set a / w /;` ignored the new set, and a parameter and a variable could share a name.
 - `$include` looks in the working directory before the including file's directory, and tries the `.gms` extension.
 
 ### Fixed
 
 - Redeclaring an equation (`Equation e(i);` after `e(i)..`) keeps its definition, attributes and type. It dropped the definition, so later solves left the equation out without an error. A redeclaration with another dimension or other domain sets is an error and changes nothing, and so is a definition whose labels or sets do not fit the domain, position by position in multi-dimensional sets ([#30](https://github.com/star-boy-95/opengams/issues/30)).
 - A declaration that fails changes none of its symbols. `Positive Variable x / m 9, u.l 3 /;` for a scalar `x` was an error, but left the new type and marginal behind.
-- `Alias` refuses a name that is already another kind of symbol or an alias of another set; it hid the symbol or changed the alias silently. An acronym repeated in one statement no longer shifts the numbers of those after it.
+- `Model m;` after `Model m / e /;` keeps the equations and the options of the model. It silently became a model of all equations.
+- The names in a model list count in their order, so `/ m - e + e /` contains `e`. It was left out, which MANAGE-WB's shock files `BalGrowth`, `redGhg` and `fixSectSpecFac` depend on.
+- `Alias` refuses to change an alias of another set. An acronym repeated in one statement no longer shifts the numbers of those after it.
 - An index list such as `p(m,mm)` over the domain `(i,m,i)` is tested. The halves of two tuples of `m` passed as one.
 - A variable or equation declared without domain cannot be used both with and without index. After `e.m = 7; e.l('u') = 2;` it held records of both kinds, and `execute_unload` failed.
 - Comparisons between two equal infinities, and `$` conditions on `NA`, gave the wrong result.

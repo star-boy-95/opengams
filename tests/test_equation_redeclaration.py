@@ -150,6 +150,52 @@ class RejectionTests(Case):
         self.assertEqual(self.equation.definition.sense, "=e=")
 
 
+class ModelTests(Case):
+    """obj alone allows y = 0; e asks for 2 and f for 5."""
+
+    ROWS = "Equations e, f; e.. y =g= 2; f.. y =g= 5; Model both / obj, e /, every / obj, e, f /;"
+
+    def objective(self, *lines):
+        return self.run_lines(self.ROWS, *lines, "y.lo = 0; Solve q using lp minimizing z;").vars["z"].level[()]
+
+    def test_declaration_without_list_keeps_the_model(self):
+        for mode in MODES:
+            for again in ("Model q;", "Model q 'text';", "Models other, q;"):
+                with self.subTest(mode=mode, again=again):
+                    self.assertAlmostEqual(self.objective("Model q / obj /; q.optfile = 3; q.reslim = 7;", mode, again), 0.0)
+                    model = self.runtime.ctx.models["q"]
+                    self.assertEqual((model.equations, model.options["optfile"], model.options["reslim"]), (["obj"], 3, 7))
+        self.assertAlmostEqual(self.objective("Model q / all - f /; Model q;"), 2.0)
+        self.assertAlmostEqual(self.objective("Model q 'first' / obj, e /; Model q 'second';"), 2.0)
+        self.assertEqual(self.runtime.ctx.models["q"].description, "first")
+
+    def test_list_after_the_declaration(self):
+        for lines in ("Model q; Model q / obj, e /;", "Model q 'text'; q.optfile = 3; Model q; Model q / both /;"):
+            with self.subTest(lines=lines):
+                self.assertAlmostEqual(self.objective(lines), 2.0)
+        self.assertEqual((self.runtime.ctx.models["q"].description, self.runtime.ctx.models["q"].options["optfile"]), ("text", 3))
+        self.assertAlmostEqual(self.objective("Model q;"), 5.0)
+
+    def test_only_onmultir_replaces_the_list(self):
+        for mode in MODES[:2]:
+            for again in ("Model q / all /;", "Models new / all /, q / obj /;"):
+                with self.subTest(mode=mode, again=again):
+                    with self.assertRaisesRegex(OpenGAMSError, "Model 'q' is already defined"):
+                        self.run_lines(self.ROWS, "Model q / obj, e /;", mode, again)
+                    self.assertEqual(self.runtime.ctx.models["q"].equations, ["obj", "e"])
+                    self.assertNotIn("new", self.runtime.ctx.models)
+        self.assertAlmostEqual(self.objective("Model q / obj, e /; q.optfile = 3;", "$onMultiR", "Model q / q - e + f /;"), 5.0)
+        self.assertEqual(self.runtime.ctx.models["q"].options["optfile"], 3)
+
+    def test_names_count_in_their_order(self):
+        """MANAGE-WB removes an equation and adds it again to change the variable it is paired with."""
+        for names, objective in (("every - f", 2.0), ("every - f + f", 5.0), ("every - f  f", 5.0), ("every - f + f.y", 5.0), ("every + f - f", 2.0),
+                                 ("every - both + obj + e - f", 2.0), ("every - both + both", 5.0), ("all - f", 2.0), ("all - f + f", 5.0),
+                                 ("all - e - f + e", 2.0), ("obj, e, f, - e, - f", 0.0)):
+            with self.subTest(names=names):
+                self.assertAlmostEqual(self.objective(f"Model q / {names} /;"), objective)
+
+
 class HeadLabelTests(Case):
     """Labels in the head of a definition are checked before it is stored."""
 
@@ -348,9 +394,9 @@ class FailedDeclarationTests(Case):
         self.assertEqual(ctx.aliases, {"ii": "i", "a": "i", "all": "*", "every": "*", "b": "i"})
 
     def test_every_declaration_is_undone(self):
-        """Whatever a handler did before it failed; models, files and acronyms have no error of their own today."""
+        """Whatever a handler did before it failed."""
         before = "Model mod / obj /; mod.optfile = 3; File out / 'a.txt' /; Acronym red; Alias (i,a);"
-        for statement in ("Models mod / all /, late / obj /;", "Files late, out / 'b.txt' /;", "Acronyms blue, red;", "Alias (i,b), (a,c);",
+        for statement in ("Models mod 'text', late / obj /;", "Files late, out / 'b.txt' /;", "Acronyms blue, red;", "Alias (i,b), (a,c);",
                           "Set s / u /;", "Scalar s / 1 /;", "Equation s;", "s.. y =e= 1;"):
             with self.subTest(statement=statement):
                 self.run_lines(before)
@@ -370,6 +416,35 @@ class FailedDeclarationTests(Case):
                 with unittest.mock.patch.object(runtime, "_exec_declaration", fail_late), self.assertRaisesRegex(OpenGAMSError, "late"):
                     runtime._exec_stmt(parse_gams(statement).statements[0], {})
                 self.assertEqual(state(), expected)
+
+    def test_a_name_stands_for_one_symbol(self):
+        """Nothing can be declared under the name of another kind of symbol, least of all under that of an alias."""
+        declarations = {
+            "alias": ("Alias (i,k);", "Alias (*,k);", "Alias (i,new,k);"), "set": ("Set k;", "Set k / w /;", "Set new / w /, k(i) / u /;"),
+            "parameter": ("Parameter k;", "Parameter new, k(i) / u 1 /;", "Scalar k / 1 /;", "Table k(i,i)\n   u\nu  1\n;"),
+            "variable": ("Variable k;", "Positive Variables new, k(i) / u.l 1 /;"), "equation": ("Equation k;", "Equations new, k(i);", "k.. y =e= 1;"),
+            "model": ("Model k;", "Models new / all /, k / obj /;"), "acronym": ("Acronym k;", "Acronyms new, k;"), "file": ("File k;", "Files new, k / 'k.txt' /;"),
+        }
+        for kind, firsts in declarations.items():
+            for other, seconds in declarations.items():
+                for second in seconds if other != kind else ():
+                    with self.subTest(first=firsts[0], second=second):
+                        with self.assertRaisesRegex(OpenGAMSError, f"'k' is already declared as {kind}, so it cannot be declared as {other}|"
+                                                    "already a set|multiple distinct sets"):
+                            self.run_lines(firsts[0], second)
+                        ctx = self.runtime.ctx
+                        tables = {"alias": ctx.aliases, "set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs,
+                                  "model": ctx.models, "acronym": ctx.acronyms, "file": self.runtime.put.files}
+                        self.assertEqual([name for name, table in tables.items() if "k" in table], [kind])
+                        self.assertFalse([name for name, table in tables.items() if "new" in table])
+
+    def test_set_under_the_name_of_an_alias(self):
+        for mode in MODES:
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(OpenGAMSError, "'a' is already declared as alias, so it cannot be declared as set"):
+                    self.run_lines("Alias (i,a);", mode, "Set new / x /, a / w /;")
+                ctx = self.runtime.ctx
+                self.assertEqual((ctx.resolve_set("a").elements, "new" in ctx.sets), ([("u",), ("v",)], False))
 
     def test_repeated_acronym_is_numbered_once(self):
         ctx = self.run_lines("Acronyms red, red, blue; Parameter q, ok; q = blue; ok = (q = blue); execute_unload 'q.gdx', q;")

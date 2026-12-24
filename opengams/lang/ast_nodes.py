@@ -251,17 +251,13 @@ class EqDef(Statement):
 class ModelDeclItem(Node):
     name: str = ""
     description: str = ""
-    equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
-    excluded_equations: list[str] = field(default_factory=list)
+    equations: list[str] = field(default_factory=list)  # in order: 'all', an equation or a model, "-name" to remove
     pairs: dict[str, str] = field(default_factory=dict)  # MCP pairing eq.var: {equation: variable}
+    has_data: bool = True  # whether the equations come from a list
 
 
 @dataclass
 class ModelDecl(Statement):
-    name: str = ""
-    description: str = ""
-    equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
-    excluded_equations: list[str] = field(default_factory=list)
     items: list[ModelDeclItem] = field(default_factory=list)
 
 

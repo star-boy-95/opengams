@@ -817,10 +817,10 @@ Model m / all /;
             self.assertTrue(got == "NA" or got != "UNDF" and got > 0, f"{name} = {got}")
 
     def test_result_attributes_are_assignable_and_unknown_ones_fail(self):
-        ctx = run(self.LP.format(cap=3, yup=10) + "Scalar a, b, c, d;\nSolve m using lp min z;\n"
+        ctx = run(self.LP.format(cap=3, yup=10) + "Scalar a, b, e, f;\nSolve m using lp min z;\n"
                   "m.solvestat = 4;  m.modelstat = 13;  m.numinfes = 2;  m.iterlim = 7;\n"
-                  "a = m.solvestat;  b = m.modelstat;  c = m.numinfes;  d = m.iterlim;")
-        self.expect(ctx, a=4.0, b=13.0, c=2.0, d=7.0)
+                  "a = m.solvestat;  b = m.modelstat;  e = m.numinfes;  f = m.iterlim;")
+        self.expect(ctx, a=4.0, b=13.0, e=2.0, f=7.0)
         for tail in ("Scalar a;\na = m.nosuch;", "m.nosuch = 1;", "display m.nosuch;"):
             with self.subTest(tail=tail), self.assertRaisesRegex(EvaluationError, "(?i)attribute"):
                 run(self.LP.format(cap=3, yup=10) + tail)

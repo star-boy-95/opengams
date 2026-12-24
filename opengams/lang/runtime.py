@@ -179,6 +179,7 @@ class ModelSymbol:
     results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
     last_problem: Optional[OptimizationProblem] = None
     last_result: Optional[SolveResult] = None
+    defined: bool = False  # by a list; "Model m;" alone stands for all equations
 
 
 @dataclass
@@ -277,10 +278,11 @@ class LoopControl(Exception):
         self.leave = leave
 
 
-DECLARATIONS = (
-    ast.SetDecl, ast.AliasDecl, ast.ScalarDecl, ast.ParamDecl, ast.TableDecl, ast.VarDecl, ast.EqDecl, ast.EqDef,
-    ast.ModelDecl, ast.FileDecl, ast.AcronymDecl,
-)
+DECLARATIONS: dict[type[ast.Statement], str] = {
+    ast.SetDecl: "set", ast.AliasDecl: "alias", ast.ScalarDecl: "parameter", ast.ParamDecl: "parameter",
+    ast.TableDecl: "parameter", ast.VarDecl: "variable", ast.EqDecl: "equation", ast.EqDef: "equation",
+    ast.ModelDecl: "model", ast.FileDecl: "file", ast.AcronymDecl: "acronym",
+}
 
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
@@ -379,7 +381,7 @@ class GAMSRuntime:
         env maps active index variable name (e.g. 'i' or alias 'ip' or multi-dim 'arc')
         -> (canonical_set_name, element_tuple).
         """
-        if isinstance(stmt, DECLARATIONS):
+        if type(stmt) in DECLARATIONS:
             self.ev.epoch += 1
             with self._all_or_nothing(stmt):
                 self._exec_declaration(stmt)
@@ -434,7 +436,25 @@ class GAMSRuntime:
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
 
+    def _check_free(self, name: str, kind: str, line: int) -> None:
+        """A name stands for one symbol, so it cannot be declared again as another kind."""
+        ctx = self.ctx
+        tables: dict[str, Any] = {
+            "alias": ctx.aliases, "set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs,
+            "model": ctx.models, "acronym": ctx.acronyms, "file": self.put.files,
+        }
+        for other, table in tables.items():
+            if other != kind and name in table:
+                raise EvaluationError(f"{name!r} is already declared as {other}, so it cannot be declared as {kind}", line)
+
     def _exec_declaration(self, stmt: ast.Statement) -> None:
+        kind = DECLARATIONS[type(stmt)]
+        if isinstance(stmt, ast.AcronymDecl):
+            for name in stmt.names:
+                self._check_free(name, kind, stmt.line)
+        elif not isinstance(stmt, ast.AliasDecl):  # which tests its new names
+            for item in getattr(stmt, "items", None) or (stmt,):
+                self._check_free(item.name, kind, item.line)
         if isinstance(stmt, ast.SetDecl):
             self._exec_set_decl(stmt)
         elif isinstance(stmt, ast.AliasDecl):
@@ -752,13 +772,9 @@ class GAMSRuntime:
             raise EvaluationError(f"{what}: {name!r} is already a set", line)
         if len(roots) > 1:
             raise EvaluationError(f"{what} references multiple distinct sets", line)
-        others = {"parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs, "model": ctx.models,
-                  "acronym": ctx.acronyms, "file": self.put.files}
         new = [name for name in names if name not in known]
         for name in new:
-            for kind, table in others.items():
-                if name in table:
-                    raise EvaluationError(f"{what}: {name!r} is already declared as {kind}", line)
+            self._check_free(name, "alias", line)
         ctx.aliases.update(dict.fromkeys(new, roots[0]))
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
@@ -1155,21 +1171,21 @@ class GAMSRuntime:
         ]
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
-        items = stmt.items if stmt.items else [
-            ast.ModelDeclItem(
-                line=stmt.line,
-                name=stmt.name,
-                description=stmt.description,
-                equations=stmt.equations,
-                excluded_equations=stmt.excluded_equations,
-            )
-        ]
-        for item in items:
-            excluded = [en for name in item.excluded_equations for en in self._model_equations(name)]
-            equations = [en for name in item.equations for en in self._model_equations(name) if en not in excluded]
-            self.ctx.models[item.name] = ModelSymbol(
-                name=item.name, description=item.description, equations=equations, excluded_equations=excluded
-            )
+        for item in stmt.items:
+            equations: dict[str, None] = {}
+            excluded: dict[str, None] = {}
+            for name in item.equations:
+                target, other = (excluded, equations) if name.startswith("-") else (equations, excluded)
+                for en in self._model_equations(name.lstrip("-")):
+                    target[en] = None
+                    other.pop(en, None)
+            model = self.ctx.models.setdefault(item.name, ModelSymbol(name=item.name, equations=["all"]))
+            model.description = model.description or item.description
+            if not item.has_data:
+                continue
+            if model.defined and self._mode("multi", item.line) != "r":
+                raise EvaluationError(f"Model {item.name!r} is already defined (use $onMultiR to replace it)", item.line)
+            model.equations, model.excluded_equations, model.defined = list(equations), list(excluded), True
 
     def _model_equations(self, name: str) -> list[str]:
         """The equations a name in a model list stands for: itself, or those of another model."""
