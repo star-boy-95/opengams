@@ -565,7 +565,8 @@ class OffsetTests(unittest.TestCase):
         solved = []
         for solver, hold in itertools.product((*SOLVERS, None), (0, 1)):
             with self.subTest(source=source, solver=solver, holdfixed=hold):
-                ctx = run(source + f"Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;", solver)
+                limit = "option reslim = 0.5;" if solver == "ipopt" else ""  # which iterates on rounding noise for long
+                ctx = run(f"{limit} {source} Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;", solver)
                 solved.append((solver, ctx.vars["x"].level[()], outcome(ctx)))
         return solved
 
