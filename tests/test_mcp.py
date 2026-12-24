@@ -12,7 +12,9 @@ import math
 import os
 import random
 import re
+import time
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 from opengams.api import Container, Equation, Model, Set, Sum, Variable
@@ -30,7 +32,8 @@ from opengams.ir import (
     complementarity_failures,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
-from opengams.lang.precise import precise_value
+from opengams.lang.arith import FUNCTIONS
+from opengams.lang.precise import PRECISIONS, _Rules, _Undecided, precise_interval, precise_value
 from opengams.lang.runtime import GAMSRuntime, Match
 from opengams.reporting.listing import generate_listing
 from opengams.solvers.base import SolverBackend
@@ -610,6 +613,41 @@ class OffsetTests(unittest.TestCase):
         self.refuse("Positive Variable x; Variable y; y.fx = 1e10; Equation e; e.. y*sin(y) - x =n= 1e10*sin(1e10) + 1e-5;")
         self.assertTrue(one("sin(x) + x =n= 0.5", "x.lo = 0;").solves[0].result.is_optimal)  # small enough for floats
 
+    def test_undecided_is_not_solved_and_not_infeasible(self):
+        undecided, wrong = (ModelStatus.INTERMEDIATE_NONOPTIMAL,), (ModelStatus.LOCALLY_INFEASIBLE,)
+        for rhs, statuses in (  # x cannot be negative, and with floats every right-hand side is 0
+            ("(1 + 1e-100 - 1)/1e-100", wrong),
+            ("(1 + 1e-200 - 1)/1e-200", undecided),  # needs more digits than allowed
+            ("sqr((1e16 + 1) - 1e16) + sin(0)", wrong),
+            ("sqr((1e16 + 1) - 1e16) + sin(1e10) - sin(1e10)", wrong),
+            ("exp((1e16 + 1) - 1e16) - 1", wrong),
+            ("errorf((1e16 + 1) - 1e16) - 0.5", wrong),
+            ("tanh((1e16 + 1) - 1e16)", wrong),
+            # floats and exact values are on different sides of a jump
+            ("round((1e16 + 1) - 1e16)", undecided),
+            ("round((1e16 + 1) - 1e16)*sign(3)", undecided),
+            ("floor((1e16 + 1) - 1e16)", undecided),
+            ("mod((1e16 + 1) - 1e16, 3)", undecided),
+            ("sign((1e16 + 1) - 1e16)", undecided),
+            ("ifthen((1e16 + 1) - 1e16, 1, 0)", undecided),
+            ("ifthen(ifthen((1e16 + 1) - 1e16, 1, 0), 1, 0)", undecided),
+            ("1$((1e16 + 1) - 1e16)", undecided),
+            ("((1e16 + 1) > 1e16)", undecided),
+            ("(not ((1e16 + 1) = 1e16))", undecided),
+        ):
+            for solver, _, result in self.solve(f"Positive Variable x; Equation e; e.. -x =n= {rhs};"):
+                self.assertFalse(result.is_optimal or result.has_feasible_solution, (rhs, result.message))
+                if solver != "ipopt":  # which may run into its limits
+                    self.assertIn(result.model_status, statuses, (rhs, result.message))
+
+    def test_functions_of_constants_that_agree(self):
+        for rhs in ("round(2.4) - 2", "round(2.345, 2) - 2.35", "floor(-2.5) + 3", "ceil(3) - 3", "trunc(-2.5) + 2", "frac(2.5) - 0.5",
+                    "mod(7, 3) - 1", "sign(-3) + 1", "fact(5) - 120", "errorf(0) - 0.5", "div0(1, 0) - 1e299", "entropy(1)", "cvpower(0, 0)",
+                    "signpower(-2, 2) + 4", "ifthen(2 - 1, 0, 5)", "5$(2 - 2)", "(2 + 1 > 3)", "max(1, 2) - 2", "mapval(3)", "card(i) - 2",
+                    "sum(i$(ord(i) > card(i) - 1), 1) - 1", "sinh(1) - (exp(1) - exp(-1))/2", "slexp(2) - exp(2)", "sqexp(2) - exp(2)"):
+            ctx = run(f"Set i / a, b /; Positive Variable x; Equation e; e.. -x =n= {rhs}; Model m / e.x /; Solve m using MCP;")
+            self.assertTrue(outcome(ctx).is_optimal, (rhs, outcome(ctx).message))
+
     def test_a_solution_between_two_numbers(self):
         """3*x = 1e14 + 1 holds for no float x within 1e-6. That is said, and not called a solution."""
         for _, _, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
@@ -680,6 +718,34 @@ class ConstantRowTests(unittest.TestCase):
         for kind in ("MCP", "CNS"):
             with self.assertRaisesRegex(ModelError, "not square"):
                 run(self.source(kind, "x =e= 1e14 + 123", 0))
+
+    def test_rows_that_cannot_be_checked(self):
+        for hold, kind in itertools.product((0, 1), ("NLP", "DNLP")):
+            for body, status in (
+                ("1e10*sin(x) =e= 1e10*sin(1)", ModelStatus.INTERMEDIATE_NONOPTIMAL),
+                ("x =e= 1 + round((1e16 + 1) - 1e16)", ModelStatus.INTERMEDIATE_NONOPTIMAL),
+                ("x - 1 =l= -(1 + 1e-200 - 1)/1e-200", ModelStatus.INTERMEDIATE_NONOPTIMAL),
+                ("sin(x) =e= sin(1)", ModelStatus.LOCALLY_OPTIMAL),
+                ("1e10*sin(x) =l= 1e10*sin(1) + 1", ModelStatus.LOCALLY_OPTIMAL),
+            ):
+                with self.subTest(hold=hold, kind=kind, body=body):
+                    ctx = run(self.source("NLP", body, hold, "1").replace("using NLP", f"using {kind}"))
+                    self.assertEqual(outcome(ctx).model_status, status, outcome(ctx).message)
+                    self.assertEqual(ctx.vars["z"].level[()], 1.0)  # the point is kept
+        self.assertEqual(outcome(run(self.source("NLP", "1e10*sin(x) =e= 1e10*sin(1) + 1", 0, "1"))).model_status, ModelStatus.INFEASIBLE)
+        with self.assertRaisesRegex(EvaluationError, "infeasible by"):
+            run(self.source("NLP", "1e10*sin(x) =e= 1e10*sin(1) + 1", 1, "1"))
+        for kind in ("LP", "NLP", "MIP"):  # the solver, which sees x =e= 1 and x =g= 2 with floats, must not decide it either
+            result = outcome(run(self.source(kind, "x =g= 2 - round((1e16 + 1) - 1e16)", 0, "1")))
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+            self.assertTrue(outcome(run(self.source(kind, "x =g= 2 - ((1e16 + 1) - 1e16)", 0, "1"))).is_optimal)
+            self.assertTrue(outcome(run(self.source(kind, "x =e= 1", 0, "1"))).is_optimal)
+        # floats cannot evaluate the derivative, which must neither stop the program nor make the model infeasible
+        self.assertNotIn(outcome(run(self.source("NLP", "sqrt(x) =e= 0", 0, "0"))).model_status, (
+            ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE))
+        for kind in ("LP", "MIP"):
+            result = outcome(run(self.source(kind, "x =e= 1 + floor((1e16 + 1) - 1e16)", 0, "1")))
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
 
     def test_rows_that_hold_up_to_rounding(self):
         for body, x in (("x =e= 1e14", "1e14"), ("x =e= 1e16", "1e16"), ("x =l= 1e16", "1e16"), ("x - 1e16 =g= 0", "1e16"),
@@ -833,14 +899,68 @@ class PreciseValueTests(unittest.TestCase):
             return node
 
         self.assertEqual(precise_value(total(1e16, 1.0, -1e16), ()), 1.0)
-        self.assertEqual(precise_value(total(1e300, 1e-7, -1e300), ()), 1e-7)
-        self.assertEqual(precise_value(NLBinOp("*", NLConst(1e200), total(1e90, 1.0, -1e90)), ()), 1e200)
+        self.assertEqual(precise_value(total(1e90, 1e-7, -1e90), ()), 1e-7)
+        self.assertIsNone(precise_value(total(1e300, 1e-7, -1e300), ()))  # needs more than 128 digits
+        self.assertEqual(precise_value(NLBinOp("/", total(1.0, 1e-100, -1.0), NLConst(1e-100)), ()), 1.0)
+        self.assertEqual(precise_value(NLBinOp("*", NLConst(1e100), total(1e90, 1.0, -1e90)), ()), 1e100)
         # sin is only known as a float
         self.assertIsNone(precise_value(NLBinOp("*", NLConst(1e10), NLUnaryOp("sin", NLConst(1.0))), ()))
         self.assertIsNone(precise_value(NLUnaryOp("log", NLConst(-1.0)), ()))
+        self.assertEqual(precise_interval(NLUnaryOp("log", NLConst(-1.0)), ()), (-INF, INF))
         # a column that the model does not have must not matter
         self.assertEqual(precise_value(NLBinOp("-", NLVar(0), NLVar(0)), ()), 0.0)
         self.assertIsNone(precise_value(NLVar(0), ()))
+        offset = NLBinOp("-", NLConst(25.0), NLConst(1e18))  # which is no float
+        self.assertEqual(precise_value(NLBinOp("+", offset, NLBinOp("-", NLVar(0), NLVar(0))), ()), 25 - 1e18)
+        self.assertIsNone(precise_value(NLBinOp("+", offset, NLVar(0)), ()))
+
+
+    def test_ranges_contain_the_values_inside_them(self):
+        rng = random.Random(4)
+        rules = [_Rules(digits) for digits in PRECISIONS]
+        one = ("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "sinh", "cosh",
+               "tanh", "sigmoid", "errorf", "entropy", "slexp", "sqexp", "floor", "ceil", "sign")
+        two = ("**", "min", "max", "/", "*", "signpower", "cvpower", "ncpvupow", "ncpvusin")
+        binary = {"**": lambda a, b: a**b, "/": lambda a, b: a / b, "*": lambda a, b: a * b}
+        decided = set()
+        for name in (*one, *two) * 60:
+            low = [rng.choice((rng.uniform(-3, 3), rng.uniform(0, 1), 0.0, 200 * rng.uniform(-1, 1))) for _ in range(2)]
+            high = [v + rng.choice((0.0, 1e-9, 0.5, 4.0)) for v in low]
+            box = [(Decimal(a), Decimal(b)) for a, b in zip(low, high)]
+            f = binary.get(name) or FUNCTIONS[name][0]
+            try:
+                if name.startswith("ncp"):
+                    found, f = rng.choice(rules).smooth_min(name, *box, Decimal(0.75)), lambda r, s, f=f: f(r, s, 0.75)
+                elif name in two[:5]:
+                    found = rng.choice(rules).binary(name, *box)
+                else:
+                    found = rng.choice(rules).function(name, box[: 1 if name in one else 2])
+            except (_Undecided, ArithmeticError):
+                continue
+            decided.add(name)
+            for _ in range(3):
+                point = [rng.choice((a, b, min(b, rng.uniform(a, b)))) for a, b in zip(low, high)][: 1 if name in one else 2]
+                try:
+                    value = f(*point)
+                except (EvaluationError, ArithmeticError, ValueError):
+                    continue
+                slack = 1e-11 * max(1.0, abs(value))
+                self.assertTrue(float(found[0]) - slack <= value <= float(found[1]) + slack, (name, point, value, found))
+        self.assertEqual(decided, {*one, *two})
+
+    def test_huge_exponents_take_no_time(self):
+        started = time.perf_counter()
+        for node in (NLUnaryOp("exp", NLConst(1e6)), NLUnaryOp("exp", NLConst(1e300)), NLBinOp("**", NLConst(10.0), NLConst(1e9)),
+                     NLBinOp("**", NLConst(1.5), NLConst(1e200)), NLBinOp("**", NLConst(-3.0), NLConst(999999999.0)),
+                     NLUnaryOp("sigmoid", NLUnaryOp("exp", NLConst(1e6)))):
+            self.assertIsNone(precise_value(node, ()))
+        for node in (NLUnaryOp("exp", NLConst(-1e300)), NLBinOp("**", NLConst(0.5), NLConst(1e9)), NLBinOp("**", NLConst(2.0), NLConst(-1e9 + 1))):
+            self.assertAlmostEqual(precise_value(node, ()), 0.0)
+        self.assertLess(time.perf_counter() - started, 0.1)
+        started = time.perf_counter()
+        ctx = run("Positive Variable x; Equation e; e.. x =n= 1e-300*exp(x*1e6); x.l = 1; x.up = 1; Model m / e.x /; Solve m using MCP;")
+        self.assertFalse(ctx.vars["x"].level[()] == 1.0 and outcome(ctx).is_optimal)
+        self.assertLess(time.perf_counter() - started, 1.0)
 
 
 class LinearAlgebraTests(unittest.TestCase):

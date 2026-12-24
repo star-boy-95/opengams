@@ -28,6 +28,7 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     exact_residual,
+    is_undecided,
     solves_mcp,
 )
 from opengams.solvers.base import SolverBackend
@@ -69,12 +70,12 @@ def mcp_result(
             else ModelStatus.INTERMEDIATE_INFEASIBLE)
         if failures:
             result.message += f"; {len(failures)} condition(s) fail, the worst: {max(failures)[1]}"
-            if solves_mcp(problem, x, last_digit=True):  # as good as floats can tell
+            if is_undecided(problem, x):
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
                 result.message += (
-                    "; this is a matter of the last digit of the variables: their values are too large to meet the "
-                    "tolerance of 1e-6, so scale the model")
+                    "; whether this is a solution cannot be shown to 1e-6, because terms are too large or cancel, or a "
+                    "function jumps: scale the model")
     matched = {eq.pair_col for eq in problem.equations}
     rest = iter([v.col for v in problem.variables if v.col not in matched and v.lower != v.upper])
     result.reduced_costs = [0.0] * problem.num_vars
@@ -389,7 +390,7 @@ class _Newton:
                     polished = p.merit
                     if solution := self.polish(p):
                         return solution, p
-                    if solves_mcp(self.problem, self.polished, last_digit=True):
+                    if is_undecided(self.problem, self.polished):
                         self.best = (0.0, self.polished)
                         raise Interrupted(SolveStatus.TERMINATED_BY_SOLVER)
             if p.merit < 1e-28:

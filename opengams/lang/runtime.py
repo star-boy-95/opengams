@@ -19,7 +19,6 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
-    STRICT_TOLERANCE,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -30,9 +29,9 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    holds,
     match_pairs,
     row_violations,
-    sense_violation,
     validate_problem,
 )
 from opengams.lang import ast_nodes as ast
@@ -47,7 +46,7 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command
-from opengams.lang.precise import precise_value
+from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
 from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
@@ -200,6 +199,7 @@ class Originals:
         self.pairs = pairs
         self.columns: dict[tuple[str, Key], int] = {}
         self.rows: dict[str, dict[Key, NLNode]] = {}
+        self.undecided: list[str] = []  # rows of fixed variables that were left out without knowing if they hold
 
     def get(self, equation: str, key: Key) -> Optional[NLNode]:
         """lhs - rhs, where columns above those of the model are variables whose coefficients cancelled."""
@@ -1893,6 +1893,7 @@ class GAMSRuntime:
             variables=var_list,
             equations=equations_ir,
             options=merged_options,
+            undecided=originals.undecided,
         )
         validate_problem(problem)
         return problem
@@ -1939,12 +1940,13 @@ class GAMSRuntime:
                 rows.append(row)
             if constant and sense != EqSense.FREE:
                 for key, node in self.original_rows(esym.name, {}, match, set(constant)).items():
-                    gap = sense_violation(sense, precise_value(node, ()))
-                    if gap > STRICT_TOLERANCE:
-                        what = f"Equation {constant[key].full_name} has only fixed variables"
-                        raise EvaluationError(
-                            f"{what} and is infeasible by {gap:g}" if gap < INF
-                            else f"{what}, but they are too large to tell whether it holds")
+                    low, high = precise_interval(node, ())
+                    verdict = holds(sense, (low, high))
+                    if verdict is None:
+                        originals.undecided.append(constant[key].full_name)
+                    elif not verdict:
+                        raise EvaluationError(f"Equation {constant[key].full_name} has only fixed variables and is "
+                                              f"infeasible by {max(low, -high):g}")
         except EvaluationError as exc:
             raise EvaluationError(exc.message, exc.line or edef.line) from exc
 

@@ -14,8 +14,8 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    check_constant_rows,
     validate_problem,
-    violated_constant_row,
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
@@ -168,9 +168,20 @@ class SolverRegistry:
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         validate_problem(problem)
-        if broken := violated_constant_row(problem):
+        broken, undecided, problem = check_constant_rows(problem)
+        if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
+        result = self._solve(problem, solver_name)
+        if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; {', '.join(undecided[:5])} with only fixed variables cannot be checked to 1e-6, because terms are too "
+                "large or cancel, or a function jumps: scale the model")
+        return result
+
+    def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
         if (
             solver_name
             and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()

@@ -1,4 +1,7 @@
-"""High-precision value of an expression graph, to certify solutions where floats would cancel.
+"""Interval arithmetic that decides whether an equation holds at a point, where floats would cancel.
+
+Every operation rounds the lower end of its result down and the upper end up, so the true value always lies in the
+interval. What this cannot narrow down with ``PRECISIONS`` digits stays wide, and the caller must not decide on it.
 
 The graph has to be the expression as written. Once ``1e16 + 1`` is folded to a float, the 1 is lost.
 """
@@ -6,35 +9,61 @@ The graph has to be the expression as written. Once ``1e16 + 1`` is folded to a 
 from __future__ import annotations
 
 import math
-from decimal import Context, Decimal, localcontext
-from typing import Optional, Sequence
+from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
+from typing import Callable, Optional, Sequence
 
-from opengams.errors import EvaluationError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar
 
-# A value counts as known if its uncertainty is far below the tolerance of 1e-6 it is compared with
-_KNOWN = 1e-9
-_ERRORS = (EvaluationError, ArithmeticError, ValueError)
+Interval = tuple[float, float]
+_Range = tuple[Decimal, Decimal]
+
+UNKNOWN: Interval = (-math.inf, math.inf)
+PRECISIONS = (40, 128)  # digits; the second only where the first leaves too much open
+_SHARP = Decimal("1e-20")  # an interval this narrow needs no more digits
+_KNOWN = 1e-9  # and one this narrow stands for a number
+
+_ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
+_EXP_MAX = 710  # exp of more overflows a float
+_TINY = Decimal("1e-400")  # bounds what underflows a float by far
+_PI = (Decimal("3.14159265358979323846264338327950288419716939937510"), Decimal("3.14159265358979323846264338327950288419716939937511"))
+_EXACT = Context(prec=5000)  # more digits than any float or sum of two floats has
+_LIBM = Decimal(2) ** -49  # generous bound on the relative error of the functions of the C library
 
 
-class _Unsupported(Exception):
-    """A function that decimal does not provide."""
+class _Undecided(Exception):
+    """The value is undefined, too large, or not covered by the rules below."""
 
 
-def precise_value(root: NLNode, x: Sequence[float]) -> Optional[float]:
-    """The value of the graph at x, rounded once at the end; None if it cannot be determined.
+def precise_interval(root: NLNode, x: Sequence[float]) -> Interval:
+    """An interval that contains the value of the graph at x; ``UNKNOWN`` if nothing can be said.
 
     Columns from len(x) on are variables that are not in the model, because their coefficients cancelled. The
     value must not depend on them.
     """
     order = _post_order(root)
     absent = {node.col for node in order if isinstance(node, NLVar) and node.col >= len(x)}
-    if not absent:
-        return _value(order, x)
-    ends = [_value(order, [*x, *[fill] * (max(absent) + 1 - len(x))]) for fill in (0.0, 1.0)]
-    if ends[0] is None or ends[1] is None or abs(ends[0] - ends[1]) > _KNOWN:
+    fills = (0.0, 1.0) if absent else (0.0,)
+    ranges = [_evaluate(order, [*x, *[fill] * (max(absent, default=0) + 1 - len(x))]) for fill in fills]
+    found = [end for end in ranges if end is not None]
+    if len(found) < len(fills):
+        return UNKNOWN
+    low, high = min(end[0] for end in found), max(end[1] for end in found)
+    if absent and high - low > _KNOWN:
+        return UNKNOWN
+    return _outward(low, -math.inf), _outward(high, math.inf)
+
+
+def precise_value(root: NLNode, x: Sequence[float]) -> Optional[float]:
+    """The value of the graph at x if it is known, else None."""
+    return middle(precise_interval(root, x))
+
+
+def middle(interval: Interval) -> Optional[float]:
+    """The number an interval stands for, if it is as narrow as 1e-9 or a few steps between floats."""
+    low, high = interval
+    if not (math.isfinite(low) and math.isfinite(high) and high - low <= max(_KNOWN, 4.0 * math.ulp(low))):
         return None
-    return ends[0]
+    return low if low == high else 0.5 * low + 0.5 * high
 
 
 def _post_order(root: NLNode) -> list[NLNode]:
@@ -52,115 +81,325 @@ def _post_order(root: NLNode) -> list[NLNode]:
     return order
 
 
-def _value(order: list[NLNode], x: Sequence[float]) -> Optional[float]:
-    try:
-        digits = 60
-        value, top = _decimal(order, x, digits)
-        # Every product can raise an error by the largest magnitude, so carry digits for several of them
-        while 4 * top + 40 > digits:
-            digits = 4 * top + 60
-            value, top = _decimal(order, x, digits)
-        if top > 8 and abs(value - _decimal(order, x, 2 * digits)[0]) > _KNOWN:
-            return None
-        result = float(value)
-    except _Unsupported:
-        return _float(order, x)
-    except _ERRORS:
-        return None
-    return result if math.isfinite(result) else None
+def _evaluate(order: list[NLNode], x: Sequence[float]) -> Optional[_Range]:
+    found: Optional[_Range] = None
+    for digits in PRECISIONS:
+        try:
+            found = _Rules(digits).run(order, x)
+        except (_Undecided, ArithmeticError, ValueError):
+            continue
+        if found[1] - found[0] <= _SHARP:
+            break
+    return found
 
 
-def _decimal(order: list[NLNode], x: Sequence[float], digits: int) -> tuple[Decimal, int]:
-    """The value with so many digits, and the largest decimal exponent on the way."""
-    values: dict[int, Decimal] = {}
-    top = 0
-    with localcontext(Context(prec=digits)):
+def _outward(value: Decimal, direction: float) -> float:
+    """The float next to value on the side of ``direction``."""
+    nearest = float(value)
+    wrong = Decimal(nearest) > value if direction < 0.0 else Decimal(nearest) < value
+    return math.nextafter(nearest, direction) if wrong else nearest
+
+
+class _Rules:
+    """The range of every operation over intervals, with so many digits."""
+
+    def __init__(self, digits: int) -> None:
+        traps = [DivisionByZero, InvalidOperation, Overflow]
+        self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
+        self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
+
+    def run(self, order: list[NLNode], x: Sequence[float]) -> _Range:
+        values: dict[int, _Range] = {}
         for node in order:
             if isinstance(node, NLConst):
-                value = Decimal(node.value)
+                point = Decimal(node.value)
+                value = (point, point)
             elif isinstance(node, NLVar):
-                value = Decimal(x[node.col])
+                point = Decimal(x[node.col])
+                value = (point, point)
             elif isinstance(node, NLUnaryOp):
-                value = _unary(node.op, values[id(node.arg)])
+                value = self.function(node.op, [values[id(node.arg)]])
+            elif isinstance(node, NLSmoothMin):
+                value = self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], Decimal(node.mu))
             elif isinstance(node, NLBinOp):
-                value = _binary(node, values[id(node.left)], values[id(node.right)])
+                value = self.binary(node.op, values[id(node.left)], values[id(node.right)])
+            elif isinstance(node, NLFunction):
+                value = self.function(node.name, [values[id(arg)] for arg in node.args])
+                if node.name in STEP_FUNCTIONS:
+                    # With floats the argument may be on the other side of a step. Then neither value is wrong
+                    floats = Decimal(node.value)
+                    value = min(value[0], floats), max(value[1], floats)
             else:
-                raise _Unsupported(type(node).__name__)
-            if value and value.adjusted() > top:
-                top = value.adjusted()
+                raise _Undecided(type(node).__name__)
             values[id(node)] = value
-    return values[id(order[-1])], top
+        return values[id(order[-1])]
+
+    # -- arithmetic -----------------------------------------------------
+
+    def add(self, a: _Range, b: _Range) -> _Range:
+        return self.down.add(a[0], b[0]), self.up.add(a[1], b[1])
+
+    def sub(self, a: _Range, b: _Range) -> _Range:
+        return self.down.subtract(a[0], b[1]), self.up.subtract(a[1], b[0])
+
+    def mul(self, a: _Range, b: _Range) -> _Range:
+        if a[0] == a[1] and b[0] == b[1]:
+            return self.down.multiply(a[0], b[0]), self.up.multiply(a[0], b[0])
+        return (min(self.down.multiply(p, q) for p in a for q in b), max(self.up.multiply(p, q) for p in a for q in b))
+
+    def div(self, a: _Range, b: _Range) -> _Range:
+        if b[0] <= 0 <= b[1]:
+            raise _Undecided("division by an interval around 0")
+        return (min(self.down.divide(p, q) for p in a for q in b), max(self.up.divide(p, q) for p in a for q in b))
+
+    def binary(self, op: str, a: _Range, b: _Range) -> _Range:
+        if op == "+":
+            return self.add(a, b)
+        if op == "-":
+            return self.sub(a, b)
+        if op == "*":
+            return self.mul(a, b)
+        if op == "/":
+            return self.div(a, b)
+        if op == "min":
+            return min(a[0], b[0]), min(a[1], b[1])
+        if op == "max":
+            return max(a[0], b[0]), max(a[1], b[1])
+        if op == "**":
+            return self.power(a, b)
+        raise _Undecided(op)
+
+    def wider(self, low: Decimal, high: Decimal) -> _Range:
+        """decimal rounds exp, ln, log10 and sqrt to the nearest number, whatever the rounding mode."""
+        return self.down.next_minus(low), self.up.next_plus(high)
+
+    def monotone(self, f: Callable[[Decimal], _Range], a: _Range) -> _Range:
+        low = f(a[0])
+        return low if a[0] == a[1] else (low[0], f(a[1])[1])
+
+    # -- powers ---------------------------------------------------------
+
+    def power(self, a: _Range, b: _Range) -> _Range:
+        if b[0] == b[1] == 0:
+            return _ONE, _ONE
+        if a[0] == a[1] == 0:
+            if b[0] > 0:
+                return _ZERO, _ZERO
+            raise _Undecided("0 to a power that is not positive")
+        n = round(b[0]) if abs(b[0]) < 10**9 else None
+        if n is not None and b[0] == b[1] == n:
+            return self.integer_power(a, n)
+        if a[1] < 0 and n is not None and b[1] - b[0] < _HALF and all(abs(end - n) < Decimal("1e-12") for end in b):
+            return self.integer_power(a, n)  # floats round such exponents, too
+        if a[0] < 0:
+            raise _Undecided("a negative base")
+        if a[0] == 0:
+            if b[0] <= 0:
+                raise _Undecided("a base around 0")
+            return _ZERO, max(self.exp(self.mul(b, self.log((a[1], a[1]))))[1], _ZERO)
+        return self.exp(self.mul(b, self.log(a)))
+
+    def integer_power(self, a: _Range, n: int) -> _Range:
+        if n < 0 and a[0] <= 0 <= a[1]:
+            raise _Undecided("division by an interval around 0")
+        ends = [self._point_power(end, n) for end in a]
+        low, high = min(end[0] for end in ends), max(end[1] for end in ends)
+        return (_ZERO if n % 2 == 0 and a[0] < 0 < a[1] else low), high
+
+    def _point_power(self, a: Decimal, n: int) -> _Range:
+        if not a or not n:
+            return (_ZERO, _ZERO) if n else (_ONE, _ONE)
+        size = a.adjusted() if abs(a.adjusted()) > 300 else math.log10(abs(float(a)))
+        if n * size > 400:
+            raise _Undecided("overflow")
+        if n * size < -400:
+            return -_TINY, _TINY
+        self.down.clear_flags()
+        value = self.down.power(a, n)
+        return self.wider(value, value) if self.down.flags[Inexact] else (value, value)
+
+    # -- functions ------------------------------------------------------
+
+    def exp(self, a: _Range) -> _Range:
+        if a[1] > _EXP_MAX:
+            raise _Undecided("overflow")
+
+        def point(v: Decimal) -> _Range:
+            if v < -2 * _EXP_MAX:
+                return _ZERO, _TINY
+            return self.wider(self.down.exp(self.down.plus(v)), self.up.exp(self.up.plus(v)))
+
+        return self.monotone(point, a)
+
+    def log(self, a: _Range) -> _Range:
+        if a[0] <= 0:
+            raise _Undecided("log of a number that may not be positive")
+        return self.monotone(
+            lambda v: self.wider(self.down.ln(self.down.plus(v)), self.up.ln(self.up.plus(v))), a)
+
+    def sqrt(self, a: _Range) -> _Range:
+        if a[0] < 0:
+            raise _Undecided("sqrt of a number that may be negative")
+
+        def point(v: Decimal) -> _Range:
+            self.down.clear_flags()
+            root = self.down.sqrt(v)
+            return self.wider(root, root) if self.down.flags[Inexact] else (root, root)
+
+        return self.monotone(point, a)
+
+    def sqr(self, a: _Range) -> _Range:
+        low, high = self.abs(a)
+        return self.down.multiply(low, low), self.up.multiply(high, high)
+
+    @staticmethod
+    def abs(a: _Range) -> _Range:
+        size = abs_exact(a[0]), abs_exact(a[1])
+        return (_ZERO if a[0] <= 0 <= a[1] else min(size)), max(size)
+
+    @staticmethod
+    def neg(a: _Range) -> _Range:
+        return a[1].copy_negate(), a[0].copy_negate()
+
+    def sigmoid(self, a: _Range) -> _Range:
+        def point(v: Decimal) -> _Range:
+            if v < -_EXP_MAX:
+                return _ZERO, self.exp((v, v))[1]
+            return self.div((_ONE, _ONE), self.add((_ONE, _ONE), self.exp(self.neg((v, v)))))
+
+        return self.monotone(point, a)
+
+    def sinh(self, a: _Range) -> _Range:
+        return self.monotone(
+            lambda v: self.mul((_HALF, _HALF), self.sub(self.exp((v, v)), self.exp(self.neg((v, v))))), a)
+
+    def cosh(self, a: _Range) -> _Range:
+        return self.monotone(
+            lambda v: self.mul((_HALF, _HALF), self.add(self.exp((v, v)), self.exp(self.neg((v, v))))), self.abs(a))
+
+    def tanh(self, a: _Range) -> _Range:  # 2*sigmoid(2*a) - 1
+        return self.sub(self.mul((_TWO, _TWO), self.sigmoid(self.mul((_TWO, _TWO), a))), (_ONE, _ONE))
+
+    def sine(self, f: Callable[[float], float], a: _Range) -> _Range:
+        """sin or cos: known as floats only, but they change no faster than their argument."""
+        if self.up.subtract(a[1], a[0]) >= 7:
+            return -_ONE, _ONE
+        center = float(a[0]) / 2 + float(a[1]) / 2
+        exact = Decimal(center)
+        radius = self.up.add(max(self.up.subtract(a[1], exact), self.up.subtract(exact, a[0])), _LIBM)
+        value = Decimal(f(center))
+        return max(self.down.subtract(value, radius), -_ONE), min(self.up.add(value, radius), _ONE)
+
+    def increasing(self, f: Callable[[float], float], a: _Range, ends: Interval = UNKNOWN) -> _Range:
+        """An increasing function of the C library, on the domain between ``ends``."""
+        if a[0] < ends[0] or a[1] > ends[1]:
+            raise _Undecided("outside the domain")
+        low = Decimal(f(max(_outward(a[0], -math.inf), ends[0])))
+        high = Decimal(f(min(_outward(a[1], math.inf), ends[1])))
+        return (self.down.subtract(low, self.up.multiply(_LIBM, max(abs(low), _ONE))),
+                self.up.add(high, self.up.multiply(_LIBM, max(abs(high), _ONE))))
+
+    def smooth_min(self, op: str, a: _Range, b: _Range, mu: Decimal) -> _Range:
+        """ncpvupow and ncpvusin increase in both arguments."""
+        def point(r: Decimal, s: Decimal) -> _Range:
+            smaller = min(r, s)
+            t = self.sub((r, r), (s, s))
+            size = self.abs(t)
+            if size[0] >= mu:
+                return smaller, smaller
+            z = self.div(t, (mu, mu))
+            if op == "ncpvupow":
+                zz = self.sqr(z)
+                h = self.div(self.add((Decimal(3),) * 2, self.mul(zz, self.sub((Decimal(6),) * 2, zz))), (Decimal(8),) * 2)
+            elif op == "ncpvusin":
+                angle = self.mul(self.div(_PI, (_TWO, _TWO)), z)
+                h = self.sub((_ONE, _ONE), self.mul(self.div((_TWO, _TWO), _PI), self.sine(math.cos, angle)))
+            else:
+                raise _Undecided(op)
+            low, high = self.mul((_HALF, _HALF), self.sub(self.add((r, r), (s, s)), self.mul((mu, mu), h)))
+            return (min(low, smaller), max(high, smaller)) if size[1] >= mu else (low, high)
+
+        return point(a[0], b[0])[0], point(a[1], b[1])[1]
+
+    def step(self, f: Callable[[Decimal], Decimal], a: _Range) -> _Range:
+        return f(a[0]), f(a[1])
+
+    def round(self, a: _Range, digits: _Range = (_ZERO, _ZERO)) -> _Range:
+        if digits[0] != digits[1] or abs(digits[0]) > 400:
+            raise _Undecided("round to an unknown number of digits")
+        scale = (_ONE.scaleb(int(digits[0])),) * 2
+
+        def half_up(v: Decimal) -> Decimal:
+            return _whole(_EXACT.add(abs_exact(v), _HALF), ROUND_FLOOR).copy_sign(v)
+
+        return self.div(self.step(half_up, self.mul(a, scale)), scale)
+
+    def function(self, name: str, args: list[_Range]) -> _Range:
+        a = args[0] if args else (_ZERO, _ZERO)
+        b = args[1] if len(args) > 1 else a
+        if name == "-":
+            return self.neg(a)
+        if name == "+":
+            return a
+        if name in ("exp", "log", "sqrt", "sqr", "abs", "sigmoid", "sinh", "cosh", "tanh"):
+            return getattr(self, name)(a)
+        if name == "log2":
+            return self.div(self.log(a), self.log((_TWO, _TWO)))
+        if name == "log10":
+            return self.div(self.log(a), self.log((Decimal(10),) * 2))
+        if name in ("sin", "cos"):
+            return self.sine(getattr(math, name), a)
+        if name == "tan":
+            return self.div(self.sine(math.sin, a), self.sine(math.cos, a))
+        if name == "arctan":
+            return self.increasing(math.atan, a)
+        if name == "arcsin":
+            return self.increasing(math.asin, a, (-1.0, 1.0))
+        if name == "arccos":
+            return self.neg(self.increasing(lambda v: -math.acos(v), a, (-1.0, 1.0)))
+        if name == "errorf":
+            return self.increasing(lambda v: 0.5 * math.erfc(-v / math.sqrt(2.0)), a)
+        if name == "round":
+            return self.round(*args)
+        if name in ("floor", "ceil", "trunc"):
+            return self.step(lambda v: _whole(v, name), a)
+        if name == "frac":
+            return self.sub(a, self.step(lambda v: _whole(v, "trunc"), a))
+        if name == "mod":
+            return self.sub(a, self.mul(b, self.step(lambda v: _whole(v, "trunc"), self.div(a, b))))
+        if name == "sign":
+            return self.step(lambda v: Decimal((v > 0) - (v < 0)), a)
+        if name == "div0":
+            return (Decimal(1e299),) * 2 if b[0] == b[1] == 0 else self.div(a, b)
+        if name == "fact" and a[0] == a[1] == _whole(a[0], "trunc") and 0 <= a[0] <= 170:
+            return (Decimal(math.factorial(int(a[0]))),) * 2
+        if name == "entropy":
+            return a if a[0] == a[1] == 0 else self.neg(self.mul(a, self.log(a)))
+        if name == "cvpower" and (a[0] == a[1] == 0 or a[0] > 0 or b[0] > 0):  # 0 for a = 0, even if b = 0
+            return a if a[0] == a[1] == 0 else self.power(a, b)
+        if name == "signpower" and (a[0] >= 0 or a[1] <= 0):
+            return self.power(a, b) if a[0] >= 0 else self.neg(self.power(self.neg(a), b))
+        if name in ("slexp", "sqexp"):
+            s = args[1] if len(args) > 1 else (Decimal(150),) * 2
+            if a[1] <= s[0]:
+                return self.exp(a)
+            if a[0] >= s[1]:  # continued by the first or second order expansion at s
+                rest = self.sub(a, s)
+                factor = self.add((_ONE, _ONE), rest)
+                if name == "sqexp":
+                    factor = self.add(factor, self.mul((_HALF, _HALF), self.sqr(rest)))
+                return self.mul(self.exp(s), factor)
+        raise _Undecided(name)
 
 
-def _unary(op: str, v: Decimal) -> Decimal:
-    if op == "-":
-        return -v
-    if op == "+":
-        return +v
-    if op == "sqr":
-        return v * v
-    if op == "abs":
-        return abs(v)
-    if op == "sqrt":
-        return v.sqrt()
-    if op == "exp":
-        return v.exp()
-    if op in ("log", "log10", "log2"):
-        if v <= 0:
-            raise EvaluationError(f"Domain error in {op}({v})")
-        return v.ln() if op == "log" else v.log10() if op == "log10" else v.ln() / Decimal(2).ln()
-    if op == "sigmoid":
-        return 1 / (1 + (-v).exp())
-    raise _Unsupported(op)
+# Functions that jump: the value of the equation with floats and as written may differ by a whole step
+STEP_FUNCTIONS = frozenset({"round", "floor", "ceil", "trunc", "frac", "mod", "sign", "div0"})
+_MODES = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING, "trunc": "ROUND_DOWN", ROUND_FLOOR: ROUND_FLOOR}
 
 
-def _binary(node: NLBinOp, a: Decimal, b: Decimal) -> Decimal:
-    op = node.op
-    if op == "+":
-        return a + b
-    if op == "-":
-        return a - b
-    if op == "*":
-        return a * b
-    if op == "/":
-        return a / b
-    if op == "min":
-        return min(a, b)
-    if op == "max":
-        return max(a, b)
-    if op == "**":
-        if not a or not b:
-            if b < 0:
-                raise EvaluationError(f"Division by zero in 0 ** {b}")
-            return Decimal(0 if b else 1)
-        if a < 0:  # as in evaluation with floats
-            if abs(b - round(b)) >= Decimal("1e-12"):
-                raise EvaluationError(f"Negative base ({a}) raised to non-integer exponent ({b})")
-            b = Decimal(round(b))
-        return a**b
-    if isinstance(node, NLSmoothMin):
-        mu = Decimal(node.mu)
-        if abs(a - b) >= mu:
-            return min(a, b)
-        if op == "ncpvupow":
-            zz = ((a - b) / mu) ** 2
-            return (a + b - mu * (3 + zz * (6 - zz)) / 8) / 2
-    raise _Unsupported(op)
+def abs_exact(value: Decimal) -> Decimal:
+    return value.copy_abs()
 
 
-def _float(order: list[NLNode], x: Sequence[float]) -> Optional[float]:
-    """The value with floats, if a bound on their rounding shows that this is accurate enough."""
-    values: dict[int, float] = {}
-    adjoints: dict[int, float] = {id(order[-1]): 1.0}
-    error = 0.0
-    try:
-        for node in order:
-            values[id(node)] = node._forward(x, values)  # type: ignore[arg-type]
-        for node in reversed(order):
-            adjoint = adjoints.get(id(node), 0.0)
-            if not isinstance(node, (NLConst, NLVar)):
-                error += 2.0 * abs(adjoint) * math.ulp(values[id(node)])
-            node._backward(adjoint, values, adjoints, {})
-    except _ERRORS:
-        return None
-    return values[id(order[-1])] if error <= _KNOWN else None
+def _whole(value: Decimal, mode: str) -> Decimal:
+    return value.to_integral_value(rounding=_MODES[mode])

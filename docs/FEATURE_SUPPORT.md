@@ -134,8 +134,12 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 - Fixing a variable obviates its row. With `m.holdfixed = 1` both leave the model.
 - What is not matched must be `=e=` rows and as many free variables. Bounded variables must be matched or fixed.
 - After the solve, `x.m` is `F` of the row of `x`, and `e.m` the level of the variable of `e`. The model status is `1 Optimal`; without a solution it is `5 Locally Infeasible` (not a proof) or, after a limit, `6 Intermediate Infeasible`.
-- A solution is certified on the unscaled model. Variables are within their bounds exactly. A row counts as zero below 1e-6, and only if a move of 1e-6 (or 1/1000 of the interval, if that is less) in a variable that can move makes up for it. The rows are evaluated as written, with as many digits as needed, so rounding excuses nothing.
-- That needs variables and terms of moderate size: a float of 1e11 has steps of 1.5e-5. If only this keeps a point from being a solution, the status is `7 Intermediate Nonoptimal` and the message asks to scale the model.
+- A solution is certified on the unscaled model. Variables are within their bounds exactly. A row counts as zero below 1e-6, and only if a move of 1e-6 (or 1/1000 of the interval, if that is less) in a variable that can move makes up for it. The rows are evaluated as written, in interval arithmetic with up to 128 digits, so rounding excuses nothing.
+- If the interval does not settle whether a row holds, the status is `7 Intermediate Nonoptimal`: neither optimal nor infeasible. That happens if
+  - values are large: a float of 1e11 has steps of 1.5e-5, more than the tolerance;
+  - terms cancel in more than 128 digits, or `sin`, `cos`, `tan` and their inverses, or `errorf`, which are only known as floats, have large factors;
+  - `round`, `floor`, `mod`, a comparison or a `$` condition comes out differently with floats and exactly, as `round((1e16 + 1) - 1e16)`.
+- Conditions on the indices of a `sum` or on the equation itself choose which terms and rows exist. They are evaluated with floats, as in GAMS.
 - Not supported: `(e1,e2):(x1,x2)`; `mcprholdfx` prints no list.
 
 ---

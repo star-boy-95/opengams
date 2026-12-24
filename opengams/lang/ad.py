@@ -496,6 +496,20 @@ class NLSmoothMin(NLBinOp):
         adjoints[rid] = adjoints.get(rid, 0.0) + adj * (1.0 - dr)
 
 
+class NLFunction(NLNode):
+    """A function of constants, kept for checking an equation as written; ``value`` is what floats make of it."""
+
+    __slots__ = ("name", "args", "value")
+
+    def __init__(self, name: str, args: tuple[NLNode, ...], value: float) -> None:
+        self.name = name
+        self.args = args
+        self.value = value
+
+    def children(self) -> tuple[NLNode, ...]:
+        return self.args
+
+
 # ---------------------------------------------------------------------------
 # Structural symbolic separability analysis (for exact NLP objective elimination)
 # ---------------------------------------------------------------------------
