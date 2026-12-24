@@ -81,6 +81,8 @@ def store(
             for values, value, default in zip(fields, record, defaults):
                 if value != default or (is_eps(value) and not default):
                     values[key] = value
+                elif not replace:  # a merged record takes the place of the old one
+                    values.pop(key, None)
 
 
 def check_declarable(symbol: GdxSymbol) -> None:

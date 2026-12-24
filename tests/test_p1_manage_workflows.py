@@ -932,6 +932,15 @@ endEmbeddedCode sum1 last again
                     ctx = self.gams("Set i / a, b, c /, t(i); Parameter q(i);\n" + block.format(code.format(mode)))
                     self.assertEqual({k: v for k, v in self.values(ctx, "q").items() if v}, {("b",): 2.0, ("c",): 5.0})
                     self.assertEqual((ctx.sets["t"].element_set, ctx.sets["t"].element_descs.get(("a",))), ({("a",), ("b",)}, "new"))
+        # a record of a variable is replaced as a whole, also by values that are the defaults
+        first, second = (f"gams.set('x', [('a', {record}, 1.0)], mergeType='{{}}')\n" for record in
+                         ("5.0, 2.0, 1.0, 7.0", "0.0, 0.0, 0.0, float('inf')"))
+        for code in (f"embeddedCode Python:\n{first}{second}endEmbeddedCode x\n",
+                     f"$onEmbeddedCode Python:\n{first}{second}$offEmbeddedCode x\n",
+                     f"$onEmbeddedCode Python:\n{first}$offEmbeddedCode x\nembeddedCode Python:\n{second}endEmbeddedCode x\n"):
+            with self.subTest(code=code):
+                x = self.gams("Set i / a, b /; Positive Variable x(i);\n" + code.format("replace", "merge")).vars["x"]
+                self.assertEqual((x.level, x.marginal, x.lower, x.upper), ({}, {}, {}, {}))
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(
