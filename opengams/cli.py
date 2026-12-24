@@ -71,9 +71,10 @@ def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
     gams_args = _parse_gams_args(args.gams_arg)
     base_dir = Path(next((v for k, v in gams_args.items() if k.lower() == "curdir"), path.parent)).resolve()
+    model = path.parent.resolve() / path.name  # a link keeps its own name
     return {
         "base_dir": str(base_dir),
-        "filename": os.path.relpath(path.resolve(), base_dir),
+        "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),
         "allow_exec": args.allow_exec,
         "gams_args": gams_args,
     }

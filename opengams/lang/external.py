@@ -133,12 +133,22 @@ def _copy_by_type(command: str, work_dir: str, find_file: FindFile) -> bool:
     return True
 
 
+def _redirect(command: str, work_dir: str) -> tuple[str, Optional[str]]:
+    """Split a final ``> file`` off a command: what is left, and the path of the file."""
+    match = re.search(r"""\s*>\s*("[^"]+"|[^\s"<>|&;]+)\s*\Z""", command)
+    if match is None:
+        return command, None
+    name = match[1].strip('"')
+    if name.lower() == "nul":
+        name = os.devnull
+    return command[:match.start()], os.path.join(work_dir, name.replace("\\", "/") if os.sep == "/" else name)
+
+
 def _run_builtin(command: str, work_dir: str, find_file: FindFile) -> Optional[str]:
     """The log of a program that OpenGAMS replaces and runs in-process, or None."""
     if is_gdxxrw(command):
         return run_gdxxrw(command, work_dir, find_file)
-    redirect = re.search(r"""\s*>\s*("[^"]+"|[^\s"<>|&;]+)\s*\Z""", command)
-    plain = command[:redirect.start()] if redirect else command
+    plain, target = _redirect(command, work_dir)
     if not _is_program(plain, "lhs.exe"):
         return "" if _copy_by_type(command, work_dir, find_file) else None
     words = excel._words(plain.strip().removeprefix("=").lstrip())
@@ -148,10 +158,8 @@ def _run_builtin(command: str, work_dir: str, find_file: FindFile) -> Optional[s
     if source is None:
         raise OpenGAMSError(f"lhs: file not found: {words[1]}")
     log = run_lhs(os.path.join(work_dir, source), work_dir)
-    if redirect:
-        target = redirect[1].strip('"')
-        with open(os.path.join(work_dir, target.replace("\\", "/") if os.sep == "/" else target), "w",
-                  encoding="utf-8") as handle:
+    if target:
+        with open(target, "w", encoding="utf-8") as handle:
             handle.write(log + "\n")
     return log
 
@@ -189,9 +197,10 @@ def run_command(
         log = _run_builtin(command, work_dir, find_file)
         if log is not None:
             return 0, log
-        arguments, options = _process(command, work_dir, env, find_file)
         # the listing a nested run prints is in its .lst file
-        nested = not options.get("shell") and _is_program(command, "gams", "gams.exe")
+        plain, target = _redirect(command, work_dir)
+        nested = _is_program(plain, "gams", "gams.exe")
+        arguments, options = _process(plain if nested else command, work_dir, env, find_file)
         done = subprocess.run(
             arguments,
             stdout=subprocess.DEVNULL if nested else subprocess.PIPE,
@@ -201,6 +210,9 @@ def run_command(
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc
     output = ((done.stderr if nested else done.stdout) or b"").decode(errors="replace").strip()
+    if nested and target:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(output + "\n")
     if done.returncode:
         logger.warning("Command returned %d: %s\n%s", done.returncode, command, output)
     return done.returncode, output
@@ -212,8 +224,13 @@ def start_command(
     """Start a command as ``run_command`` does, without waiting for it; its output is dropped."""
     if is_gdxxrw(command) or _is_program(command, "lhs.exe"):
         raise NotSupportedError(f"{command!r} cannot run in the background")
+    if os.name != "nt" and re.match(r"=?\s*type\s", command, re.IGNORECASE):
+        raise NotSupportedError(f"{command!r} cannot run in the background")
     try:
-        arguments, options = _process(command, work_dir, env, find_file)
-        return subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options)
+        plain, target = _redirect(command, work_dir)
+        nested = _is_program(plain, "gams", "gams.exe")
+        arguments, options = _process(plain if nested else command, work_dir, env, find_file)
+        with open(target if nested and target else os.devnull, "wb") as log:
+            return subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=log, **options)
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc

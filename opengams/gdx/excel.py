@@ -1304,6 +1304,9 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     for i, row_fold in enumerate(rows):
         for k, label in enumerate(row_keys[row_fold]):
             sheet.put(top + i, col + k, label or None)
+        if entry.opts.get("overlay"):  # no old value may show through a gap of the table
+            for j in range(len(columns)):
+                sheet.put(top + i, left + j, None)
     row_at = {key: top + i for i, key in enumerate(rows)}
     column_at = {key: left + j for j, key in enumerate(columns)}
     for (row_fold, column_fold), value in values.items():

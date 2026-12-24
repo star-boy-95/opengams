@@ -207,6 +207,8 @@ def parse_input(text: str) -> _Input:
                 key = "lhsseed" if key == "lhsrseed" else key
                 if key not in _IGNORED | {"lhsobs", "lhsseed", "lhsreps", "lhspval", "lhsopts", "lhsout", "lhsmsg"}:
                     logger.warning("lhs: line %d: unknown keyword %s ignored", number, words[0])
+                if key in result.options and key not in _IGNORED:
+                    raise OpenGAMSError(f"keyword {words[0]} is given twice")
                 result.options[key] = " ".join(line.split(None, 1)[1:]).strip()
                 continue
             if words and words[0].lower() == "correlate":
@@ -358,7 +360,10 @@ def run_lhs(source: str, work_dir: str) -> str:
     with open(source, encoding="utf-8", errors="replace") as handle:
         data = parse_input(handle.read())
     rng = random.Random(_whole(data.options, "lhsseed"))
-    samples = [sample(data, rng) for _ in range(_whole(data.options, "lhsreps", 1) or 1)]
+    try:
+        samples = [sample(data, rng) for _ in range(_whole(data.options, "lhsreps", 1) or 1)]
+    except OverflowError:
+        raise OpenGAMSError("lhs: a draw is too large for a floating point number") from None
     outputs = {key: data.options.get(key, "").strip().strip("\"'") for key in ("lhsout", "lhsmsg")}
     if not outputs["lhsout"]:
         raise OpenGAMSError("lhs: the required keyword LHSOUT is missing")

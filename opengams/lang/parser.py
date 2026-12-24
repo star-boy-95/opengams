@@ -31,7 +31,7 @@ DECL_KEYWORDS = {
     "while",
     "for",
     "abort",
-    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute", "function", "functions",
+    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
 }
@@ -264,7 +264,7 @@ class GAMSParser:
             return self.parse_for_stmt()
         if kw == "abort":
             return self.parse_abort_stmt()
-        if kw in ("function", "functions") and self.peek(1).kind in ("IDENT", "NEWLINE"):
+        if kw in ("function", "functions") and self.peek(2 if self.peek(1).kind == "NEWLINE" else 1).kind == "IDENT":
             return self.parse_function_decl()
         if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint"):
             return self.parse_gdx_stmt()

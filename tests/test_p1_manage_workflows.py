@@ -326,6 +326,7 @@ class LatinHypercube(WorkDir):
             ("LHSOBS 5\nDATASET:\nx 1 SAME AS y", NotSupportedError, "SAME AS"),
             ("LHSOBS 5\nDATASET:\nx UNIFORM 0 1\nX UNIFORM 0 1", OpenGAMSError, "defined twice"),
             ("LHSOBS 5\nDATASET:\n", OpenGAMSError, "no variables"),
+            ("LHSOBS 5\nLHSOPTS RANDOM SAMPLE\nLHSOPTS RANDOM PAIRING\nDATASET:\nx UNIFORM 0 1", OpenGAMSError, "given twice"),
             ("LHSOBS 5\nPRETRIN a.txt\nDATASET:\nx UNIFORM 0 1", NotSupportedError, "PRETRIN"),
             ("DATASET:\nx UNIFORM 0 1", OpenGAMSError, "LHSOBS"),
             ("LHSOBS 5\nDATASET:\na UNIFORM 0 1\nb UNIFORM 0 1\nc UNIFORM 0 1\nCORRELATE a b -.9\nCORRELATE a c -.9\n"
@@ -379,6 +380,9 @@ Parameter draws(*,*), pv(*); execute_load "out/lhs.gdx" draws=doe, pv=pValue;
                 self.gams(source)
         self.write("in.txt", self.LHS.format(seed=1, out="lhs.dat"))
         with self.assertRaisesRegex(NotSupportedError, "only GAMS source"):
+            self.gams('execute "lhs.exe in.txt";')
+        self.write("in.txt", self.LHS.format(seed=1, out="lhsout.gms") + "x LOGNORMAL-N 1000 1\n")
+        with self.assertRaisesRegex(OpenGAMSError, "too large"):
             self.gams('execute "lhs.exe in.txt";')
         with self.assertRaisesRegex(OpenGAMSError, "file not found: no.txt"):
             self.gams('execute "lhs.exe no.txt";')
@@ -465,6 +469,8 @@ embeddedCode Python:
   m = gt.Container()
   p = gt.Parameter(m, 'p', ['*', '*'], records=frame)
   assert list(p.records.columns) == ['uni_0', 'uni_1', 'value'] and p.records['value'].sum() == 2
+  c = gt.Set(m, 'c', records={'uni': np.array(['a', 'b'])})
+  assert c.number_records == 2
   s = gt.Set(m, 's', records=pd.DataFrame({'x': ['a', 'b'], 'text': ['one', None]}))
   assert list(s.records.columns) == ['uni', 'element_text']
   m.write('p.gdx')
@@ -575,6 +581,10 @@ execError = 0;
         ctx = self.gams("Scalar e; execute '%gamsexe% bad.gms'; e = errorLevel;")
         self.assertEqual(self.values(ctx, "e"), {(): 2.0})
         self.assertIn("Division by zero", self.read("bad.lst"))
+        self.gams("Scalar s; execute '%gamsexe% bad.gms > run.log'; execute.async 'gams bad.gms > back.log';\n"
+                  "while(jobStatus(jobHandle) eq 1, s = sleep(0.02));")
+        self.assertIn("Division by zero", self.read("run.log"))
+        self.assertIn("Division by zero", self.read("back.log"))
         with self.assertRaisesRegex(OpenGAMSError, "return code 2"):
             self.gams("$call.checkErrorLevel gams bad.gms\n")
 
@@ -594,8 +604,9 @@ w = sleep(0.01); while(jobStatus(h) eq 1, w = sleep(0.01)); s2 = jobStatus(h); e
 """)
         self.assertEqual({n: self.values(ctx, n)[()] for n in ("none", "s1", "k", "s2", "e", "w")},
                          {"none": 3, "s1": 1, "k": 1, "s2": 2, "e": 3, "w": 0.01})
-        with self.assertRaisesRegex(NotSupportedError, "in the background"):
-            start_command("gdxxrw a.gdx", str(self.dir), {}, lambda name: None)
+        for command in ("gdxxrw a.gdx", "lhs.exe a.txt", "type a.txt > b.txt"):
+            with self.subTest(command=command), self.assertRaisesRegex(NotSupportedError, "in the background"):
+                start_command(command, str(self.dir), {}, lambda name: None)
 
     def test_without_permission(self):
         self.write("m.gms", "")
@@ -657,6 +668,7 @@ Functions pdfNormal / sto.pdfnormal /
 Scalar a, b, c; a = pdfNormal(1, 1, 0.1); b = prob(1.2, 1, 0.1); c = inv(b, 1, 0.1);
 """)
         n = NormalDist(1, 0.1)
+        self.gams("Set i / a /, function / b /;\nParameters p(i)\n  functions(i) / a 1 /;\nfunctions(i) = 2;")
         for name, expected in (("a", n.pdf(1)), ("b", n.cdf(1.2)), ("c", 1.2)):
             self.assertAlmostEqual(self.values(ctx, name)[()], expected, places=12)
         for source, error, message in (
@@ -969,7 +981,8 @@ endEmbeddedCode
 
     def test_export_from_embedded_python(self):
         """Both spellings of ConnectDatabase write sheets that the reader gets back; other cells of the workbook stay."""
-        self.workbook("out.xlsx", {"Macro": [[None] * 12 + ["note"]], "other": [["=1+1"]]})
+        old = [None] * 7 + ["old", "old", "old", None, "kept"]  # three of them inside the new table
+        self.workbook("out.xlsx", {"Macro": [[None] * 12 + ["note"], old, old], "other": [["=1+1"]]})
         self.write("one.inc", self.ONE)
         ctx = self.gams("""
 $setglobal book out
@@ -982,7 +995,8 @@ loop(blocks,
   cur(blocks) = yes;
   continueEmbeddedCode:
     block = list(gams.get('cur', keyFormat=KeyFormat.FLAT))[0]
-    gams.set('out', [(block, 'gdp', 'endo', '-', '-', '-', 'output', str(2020 + n), n + 0.5) for n in range(3)])
+    gams.set('out', [(block, 'gdp', 'endo', '-', '-', '-', 'output', str(2020 + n), n + 0.5) for n in range(3)]
+             + [(block, 'tfp', 'exo', '-', '-', '-', 'productivity', '2021', 7)])
     sheet = {'name': 'out', 'range': block + '!A1'}
     if block == 'Macro':
         cdb = ConnectDatabase(gams._system_directory, ecdb=gams)
@@ -1000,8 +1014,9 @@ loop(blocks,
         import openpyxl
 
         book = openpyxl.load_workbook(self.dir / "out.xlsx")
+        self.assertEqual([book["Macro"][cell].value for cell in ("H2", "H3", "I3", "J3", "L3")], [0.5, None, 7, None, "kept"])
         self.assertEqual((book["Macro"]["M1"].value, book["other"]["A1"].value), ("note", "=1+1"))
-        book["Macro"]["M1"] = None
+        book["Macro"].delete_cols(11, 3)
         book.save(self.dir / "out.xlsx")
         ctx = self.gams("$setglobal book out\n" + self.SHEETS)
         self.assertEqual(self.values(ctx, "input")["sector shares", "gdp", "endo", "-", "-", "-", "output", "2022"], 2.5)

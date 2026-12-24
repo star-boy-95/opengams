@@ -26,7 +26,7 @@ def _rows(records: Any, dim: int, is_set: bool) -> list[tuple]:
     if hasattr(records, "itertuples"):  # DataFrame
         return [tuple(row) for row in records.itertuples(index=False, name=None)]
     if isinstance(records, dict):
-        if records and all(isinstance(column, (list, tuple)) for column in records.values()):
+        if records and all(hasattr(column, "__len__") and not isinstance(column, str) for column in records.values()):
             if len({len(column) for column in records.values()}) > 1:
                 raise OpenGAMSError("the columns of records differ in length")
             return list(zip(*records.values()))
