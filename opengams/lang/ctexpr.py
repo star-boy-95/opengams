@@ -21,6 +21,8 @@ class CTExprError(ValueError):
 
 def _round(x: float, digits: float = 0.0) -> float:
     scale = 10.0 ** int(digits)
+    if math.isinf(x * scale):
+        return x
     return math.copysign(math.floor(abs(x) * scale + 0.5) / scale, x)
 
 
@@ -57,7 +59,7 @@ _FUNCTIONS: dict[str, tuple[int, int, Callable[..., float]]] = {
     "ceil": (1, 1, lambda x: float(math.ceil(x))),
     "cos": (1, 1, math.cos),
     "exp": (1, 1, math.exp),
-    "fact": (1, 1, lambda x: float(math.factorial(int(x)) if x <= 170 else math.inf)),
+    "fact": (1, 1, lambda x: float(math.factorial(int(x)) if x <= 170 else math.gamma(x + 1.0))),
     "floor": (1, 1, lambda x: float(math.floor(x))),
     "frac": (1, 1, lambda x: x - math.trunc(x)),
     "ifthen": (3, 3, lambda c, a, b: a if c != 0.0 else b),
@@ -225,7 +227,7 @@ class CTExpr:
             return value
         if match := _NUMBER.match(text, pos):
             self.pos = match.end()
-            return float(match.group())
+            return _checked(float(match.group()))
         if match := _IDENT.match(text, pos):
             self.pos = match.end()
             return self._name(match.group().lower())
@@ -272,10 +274,13 @@ class CTExpr:
 
     @staticmethod
     def _call(impl: Callable[..., float], *args: float) -> float:
-        """IEEE nonstop arithmetic: domain errors give UNDF and overflow gives INF."""
+        """Domain errors give UNDF, and a pole such as log(0) or 0**-1 gives INF. An overflow is an error."""
         try:
-            return float(impl(*args))
+            value = float(impl(*args))
         except ValueError:
             return NAN
-        except OverflowError:
-            return NAN if any(map(math.isinf, args)) else math.inf
+        except OverflowError as exc:
+            if any(map(math.isinf, args)):
+                return NAN
+            raise CTExprError("overflow") from exc
+        return value if 0.0 in args else _checked(value, *args)

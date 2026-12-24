@@ -19,7 +19,7 @@ from opengams.gdx.model import is_eps
 from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR
 from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
-from opengams.lang.precise import precise_interval
+from opengams.lang.precise import affine_intervals, precise_interval
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.base import SolverBackend
@@ -1010,6 +1010,68 @@ class CertificationTests(Case):
         # ordinary data keep their verdicts, also large ones
         for text, value in (("1e16 + 4", 1e16), ("(1e9 + 0.25) - 1e9", 0.25), ("0.1 + 0.2 - 0.3 + 5", 5.0), ("1e-9*3", 3e-9)):
             self.accepted(f"Variable x; Equation e; e.. x =g= {text}; Model m /all/; Solve m using lp min x;", value, (None,), 6 if value < 1e9 else -2)
+
+    def test_lost_coefficients(self):
+        """The lost factor is multiplied by 1 - x, which vanishes at x = 1. Coefficients show it, one point need not."""
+        doubt, half = (ModelStatus.INTERMEDIATE_NONOPTIMAL,), 0.5 * math.log(2)
+        for factor, lost in ((self.LOST, 1.0), (f"signpower({self.LOST},2)", 1.0), (f"entropy({self.LOST}/2)", half)):
+            for text, up, value in ((f"{factor}*(1 - x)", 1, lost / (1 + lost)),  # floats: optimal at 0
+                                    (f"3 + 3*{factor}*(1 - x)", 2, (3 + 3 * lost) / (1 + 3 * lost))):  # floats: infeasible
+                model = f"Variable x; x.up = {up}; Equation e; e.. x {{}} {text}; Model m /all/; Solve m using {{}};"
+                for kind in ("lp", "rmip", "mip", "nlp", "qcp"):
+                    self.refused(model.format("=g=", f"{kind} min x"), (None,), doubt)
+                self.refused(model.format("=g=", "nlp min x"), NLP_SOLVERS)
+                self.accepted(model.format("=e=", "cns"), value, (None, "mcp"))
+                self.accepted(model.format("=e=", "mcp").replace(f"x.up = {up};", ""), value, (None, "mcp"))
+                for ctx in self.verdicts(model.format("=e=", "cns"), SQUARE_SOLVERS):
+                    self.assertNotEqual(ctx.solves[0].result.model_status, ModelStatus.LOCALLY_INFEASIBLE)
+                    if ctx.solves[0].result.model_status in GOOD:
+                        self.assertAlmostEqual(level(ctx, "x"), value, places=6)
+        # the same in a nonlinear row, and with variables that floats leave out of the row or that may be large
+        for source in (f"x.up = 1.9; Equation e; e.. x*abs(x) =g= 3 + 3*{self.LOST}*(1 - x); Model m /all/; Solve m using nlp min x;",
+                       f"Variable y; y.fx = 1; Equation e; e.. x =g= y*{self.LOST}; Model m /all/; Solve m using lp min x;",
+                       f"Variable y; y.lo = 1; Equation e; e.. x =g= y*{self.LOST}; Model m /all/; Solve m using lp min x;",
+                       f"x.up = 1e12; Equation e; e.. x =g= {self.LOST}*(1 - x); Model m /all/; Solve m using lp min x;",
+                       f"Variable y; y.lo = 1e12; Equation e; e.. x + 0*y =g= 1e-10*{self.LOST}*y; Model m /all/; Solve m using lp min x;"):
+            self.refused("Variable x; " + source, (None,), doubt)
+
+    def test_ordinary_rows_keep_their_verdicts(self):
+        for body, value in (("0.1*3*x + (0.1 + 0.2 - 0.3)*y =g= 0.6", 2.0), ("x + 0*sqr(x)*x + (sqr(x) - x)*(2 - 2) =g= 1", 1.0),
+                            ("x + y - y =g= 1e6/3*3e-6", 1.0), ("x**1 + x*(1 - 1) =g= 1$(1 > 0)", 1.0), ("(x - x + 2)*x =g= 2", 1.0),
+                            ("x/3 =g= round(1/3, 2)", 0.99), ("sum(i, x/card(i)) =g= smax(i, ord(i))", 3.0)):
+            source = f"Set i / 1*3 /; Variables x, y; y.lo = 0; y.up = 1e9; Equation e; e.. {body}; Model m /all/; Solve m using"
+            self.accepted(f"{source} lp min x;", value, (None,), 6)
+        infeasible = self.run_source("Variable x; x.up = 1; Equation e; e.. x =g= 3 + 3*0.1*(1 - x); Model m /all/; Solve m using lp min x;")
+        self.assertEqual(infeasible.solves[0].result.model_status, ModelStatus.INFEASIBLE)
+
+    def test_exact_coefficients(self):
+        x, y = NLVar(0), NLVar(1)
+
+        def times(a, b):
+            return NLBinOp("*", a, b)
+
+        lost = NLBinOp("-", NLBinOp("+", NLConst(1e16), NLConst(1.0)), NLConst(1e16))
+        affine = NLBinOp("+", times(lost, NLBinOp("-", NLConst(1.0), x)), times(NLConst(2.0), y))
+        self.assertEqual(affine_intervals(affine, {}), ((1.0, 1.0), {0: (-1.0, -1.0), 1: (2.0, 2.0)}))
+        self.assertEqual(affine_intervals(affine, {1: 4.0}), ((9.0, 9.0), {0: (-1.0, -1.0)}))
+        zero = NLBinOp("-", lost, NLConst(1.0))
+        self.assertEqual(affine_intervals(NLBinOp("+", y, times(zero, times(x, x))), {}), ((0.0, 0.0), {1: (1.0, 1.0)}))
+        self.assertEqual(affine_intervals(NLBinOp("**", x, lost), {}), ((0.0, 0.0), {0: (1.0, 1.0)}))
+        for node in (times(x, y), NLUnaryOp("sqr", x), NLBinOp("+", x, NLFunction("undecided", (), 0.0)), NLBinOp("/", NLConst(1.0), x)):
+            self.assertIsNone(affine_intervals(node, {}))
+
+    def test_compile_time_overflow(self):
+        for text in ("1e400", "-1e400", "exp(1000)", "10**400", "(-10)**401", "sqr(1e200)", "power(10,400)", "power(10,400)/1e200/1e200",
+                     "1e308 + 1e308", "-1e308 - 1e308", "1e308*10", "1e308/1e-10", "fact(200)", "min(1, 1e400)", "1/power(10,400)"):
+            with self.subTest(text):
+                self.rejects("overflow", f"$eval big {text}\nScalar r / %big% /;", LexError)
+                self.rejects("overflow", f"$ifE {text.replace(' ', '')}>1 Scalar r;\n", LexError)
+        for text, expected in (("inf", math.inf), ("-inf", -math.inf), ("2*inf", math.inf), ("inf + 1", math.inf), ("max(inf, 1)", math.inf),
+                               ("exp(700)", math.exp(700)), ("power(10,300)", 1e300), ("round(1e300,20)", 1e300), ("fact(170)", None)):
+            with self.subTest(text):
+                value = self.values(f"$eval big {text}\nScalar r / %big% /;", "r")[""]
+                expected = math.gamma(171.0) if expected is None else expected
+                self.assertTrue(value == expected or abs(value / expected - 1.0) < 1e-13, value)
 
     # -- 5 to 7: derivatives and intervals ------------------------------------------
 

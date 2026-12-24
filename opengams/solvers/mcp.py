@@ -30,9 +30,12 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     exact_residual,
+    exact_row,
+    misjudged_rows,
     is_undecided,
     solves_mcp,
 )
+from opengams.lang.precise import middle
 from opengams.solvers.base import SolverBackend
 
 Row = dict[int, float]
@@ -198,7 +201,8 @@ class _Newton:
         self.best: tuple[float, list[float]] = (math.inf, self.start)
         self.polished = self.start
         # Whether the rows lost constants when they were generated, and only the equations as written are right
-        self.exact = self._loses_constants()
+        self.exact = self._loses_constants() or bool(misjudged_rows(problem, self.start))
+        self.slopes = self._exact_slopes() if self.exact else {}
         # Proximal term: weight * (x - center) / col_scale is added to the matched rows
         self.weight = 0.0
         self.center = [0.0] * self.n
@@ -213,6 +217,17 @@ class _Newton:
                 return True
         return False
 
+    def _exact_slopes(self) -> dict[int, dict[int, float]]:
+        """The coefficients of the linear rows as written, by the position of the row."""
+        fixed = {v.col: v.lower for v in self.problem.variables if v.lower == v.upper}
+        out: dict[int, dict[int, float]] = {}
+        for n, eq in enumerate(self.rows):
+            row = exact_row(eq, fixed) if eq.nl_node is None and eq.nl_eval is None else None
+            slopes = {col: middle(factor) for col, factor in row[1].items() if col >= 0} if row is not None else {}
+            if slopes and None not in slopes.values():
+                out[n] = slopes  # type: ignore[assignment]
+        return out
+
     def full(self, x: list[float]) -> list[float]:
         """The point with the fixed variables."""
         out = list(self.start)
@@ -225,8 +240,9 @@ class _Newton:
         values, grads = [], []
         x = self.full(x)
         try:
-            for eq in self.rows:
+            for n, eq in enumerate(self.rows):
                 value, grad = accurate_residual(eq, x)
+                grad = self.slopes.get(n, grad)
                 if self.exact:
                     exact = exact_residual(eq, x)
                     value = value if exact is None else exact

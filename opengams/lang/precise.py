@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import math
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
-from typing import Callable, Optional, Sequence, Union
+from typing import Callable, Mapping, Optional, Sequence, Union
 
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar, SMOOTH_MIN_FUNCS
 
@@ -49,6 +49,25 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))
+
+
+def affine_intervals(root: NLNode, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
+    """Constant and coefficients of a graph that is affine in its variables; None if that cannot be shown.
+
+    ``fixed`` gives the values of variables that count as constants.
+    """
+    found: Optional[_Form] = None
+    for digits in PRECISIONS:
+        try:
+            found = _Rules(digits).affine(_post_order(root), fixed) or found
+        except (_Undecided, ArithmeticError, ValueError):
+            continue
+        if found is not None and all(high - low <= _SHARP for low, high in (found[0], *found[1].values())):
+            break
+    if found is None:
+        return None
+    constant, *factors = ((_outward(low, -math.inf), _outward(high, math.inf)) for low, high in (found[0], *found[1].values()))
+    return constant, dict(zip(found[1], factors))
 
 
 def middle(interval: Interval) -> Optional[float]:
@@ -101,14 +120,72 @@ class _Rules:
         self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
         self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
 
+    def affine(self, order: list[NLNode], fixed: Mapping[int, float]) -> Optional[_Form]:
+        """The last node as a linear form of all variables. Other nodes may be unknown as long as they cancel."""
+        values: dict[int, _Range] = {}
+        forms: dict[int, _Form] = {}
+        for node in order:
+            key, children = id(node), node.children()
+            if isinstance(node, NLVar) and node.col not in fixed:
+                forms[key] = (_ZERO, _ZERO), {node.col: (_ONE, _ONE)}
+                continue
+            if any(id(child) in forms for child in children):
+                form = None
+                if all(id(child) in forms or id(child) in values for child in children):
+                    form = self.linear(node, values, forms)
+                    if form is None and isinstance(node, NLBinOp) and node.op == "**" and id(node.right) in values:
+                        power = values[id(node.right)]
+                        if power[0] == power[1] and power[0] in (_ZERO, _ONE):
+                            form = forms[id(node.left)] if power[0] else ((_ONE, _ONE), {})
+                if form is not None and form[1]:
+                    forms[key] = form
+                    continue
+                if form is not None:
+                    values[key] = form[0]
+                    continue
+            elif all(id(child) in values for child in children):
+                try:
+                    values[key] = self.constant(node, values, fixed)
+                    continue
+                except (_Undecided, ArithmeticError, ValueError):
+                    pass
+            # What is not known, such as a product of variables, counts only if it is not multiplied by 0
+            if isinstance(node, NLBinOp) and node.op == "*" and any(
+                values.get(id(child)) in ((_ZERO, _ZERO),) for child in children
+            ):
+                values[key] = _ZERO, _ZERO
+        last = id(order[-1])
+        return forms.get(last) or ((values[last], {}) if last in values else None)
+
+    def constant(self, node: NLNode, values: dict[int, _Range], fixed: Mapping[int, float]) -> _Range:
+        """The value of a node whose operands are known."""
+        if isinstance(node, NLVar):
+            return (Decimal(fixed[node.col]),) * 2
+        if isinstance(node, NLConst):
+            return (Decimal(node.value),) * 2
+        if isinstance(node, NLUnaryOp):
+            return self.function(node.op, [values[id(node.arg)]])
+        if isinstance(node, NLSmoothMin):
+            return self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], (Decimal(node.mu),) * 2)
+        if isinstance(node, NLBinOp):
+            return self.binary(node.op, values[id(node.left)], values[id(node.right)])
+        if isinstance(node, NLFunction) and node.name == "infinite" and math.isinf(node.value):
+            return (Decimal(node.value),) * 2
+        if isinstance(node, NLFunction):
+            value = self.function(node.name, [values[id(arg)] for arg in node.args])
+            if node.name in STEP_FUNCTIONS:
+                # With floats the argument may be on the other side of a step. Then neither value is wrong
+                floats = Decimal(node.value)
+                value = min(value[0], floats), max(value[1], floats)
+            return value
+        raise _Undecided(type(node).__name__)
+
     def run(self, order: list[NLNode], x: Sequence[Union[float, Interval]]) -> _Range:
         values: dict[int, _Range] = {}
         forms: dict[int, _Form] = {}
         domains: dict[int, _Range] = {}
         for node in order:
-            if isinstance(node, NLConst):
-                value = (Decimal(node.value),) * 2
-            elif isinstance(node, NLVar):
+            if isinstance(node, NLVar):
                 at = (node.lower, node.upper) if isinstance(node, NLAbsent) else x[node.col]
                 if isinstance(at, tuple):
                     value = domains[node.col] = Decimal(at[0]), Decimal(at[1])
@@ -120,22 +197,8 @@ class _Rules:
                 value = form[0]
                 for col, factor in form[1].items():
                     value = self.add(value, self.mul(factor, domains[col]))
-            elif isinstance(node, NLUnaryOp):
-                value = self.function(node.op, [values[id(node.arg)]])
-            elif isinstance(node, NLSmoothMin):
-                value = self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], (Decimal(node.mu),) * 2)
-            elif isinstance(node, NLBinOp):
-                value = self.binary(node.op, values[id(node.left)], values[id(node.right)])
-            elif isinstance(node, NLFunction) and node.name == "infinite" and math.isinf(node.value):
-                value = (Decimal(node.value),) * 2
-            elif isinstance(node, NLFunction):
-                value = self.function(node.name, [values[id(arg)] for arg in node.args])
-                if node.name in STEP_FUNCTIONS:
-                    # With floats the argument may be on the other side of a step. Then neither value is wrong
-                    floats = Decimal(node.value)
-                    value = min(value[0], floats), max(value[1], floats)
             else:
-                raise _Undecided(type(node).__name__)
+                value = self.constant(node, values, {})
             values[id(node)] = value
         return values[id(order[-1])]
 
@@ -149,7 +212,7 @@ class _Rules:
             return parts[0] if node.op == "+" else _each(parts[0], minus, self.mul) if node.op == "-" else None
         if not isinstance(node, NLBinOp):
             return None
-        left, right = values[id(node.left)], values[id(node.right)]
+        left, right = values.get(id(node.left)), values.get(id(node.right))  # None only where a part is a form
         if node.op in ("+", "-"):
             a, b = parts[0] or (left, {}), parts[1] or (right, {})
             if node.op == "-":

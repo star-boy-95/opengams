@@ -9,7 +9,7 @@ from fractions import Fraction
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.precise import Interval, middle, precise_interval
+from opengams.lang.precise import Interval, affine_intervals, middle, precise_interval
 
 
 INF = float("inf")
@@ -474,24 +474,77 @@ def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
 def misjudged_rows(problem: OptimizationProblem, x: Sequence[float]) -> list[str]:
     """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
 
-    (1e16 + 1) - 1e16 is 0 in floats. Compared are the row of the problem and the equation as written, at x and at a
-    point without zeros. The difference counts if it is above the tolerance for a violation of the row.
+    (1e16 + 1) - 1e16 is 0 in floats. Linear rows are compared by their constant and coefficients. The others are
+    compared by their value at x, if a solver found it, at the start and at a point without any pattern, where a
+    lost factor of an expression such as 1 - x shows. What counts is a difference above the tolerance for a violation.
     """
+    solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
+    # Irrational steps, so that no expression with ordinary constants vanishes
+    other = [min(max(value + max(1.0, abs(value)) * (0.1 + 0.3 * ((n + 1) * 0.6180339887498949 % 1.0)), v.lower), v.upper)
+             for n, (value, v) in enumerate(zip(start, problem.variables))]
+    for n, v in enumerate(problem.variables):
+        if other[n] == start[n] and v.lower < v.upper:  # at its upper bound: step the other way
+            other[n] = max(start[n] - min(0.37 * max(1.0, abs(start[n])), 0.37 * (v.upper - v.lower)), v.lower)
+    points = [start, other, *([x] if solved else [])]
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
             continue
-        for point in (start, x) if eq.nl_node is not None and len(x) == problem.num_vars else (start,):
+        if eq.nl_node is None and eq.nl_eval is None:
+            if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
+                found.append(eq.full_name)
+            continue
+        for point in points:
             try:
                 value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
                 exact = exact_residual(eq, point)
             except (OpenGAMSError, ArithmeticError, ValueError):
                 continue
-            if exact is not None and abs(value - exact) > _float_slack(eq, grad, point):
+            # Away from a solution lhs - rhs may be large itself, and then its last digits are only rounded
+            if exact is not None and abs(value - exact) > max(_float_slack(eq, grad, point), 1e-15 * abs(value)):
                 found.append(eq.full_name)
                 break
     return found
+
+
+def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
+    """Constant and coefficients of lhs - rhs of a linear row as written, or None if they cannot be determined."""
+    node = eq.exact() if eq.exact is not None else None
+    if node is None:
+        constant = -eq.rhs + math.fsum(c * fixed[col] for col, c in eq.linear_coeffs.items() if col in fixed)
+        return (constant,) * 2, {col: (c, c) for col, c in eq.linear_coeffs.items() if col not in fixed}
+    return affine_intervals(node, fixed)
+
+
+def _linear_row_differs(
+    eq: EquationIR, variables: Sequence[VariableIR], fixed: Mapping[int, float], x: Sequence[float]
+) -> bool:
+    """Whether a linear row is, or may be, another one than the equation as written."""
+    if eq.exact is None:
+        return False
+    exact = exact_row(eq, fixed)
+    if exact is None:
+        return True
+    constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
+                         -Fraction(eq.rhs)))
+    slack = _float_slack(eq, eq.linear_coeffs, x)
+    if max(abs(end - constant) for end in exact[0]) > slack:
+        return True
+    for col in exact[1].keys() | eq.linear_coeffs.keys() - fixed.keys():
+        have, wanted = eq.linear_coeffs.get(col, 0.0), exact[1].get(col, (0.0, 0.0))
+        error = max(abs(end - have) for end in wanted)
+        if error <= 1e-9 * abs(have):  # ordinary rounding
+            continue
+        # A difference counts as much as the variable can make of it. Without a bound that is a guess
+        size = 1e6
+        if col >= 0:  # else a variable that is no longer in the row
+            var = variables[col]
+            size = max(1.0, abs(x[col]), *(abs(b) if abs(b) <= 1e10 else 1e6 for b in (var.lower, var.upper)))
+        if error * size > slack:
+            return True
+    return False
 
 
 def _float_slack(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) -> float:
