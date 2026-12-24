@@ -585,6 +585,9 @@ class CSV(ConnectCase):
             ("x,y\na,1\n", "names: [i, v], header: true, indexColumns: [i], valueColumns: [v], stack: true", {("a", "v"): 1.0}),
             ("a;1.234,5\n", 'header: false, fieldSeparator: ";", decimalSeparator: ",", thousandsSeparator: ".", indexColumns: 1, valueColumns: 2',
              {("a",): 1234.5}),
+            ("a;1.234.567,5e-1\nb;-12.345\nc;1234,5\nd;,5\n", 'header: false, fieldSeparator: ";", decimalSeparator: ",", thousandsSeparator: ".", '
+             "indexColumns: 1, valueColumns: 2", {("a",): 123456.75, ("b",): -12345.0, ("c",): 1234.5, ("d",): 0.5}),
+            ("a;1 234\n", "header: false, fieldSeparator: ';', thousandsSeparator: ' ', indexColumns: 1, valueColumns: 2", {("a",): 1234.0}),
             ("a\t7\n", r'header: false, fieldSeparator: "\t", indexColumns: 1, valueColumns: 2', {("a",): 7.0}),
             ("# note\n\ni,v\na,1\n", "skipRows: 1, indexColumns: 1, valueColumns: 2", {("a",): 1.0}),
             ("i,v\nbad,0\na,1\n", "skipRows: [2], indexColumns: 1, valueColumns: 2", {("a",): 1.0}),
@@ -636,6 +639,27 @@ class CSV(ConnectCase):
             with self.subTest(option=option):
                 self.refused(f"- CSVReader: {{file: in.csv, name: p, valueColumns: 2, {option}}}", "", NotSupportedError)
 
+    def test_separators_never_change_a_magnitude(self):
+        german = "decimalSeparator: ',', thousandsSeparator: '.'"
+        for value, options in (
+            *((value, german) for value in ("1.25", "0.125", "1.2345", "1234.567", "1.234.56", ".123", "1..234", "1.234e1.000", "1,234.567", "12.", "1.234.")),
+            ("1.5", "decimalSeparator: ','"), ("1,234", ""), ("1 23", "thousandsSeparator: ' '"),
+        ):
+            with self.subTest(value=value, options=options):
+                self.write("in.csv", f"i;v\na;{value}\n")
+                self.refused(f"- CSVReader: {{file: in.csv, name: p, fieldSeparator: ';', indexColumns: 1, valueColumns: 2, {options}}}",
+                             "line 2: .* is not a finite number with these separators")
+        self.write("in.csv", "i;v\na;1e-3\n")
+        for options, message in (
+            ("thousandsSeparator: '.'", "must differ"), ("thousandsSeparator: ';'", "must differ"), ("decimalSeparator: ';'", "must differ"),
+            *((f"{name}Separator: '{mark}'", "which numbers contain") for name in ("thousands", "decimal") for mark in "-+eE07"),
+            *((f"{name}Separator: '{mark}'", "must be one character") for name in ("thousands", "decimal", "field") for mark in ("", "..")),
+        ):
+            with self.subTest(options=options):
+                self.refused("- CSVReader:\n    file: in.csv\n    name: p\n    indexColumns: 1\n    valueColumns: 2\n" + "".join(
+                    f"    {line}\n" for line in (*(["fieldSeparator: ';'"] if "field" not in options else []), options)), message)
+        self.refused("- GAMSReader:\n- CSVWriter: {file: out.csv, name: p, decimalSeparator: '5'}", "which numbers contain", head=self.HEAD)
+
     HEAD = "Set i / a 'text, one', b /, j / x, y /; Parameter p(i,j) / a.x 1.5, a.y eps, b.x inf /, s / 7 /; Variable v(i);"
 
     def test_writer(self):
@@ -662,7 +686,7 @@ class CSV(ConnectCase):
 
 class Transformations(ConnectCase):
     HEAD = ("Set i / i1 'one', i2 /, j / j1, j2 /, map / i1 'Oslo', j2 'Rome' /; Parameter p(i,j) / i1.j1 1, i1.j2 2, i2.j1 3, i2.j2 4 /,"
-            " s1 / 10 /, s2 / 11 /, zero; Variable x(i,j); x.l(i,j) = p(i,j); x.up('i1','j1') = 9;\n")
+            " s1 / 10 /, s2 / 11 /, zero; Variable v; v.l = 5; Variable x(i,j); x.l(i,j) = p(i,j); x.up('i1','j1') = 9;\n")
 
     def after(self, instructions, head=None):
         return self.gdx("- GAMSReader:\n" + instructions, self.HEAD if head is None else head)
@@ -686,6 +710,11 @@ class Transformations(ConnectCase):
             ("name: i(k), newName: 'q(k,k)'", "q", "set", {("i1", "i1"): "one", ("i2", "i2"): ""}),
             ("name: i(k), newName: q(k), asParameter: true", "q", "par", {("i1",): 1.0, ("i2",): 1.0}),
             ("name: [s1, s2, zero], newName: q", "q", "par", {("s1",): 10.0, ("s2",): 11.0, ("zero",): 0.0}),
+            ("name: [s1, s2, zero], newName: q(k), asSet: true", "q", "set", {("s1",): "", ("s2",): ""}),
+            ("name: [s1, s2], newName: q(k), asSet: true, text: '{k} is {element_text}'", "q", "set", {("s1",): "s1 is 10.0", ("s2",): "s2 is 11.0"}),
+            ("name: [s1, s2], newName: q, asParameter: true, aggregationMethod: sum", "q", "par", {("s1",): 10.0, ("s2",): 11.0}),
+            ("name: [v], newName: q(k)", "q", "var", {("v",): (5.0, 0.0, -inf, inf, 1.0)}),
+            ("name: [v], newName: q(k), asSet: true", "q", "set", {("v",): ""}),
             ("name: 'p(i,j)', newName: q, aggregationMethod: max", "q", "par", {(): 4.0}),
         ):
             with self.subTest(options=options):
@@ -709,7 +738,11 @@ class Transformations(ConnectCase):
             ("name: 'p.l(i,j)', newName: 'q(i,j)'", "no variable or equation"), ("name: 'x.zz(i,j)', newName: 'q(i,j)'", "unknown suffix"),
             ("name: 'x(i,j)', newName: 'q(i,j)', asParameter: true", "name a suffix"), ("name: 'x(i,j)', newName: q(i), aggregationMethod: sum", "only for parameters"),
             ("name: 'p(i,j)', newName: 'p(j,i)'", "already exists"), ("name: 'p(i,j)', newName: q, aggregationMethod: mode", "aggregationMethod must be one of"),
-            ("name: [s1, i], newName: q", "scalars of the same type"), ("name: i(i), newName: q(i), text: '{k}'", "refers to {k}"),
+            ("name: [s1, i], newName: q", "scalars of the same type"), ("name: [s1, s2], newName: 'q(i,j)'", "one index, not 2"),
+            ("name: [s1, s2], newName: q()", "one index, not 0"), ("name: [s1, s2], newName: q, text: x", "text is only for sets"),
+            ("name: [s1, s1], newName: q", "occurs twice"), ("name: [v], newName: q, asParameter: true", "name a suffix"),
+            ("name: [v], newName: q, aggregationMethod: sum", "only for parameters"), ("name: [s1], newName: q, asSet: true, asParameter: true", "exclude"),
+            ("name: [s1], newName: q(k), asSet: true, text: '{j}'", "refers to {j}"), ("name: i(i), newName: q(i), text: '{k}'", "refers to {k}"),
             ("name: 'p(i,j)', newName: q, asSet: true", "a set needs an index"), ("name: 'nosuch(i)', newName: q(i)", "nosuch is not in"),
         ):
             with self.subTest(options=options):
@@ -926,6 +959,24 @@ endEmbeddedCode
         self.assertEqual(list(self.dir.iterdir()), [])
 
 
+class RawExcelCells(ConnectCase):
+    """What RawExcelWriter refuses before it opens a workbook."""
+
+    def test_ambiguous_cells(self):
+        one = "Set ws(*,*) / S1.Data /;"
+        for head, message in (
+            (f"{one} Parameter vf(*,*,*) / S1.R1.C1 11, S1.R01.C1 22 /;", r"\(S1, R1, C1\) and \(S1, R01, C1\) are the same cell"),
+            (f"{one} Parameter vf(*,*,*) / S1.R1.C1 11, S1.R1.C001 11 /;", "same cell"),
+            (f"{one} Set vs(*,*,*) / S1.R2.C1 'a', S1.R02.C1 'b' /;", "same cell"),
+            (f"{one} Parameter vf(*,*,*) / S1.R1.C1 11 /; Set vs(*,*,*) / S1.R01.C1 'a' /;", "both a text and a number"),
+            ("Set ws(*,*) / S1.Data, S1.Other /; Parameter vf(*,*,*) / S1.R1.C1 1 /;", "one name for sheet 'S1', not 'Data' and 'Other'"),
+            ("Set ws(*,*) / S1.Data, S2.DATA /; Parameter vf(*,*,*) / S1.R1.C1 1, S2.R1.C1 2 /;", "same cell"),
+        ):
+            with self.subTest(head=head):
+                self.refused("- GAMSReader:\n- RawExcelWriter: {file: out.xlsx}", message, head=head)
+                self.assertEqual(list(self.dir.iterdir()), [])
+
+
 @unittest.skipUnless(HAS_OPENPYXL, "needs openpyxl")
 class RawExcel(ConnectCase):
     def workbook(self, name="in.xlsx"):
@@ -994,6 +1045,15 @@ class RawExcel(ConnectCase):
                              "- RawExcelWriter: {file: bad.xlsx}", message)
                 self.assertFalse((self.dir / "bad.xlsx").exists())
         self.refused("- RawExcelWriter: {file: bad.xlsx}", "ws is not in the Connect database")
+        before = (self.dir / "old.xlsx").read_bytes()  # a refused write leaves the old workbook alone
+        self.refused("- GAMSReader:\n- RawExcelWriter: {file: old.xlsx}", "same cell",
+                     head="Set ws(*,*) / S1.Data /; Parameter vf(*,*,*) / S1.R1.C1 11, S1.R01.C1 22 /;")
+        self.assertEqual((self.dir / "old.xlsx").read_bytes(), before)
+        # two keys may share a sheet if their cells differ, and a text may stand for a number under another spelling
+        self.gams("Set ws(*,*) / S1.Data, S2.data /, vs(*,*,*) / S1.R3.C1 'INF' /; Parameter vf(*,*,*) / S1.R1.C1 11, S2.R02.C1 22, S1.R03.C1 inf /;\n"
+                  "embeddedCode Connect:\n- GAMSReader:\n- RawExcelWriter: {file: shared.xlsx}\nendEmbeddedCode\n")
+        shared = openpyxl.load_workbook(self.dir / "shared.xlsx")
+        self.assertEqual((shared.sheetnames, [shared["Data"][f"A{n}"].value for n in (1, 2, 3)]), (["Data"], [11, 22, "INF"]))
         self.refused("- RawExcelWriter: {file: bad.csv}", "only .xlsx", NotSupportedError)
 
 

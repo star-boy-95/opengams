@@ -25,7 +25,7 @@ from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import ConnectDatabase, Literal, Options, substitutions, symbol_options
-from opengams.gdx.exchange import default_extension, open_data
+from opengams.gdx.exchange import default_extension, open_data, stored
 from opengams.gdx.model import EPS, FIELDS, NA, UNDF, GdxSymbol, Key, is_eps, special_name
 from opengams.gdx.transfer import Container, column_names
 
@@ -117,7 +117,6 @@ def write_gdx_file(db: ConnectDatabase, options: Options) -> None:
 # What pandas.read_csv takes for a missing value
 _MISSING = {"", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA",
             "NULL", "NaN", "n/a", "nan", "null"}
-_CSV_NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
 
 
 def _character(options: Options, name: str, default: str) -> str:
@@ -125,6 +124,14 @@ def _character(options: Options, name: str, default: str) -> str:
     if len(value) != 1:
         raise NotSupportedError(f"Connect: {options.where}: {name} must be one character, not {value!r} "
                                 r'(for a TAB, write "\t" in double quotes)')
+    return value
+
+
+def _number_mark(options: Options, name: str, default: str) -> str:
+    """A separator inside numbers, which must not be a part of a number itself."""
+    value = _character(options, name, default)
+    if value in "+-eE" or value.isdigit():
+        raise OpenGAMSError(f"Connect: {options.where}: {name} cannot be {value!r}, which numbers contain")
     return value
 
 
@@ -163,8 +170,8 @@ def _columns(options: Options, name: str, given: Any, titles: Sequence[str], wid
 
 def read_csv(db: ConnectDatabase, options: Options) -> None:
     name, file = options.get("name", str), options.get("file", str)
-    separator, decimal = _character(options, "fieldSeparator", ","), _character(options, "decimalSeparator", ".")
-    thousands = options.get("thousandsSeparator", str, "")
+    separator, decimal = _character(options, "fieldSeparator", ","), _number_mark(options, "decimalSeparator", ".")
+    thousands = _number_mark(options, "thousandsSeparator", "") if options.given.get("thousandsSeparator") is not None else ""
     quoting = options.get("quoting", int, 0)
     header = options.get("header", (bool, str, list), "infer")
     given_names: list[Any] = options.get("names", list, [])
@@ -179,6 +186,8 @@ def read_csv(db: ConnectDatabase, options: Options) -> None:
     where = f"CSVReader: {name}"
     if quoting not in (csv.QUOTE_MINIMAL, csv.QUOTE_ALL, csv.QUOTE_NONE):
         raise NotSupportedError(f"Connect: {where}: only quoting 0, 1 and 3 are supported")
+    if len({separator, decimal, thousands}) < 3:
+        raise OpenGAMSError(f"Connect: {where}: fieldSeparator, decimalSeparator and thousandsSeparator must differ")
     for key, value in (("header", header), ("stack", stack)):
         if isinstance(value, str) and value.lower() != "infer":
             raise OpenGAMSError(f"Connect: {where}: invalid value {value!r} for {key}")
@@ -249,16 +258,20 @@ def read_csv(db: ConnectDatabase, options: Options) -> None:
             parts = [label(cell) for cell in ([head[column] for head in heads] if isinstance(header, list) else [titles[column]])]
             tails[column] = None if None in parts else tuple(part for part in parts if part is not None)
 
+    point = re.escape(decimal)
+    # 1.25 is no number if "." separates thousands, and neither is 0.125: groups have three digits and start with 1 to 9
+    grouped = rf"|[1-9]\d{{0,2}}(?:{re.escape(thousands)}\d{{3}})+" if thousands else ""
+    pattern = re.compile(rf"[-+]?(?:(?:\d+{grouped})(?:{point}\d*)?|{point}\d+)(?:[eE][-+]?\d+)?", re.ASCII)
+
     def number(line: int, text: str) -> Any:
         plain = text.strip()
-        plain = (plain.replace(thousands, "") if thousands else plain).replace(decimal, ".")
-        value: Any = float(plain) + 0.0 if _CSV_NUMBER.fullmatch(plain) else text
+        value: Any = float(plain.replace(thousands, "").replace(decimal, ".")) + 0.0 if pattern.fullmatch(plain) else text
         for old, new in values:
             if type(old) is type(value) is str and old == value or isinstance(old, (int, float)) and old == value:
                 return new
         if isinstance(value, str) or not math.isfinite(value):
             raise OpenGAMSError(f"Connect: {where}: {file}, line {line}: {text[:30]!r} is not a finite number "
-                                "(see valueSubstitutions)")
+                                "with these separators (see valueSubstitutions)")
         return value
 
     def text(line: int, given: str) -> Any:
@@ -301,7 +314,7 @@ def read_csv(db: ConnectDatabase, options: Options) -> None:
 
 def write_csv(db: ConnectDatabase, options: Options) -> None:
     name, path = options.get("name", str), db.path(options.get("file", str))
-    separator, decimal = _character(options, "fieldSeparator", ","), _character(options, "decimalSeparator", ".")
+    separator, decimal = _character(options, "fieldSeparator", ","), _number_mark(options, "decimalSeparator", ".")
     header, set_header = options.get("header", bool, True), options.get("setHeader", str, None)
     quoting = options.get("quoting", int, 0)
     skip_text, unstack = options.get("skipText", bool, False), options.get("unstack", (bool, list), False)
@@ -409,22 +422,26 @@ def project(db: ConnectDatabase, options: Options) -> None:
     where = f"Projection: {target}"
     if target_suffix or as_set and as_parameter:
         raise OpenGAMSError(f"Connect: {where}: " + ("newName takes no suffix" if target_suffix else "asSet and asParameter exclude each other"))
-    if isinstance(given, list):  # scalars become the records of one symbol
+    if isinstance(given, list):  # scalars become the records of one symbol, which is then projected onto itself
         scalars = [db.get("Projection", str(name)) for name in given]
         if not scalars or len({s.kind for s in scalars}) > 1 or any(s.dim or s.kind == "set" for s in scalars):
             raise OpenGAMSError(f"Connect: {where}: a list of names needs scalars of the same type")
+        if wanted is not None and len(wanted) != 1:
+            raise OpenGAMSError(f"Connect: {where}: a list of scalars becomes a symbol with one index, not {len(wanted)}")
         records: dict[Key, Any] = {}
         seen: set[Key] = set()
         for name, scalar in zip(given, scalars):
             default = 0.0 if scalar.kind == "par" else None
             if (value := scalar.records.get((), default)) is None:
                 raise OpenGAMSError(f"Connect: {where}: {name} has no record")
-            add(records, seen, where, (str(name),), value)
-        db.put(target, replace(scalars[0], name=target, dim=1, domain=["*"], text="", records=records))
-        return
-
-    name, suffix, indices = _index_space(given, "Projection")
-    source = db.get("Projection", name)
+            if not as_set or scalar.kind != "par" or stored(value):  # a parameter that is 0 has no record in GAMS
+                add(records, seen, where, (str(name),), value)
+        source = replace(scalars[0], dim=1, domain=["*"], text="", records=records)
+        name, suffix, wanted = str(given[0]), "", wanted or ["uni"]
+        indices: Optional[list[str]] = wanted
+    else:
+        name, suffix, indices = _index_space(given, "Projection")
+        source = db.get("Projection", name)
     indices = indices if indices is not None else []
     if len(indices) != source.dim or len(set(indices)) < len(indices):
         raise OpenGAMSError(f"Connect: {where}: {given!r} needs {source.dim} different indices")
@@ -794,43 +811,58 @@ def write_raw_excel(db: ConnectDatabase, options: Options) -> None:
     if os.path.splitext(file)[1].lower() != ".xlsx":
         raise NotSupportedError(f"Connect: RawExcelWriter: {file}: only .xlsx files can be written")
 
+    def fail(message: str) -> OpenGAMSError:
+        return OpenGAMSError(f"Connect: RawExcelWriter: {message}")
+
     def records(key: str, kind: str, dim: int, required: bool) -> dict[Key, Any]:
         symbol = db.container.get(names[key].lower())
         if symbol is None and not required:
             return {}
         symbol = symbol or db.get("RawExcelWriter", names[key])
         if (symbol.kind, symbol.dim) != (kind, dim):
-            raise OpenGAMSError(f"Connect: RawExcelWriter: {names[key]} must be a {'set' if kind == 'set' else 'parameter'} "
-                                f"with {dim} dimensions")
-        return {tuple(map(str.lower, key[:-1] if dim == 2 else key)): (key, value) for key, value in symbol.records.items()}
+            raise fail(f"{names[key]} must be a {'set' if kind == 'set' else 'parameter'} with {dim} dimensions")
+        return symbol.records
 
-    sheets = {key[0]: found[1] for key, (found, _) in records("ws", "set", 2, True).items()}
-    texts, numbers = records("vs", "set", 3, False), records("vf", "par", 3, False)
+    sheets: dict[str, str] = {}
+    spelling: dict[str, str] = {}  # Excel does not tell Data from DATA
+    for sheet, title in records("ws", "set", 2, True):
+        title = spelling.setdefault(title.lower(), title)
+        if sheets.setdefault(sheet.lower(), title) != title or not title:
+            raise fail(f"{names['ws']} must have one name for sheet {sheet!r}, not {sheets[sheet.lower()]!r} and {title!r}")
 
     def place(key: Key) -> tuple[str, int, int]:
         at = []
         for prefix, label, most in ((labels["r"], key[1], excel._MAX_ROW), (labels["c"], key[2], excel._MAX_COL)):
             digits = label[len(prefix):]
             if label[:len(prefix)].lower() != prefix.lower() or not digits.isdigit() or not 1 <= int(digits) <= most:
-                raise OpenGAMSError(f"Connect: RawExcelWriter: {label!r} is not {prefix} and a number of the sheet")
+                raise fail(f"{label!r} is not {prefix} and a number of the sheet")
             at.append(int(digits))
         if key[0].lower() not in sheets:
-            raise OpenGAMSError(f"Connect: RawExcelWriter: {names['ws']} has no name for sheet {key[0]!r}")
+            raise fail(f"{names['ws']} has no name for sheet {key[0]!r}")
         return sheets[key[0].lower()], at[0], at[1]
 
+    def by_cell(records: dict[Key, Any]) -> dict[tuple[str, int, int], tuple[Key, Any]]:
+        """The records by the cell they stand for, which R1 and R01 share."""
+        out: dict[tuple[str, int, int], tuple[Key, Any]] = {}
+        for key, value in records.items():
+            if (other := out.setdefault(place(key), (key, value))[0]) != key:
+                raise fail(f"({', '.join(other)}) and ({', '.join(key)}) are the same cell")
+        return out
+
+    texts, numbers = by_cell(records("vs", "set", 3, False)), by_cell(records("vf", "par", 3, False))
     cells: list[tuple[str, int, int, Any]] = []
-    for folded, (key, value) in numbers.items():
+    for at, (key, value) in numbers.items():
         special = special_name(value)
-        text = texts.get(folded, (key, None))[1]
+        text = texts.get(at, (key, None))[1]
         if special and text is not None and text.upper() in _SPECIAL and special_name(_SPECIAL[text.upper()]) == special:
             continue  # a text such as INF, which stands for the number
         if text is not None or special:
-            raise OpenGAMSError(f"Connect: RawExcelWriter: ({', '.join(key)}) " + (
+            raise fail(f"({', '.join(key)}) " + (
                 "has both a text and a number" if text is not None else f"is {special}, which is not a finite number"))
-        cells.append((*place(key), value))
-    cells += [(*place(key), text) for key, text in texts.values()]
+        cells.append((*at, value))
+    cells += [(*at, text) for at, (_, text) in texts.items()]
     if not cells:
-        raise OpenGAMSError(f"Connect: RawExcelWriter: there are no cells in {names['vs']} and {names['vf']}")
+        raise fail(f"there are no cells in {names['vs']} and {names['vf']}")
     excel.put_cells(db.path(file), cells)
 
 
