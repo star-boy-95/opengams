@@ -1,0 +1,136 @@
+# OpenGAMS Central Roadmap — Running MANAGE-WB & Expanding GAMS Coverage
+
+> **Master Tracking Issue:** [#22](https://github.com/star-boy-95/opengams/issues/22)
+> **Live Feature Coverage Matrix:** [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md)
+> **Baseline:** `v0.1.1` (`51610a9`) / `v0.1.2` candidate (PR #4)
+
+## 1. Goal & Non-Goals
+
+**Primary Goal:** Run the World Bank's [MANAGE-WB](https://github.com/worldbank/MANAGE-WB) computable general equilibrium (CGE) model (commit `4de012a`, Ghana GTAP 9 test case + portability patch) from start to finish with **no GAMS installation**, matching the GAMS 55.2 + IPOPT reference outputs within the target tolerances below. Afterward, widen GAMS language and solver coverage in the prioritized Post-MANAGE-WB order.
+
+**Non-Goals:**
+- Reimplementing all decades of legacy GAMS syntax or commercial solvers.
+- Adding mandatory third-party dependencies to the core `opengams` package (`dependencies = []` stays empty).
+- Silently approximating, dropping, or bypassing unsupported directives, model types, or solver tolerances. Every unsupported construct must fail explicitly with a clear error, and no solve may be certified optimal/solved unless the original unscaled equations pass.
+
+---
+
+## 2. Current Baseline & Diagnostic Root Causes
+
+| Check | OpenGAMS `v0.1.1` | Root Cause in Current Codebase | Tracking Issue |
+|---|---|---|---|
+| `run.gms` | `ParseError (line 18, col 3): Unexpected token '$' at start of statement` | Preprocessor in `opengams/lang/lexer.py` handles only 15 directives and rejects indented/tagged `$` & `$$` directives. | [#9](https://github.com/star-boy-95/opengams/issues/9), [#10](https://github.com/star-boy-95/opengams/issues/10), [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| `gtapSamV6.gms` | `LexError (line 398): Unsupported GAMS directive '$iftheni.gdld'` | No tagged conditional stack (`$iftheni.tag`/`$endif.tag`) or macro/file directives. | [#10](https://github.com/star-boy-95/opengams/issues/10), [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| `fixtures/qcp.gms` (922 eqs, 2,512 vars, 8,313 nnz) | `RecursionError`; with higher limit hits 60s on `auglag` with KKT error 21 | `_parse_additive` builds deep left-leaning `ast.BinaryOp` spines; `_eval_algebraic` recurses on AST; pure-Python `auglag` lacks sparse Hessian & IPOPT interior-point convergence. | [#6](https://github.com/star-boy-95/opengams/issues/6), [#8](https://github.com/star-boy-95/opengams/issues/8) |
+| `fixtures/cns.gms` (9,452 eqs & vars, 31,818 nnz) | `ParseError (line 9564, col 19): Invalid index argument '-'` on `ncpvupow(-1e-06, ...)` | `ncpvupow` missing from `BUILTIN_FUNCTIONS` (`parser.py:1367`); `CNS` rejected by `SUPPORTED_PROBLEM_TYPES`; `m.domlim` missing from `MODEL_OPTION_ATTRS`. | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
+| Binary `.gdx` & `gdxxrw` | JSON-only OGDX; no `.xlsx` reader/writer | No `GAMS-dev/gdx` binary bindings, no built-in `openpyxl` `gdxxrw`, no embedded Python bridge. | [#12](https://github.com/star-boy-95/opengams/issues/12), [#13](https://github.com/star-boy-95/opengams/issues/13), [#14](https://github.com/star-boy-95/opengams/issues/14) |
+
+---
+
+## 3. Core Architecture Design
+
+### 3.1 Preprocessor (`opengams/lang/preprocessor.py`)
+Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py` with a dedicated preprocessor module:
+- **`SourceMap`**: Every emitted output line stores `SourceOrigin(file_path, original_line, include_chain)` so `LexError`, `ParseError`, and runtime exceptions report exact original filenames and line numbers through nested `$include` / `$batinclude` / `$libinclude` / `$macro` expansions.
+- **Scoped Compile-Time State**:
+  - Separate `global_vars` (`$setglobal`, `$evalglobal`, `$dropglobal`) and per-file `local_vars` (`$setlocal`, `$set`, `$eval`) stacks, plus positional argument frames (`%1`..`%9`, `%*`) for `$batinclude`.
+  - Virtual compile-time variable resolver for `%system.fn%`, `%system.incline%`, `%system.dirsep%`, `%system.filesys%`, `%system.gamsrelease%`, `%gams.scrdir%`, `%gams.wdir%`, and `%sysenv.NAME%`.
+  - Parametric `$macro name(p1, p2) body` expansion with lexical hygiene.
+- **Nested & Tagged Conditional Stack**:
+  - Handles indented `$` and `$$` forms for `$if`, `$ifi`, `$ife`, `$ifthen`, `$iftheni`, `$ifthene`, `$elseif`, `$elseifi`, `$else`, `$endif` with optional `.tag` matching (e.g., `$iftheni.gdld` ... `$endif.gdld`).
+  - Predicates: `not`, `exist`, `dexist`, `set`, `setglobal`, `defined`, `errorfree`, case-sensitive/insensitive string tests, and numeric `$ife`/`$ifthene` expressions.
+- **File, Data, Mode & Execution Directives**:
+  - `$include`, `$batinclude`, `$libinclude`, `$onecho`/`$offecho`, `$abort`, `$exit`.
+  - Mode toggles plumbed to parser/runtime: `$onmulti`/`$offmulti`, `$onglobal`/`$offglobal`, `$onempty`/`$offempty`, `$ondotl`/`$offdotl`.
+  - Compile-time data directives (`$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$unload`, including `a<b.dim1`) emitted as ordered compile-time actions so subsequent `$if defined` checks reflect loaded symbols.
+  - `$call` and `$onembeddedcode`/`$offembeddedcode` strictly gated behind `allow_exec=True` (`--allow-exec`), default `False` everywhere and permanently `False` in Studio.
+
+### 3.2 Symbol Storage & Exact `EPS` Semantics (`opengams/lang/runtime.py`)
+- **Sparse Indexed Symbol Tables**:
+  - Retain sparse dictionaries for scalar/1-D lookups while adding secondary hash-index maps on multi-dimensional `SetSymbol` and `ParamSymbol` instances (indexed by leading/bound key positions).
+  - `$`-conditioned `sum`, `prod`, `smin`, `smax`, `loop`, indexed assignments, and equation generation iterate over active sparse tuples intersected with controlling set indices rather than full Cartesian products.
+- **Exact `EPS` Propagation**:
+  - Introduce an explicit `GAMS_EPS` numeric sentinel (distinct from plain `0.0`) throughout numeric evaluation and aggregation:
+    - `$` condition on `EPS` evaluates to `True`.
+    - `EPS + x == x` for nonzero `x`; summing only `EPS` values yields `EPS` (remaining truthy in `$`).
+    - Dividing by `EPS` raises an explicit `EvaluationError`.
+- **Extended Symbols & Attributes**:
+  - `singleton set`, `acronyms`, `put` / `put_utility`, `execute`, `option kill`.
+  - Set attributes: `.tl`, `.te`, `.val`, `.pos`; variable/equation `.scale`; full model attributes (`solvestat`, `modelstat`, `numinfes`, `suminfes`, `numequ`, `numvar`, `optfile`, `iterlim`, `reslim`, `holdfixed`, `solvelink`, `solprint`, `savepoint`, `limrow`, `limcol`, `resusd`, `resgen`, `iterusd`, `domlim`).
+- **Performance Escalation Gate**:
+  - Benchmark M1 (`qcp.gms`, `cns.gms`) and M4 (`gtapSamV6.gms` full data load + instantiation) before building M5/M6.
+  - Target budget: full 36-year baseline (2015–2050, 9,452 eqs/year) in **< 10 minutes** wall-clock time (GAMS reference: ~30s). If pure-Python dictionary/hash-join generation projects > 6 minutes across 36 years, introduce a NumPy/compiled sparse-kernel core before M5.
+
+### 3.3 Equation Generator, Iterative AD & Sparse Hessian (`parser.py`, `ad.py`, `solvers/ipopt.py`)
+- **Recursion-Free Parsing & Instantiation**:
+  - Replace recursive AST walks in `_eval_algebraic` and `_eval_numeric` with an explicit iterative evaluator and flatten long `+`/`-` chains so 10,000+ term equations parse and instantiate safely within Python's default recursion limit.
+- **Compiled Sparse AD Tape (`CompiledNLSystem`)**:
+  - Compile instantiated `NLNode` graphs once per solve into compact flat opcode arrays (`op`, `lhs`, `rhs`, `const`, `var_col`) instead of re-traversing Python object graphs on every solver iteration.
+  - Precompute exact sparse Jacobian sparsity pattern `(jac_rows, jac_cols)` and exact sparse **Hessian of the Lagrangian** `(hess_rows, hess_cols)` lower-triangle pattern using symbolic/reverse-over-forward second-order tape evaluation (verified against finite differences on every supported operator including `ncpvupow`, `ncpvusin`, `sigmoid`, `power`, `log`, `exp`, `sqrt`, `sqr`).
+- **`IPOPTSolver` (`cyipopt`) & `CNS` Certification**:
+  - Optional adapter in `opengams/solvers/ipopt.py` supporting `NLP`, `QCP`, `DNLP`, and `CNS`.
+  - `CNS` is validated as square (`num_eqs == num_free_vars`), passed to IPOPT with a constant `0.0` objective, and certified solved **only** after `verify_primal_feasibility` confirms all original unscaled equation residuals pass.
+  - Hard-coded unavailable solvers such as `option nlp=conopt4` automatically fall back to `ipopt` with a clear logged notice (never silently).
+
+### 3.4 Binary GDX, Built-in `gdxxrw` & Embedded Python (`opengams/gdx/`, `opengams/lang/embedded.py`)
+- **Binary GDX (`opengams/gdx/binary.py`)**: Built on open-source [GAMS-dev/gdx](https://github.com/GAMS-dev/gdx) (keeping its copyright notice in `THIRD_PARTY_LICENSES`), supporting sets (with `.te` text), parameters, variables, equations, `EPS`, `±INF`, and `.dim1`–`.dim7` domain projection. OGDX (`.ogdx.json`) remains supported.
+- **Built-in `gdxxrw` (`opengams/gdx/excel.py`)**: Pure-Python `openpyxl` engine intercepting `gdxxrw`/`gdxxrw.exe` calls directly inside OpenGAMS, enforcing label whitespace trimming (`" TOFP"` -> `"TOFP"`), blank/zero dropping for parameters, textless set element retention, `rdim`/`cdim` defaults (`1,1` when neither given; `0` for the omitted dimension when one is given), downward/rightward cell clearing on write, and cached formula value handling.
+- **Embedded Python (`opengams/lang/embedded.py`)**: Opt-in `--allow-exec` bridge exposing `gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, and `os.environ` synchronization.
+
+### 3.5 Optional Extras & Licensing (`pyproject.toml`)
+- Core `dependencies = []` (zero mandatory dependencies).
+- Optional extras:
+  - `opengams[solvers]`: `scipy>=1.11`, `highspy>=1.7`
+  - `opengams[ipopt]`: `cyipopt>=1.4`, `numpy>=1.24` (EPL-2.0 external dependency; zero code copied)
+  - `opengams[excel]`: `openpyxl>=3.1`
+  - `opengams[manage]`: combines `solvers`, `ipopt`, `excel`, and binary GDX support.
+
+### 3.6 Review of Pre-Made Architectural Decisions
+All 6 decisions in the specification are adopted as-is with **no proposed reversals**:
+1. IPOPT (`cyipopt`) with exact sparse Jacobians & Hessians as optional dependency.
+2. CNS solved as a square system with constant objective and unscaled residual certification.
+3. Open-source `GAMS-dev/gdx` for real binary GDX while retaining OGDX.
+4. Built-in `openpyxl`-based `gdxxrw` inside OpenGAMS. *(Implementation note: because `openpyxl` does not evaluate Excel formulas itself, we will preserve cached values on read via `data_only=True` and audit whether any MANAGE-WB output workbook written during `gtapSamV6.gms` has dependent formulas read back before recalculation; if so, we will evaluate simple workbook formulas in-process or document the exact gap before M4 sign-off.)*
+5. Zero mandatory core dependencies (`opengams[manage]` extra).
+6. Opt-in `--allow-exec` for `$call`, `execute`, `put_utility 'shell'`, and embedded Python (off by default, always off in Studio).
+
+---
+
+## 4. Milestones, Quantitative Targets & GitHub Issues
+
+| Milestone | GitHub Milestone | Tracking Issues | Quantitative Acceptance Gate |
+|---|---|---|---|
+| **M1. Solve Fixtures** | Milestone 1 | [#6](https://github.com/star-boy-95/opengams/issues/6), [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) | `qcp.gms` obj = `0.0033987966` (rel err `< 1e-5`); `cns.gms` solved with every scaled residual `< 1e-6`; each `< 60s` total. |
+| **M2. Preprocessor** | Milestone 2 | [#9](https://github.com/star-boy-95/opengams/issues/9), [#10](https://github.com/star-boy-95/opengams/issues/10), [#11](https://github.com/star-boy-95/opengams/issues/11) | `gtapSamV6.gms` & `run.gms` preprocess cleanly with accurate file/line errors; unit tests for nesting, `.tag`, `batinclude`, macro scope. |
+| **M3. Data & Embedded Python** | Milestone 3 | [#12](https://github.com/star-boy-95/opengams/issues/12), [#13](https://github.com/star-boy-95/opengams/issues/13), [#14](https://github.com/star-boy-95/opengams/issues/14) | Every bundled `dat/*.gdx` loads; write -> re-read preserves values, `EPS`, `±INF`, set text; `gdxxrw` Excel traps & `gams.*` bridge tested. |
+| **M4. Language & Data Step** | Milestone 4 | [#15](https://github.com/star-boy-95/opengams/issues/15), [#16](https://github.com/star-boy-95/opengams/issues/16) | `gtapSamV6.gms` runs for Ghana; balancing obj matches M1 (`0.0033987966`, `< 1e-5`); both Excel files written; speed benchmark completed. |
+| **M5. Baseline (2015–2050)** | Milestone 5 | [#17](https://github.com/star-boy-95/opengams/issues/17) | 2015 single-year then all 36 years solve (9,452 eqs each); `m_ghgInv` infeasibility reproduced; `rgdpmp`/`gdpmp`/`er` `< 1e-4` vs `macro.csv`; `xp` `< 1e-3` (> `1e-6`) vs `sector_output_xp.csv`. |
+| **M6. Scenarios & Speed** | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
+| **Post-MANAGE-WB P1** | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
+| **Post-MANAGE-WB P2** | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features. |
+| **Post-MANAGE-WB P3** | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP`, `solvelink` & parallel solves, GAMS Connect, and wider option coverage. |
+
+### Reference Macro Targets (Ghana, GTAP 9 Baseline)
+
+| Year | Real GDP (`rgdpmp`) | Nominal GDP (`gdpmp`) |
+|---|---:|---:|
+| 2014 | `39.543756` | `39.543756` |
+| 2015 | `40.405102` | `40.864053` |
+| 2020 | `51.362446` | `54.338234` |
+| 2030 | `82.207562` | `94.779602` |
+| 2050 | `215.655728` | `349.958066` |
+
+---
+
+## 5. Known Traps, Security & Data-Handling Rules
+
+1. **No GTAP / kit data in git**: `fixtures/qcp.gms`, `fixtures/cns.gms`, `reference/*.csv`, and MANAGE-WB `dat/*.gdx` are **never committed** to this repository. Integration tests read `OPENGAMS_MANAGE_KIT_DIR` and `OPENGAMS_MANAGE_WB_DIR` and skip cleanly when unset; CI tests use synthetic models.
+2. **Independent clean-room implementation**: Use public GAMS documentation, open-source `GAMS-dev/gdx`, and the supplied kit only. Never use the project owner's GAMS licence or copy/decompile GAMS files.
+3. **Never tune tolerances or reference values to force a pass**: If a target appears inconsistent, stop, report evidence, and consult the owner.
+4. **Known MANAGE-WB behavioral invariants**:
+   - `$` on `EPS` is `True`; sum of `EPS`-only terms stays `EPS`; division by `EPS` errors.
+   - Excel labels trimmed; blank/zero parameter cells dropped; textless set elements kept; `rdim`/`cdim` defaults respected; old cells cleared downward & rightward on write; formula cached values preserved.
+   - `m_ghgInv` is infeasible for Ghana in the reference run and the model continues — preserve exact behavior.
+   - `solvestat`, `modelstat`, and `walras` control retry loops in `run.gms` — exact GAMS status codes are mandatory.
+   - Hard-coded `conopt4` maps to `ipopt` with an explicit log notice.
+5. **PR & Audit Discipline**: Branch from `main`, use Conventional Commits, keep all existing tests green (`57/57`+), update [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md) with every PR, and open focused PRs for owner review (never self-merge).
