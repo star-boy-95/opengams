@@ -325,6 +325,15 @@ class HugeConstantTests(Case):
                 self.assertAlmostEqual(ctx.eqs["e"].marginal[()], -14.0, places=3)
                 self.assertAlmostEqual(ctx.vars["y"].marginal[()], 28.0, places=3)
 
+    def test_offset_in_nonlinear_rows(self):
+        for solver in (*NLP_SOLVERS, "minlp"):
+            kind = "MINLP" if solver == "minlp" else "NLP"
+            for value in ("1e12", "1e16"):
+                result = solve(f"Positive Variable x; Variables y, z; y.fx = {value}; Equations e, o; e.. y - x =e= {value} - 4;"
+                               f"o.. z =e= sqr(x) + y/{value} + log(y)*x; Model m /all/; Solve m using {kind} min z;", solver)
+                self.assertIn(result.model_status, (LOCAL, OPTIMAL), result.message)
+                self.assertAlmostEqual(result.objective_value, 17 + 4 * math.log(float(value)), places=4)
+
     def test_tolerance_needs_a_variable_that_can_move(self):
         def off(low, high, value, residual, sense=EqSense.EQ, kind=ProblemType.NLP):
             variables = [VariableIR(0, "z", ()), VariableIR(1, "y", (), lower=low, upper=high)]
