@@ -28,8 +28,9 @@ from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import write_gdx
+from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    DataFile, LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
 from opengams.gdx.model import GdxSymbol
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
@@ -60,7 +61,7 @@ _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
 # Documented directives without support: named so that their indented form is reported, too.
 _UNSUPPORTED = frozenset(
     "calltool clear clearerror clearerrors comment compress decompress dollar double echo echon eject "
-    "encrypt error escape expose funclibin gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
+    "encrypt error escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
     "kill lines loadfiltered loadfilteredm loadfilteredr loadidx maxcol maxgoto mincol offexpand "
     "offmargin offnestcom offput onexpand onmargin onnestcom onput onputs onputv phantom prefixpath "
     "protect purge remark save scratchfilename setargs setcomps setddlist setnames shift show showfiles "
@@ -78,7 +79,6 @@ _VARIABLE = re.compile(r"%(?:([0-9]+)|(\*)|([A-Za-z_]\w*(?:\.\w+)?)%)")
 _UNRESOLVED_ENV = re.compile(r"%sysenv\.(\w+)%", re.IGNORECASE)
 _CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTALL)
 _BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
-_QUOTED_PARAM = re.compile(r"(&&?)([A-Za-z_]\w*)")
 _CODE_BLOCK = re.compile(r"\b(?:continue)?embeddedcode([sv]?)(?:\.\w+)?\b[^;'\"]*:", re.IGNORECASE)
 _CODE_BLOCK_END = re.compile(r"\s*(end|pause)embeddedcode[sv]?(?:\.\w+)?(?=[\s;]|\Z)([^;]*)", re.IGNORECASE)
 _BLOCK_START = re.compile(r"on(text|echo|embeddedcode)[sv]?\Z")
@@ -170,6 +170,7 @@ class PreprocessedSource:
     assumptions: list[tuple[SourceOrigin, str]] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     env: dict[str, Optional[str]] = field(default_factory=dict)
+    libraries: dict[str, str] = field(default_factory=dict)  # $funcLibIn: internal -> external name
     global_vars: dict[str, str] = field(default_factory=dict)
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
@@ -588,7 +589,10 @@ class Preprocessor:
         if name in self.frame.local:
             return self.frame.local[name]
         scope = self._scope_of(name)
-        return scope[name] if scope is not None else self.global_vars.get(name)
+        if scope is not None or name in self.global_vars:
+            return (scope or self.global_vars)[name]
+        # what the Windows interface of a model sets; "gams model.gms" in a command runs OpenGAMS
+        return "gams" if name == "gamsexe" and self.allow_exec else None
 
     def _scope_of(self, name: str) -> Optional[dict[str, str]]:
         """The innermost file whose scoped ($set) variables contain ``name``."""
@@ -1128,6 +1132,18 @@ class Preprocessor:
         logger.info("%s", message)
         self._emit("")
 
+    def _do_funclibin(self, name: str, tag: str, text: str, end: int) -> None:
+        """Only the distributions of the normal distribution in stodclib exist; the parser refuses other functions."""
+        self._no_tag(name, tag)
+        internal, rest = _take_word(text[end:])
+        external, rest = _take_word(rest)
+        if not external:
+            self._fail("$funcLibIn needs an internal and an external library name")
+        if external.lower() != "stodclib":
+            raise NotSupportedError(f"Function library {external!r} is not supported").locate(self._origin())
+        self.result.libraries[internal.lower()] = external.lower()
+        self._finish(rest, 0)
+
     def _do_eolcom(self, name: str, tag: str, text: str, end: int) -> None:
         marker, rest = _take_word(text[end:])
         if not marker:
@@ -1279,15 +1295,9 @@ class Preprocessor:
                 self.gdx_in.acronyms = self.symbols.acronyms
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
-                loads = len(self.result.loads)
-                try:
-                    with self.symbols.all_or_nothing(item.target for item in action.items):
-                        for item in self._domains_first(action.items):
-                            kind, dim = self._target(item.target)
-                            self._store(item.target, select(self.gdx_in, item, kind, dim), strict, mode, f"${name}")
-                except Exception:
-                    del self.result.loads[loads:]
-                    raise
+                file = self.gdx_in
+                self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
+                                f"${name}")
                 if not action.items:
                     self.result.log.append(f"{action.text or name}: " + ", ".join(
                         f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))
@@ -1306,6 +1316,21 @@ class Preprocessor:
                 self._fail(f"$unload: {item.target!r} is not declared")
             symbol.name = item.source
             self.gdx_out[1].append(symbol)
+
+    def _store_all(
+        self, items: list[LoadItem],
+        fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, Union[bool, str]]], what: str,
+    ) -> None:
+        """Store the records ``fetch`` gives for each item (symbol, strict, mode of $onMulti): all of them or none."""
+        loads = len(self.result.loads)
+        try:
+            with self.symbols.all_or_nothing(item.target for item in items):
+                for item in self._domains_first(items):
+                    symbol, strict, mode = fetch(item, *self._target(item.target))
+                    self._store(item.target, symbol, strict, mode, what)
+        except Exception:
+            del self.result.loads[loads:]
+            raise
 
     def _domains_first(self, items: list[LoadItem]) -> list[LoadItem]:
         table = self.symbols
@@ -1411,24 +1436,52 @@ class Preprocessor:
         if self.dry_run:
             for item in action.items:
                 self.symbols.mark_loaded(item.target)
+            if re.match(r"connect\b", action.text, re.IGNORECASE):  # GAMSWriter needs no list of outputs
+                for word in dict.fromkeys(re.findall(r"[A-Za-z_]\w*", action.body)):
+                    if self.symbols.resolve(word) in self.symbols.kinds:
+                        self.symbols.mark_loaded(word)
             return
         language, _, args = action.text.partition(":")[0].strip().partition(" ")
         with self._errors(start):
+            def modes(merge: Optional[str], check: Optional[str]) -> tuple[bool, Union[bool, str]]:
+                return (check == "checked" or (check is None and not self.modes.get("filtered", True)),
+                        {"merge": True, "replace": "r"}.get(merge or "", self.modes.get("multi", False)))
+
+            if language.lower() == "connect":
+                writes = run_block(action.body, self.symbols.symbol, self.work_dir,
+                                   functools.partial(self._find_file, extension=""))
+                self._require_outputs(action.items, [write[0] for write in writes])
+
+                def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
+                    name, symbol, merge, check = writes[int(item.source)]
+                    return (checked(LoadItem(name, symbol.name), symbol, kind, dim), *modes(merge, check))
+
+                self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(writes)], written, "Connect")
+                action.done = True
+                return
             if language.lower() != "python":
                 raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
-                                     find_file=functools.partial(self._find_file, extension=""))
-            for key, value in session.run(action.body, self.env, args=args.strip()).items():
+                                     find_file=functools.partial(self._find_file, extension=""),
+                                     default_merge="replace" if self.modes.get("multi") == "r" else None)
+            changed = session.run(action.body, self.env, args=args.strip())
+            staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
+
+            def stored(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
+                _, symbol, merge, check = staged[int(item.source)]
+                return (symbol, *modes(merge, check))
+
+            self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], stored, "$offEmbeddedCode")
+            for key, value in changed.items():
                 self.env.pop(key, None)  # keeps the order in which variables were set
                 self.env[key] = value
-            for item in self._domains_first(action.items):
-                merge, check = session.options(item.target)
-                mode: Union[bool, str] = {"merge": True, "replace": "r"}.get(
-                    merge or "", self.modes.get("multi", False))
-                strict = check == "checked" or (check is None and not self.modes.get("filtered", True))
-                self._target(item.target)
-                self._store(item.target, session.output(item.target), strict, mode, "$offEmbeddedCode")
         action.done = True
+
+    def _require_outputs(self, items: list[LoadItem], written: list[str]) -> None:
+        names = {self.symbols.resolve(name) for name in written}
+        for item in items:
+            if self.symbols.resolve(item.target) not in names:
+                self._fail(f"{item.target!r} is listed after the Connect code, but no GAMSWriter wrote it")
 
     def _print(self, message: str) -> None:
         self.result.log.append(message)
@@ -1542,10 +1595,8 @@ class Preprocessor:
                 return value(match[1] or "", match[2]) if match[2].lower() in values else match[2]
             if token in ("&", "&&"):
                 return ""
-            if token[0] in "'\"" and len(token) > 1:  # quoted text: only &x is replaced
-                return _QUOTED_PARAM.sub(
-                    lambda m: value(m[1], m[2]) if m[2].lower() in values else m[0], token
-                )
+            if token[0] in "'\"" and len(token) > 1:  # GAMS replaces parameters in quoted text, too
+                return token[0] + _BODY_TOKEN.sub(replace, token[1:-1]) + token[-1]
             return token
 
         return _BODY_TOKEN.sub(replace, macro.body)

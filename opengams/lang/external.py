@@ -7,12 +7,17 @@ import os
 import re
 import shlex
 import subprocess
-from typing import Callable, Mapping, Optional
+import sys
+from typing import Any, Callable, Mapping, Optional
 
-from opengams.errors import OpenGAMSError
+from opengams.errors import NotSupportedError, OpenGAMSError
+from opengams.gdx import excel
 from opengams.gdx.excel import is_gdxxrw, run_gdxxrw
+from opengams.lang.lhs import run_lhs
 
 logger = logging.getLogger(__name__)
+
+FindFile = Callable[[str], Optional[str]]
 
 _WORD = re.compile(r"""[^\s'"=]*/[^\s'"]*|(?<=")[^"]*/[^"]*(?=")|(?<=')[^']*/[^']*(?=')""")
 
@@ -62,37 +67,170 @@ def fix_case(command: str, work_dir: str) -> str:
     return command if os.name == "nt" else _WORD.sub(fix, command)
 
 
+def _is_program(command: str, *names: str) -> bool:
+    """Whether a command without shell syntax starts one of these programs, in whatever folder."""
+    text = command.strip().removeprefix("=").lstrip()
+    if excel._is_shell(text):
+        return False
+    try:
+        words = excel._words(text)
+    except OpenGAMSError:
+        return False
+    return bool(words) and re.split(r"[\\/]", words[0])[-1].lower() in names
+
+
+# GAMS options about the log, the listing and process folders, which have no meaning here
+_NO_EFFECT = frozenset("lo logoption lf logfile al appendlog ide errmsg errorlog pw pagewidth ps pagesize pc pagecontr "
+                       "execerr maxprocdir lsttitleleftaligned license".split())
+_SHORT = {"o": "output", "wdir": "curdir", "workdir": "curdir", "sd": "scrdir", "ldir": "libincdir",
+          **{f"u{n}": f"user{n}" for n in range(1, 6)}}
+_PASSED = frozenset(["curdir", "scrdir", "optdir", "libincdir", *(f"user{n}" for n in range(1, 6))])
+
+
+def _gams_command(command: str, work_dir: str, find_file: FindFile) -> list[str]:
+    """The command line that runs OpenGAMS on ``gams model.gms --x=1 o=model.lst``."""
+    # unlike gdxxrw, "--x= --y=1" leaves x empty
+    words = [excel._unquote(word) for word in excel._WORD.findall(command.strip().removeprefix("=").lstrip())][1:]
+    if not words or "=" in words[0] or words[0].startswith("-"):
+        raise OpenGAMSError(f"gams: the first argument must be the model file: {command!r}")
+    model = find_file(words[0]) or find_file(words[0] + ".gms")
+    if model is None:
+        raise OpenGAMSError(f"gams: file not found: {words[0]}")
+    options = {"curdir": work_dir}
+    for word in words[1:]:
+        name, sep, value = word.partition("=")
+        if not sep or not name.strip("-"):
+            raise OpenGAMSError(f"gams: {word!r} is not an option of the form name=value")
+        if name.startswith("--"):
+            options[name] = value
+            continue
+        name = name.lstrip("-").lower()
+        name = _SHORT.get(name, name)
+        if name in _PASSED or name == "output":
+            options[name] = value.replace("\\", "/") if os.sep == "/" else value
+        elif name not in _NO_EFFECT:
+            raise NotSupportedError(f"gams: option {name} is not supported when a model runs another one")
+    options["curdir"] = folder = os.path.join(work_dir, options["curdir"])
+    listing = options.pop("output", os.path.splitext(os.path.basename(model))[0] + ".lst")
+    return [sys.executable, "-m", "opengams", "run", os.path.join(work_dir, model), "--allow-exec",
+            f"--lst={os.path.join(folder, listing)}", *(f"--gams-arg={name}={value}" for name, value in options.items())]
+
+
+def _copy_by_type(command: str, work_dir: str, find_file: FindFile) -> bool:
+    """Carry out the Windows command ``type file > copy``, which means something else to a POSIX shell."""
+    match = None if os.name == "nt" else re.fullmatch(
+        r"""=?\s*type\s+("[^"]+"|[^\s"<>|&;]+)\s*(>>?)\s*("[^"]+"|[^\s"<>|&;]+)\s*""", command, re.IGNORECASE)
+    if match is None:
+        return False
+    name, target = (match[n].strip('"').replace("\\", "/") for n in (1, 3))
+    source = find_file(name)
+    if source is None:
+        raise OpenGAMSError(f"type: file not found: {name}")
+    with open(os.path.join(work_dir, source), "rb") as handle:
+        content = handle.read()
+    with open(os.path.join(work_dir, target), "ab" if match[2] == ">>" else "wb") as handle:
+        handle.write(content)
+    return True
+
+
+def _redirect(command: str, work_dir: str) -> tuple[str, Optional[str]]:
+    """Split a final ``> file`` off a command: what is left, and the path of the file."""
+    match = re.search(r"""\s*>\s*("[^"]+"|[^\s"<>|&;]+)\s*\Z""", command)
+    if match is None:
+        return command, None
+    name = match[1].strip('"')
+    if name.lower() == "nul":
+        name = os.devnull
+    return command[:match.start()], os.path.join(work_dir, name.replace("\\", "/") if os.sep == "/" else name)
+
+
+def _run_builtin(command: str, work_dir: str, find_file: FindFile) -> Optional[str]:
+    """The log of a program that OpenGAMS replaces and runs in-process, or None."""
+    if is_gdxxrw(command):
+        return run_gdxxrw(command, work_dir, find_file)
+    plain, target = _redirect(command, work_dir)
+    if not _is_program(plain, "lhs.exe"):
+        return "" if _copy_by_type(command, work_dir, find_file) else None
+    words = excel._words(plain.strip().removeprefix("=").lstrip())
+    if len(words) != 2:
+        raise OpenGAMSError(f"lhs: expected one input file: {command!r}")
+    source = find_file(words[1])
+    if source is None:
+        raise OpenGAMSError(f"lhs: file not found: {words[1]}")
+    log = run_lhs(os.path.join(work_dir, source), work_dir)
+    if target:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(log + "\n")
+    return log
+
+
+def _process(command: str, work_dir: str, env: Mapping[str, Optional[str]], find_file: FindFile) -> tuple[Any, dict[str, Any]]:
+    """Arguments for subprocess: a nested GAMS run, a program called directly, or the shell."""
+    full_env = {**os.environ, **{k: v for k, v in env.items() if v is not None}}
+    for name in (k for k, v in env.items() if v is None):
+        full_env.pop(name, None)
+    options: dict[str, Any] = {"cwd": work_dir, "env": full_env, "stdin": subprocess.DEVNULL}
+    if _is_program(command, "gams", "gams.exe"):
+        # started where the package lies, so that "-m" finds it and nothing in the model's folder
+        options["cwd"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        return _gams_command(command, work_dir, find_file), options
+    if os.name != "nt" and re.match(r"\s*cp\s", command):  # the cp that comes with GAMS expands quoted patterns
+        command = re.sub(r'"([^"\s$`\\]*\*[^"\s$`\\]*)"', r"\1", command)
+    command = fix_case(command, work_dir)
+    if command.startswith("="):  # "=cmd" bypasses the shell
+        return shlex.split(command[1:]), options
+    return command, {**options, "shell": True}
+
+
 def run_command(
     command: str,
     work_dir: str,
     env: Mapping[str, Optional[str]],
-    find_file: Callable[[str], Optional[str]],
+    find_file: FindFile,
 ) -> tuple[int, str]:
-    """Run a $call or execute command; return its code and output. gdxxrw runs in-process.
+    """Run a $call or execute command; return its code and output.
 
-    ``env`` overrides the process environment, None removes a variable. The caller checks that
-    external code is allowed.
+    gdxxrw and lhs.exe run in-process, and gams runs OpenGAMS. ``env`` overrides the process
+    environment, None removes a variable. The caller checks that external code is allowed.
     """
-    if is_gdxxrw(command):
-        return 0, run_gdxxrw(command, work_dir, find_file)
-    full_env = {**os.environ, **{k: v for k, v in env.items() if v is not None}}
-    for name in (k for k, v in env.items() if v is None):
-        full_env.pop(name, None)
-    command = fix_case(command, work_dir)
-    direct = command.startswith("=")  # "=cmd" bypasses the shell
     try:
+        log = _run_builtin(command, work_dir, find_file)
+        if log is not None:
+            return 0, log
+        # the listing a nested run prints is in its .lst file
+        plain, target = _redirect(command, work_dir)
+        nested = _is_program(plain, "gams", "gams.exe")
+        arguments, options = _process(plain if nested else command, work_dir, env, find_file)
         done = subprocess.run(
-            shlex.split(command[1:]) if direct else command,
-            shell=not direct,
-            cwd=work_dir,
-            env=full_env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            arguments,
+            stdout=subprocess.DEVNULL if nested else subprocess.PIPE,
+            stderr=subprocess.PIPE if nested else subprocess.STDOUT,
+            **options,
         )
     except (OSError, ValueError) as exc:
         raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc
-    output = done.stdout.decode(errors="replace").strip()
+    output = ((done.stderr if nested else done.stdout) or b"").decode(errors="replace").strip()
+    if nested and target:
+        with open(target, "w", encoding="utf-8") as handle:
+            handle.write(output + "\n")
     if done.returncode:
         logger.warning("Command returned %d: %s\n%s", done.returncode, command, output)
     return done.returncode, output
+
+
+def start_command(
+    command: str, work_dir: str, env: Mapping[str, Optional[str]], find_file: FindFile
+) -> subprocess.Popen[bytes]:
+    """Start a command as ``run_command`` does, without waiting for it; its output is dropped."""
+    if is_gdxxrw(command) or _is_program(command, "lhs.exe"):
+        raise NotSupportedError(f"{command!r} cannot run in the background")
+    if os.name != "nt" and re.match(r"=?\s*type\s", command, re.IGNORECASE):
+        raise NotSupportedError(f"{command!r} cannot run in the background")
+    try:
+        plain, target = _redirect(command, work_dir)
+        nested = _is_program(plain, "gams", "gams.exe")
+        arguments, options = _process(plain if nested else command, work_dir, env, find_file)
+        with open(target if nested and target else os.devnull, "wb") as log:
+            return subprocess.Popen(arguments, stdout=subprocess.DEVNULL, stderr=log, **options)
+    except (OSError, ValueError) as exc:
+        raise OpenGAMSError(f"could not run {command!r}: {exc}") from exc

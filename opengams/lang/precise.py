@@ -44,18 +44,6 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
     return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
 
 
-    absent = {node.col for node in order if isinstance(node, NLVar) and node.col >= len(x)}
-    fills = (0.0, 1.0) if absent else (0.0,)
-    ranges = [_evaluate(order, [*x, *[fill] * (max(absent, default=0) + 1 - len(x))]) for fill in fills]
-    found = [end for end in ranges if end is not None]
-    if len(found) < len(fills):
-        return UNKNOWN
-    low, high = min(end[0] for end in found), max(end[1] for end in found)
-    if absent and high - low > _KNOWN:
-        return UNKNOWN
-    return _outward(low, -math.inf), _outward(high, math.inf)
-
-
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))

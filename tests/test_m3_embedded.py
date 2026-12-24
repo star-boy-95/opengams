@@ -172,9 +172,9 @@ class SetTests(Case):
         self.run_code("gams.set('i', ['n'])\nresult = (list(gams.get('i')), list(gams.get('ii')),"
                       " len(gams.db['i']), gams.db['ii'].first_record().keys)")
         self.assertEqual(self.py._namespace["result"], (["n"], ["n"], 1, ["n"]))
-        self.assertEqual(self.py.options("i"), (None, None))
+        self.assertEqual([write[1:] for write in self.py.writes("i")], [(None, None)])
         self.run_code("gams.set('p0', [1], mergeType=MergeType.REPLACE, domCheck=DomainCheckType.CHECKED)")
-        self.assertEqual(self.py.options("P0"), ("replace", "checked"))
+        self.assertEqual([write[1:] for write in self.py.writes("P0")], [("replace", "checked")])
         self.assertEqual(self.value("list(gams.get('i'))"), ["i1", "I2"])  # the store is read anew
 
     def test_copy_symbol(self):
@@ -350,12 +350,11 @@ class RunTests(Case):
         sys.modules["gams"] = fake
         self.addCleanup(sys.modules.pop, "gams", None)
         finders = list(sys.meta_path)
-        for code in ("from gams.connect import ConnectDatabase",
-                     "from gams_connect.connectdatabase import ConnectDatabase",
-                     "from gams import transfer", "import gams", "import gamspy"):
+        for code in ("import gams.magic", "from gams import magic", "from gams_connect.agents import x",
+                     "from gams.transfer import Variable", "import gams\ngams.numpy", "import gamspy"):
             with self.subTest(code=code):
                 error = self.fails("x = 1\n" + code, "issue #21", NotSupportedError)
-                self.assertEqual(error.embedded_line, 2)
+                self.assertEqual(error.embedded_line, code.count("\n") + 2)
                 self.assertEqual(str(error).count("NotSupportedError"), 1)
                 self.assertIs(sys.modules["gams"], fake)
         self.assertEqual(sys.meta_path, finders)

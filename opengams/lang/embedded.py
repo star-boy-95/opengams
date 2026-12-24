@@ -2,7 +2,8 @@
 
 Embedded code is arbitrary Python and is run as such; whether it may run at all is the caller's
 decision. Behaviour follows the GAMS "Embedded Code Facility" documentation and, where that is
-silent (formats of ``str(record)``), the MIT-licensed ``gamsapi`` package.
+silent (formats of ``str(record)``), the MIT-licensed ``gamsapi`` package. ``import gams.transfer`` and
+``import gams.connect`` give the parts of these packages that OpenGAMS has; other ``gams`` modules are refused.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import os
 import sys
 import threading
 import traceback
+import types
 import weakref
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -24,6 +26,7 @@ from types import CodeType
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
 
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
+from opengams.gdx import connect, transfer
 from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
@@ -411,9 +414,10 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
-        key = info.name.lower()
-        self._session._written[key] = replace(info, records=records)
-        self._session._options[key] = (
+        if merge != MergeType.MERGE:  # a second gams.set replaces the first
+            self._session._written.pop(info.name.lower(), None)
+        self._session.write(
+            info.name, replace(info, records=records),
             None if merge == MergeType.DEFAULT else merge,
             None if check == DomainCheckType.DEFAULT else check,
         )
@@ -472,12 +476,51 @@ def _is_gams(module: str) -> bool:
     return module.partition(".")[0].startswith("gams")
 
 
+def _refuse_import(name: str) -> None:
+    raise NotSupportedError(f"import of '{name}': of the GAMS Python packages, only parts of gams.transfer and "
+                            "gams.connect are supported yet (see OpenGAMS issue #21)")
+
+
 class _GamsImportBlocker(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
         if _is_gams(fullname):
-            raise NotSupportedError(
-                f"import of '{fullname}': GAMS Connect and the GAMS Python packages are not supported yet "
-                "(see OpenGAMS issue #21)")
+            _refuse_import(fullname)
+
+
+def _gams_modules(session: EmbeddedPython) -> dict[str, types.ModuleType]:
+    """Stand-ins for the GAMS packages, by name."""
+
+    class ConnectDatabase(connect.ConnectDatabase):
+        def __init__(self, system_directory: str, ecdb: Any = None) -> None:
+            if not isinstance(ecdb, ECGamsDatabase):
+                raise NotSupportedError("ConnectDatabase needs the gams object: ConnectDatabase(dir, ecdb=gams)")
+            super().__init__(session, session.work_dir, session.find_file)
+
+        def exec_task(self, task: Any) -> None:
+            self.execute(task)
+
+    def module(name: str, **content: Any) -> types.ModuleType:
+        out = types.ModuleType(name)
+
+        def missing(attribute: str) -> None:
+            if attribute.startswith("__"):
+                raise AttributeError(attribute)
+            _refuse_import(f"{name}.{attribute}")
+
+        out.__dict__.update(content, __path__=[], __getattr__=missing)
+        return out
+
+    api = ("Container", "Set", "Parameter", "Alias", "SpecialValues")
+    shim = module("gams.transfer", **{item: getattr(transfer, item) for item in api})
+    connector = module("gams.connect", ConnectDatabase=ConnectDatabase)
+    old_connector = module("gams_connect.connectdatabase", ConnectDatabase=ConnectDatabase)
+    return {
+        "gams": module("gams", transfer=shim, connect=connector),
+        "gams.transfer": shim,
+        "gams.connect": connector,
+        "gams_connect": module("gams_connect", connectdatabase=old_connector),
+        "gams_connect.connectdatabase": old_connector,
+    }
 
 
 class _LogWriter(io.TextIOBase):
@@ -552,15 +595,18 @@ class EmbeddedPython:
         system_dir: str = "",
         log: Callable[[str], None] = print,
         find_file: Optional[Callable[[str], Optional[str]]] = None,
+        default_merge: Optional[str] = None,
     ) -> None:
         self.store = store
+        self.default_merge = default_merge
         self.work_dir = os.path.abspath(work_dir)
         self.scratch_dir = scratch_dir
         self.system_dir = system_dir
         self.log = log
         self.find_file = find_file
         self._written: dict[str, GdxSymbol] = {}
-        self._options: dict[str, tuple[Optional[str], Optional[str]]] = {}
+        self._writes: dict[str, list[tuple[GdxSymbol, Optional[str]]]] = {}  # with the domain check of each
+        self._merge: dict[str, Optional[str]] = {}
         self._runs = 0
         self._gams = ECGamsDatabase(self)
         api = (KeyType, KeyFormat, ValueFormat, RecordFormat, MergeType, DomainCheckType, GamsSet,
@@ -579,6 +625,38 @@ class EmbeddedPython:
             raise OpenGAMSError(f"no symbol named '{name}'")
         return symbol
 
+    def declared(self, name: str) -> bool:
+        return self._meta(name) is not None
+
+    def read(self, name: str) -> Optional[GdxSymbol]:
+        """A symbol with its records, an alias as its set; None if there is no such symbol."""
+        if not self.declared(name):
+            return None
+        return self._current(_follow(name, self._meta).name)
+
+    def accept(self, name: str, symbol: GdxSymbol) -> None:
+        """Raise if a symbol cannot take the records of another."""
+        info = _follow(name, self._meta)
+        if (symbol.kind, symbol.dim) != (info.kind, info.dim) and (info.domain or info.kind != symbol.kind):
+            raise OpenGAMSError(f"cannot write '{symbol.name}' into '{info.name}': type or dimension differs")
+
+    def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
+        """Keep records for a symbol until the block ends, with those written before unless ``merge`` is "replace".
+
+        The options are None unless asked for. Each write keeps its own domain check, and a later one
+        does not take back that the old data were replaced.
+        """
+        self.accept(name, symbol)
+        name = _follow(name, self._meta).name
+        key = name.lower()
+        merge = merge or self.default_merge
+        kept = key in self._written and merge != "replace"
+        before = self._written[key].records if kept else {}
+        self._written[key] = replace(symbol, name=name, records={**before, **symbol.records})
+        self._writes[key] = [*(self._writes[key] if kept else ()), (symbol, check)]
+        if self._merge.get(key) != "replace":
+            self._merge[key] = merge
+
     def run(self, code: str, env: Mapping[str, Optional[str]], filename: str = "<embedded code>",
             args: str = "") -> dict[str, Optional[str]]:
         """Run one block and return the environment changes it made (None: variable deleted).
@@ -590,7 +668,7 @@ class EmbeddedPython:
         KeyboardInterrupt passes through. What ``gams.set`` stored is read with ``output``.
         """
         with _LOCK:
-            self._written, self._options = {}, {}
+            self._written, self._writes, self._merge = {}, {}, {}
             self._gams.arguments = args
             self._runs += 1
             tag = f"{filename}#{self._runs}"  # tells frames of this block from earlier blocks
@@ -599,6 +677,7 @@ class EmbeddedPython:
             blocker = _GamsImportBlocker()
             hidden = {m: sys.modules.pop(m) for m in list(sys.modules) if _is_gams(m)}
             sys.meta_path.insert(0, blocker)
+            sys.modules.update(_gams_modules(self))
             try:
                 for name, value in env.items():
                     if value is None:
@@ -638,6 +717,7 @@ class EmbeddedPython:
             raise OpenGAMSError(f"'{name}' is listed after the embedded code, but gams.set never stored it")
         return self._written[key]
 
-    def options(self, name: str) -> tuple[Optional[str], Optional[str]]:
-        """(merge, domain check) that the last ``gams.set`` asked for explicitly, else None."""
-        return self._options.get(_follow(name, self._meta).name.lower(), (None, None))
+    def writes(self, name: str) -> list[tuple[GdxSymbol, Optional[str], Optional[str]]]:
+        """What ``output`` is made of, to be stored in this order: (symbol, merge, domain check)."""
+        key = self.output(name).name.lower()
+        return [(symbol, "merge" if at else self._merge[key], check) for at, (symbol, check) in enumerate(self._writes[key])]

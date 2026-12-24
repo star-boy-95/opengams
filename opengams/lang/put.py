@@ -321,6 +321,8 @@ class PutFiles:
         """Write the file out; the symbol can be opened again."""
         self._open(f)
         self._end_page(f)
+        if f.attrs["pc"] != 7:  # GAMS drops blanks at the end of a line; run_sens.gms counts on it
+            f.pages = [[ln.rstrip(" ") for ln in page] for page in f.pages]
         content = "".join(ln + "\n" for page in f.pages for ln in page)
         try:
             with open(f.target, "a" if f.attrs["ap"] else "w", encoding="utf-8", newline="") as handle:

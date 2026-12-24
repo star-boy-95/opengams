@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -68,11 +69,14 @@ def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
 
 def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
     """Preprocessor options shared by run, check and export."""
+    gams_args = _parse_gams_args(args.gams_arg)
+    base_dir = Path(next((v for k, v in gams_args.items() if k.lower() == "curdir"), path.parent)).resolve()
+    model = path.parent.resolve() / path.name  # a link keeps its own name
     return {
-        "base_dir": str(path.parent.resolve()),
-        "filename": path.name,
+        "base_dir": str(base_dir),
+        "filename": os.path.relpath(model, base_dir) if model.drive == base_dir.drive else str(model),
         "allow_exec": args.allow_exec,
-        "gams_args": _parse_gams_args(args.gams_arg),
+        "gams_args": gams_args,
     }
 
 
@@ -171,8 +175,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         param_overrides=overrides,
         **_source_options(args, path),
     )
-    ctx = rt.run_source(path.read_text(encoding="utf-8"))
-    _validate_param_overrides(overrides, ctx)
+    try:
+        ctx = rt.run_source(path.read_text(encoding="utf-8"))
+        _validate_param_overrides(overrides, ctx)
+    except OpenGAMSError as exc:
+        if args.lst:  # a background run has no other place for its error
+            Path(args.lst).write_text(f"**** {exc}\n", encoding="utf-8")
+        raise
     listing = generate_listing(ctx)
 
     if args.lst:

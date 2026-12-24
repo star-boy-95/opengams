@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import math
 import random
+import subprocess
 import sys
 import time
+from statistics import NormalDist
 from typing import Callable, Optional
 
 from opengams.errors import EvaluationError
@@ -66,7 +68,8 @@ def mul(a: float, b: float) -> float:
         if a == a and b == b:
             raise EvaluationError("Undefined multiplication of zero and infinity")
         return _nan(a, b)
-    return EPS if is_eps(a) and is_eps(b) else 0.0
+    # GAMS 55.2: a number times EPS is EPS, though not 0 * EPS (the tables of its documentation say 0 for both)
+    return EPS if (is_eps(a) and is_true(b)) or (is_eps(b) and is_true(a)) else 0.0
 
 
 def div(a: float, b: float) -> float:
@@ -79,7 +82,7 @@ def div(a: float, b: float) -> float:
         if a == a and b == b:  # INF / INF
             return 1.0 if (a > 0.0) == (b > 0.0) else -1.0
         return _nan(a, b)
-    return 0.0
+    return EPS if is_eps(a) and math.isfinite(b) else 0.0
 
 
 def power(a: float, b: float) -> float:
@@ -176,7 +179,8 @@ def _extreme(choose: Callable[..., float]) -> Callable[..., float]:
     def func(*args: float) -> float:
         if any(a != a for a in args):
             return _nan(*args[:1]) if len(args) == 1 else UNDF if any(a != a and not is_na(a) for a in args) else NA
-        return choose(args)
+        found = choose(args)
+        return found or (EPS if any(map(is_eps, args)) else 0.0)
 
     return func
 
@@ -220,16 +224,22 @@ FUNCTIONS: dict[str, tuple[Callable[..., float], int, int]] = {
     "round": (_round, 1, 2), "floor": (math.floor, 1, 1), "ceil": (math.ceil, 1, 1), "trunc": (math.trunc, 1, 1),
     "frac": (lambda x: math.modf(x)[0], 1, 1), "mod": (_mod, 2, 2),
     "sign": (lambda x: (x > 0.0) - (x < 0.0), 1, 1), "fact": (lambda n: math.gamma(n + 1.0), 1, 1),
-    "div": (div, 2, 2), "div0": (lambda a, b: div(a, b) if b else 1e299, 2, 2),
+    "div": (lambda a, b: div(a, b) or 0.0, 2, 2), "div0": (lambda a, b: div(a, b) if b else 1e299, 2, 2),
     "errorf": (lambda x: 0.5 * math.erfc(-x / math.sqrt(2.0)), 1, 1),
     "edist": (lambda *xs: math.sqrt(math.fsum(x * x for x in xs)), 1, 99),
     "entropy": (lambda x: -x * math.log(x) if x else 0.0, 1, 1), "centropy": (_centropy, 2, 3),
     "signpower": (_signpower, 2, 2), "vcpower": (_vcpower, 2, 2), "rpower": (_vcpower, 2, 2),
     "cvpower": (lambda x, y: power(x, y) if x else 0.0, 2, 2), "slexp": (_slexp, 1, 2), "sqexp": (_sqexp, 1, 2),
     **{name: (_smooth(name), 2, 3) for name in SMOOTH_MIN_FUNCS},
+    # of the function library stodclib, see $funcLibIn; NormalDist refuses a deviation below 0
+    "stodclib.pdfnormal": (lambda x, mean, dev: NormalDist(mean, dev).pdf(x), 3, 3),
+    "stodclib.cdfnormal": (lambda x, mean, dev: NormalDist(mean, dev).cdf(x), 3, 3),
+    "stodclib.icdfnormal": (lambda p, mean, dev: NormalDist(mean, dev).inv_cdf(p), 3, 3),
 }
 # Functions that define their own result for NA and UNDF; the others return their argument's NaN
 _OWN_NAN = {"min", "max", "round", "power", "div"}
+# Functions that keep an EPS, as GAMS 55.2 does; min, max, power and div see to it themselves
+_KEEPS_EPS = {"abs", "sqr", "sqrt", "trunc", "floor", "ceil", "sign", "sin", "arctan", "mod", "rpower"}
 
 
 def function(name: str, argc: int, line: int) -> Callable[..., float]:
@@ -246,7 +256,8 @@ def function(name: str, argc: int, line: int) -> Callable[..., float]:
                 if a != a:
                     return _nan(*args[:2])
         try:
-            return float(func(*args)) if own else float(func(*args)) or 0.0
+            result = float(func(*args))
+            return result if own else result or (EPS if name in _KEEPS_EPS and is_eps(args[0]) else 0.0)
         except EvaluationError as exc:
             raise EvaluationError(exc.message, line) from exc
         except (ValueError, ZeroDivisionError, OverflowError) as exc:
@@ -263,11 +274,33 @@ class SystemState:
         self.cpu = time.process_time()
         self.execerror = 0
         self.errorlevel = 0
+        self.jobs: dict[int, subprocess.Popen[bytes]] = {}  # started without waiting, by process ID
+        self.last_job = 0
         self.seed(3141)  # the GAMS default seed; the generator itself differs from GAMS
 
     def seed(self, value: float) -> None:
         self.execseed = int(value)
         self.random = random.Random(self.execseed)
+
+    def start_job(self, job: subprocess.Popen[bytes]) -> None:
+        self.jobs[job.pid] = job
+        self.last_job = job.pid
+
+    def _job_status(self, pid: float) -> float:
+        """1: running, 2: finished, with errorLevel set, 3: not a job of this program."""
+        job = self.jobs.get(int(pid)) if math.isfinite(pid) else None
+        if job is None:
+            return 3.0 if math.isfinite(pid) and pid > 0 else 0.0
+        if job.poll() is None:
+            return 1.0
+        self.errorlevel = job.returncode
+        return 2.0
+
+    def _end_job(self, pid: float, end: Callable[[subprocess.Popen[bytes]], None]) -> float:
+        if self._job_status(pid) != 1.0:
+            return 0.0
+        end(self.jobs[int(pid)])
+        return 1.0
 
     def function(self, name: str) -> Optional[tuple[Callable[..., float], int]]:
         """(function, number of arguments), or None."""
@@ -283,9 +316,21 @@ class SystemState:
             "errorlevel": (lambda: float(self.errorlevel), 0),
             "execseed": (lambda: float(self.execseed), 0),
             "heapsize": (_heap_size, 0),
+            "jobhandle": (lambda: float(self.last_job), 0),
+            "jobstatus": (self._job_status, 1),
+            "jobterminate": (lambda pid: self._end_job(pid, subprocess.Popen.terminate), 1),
+            "jobkill": (lambda pid: self._end_job(pid, subprocess.Popen.kill), 1),
+            "sleep": (_sleep, 1),
             "gamsrelease": (lambda: 55.2, 0), "gamsversion": (lambda: 552.0, 0),
             "jnow": (lambda: time.time() / 86400.0 + 25568.0 + _utc_offset(), 0),
         }.get(name)
+
+
+def _sleep(seconds: float) -> float:
+    if not 0.0 <= seconds < 1e6:
+        raise EvaluationError(f"sleep() cannot wait {seconds:g} seconds")
+    time.sleep(seconds)
+    return seconds
 
 
 def _utc_offset() -> float:

@@ -125,6 +125,7 @@ def context_to_ogdx_dict(
     for name, sym in ctx.eqs.items():
         if want is not None and name not in want:
             continue
+        sym.expand(ctx.members)
         keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
         payload["equations"][name] = {
             "domain": flat(sym.domain),
@@ -485,6 +486,7 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
 
     if name in ctx.eqs:
         e = ctx.eqs[name]
+        e.expand(ctx.members)
         headers = list(e.domain) + ["level", "marginal"]
         writer.writerow(headers)
         keys = sorted(set(e.level.keys()) | set(e.marginal.keys()))
