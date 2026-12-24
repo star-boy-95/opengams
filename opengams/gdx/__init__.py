@@ -1,1 +1,1 @@
-"""Open GAMS Data Exchange (OGDX) — open JSON and CSV data interchange."""
+"""Data exchange: binary GDX, OGDX (open JSON and CSV) and Excel workbooks."""

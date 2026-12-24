@@ -1,0 +1,343 @@
+"""Binary GDX reader and writer (M3). Set OPENGAMS_MANAGE_WB_DIR to also run on real files."""
+
+import base64
+import glob
+import math
+import os
+import random
+import struct
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from opengams.errors import OpenGAMSError
+from opengams.gdx import binary
+from opengams.gdx.binary import GdxFile, is_gdx, write_gdx
+from opengams.gdx.model import EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol
+
+INF = math.inf
+
+# Written by the official GDX library (compressed, synthetic content): reference from other code.
+OFFICIAL = base64.b64decode("""
+AjQSBHhWNBIIGC1EVPshCUB7B0dBTVNHRFgHAAAAAQAAAD9HRFggTGlicmFyeSBDKysgVjcgKEFVRElUKSBUaHUgRGVjIDI0IDEw
+OjQ0OjMxIDIwMjYgYXJtNjQgbWFjT1MNb3JhY2xlIGRyaXZlcmC1KQGZAQAAAAAAAJICAAAAAAAAcQIAAAAAAAAxBAAAAAAAAJkB
+AAAAAAAARgQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAaBl9EQVRBXwECAAAAAQAAAAIAAAABAAYCBf8BADN4
+nGOLd3EMcYxnYmNgYGAEYiYgZgZiDiifmZGZiZmZmYWRkZVLQtcl5Lcip8N/AG84BV4BACB4nGOLd3EMcYxnZGRgYEBgLgYw8HRg
+ZWVi+w8AQqEDiAZfREFUQV8AAQAAAAEFBgoAAAAAAIBWQAoAAAAAAIBWQAb/AAAYBl9EQVRBXwEBAAAAAwAAAAMAAAABAAb/AQAi
+eJxji3dxDHGMZzzBwMDACcQXgJiRgY1pFA4i+B8Alk8KvwEA1XicdZGxEoIwDIZb8FAXFgfXzu666+7kxOSVkpMo0B4tyOM5+hK+
+i1WKFu/M0rvk/5L8aXQ8JPvdcUYIoXgjfVD3kmBIRAINgu4L9Ew84eSjfkW8LZBryNgVTc7QyZoRQP4DKydTD2+D94DoA2gFAnnB
+Wl40diUaeN1ot6DfSUHom5nrHFUJlbHMkJwIqc3GcxCuR4hMzyAMtuCa1onXno5uFddQ8M4ayWTJsaLvylRfUCnIwhRP5he9D+gS
+KtmccmYkS4EJWaoatL1JD0T9Fz0BtxE4wQAAHgZfU0VUVF8CAAAAAApmaXJzdCBjaXR5Bl9TRVRUXwEBnHicHdPLipNBFEXh8Hca
+8WGE1LlWzXXmrHHcBIwS0DJg+54+kns5OHu0vklBPb9++fT59e/pdHr3cru+vf24vX+57g8f77fvv57+7K/Hvp4f9/3t/FPzdHv8
+Ph73Y1+OPY5tx/Zjx7Hz2HXsPvY89nra46IbOtO5LnSpK13rpk6dqTN1ps7UmTpTZ+pMnakzda7O1bk6V+fqXJ2rc3WuztWFulAX
+6kJdqAt1oS7UhbpQl+pSXapLdaku1aW6VJfqUl2pK3WlrtSVulJX6kpdqSt1ra7VtbpW1+paXatrda2u1U11U91UN9VNdVPdVDfV
+TXVT3VK31C11S91St9QtdUvdUrfWWe98YQZjjDPBJFNMM5NBDMRADMRADMRADMRADMRAGMIQhjCEIQxhCEMYwhCOcIQjHOEIRzjC
+EY5wRCACEYhABCIQgQhEIAKRiEQkIhGJSEQiEpGIRBSiEIUoRCEKUYhCFKIQjWhEIxrRiEY0ohGNaMRETMRETMRETMRETMRETMRC
+LMRCLMRCLMRCLMRCrPX8/7f+AzE8zcoAABIGX0FDUk9fAAAAAAZfQUNST18BACZ4nGOLd/H3DY5nZGBgYCsuSSwpLWaDiLADRUCi
+/4EAKgQA+AgMlQ==
+""")
+
+
+def bits(value):
+    """A record value in a form where NA, UNDF and EPS are distinct."""
+    if isinstance(value, str):
+        return value
+    return tuple(struct.pack("<d", v) for v in (value if isinstance(value, tuple) else (value,)))
+
+
+def plain(symbol):
+    return (symbol.name, symbol.kind, symbol.dim, symbol.text, symbol.domain, symbol.subtype,
+            symbol.alias_of, {k: bits(v) for k, v in symbol.records.items()})
+
+
+def sym(name, kind, dim=0, records=None, **more):
+    more.setdefault("domain", ["*"] * dim)
+    return GdxSymbol(name, kind, dim, records=records or {}, **more)
+
+
+def sample():
+    """Every symbol kind, variable and equation type, special value and domain flavour."""
+    symbols = [
+        sym("i", "set", 1, {("Seattle",): "first city", ("san-diego",): "", ("Zürich",): "First City"},
+            text="cities — ünï"),
+        sym("one", "set", 1, {("Seattle",): ""}, subtype="singleton"),
+        sym("ij", "set", 2, {("Seattle", "new-york"): "x" * 255}, domain=["i", "*"]),
+        sym("j", "alias", 1, alias_of="i", text="Aliased with i"),
+        sym("everything", "alias", 1, alias_of="*", text="Aliased with *"),
+        sym("k", "alias", 1, alias_of="j", text="Aliased with j"),
+        sym("p", "par", 1, {("Seattle",): UNDF, ("san-diego",): NA, ("Zürich",): EPS}, domain=["j"]),
+        sym("q", "par", 1, {(f"v{n}",): v for n, v in enumerate(
+            (INF, -INF, 0.0, 1.0, -1.0, 0.5, 2.0, math.pi, -1e-300, 1e299))}),
+        sym("relaxed", "par", 2, {("new-york", "Seattle"): 1.0}, domain=["nowhere", "i"]),
+        sym("outside", "par", 1, {("elsewhere",): 1.0}, domain=["i"]),
+        sym("scalar", "par", records={(): 42.25}),
+        sym("noscalar", "par"),
+        sym("empty", "par", 3),
+        sym("emptyset", "set", 1),
+    ]
+    values = (1.5, EPS, -INF, INF, 1.0)
+    symbols += [sym(f"v_{t}", "var", 1, {("Seattle",): values, ("san-diego",): (NA, UNDF, 0.0, 100.0, 10.0)},
+                    subtype=t) for t in VAR_TYPES]
+    symbols += [sym(f"e_{t}", "equ", 0, {(): values}, subtype=t) for t in EQU_TYPES.values()]
+    for dim in (2, 5, 20):
+        keys = [tuple(f"k{r // 100}" if d < dim - 2 else f"k{r // 7}" if d == dim - 2 else f"k{r}"
+                      for d in range(dim)) for r in range(300)]
+        symbols.append(sym(f"d{dim}", "par", dim, {k: r * 1.25 for r, k in enumerate(keys)}))
+    symbols.append(sym("allzero", "par", 1, {(f"k{r}",): 0.0 for r in range(300)}))
+    return symbols
+
+
+class Temp(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = directory.name
+        self.path = os.path.join(self.dir, "t.gdx")
+
+    def write(self, symbols, **kw):
+        write_gdx(self.path, symbols, **kw)
+        with GdxFile(self.path) as g:
+            g.load_all()
+        return g
+
+    def raw(self, data):
+        with open(self.path, "wb") as f:
+            f.write(data)
+        return self.path
+
+    def load(self, data):
+        with GdxFile(self.raw(data)) as g:
+            return g.load_all()
+
+
+class RoundTripTest(Temp):
+    def test_every_feature_both_compressions(self):
+        for compress in (False, True):
+            symbols = sample()
+            g = self.write(symbols, compress=compress)
+            self.assertEqual(compress, g.compressed)
+            self.assertEqual(7, g.version)
+            self.assertIn("OpenGAMS", g.producer)
+            self.assertEqual([s.name for s in symbols], [s.name for s in g.symbols.values()])
+            for before in symbols:
+                self.assertEqual(plain(before), plain(g.symbols.find(before.name.upper())))
+                self.assertEqual(len(before.records), g.record_count(before.name))
+
+    def test_element_widths(self):
+        # byte, word and integer offsets, and deltas around the one-byte limit
+        labels = [f"e{n}" for n in range(70000)]
+        symbols = [
+            sym("steps", "par", 1, {(labels[n],): 3.0 for n in (0, 1, 2, 254, 255, 256, 600)}),
+            sym("word", "par", 2, {(labels[n % 3], labels[n]): 3.0 for n in range(0, 3000, 7)}),
+            sym("all", "set", 1, {(u,): "" for u in labels}),
+            sym("wide", "par", 2, {("e0", "e69999"): 1.0, ("e5", "e3"): 2.0, ("e69999", "e0"): 3.0}),
+        ]
+        for compress in (False, True):
+            g = self.write(symbols, uels=labels, compress=compress)
+            self.assertEqual(labels, g.uels)
+            for before in symbols:
+                self.assertEqual(before.records, g.symbols[before.name].records)
+
+    def test_label_case_blanks_and_uel_order(self):
+        symbols = [sym("a", "par", 1, {("Alpha ",): 1.0, ("beta",): 2.0}),
+                   sym("b", "par", 1, {("ALPHA",): 3.0, ("gamma",): 4.0})]
+        g = self.write(symbols, uels=["gamma", "unused"])
+        self.assertEqual(["gamma", "unused", "Alpha", "beta"], g.uels)
+        self.assertEqual({("Alpha",): 3.0, ("gamma",): 4.0}, g.symbols["b"].records)
+
+    def test_lazy_loading(self):
+        write_gdx(self.path, sample(), compress=True)
+        with GdxFile(self.path) as g:
+            self.assertEqual(3, g.record_count("I"))
+            self.assertFalse(g.symbols["i"].records)
+            self.assertIs(g.load("i"), g.load("I"))
+            self.assertFalse(g.symbols["q"].records)
+            with self.assertRaises(OpenGAMSError):
+                g.load("absent")
+        with self.assertRaises(OpenGAMSError):
+            g.load("q")
+
+    def test_structure(self):
+        write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5, ("b",): 0.0})])
+        with open(self.path, "rb") as f:
+            data = f.read()
+        self.assertEqual(struct.pack("<BHBiBd", 2, 0x1234, 4, 0x12345678, 8, math.pi), data[:17])
+        self.assertEqual(b"\x7b\x07GAMSGDX" + struct.pack("<ii", 7, 0), data[17:34])
+        at = data.index(struct.pack("<i", 19510624))
+        offsets = struct.unpack_from("<6q", data, at + 4)
+        for offset, mark in zip(offsets, (b"_SYMB_", b"_UEL_", b"_SETT_", b"_ACRO_", None, b"_DOMS_")):
+            if mark:
+                self.assertEqual(mark, data[offset + 1:offset + 1 + len(mark)])
+        record = (b"\x06_DATA_\x01" + struct.pack("<iii", 2, 1, 2)
+                  + b"\x01\x00\x0a" + struct.pack("<d", 7.5) + b"\x02\x05\xff")
+        self.assertIn(record, data)
+        # compressed: zlib blocks of at most 32 KiB
+        big = sym("big", "par", 1, {(f"e{n}",): 1.0 for n in range(30000)})
+        write_gdx(self.path, [big], compress=True)
+        with GdxFile(self.path) as g:
+            position = g._info["big"][0]
+            self.assertEqual(30000, len(g.load("big").records))
+        with open(self.path, "rb") as f:
+            f.seek(position)
+            self.assertEqual(1, f.read(1)[0])
+
+
+class OfficialFileTest(Temp):
+    def test_reads_the_official_library(self):
+        symbols = self.load(OFFICIAL)
+        self.assertEqual(["i", "j", "u", "p", "x", "cost", "r", "big"], [s.name for s in symbols.values()])
+        self.assertEqual({("Seattle",): "first city", ("San-Diego",): ""}, symbols["i"].records)
+        self.assertEqual(("i", "*"), (symbols["j"].alias_of, symbols["u"].alias_of))
+        p = symbols["p"]
+        self.assertEqual(["j", "*"], p.domain)
+        expect = {("Seattle", "und"): UNDF, ("Seattle", "na"): NA, ("Seattle", "pinf"): INF,
+                  ("Seattle", "minf"): -INF, ("Seattle", "eps"): EPS, ("San-Diego", "pi"): math.pi}
+        self.assertEqual({k: bits(v) for k, v in expect.items()}, {k: bits(v) for k, v in p.records.items()})
+        self.assertEqual(("positive", ["i"]), (symbols["x"].subtype, symbols["x"].domain))
+        self.assertEqual({("Seattle",): (50.0, 0.0, 0.0, INF, 1.0)}, symbols["x"].records)
+        self.assertEqual(("e", {(): (0.0, 1.0, 90.0, 90.0, 1.0)}), (symbols["cost"].subtype, symbols["cost"].records))
+        self.assertEqual(["status"], symbols["r"].domain)
+        self.assertEqual(200, len(symbols["big"].records))
+
+
+class ErrorTest(Temp):
+    def fails(self, data, pattern=""):
+        with self.assertRaisesRegex(OpenGAMSError, pattern):
+            self.load(data)
+
+    def test_not_gdx(self):
+        missing = os.path.join(self.dir, "none.gdx")
+        self.assertFalse(is_gdx(missing))
+        self.assertFalse(is_gdx(self.raw(b"")))
+        self.assertFalse(is_gdx(self.raw(b"name,value\n" * 10)))
+        self.assertTrue(is_gdx(self.raw(OFFICIAL)))
+        with self.assertRaisesRegex(OpenGAMSError, "none.gdx"):
+            GdxFile(missing)
+        self.fails(b"PK\x03\x04" + bytes(100), "t.gdx: not a GDX file")
+        self.fails(OFFICIAL[:26] + struct.pack("<i", 6) + OFFICIAL[30:], "version 6")
+
+    def test_hostile_values(self):
+        write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5, ("b",): 8.5})])
+        with open(self.path, "rb") as f:
+            data = f.read()
+
+        def patch(old, new):
+            self.assertIn(old, data)
+            return data.replace(old, new, 1)
+
+        head = b"\x06_DATA_\x01" + struct.pack("<iii", 2, 1, 2)
+        self.fails(patch(head + b"\x01\x00", head + b"\x01\x63"), "corrupt")  # element out of range
+        self.fails(patch(head + b"\x01", head + b"\x00"), "corrupt")  # record code 0
+        self.fails(patch(b"\x06_DATA_\x01", b"\x06_DATA_\x02"), "dimension")
+        self.fails(patch(b"\x01p" + struct.pack("<q", data.index(head)), b"\x01p" + struct.pack("<q", -5)), "corrupt|outside")
+        entry = struct.pack("<qi", data.index(head), 1)
+        self.fails(patch(entry, entry[:8] + struct.pack("<i", -1)), "bad symbol")
+        self.fails(patch(b"\x05_UEL_" + struct.pack("<i", 2), b"\x05_UEL_" + struct.pack("<i", 2**31 - 1)), "count")
+        acronym = patch(struct.pack("<d", 7.5), struct.pack("<d", 3 * 10.0e300))
+        self.fails(acronym, "acronym values are not supported")
+
+    def test_zlib_bomb(self):
+        write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5})])
+        with open(self.path, "rb") as f:
+            data = f.read()
+
+        def entry(position, compressed):
+            return b"\x01p" + struct.pack("<qiBiiiBBB", position, 1, 1, 0, 1, 0, 0, 0, compressed)
+
+        # point the symbol at one extra block that inflates to 50 MB
+        old = entry(data.index(b"\x06_DATA_"), 0)
+        self.assertIn(old, data)
+        bomb = binary.zlib.compress(bytes(50_000_000))
+        block = struct.pack(">BH", 1, len(bomb)) + bomb
+        self.fails(data.replace(old, entry(len(data), 1)) + block, "larger than the format allows")
+
+    def test_fuzz(self):
+        random.seed(1234)
+        write_gdx(self.path, sample()[:8])
+        with open(self.path, "rb") as f:
+            plain_file = f.read()
+        start = time.time()
+        for data in (OFFICIAL, plain_file):
+            cases = [data[:n] for n in range(0, len(data), 7)]
+            for _ in range(600):
+                broken = bytearray(data)
+                for _ in range(random.choice((1, 1, 2, 8))):
+                    at = random.randrange(len(broken))
+                    if random.random() < 0.3:
+                        broken[at:at + 4] = struct.pack("<i", random.choice((-1, 0, 2**31 - 1, 10**6)))
+                    else:
+                        broken[at] = random.randrange(256)
+                cases.append(bytes(broken))
+            for case in cases:
+                try:
+                    self.load(case)
+                except OpenGAMSError:
+                    pass
+        self.assertLess(time.time() - start, 30)
+
+    def test_old_code_page_text(self):
+        self.assertEqual(["é€", "\x81"], [binary._decode(b) for b in (b"\xe9\x80", b"\x81")])
+
+    def test_writer_limits(self):
+        for bad in (
+            sym("1x", "par"),
+            sym("p", "par", 21),
+            sym("p", "par", 1, {("a" * 64,): 1.0}),
+            sym("p", "par", 1, {("b\x01c",): 1.0}),
+            sym("p", "par", 1, {("a'\"",): 1.0}),
+            sym("p", "par", 1, {("a", "b"): 1.0}),
+            sym("p", "par", 1, {("a",): 1.0, ("A",): 2.0}),
+            sym("p", "par", 1, {("a",): 1e301}),
+            sym("p", "par", 1, {("a",): "text"}),
+            sym("p", "par", text="é" * 128),
+            sym("s", "set", 1, {("a",): "x" * 256}),
+            sym("v", "var", 1, {("a",): (1.0, 2.0)}),
+            sym("v", "var", subtype="nonsense"),
+            sym("j", "alias", alias_of="later"),
+            sym("p", "par", 1, domain=["a", "b"]),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(OpenGAMSError):
+                write_gdx(self.path, [bad])
+        with self.assertRaisesRegex(OpenGAMSError, "twice"):
+            write_gdx(self.path, [sym("p", "par"), sym("P", "par")])
+        self.assertEqual([], os.listdir(self.dir))
+
+    def test_failed_write_keeps_the_old_file(self):
+        self.raw(b"precious")
+        with self.assertRaises(OpenGAMSError):
+            write_gdx(self.path, [sym("p", "par", records={(): 1.0}), sym("q", "par", records={(): "x"})])
+        with mock.patch("os.replace", side_effect=OSError("disk full")), self.assertRaises(OpenGAMSError):
+            write_gdx(self.path, [])
+        with open(self.path, "rb") as f:
+            self.assertEqual(b"precious", f.read())
+        self.assertEqual(["t.gdx"], os.listdir(self.dir))
+
+
+@unittest.skipUnless(os.environ.get("OPENGAMS_MANAGE_WB_DIR"), "OPENGAMS_MANAGE_WB_DIR not set")
+class RealDataTest(Temp):
+    def test_load_and_round_trip(self):
+        files = sorted(glob.glob(os.path.join(os.environ["OPENGAMS_MANAGE_WB_DIR"], "dat", "*.gdx")))
+        self.assertTrue(files)
+        count = records = 0
+        seconds = 0.0
+        for file in files:
+            start = time.time()
+            with GdxFile(file) as g:
+                g.load_all()
+            seconds += time.time() - start
+            for s in g.symbols.values():
+                self.assertEqual(g.record_count(s.name), len(s.records))
+                count += 1
+                records += len(s.records)
+            for compress in (False, True):
+                h = self.write(g.symbols.values(), uels=g.uels, compress=compress)
+                self.assertEqual(g.uels, h.uels)
+                self.assertEqual(list(g.symbols), list(h.symbols))
+                for name, s in g.symbols.items():
+                    self.assertTrue(plain(s) == plain(h.symbols[name]), f"{os.path.basename(file)}: {name}")
+        print(f"\n{len(files)} files, {count} symbols, {records} records, loaded in {seconds:.2f} s")
+
+
+if __name__ == "__main__":
+    unittest.main()
