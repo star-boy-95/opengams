@@ -26,6 +26,7 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.ir import ModelStatus
 from opengams.lang.preprocessor import Preprocessor
+from opengams.lang.runtime import GAMSRuntime
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 HAS_IPOPT = all(importlib.util.find_spec(name) for name in ("numpy", "cyipopt"))
@@ -235,6 +236,28 @@ class LateDomainTests(WorkDir):
         ctx = self.run_gams(self.HEAD + "Variable w2; Parameter q2;\nf.. sum(m, w2(m) * q2(m)) =e= 0;\n"
                             "Positive Variable w2(m); Parameter q2(m); w2.l(m) = 1; q2(m) = 2;")
         self.assertEqual((ctx.vars["w2"].level, ctx.params["q2"].values), ({("u", "v"): 1.0}, {("u", "v"): 2.0}))
+
+    def test_declared_parameters_keep_their_dimension(self):
+        """Counted in index positions: m(i,i) fills two. The records are not thrown away for the new ones."""
+        for first, second in (("Parameter p(i); p('v') = 7;", "Parameter p(i,i) / u.u 1 /;"), ("Parameter p(i);", "Parameter p(m);"),
+                              ("Parameter p(i);", "Parameter p(m) / u.v 1 /;"), ("Parameter p(i,i);", "Parameter p(i);"),
+                              ("Parameter p(i); p('v') = 7;", "Table p(i,i)\n   u\nu  1;"), ("Parameter p(i);", "Scalar p / 3 /;"),
+                              ("Parameter p(i);", "Parameter p / 3 /;"), ("Scalar p / 3 /;", "Parameter p(i) / u 1 /;"),
+                              ("Scalar p / 0 /;", "Parameter p(i);")):
+            for mode in ("", "$onmulti", "$onmultir"):
+                with self.subTest(first=first, second=second, mode=mode):
+                    runtime = GAMSRuntime(base_dir=str(self.dir))
+                    with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension"):
+                        runtime.run_source("\n".join(("Set i / u, v /, m(i,i) / u.v /;", first, mode, second)))
+                    if "p('v')" in first:
+                        self.assertEqual(runtime.ctx.params["p"].values, {("v",): 7.0})
+        for lines, values in (("Parameter p(m); Parameter p(i,i); p('u','v') = 2;", {("u", "v"): 2.0}),
+                              ("Parameter p(i,i); Parameter p(m) / u.v 2 /;", {("u", "v"): 2.0}),
+                              ("Parameter p; Parameter p(i) / u 1 /;", {("u",): 1.0}),
+                              ("Parameter p(i) / u 1 /; Parameter p;", {("u",): 1.0})):
+            with self.subTest(lines=lines):
+                ctx = self.run_gams("Set i / u, v /, m(i,i) / u.v /;\n" + lines)
+                self.assertEqual(ctx.params["p"].values, values)
 
     def test_existing_records_must_fit(self):
         self.rejects("Domain violation for 'w'", "w.up('outside') = 5;", "Positive Variable w(i);")

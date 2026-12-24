@@ -850,17 +850,20 @@ class GAMSRuntime:
         """
         existing = self.ctx.params.get(item.name)
         multi = self._mode("multi", item.line)
-        if existing is not None and existing.domain_inferred:
-            self._supply_domain(existing, getattr(item, "domain", []), item.line)
+        domain = getattr(item, "domain", [])
+        if existing is not None and (domain or has_data) and (
+            existing.domain or existing.values or existing.has_initial_data
+        ):
+            if self.ctx.dimension(domain) != self.ctx.dimension(existing.domain):
+                raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
+            if existing.domain_inferred:
+                self._supply_domain(existing, domain, item.line)
         if existing is None or (has_data and not multi):
             return None
         if has_data:
             self._check_data_order(item.name, item.line)
-        domain = getattr(item, "domain", [])
-        if domain and not existing.domain and not existing.values:
+        if domain and not existing.domain:
             return None  # "Parameter p; Parameter p(i);" supplies the domain later
-        if domain and len(domain) != len(existing.domain):
-            raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
         if multi == "r" and has_data:
             return None
         existing.description = existing.description or item.description
