@@ -160,7 +160,9 @@ class NLNode:
             elif isinstance(node, NLBinOp):
                 lstr = rendered[id(node.left)]
                 rstr = rendered[id(node.right)]
-                if node.op in ("min", "max"):
+                if isinstance(node, NLSmoothMin):
+                    rendered[nid] = f"{node.op}({lstr}, {rstr}, {node.mu!r})"
+                elif node.op in ("min", "max"):
                     rendered[nid] = f"{node.op}({lstr}, {rstr})"
                 elif node.op == "+":
                     # Flatten associative '+' chains so exported large sums do not deeply nest parentheses
@@ -213,6 +215,38 @@ class NLVar(NLNode):
 
     def _backward(self, adj, values, adjoints, grad) -> None:
         grad[self.col] = grad.get(self.col, 0.0) + adj
+
+
+def sigmoid(v: float) -> float:
+    """1 / (1 + exp(-v)) without overflow for large negative v."""
+    if v >= 0.0:
+        return 1.0 / (1.0 + math.exp(-v))
+    e = math.exp(v)
+    return e / (1.0 + e)
+
+
+SMOOTH_MIN_FUNCS = ("ncpvupow", "ncpvusin")
+
+
+def smooth_min(name: str, r: float, s: float, mu: float) -> tuple[float, float]:
+    """GAMS ncpVUpow / ncpVUsin (Veelken-Ulbrich smoothed min): return (value, d value / d r).
+
+    min(r, s) where |r - s| >= mu, else (r + s - h(r - s)) / 2 with h a C2 smoothing of |.|.
+    The derivative with respect to s is always 1 - d/dr.
+    """
+    if not mu >= 0.0:
+        raise EvaluationError(f"{name}() requires a smoothing parameter mu >= 0, got {mu}")
+    t = r - s
+    if abs(t) >= mu:
+        return (r, 1.0) if t < 0.0 else (s, 0.0 if t > 0.0 else 0.5)
+    z = t / mu
+    if name == "ncpvupow":
+        h = mu / 8.0 * (-(z**4) + 6.0 * z * z + 3.0)
+        dh = 0.5 * z * (3.0 - z * z)
+    else:
+        h = mu - 2.0 * mu / math.pi * math.cos(0.5 * math.pi * z)
+        dh = math.sin(0.5 * math.pi * z)
+    return 0.5 * (r + s - h), 0.5 * (1.0 - dh)
 
 
 class NLUnaryOp(NLNode):
@@ -272,6 +306,8 @@ class NLUnaryOp(NLNode):
             if v < -1.0 or v > 1.0:
                 raise EvaluationError(f"Domain error in arccos({v}): argument must be in [-1, 1]")
             return math.acos(v)
+        if op == "sigmoid":
+            return sigmoid(v)
         raise EvaluationError(f"Unsupported nonlinear unary op: {op}")
 
     def _backward(self, adj, values, adjoints, grad) -> None:
@@ -324,6 +360,8 @@ class NLUnaryOp(NLNode):
             if rem <= 0.0:
                 raise EvaluationError(f"Singular derivative in arccos({v})")
             d = -1.0 / math.sqrt(rem)
+        elif op == "sigmoid":
+            d = sigmoid(v) * sigmoid(-v)
         else:
             d = 0.0
         aid = id(self.arg)
@@ -435,6 +473,25 @@ class NLBinOp(NLNode):
                 adjoints[lid] = adjoints.get(lid, 0.0) + adj
             else:
                 adjoints[rid] = adjoints.get(rid, 0.0) + adj
+
+
+class NLSmoothMin(NLBinOp):
+    """ncpvupow(left, right, mu) or ncpvusin(left, right, mu) with constant mu."""
+
+    __slots__ = ("mu",)
+
+    def __init__(self, op: str, left: NLNode, right: NLNode, mu: float) -> None:
+        super().__init__(op, left, right)
+        self.mu = mu
+
+    def _forward(self, x: list[float], values: dict[int, float]) -> float:
+        return smooth_min(self.op, values[id(self.left)], values[id(self.right)], self.mu)[0]
+
+    def _backward(self, adj, values, adjoints, grad) -> None:
+        lid, rid = id(self.left), id(self.right)
+        dr = smooth_min(self.op, values[lid], values[rid], self.mu)[1]
+        adjoints[lid] = adjoints.get(lid, 0.0) + adj * dr
+        adjoints[rid] = adjoints.get(rid, 0.0) + adj * (1.0 - dr)
 
 
 # ---------------------------------------------------------------------------
@@ -676,6 +733,43 @@ def sym_minmax(name: str, args: list[SymExpr]) -> SymExpr:
             acc = sym_const(val)
         else:
             acc = NLBinOp(name, _to_nl(acc), _to_nl(nxt))
+    return acc
+
+
+def sym_smooth_min(name: str, r: SymExpr, s: SymExpr, mu: SymExpr) -> SymExpr:
+    """Symbolic ncpvupow / ncpvusin; the smoothing parameter must not depend on variables."""
+    am = _as_affine(mu)
+    if am is None or not am.is_constant():
+        raise EvaluationError(f"{name}() smoothing parameter must be constant inside an equation")
+    ar, as_ = _as_affine(r), _as_affine(s)
+    if ar is not None and as_ is not None and ar.is_constant() and as_.is_constant():
+        return sym_const(smooth_min(name, ar.const, as_.const, am.const)[0])
+    if not am.const >= 0.0:
+        raise EvaluationError(f"{name}() requires a smoothing parameter mu >= 0, got {am.const}")
+    return NLSmoothMin(name, _to_nl(r), _to_nl(s), am.const)
+
+
+def sym_sum(first: SymExpr, rest: list[tuple[str, SymExpr]]) -> SymExpr:
+    """Fold a +/- chain left to right, accumulating affine terms in place (linear, not quadratic, time)."""
+    acc = first
+    owned = False
+    for op, term in rest:
+        aa, at = _as_affine(acc), _as_affine(term)
+        if aa is None or at is None:
+            acc = sym_add(acc, term) if op == "+" else sym_sub(acc, term)
+            owned = False
+            continue
+        if not owned:
+            acc = aa = aa.copy()
+            owned = True
+        sign = 1.0 if op == "+" else -1.0
+        aa.const += sign * at.const
+        for k, v in at.coeffs.items():
+            nv = aa.coeffs.get(k, 0.0) + sign * v
+            if nv == 0.0:
+                aa.coeffs.pop(k, None)
+            else:
+                aa.coeffs[k] = nv
     return acc
 
 

@@ -437,9 +437,9 @@ function renderSolution(data) {
   container.innerHTML = `
     <div class="kpi-grid">
       <div class="kpi">
-        <div class="kpi-label">Objective (${escapeHtml(s.objective_var)})</div>
+        <div class="kpi-label">${s.objective_var ? `Objective (${escapeHtml(s.objective_var)})` : "No objective"}</div>
         <div class="kpi-val ${s.is_optimal ? "ok" : "err"}">${fmt(s.objective_value)}</div>
-        <div class="kpi-sub">${escapeHtml(s.type)} &middot; ${escapeHtml(s.sense)}</div>
+        <div class="kpi-sub">${escapeHtml(s.type)}${s.objective_var ? ` &middot; ${escapeHtml(s.sense)}` : ""}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Model Status</div>

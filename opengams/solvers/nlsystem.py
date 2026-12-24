@@ -1,0 +1,494 @@
+"""Compiled sparse evaluator (values, exact Jacobian, exact Lagrangian Hessian) for nonlinear problems.
+
+All constraint expression graphs are flattened once into a single tape of integer-indexed nodes, grouped
+by depth and opcode so that every callback is a short sequence of numpy array operations.
+
+Requires numpy, which every solver that uses this module already depends on.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from typing import Any, Callable, Optional
+
+import numpy as np
+
+from opengams.ir import EqSense, ObjSense, OptimizationProblem
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
+
+LN2 = np.log(2.0)
+LN10 = np.log(10.0)
+
+
+# ---------------------------------------------------------------------------
+# Opcode kernels: value, first partials, second partials
+# ---------------------------------------------------------------------------
+
+
+def _sigmoid(v: Any, p: Any) -> Any:
+    e = np.exp(-np.abs(v))
+    return np.where(v >= 0.0, 1.0, e) / (1.0 + e)
+
+
+def _sigmoid_d1(v: Any, f: Any, p: Any) -> Any:
+    e = np.exp(-np.abs(v))
+    return e / (1.0 + e) ** 2
+
+
+def _powc_d1(v: Any, f: Any, p: Any) -> Any:
+    return np.where(p == 0.0, 0.0, p * np.power(v, p - 1.0))
+
+
+def _powc_d2(v: Any, f: Any, p: Any) -> Any:
+    coef = p * (p - 1.0)
+    return np.where(coef == 0.0, 0.0, coef * np.power(v, p - 2.0))
+
+
+# op -> (f(v, p), f'(v, f, p), f''(v, f, p) or None when identically zero); p is the opcode parameter
+UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
+    "exp": (lambda v, p: np.exp(v), lambda v, f, p: f, lambda v, f, p: f),
+    "log": (lambda v, p: np.log(v), lambda v, f, p: 1.0 / v, lambda v, f, p: -1.0 / v**2),
+    "log10": (lambda v, p: np.log10(v), lambda v, f, p: 1.0 / (LN10 * v), lambda v, f, p: -1.0 / (LN10 * v**2)),
+    "log2": (lambda v, p: np.log2(v), lambda v, f, p: 1.0 / (LN2 * v), lambda v, f, p: -1.0 / (LN2 * v**2)),
+    "sqrt": (lambda v, p: np.sqrt(v), lambda v, f, p: 0.5 / f, lambda v, f, p: -0.25 / (v * f)),
+    "sqr": (lambda v, p: v * v, lambda v, f, p: 2.0 * v, lambda v, f, p: np.full_like(v, 2.0)),
+    "abs": (lambda v, p: np.abs(v), lambda v, f, p: np.where(v >= 0.0, 1.0, -1.0), None),
+    "sin": (lambda v, p: np.sin(v), lambda v, f, p: np.cos(v), lambda v, f, p: -f),
+    "cos": (lambda v, p: np.cos(v), lambda v, f, p: -np.sin(v), lambda v, f, p: -f),
+    "tan": (lambda v, p: np.tan(v), lambda v, f, p: 1.0 + f * f, lambda v, f, p: 2.0 * f * (1.0 + f * f)),
+    "arctan": (
+        lambda v, p: np.arctan(v),
+        lambda v, f, p: 1.0 / (1.0 + v * v),
+        lambda v, f, p: -2.0 * v / (1.0 + v * v) ** 2,
+    ),
+    "arcsin": (
+        lambda v, p: np.arcsin(v),
+        lambda v, f, p: (1.0 - v * v) ** -0.5,
+        lambda v, f, p: v * (1.0 - v * v) ** -1.5,
+    ),
+    "arccos": (
+        lambda v, p: np.arccos(v),
+        lambda v, f, p: -((1.0 - v * v) ** -0.5),
+        lambda v, f, p: -v * (1.0 - v * v) ** -1.5,
+    ),
+    "sigmoid": (_sigmoid, _sigmoid_d1, lambda v, f, p: _sigmoid_d1(v, f, p) * -np.tanh(0.5 * v)),
+    "powc": (lambda v, p: np.power(v, p), _powc_d1, _powc_d2),  # v ** p with constant p
+}
+
+
+def _pow_d1(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    return b * np.power(a, b - 1.0), f * np.log(a)
+
+
+def _pow_d2(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    la = np.log(a)
+    return b * (b - 1.0) * np.power(a, b - 2.0), np.power(a, b - 1.0) * (1.0 + b * la), f * la * la
+
+
+def _smooth_z(a: Any, b: Any, mu: Any) -> tuple:
+    t = a - b
+    inside = np.abs(t) < mu
+    return inside, np.where(inside, t / mu, np.sign(t))
+
+
+def _smooth_kernels(h: Callable, dh: Callable, d2h: Callable) -> tuple:
+    """Kernels for (a + b - mu * h(z)) / 2 with z = (a - b) / mu; plain min(a, b) once |z| >= 1."""
+
+    def value(a: Any, b: Any, mu: Any) -> Any:
+        inside, z = _smooth_z(a, b, mu)
+        return np.where(inside, 0.5 * (a + b - mu * h(z)), np.minimum(a, b))
+
+    def first(a: Any, b: Any, f: Any, mu: Any) -> tuple:
+        s = dh(_smooth_z(a, b, mu)[1])
+        return 0.5 * (1.0 - s), 0.5 * (1.0 + s)
+
+    def second(a: Any, b: Any, f: Any, mu: Any) -> tuple:
+        inside, z = _smooth_z(a, b, mu)
+        c = np.where(inside, 0.5 * d2h(z) / mu, 0.0)
+        return -c, c, -c
+
+    return value, first, second
+
+
+# op -> (f(a, b, p), (f_a, f_b)(a, b, f, p), (f_aa, f_ab, f_bb)(a, b, f, p) or None when identically zero).
+# A None entry in the second-partial tuple marks a structural zero.
+BINARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
+    "*": (lambda a, b, p: a * b, lambda a, b, f, p: (b, a), lambda a, b, f, p: (None, np.ones_like(a), None)),
+    "/": (
+        lambda a, b, p: a / b,
+        lambda a, b, f, p: (1.0 / b, -f / b),
+        lambda a, b, f, p: (None, -1.0 / b / b, 2.0 * f / b / b),
+    ),
+    "**": (lambda a, b, p: np.power(a, b), _pow_d1, _pow_d2),
+    "min": (
+        lambda a, b, p: np.minimum(a, b),
+        lambda a, b, f, p: (np.where(a <= b, 1.0, 0.0), np.where(a <= b, 0.0, 1.0)),
+        None,
+    ),
+    "max": (
+        lambda a, b, p: np.maximum(a, b),
+        lambda a, b, f, p: (np.where(a >= b, 1.0, 0.0), np.where(a >= b, 0.0, 1.0)),
+        None,
+    ),
+    "ncpvupow": _smooth_kernels(
+        lambda z: (-(z**4) + 6.0 * z * z + 3.0) / 8.0,
+        lambda z: 0.5 * z * (3.0 - z * z),
+        lambda z: 1.5 * (1.0 - z * z),
+    ),
+    "ncpvusin": _smooth_kernels(
+        lambda z: 1.0 - 2.0 / np.pi * np.cos(0.5 * np.pi * z),
+        lambda z: np.sin(0.5 * np.pi * z),
+        lambda z: 0.5 * np.pi * np.cos(0.5 * np.pi * z),
+    ),
+}
+
+# Structurally nonzero second partials (aa, ab, bb) per binary opcode
+_SECOND = {"*": (1,), "/": (1, 2), "**": (0, 1, 2), "min": (), "max": (), "ncpvupow": (0, 1, 2), "ncpvusin": (0, 1, 2)}
+
+
+def _ints(seq: Any) -> Any:
+    return np.asarray(seq, dtype=np.int64)
+
+
+def _group_starts(sorted_keys: Any) -> Any:
+    """Start offsets of runs of equal keys (for np.add.reduceat)."""
+    return np.flatnonzero(np.r_[True, sorted_keys[1:] != sorted_keys[:-1]]) if len(sorted_keys) else _ints([])
+
+
+def _linear_parts(node: NLNode) -> Optional[list[tuple[NLNode, float]]]:
+    """Return [(child, factor)] when node is a constant-coefficient combination of its children, else None."""
+    if isinstance(node, NLUnaryOp):
+        if node.op in ("+", "-"):
+            return [(node.arg, 1.0 if node.op == "+" else -1.0)]
+    elif isinstance(node, NLBinOp):
+        left, right = node.left, node.right
+        if node.op in ("+", "-"):
+            return [(left, 1.0), (right, 1.0 if node.op == "+" else -1.0)]
+        if node.op == "*":
+            if isinstance(left, NLConst):
+                return [(right, left.value)]
+            if isinstance(right, NLConst):
+                return [(left, right.value)]
+        # Reciprocal of a subnormal overflows; leave such divisions to the "/" kernel
+        if node.op == "/" and isinstance(right, NLConst) and abs(right.value) > 1e-300:
+            return [(left, 1.0 / right.value)]
+    return None
+
+
+class CompiledNLSystem:
+    """Residuals `lhs - rhs` of all non-=n= rows of a problem, with exact sparse first and second derivatives.
+
+    Attributes:
+        rows: the EquationIR of each compiled constraint, in constraint order.
+        jac_rows, jac_cols: COO structure of `jacobian(x)`.
+        hess_rows, hess_cols: COO structure of `hessian(x, lam)` (lower triangle, row >= col).
+
+    Non-finite results mark points outside the domain; no exception is raised.
+    """
+
+    def __init__(self, problem: OptimizationProblem) -> None:
+        self.n = problem.num_vars
+        self.rows = [eq for eq in problem.equations if eq.sense != EqSense.FREE]
+        self.m = len(self.rows)
+        self.obj_col = problem.objective_col  # -1: constant zero objective (CNS)
+        self.obj_sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+
+        # Tape under construction. Nodes 0..n-1 are the variables.
+        self._level: list[int] = [0] * self.n
+        self._const: list[tuple[int, float]] = []
+        self._sums: dict[int, tuple[float, dict[int, float]]] = {}
+        self._ops: dict[int, tuple[str, int, int, float]] = {}  # node -> (opcode, a, b or -1, parameter)
+
+        roots: list[int] = []
+        memo: dict[int, int] = {}
+        for eq in self.rows:
+            if eq.nl_node is not None:
+                roots.append(self._compile(eq.nl_node, memo))
+            else:
+                roots.append(self._add_sum(-eq.rhs, dict(eq.linear_coeffs)))
+        self._roots = _ints(roots)
+        self._schedule_values()
+        self._schedule_derivatives()
+        del self._level, self._const, self._sums, self._ops
+        self._x: Any = None
+
+    # ------------------------------------------------------------------
+    # Compilation
+    # ------------------------------------------------------------------
+
+    def _new_node(self, level: int) -> int:
+        self._level.append(level)
+        return len(self._level) - 1
+
+    def _add_sum(self, const: float, terms: dict[int, float]) -> int:
+        node = self._new_node(1 + max((self._level[c] for c in terms), default=0))
+        self._sums[node] = (const, terms)
+        return node
+
+    def _compile(self, root: NLNode, memo: dict[int, int]) -> int:
+        """Append the expression graph below root to the tape and return its node index."""
+        order: list[NLNode] = []
+        parents: dict[int, int] = defaultdict(int)
+        seen: set[int] = set()
+        stack: list[tuple[NLNode, bool]] = [(root, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if expanded:
+                order.append(node)
+                continue
+            if id(node) in seen or id(node) in memo:
+                continue
+            seen.add(id(node))
+            stack.append((node, True))
+            for child in node.children():
+                parents[id(child)] += 1
+                stack.append((child, False))
+
+        # A linear node used once, by another linear node, is folded into that node's n-ary sum
+        linear = {id(node): parts for node in order if (parts := _linear_parts(node)) is not None}
+        inlined = {
+            id(child)
+            for parts in linear.values()
+            for child, _ in parts
+            if id(child) in linear and parents[id(child)] == 1
+        }
+
+        for node in order:
+            nid = id(node)
+            if nid in inlined:
+                continue
+            if nid in linear:
+                const = 0.0
+                terms: dict[int, float] = {}
+                todo = list(linear[nid])
+                while todo:
+                    child, factor = todo.pop()
+                    if isinstance(child, NLConst):
+                        const += factor * child.value
+                    elif id(child) in inlined:
+                        todo.extend((sub, factor * f) for sub, f in linear[id(child)])
+                    else:
+                        idx = memo[id(child)]
+                        terms[idx] = terms.get(idx, 0.0) + factor
+                memo[nid] = self._add_sum(const, terms)
+            elif isinstance(node, NLVar):
+                memo[nid] = node.col
+            elif isinstance(node, NLConst):
+                memo[nid] = self._new_node(0)
+                self._const.append((memo[nid], node.value))
+            elif isinstance(node, NLUnaryOp):
+                memo[nid] = self._add_op(node.op, memo[id(node.arg)], -1, 0.0)
+            elif isinstance(node, NLBinOp):
+                a, b = memo[id(node.left)], memo[id(node.right)]
+                if node.op == "**" and isinstance(node.right, NLConst):
+                    memo[nid] = self._add_op("powc", a, -1, node.right.value)
+                else:
+                    memo[nid] = self._add_op(node.op, a, b, node.mu if isinstance(node, NLSmoothMin) else 0.0)
+            else:
+                raise TypeError(f"Cannot compile {type(node).__name__}")
+        return memo[id(root)]
+
+    def _add_op(self, op: str, a: int, b: int, param: float) -> int:
+        node = self._new_node(1 + max(self._level[a], self._level[b] if b >= 0 else 0))
+        self._ops[node] = (op, a, b, param)
+        return node
+
+    def _schedule_values(self) -> None:
+        """Group nodes by level (and opcode) into index arrays for the forward sweep."""
+        self._num_nodes = len(self._level)
+        self._const_idx = _ints([i for i, _ in self._const])
+        self._const_val = np.array([v for _, v in self._const], dtype=float)
+
+        sums: dict[int, list[int]] = defaultdict(list)
+        ops: dict[tuple[int, str], list[int]] = defaultdict(list)
+        for node in self._sums:
+            sums[self._level[node]].append(node)
+        for node, (op, *_) in self._ops.items():
+            ops[self._level[node], op].append(node)
+
+        self._forward: list[tuple] = []  # ("sum", out, const, starts, child, coef) or (opcode, out, a, b, param)
+        for lvl in range(1, max(self._level, default=0) + 1):
+            # Constant-only sums have no terms to reduce, which np.add.reduceat cannot express
+            empty = [n for n in sums[lvl] if not self._sums[n][1]]
+            nodes = [n for n in sums[lvl] if self._sums[n][1]]
+            if empty:
+                consts = np.array([self._sums[n][0] for n in empty])
+                self._const_idx = np.r_[self._const_idx, _ints(empty)]
+                self._const_val = np.r_[self._const_val, consts]
+            if nodes:
+                sizes = [len(self._sums[n][1]) for n in nodes]
+                self._forward.append((
+                    "sum",
+                    _ints(nodes),
+                    np.array([self._sums[n][0] for n in nodes]),
+                    np.cumsum([0] + sizes[:-1]),
+                    _ints([c for n in nodes for c in self._sums[n][1]]),
+                    np.array([v for n in nodes for v in self._sums[n][1].values()]),
+                ))
+            for (op_level, op), op_nodes in ops.items():
+                if op_level == lvl:
+                    _, a, b, param = zip(*(self._ops[n] for n in op_nodes))
+                    self._forward.append((op, _ints(op_nodes), _ints(a), _ints(b), np.array(param)))
+
+    def _schedule_derivatives(self) -> None:
+        """Lay out sparse node gradients, Jacobian and Hessian slots, and the index lists that fill them.
+
+        Every node owns one gradient slot per variable it depends on; slots 0..n-1 are the variables' own unit
+        gradients. Edge partials live in one vector D: [f_a per node | f_b per node | sum coefficients].
+        """
+        size = self._num_nodes
+        slots: list[dict[int, int]] = [{j: j} for j in range(self.n)] + [{} for _ in range(size - self.n)]
+        n_slots = self.n
+        coefs: list[float] = []
+        grad_edges: dict[int, tuple[list, list, list]] = defaultdict(lambda: ([], [], []))  # target, factor, source
+        adj_edges: dict[int, tuple[list, list, list]] = defaultdict(lambda: ([], [], []))  # parent, factor, child
+        pair: tuple[list, ...] = ([], [], [], [], [], [])  # node, second-partial index, slots, row, col
+
+        for node in range(self.n, size):  # children always precede parents
+            if node in self._sums:
+                edges = []
+                for child, coef in self._sums[node][1].items():
+                    edges.append((child, 2 * size + len(coefs)))
+                    coefs.append(coef)
+            elif node in self._ops:
+                op, a, b, _ = self._ops[node]
+                edges = [(a, node)] if b < 0 else [(a, node), (b, size + node)]
+            else:
+                continue
+            mine = slots[node]
+            target, factor, source = grad_edges[self._level[node]]
+            for child, fac in edges:
+                for col, src in slots[child].items():
+                    if col not in mine:
+                        mine[col] = n_slots
+                        n_slots += 1
+                    target.append(mine[col])
+                    factor.append(fac)
+                    source.append(src)
+                if child >= self.n and slots[child]:
+                    for lst, val in zip(adj_edges[self._level[node]], (node, fac, child)):
+                        lst.append(val)
+
+            if node in self._ops:
+                if b < 0:
+                    combos = [(0, a, a)] if UNARY[op][2] else []
+                else:
+                    combos = [((0, a, a), (1, a, b), (2, b, b))[k] for k in _SECOND[op]]
+                for kind, u, v in combos:
+                    for ci, si in slots[u].items():
+                        for cj, sj in slots[v].items():
+                            # Outer products G_u G_v^T, plus the transpose for mixed partials, lower triangle only
+                            if kind != 1 and ci < cj:
+                                continue
+                            repeat = 2 if kind == 1 and ci == cj else 1
+                            entry = (node, kind * size + node, si, sj, max(ci, cj), min(ci, cj))
+                            for _ in range(repeat):
+                                for lst, val in zip(pair, entry):
+                                    lst.append(val)
+
+        self._n_slots = n_slots
+        self._coefs = np.array(coefs, dtype=float)
+        self._grad_steps = []
+        for lvl in sorted(grad_edges):
+            target, factor, source = map(_ints, grad_edges[lvl])
+            if len(target):
+                perm = np.argsort(target, kind="stable")
+                starts = _group_starts(target[perm])
+                self._grad_steps.append((target[perm][starts], starts, factor[perm], source[perm]))
+        self._adj_steps = [tuple(map(_ints, adj_edges[lvl])) for lvl in sorted(adj_edges, reverse=True)]
+
+        self.jac_rows = _ints([i for i, r in enumerate(self._roots) for _ in slots[r]])
+        self.jac_cols = _ints([c for r in self._roots for c in slots[r]])
+        self._jac_slots = _ints([s for r in self._roots for s in slots[r].values()])
+
+        *pair_idx, rows, cols = map(_ints, pair)
+        self._pair_node, self._pair_d2, self._pair_s1, self._pair_s2 = pair_idx
+        keys, self._pair_out = np.unique(rows * max(self.n, 1) + cols, return_inverse=True)
+        self.hess_rows, self.hess_cols = np.divmod(keys, max(self.n, 1))
+
+    # ------------------------------------------------------------------
+    # Evaluation (results are cached for the most recent x)
+    # ------------------------------------------------------------------
+
+    def _values(self, x: Any) -> Any:
+        x = np.asarray(x, dtype=float)
+        if self._x is not None and np.array_equal(x, self._x):
+            return self._v
+        v = np.empty(self._num_nodes)
+        v[: self.n] = x
+        v[self._const_idx] = self._const_val
+        with np.errstate(all="ignore"):
+            for op, out, *args in self._forward:
+                if op == "sum":
+                    const, starts, child, coef = args
+                    v[out] = const + np.add.reduceat(coef * v[child], starts)
+                elif op in UNARY:
+                    a, _, param = args
+                    v[out] = UNARY[op][0](v[a], param)
+                else:
+                    a, b, param = args
+                    v[out] = BINARY[op][0](v[a], v[b], param)
+        self._x, self._v, self._g = x.copy(), v, None
+        return v
+
+    def _gradients(self, x: Any) -> Any:
+        """Propagate sparse gradients of all nodes; returns the slot vector."""
+        v = self._values(x)
+        if self._g is not None:
+            return self._g
+        size = self._num_nodes
+        d = np.zeros(2 * size + len(self._coefs))
+        d[2 * size :] = self._coefs
+        g = np.ones(self._n_slots)
+        with np.errstate(all="ignore"):
+            for op, out, *args in self._forward:
+                if op in UNARY:
+                    a, _, param = args
+                    d[out] = UNARY[op][1](v[a], v[out], param)
+                elif op != "sum":
+                    a, b, param = args
+                    d[out], d[size + out] = BINARY[op][1](v[a], v[b], v[out], param)
+            for target, starts, factor, source in self._grad_steps:
+                g[target] = np.add.reduceat(d[factor] * g[source], starts)
+        self._d, self._g = d, g
+        return g
+
+    def objective(self, x: Any) -> float:
+        """Objective to minimize: the signed objective variable, or 0.0 for CNS."""
+        return self.obj_sign * float(x[self.obj_col]) if self.obj_col >= 0 else 0.0
+
+    def gradient(self, x: Any) -> Any:
+        grad = np.zeros(self.n)
+        if self.obj_col >= 0:
+            grad[self.obj_col] = self.obj_sign
+        return grad
+
+    def constraints(self, x: Any) -> Any:
+        return self._values(x)[self._roots]
+
+    def jacobian(self, x: Any) -> Any:
+        return self._gradients(x)[self._jac_slots]
+
+    def hessian(self, x: Any, lam: Any) -> Any:
+        """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
+        g = self._gradients(x)
+        v, d, size = self._v, self._d, self._num_nodes
+        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=size)
+        d2 = np.zeros(3 * size)
+        with np.errstate(all="ignore"):
+            for parent, factor, child in self._adj_steps:
+                np.add.at(adj, child, adj[parent] * d[factor])
+            for op, out, *args in self._forward:
+                if op == "sum":
+                    continue
+                a, b, param = args
+                if op in UNARY:
+                    second = UNARY[op][2]
+                    if second is not None:
+                        d2[out] = second(v[a], v[out], param)
+                elif BINARY[op][2] is not None:
+                    for k, val in enumerate(BINARY[op][2](v[a], v[b], v[out], param)):
+                        if val is not None:
+                            d2[k * size + out] = val
+            contrib = adj[self._pair_node] * d2[self._pair_d2] * g[self._pair_s1] * g[self._pair_s2]
+        return np.bincount(self._pair_out, weights=contrib, minlength=len(self.hess_rows))

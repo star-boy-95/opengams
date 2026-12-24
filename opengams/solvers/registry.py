@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 from opengams.errors import SolverError
@@ -16,9 +17,17 @@ from opengams.ir import (
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 from opengams.solvers.simplex import SimplexLPSolver
+
+logger = logging.getLogger(__name__)
+
+NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
+
+# Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
+IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
 
 
 class SolverRegistry:
@@ -30,6 +39,7 @@ class SolverRegistry:
         self.register(HiGHSSolver())
         self.register(SciPySolver())
         self.register(GLPKCliSolver())
+        self.register(IPOPTSolver())
 
     def register(self, backend: SolverBackend) -> None:
         self._solvers[backend.name.lower()] = backend
@@ -110,15 +120,35 @@ class SolverRegistry:
                 if b and b.is_available() and b.supports(ptype):
                     return b
         elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP):
-            for pref in ("auglag",):
+            # auglag's dense pure-Python iterations are impractical beyond a few hundred rows or columns
+            is_large = problem.num_vars > 500 or problem.num_eqs > 500
+            for pref in ("ipopt", "auglag") if is_large else ("auglag",):
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
+
+        elif ptype == ProblemType.CNS:
+            ipopt = self._solvers.get("ipopt")
+            if ipopt and ipopt.is_available():
+                return ipopt
+            raise SolverError("CNS models require the optional IPOPT solver: pip install 'opengams[ipopt]'")
 
         raise SolverError(f"No available solver supports problem type {ptype.value.upper()}")
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         validate_problem(problem)
+        if (
+            solver_name
+            and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()
+            and problem.problem_type in NONLINEAR_TYPES
+            and "ipopt" in self._solvers
+            and self._solvers["ipopt"].is_available()
+        ):
+            notice = f"Requested solver {solver_name!r} is not available; using 'ipopt' instead"
+            logger.warning("%s", notice)
+            result = self.solve(problem, "ipopt")
+            result.message = f"{notice}; {result.message}"
+            return result
         is_auto = not solver_name or solver_name.lower() == "auto"
         if not is_auto:
             backend = self.get(solver_name)  # type: ignore[arg-type]

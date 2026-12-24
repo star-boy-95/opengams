@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`CNS` models**: `Solve m using CNS;` (no objective), a squareness check (equality rows vs. unfixed variables), model status `16 Solved`, `option cns = ...`, and CNS models in the Python API.
+- **Functions `ncpvupow`, `ncpvusin`, `sigmoid`** in expressions and equations, with exact first and second derivatives.
+- **Optional IPOPT solver (`ipopt`)** for NLP, QCP, DNLP and CNS, driven by a compiled tape with exact sparse Jacobian and Lagrangian Hessian (`opengams/solvers/nlsystem.py`). It is the default for CNS and for nonlinear models above 500 rows or columns when installed. Requests for `conopt*`, `knitro`, `minos` or `snopt` use IPOPT instead, with a logged warning and a note in the solver message.
+- Optional extras `ipopt`, `excel` and `manage`; model attributes `domlim`, `resusd` and `iterusd`.
+
+### Fixed
+
+- `RecursionError` on equations, assignments and conditions with thousands of terms; long linear sums now build in linear time.
+
 ## [0.1.2] - 2026-12-24
 
 ### Fixed

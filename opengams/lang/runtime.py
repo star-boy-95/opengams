@@ -28,16 +28,20 @@ from opengams.lang.ad import (
     AffineExpr,
     NLNode,
     NLVar,
+    SMOOTH_MIN_FUNCS,
     SymExpr,
     format_affine_equation,
-    sym_add,
+    sigmoid,
+    smooth_min,
     sym_const,
     sym_div,
     sym_minmax,
     sym_mul,
     sym_neg,
     sym_pow,
+    sym_smooth_min,
     sym_sub,
+    sym_sum,
     sym_unary_func,
     sym_var,
 )
@@ -62,6 +66,8 @@ MODEL_OPTION_ATTRS = {
     "tolproj",
     "tolinfeas",
     "tolopt",
+    # Domain errors are always recovered by step reduction, so this limit is accepted but never binding.
+    "domlim",
 }
 
 SUPPORTED_OPTIONS = {
@@ -77,6 +83,7 @@ SUPPORTED_OPTIONS = {
     "nlp",
     "qcp",
     "dnlp",
+    "cns",
     "limrow",
     "limcol",
     "solprint",
@@ -85,6 +92,27 @@ SUPPORTED_OPTIONS = {
     "clear",
     "kill",
 }
+
+
+def _unwind_left(expr: ast.BinaryOp, ops: frozenset[str]) -> tuple[ast.Expr, list[ast.BinaryOp]]:
+    """Split a left-leaning operator chain into its innermost left operand and the nodes to fold in order.
+
+    The parser builds `a + b - c ...` as a left-deep spine, so walking it iteratively keeps
+    recursion depth bounded by parenthesis nesting rather than by the number of terms.
+    """
+    spine: list[ast.BinaryOp] = []
+    node: ast.Expr = expr
+    while isinstance(node, ast.BinaryOp) and node.op in ops:
+        spine.append(node)
+        node = node.left
+    spine.reverse()
+    return node, spine
+
+
+LOGICAL_OPS = frozenset({"and", "or", "xor"})
+ADDITIVE_OPS = frozenset({"+", "-"})
+MULTIPLICATIVE_FOLD = {"*": sym_mul, "/": sym_div, "**": sym_pow}
+VALUE_OPS = frozenset({"+", "-", "*", "/", "**", "=", "<>", "<", "<=", ">", ">="})
 
 
 def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
@@ -409,7 +437,8 @@ class GAMSRuntime:
         if isinstance(expr, ast.UnaryOp):
             return self._expr_uses_model_attr(expr.operand)
         if isinstance(expr, ast.BinaryOp):
-            return self._expr_uses_model_attr(expr.left) or self._expr_uses_model_attr(expr.right)
+            first, spine = _unwind_left(expr, VALUE_OPS | LOGICAL_OPS)
+            return self._expr_uses_model_attr(first) or any(self._expr_uses_model_attr(n.right) for n in spine)
         if isinstance(expr, ast.DollarCond):
             return self._expr_uses_model_attr(expr.expr) or self._expr_uses_model_attr(expr.cond)
         if isinstance(expr, ast.FuncCall):
@@ -1083,11 +1112,14 @@ class GAMSRuntime:
         if m is None:
             raise ModelError(f"Undeclared model {model_name!r}")
 
+        is_cns = problem_type_str.lower() == "cns"
         obj_name = objective_var.lower()
-        if obj_name not in self.ctx.vars:
+        if is_cns:
+            if obj_name:
+                raise ModelError(f"CNS model {model_name!r} cannot have an objective variable")
+        elif obj_name not in self.ctx.vars:
             raise ModelError(f"Objective variable {objective_var!r} is not declared")
-        obj_sym = self.ctx.vars[obj_name]
-        if obj_sym.domain:
+        elif self.ctx.vars[obj_name].domain:
             raise ModelError(f"Objective variable {objective_var!r} must be a scalar variable")
 
         # Validate excluded equations
@@ -1149,8 +1181,8 @@ class GAMSRuntime:
             var_map[vk] = col
             return col
 
-        # Ensure objective variable exists at column 0
-        obj_col = get_or_add_var(obj_name, ())
+        # Ensure objective variable exists at column 0 (CNS has none)
+        obj_col = -1 if is_cns else get_or_add_var(obj_name, ())
 
         # Expand every equation over its index domain with endogenous-var numeric guard active
         equations_ir: list[EquationIR] = []
@@ -1685,14 +1717,13 @@ class GAMSRuntime:
         if isinstance(expr, ast.UnaryOp) and expr.op == "not":
             return not self._eval_cond(expr.operand, env)
         if isinstance(expr, ast.BinaryOp) and expr.op in ("and", "or", "xor"):
-            # Evaluate both operands so equation endogenous-var guard inspects both sides
-            a = self._eval_cond(expr.left, env)
-            b = self._eval_cond(expr.right, env)
-            if expr.op == "and":
-                return a and b
-            if expr.op == "or":
-                return a or b
-            return a != b
+            first, spine = _unwind_left(expr, LOGICAL_OPS)
+            acc = self._eval_cond(first, env)
+            for node in spine:
+                # Always evaluate the right side so the equation endogenous-var guard inspects it
+                b = self._eval_cond(node.right, env)
+                acc = (acc and b) if node.op == "and" else (acc or b) if node.op == "or" else (acc != b)
+            return acc
         if isinstance(expr, ast.SymbolRef) and expr.attr is None and expr.name in self.ctx.params:
             psym = self.ctx.params[expr.name]
             key = self._resolve_index_tuple(expr.indices, env)
@@ -1717,17 +1748,13 @@ class GAMSRuntime:
             raise EvaluationError(f"Unknown unary op {expr.op!r}", expr.line)
 
         if isinstance(expr, ast.BinaryOp):
-            if expr.op in ("and", "or", "xor"):
-                a_b = self._eval_cond(expr.left, env)
-                b_b = self._eval_cond(expr.right, env)
-                if expr.op == "and":
-                    return 1.0 if (a_b and b_b) else 0.0
-                if expr.op == "or":
-                    return 1.0 if (a_b or b_b) else 0.0
-                return 1.0 if (a_b != b_b) else 0.0
-            a = self._eval_numeric(expr.left, env)
-            b = self._eval_numeric(expr.right, env)
-            return self._apply_numeric_binop(expr.op, a, b, expr.line)
+            if expr.op in LOGICAL_OPS:
+                return 1.0 if self._eval_cond(expr, env) else 0.0
+            first, spine = _unwind_left(expr, VALUE_OPS)
+            acc = self._eval_numeric(first, env)
+            for node in spine:
+                acc = self._apply_numeric_binop(node.op, acc, self._eval_numeric(node.right, env), node.line)
+            return acc
 
         if isinstance(expr, ast.DollarCond):
             if self._eval_cond(expr.cond, env):
@@ -1896,6 +1923,13 @@ class GAMSRuntime:
             if fn == "arctan":
                 _require_argc(1)
                 return math.atan(args[0])
+            if fn == "sigmoid":
+                _require_argc(1)
+                return sigmoid(args[0])
+            if fn in SMOOTH_MIN_FUNCS:
+                if len(args) not in (2, 3):
+                    raise EvaluationError(f"{fn}() expects 2 or 3 arguments", expr.line)
+                return smooth_min(fn, args[0], args[1], args[2] if len(args) > 2 else 0.0)[0]
             if fn == "min":
                 if not args:
                     raise EvaluationError("min() expects at least 1 argument", expr.line)
@@ -2065,6 +2099,10 @@ class GAMSRuntime:
             return float(res.solve_status.value) if res else 0.0
         if attr == "objval":
             return float(res.objective_value) if (res and res.objective_value is not None) else 0.0
+        if attr == "resusd":
+            return res.solve_time if res else 0.0
+        if attr == "iterusd":
+            return float(res.iterations) if res else 0.0
         if attr == "numvar":
             return float(prob.num_vars) if prob else 0.0
         if attr == "numequ":
@@ -2099,19 +2137,19 @@ class GAMSRuntime:
             raise EvaluationError(f"Unsupported unary op {expr.op!r} in equation", expr.line)
 
         if isinstance(expr, ast.BinaryOp):
-            left = self._eval_symbolic(expr.left, env, get_var)
-            right = self._eval_symbolic(expr.right, env, get_var)
-            if expr.op == "+":
-                return sym_add(left, right)
-            if expr.op == "-":
-                return sym_sub(left, right)
-            if expr.op == "*":
-                return sym_mul(left, right)
-            if expr.op == "/":
-                return sym_div(left, right)
-            if expr.op == "**":
-                return sym_pow(left, right)
-            raise EvaluationError(f"Unsupported binary op {expr.op!r} in equation", expr.line)
+            if expr.op in ADDITIVE_OPS:
+                first, spine = _unwind_left(expr, ADDITIVE_OPS)
+                return sym_sum(
+                    self._eval_symbolic(first, env, get_var),
+                    [(n.op, self._eval_symbolic(n.right, env, get_var)) for n in spine],
+                )
+            if expr.op not in MULTIPLICATIVE_FOLD:
+                raise EvaluationError(f"Unsupported binary op {expr.op!r} in equation", expr.line)
+            first, spine = _unwind_left(expr, frozenset(MULTIPLICATIVE_FOLD))
+            acc = self._eval_symbolic(first, env, get_var)
+            for node in spine:
+                acc = MULTIPLICATIVE_FOLD[node.op](acc, self._eval_symbolic(node.right, env, get_var))
+            return acc
 
         if isinstance(expr, ast.DollarCond):
             if self._eval_cond(expr.cond, env):
@@ -2121,10 +2159,7 @@ class GAMSRuntime:
         if isinstance(expr, ast.AggregateExpr):
             envs = self._iterate_domain_spec(expr.domain, env)
             if expr.func == "sum":
-                acc: SymExpr = sym_const(0.0)
-                for e in envs:
-                    acc = sym_add(acc, self._eval_symbolic(expr.body, e, get_var))
-                return acc
+                return sym_sum(sym_const(0.0), [("+", self._eval_symbolic(expr.body, e, get_var)) for e in envs])
             if expr.func == "prod":
                 acc = sym_const(1.0)
                 for e in envs:
@@ -2153,11 +2188,16 @@ class GAMSRuntime:
             if fn in ("min", "max"):
                 sym_args = [self._eval_symbolic(a, env, get_var) for a in expr.args]
                 return sym_minmax(fn, sym_args)
-            if fn in ("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos", "arctan"):
+            if fn in ("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "sigmoid"):
                 if len(expr.args) != 1:
                     raise EvaluationError(f"{fn}() expects 1 argument", expr.line)
                 a = self._eval_symbolic(expr.args[0], env, get_var)
                 return sym_unary_func(fn, a)
+            if fn in SMOOTH_MIN_FUNCS:
+                if len(expr.args) not in (2, 3):
+                    raise EvaluationError(f"{fn}() expects 2 or 3 arguments", expr.line)
+                sym_args = [self._eval_symbolic(a, env, get_var) for a in expr.args]
+                return sym_smooth_min(fn, sym_args[0], sym_args[1], sym_args[2] if len(sym_args) > 2 else 0.0)
             # Numeric-only functions (floor, ceil, round, mod, sign):
             # guarded by _in_equation_generation so any bare decision variable raises EvaluationError!
             return sym_const(self._eval_numeric_func(expr, env))

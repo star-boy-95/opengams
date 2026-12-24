@@ -52,6 +52,7 @@ SUPPORTED_PROBLEM_TYPES = {
     ProblemType.NLP,
     ProblemType.QCP,
     ProblemType.DNLP,
+    ProblemType.CNS,
 }
 
 
@@ -82,6 +83,7 @@ class ModelStatus(int, Enum):
     INTEGER_INFEASIBLE = 10
     ERROR_UNKNOWN = 13
     NO_SOLUTION = 14
+    SOLVED = 16  # CNS only: feasible square system (GAMS "Solved")
 
 
 @dataclass
@@ -159,7 +161,10 @@ class EquationIR:
 
 @dataclass
 class OptimizationProblem:
-    """Complete solver-independent instantiated optimization problem."""
+    """Complete solver-independent instantiated optimization problem.
+
+    CNS problems have no objective: objective_var is "" and objective_col is -1.
+    """
 
     model_name: str
     problem_type: ProblemType
@@ -221,10 +226,11 @@ class SolveResult:
 
     @property
     def is_optimal(self) -> bool:
-        """True only when proven globally or locally optimal (excludes gap-stopped/interrupted incumbents)."""
+        """True only when proven globally/locally optimal, or solved for CNS (excludes interrupted incumbents)."""
         return self.model_status in (
             ModelStatus.OPTIMAL,
             ModelStatus.LOCALLY_OPTIMAL,
+            ModelStatus.SOLVED,
         )
 
     @property
@@ -234,6 +240,7 @@ class SolveResult:
             ModelStatus.OPTIMAL,
             ModelStatus.LOCALLY_OPTIMAL,
             ModelStatus.INTEGER_SOLUTION,
+            ModelStatus.SOLVED,
         ) and bool(self.primal)
 
 
@@ -248,10 +255,22 @@ def validate_problem(problem: OptimizationProblem) -> None:
     if ptype not in SUPPORTED_PROBLEM_TYPES:
         raise ModelError(
             f"Model type {ptype.value.upper()} is not supported by OpenGAMS "
-            f"(supported: LP, MIP, RMIP, NLP, QCP, DNLP)."
+            f"(supported: LP, MIP, RMIP, NLP, QCP, DNLP, CNS)."
         )
 
-    if problem.num_vars == 0 or not (0 <= problem.objective_col < problem.num_vars):
+    if ptype == ProblemType.CNS:
+        if problem.objective_col != -1:
+            raise ModelError(f"CNS model {problem.model_name!r} cannot have an objective variable")
+        # Inequality rows only restrict the domain (GAMS converts them to equations with a slack each),
+        # so squareness compares equality rows with variables that are free to move.
+        n_eq = sum(1 for eq in problem.equations if eq.sense == EqSense.EQ)
+        n_free = sum(1 for v in problem.variables if v.lower != v.upper)
+        if n_eq != n_free or n_eq == 0:
+            raise ModelError(
+                f"CNS model {problem.model_name!r} is not square: {n_eq} equality equation(s) "
+                f"but {n_free} unfixed variable(s)"
+            )
+    elif problem.num_vars == 0 or not (0 <= problem.objective_col < problem.num_vars):
         raise ModelError(f"Invalid objective column {problem.objective_col} for model {problem.model_name!r}")
 
     # Check linearity for LP / MIP / RMIP
@@ -265,13 +284,13 @@ def validate_problem(problem: OptimizationProblem) -> None:
             )
 
     # Reject discrete variables in continuous problem classes (require MIP or explicit RMIP)
-    if ptype in (ProblemType.LP, ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP):
+    if ptype in (ProblemType.LP, ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS):
         if problem.has_discrete_vars:
             disc_names = [
                 v.full_name for v in problem.variables
                 if v.var_type in (VarType.BINARY, VarType.INTEGER)
             ]
-            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP (MINLP is unsupported)"
+            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP/CNS (MINLP is unsupported)"
             raise ModelError(
                 f"Model {problem.model_name!r} solved as {ptype.value.upper()} contains discrete variable(s): "
                 + ", ".join(disc_names[:5])

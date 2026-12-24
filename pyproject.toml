@@ -24,6 +24,20 @@ solvers = [
     "scipy>=1.11",
     "highspy>=1.7",
 ]
+ipopt = [
+    "cyipopt>=1.4",
+    "numpy>=1.24",
+]
+excel = [
+    "openpyxl>=3.1",
+]
+manage = [
+    "scipy>=1.11",
+    "highspy>=1.7",
+    "cyipopt>=1.4",
+    "numpy>=1.24",
+    "openpyxl>=3.1",
+]
 
 [project.scripts]
 opengams = "opengams.cli:main"

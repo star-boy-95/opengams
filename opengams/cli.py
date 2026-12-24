@@ -177,8 +177,9 @@ def _cmd_check(args: argparse.Namespace) -> int:
     print(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
     for sr in ctx.solves:
         p = sr.problem
+        goal = f" {p.sense.value} {p.objective_var}" if p.objective_var else ""
         print(
-            f"  Model {p.model_name!r} ({p.problem_type.value.upper()} {p.sense.value} {p.objective_var}): "
+            f"  Model {p.model_name!r} ({p.problem_type.value.upper()}{goal}): "
             f"{p.num_vars} vars ({p.num_discrete_vars} discrete), {p.num_eqs} eqs, {p.num_nonzeros} nonzeros"
         )
     return 0

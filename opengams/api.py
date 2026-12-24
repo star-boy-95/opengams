@@ -28,6 +28,7 @@ from opengams.lang.ad import (
     NLBinOp,
     NLConst,
     NLNode,
+    NLSmoothMin,
     NLUnaryOp,
     NLVar,
     SymExpr,
@@ -271,6 +272,8 @@ def _remap_nl_node(root: NLNode, col_map: dict[int, int]) -> NLNode:
             cloned[nid] = NLVar(col_map[node.col])
         elif isinstance(node, NLUnaryOp):
             cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
+        elif isinstance(node, NLSmoothMin):
+            cloned[nid] = NLSmoothMin(node.op, cloned[id(node.left)], cloned[id(node.right)], node.mu)
         elif isinstance(node, NLBinOp):
             cloned[nid] = NLBinOp(node.op, cloned[id(node.left)], cloned[id(node.right)])
         else:
@@ -637,9 +640,12 @@ class Model:
         container.models[self.name] = self
 
     def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
-        if self.objective is None:
+        is_cns = self.problem_type == ProblemType.CNS
+        if self.objective is None and not is_cns:
             raise ModelError(f"Model {self.name!r} has no objective variable set")
-        obj_col = self.container._alloc_var_col(self.objective, ())
+        if self.objective is not None and is_cns:
+            raise ModelError(f"CNS model {self.name!r} cannot have an objective variable")
+        obj_col = -1 if self.objective is None else self.container._alloc_var_col(self.objective, ())
 
         eq_objs = (
             list(self.container.equations.values())
@@ -649,7 +655,7 @@ class Model:
 
         # Evaluate equation expressions and collect the exact set of referenced variable columns
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
-        referenced_cols: set[int] = {obj_col}
+        referenced_cols: set[int] = set() if is_cns else {obj_col}
         for eq in eq_objs:
             for key, spec in eq.instances.items():
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
@@ -664,7 +670,7 @@ class Model:
         # Build dense 0..k-1 remapping strictly scoped to variables referenced by this model
         sorted_old_cols = sorted(referenced_cols)
         col_map = {old_col: new_col for new_col, old_col in enumerate(sorted_old_cols)}
-        new_obj_col = col_map[obj_col]
+        new_obj_col = -1 if is_cns else col_map[obj_col]
 
         model_vars: list[VariableIR] = []
         col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
@@ -743,7 +749,7 @@ class Model:
             model_name=self.name,
             problem_type=self.problem_type,
             sense=self.sense,
-            objective_var=self.objective.name,
+            objective_var="" if self.objective is None else self.objective.name,
             objective_col=new_obj_col,
             variables=model_vars,
             equations=eq_irs,
@@ -871,8 +877,6 @@ class Model:
                 lines.append(f"{eq.lp_name}..  {eq.expr_text} ;")
 
         lines.append(f"\nModel {self.name} / all / ;")
-        lines.append(
-            f"Solve {self.name} using {self.problem_type.value.upper()} "
-            f"{self.sense.value} {prob.variables[prob.objective_col].lp_name} ;"
-        )
+        goal = f" {self.sense.value} {prob.variables[prob.objective_col].lp_name}" if self.objective is not None else ""
+        lines.append(f"Solve {self.name} using {self.problem_type.value.upper()}{goal} ;")
         return "\n".join(lines) + "\n"
