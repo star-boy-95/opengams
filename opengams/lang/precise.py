@@ -450,7 +450,8 @@ class _Rules:
             if share:  # it counts as far as terms of the other sign can cancel the term
                 above, below = (sum(size[side] for j, size in enumerate(sizes) if j != i) for side in (0, 1))
                 rounded += _times(share, max(min(sizes[i][0], below), min(sizes[i][1], above)))
-        return lost, rounded, 0.0
+        # The rest of a term is no larger than the sum itself, which another sum may cancel in turn
+        return lost, rounded, max(shares, default=0.0)
 
     def summed(self, a: _Part, b: _Part, reuse: bool = False) -> _Part:
         factors = a.factors if reuse else dict(a.factors)

@@ -995,7 +995,12 @@ class CertificationTests(Case):
                 self.refused(f"Positive Variables x, y, w; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= {row}; "
                              f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
         # Nor may other terms, bounds or equations hide it
-        for bounds, row, more in (("", f"sqr(x) =g= 2 - ({base}) + sqr(z)", ""), ("z.up = 1;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
+        inner = "((1 + 1e-16)*sqr(y) - 1)", "(sqr(y) - 1)"
+        for bounds, row, more in (("z.lo = 1; z.up = 2;", "sqr(x) =g= 2 - ({}/z - {}/z)".format(*inner), ""),
+                                  ("z.lo = 1; z.up = 2;", "sqr(x) =g= 2 - ({}*z - {}*z)".format(*inner), ""),
+                                  ("z.lo = 1; z.up = 2;", "sqr(x) =g= 2 - (abs{}/z - abs{}/z)".format(*inner), ""),
+                                  ("z.lo = 1; z.up = 2; y.up = 1e9;", "sqr(x) =g= 2 - (abs{} - abs{})*z".format(*inner), ""),
+                                  ("", f"sqr(x) =g= 2 - ({base}) + sqr(z)", ""), ("z.up = 1;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
                                   ("z.up = 1; y.up = 1e9;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
                                   ("", f"sqr(x) =g= 2 - (z - {other})", "Equation f; f.. z =e= (1 + 1e-16)*sqr(y);")):
             for upper, kind in itertools.product((4,) if more else (1, 4), ("nlp", "qcp")):  # the solver is slow on the other
@@ -1028,6 +1033,36 @@ class CertificationTests(Case):
         self.accepted("Scalar t / 0.15 /; Positive Variables x, y, p, q; x.lo = 0.1; x.up = 9; y.fx = 1; p.fx = 1; q.lo = 0.1; q.l = 1; "
                       "Equation e; e.. x*(1 + t) + p*q*(1 + t) =e= y*p*0.7*1.1 + 1.53 + q*(1 + t); "
                       "Model m /all/; Solve m using nlp min x;", 2.0, (None,), 5)
+
+    def test_rounding_is_inherited_by_every_operation(self):
+        """The same random expression with 1 + 1e-16, which floats round, minus that with 1: no error may get lost on the way."""
+        rng = random.Random(11)
+        x, y = NLVar(0), NLVar(1)
+        cleared = refused = 0
+        for _ in range(1500):
+            steps = []
+            for _ in range(rng.randint(1, 5)):
+                other, c = rng.choice((x, y, NLUnaryOp("sqr", y), NLUnaryOp("sqrt", x))), NLConst(rng.choice((1.0, 3.0, 0.7)))
+                f, n = rng.choice(("abs", "sqrt", "log", "sqr", "exp", "entropy", "arctan")), NLConst(rng.choice((-1.0, 0.5, 2.0, 3.0)))
+                steps.append(rng.choice((
+                    lambda t, c=c: NLBinOp("-", t, c), lambda t, o=other: NLBinOp("-", t, o), lambda t, o=other: NLBinOp("+", o, t),
+                    lambda t, o=other: NLBinOp("*", t, o), lambda t, o=other: NLBinOp("/", t, o), lambda t, o=other: NLBinOp("/", o, t),
+                    lambda t, f=f: NLUnaryOp(f, t), lambda t, n=n: NLBinOp("**", t, n), lambda t, o=other: NLBinOp("max", t, o),
+                    lambda t, o=other: NLBinOp("min", o, t), lambda t, c=c: NLBinOp("**", c, t))))
+            start = rng.choice((x, y, NLUnaryOp("sqr", y), NLUnaryOp("exp", x)))
+            trees = [NLBinOp("*", one, start) for one in (NLBinOp("+", NLConst(1.0), NLConst(1e-16)), NLConst(1.0))]
+            for step in steps:
+                trees = [step(tree) for tree in trees]
+            node = NLBinOp("-", *trees)
+            boxes = [(low, low * rng.choice((3.0, 1e3, 1e9, math.inf))) for low in (10.0 ** rng.uniform(-3, 2) for _ in range(2))]
+            if loses_constants(node, boxes.__getitem__, 1e-9, 1e-6):
+                refused += 1
+                continue
+            cleared += 1
+            for _ in range(4):
+                exact = precise_value(node, [rng.choice((low, rng.uniform(low, min(high, 1e12)), min(high, 1e12))) for low, high in boxes])
+                self.assertLess(abs(exact or 0.0), 2.2e-6, (node.to_gams_str(["x", "y"]), boxes))
+        self.assertGreater(min(cleared, refused), 200)
 
     def test_the_error_of_every_operation_is_bounded(self):
         rng = random.Random(3)
