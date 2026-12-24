@@ -109,10 +109,10 @@ display $ card(gap) "Largest imbalance of the balanced SAM", gap;
 
 Parameter dis(s,ss), spl(i,s,j,ss);
 spl(i,s,j,ss)$(is(i,s) and is(j,ss)) = eps + 1$(not own(i,s,j,ss)) + own(i,s,j,ss);
-spl(i,s,j,ss)$spl(i,s,j,ss) = spl(i,s,j,ss) / sum((is(i,s2),is(j,s3)), spl(i,s2,j,s3));
-dis(s,ss) = sum((is(i,s),is(j,ss)), ce(i,j) * spl(i,s,j,ss));
+spl(i,s,j,ss)$spl(i,s,j,ss) = spl(i,s,j,ss) / sum((s2,s3)$(is(i,s2) and is(j,s3)), spl(i,s2,j,s3));
+dis(s,ss) = sum((i,j)$(is(i,s) and is(j,ss)), ce(i,j) * spl(i,s,j,ss));
 Variable v(s,ss); Equations agg(i,j), bal(s), near;
-agg(i,j)..  ce(i,j) =e= sum((is(i,s),is(j,ss)), v(s,ss));
+agg(i,j)..  ce(i,j) =e= sum((s,ss)$(is(i,s) and is(j,ss)), v(s,ss));
 bal(s)..    sum(ss, v(s,ss)) =e= sum(ss, v(ss,s));
 near..      hpd * (sum((s,ss)$(v.range(s,ss) ne 0), 1) + 1e-10)
             =e= sum((s,ss)$(v.range(s,ss) ne 0), sqr((v(s,ss) - dis(s,ss)) / (dis(s,ss) + 1e-6)));
@@ -147,14 +147,20 @@ Parameter own(i,s,i,s) / agr.agr1.food.food 0.7, agr.agr2.food.food 0.3, va.lab.
 class SamEstimation(WorkDir):
     def check(self, source):
         # without IPOPT, the built-in solver stops at a feasible point
-        solver, statuses = (None, (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL)) if HAS_IPOPT else (
+        solver, statuses = ("ipopt", (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL)) if HAS_IPOPT else (
             "auglag", (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL))
         ctx = self.gams(source, forced_solver=solver)
-        self.assertEqual([s.model_name for s in ctx.solves], ["balance", "split"])
+        self.assertEqual([(s.model_name, s.problem.num_eqs, s.problem.num_vars) for s in ctx.solves],
+                         [("balance", 32, 35), ("split", 20, 20)])  # as GAMS generates them
         for solve in ctx.solves:
             self.assertIn(solve.result.model_status, statuses, solve.result.message)
             self.assertEqual(row_violations(solve.problem, solve.result.primal, 1e-5), [])
         ce, fin = self.values(ctx, "ce"), self.values(ctx, "fin")
+        if HAS_IPOPT:  # the solution of GAMS 55.2 with IPOPT
+            for solve, objective in zip(ctx.solves, (0.00460926, 0.00218104)):
+                self.assertAlmostEqual(solve.result.objective_value, objective, places=7)
+            for key, cell in ((("agr1", "food"), 40.16253382), (("lab", "agr2"), 3.95357204), (("good", "ind"), 30.46567564)):
+                self.assertAlmostEqual(fin[key], cell, places=3)
         parts = {"agr": ("agr1", "agr2"), "va": ("lab", "cap")}
         for (row, col), value in ce.items():
             total = sum(fin.get((r, c), 0.0) for r in parts.get(row, (row,)) for c in parts.get(col, (col,)))
@@ -626,6 +632,7 @@ x.l(i) = 7; x.up(i) = 20; x.m(i) = 8; e.l(i) = 9; p(i) = 10; q = 1; new.l(i) = 6
         for source in ("execute_load p;", "execute_loadpoint;", "execute_unload;"):
             with self.subTest(source=source), self.assertRaisesRegex(EvaluationError, "needs put_utility"):
                 self.gams("Parameter p;\n" + source)
+        self.gams("Parameter p; put_utility 'gdxin' / 'x.gdx'; execute_load p;", check_only=True)
         ctx = self.gams("Scalar s / 4 /, t; put_utility 'gdxout' / 'o.gdx'; execute_unload s; execute_load 'o.gdx' t=s;")
         self.assertEqual(self.values(ctx, "t"), {(): 4.0})
 

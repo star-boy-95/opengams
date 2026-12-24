@@ -1296,8 +1296,8 @@ class GAMSRuntime:
                 f"execute_{stmt.action} is disabled in restricted/Studio mode",
                 stmt.line,
             )
-        if self.check_only and stmt.action == "unload":
-            return
+        if self.check_only and (stmt.action == "unload" or not stmt.filename):
+            return  # put_utility, which names the file, is not carried out either
         with self._errors(stmt.line):
             filename = stmt.filename or self._gdx.get("gdxout" if stmt.action == "unload" else "gdxin", "")
             if not filename:
