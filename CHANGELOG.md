@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
 - An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.
 - `RecursionError` on equations, assignments and conditions with thousands of terms; long linear sums now build in linear time.
 

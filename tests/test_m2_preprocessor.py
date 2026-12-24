@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import itertools
 import os
 import shutil
 import subprocess
@@ -1451,6 +1452,79 @@ class AuditRegressions(TreeCase):
             self.assertEqual({origin.line for origin, _ in pre.assumptions}, {5, 6, 7, 8})
             self.assertEqual(code(src.replace("mode%>1", "mode%==2"), base_dir=self.tree(), allow_exec=True,
                                   env={"mode": "2"}), ["y=1;", "z=1;"])
+
+
+class CompileTimeMatchesRuntime(TreeCase):
+    """$eval and $ife must see the same data as the running model after redeclarations."""
+
+    SWITCHES = ("", "$onmulti\n", "$onmultir\n", "$offmulti\n")
+
+    def values(self, body, expression):
+        """The expression's value at compile time and at run time."""
+        params = run_gams(f"{body}\n$eval n {expression}\nScalar c, r;\nc = %n%;\nr = {expression};\n").params
+        return params["c"].get(()), params["r"].get(())
+
+    def test_onmultir_replaces_set_members(self):
+        src = (
+            "Set i /a/;\n$onmultir\nSet i /b/;\n$eval n card(i)\nScalar c /%n%/, actual, taken;\nactual = card(i);\n"
+            "$ife card(i)=1 taken = 1;\n$ife card(i)=2 taken = 2;\n"
+        )
+        params = run_gams(src).params
+        self.assertEqual([params[name].get(()) for name in ("c", "actual", "taken")], [1.0, 1.0, 1.0])
+
+    def test_switch_sequences(self):
+        for body, expected in (
+            ("Set i /a/;\n$onmulti\nSet i /b/;", 2),
+            ("Set i /a,b/;\n$onmulti\nSet i /b,c/;", 3),
+            ("Set i /a/;\n$onmultir\nSet i /b,c/;\n$offmulti\n$onmulti\nSet i /d/;", 3),
+            ("Set i /a/;\n$onmulti\nSet i /b,c/;\n$onmultir\nSet i /d/;", 1),
+            ("Set i /a/;\n$onmultir\nSet i /b,c/;\nSet i /d/;", 1),
+            ("Set i /a/;\n$onmultir\n$offmultir\n$onmulti\nSet i /b/;", 2),
+            ("Set i /a,b/;\n$onmultir\nSet i;", 2),
+            ("Set i /a,b/;\n$onmultir\nSet i / /;", 0),
+            ("Set i /a,b/, j /x/;\n$onmultir\nSet i /c/;\nAlias (i, k);", 1),
+        ):
+            with self.subTest(body=body):
+                self.assertEqual(self.values(body, "card(i)"), (expected, expected))
+
+    def test_scalars_and_parameters(self):
+        for kind in ("Scalar", "Parameter"):
+            for switch in self.SWITCHES:
+                for second, expected in ((f"{kind} a /2/;", 2.0), (f"{kind} a;", 1.0)):
+                    body = f"{kind} a /1/;\n{switch}{second}"
+                    with self.subTest(body=body):
+                        self.assertEqual(self.values(body, "a"), (expected, expected))
+
+    def test_every_redeclaration_sequence_agrees(self):
+        for expression, declarations in (
+            ("card(i)", ("Set i /a,b/;", "Set i /b,c,d/;", "Set i;", "Set i / /;")),
+            ("a", ("Scalar a /1/;", "Scalar a /2/;", "Scalar a;")),
+        ):
+            steps = [switch + declaration + "\n" for switch in self.SWITCHES for declaration in declarations]
+            for first, second in itertools.product(steps, repeat=2):
+                body = declarations[0] + "\n" + first + second
+                compiled, actual = self.values(body, expression)
+                self.assertEqual(compiled, actual, body)
+
+    def test_switch_inside_include_is_undone(self):
+        for option, expected in (("", 2), ("$onglobal\n", 1)):
+            with self.subTest(option=option):
+                base = self.tree({"inc.gms": "$onmultir\n"})
+                pre = pp(f"{option}Set i /a/;\n$include inc\nSet i /b/;\n$eval n card(i)\n$log %n%", base_dir=base)
+                self.assertEqual(pre.log, [str(expected)])
+
+    def test_replaced_labels_remain_unique_elements(self):
+        self.assertEqual(code("Set i /a/;\n$onmultir\nSet i /b/;\n$if uelexist a x=1;")[-1], "x=1;")
+
+    def test_data_replacing_a_load_is_known(self):
+        head = "$gdxin f.gdx\nSet i;\n$load i\n"
+        self.assertEqual(log(head + "$onmultir\nSet i /a,b/;\n$eval n card(i)\n$log %n%"), ["2"])
+        added = pp(head + "$onmulti\nSet i /a,b/;\n$ife card(i)=2 x=1;")
+        self.assertEqual(len(added.assumptions), 1)
+
+    def test_domain_supplied_by_a_later_declaration(self):
+        ctx = run_gams("Set i /a/;\nParameter p;\nParameter p(i);\np(i) = 3;\n")
+        self.assertEqual(ctx.params["p"].values, {("a",): 3.0})
 
 
 MANAGE_WB = os.environ.get("OPENGAMS_MANAGE_WB_DIR")

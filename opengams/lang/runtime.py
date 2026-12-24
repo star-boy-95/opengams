@@ -748,12 +748,17 @@ class GAMSRuntime:
         return parts
 
     def _redeclared(self, item: Any, has_data: bool) -> Optional[ParamSymbol]:
-        """The existing parameter that a declaration under $onMulti[R] adds its data to, if any."""
+        """The existing parameter that this declaration adds to, or None if it starts afresh.
+
+        A declaration without data never changes the values; one with data adds under $onMulti.
+        """
         existing = self.ctx.params.get(item.name)
         multi = self._mode("multi", item.line)
-        if existing is None or not multi:
+        if existing is None or (has_data and not multi):
             return None
         domain = getattr(item, "domain", [])
+        if domain and not existing.domain and not existing.values:
+            return None  # "Parameter p; Parameter p(i);" supplies the domain later
         if domain and len(domain) != len(existing.domain):
             raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
         initial = self.ctx.initial_params.get(item.name)

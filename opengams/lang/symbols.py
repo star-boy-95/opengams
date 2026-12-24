@@ -8,7 +8,7 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Iterable, Optional
 
 _TOKEN = re.compile(
     r"""'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
@@ -38,7 +38,13 @@ class SymbolScanner:
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
+        self.replace = False  # $onMultiR is active for the line being fed
+        # Data statements that make up the current value. Replaced ones move to _old_data,
+        # because GAMS keeps their labels as unique elements.
         self.data: dict[str, list[str]] = {}
+        self._old_data: list[tuple[str, str]] = []
+        self._opaque: set[str] = set()  # current value includes a $load
+        self._name_replaces = False
         self._alias: dict[str, str] = {}
         self._state = "start"
         self._kind = ""
@@ -69,20 +75,24 @@ class SymbolScanner:
         name = self.resolve(name)
         self.defined.add(name)
         self.loaded.add(name)
+        self._opaque.add(name)
 
     def card(self, name: str) -> Optional[int]:
         """Number of compile-time elements of a set, or None when it cannot be known here."""
         name = self.resolve(name)
-        labels = self._labels(name) if self.kinds.get(name) == "set" else None
+        if self.kinds.get(name) != "set" or name in self._opaque:
+            return None
+        labels = self._labels(self.data.get(name, ()))
         return None if labels is None else len(labels)
 
     def has_label(self, label: str) -> Optional[bool]:
         """Whether a data statement introduced ``label``; None when that cannot be told here."""
         unsure = bool(self.loaded) or self._has_table or label.lower() in self.quoted
-        for name in self.data:
+        current = [(name, raw) for name, segments in self.data.items() for raw in segments]
+        for name, raw in current + self._old_data:
             if self.kinds.get(name) not in ("set", "par"):
                 continue
-            labels = self._labels(name)
+            labels = self._labels([raw])
             if labels is None:
                 unsure = True
             elif any(label.lower() in key for key in labels):
@@ -90,21 +100,22 @@ class SymbolScanner:
         return None if unsure else False
 
     def scalar(self, name: str) -> Optional[float]:
-        if self.kinds.get(name) != "par" or name in self.loaded or len(self.data.get(name, ())) != 1:
+        """Value from the last data statement: merging and replacing agree for a scalar."""
+        segments = [raw for raw in self.data.get(name, ()) if raw.strip()]
+        if self.kinds.get(name) != "par" or name in self._opaque or not segments:
             return None
         try:
-            return float(self.data[name][0])
+            return float(segments[-1])
         except ValueError:
             return None
 
-    def _labels(self, name: str) -> Optional[set[tuple[str, ...]]]:
-        if name in self.loaded:
-            return None
+    @staticmethod
+    def _labels(segments: Iterable[str]) -> Optional[set[tuple[str, ...]]]:
         from opengams.errors import ParseError
         from opengams.lang.parser import _parse_set_data
 
         labels: set[tuple[str, ...]] = set()
-        for raw in self.data.get(name, ()):
+        for raw in segments:
             if re.search(r"\bset\s*\.|[#%]", raw, re.IGNORECASE):  # references or unresolved %variables%
                 return None
             try:
@@ -160,6 +171,7 @@ class SymbolScanner:
             self._begin(low)
         elif _IDENT.match(token):
             self._name = low
+            self._name_replaces = self.replace  # the runtime also reads the switch at the name
             self.kinds.setdefault(low, self._kind)
             self._depth = 0
             self._state = "text"
@@ -200,6 +212,9 @@ class SymbolScanner:
             return
         if self._name:
             self.defined.add(self._name)
+            if self._name_replaces:
+                self._old_data += [(self._name, raw) for raw in self.data.pop(self._name, ())]
+                self._opaque.discard(self._name)
             self.data.setdefault(self._name, []).append(self._raw)
         self._state = "name"
 
