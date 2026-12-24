@@ -7,17 +7,17 @@ import itertools
 import logging
 import math
 import os
-from contextlib import contextmanager
-from dataclasses import dataclass, field
+import time
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.exchange import (
     LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import GdxSymbol, Key, domain_dimension
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
-    INF,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -28,39 +28,23 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    row_violations,
     validate_problem,
 )
 from opengams.lang import ast_nodes as ast
-from opengams.lang.ad import (
-    AffineExpr,
-    NLNode,
-    NLVar,
-    SMOOTH_MIN_FUNCS,
-    SymExpr,
-    format_affine_equation,
-    sigmoid,
-    smooth_min,
-    sym_const,
-    sym_div,
-    sym_minmax,
-    sym_mul,
-    sym_neg,
-    sym_pow,
-    sym_smooth_min,
-    sym_sub,
-    sym_sum,
-    sym_unary_func,
-    sym_var,
+from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
+from opengams.lang.arith import INF, SystemState, acronym_number
+from opengams.lang.evaluator import (
+    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Scope, Unit, conjuncts, unwind_left
 )
-from opengams.lang.parser import _split_label_tuple, parse_gams
+from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
+from opengams.lang.put import PutFiles
+from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol
 
 logger = logging.getLogger(__name__)
-
-# Type alias: active index env maps index name -> (canonical_set_name, element_tuple)
-IndexEnv = dict[str, tuple[str, tuple[str, ...]]]
 
 MODEL_OPTION_ATTRS = {
     "optcr",
@@ -79,6 +63,18 @@ MODEL_OPTION_ATTRS = {
     "tolopt",
     # Domain errors are always recovered by step reduction, so this limit is accepted but never binding.
     "domlim",
+    # These only affect reports and memory of GAMS
+    "tolinfrep", "sysout", "workspace", "workfactor", "dictfile",
+    # Every solve runs to completion in this process, and results stay in memory
+    "solvelink",
+    "optfile",
+    "savepoint",
+}
+
+# Results of the last solve, which a program may overwrite (as MANAGE-WB does to steer its retries)
+MODEL_RESULT_ATTRS = {
+    "solvestat", "modelstat", "objval", "objest", "resusd", "resgen", "iterusd", "numvar", "numequ", "numnz",
+    "numinfes", "suminfes", "maxinfes", "nodusd", "numredef",
 }
 
 SUPPORTED_OPTIONS = {
@@ -95,6 +91,8 @@ SUPPORTED_OPTIONS = {
     "qcp",
     "dnlp",
     "cns",
+    "mcp",
+    "minlp",
     "limrow",
     "limcol",
     "solprint",
@@ -102,28 +100,18 @@ SUPPORTED_OPTIONS = {
     "threads",
     "clear",
     "kill",
+    "seed",
+    "strictsingleton",
+    "solvelink",
+    "savepoint",
+    "forlim",
+    "domlim",
+    "mcprholdfx",
+    "profile",
+    "profiletol",
 }
 
-
-def _unwind_left(expr: ast.BinaryOp, ops: frozenset[str]) -> tuple[ast.Expr, list[ast.BinaryOp]]:
-    """Split a left-leaning operator chain into its innermost left operand and the nodes to fold in order.
-
-    The parser builds `a + b - c ...` as a left-deep spine, so walking it iteratively keeps
-    recursion depth bounded by parenthesis nesting rather than by the number of terms.
-    """
-    spine: list[ast.BinaryOp] = []
-    node: ast.Expr = expr
-    while isinstance(node, ast.BinaryOp) and node.op in ops:
-        spine.append(node)
-        node = node.left
-    spine.reverse()
-    return node, spine
-
-
-LOGICAL_OPS = frozenset({"and", "or", "xor"})
-ADDITIVE_OPS = frozenset({"+", "-"})
-MULTIPLICATIVE_FOLD = {"*": sym_mul, "/": sym_div, "**": sym_pow}
-VALUE_OPS = frozenset({"+", "-", "*", "/", "**", "=", "<>", "<", "<=", ">", ">="})
+FIELD_OPTIONS = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 
 
 def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
@@ -153,121 +141,31 @@ def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class SetSymbol:
-    name: str
-    domain: list[str]
-    description: str = ""
-    elements: list[tuple[str, ...]] = field(default_factory=list)
-    element_set: set[tuple[str, ...]] = field(default_factory=set)
-    element_descs: dict[tuple[str, ...], str] = field(default_factory=dict)
-
-    def add(self, key: tuple[str, ...], desc: str = "") -> None:
-        if key not in self.element_set:
-            self.elements.append(key)
-            self.element_set.add(key)
-        if desc:
-            self.element_descs[key] = desc
-
-    def remove(self, key: tuple[str, ...]) -> None:
-        if key in self.element_set:
-            self.element_set.remove(key)
-            self.elements = [e for e in self.elements if e != key]
-
-    def members_1d(self) -> list[str]:
-        return [e[0] for e in self.elements]
-
-
-@dataclass
-class ParamSymbol:
-    name: str
-    domain: list[str]
-    description: str = ""
-    values: dict[tuple[str, ...], float] = field(default_factory=dict)
-    eps_keys: set[tuple[str, ...]] = field(default_factory=set)
-    is_scalar: bool = False
-    has_initial_data: bool = False
-
-    def get(self, key: tuple[str, ...]) -> float:
-        return self.values.get(key, 0.0)
-
-    def set(self, key: tuple[str, ...], val: float, is_eps: bool = False) -> None:
-        if is_eps:
-            self.values[key] = 0.0
-            self.eps_keys.add(key)
-        elif val == 0.0:
-            self.values.pop(key, None)
-            self.eps_keys.discard(key)
-        else:
-            self.values[key] = float(val)
-            self.eps_keys.discard(key)
-
-    def is_nonzero_or_eps(self, key: tuple[str, ...]) -> bool:
-        return (key in self.eps_keys) or not abs(self.values.get(key, 0.0)) <= 1e-12  # true for NA, too
-
-    def clone(self) -> ParamSymbol:
-        return ParamSymbol(
-            name=self.name,
-            domain=list(self.domain),
-            description=self.description,
-            values=dict(self.values),
-            eps_keys=set(self.eps_keys),
-            is_scalar=self.is_scalar,
-            has_initial_data=self.has_initial_data,
-        )
-
-
-@dataclass
-class VarSymbol:
-    name: str
-    domain: list[str]
-    var_type: VarType = VarType.FREE
-    description: str = ""
-    # Sparse attribute overrides keyed by index tuple
-    level: dict[tuple[str, ...], float] = field(default_factory=dict)
-    marginal: dict[tuple[str, ...], float] = field(default_factory=dict)
-    lower: dict[tuple[str, ...], float] = field(default_factory=dict)
-    upper: dict[tuple[str, ...], float] = field(default_factory=dict)
-    scale: dict[tuple[str, ...], float] = field(default_factory=dict)
-
-    def default_bounds(self) -> tuple[float, float]:
-        if self.var_type == VarType.POSITIVE:
-            return (0.0, INF)
-        if self.var_type == VarType.NEGATIVE:
-            return (-INF, 0.0)
-        if self.var_type == VarType.BINARY:
-            return (0.0, 1.0)
-        if self.var_type == VarType.INTEGER:
-            return (0.0, INF)
-        return (-INF, INF)
-
-    def effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
-        dlo, dup = self.default_bounds()
-        lo = self.lower.get(key, dlo)
-        up = self.upper.get(key, dup)
-        if self.var_type == VarType.BINARY:
-            lo = max(0.0, lo)
-            up = min(1.0, up)
-        return (lo, up)
-
-
-@dataclass
-class EqSymbol:
-    name: str
-    domain: list[str]
-    description: str = ""
-    definition: Optional[ast.EqDef] = None
-    level: dict[tuple[str, ...], float] = field(default_factory=dict)
-    marginal: dict[tuple[str, ...], float] = field(default_factory=dict)
-    lower: dict[tuple[str, ...], float] = field(default_factory=dict)
-    upper: dict[tuple[str, ...], float] = field(default_factory=dict)
-    scale: dict[tuple[str, ...], float] = field(default_factory=dict)
-    loaded_type: str = ""  # type letter from a data file, for an equation without definition
-
-    @property
-    def type_letter(self) -> str:
-        """e, l, g or n as in =e=, or another GDX equation type."""
-        return self.definition.sense[1].lower() if self.definition else self.loaded_type or "e"
+def _drop_unused(
+    variables: list[VariableIR], equations: list[EquationIR], objective: int
+) -> tuple[int, list[VariableIR]]:
+    """Leave out variables whose coefficients all vanished, as GAMS does; returns the objective column, too."""
+    used = {objective}
+    for eq in equations:
+        used.update(eq.linear_coeffs if eq.nl_node is None else eq.nl_node.referenced_vars())
+    kept = [v for v in variables if v.col in used]
+    if len(kept) == len(variables):
+        return objective, variables
+    place = {v.col: n for n, v in enumerate(kept)}
+    seen: set[int] = set()
+    for eq in equations:
+        eq.linear_coeffs = {place[col]: c for col, c in eq.linear_coeffs.items()}
+        todo = [eq.nl_node] if eq.nl_node is not None else []
+        while todo:
+            node = todo.pop()
+            if id(node) not in seen:
+                seen.add(id(node))
+                if isinstance(node, NLVar):
+                    node.col = place[node.col]
+                todo.extend(node.children())
+    for n, v in enumerate(kept):
+        v.col = n
+    return place.get(objective, -1), kept
 
 
 @dataclass
@@ -277,6 +175,7 @@ class ModelSymbol:
     equations: list[str] = field(default_factory=list)
     excluded_equations: list[str] = field(default_factory=list)
     options: dict[str, Any] = field(default_factory=dict)
+    results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
     last_problem: Optional[OptimizationProblem] = None
     last_result: Optional[SolveResult] = None
 
@@ -325,7 +224,15 @@ class ExecutionContext:
     display_formats: dict[str, Any] = field(default_factory=dict)
     displays: list[DisplayRecord] = field(default_factory=list)
     solves: list[SolveRecord] = field(default_factory=list)
-    log: list[str] = field(default_factory=list)  # output of execute and embedded code
+    log: list[str] = field(default_factory=list)  # output of put_utility, execute and embedded code
+    acronyms: list[str] = field(default_factory=list)
+
+    def members(self, name: str) -> list[Key]:
+        """Elements of a declared domain set, for output."""
+        found = self.resolve_set(name)
+        if found is None:
+            raise EvaluationError(f"The elements of domain {name!r} cannot be listed")
+        return found.elements
 
     def resolve_set(self, name: str) -> Optional[SetSymbol]:
         low = name.lower()
@@ -361,6 +268,19 @@ class ExecutionContext:
 # ---------------------------------------------------------------------------
 
 
+class LoopControl(Exception):
+    """break (``leave``) or continue."""
+
+    def __init__(self, leave: bool) -> None:
+        super().__init__()
+        self.leave = leave
+
+
+DECLARATIONS = (
+    ast.SetDecl, ast.AliasDecl, ast.ScalarDecl, ast.ParamDecl, ast.TableDecl, ast.VarDecl, ast.EqDecl, ast.EqDef,
+    ast.ModelDecl, ast.FileDecl, ast.AcronymDecl,
+)
+
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
 
@@ -386,10 +306,16 @@ class GAMSRuntime:
         self.gams_args = gams_args
         self.filename = filename
         self._modes: Optional[ModeLog] = None
-        self._in_equation_generation = False
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
-        self.errorlevel = 0
+        self.system = SystemState()
+        self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
+        self.ev = Evaluator(self)
+        self._all = SetSymbol("*", [])
+        self._ranks: dict[str, int] = {}
+        self._same = SetSymbol("sameas", ["*", "*"])
+        self._notices: set[str] = set()
+        self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._loads: dict[str, list[CompileLoad]] = {}
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
@@ -414,17 +340,29 @@ class GAMSRuntime:
         self._source_labels = program.labels
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
-        for stmt in program.statements:
-            try:
-                self._exec_stmt(stmt, env={})
-            except (EvaluationError, NotSupportedError) as exc:
-                if program.source_map is None:
-                    raise
-                raise exc.locate(program.source_map.origin(exc.line or stmt.line))
+        try:
+            for stmt in program.statements:
+                self._exec_top(stmt, program)
+        except Exception:
+            with suppress(OpenGAMSError):  # what was put so far may explain the error
+                self.put.close_all()
+            raise
+        with self._errors(0):
+            self.put.close_all()
         self.ctx.unknown_param_overrides = sorted(
             k for k in self.param_overrides if k not in self.ctx.applied_overrides
         )
         return self.ctx
+
+    def _exec_top(self, stmt: ast.Statement, program: ast.Program) -> None:
+        try:
+            self._exec_stmt(stmt, env={})
+        except (EvaluationError, NotSupportedError) as exc:
+            if program.source_map is None:
+                raise
+            raise exc.locate(program.source_map.origin(exc.line or stmt.line))
+        except LoopControl as exc:
+            raise EvaluationError("break or continue outside a loop", stmt.line) from exc
 
     def _mode(self, name: str, line: int) -> Union[bool, str]:
         """State of the $on<name>/$off<name> switch at a preprocessed source line."""
@@ -440,6 +378,8 @@ class GAMSRuntime:
         env maps active index variable name (e.g. 'i' or alias 'ip' or multi-dim 'arc')
         -> (canonical_set_name, element_tuple).
         """
+        if isinstance(stmt, DECLARATIONS):
+            self.ev.epoch += 1
         if isinstance(stmt, ast.SetDecl):
             self._exec_set_decl(stmt)
         elif isinstance(stmt, ast.AliasDecl):
@@ -485,7 +425,11 @@ class GAMSRuntime:
             if stmt.cond is not None:
                 should_abort = self._eval_cond(stmt.cond, env)
             if should_abort:
-                raise EvaluationError(f"Aborted: {stmt.message or 'condition triggered'}", stmt.line)
+                self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
+                message = " ".join([stmt.message, *(i.value for i in stmt.items if isinstance(i, ast.StringLit))])
+                names = ", ".join(i.name for i in stmt.items if isinstance(i, ast.SymbolRef))
+                message = message.strip() or "condition triggered"
+                raise EvaluationError(f"Aborted: {message}" + (f" ({names})" if names else ""), stmt.line)
         elif isinstance(stmt, ast.GdxStmt):
             if stmt.cond is None or self._eval_cond(stmt.cond, env):
                 self._exec_gdx(stmt)
@@ -493,6 +437,20 @@ class GAMSRuntime:
             self._exec_execute(stmt)
         elif isinstance(stmt, ast.EmbeddedCodeStmt):
             self._exec_embedded(stmt)
+        elif isinstance(stmt, ast.PutStmt):
+            if not self.check_only and (stmt.cond is None or self._eval_cond(stmt.cond, env)):
+                with self._errors(stmt.line):
+                    self.put.execute(stmt, env)
+        elif isinstance(stmt, ast.FileDecl):
+            for file in stmt.items:
+                self.put.declare(file)
+        elif isinstance(stmt, ast.AcronymDecl):
+            self.ctx.acronyms += [name for name in stmt.names if name not in self.ctx.acronyms]
+        elif isinstance(stmt, ast.RepeatStmt):
+            self._exec_repeat(stmt, env)
+        elif isinstance(stmt, (ast.BreakStmt, ast.ContinueStmt)):
+            if stmt.cond is None or self._eval_cond(stmt.cond, env):
+                raise LoopControl(isinstance(stmt, ast.BreakStmt))
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
 
@@ -504,7 +462,7 @@ class GAMSRuntime:
         if isinstance(expr, ast.UnaryOp):
             return self._expr_uses_model_attr(expr.operand)
         if isinstance(expr, ast.BinaryOp):
-            first, spine = _unwind_left(expr, VALUE_OPS | LOGICAL_OPS)
+            first, spine = unwind_left(expr, VALUE_OPS | LOGICAL_OPS)
             return self._expr_uses_model_attr(first) or any(self._expr_uses_model_attr(n.right) for n in spine)
         if isinstance(expr, ast.DollarCond):
             return self._expr_uses_model_attr(expr.expr) or self._expr_uses_model_attr(expr.cond)
@@ -524,8 +482,23 @@ class GAMSRuntime:
                     f"while loop exceeded maximum iteration limit ({max_iters})",
                     stmt.line,
                 )
-            for s in stmt.body:
+            if not self._run_body(stmt.body, env):
+                break
+
+    def _run_body(self, body: list[ast.Statement], env: IndexEnv) -> bool:
+        """Run one iteration; false after ``break``."""
+        try:
+            for s in body:
                 self._exec_stmt(s, env)
+        except LoopControl as control:
+            return not control.leave
+        return True
+
+    def _exec_repeat(self, stmt: ast.RepeatStmt, env: IndexEnv) -> None:
+        for _ in range(100_000):
+            if not self._run_body(stmt.body, env) or self._eval_cond(stmt.cond, env):
+                return
+        raise EvaluationError("repeat loop exceeded maximum iteration limit (100000)", stmt.line)
 
     def _exec_for(self, stmt: ast.ForStmt, env: IndexEnv) -> None:
         vname = stmt.var_name
@@ -544,6 +517,7 @@ class GAMSRuntime:
         else:
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
+            self.ev.epoch += 1
         self.ctx.assigned.add(vname)
 
         start_val = self._eval_numeric(stmt.start, env)
@@ -566,8 +540,8 @@ class GAMSRuntime:
                     stmt.line,
                 )
             psym.set((), cur)
-            for s in stmt.body:
-                self._exec_stmt(s, env)
+            if not self._run_body(stmt.body, env):
+                break
             cur = (cur - step_val) if stmt.downto else (cur + step_val)
 
     def _exec_option(self, stmt: ast.OptionStmt) -> None:
@@ -597,14 +571,15 @@ class GAMSRuntime:
                 self._clear_symbol(val.lower(), key, stmt.line)
                 continue
 
-            if key in ("decimals", "iterlim", "nodlim", "limrow", "limcol", "threads"):
+            if key in ("decimals", "iterlim", "nodlim", "limrow", "limcol", "threads", "seed", "strictsingleton",
+                       "solvelink", "savepoint", "forlim", "domlim", "mcprholdfx", "profile"):
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     raise EvaluationError(f"Option {key!r} requires a finite integer value, got {val!r}", stmt.line)
                 ival = int(val)
                 if ival < 0:
                     raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
                 val = ival
-            elif key in ("optcr", "optca", "reslim"):
+            elif key in ("optcr", "optca", "reslim", "profiletol"):
                 if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
                     raise EvaluationError(f"Option {key!r} requires a finite numeric value, got {val!r}", stmt.line)
                 fval = float(val)
@@ -612,40 +587,33 @@ class GAMSRuntime:
                     raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
                 val = fval
 
+            if key == "profile" and val:
+                self.notice("option profile: execution profiles are not written")
+            if key == "seed":
+                self.system.seed(val)
             self.ctx.options[key] = val
 
     def _clear_symbol(self, sym_name: str, op: str, line: int) -> None:
+        sym_name, _, attr = sym_name.partition(".")
         self.ctx.assigned.add(self.ctx.resolve_set_name(sym_name))
-        if sym_name in self.ctx.params:
-            psym = self.ctx.params[sym_name]
-            psym.values.clear()
-            psym.eps_keys.clear()
+        symbol = self.ctx.params.get(sym_name) or self.ctx.resolve_set(sym_name)
+        if symbol is not None and not attr:
+            symbol.clear()
             return
-        if sym_name in self.ctx.sets or sym_name in self.ctx.aliases:
-            ssym = self.ctx.resolve_set(sym_name)
-            assert ssym is not None
-            ssym.elements.clear()
-            ssym.element_set.clear()
-            ssym.element_descs.clear()
-            return
-        if sym_name in self.ctx.vars:
-            vsym = self.ctx.vars[sym_name]
-            vsym.level.clear()
-            vsym.marginal.clear()
-            vsym.lower.clear()
-            vsym.upper.clear()
-            return
-        if sym_name in self.ctx.eqs:
-            esym = self.ctx.eqs[sym_name]
-            esym.level.clear()
-            esym.marginal.clear()
-            esym.lower.clear()
-            esym.upper.clear()
-            return
-        raise EvaluationError(f"Cannot {op} undeclared symbol {sym_name!r}", line)
+        levels = self.ctx.vars.get(sym_name) or self.ctx.eqs.get(sym_name)
+        if levels is None:
+            raise EvaluationError(f"Cannot {op} undeclared symbol {sym_name!r}", line)
+        if not attr:
+            levels.clear()
+        elif attr in FIELD_OPTIONS:
+            getattr(levels, FIELD_OPTIONS[attr]).clear()
+        else:
+            raise EvaluationError(f"Cannot {op} attribute '.{attr}' of {sym_name!r}", line)
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
+            if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
+                item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             sym = self.ctx.sets.get(item.name)
@@ -654,6 +622,7 @@ class GAMSRuntime:
                     name=item.name,
                     domain=item.domain,
                     description=item.description,
+                    singleton=item.singleton,
                 )
                 self.ctx.sets[item.name] = sym
             else:
@@ -665,16 +634,44 @@ class GAMSRuntime:
                     sym.description = item.description
             if item.has_data:
                 self._check_data_order(item.name, item.line)
+                records = [
+                    (key, entry.description)
+                    for entry in item.elements for key in self._expand_key(entry.key, item.line)
+                ]
                 if self._mode("multi", item.line) == "r":
-                    self._check_replaceable(sym, {entry.key for entry in item.elements}, item.line)
-                    sym.elements.clear()
-                    sym.element_set.clear()
-                    sym.element_descs.clear()
-                for entry in item.elements:
+                    self._check_replaceable(sym, {key for key, _ in records}, item.line)
+                    sym.clear()
+                for key, text in records:
                     if sym.domain:
-                        self._validate_key(item.name, sym.domain, entry.key, item.line)
-                    sym.add(entry.key, entry.description)
+                        self._validate_key(item.name, sym.domain, key, item.line)
+                    sym.add(key, text)
+                if sym.singleton and len(sym.elements) > 1:
+                    if self._mode("strictsingleton", item.line) is not False or not self._switched("strictsingleton"):
+                        raise EvaluationError(
+                            f"Singleton set {item.name!r} with more than one element (see $onStrictSingleton)",
+                            item.line)
+                    sym.discard(sym.elements[1:])
+                sym.arrange(self.rank, data=True)
             self._apply_loads(item.name)
+
+    def _switched(self, name: str) -> bool:
+        """Whether the program uses $on<name> or $off<name> at all."""
+        return self._modes is not None and any(event[1] == name for event in self._modes.events)
+
+    def _expand_key(self, key: Key, line: int) -> list[Key]:
+        """Replace references to sets in data (set.x or #x, marked by the parser) by their elements."""
+        if not any(part.startswith(SET_REFERENCE) for part in key):
+            return [key]
+        choices: list[list[Key]] = []
+        for part in key:
+            if not part.startswith(SET_REFERENCE):
+                choices.append([(part,)])
+                continue
+            found = self.ctx.resolve_set(part[len(SET_REFERENCE):])
+            if found is None:
+                raise EvaluationError(f"Unknown set {part[len(SET_REFERENCE):]!r} in data", line)
+            choices.append(found.elements)
+        return [tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*choices)]
 
     def _apply_loads(self, name: str) -> None:
         """Give a symbol what $load and compile-time code loaded, right after its declaration.
@@ -687,6 +684,8 @@ class GAMSRuntime:
 
         for load in self._loads.pop(name):
             store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
+        if name in self.ctx.sets:
+            self.ctx.sets[name].arrange(self.rank)
 
     def _check_data_order(self, name: str, line: int) -> None:
         """Data statements run in source order here, but before all other statements in GAMS."""
@@ -711,6 +710,13 @@ class GAMSRuntime:
     def _exec_alias_decl(self, stmt: ast.AliasDecl) -> None:
         if len(stmt.names) < 2:
             raise EvaluationError("Alias requires at least 2 set names", stmt.line)
+        if "*" in stmt.names:  # aliases of the universe
+            for nm in stmt.names:
+                if nm != "*":
+                    if self.ctx.resolve_set(nm) is not None:
+                        raise EvaluationError(f"Alias({nm}, *): {nm!r} is already a set", stmt.line)
+                    self.ctx.aliases[nm] = "*"
+            return
         roots: list[str] = []
         for nm in stmt.names:
             resolved = self.ctx.resolve_set_name(nm)
@@ -743,6 +749,7 @@ class GAMSRuntime:
                 description=item.description,
                 is_scalar=True,
                 has_initial_data=item.has_data,
+                always_scalar=True,
             )
             val = item.value if item.value is not None else 0.0
             is_eps = item.is_eps
@@ -855,9 +862,10 @@ class GAMSRuntime:
                 continue
             sym = existing or sym
             if item.has_data:
-                for k, v in item.data.items():
-                    self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
-                    sym.set(k, v, is_eps=(k in item.eps_keys))
+                for raw, v in item.data.items():
+                    for k in self._expand_key(raw, item.line):
+                        self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
+                        sym.set(k, v, is_eps=(raw in item.eps_keys))
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
             # Apply MIRO/CLI parameter overrides if provided
@@ -894,9 +902,10 @@ class GAMSRuntime:
             has_initial_data=True,
         )
         sym = self._redeclared(stmt, True) or sym
-        for k, v in stmt.data.items():
-            self._validate_key(stmt.name, stmt.domain, k, stmt.line)
-            sym.set(k, v, is_eps=(k in stmt.eps_keys))
+        for raw, v in stmt.data.items():
+            for k in self._expand_key(raw, stmt.line):
+                self._validate_key(stmt.name, stmt.domain, k, stmt.line)
+                sym.set(k, v, is_eps=(raw in stmt.eps_keys))
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name)
         if stmt.name in self.param_overrides:
@@ -921,7 +930,7 @@ class GAMSRuntime:
             existing = self.ctx.vars.get(item.name)
             if existing is not None:
                 # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
-                existing.var_type = vtype
+                existing.set_type(vtype)
                 if item.domain and not existing.domain:
                     existing.domain = item.domain
                 if item.description and not existing.description:
@@ -937,6 +946,7 @@ class GAMSRuntime:
                 self.ctx.vars[item.name] = vsym
 
             for key, attr, val in item.initial_attrs:
+                self.ev.infer_domain(vsym, len(key))
                 self._validate_key(
                     vsym.name,
                     vsym.domain,
@@ -985,22 +995,37 @@ class GAMSRuntime:
         eq = self.ctx.eqs.get(stmt.name)
         if eq is None:
             # Auto-declare if omitted (convenient extension)
-            if stmt.indices:
-                self._validate_domain_sets(stmt.indices, stmt.line)
-            eq = EqSymbol(name=stmt.name, domain=stmt.indices)
+            eq = EqSymbol(name=stmt.name, domain=[])
             self.ctx.eqs[stmt.name] = eq
-        else:
-            if stmt.indices:
-                self._validate_domain_sets(stmt.indices, stmt.line)
-            expected_dim = self._domain_expanded_dim(eq.domain, stmt.line)
-            actual_dim = self._domain_expanded_dim(stmt.indices, stmt.line)
-            if actual_dim != expected_dim:
-                raise EvaluationError(
-                    f"Equation {stmt.name!r} defined with index arity {actual_dim}, declared with {expected_dim}",
-                    stmt.line,
-                )
-            self._validate_eq_def_domains(stmt.name, eq.domain, stmt.indices, stmt.line)
+        if stmt.indices and not eq.domain:  # the definition supplies the domain
+            eq.domain = [
+                arg.expr.name if isinstance(arg.expr, ast.SymbolRef) and not arg.expr.indices else "*"
+                for arg in stmt.indices
+            ]
+            if any(isinstance(arg.expr, ast.SymbolRef) and arg.expr.indices for arg in stmt.indices):
+                scope = self._equation_scope(stmt)
+                eq.domain = ["*"] * len(self.ev.key(stmt.indices, scope, filters=True).parts)
+            self._validate_domain_sets(eq.domain, stmt.line)
+        self._check_equation_head(eq, stmt)
         eq.definition = stmt
+
+    def _equation_scope(self, stmt: ast.EqDef) -> Scope:
+        scope = Scope(Unit(), {}, {}, in_equation=True)
+        self.ev._control(stmt.indices, scope, stmt.line, strict=False)
+        return scope
+
+    def _check_equation_head(self, eq: EqSymbol, stmt: ast.EqDef) -> None:
+        """Validate number and domains of the indices in an equation definition."""
+        parts = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True).parts
+        expected = self._domain_expanded_dim(eq.domain, stmt.line)
+        if len(parts) != expected:
+            raise EvaluationError(
+                f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", stmt.line)
+        for pos, (part, declared) in enumerate(zip(parts, self._expand_domain_atomic(eq.domain, stmt.line))):
+            if part.index and part.set is not None and not self._is_set_compatible_with_domain(part.set.name, declared):
+                raise EvaluationError(
+                    f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
+                    f"{part.index!r} is not compatible with declared domain {declared!r}", stmt.line)
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
         items = stmt.items if stmt.items else [
@@ -1013,12 +1038,20 @@ class GAMSRuntime:
             )
         ]
         for item in items:
+            excluded = [en for name in item.excluded_equations for en in self._model_equations(name)]
+            equations = [en for name in item.equations for en in self._model_equations(name) if en not in excluded]
             self.ctx.models[item.name] = ModelSymbol(
-                name=item.name,
-                description=item.description,
-                equations=list(item.equations),
-                excluded_equations=list(item.excluded_equations),
+                name=item.name, description=item.description, equations=equations, excluded_equations=excluded
             )
+
+    def _model_equations(self, name: str) -> list[str]:
+        """The equations a name in a model list stands for: itself, or those of another model."""
+        model = self.ctx.models.get(name)
+        if model is None or name in self.ctx.eqs:
+            return [name]
+        if "all" in model.equations:
+            return [en for en in self.ctx.eqs if en not in model.excluded_equations]
+        return model.equations
 
     def _exec_gdx(self, stmt: ast.GdxStmt) -> None:
         if not self.allow_file_io:
@@ -1096,6 +1129,9 @@ class GAMSRuntime:
         for name, symbol, records, replace in staged:
             store(self.ctx, name, symbol, records, self._labels, replace)
             self.ctx.assigned.add(name)
+            if name in self.ctx.sets:
+                self.ctx.sets[name].arrange(self.rank)
+        self._learn_labels()
         for message in messages:
             self._print(message)
 
@@ -1134,6 +1170,99 @@ class GAMSRuntime:
         """Unique elements in the order GAMS would list them: lower case -> spelling."""
         return dict(self._source_labels())
 
+    def universe(self) -> SetSymbol:
+        """All labels of the program: the set that ``*`` stands for."""
+        self._learn_labels()
+        return self._all
+
+    def identity(self) -> SetSymbol:
+        """The pairs of equal labels: sameas used as a set."""
+        self._learn_labels()
+        return self._same
+
+    def _learn_labels(self) -> None:
+        """Extend both sets in place: compiled code holds on to them."""
+        if len(self._all.elements) != len(self._labels):
+            for label in self._labels:
+                self._all.add((label,))
+                self._same.add((label, label))
+
+    def rank(self, key: Key) -> list[int]:
+        """Place of a key in the order of the program's labels, in which GAMS visits sets."""
+        ranks = self._ranks
+        if len(ranks) != len(self._labels):
+            ranks = self._ranks = {label: n for n, label in enumerate(self._labels)}
+        return [ranks.get(label, len(ranks)) for label in key]
+
+    def undf_allowed(self, value: float, line: int) -> bool:
+        return is_na(value) or bool(self._mode("undf", line))
+
+    def symbol_text(self, name: str) -> Optional[str]:
+        """Explanatory text of a symbol; None when there is no such symbol."""
+        ctx, root = self.ctx, self.ctx.resolve_set_name(name)
+        for table in (ctx.params, ctx.vars, ctx.eqs, ctx.models):
+            if name in table:
+                return table[name].description
+        return ctx.sets[root].description if root in ctx.sets else None
+
+    def system_text(self, name: str, line: int) -> str:
+        now = time.localtime()
+        texts = {
+            "date": time.strftime("%m/%d/%y", now), "time": time.strftime("%H:%M:%S", now),
+            "title": self.ctx.title, "fn": os.path.splitext(self.filename or "")[0], "ifile": self.filename or "",
+            "tab": "\t",
+        }
+        if name not in texts:
+            raise EvaluationError(f"system.{name} is not supported", line)
+        return texts[name]
+
+    def _put_path(self, name: str) -> str:
+        if not self.allow_file_io:
+            raise OpenGAMSError("put files are disabled in restricted/Studio mode")
+        path = os.path.abspath(self._path(name))
+        roots = [os.path.realpath(root) for root in (self.base_dir, scratch_dir())]
+        if not self.allow_exec and not any(
+            os.path.commonpath([root, os.path.realpath(path)]) == root for root in roots
+        ):
+            raise OpenGAMSError(
+                f"put file {name!r} lies outside the working and scratch directories: pass --allow-exec to permit it")
+        return path
+
+    def _put_text(self, expr: ast.Expr, env: IndexEnv) -> Optional[str]:
+        if isinstance(expr, ast.SymbolRef) and expr.attr is None:
+            root = self.ctx.resolve_set_name(expr.name)
+            if root in self.ctx.sets and expr.indices:  # a set reference prints YES or NO
+                return "YES" if self._eval_cond(expr, env) else "NO"
+        text = self.ev.string(expr, env)
+        if isinstance(expr, ast.SymbolRef) and expr.attr == "te" and self.put.current is not None:
+            fill = self.put.get_attr("file", "tf")  # 0, 1: blank without text; 2: the label; 3: always the label
+            if fill == 3 or fill == 2 and not text:
+                label = self._te_labels.setdefault(id(expr), replace(expr, attr="tl"))
+                return self.ev.string(label, env)
+        if text is None:
+            number = acronym_number(self._eval_numeric(expr, env))
+            text = self.ctx.acronyms[number - 1] if 1 <= number <= len(self.ctx.acronyms) else None
+        return text
+
+    def _put_number(self, expr: ast.Expr, env: IndexEnv) -> float:
+        return self._eval_numeric(expr, env)
+
+    def _put_utility(self, kind: str, text: str, line: int) -> None:
+        """Actions of put_utility; those that run commands need --allow-exec, as execute does."""
+        kind = kind.lower()
+        if kind in ("log", "msg", "msglog"):
+            self._print(text)
+        elif kind in ("exec", "shell", "exec.checkerrorlevel", "shell.checkerrorlevel"):
+            self._exec_execute(ast.ExecuteStmt(line, text, kind.endswith("checkerrorlevel")), f"put_utility '{kind}'")
+        else:
+            raise NotSupportedError(f"put_utility {kind!r} is not supported", line)
+
+    def notice(self, message: str) -> None:
+        """Log a message once."""
+        if message not in self._notices:
+            self._notices.add(message)
+            self._print(message)
+
     @contextmanager
     def _errors(self, line: int) -> Iterator[None]:
         """Give errors of the data layer and of embedded code their source line."""
@@ -1168,18 +1297,18 @@ class GAMSRuntime:
                 line,
             )
 
-    def _exec_execute(self, stmt: ast.ExecuteStmt) -> None:
-        self._require_exec("execute", stmt.line)
+    def _exec_execute(self, stmt: ast.ExecuteStmt, what: str = "execute") -> None:
+        self._require_exec(what, stmt.line)
         if self.check_only:
             return
         with self._errors(stmt.line):
-            self.errorlevel, output = run_command(
+            self.system.errorlevel, output = run_command(
                 stmt.command, os.path.abspath(self.base_dir), self._env, self._find_file
             )
         if output:
             self._print(output)
-        if self.errorlevel and stmt.check:
-            raise EvaluationError(f"execute failed with return code {self.errorlevel}: {stmt.command}", stmt.line)
+        if self.system.errorlevel and stmt.check:
+            raise EvaluationError(f"{what} failed with return code {self.system.errorlevel}: {stmt.command}", stmt.line)
 
     def _exec_embedded(self, stmt: ast.EmbeddedCodeStmt) -> None:
         self._require_exec("embeddedCode", stmt.line)
@@ -1215,144 +1344,86 @@ class GAMSRuntime:
     # Assignments, Loops, Displays
     # ------------------------------------------------------------------
 
-    def _is_eps_expr(self, expr: ast.Expr, env: IndexEnv) -> bool:
-        if isinstance(expr, ast.NumberLit):
-            return expr.is_eps
-        if isinstance(expr, ast.SymbolRef) and expr.attr is None and expr.name in self.ctx.params:
-            key = self._resolve_index_tuple(expr.indices, env)
-            if key is None:
-                return False
-            return key in self.ctx.params[expr.name].eps_keys
-        if isinstance(expr, ast.DollarCond):
-            return self._eval_cond(expr.cond, env) and self._is_eps_expr(expr.expr, env)
-        return False
-
     def _exec_assign(self, stmt: ast.AssignStmt, env: IndexEnv) -> None:
-        ref = stmt.target
-        name = ref.name
-        attr = ref.attr
-
-        # Model attribute assignment (e.g. m.optcr = 0; m.reslim = 5; m.iterlim = 100;)
-        if name in self.ctx.models and attr is not None:
-            if ref.indices:
-                raise EvaluationError(f"Model attribute {name}.{attr} cannot be indexed", stmt.line)
-            if attr not in MODEL_OPTION_ATTRS:
-                raise EvaluationError(f"Unknown assignable model attribute '.{attr}' on {name!r}", stmt.line)
-            if stmt.cond is not None and not self._eval_cond(stmt.cond, env):
-                return
-            val = self._eval_numeric(stmt.expr, env)
-            if not math.isfinite(val):
-                raise EvaluationError(f"Model attribute {name}.{attr} must be finite, got {val}", stmt.line)
-            self.ctx.models[name].options[attr] = val
-            return
-
-        # Verify target symbol exists and check target kind
-        if name in self.ctx.vars:
-            if attr is None:
-                raise EvaluationError(
-                    f"Cannot assign directly to variable {name!r}; use .{name}.l, .lo, .up, .fx, or .m",
-                    stmt.line,
-                )
-            if attr not in ("l", "lo", "up", "fx", "m"):
-                raise EvaluationError(f"Unknown variable attribute '.{attr}' on {name!r}", stmt.line)
-            target_kind = "var"
-        elif name in self.ctx.params:
-            if attr is not None:
-                raise EvaluationError(f"Parameter {name!r} does not support attribute '.{attr}'", stmt.line)
-            target_kind = "param"
-        elif name in self.ctx.sets:
-            if attr is not None:
-                raise EvaluationError(f"Set {name!r} does not support attribute '.{attr}'", stmt.line)
-            target_kind = "set"
-        else:
-            raise EvaluationError(f"Cannot assign to undeclared symbol {name!r}", stmt.line)
-
-        self.ctx.assigned.add(name)
-
-        # Determine free index variables in target indices
-        free_indices: list[tuple[str, str]] = []  # (idx_var_name, set_name)
-        target_domain = self._get_symbol_domain(name)
-
-        for pos, idx_arg in enumerate(ref.indices):
-            if idx_arg.is_literal:
-                continue
-            if isinstance(idx_arg.expr, ast.SymbolRef):
-                iname = idx_arg.expr.name
-                if iname not in env:
-                    sname = self._infer_set_for_index(iname, target_domain, pos, idx_arg.line or stmt.line)
-                    if not any(fi[0] == iname for fi in free_indices):
-                        free_indices.append((iname, sname))
-
-        # GAMS parallel RHS-first semantics: evaluate ALL (key, val, is_eps) pairs first into staging!
-        staged_updates: list[tuple[tuple[str, ...], float, bool]] = []
-        for combo_env in self._iterate_bindings(free_indices, env):
-            if stmt.cond is not None:
-                if not self._eval_cond(stmt.cond, combo_env):
-                    continue
-            key = self._resolve_index_tuple(ref.indices, combo_env)
-            if key is None:
-                continue  # Out-of-bounds lag/lead -> skipped in GAMS
-
-            # Validate arity & domain membership on target key
-            if target_kind == "var":
-                vsym = self.ctx.vars[name]
-                self._validate_key(name, vsym.domain, key, stmt.line, is_scalar=(len(vsym.domain) == 0))
-            elif target_kind == "param":
-                psym = self.ctx.params[name]
-                self._validate_key(name, psym.domain, key, stmt.line, is_scalar=psym.is_scalar)
-            elif target_kind == "set":
-                ssym = self.ctx.sets[name]
-                if ssym.domain:
-                    self._validate_key(name, ssym.domain, key, stmt.line)
-                elif ssym.elements and len(key) != len(ssym.elements[0]):
-                    raise EvaluationError(
-                        f"Index arity mismatch for set {name!r}: expected {len(ssym.elements[0])}, got {len(key)}",
-                        stmt.line,
-                    )
-
-            val = self._eval_numeric(stmt.expr, combo_env) + 0.0  # -0.0 would mean EPS in a GDX file
-            is_eps = self._is_eps_expr(stmt.expr, combo_env) if target_kind == "param" else False
-
-            if target_kind == "var":
-                if math.isnan(val):
-                    raise EvaluationError(f"NaN is not allowed for {name}.{attr}", stmt.line)
-                if attr == "fx" and not math.isfinite(val):
-                    raise EvaluationError(f"Variable bound {name}.fx must be finite, got {val}", stmt.line)
-
-            staged_updates.append((key, val, is_eps))
-
-        # Commit all staged updates after RHS evaluation completes
-        if target_kind == "var":
-            vsym = self.ctx.vars[name]
-            for key, val, _ in staged_updates:
-                if attr == "l":
-                    vsym.level[key] = val
-                elif attr == "lo":
-                    vsym.lower[key] = val
-                elif attr == "up":
-                    vsym.upper[key] = val
-                elif attr == "fx":
-                    vsym.lower[key] = val
-                    vsym.upper[key] = val
-                    vsym.level[key] = val
-                elif attr == "m":
-                    vsym.marginal[key] = val
-        elif target_kind == "param":
-            psym = self.ctx.params[name]
-            for key, val, is_eps in staged_updates:
-                psym.set(key, val, is_eps=is_eps)
-        elif target_kind == "set":
-            ssym = self.ctx.sets[name]
-            for key, val, _ in staged_updates:
-                if abs(val) > 1e-12:
-                    ssym.add(key)
+        name, attr, line = stmt.target.name, stmt.target.attr, stmt.line
+        if (name in self.ctx.models or self.put.is_file(name)) and attr is not None:
+            if stmt.target.indices:
+                kind = "Model" if name in self.ctx.models else "File"
+                raise EvaluationError(f"{kind} attribute {name}.{attr} cannot be indexed", line)
+            if stmt.cond is None or self._eval_cond(stmt.cond, env):
+                value = self._eval_numeric(stmt.expr, env)
+                if name in self.ctx.models:
+                    self._set_model_attr(self.ctx.models[name], attr, value, line)
                 else:
-                    ssym.remove(key)
+                    with self._errors(line):
+                        self.put.set_attr(name, attr, value)
+            return
+        if name in ("execerror", "execseed") and name not in self.ctx.params and not stmt.target.indices:
+            if stmt.cond is None or self._eval_cond(stmt.cond, env):
+                value = self._eval_numeric(stmt.expr, env)
+                if name == "execseed":
+                    self.system.seed(value)
+                else:
+                    self.system.execerror = int(value)
+            return
+        self.ctx.assigned.add(self.ctx.resolve_set_name(name))
+        self.ev.unit(stmt, "assign", env, lambda scope: self.ev.assignment(stmt, scope))(env)
+
+    def _set_model_attr(self, model: ModelSymbol, attr: str, value: float, line: int) -> None:
+        if attr in MODEL_RESULT_ATTRS:
+            model.results[attr] = value
+            return
+        if attr not in MODEL_OPTION_ATTRS:
+            raise EvaluationError(f"Unknown assignable model attribute '.{attr}' on {model.name!r}", line)
+        if not math.isfinite(value):
+            raise EvaluationError(f"Model attribute {model.name}.{attr} must be finite, got {value}", line)
+        model.options[attr] = value
+
+    def assign_set(self, symbol: SetSymbol, records: list[tuple[Key, bool]], line: int) -> None:
+        """Store membership; an assignment to a singleton set empties it first."""
+        added = [key for key, member in records if member]
+        if symbol.singleton:
+            symbol.clear()
+            if len(added) > 1 and self.ctx.options.get("strictsingleton", 1):
+                raise EvaluationError(
+                    f"Multiple assignment to singleton set {symbol.name!r} not allowed (see option strictSingleton)",
+                    line)
+            del added[1:]
+        symbol.discard([key for key, member in records if not member])
+        for key in added:
+            symbol.add(key)
+        if added:
+            symbol.arrange(self.rank, new=len(added))
 
     def _exec_loop(self, stmt: ast.LoopStmt, env: IndexEnv) -> None:
-        for loop_env in self._iterate_domain_spec(stmt.domain, env):
-            for body_stmt in stmt.body:
-                self._exec_stmt(body_stmt, loop_env)
+        """Visit the domain in the order of the labels; conditions are tested as the loop proceeds."""
+        conds = conjuncts(stmt.domain.cond)
+        sets = [c for c in conds if isinstance(c, ast.SymbolRef) and c.attr is None and c.name not in self.ctx.params]
+        rest = [c for c in conds if not any(c is s for s in sets)]
+
+        def compiled(scope: Scope) -> Callable[[Frame], tuple[list[tuple[str, str, type]], list[list[Key]]]]:
+            domain = self.ev.domain(stmt.domain.items, sets, scope, stmt.line)
+            walk = domain.walk()
+            binds = [*domain.free, *domain.implied.items()]
+            names = [
+                (name, bind.set.name, tuple if n < len(domain.free) else Implied)
+                for n, (name, bind) in enumerate(binds) if bind.set is not None
+            ]
+
+            def visit(f: Frame) -> tuple[list[tuple[str, str, type]], list[list[Key]]]:
+                found = [[tuple([f[slot] for slot in bind.slots]) for _, bind in binds] for _ in walk(f)]
+                found.sort(key=lambda keys: [self.rank(key) for key in keys])
+                return names, found
+
+            return visit
+
+        names, tuples = self.ev.unit(stmt, "loop", env, compiled)(env)
+        for keys in tuples:
+            inner = dict(env)
+            for (name, set_name, entry), key in zip(names, keys):
+                inner[name] = entry((set_name, key))
+            if all([self._eval_cond(cond, inner) for cond in rest]) and not self._run_body(stmt.body, inner):
+                break
 
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
         for item in stmt.items:
@@ -1372,6 +1443,7 @@ class GAMSRuntime:
 
         if name in self.ctx.vars:
             v = self.ctx.vars[name]
+            v.expand(self.ctx.members)
             if attr == "fx":
                 table = {
                     k: lo
@@ -1384,6 +1456,7 @@ class GAMSRuntime:
                     "m": v.marginal,
                     "lo": v.lower,
                     "up": v.upper,
+                    "scale": v.scale,
                     None: v.level,
                 }.get(attr, v.level)
             if not v.domain:
@@ -1392,7 +1465,7 @@ class GAMSRuntime:
 
         if name in self.ctx.eqs:
             eq = self.ctx.eqs[name]
-            table = {"l": eq.level, "m": eq.marginal, None: eq.level}.get(attr, eq.level)
+            table = {"l": eq.level, "m": eq.marginal, "scale": eq.scale, None: eq.level}.get(attr, eq.level)
             if not eq.domain:
                 return DisplayRecord(line, label, table.get((), 0.0), dim=0)
             return DisplayRecord(line, label, dict(table), dim=self._domain_expanded_dim(eq.domain, line))
@@ -1408,8 +1481,8 @@ class GAMSRuntime:
             val = self._get_model_attr(m, attr, line)
             return DisplayRecord(line, label, val, dim=0)
 
-        if name in self.ctx.sets:
-            s = self.ctx.sets[name]
+        s = self.ctx.resolve_set(name)
+        if s is not None:
             return DisplayRecord(line, label, [e for e in s.elements], dim=self.ctx.set_dimension(s))
 
         raise EvaluationError(f"Unknown symbol {name!r} in display statement", line)
@@ -1470,15 +1543,16 @@ class GAMSRuntime:
 
         # Variable registry (allocated lazily as referenced by equations, plus objective var first)
         var_list: list[VariableIR] = []
-        var_map: dict[tuple[str, tuple[str, ...]], int] = {}
+        hold_fixed = bool(m.options.get("holdfixed"))
+        for vsym in self.ctx.vars.values():
+            vsym.columns.clear()
 
-        def get_or_add_var(vname: str, key: tuple[str, ...]) -> int:
-            vk = (vname, key)
-            if vk in var_map:
-                return var_map[vk]
-            vsym = self.ctx.vars[vname]
+        def add_column(vsym: VarSymbol, key: Key) -> int:
             lo, up = vsym.effective_bounds(key)
-            init_val = vsym.level.get(key, 0.0)
+            if lo == up and hold_fixed and vsym.name != obj_name:
+                vsym.columns[key] = -1  # a constant
+                return -1
+            init_val = vsym.level[key]
             if math.isfinite(lo) and init_val < lo:
                 init_val = lo
             if math.isfinite(up) and init_val > up:
@@ -1487,100 +1561,28 @@ class GAMSRuntime:
             var_list.append(
                 VariableIR(
                     col=col,
-                    symbol=vname,
+                    symbol=vsym.name,
                     indices=key,
                     var_type=vsym.var_type,
                     lower=lo,
                     upper=up,
                     initial=init_val,
                     description=vsym.description,
+                    scale=vsym.scale[key],
                 )
             )
-            var_map[vk] = col
+            vsym.columns[key] = col
             return col
 
         # Ensure objective variable exists at column 0 (CNS has none)
-        obj_col = -1 if is_cns else get_or_add_var(obj_name, ())
+        obj_col = -1 if is_cns else add_column(self.ctx.vars[obj_name], ())
 
         # Expand every equation over its index domain with endogenous-var numeric guard active
         equations_ir: list[EquationIR] = []
-        prev_guard = self._in_equation_generation
-        self._in_equation_generation = True
-        try:
-            for en in eq_names:
-                esym = self.ctx.eqs[en]
-                edef = esym.definition
-                assert edef is not None
-
-                # Validate definition domain compatibility and determine bindings
-                self._validate_eq_def_domains(en, esym.domain, edef.indices, edef.line)
-                bindings: list[tuple[str, str]] = []
-                for pos, idx_name in enumerate(edef.indices):
-                    sname = self._infer_set_for_index(idx_name, esym.domain, pos, edef.line)
-                    bindings.append((idx_name, sname))
-
-                for eq_env in self._iterate_bindings(bindings, {}):
-                    if edef.cond is not None:
-                        if not self._eval_cond(edef.cond, eq_env):
-                            continue
-
-                    eq_key_parts: list[str] = []
-                    for idx in edef.indices:
-                        eq_key_parts.extend(eq_env[idx][1])
-                    eq_key = tuple(eq_key_parts)
-                    if esym.domain:
-                        self._validate_key(en, esym.domain, eq_key, edef.line)
-
-                    lhs_expr = self._eval_symbolic(edef.lhs, eq_env, get_or_add_var)
-                    rhs_expr = self._eval_symbolic(edef.rhs, eq_env, get_or_add_var)
-                    diff = sym_sub(lhs_expr, rhs_expr)
-
-                    row = len(equations_ir)
-                    sense = EqSense(edef.sense)
-
-                    if isinstance(diff, AffineExpr):
-                        diff.prune()
-                        rhs_val = 0.0 if diff.const == 0.0 else -diff.const
-                        equations_ir.append(
-                            EquationIR(
-                                row=row,
-                                symbol=en,
-                                indices=eq_key,
-                                sense=sense,
-                                linear_coeffs=dict(diff.coeffs),
-                                rhs=rhs_val,
-                                is_linear=True,
-                                description=esym.description,
-                            )
-                        )
-                    else:
-                        assert isinstance(diff, NLNode)
-                        nl_node = diff
-                        # Preserve pure constant RHS for accurate GAMS listing & activity levels
-                        nl_rhs = 0.0
-                        if isinstance(rhs_expr, AffineExpr) and rhs_expr.is_constant():
-                            nl_rhs = 0.0 if rhs_expr.const == 0.0 else rhs_expr.const
-
-                        def _make_eval(node: NLNode) -> Callable[[list[float]], tuple[float, dict[int, float]]]:
-                            return lambda x_vec: node.eval_and_grad(x_vec)
-
-                        equations_ir.append(
-                            EquationIR(
-                                row=row,
-                                symbol=en,
-                                indices=eq_key,
-                                sense=sense,
-                                linear_coeffs={},
-                                rhs=nl_rhs,
-                                is_linear=False,
-                                nl_node=nl_node,
-                                nl_eval=_make_eval(nl_node),
-                                description=esym.description,
-                                expr_text="<nonlinear expression>",
-                            )
-                        )
-        finally:
-            self._in_equation_generation = prev_guard
+        self.ev.new_column = add_column
+        for en in eq_names:
+            self._generate_rows(self.ctx.eqs[en], equations_ir, hold_fixed)
+        obj_col, var_list = _drop_unused(var_list, equations_ir, obj_col)
 
         # Populate human-readable equation text (skip expensive rendering for huge nonlinear DAGs)
         var_names = [v.full_name for v in var_list]
@@ -1623,7 +1625,59 @@ class GAMSRuntime:
         validate_problem(problem)
         return problem
 
+    def _generate_rows(self, esym: EqSymbol, rows: list[EquationIR], hold_fixed: bool) -> None:
+        """Expand one equation over its sparse domain.
+
+        With holdfixed, rows left without variables are tested and not passed to the solver.
+        """
+        edef = esym.definition
+        assert edef is not None
+        sense = EqSense(edef.sense)
+
+        def compiled(scope: Scope) -> Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]:
+            domain = self.ev.domain(edef.indices, conjuncts(edef.cond), scope, edef.line, strict=False)
+            walk = domain.walk(ordered=True)
+            plan = self.ev.key(edef.indices, scope, filters=True)
+            if plan.lags:
+                raise EvaluationError(f"Lag/lead in the head of equation {esym.name!r} is not supported", edef.line)
+            build = self.ev.check(esym.name, esym.domain, plan, edef.line, not esym.domain)
+            left, right = self.ev.sym(edef.lhs, scope), self.ev.sym(edef.rhs, scope)
+
+            def generate(f: Frame) -> Iterator[tuple[Key, SymExpr, SymExpr]]:
+                for _ in walk(f):
+                    yield build(f), left(f), right(f)
+
+            return generate
+
+        try:
+            for key, lhs, rhs in self.ev.unit(edef, "equation", {}, compiled, in_equation=True)({}):
+                diff = sym_sub(lhs, rhs)
+                row = EquationIR(
+                    row=len(rows), symbol=esym.name, indices=key, sense=sense, description=esym.description,
+                    scale=esym.scale[key],
+                )
+                if isinstance(diff, (float, AffineExpr)):
+                    diff = AffineExpr(diff) if isinstance(diff, float) else diff.prune()
+                    row.linear_coeffs = diff.coeffs
+                    row.rhs = 0.0 if diff.const == 0.0 else -diff.const
+                    if hold_fixed and not diff.coeffs:
+                        gap = {EqSense.EQ: abs(row.rhs), EqSense.LE: -row.rhs, EqSense.GE: row.rhs}.get(sense, 0.0)
+                        if gap > 1e-6 * max(1.0, abs(float(rhs)) if isinstance(rhs, float) else 1.0):
+                            raise EvaluationError(
+                                f"Equation {row.full_name} has only fixed variables and is infeasible by {gap:g}")
+                        continue
+                else:
+                    assert isinstance(diff, NLNode)
+                    row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
+                    # Preserve pure constant RHS for accurate GAMS listing & activity levels
+                    row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
+                    row.expr_text = "<nonlinear expression>"
+                rows.append(row)
+        except EvaluationError as exc:
+            raise EvaluationError(exc.message, exc.line or edef.line) from exc
+
     def _exec_solve(self, stmt: ast.SolveStmt) -> None:
+        started = time.perf_counter()
         problem = self.instantiate_model(
             model_name=stmt.model_name,
             problem_type_str=stmt.problem_type,
@@ -1632,6 +1686,12 @@ class GAMSRuntime:
         )
         msym = self.ctx.models[stmt.model_name]
         msym.last_problem = problem
+        generated = time.perf_counter() - started
+        if msym.options.get("scaleopt") and any(v.scale != 1.0 for v in (*problem.variables, *problem.equations)):
+            self.notice(f"{msym.name}.scaleOpt: the solvers of OpenGAMS scale the model themselves; .scale is not used")
+        if msym.options.get("optfile"):
+            number = msym.options["optfile"]
+            self.notice(f"{msym.name}.optfile = {number:g}: solver option files are not read by OpenGAMS")
 
         if self.check_only:
             self._had_skipped_solve = True
@@ -1642,6 +1702,7 @@ class GAMSRuntime:
                 message="Model checked (solve skipped)",
             )
             msym.last_result = result
+            msym.results = self._solve_results(problem, result, generated)
             self.ctx.solves.append(SolveRecord(stmt.line, stmt.model_name, problem, result))
             return
 
@@ -1655,38 +1716,40 @@ class GAMSRuntime:
             result = solve_problem(problem, solver_name=str(solver_pref) if solver_pref else None)
 
         msym.last_result = result
+        msym.results = self._solve_results(problem, result, generated)
         self.ctx.solves.append(SolveRecord(stmt.line, stmt.model_name, problem, result))
 
-        # Write solution back into symbol tables (.l, .m), or clear stale values on failed solves
-        if result.has_feasible_solution and result.primal:
+        # Write the solver's final point back into the symbol tables (.l, .m), feasible or not, as GAMS
+        # does; without a point, clear stale values
+        if result.primal:
             for v in problem.variables:
                 vsym = self.ctx.vars[v.symbol]
                 vsym.level[v.indices] = result.primal[v.col] + 0.0
                 if result.reduced_costs and v.col < len(result.reduced_costs):
                     vsym.marginal[v.indices] = result.reduced_costs[v.col] + 0.0
                 else:
-                    vsym.marginal.pop(v.indices, None)
+                    vsym.marginal.reset(v.indices)
 
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
                 if result.equation_levels and eq.row < len(result.equation_levels):
                     esym.level[eq.indices] = result.equation_levels[eq.row] + 0.0
                 else:
-                    esym.level.pop(eq.indices, None)
+                    esym.level.reset(eq.indices)
                 if result.duals and eq.row < len(result.duals):
                     esym.marginal[eq.indices] = result.duals[eq.row] + 0.0
                 else:
-                    esym.marginal.pop(eq.indices, None)
+                    esym.marginal.reset(eq.indices)
         else:
             # Clear stale primal/dual values when solve returns no feasible solution
             for v in problem.variables:
                 vsym = self.ctx.vars[v.symbol]
-                vsym.level.pop(v.indices, None)
-                vsym.marginal.pop(v.indices, None)
+                vsym.level.reset(v.indices)
+                vsym.marginal.reset(v.indices)
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
-                esym.level.pop(eq.indices, None)
-                esym.marginal.pop(eq.indices, None)
+                esym.level.reset(eq.indices)
+                esym.marginal.reset(eq.indices)
 
         for eq in problem.equations:
             esym = self.ctx.eqs[eq.symbol]
@@ -1700,6 +1763,23 @@ class GAMSRuntime:
             elif eq.sense == EqSense.GE:
                 esym.lower[eq.indices] = eq.rhs
                 esym.upper[eq.indices] = INF
+
+    @staticmethod
+    def _solve_results(problem: OptimizationProblem, result: SolveResult, generated: float) -> dict[str, float]:
+        """Model attributes after a solve. Infeasibilities are NA when the solver returned no point."""
+        count, total, worst = 0.0, 0.0, 0.0
+        if not result.has_feasible_solution:
+            count = total = worst = NA
+            violations = row_violations(problem, result.primal) if result.primal else None
+            if violations is not None:
+                count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
+        return {
+            "solvestat": float(result.solve_status.value), "modelstat": float(result.model_status.value),
+            "objval": result.objective_value if result.objective_value is not None else 0.0,
+            "resusd": result.solve_time, "resgen": generated, "iterusd": float(result.iterations),
+            "nodusd": float(result.nodes), "numvar": float(problem.num_vars), "numequ": float(problem.num_eqs),
+            "numnz": float(problem.num_nonzeros), "numinfes": count, "suminfes": total, "maxinfes": worst,
+        }
 
     # ------------------------------------------------------------------
     # Domain & Indexing helpers
@@ -1717,8 +1797,10 @@ class GAMSRuntime:
         return []
 
     def _validate_domain_sets(self, domain: list[str], line: int = 0) -> None:
-        for d in domain:
-            if d == "*":
+        """Check the sets of a domain; an alias of the universe becomes ``*``."""
+        for n, d in enumerate(domain):
+            if self.ctx.resolve_set_name(d) == "*":
+                domain[n] = "*"
                 continue
             if self.ctx.resolve_set(d) is None:
                 raise EvaluationError(f"Unknown domain set {d!r}", line)
@@ -1781,33 +1863,6 @@ class GAMSRuntime:
             cur = self.ctx.sets.get(parent_canon)
         return False
 
-    def _validate_eq_def_domains(
-        self,
-        eq_name: str,
-        declared_domain: list[str],
-        def_indices: list[str],
-        line: int = 0,
-    ) -> None:
-        """Validate that equation definition index sets are compatible with declared equation domain."""
-        if not declared_domain:
-            return
-        if len(def_indices) == len(declared_domain):
-            pairs = list(zip(def_indices, declared_domain))
-        else:
-            def_atomic = self._expand_domain_atomic(def_indices, line)
-            decl_atomic = self._expand_domain_atomic(declared_domain, line)
-            pairs = list(zip(def_atomic, decl_atomic))
-
-        for pos, (idx_name, decl_name) in enumerate(pairs):
-            if decl_name == "*":
-                continue
-            if not self._is_set_compatible_with_domain(idx_name, decl_name):
-                raise EvaluationError(
-                    f"Domain mismatch in equation {eq_name!r} at position {pos + 1}: "
-                    f"index set {idx_name!r} is not compatible with declared domain {decl_name!r}",
-                    line,
-                )
-
     def _validate_key(
         self,
         symbol_name: str,
@@ -1849,712 +1904,21 @@ class GAMSRuntime:
                 )
             offset += kdim
 
-    def _infer_set_for_index(
-        self,
-        idx_name: str,
-        declared_domain: list[str],
-        pos: int,
-        line: int = 0,
-    ) -> str:
-        resolved = self.ctx.resolve_set(idx_name)
-        if resolved is not None:
-            return resolved.name
-        raise EvaluationError(
-            f"Uncontrolled or undeclared set/index {idx_name!r} (quote literal labels like '{idx_name}')",
-            line,
-        )
-
-    def _iterate_bindings(
-        self,
-        bindings: list[tuple[str, str]],
-        base_env: IndexEnv,
-    ) -> list[IndexEnv]:
-        if not bindings:
-            return [dict(base_env)]
-
-        seen_local: set[str] = set()
-        member_lists: list[list[tuple[str, ...]]] = []
-        for idx_name, sname in bindings:
-            if idx_name in base_env:
-                raise EvaluationError(f"Duplicate controlling index {idx_name!r} (already controlled in outer scope)")
-            if idx_name in seen_local:
-                raise EvaluationError(f"Duplicate controlling index {idx_name!r}")
-            seen_local.add(idx_name)
-            ssym = self.ctx.resolve_set(sname)
-            if ssym is None:
-                raise EvaluationError(f"Unknown set {sname!r} for index {idx_name!r}")
-            member_lists.append(ssym.elements)
-
-        results: list[IndexEnv] = []
-        for prod_tuple in itertools.product(*member_lists):
-            new_env = dict(base_env)
-            for (idx_name, sname), elem_tup in zip(bindings, prod_tuple):
-                new_env[idx_name] = (sname, elem_tup)
-            results.append(new_env)
-        return results
-
-    def _iterate_domain_spec(
-        self,
-        dom: ast.DomainSpec,
-        base_env: IndexEnv,
-    ) -> list[IndexEnv]:
-        # Special case: explicit multi-dim set relation e.g. sum(arc(i,j), ...)
-        if dom.set_ref is not None:
-            rel_set = self.ctx.resolve_set(dom.set_ref)
-            if rel_set is None:
-                raise EvaluationError(f"Unknown relation set {dom.set_ref!r}", dom.line)
-            rel_arity = self.ctx.set_dimension(rel_set)
-            if rel_arity != len(dom.indices):
-                raise EvaluationError(
-                    f"Relation set {dom.set_ref!r} has arity {rel_arity}, got {len(dom.indices)}",
-                    dom.line,
-                )
-
-            rel_dom_atomic = self._expand_domain_atomic(rel_set.domain, dom.line) if rel_set.domain else []
-            resolved_idx_info: list[tuple[str, str, Optional[SetSymbol]]] = []
-            for pos, idx_name in enumerate(dom.indices):
-                idx_set = self.ctx.resolve_set(idx_name)
-                if idx_set is None and idx_name not in base_env:
-                    raise EvaluationError(
-                        f"Undeclared set or index {idx_name!r} in relation domain "
-                        f"{dom.set_ref}({', '.join(dom.indices)})",
-                        dom.line,
-                    )
-                idx_set_name = idx_set.name if idx_set is not None else base_env[idx_name][0]
-                if rel_dom_atomic and pos < len(rel_dom_atomic):
-                    decl_dom = rel_dom_atomic[pos]
-                    if decl_dom != "*":
-                        compat = (
-                            self._is_set_compatible_with_domain(idx_set_name, decl_dom)
-                            or self._is_set_compatible_with_domain(decl_dom, idx_set_name)
-                        )
-                        if not compat:
-                            raise EvaluationError(
-                                f"Domain mismatch in relation {dom.set_ref}({', '.join(dom.indices)}): "
-                                f"index {idx_name!r} is incompatible with declared domain {decl_dom!r}",
-                                dom.line,
-                            )
-                resolved_idx_info.append((idx_name, idx_set_name, idx_set))
-
-            out: list[IndexEnv] = []
-            for tup in rel_set.elements:
-                if len(tup) != len(dom.indices):
-                    continue
-                new_env = dict(base_env)
-                conflict = False
-                for (idx_name, sname, idx_set), elem in zip(resolved_idx_info, tup):
-                    if idx_name in new_env and new_env[idx_name][1] != (elem,):
-                        conflict = True
-                        break
-                    if idx_name not in base_env and idx_set is not None and (elem,) not in idx_set.element_set:
-                        conflict = True
-                        break
-                    new_env[idx_name] = (sname, (elem,))
-                if conflict:
-                    continue
-                if dom.cond is not None and not self._eval_cond(dom.cond, new_env):
-                    continue
-                out.append(new_env)
-            return out
-
-        # Standard case: indices i, (i, j), or multi-dim set name like arc
-        bindings: list[tuple[str, str]] = []
-        for idx_name in dom.indices:
-            resolved = self.ctx.resolve_set(idx_name)
-            if resolved is None:
-                raise EvaluationError(f"Unknown set {idx_name!r} in domain", dom.line)
-            bindings.append((idx_name, resolved.name))
-
-        candidates = self._iterate_bindings(bindings, base_env)
-        if dom.cond is None:
-            return candidates
-        return [e for e in candidates if self._eval_cond(dom.cond, e)]
-
-    def _resolve_index_tuple(
-        self,
-        index_args: list[ast.IndexArg],
-        env: IndexEnv,
-    ) -> Optional[tuple[str, ...]]:
-        """Resolve IndexArg list into concrete element tuple, returning None if lead/lag goes out of bounds."""
-        out: list[str] = []
-        for arg in index_args:
-            if arg.is_literal:
-                assert isinstance(arg.expr, ast.StringLit)
-                out.append(arg.expr.value.lower())
-                continue
-
-            if isinstance(arg.expr, ast.SymbolRef):
-                iname = arg.expr.name
-                if iname not in env:
-                    raise EvaluationError(f"Uncontrolled set/index {iname!r}", arg.line)
-
-                sname, elem_tup = env[iname]
-                if arg.lag_expr is not None:
-                    lag_val = self._eval_numeric(arg.lag_expr, env)
-                    if not math.isfinite(lag_val) or abs(lag_val - round(lag_val)) > 1e-9:
-                        raise EvaluationError(
-                            f"Lag/lead offset on {iname!r} must be an integer, got {lag_val}",
-                            arg.line,
-                        )
-                    lag_int = int(round(lag_val))
-                else:
-                    lag_int = arg.lag
-
-                if lag_int == 0:
-                    out.extend(elem_tup)
-                else:
-                    if len(elem_tup) != 1:
-                        raise EvaluationError(
-                            f"Lag/lead not supported on multi-dimensional set {sname!r}",
-                            arg.line,
-                        )
-                    ssym = self.ctx.resolve_set(sname)
-                    if ssym is None:
-                        raise EvaluationError(f"Unknown set {sname!r} for lag/lead on {iname!r}", arg.line)
-                    members = ssym.members_1d()
-                    if not members:
-                        return None
-                    pos = members.index(elem_tup[0])
-                    target_pos = pos + lag_int
-                    if arg.circular:
-                        target_pos %= len(members)
-                        out.append(members[target_pos])
-                    else:
-                        if target_pos < 0 or target_pos >= len(members):
-                            return None
-                        out.append(members[target_pos])
-                continue
-
-            raise EvaluationError(f"Unsupported index argument: {arg}", arg.line)
-        return tuple(out)
-
     # ------------------------------------------------------------------
-    # Numeric expression evaluator (parameters, conditions, assignments)
+    # Expressions
     # ------------------------------------------------------------------
 
     def _eval_cond(self, expr: ast.Expr, env: IndexEnv) -> bool:
-        """Evaluate GAMS logical / dollar condition truthiness (preserving eps truthiness)."""
-        if isinstance(expr, ast.NumberLit):
-            return True if expr.is_eps else (abs(expr.value) > 1e-12)
-        if isinstance(expr, ast.UnaryOp) and expr.op == "not":
-            return not self._eval_cond(expr.operand, env)
-        if isinstance(expr, ast.BinaryOp) and expr.op in ("and", "or", "xor"):
-            first, spine = _unwind_left(expr, LOGICAL_OPS)
-            acc = self._eval_cond(first, env)
-            for node in spine:
-                # Always evaluate the right side so the equation endogenous-var guard inspects it
-                b = self._eval_cond(node.right, env)
-                acc = (acc and b) if node.op == "and" else (acc or b) if node.op == "or" else (acc != b)
-            return acc
-        if isinstance(expr, ast.SymbolRef) and expr.attr is None and expr.name in self.ctx.params:
-            psym = self.ctx.params[expr.name]
-            key = self._resolve_index_tuple(expr.indices, env)
-            if key is None:
-                return False
-            self._validate_key(expr.name, psym.domain, key, expr.line, is_scalar=psym.is_scalar)
-            return psym.is_nonzero_or_eps(key)
-        return not abs(self._eval_numeric(expr, env)) <= 1e-12  # NA and UNDF are true
+        return self.ev.condition(expr, env)
 
     def _eval_numeric(self, expr: ast.Expr, env: IndexEnv) -> float:
-        if isinstance(expr, ast.NumberLit):
-            return expr.value
-
-        if isinstance(expr, ast.UnaryOp):
-            if expr.op == "not":
-                return 0.0 if self._eval_cond(expr.operand, env) else 1.0
-            v = self._eval_numeric(expr.operand, env)
-            if expr.op == "+":
-                return v
-            if expr.op == "-":
-                return -v
-            raise EvaluationError(f"Unknown unary op {expr.op!r}", expr.line)
-
-        if isinstance(expr, ast.BinaryOp):
-            if expr.op in LOGICAL_OPS:
-                return 1.0 if self._eval_cond(expr, env) else 0.0
-            first, spine = _unwind_left(expr, VALUE_OPS)
-            acc = self._eval_numeric(first, env)
-            for node in spine:
-                acc = self._apply_numeric_binop(node.op, acc, self._eval_numeric(node.right, env), node.line)
-            return acc
-
-        if isinstance(expr, ast.DollarCond):
-            if self._eval_cond(expr.cond, env):
-                return self._eval_numeric(expr.expr, env)
-            return 0.0
-
-        if isinstance(expr, ast.AggregateExpr):
-            envs = self._iterate_domain_spec(expr.domain, env)
-            if expr.func == "sum":
-                return sum(self._eval_numeric(expr.body, e) for e in envs)
-            if expr.func == "prod":
-                acc = 1.0
-                for e in envs:
-                    acc *= self._eval_numeric(expr.body, e)
-                return acc
-            if expr.func == "smin":
-                vals = [self._eval_numeric(expr.body, e) for e in envs]
-                return min(vals) if vals else INF
-            if expr.func == "smax":
-                vals = [self._eval_numeric(expr.body, e) for e in envs]
-                return max(vals) if vals else -INF
-            raise EvaluationError(f"Unknown aggregate {expr.func!r}", expr.line)
-
-        if isinstance(expr, ast.FuncCall):
-            return self._eval_numeric_func(expr, env)
-
-        if isinstance(expr, ast.SymbolRef):
-            return self._eval_numeric_symbol(expr, env)
-
-        raise EvaluationError(f"Cannot evaluate {type(expr).__name__} numerically", expr.line)
-
-    def _apply_numeric_binop(self, op: str, a: float, b: float, line: int) -> float:
-        if op == "+":
-            return a + b
-        if op == "-":
-            return a - b
-        if op == "*":
-            return a * b
-        if op == "/":
-            if abs(b) <= 1e-300:
-                raise EvaluationError("Division by zero", line)
-            try:
-                return a / b
-            except (ZeroDivisionError, OverflowError) as exc:
-                raise EvaluationError(f"Division error ({a} / {b}): {exc}", line) from exc
-        if op == "**":
-            if a == 0.0 and b < 0.0:
-                raise EvaluationError(f"Division by zero in 0 ** {b}", line)
-            try:
-                res = a ** b
-            except (ValueError, ZeroDivisionError, OverflowError) as exc:
-                raise EvaluationError(f"Power evaluation error ({a} ** {b}): {exc}", line) from exc
-            if isinstance(res, complex):
-                raise EvaluationError(
-                    f"Domain error: negative base ({a}) raised to non-integer exponent ({b})",
-                    line,
-                )
-            if not math.isfinite(res):
-                raise EvaluationError(f"Overflow/non-finite result in {a} ** {b}", line)
-            return float(res)
-        if a != a or b != b:  # NA or UNDF
-            if op in ("=", "<>"):
-                return 1.0 if (a != a and b != b) == (op == "=") else 0.0
-            if op in ("<", "<=", ">", ">="):
-                raise EvaluationError(f"Cannot order NA or UNDF with {op!r}", line)
-        if a == b and op in ("=", "<>", "<", "<=", ">", ">="):  # INF - INF is not a number
-            return 1.0 if op in ("=", "<=", ">=") else 0.0
-        if op == "=":
-            return 1.0 if abs(a - b) <= 1e-12 else 0.0
-        if op == "<>":
-            return 1.0 if abs(a - b) > 1e-12 else 0.0
-        if op == "<":
-            return 1.0 if a < b - 1e-12 else 0.0
-        if op == "<=":
-            return 1.0 if a <= b + 1e-12 else 0.0
-        if op == ">":
-            return 1.0 if a > b + 1e-12 else 0.0
-        if op == ">=":
-            return 1.0 if a >= b - 1e-12 else 0.0
-        if op == "and":
-            return 1.0 if (abs(a) > 1e-12 and abs(b) > 1e-12) else 0.0
-        if op == "or":
-            return 1.0 if (abs(a) > 1e-12 or abs(b) > 1e-12) else 0.0
-        if op == "xor":
-            return 1.0 if ((abs(a) > 1e-12) != (abs(b) > 1e-12)) else 0.0
-        raise EvaluationError(f"Unknown operator {op!r}", line)
-
-    def _eval_numeric_func(self, expr: ast.FuncCall, env: IndexEnv) -> float:
-        fn = expr.name
-        # Set-introspection functions
-        if fn == "ord":
-            if len(expr.args) != 1 or not isinstance(expr.args[0], ast.SymbolRef):
-                raise EvaluationError("ord() expects a single set index identifier", expr.line)
-            iname = expr.args[0].name
-            if iname not in env:
-                raise EvaluationError(f"ord({iname}): index is not currently controlled", expr.line)
-            sname, elem_tup = env[iname]
-            if len(elem_tup) != 1:
-                raise EvaluationError(f"ord({iname}): only 1-dimensional sets are supported", expr.line)
-            ssym = self.ctx.resolve_set(sname)
-            assert ssym is not None
-            return float(ssym.members_1d().index(elem_tup[0]) + 1)
-
-        if fn == "card":
-            if len(expr.args) != 1 or not isinstance(expr.args[0], ast.SymbolRef):
-                raise EvaluationError("card() expects a single set name", expr.line)
-            ssym = self.ctx.resolve_set(expr.args[0].name)
-            if ssym is None:
-                raise EvaluationError(f"card(): unknown set {expr.args[0].name!r}", expr.line)
-            return float(len(ssym.elements))
-
-        if fn in ("sameas", "diag"):
-            if len(expr.args) != 2:
-                raise EvaluationError(f"{fn}() expects 2 arguments", expr.line)
-            s1 = self._resolve_label_arg(expr.args[0], env)
-            s2 = self._resolve_label_arg(expr.args[1], env)
-            return 1.0 if s1 == s2 else 0.0
-
-        if fn == "ifthen":
-            if len(expr.args) != 3:
-                raise EvaluationError("ifthen(cond, a, b) expects 3 arguments", expr.line)
-            return self._eval_numeric(
-                expr.args[1] if self._eval_cond(expr.args[0], env) else expr.args[2],
-                env,
-            )
-
-        args = [self._eval_numeric(a, env) for a in expr.args]
-
-        def _require_argc(expected: int) -> None:
-            if len(args) != expected:
-                raise EvaluationError(f"{fn}() expects {expected} argument(s), got {len(args)}", expr.line)
-
-        try:
-            if fn == "exp":
-                _require_argc(1)
-                return math.exp(args[0])
-            if fn == "log":
-                _require_argc(1)
-                return math.log(args[0])
-            if fn == "log10":
-                _require_argc(1)
-                return math.log10(args[0])
-            if fn == "log2":
-                _require_argc(1)
-                return math.log2(args[0])
-            if fn == "sqrt":
-                _require_argc(1)
-                return math.sqrt(args[0])
-            if fn == "abs":
-                _require_argc(1)
-                return abs(args[0])
-            if fn == "sqr":
-                _require_argc(1)
-                return args[0] * args[0]
-            if fn == "power":
-                _require_argc(2)
-                return self._apply_numeric_binop("**", args[0], args[1], expr.line)
-            if fn == "sin":
-                _require_argc(1)
-                return math.sin(args[0])
-            if fn == "cos":
-                _require_argc(1)
-                return math.cos(args[0])
-            if fn == "tan":
-                _require_argc(1)
-                return math.tan(args[0])
-            if fn == "arcsin":
-                _require_argc(1)
-                return math.asin(args[0])
-            if fn == "arccos":
-                _require_argc(1)
-                return math.acos(args[0])
-            if fn == "arctan":
-                _require_argc(1)
-                return math.atan(args[0])
-            if fn == "sigmoid":
-                _require_argc(1)
-                return sigmoid(args[0])
-            if fn in SMOOTH_MIN_FUNCS:
-                if len(args) not in (2, 3):
-                    raise EvaluationError(f"{fn}() expects 2 or 3 arguments", expr.line)
-                return smooth_min(fn, args[0], args[1], args[2] if len(args) > 2 else 0.0)[0]
-            if fn == "min":
-                if not args:
-                    raise EvaluationError("min() expects at least 1 argument", expr.line)
-                return min(args)
-            if fn == "max":
-                if not args:
-                    raise EvaluationError("max() expects at least 1 argument", expr.line)
-                return max(args)
-            if fn == "round":
-                if len(args) not in (1, 2):
-                    raise EvaluationError("round() expects 1 or 2 arguments", expr.line)
-                x_val = args[0]
-                if not math.isfinite(x_val):
-                    return x_val
-                if len(args) > 1:
-                    if not math.isfinite(args[1]):
-                        raise EvaluationError("round() digits argument must be finite", expr.line)
-                    d_val = int(args[1])
-                else:
-                    d_val = 0
-                if d_val == 0:
-                    return float(math.floor(x_val + 0.5)) if x_val >= 0.0 else float(math.ceil(x_val - 0.5))
-                scale = 10.0 ** d_val
-                if x_val >= 0.0:
-                    return float(math.floor(x_val * scale + 0.5) / scale)
-                return float(math.ceil(x_val * scale - 0.5) / scale)
-            if fn == "floor":
-                _require_argc(1)
-                return float(math.floor(args[0]))
-            if fn == "ceil":
-                _require_argc(1)
-                return float(math.ceil(args[0]))
-            if fn == "trunc":
-                _require_argc(1)
-                return float(math.trunc(args[0]))
-            if fn == "mod":
-                _require_argc(2)
-                if abs(args[1]) <= 1e-300:
-                    raise EvaluationError("Division by zero in mod()", expr.line)
-                return math.fmod(args[0], args[1])
-            if fn == "sign":
-                _require_argc(1)
-                return 1.0 if args[0] > 0 else (-1.0 if args[0] < 0 else 0.0)
-        except EvaluationError:
-            raise
-        except (ValueError, ZeroDivisionError, OverflowError) as exc:
-            raise EvaluationError(f"Math domain/overflow error in {fn}(): {exc}", expr.line) from exc
-
-        raise EvaluationError(f"Unknown built-in function {fn!r}", expr.line)
-
-    def _resolve_label_arg(self, arg: ast.Expr, env: IndexEnv) -> str:
-        if isinstance(arg, ast.StringLit):
-            return arg.value.lower()
-        if isinstance(arg, ast.SymbolRef):
-            if arg.name in env:
-                elem_tup = env[arg.name][1]
-                return elem_tup[0] if len(elem_tup) == 1 else ".".join(elem_tup)
-            raise EvaluationError(
-                f"Uncontrolled set/index {arg.name!r} (quote literal labels like '{arg.name}')",
-                arg.line,
-            )
-        return str(self._eval_numeric(arg, env))
-
-    def _eval_numeric_symbol(self, ref: ast.SymbolRef, env: IndexEnv) -> float:
-        name = ref.name
-        attr = ref.attr
-
-        # Set element attributes: i.val, i.first, i.last, i.pos, i.ord
-        if attr in ("val", "first", "last", "pos", "ord") and not ref.indices:
-            if name in env:
-                sname, elem_tup = env[name]
-                if len(elem_tup) != 1:
-                    raise EvaluationError(f"{name}.{attr} requires a 1-dimensional set index", ref.line)
-                label = elem_tup[0]
-                if attr == "val":
-                    try:
-                        return float(label)
-                    except ValueError as exc:
-                        raise EvaluationError(
-                            f"Cannot convert set label {label!r} to number in {name}.val",
-                            ref.line,
-                        ) from exc
-                ssym = self.ctx.resolve_set(sname)
-                assert ssym is not None
-                members = ssym.members_1d()
-                idx_pos = members.index(label)
-                if attr == "first":
-                    return 1.0 if idx_pos == 0 else 0.0
-                if attr == "last":
-                    return 1.0 if idx_pos == len(members) - 1 else 0.0
-                return float(idx_pos + 1)
-            if self.ctx.resolve_set(name) is not None:
-                raise EvaluationError(f"{name}.{attr}: index {name!r} is not currently controlled", ref.line)
-
-        key = self._resolve_index_tuple(ref.indices, env)
-        if key is None:
-            return 0.0
-
-        # Parameter / Scalar
-        if name in self.ctx.params and attr is None:
-            psym = self.ctx.params[name]
-            self._validate_key(name, psym.domain, key, ref.line, is_scalar=psym.is_scalar)
-            return psym.get(key)
-
-        # Set membership test (e.g. used in dollar condition `$(arc(i,j))`)
-        if name in self.ctx.sets and attr is None:
-            ssym = self.ctx.sets[name]
-            if ssym.domain:
-                self._validate_key(name, ssym.domain, key, ref.line)
-            else:
-                expected = self.ctx.set_dimension(ssym)
-                if len(key) != expected:
-                    raise EvaluationError(
-                        f"Index arity mismatch for set {name!r}: expected {expected}, got {len(key)}",
-                        ref.line,
-                    )
-            return 1.0 if key in ssym.element_set else 0.0
-
-        # Variable attribute (x.l, x.m, x.lo, x.up)
-        if name in self.ctx.vars:
-            if attr is None and not self._in_equation_generation and self._mode("dotl", ref.line):
-                attr = "l"
-            if attr is None:
-                if self._in_equation_generation:
-                    raise EvaluationError(
-                        f"Decision variable {name!r} cannot appear in an endogenous condition or unsupported function inside an equation",
-                        ref.line,
-                    )
-                raise EvaluationError(
-                    f"Variable {name!r} cannot be referenced in a numeric expression without an attribute suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)",
-                    ref.line,
-                )
-            vsym = self.ctx.vars[name]
-            self._validate_key(name, vsym.domain, key, ref.line, is_scalar=(len(vsym.domain) == 0))
-            if attr == "l":
-                return vsym.level.get(key, 0.0)
-            if attr == "m":
-                return vsym.marginal.get(key, 0.0)
-            if attr == "lo":
-                return vsym.effective_bounds(key)[0]
-            if attr == "up":
-                return vsym.effective_bounds(key)[1]
-            raise EvaluationError(f"Unknown attribute '.{attr}' on variable {name!r}", ref.line)
-
-        # Equation attribute (eq.l, eq.m)
-        if name in self.ctx.eqs:
-            esym = self.ctx.eqs[name]
-            self._validate_key(name, esym.domain, key, ref.line, is_scalar=(len(esym.domain) == 0))
-            if attr == "l":
-                return esym.level.get(key, 0.0)
-            if attr == "m":
-                return esym.marginal.get(key, 0.0)
-            raise EvaluationError(f"Unknown attribute '.{attr}' on equation {name!r}", ref.line)
-
-        # Model attribute (m.modelstat, m.solvestat, m.objval, m.optcr, etc.)
-        if name in self.ctx.models and attr:
-            if key:
-                raise EvaluationError(f"Model attribute {name}.{attr} cannot be indexed", ref.line)
-            return self._get_model_attr(self.ctx.models[name], attr, ref.line)
-
-        if name == "errorlevel" and attr is None and not key:
-            return float(self.errorlevel)
-        raise EvaluationError(f"Undeclared symbol {name!r}", ref.line)
+        return self.ev.number(expr, env)
 
     def _get_model_attr(self, m: ModelSymbol, attr: str, line: int) -> float:
-        res = m.last_result
-        prob = m.last_problem
-        if attr == "modelstat":
-            return float(res.model_status.value) if res else 0.0
-        if attr == "solvestat":
-            return float(res.solve_status.value) if res else 0.0
-        if attr == "objval":
-            return float(res.objective_value) if (res and res.objective_value is not None) else 0.0
-        if attr == "resusd":
-            return res.solve_time if res else 0.0
-        if attr == "iterusd":
-            return float(res.iterations) if res else 0.0
-        if attr == "numvar":
-            return float(prob.num_vars) if prob else 0.0
-        if attr == "numequ":
-            return float(prob.num_eqs) if prob else 0.0
-        if attr == "numnz":
-            return float(prob.num_nonzeros) if prob else 0.0
+        if attr in MODEL_RESULT_ATTRS:
+            return m.results.get(attr, 0.0)
         if attr in m.options:
             return float(m.options[attr])
-        if attr in MODEL_OPTION_ATTRS and attr in self.ctx.options:
-            return float(self.ctx.options[attr])
+        if attr in MODEL_OPTION_ATTRS:
+            return float(self.ctx.options.get(attr, 0.0))
         raise EvaluationError(f"Unknown model attribute '.{attr}' on model {m.name!r}", line)
-
-    # ------------------------------------------------------------------
-    # Symbolic expression evaluator (equations -> AffineExpr / NLNode)
-    # ------------------------------------------------------------------
-
-    def _eval_symbolic(
-        self,
-        expr: ast.Expr,
-        env: IndexEnv,
-        get_var: Callable[[str, tuple[str, ...]], int],
-    ) -> SymExpr:
-        if isinstance(expr, ast.NumberLit):
-            return sym_const(expr.value)
-
-        if isinstance(expr, ast.UnaryOp):
-            val = self._eval_symbolic(expr.operand, env, get_var)
-            if expr.op == "+":
-                return val
-            if expr.op == "-":
-                return sym_neg(val)
-            raise EvaluationError(f"Unsupported unary op {expr.op!r} in equation", expr.line)
-
-        if isinstance(expr, ast.BinaryOp):
-            if expr.op in ADDITIVE_OPS:
-                first, spine = _unwind_left(expr, ADDITIVE_OPS)
-                return sym_sum(
-                    self._eval_symbolic(first, env, get_var),
-                    [(n.op, self._eval_symbolic(n.right, env, get_var)) for n in spine],
-                )
-            if expr.op not in MULTIPLICATIVE_FOLD:
-                raise EvaluationError(f"Unsupported binary op {expr.op!r} in equation", expr.line)
-            first, spine = _unwind_left(expr, frozenset(MULTIPLICATIVE_FOLD))
-            acc = self._eval_symbolic(first, env, get_var)
-            for node in spine:
-                acc = MULTIPLICATIVE_FOLD[node.op](acc, self._eval_symbolic(node.right, env, get_var))
-            return acc
-
-        if isinstance(expr, ast.DollarCond):
-            if self._eval_cond(expr.cond, env):
-                return self._eval_symbolic(expr.expr, env, get_var)
-            return sym_const(0.0)
-
-        if isinstance(expr, ast.AggregateExpr):
-            envs = self._iterate_domain_spec(expr.domain, env)
-            if expr.func == "sum":
-                return sym_sum(sym_const(0.0), [("+", self._eval_symbolic(expr.body, e, get_var)) for e in envs])
-            if expr.func == "prod":
-                acc = sym_const(1.0)
-                for e in envs:
-                    acc = sym_mul(acc, self._eval_symbolic(expr.body, e, get_var))
-                return acc
-            raise EvaluationError(f"Aggregate {expr.func!r} not supported inside equations", expr.line)
-
-        if isinstance(expr, ast.FuncCall):
-            fn = expr.name
-            if fn in ("ord", "card", "sameas", "diag"):
-                return sym_const(self._eval_numeric_func(expr, env))
-            if fn == "ifthen":
-                if len(expr.args) != 3:
-                    raise EvaluationError("ifthen(cond, a, b) expects 3 arguments", expr.line)
-                return self._eval_symbolic(
-                    expr.args[1] if self._eval_cond(expr.args[0], env) else expr.args[2],
-                    env,
-                    get_var,
-                )
-            if fn == "power":
-                if len(expr.args) != 2:
-                    raise EvaluationError("power() expects 2 arguments", expr.line)
-                a = self._eval_symbolic(expr.args[0], env, get_var)
-                b = self._eval_symbolic(expr.args[1], env, get_var)
-                return sym_pow(a, b)
-            if fn in ("min", "max"):
-                sym_args = [self._eval_symbolic(a, env, get_var) for a in expr.args]
-                return sym_minmax(fn, sym_args)
-            if fn in ("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos", "arctan", "sigmoid"):
-                if len(expr.args) != 1:
-                    raise EvaluationError(f"{fn}() expects 1 argument", expr.line)
-                a = self._eval_symbolic(expr.args[0], env, get_var)
-                return sym_unary_func(fn, a)
-            if fn in SMOOTH_MIN_FUNCS:
-                if len(expr.args) not in (2, 3):
-                    raise EvaluationError(f"{fn}() expects 2 or 3 arguments", expr.line)
-                sym_args = [self._eval_symbolic(a, env, get_var) for a in expr.args]
-                return sym_smooth_min(fn, sym_args[0], sym_args[1], sym_args[2] if len(sym_args) > 2 else 0.0)
-            # Numeric-only functions (floor, ceil, round, mod, sign):
-            # guarded by _in_equation_generation so any bare decision variable raises EvaluationError!
-            return sym_const(self._eval_numeric_func(expr, env))
-
-        if isinstance(expr, ast.SymbolRef):
-            name = expr.name
-            attr = expr.attr
-
-            # Set attributes like i.val / i.first / i.last
-            if attr in ("val", "first", "last", "pos", "ord") and not expr.indices:
-                return sym_const(self._eval_numeric_symbol(expr, env))
-
-            key = self._resolve_index_tuple(expr.indices, env)
-            if key is None:
-                return sym_const(0.0)
-
-            # Decision variable (without attribute) -> symbolic variable!
-            if name in self.ctx.vars and attr is None:
-                vsym = self.ctx.vars[name]
-                self._validate_key(name, vsym.domain, key, expr.line, is_scalar=(len(vsym.domain) == 0))
-                col = get_var(name, key)
-                return sym_var(col)
-
-            # Otherwise parameter, set, or variable attribute (.l, .lo, .up) -> numeric constant
-            return sym_const(self._eval_numeric_symbol(expr, env))
-
-        raise EvaluationError(f"Unsupported expression {type(expr).__name__} in equation", expr.line)

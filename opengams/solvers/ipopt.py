@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import math
+import os
 import time
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from opengams.errors import EvaluationError
 from opengams.ir import (
@@ -42,6 +45,30 @@ _FAILURES = {
 
 # Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
 _SMALL = 500
+
+
+_OPENMP = ("libgomp.so.1", "libomp.so", "libiomp5.so", "libomp.dylib")
+
+
+@contextmanager
+def _one_thread() -> Iterator[None]:
+    """Run the sparse linear algebra on one OpenMP thread, unless OMP_NUM_THREADS says otherwise.
+
+    The fronts of these sparse systems are too small for threads: they slow IPOPT down several times,
+    and change its iterates from run to run.
+    """
+    restore = []
+    if "OMP_NUM_THREADS" not in os.environ and hasattr(os, "RTLD_NOLOAD"):
+        for name in _OPENMP:
+            with suppress(OSError, AttributeError):  # not loaded in this process
+                library = ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+                restore.append((library, library.omp_get_max_threads()))
+                library.omp_set_num_threads(1)
+    try:
+        yield
+    finally:
+        for library, count in reversed(restore):
+            library.omp_set_num_threads(count)
 
 
 def _equation_level(eq: EquationIR, x: list[float]) -> float:
@@ -146,7 +173,8 @@ class _Session:
             options["max_iter"] = min(options["max_iter"], 200)
         for key, val in options.items():
             nlp.add_option(key, val)
-        last.x, last.info = nlp.solve(x0)
+        with _one_thread():
+            last.x, last.info = nlp.solve(x0)
         nlp.close()
         self.iterations += last.iterations
         return last

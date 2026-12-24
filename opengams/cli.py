@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import math
 import sys
 from pathlib import Path
@@ -376,6 +377,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    # Show what put_utility, execute and solver notices log while a program runs
+    logging.basicConfig(format="%(message)s", stream=sys.stderr)
+    logging.getLogger("opengams").setLevel(logging.INFO)
     try:
         return args.func(args)
     except (OpenGAMSError, FileNotFoundError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:

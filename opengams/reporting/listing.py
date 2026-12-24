@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 from opengams._version import __version__
+from opengams.gdx.model import is_eps, is_na
 from opengams.ir import EqSense, ModelStatus, SolveStatus
+from opengams.lang.arith import acronym_number
 from opengams.lang.runtime import DisplayRecord, ExecutionContext, SolveRecord
 
 
@@ -37,21 +39,28 @@ MODEL_STATUS_LABELS = {
 }
 
 
-def _fmt_num(val: float, decimals: int = 3) -> str:
+def _special(val: float, acronyms: Sequence[str] = ()) -> str:
+    """Name of a special value or acronym, or ""."""
     if math.isnan(val):
-        return "NA"
+        return "NA" if is_na(val) else "UNDF"
     if math.isinf(val):
         return "+INF" if val > 0 else "-INF"
+    if 1 <= acronym_number(val) <= len(acronyms):
+        return acronyms[acronym_number(val) - 1]
+    return "EPS" if is_eps(val) else ""
+
+
+def _fmt_num(val: float, decimals: int = 3, acronyms: Sequence[str] = ()) -> str:
+    if special := _special(val, acronyms):
+        return special
     if abs(val) < 1e-12:
         return "."
     return f"{val:.{decimals}f}"
 
 
-def _fmt_num_strict(val: float, decimals: int = 4) -> str:
-    if math.isnan(val):
-        return "NA"
-    if math.isinf(val):
-        return "+INF" if val > 0 else "-INF"
+def _fmt_num_strict(val: float, decimals: int = 4, acronyms: Sequence[str] = ()) -> str:
+    if special := _special(val, acronyms):
+        return special
     if abs(val) < 1e-12:
         return "0.0000"[: 2 + decimals]
     return f"{val:.{decimals}f}"
@@ -83,7 +92,7 @@ def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
         lines.append("---- E x e c u t i o n   (DISPLAY OUTPUT)")
         lines.append("")
         for rec in ctx.displays:
-            lines.extend(_format_display(rec, decimals))
+            lines.extend(_format_display(rec, decimals, ctx.acronyms))
             lines.append("")
 
     return "\n".join(lines)
@@ -190,13 +199,13 @@ def _format_solve_record(
     return lines
 
 
-def _format_display(rec: DisplayRecord, decimals: int) -> list[str]:
+def _format_display(rec: DisplayRecord, decimals: int, acronyms: Sequence[str] = ()) -> list[str]:
     lines: list[str] = []
     if isinstance(rec.data, str):
         lines.append(f"---- {rec.line:4d}  {rec.data}")
         return lines
     if isinstance(rec.data, (int, float)):
-        lines.append(f"---- {rec.line:4d} {rec.label:<20} = {_fmt_num_strict(float(rec.data), decimals)}")
+        lines.append(f"---- {rec.line:4d} {rec.label:<20} = {_fmt_num_strict(float(rec.data), decimals, acronyms)}")
         return lines
     if isinstance(rec.data, list):
         lines.append(f"---- {rec.line:4d} SET {rec.label}")
@@ -221,15 +230,15 @@ def _format_display(rec: DisplayRecord, decimals: int) -> list[str]:
                     vals = []
                     for c in cols:
                         v = rec.data.get((r, c), 0.0)
-                        vals.append(f"{_fmt_num(v, decimals):>{col_w}}")
+                        vals.append(f"{_fmt_num(v, decimals, acronyms):>{col_w}}")
                     lines.append(f"{r:<{row_w}}" + "".join(vals))
                 return lines
         # 1D or N-D list display
         for k, v in rec.data.items():
-            if abs(v) < 1e-12:
+            if v == 0.0 and not is_eps(v):
                 continue
             kstr = ".".join(k) if isinstance(k, tuple) else str(k)
-            lines.append(f"  {kstr:<28} {_fmt_num_strict(float(v), decimals):>14}")
+            lines.append(f"  {kstr:<28} {_fmt_num_strict(float(v), decimals, acronyms):>14}")
         if len(lines) == 1:
             lines.append("  (ALL 0.000)")
         return lines
@@ -243,9 +252,11 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         if v is None:
             return None
         if math.isnan(v):
-            return "NA"
+            return "NA" if is_na(v) else "UNDF"
         if math.isinf(v):
             return "+INF" if v > 0 else "-INF"
+        if 1 <= acronym_number(v) <= len(ctx.acronyms):
+            return ctx.acronyms[acronym_number(v) - 1]
         return 0.0 if v == 0.0 else v
 
     def _serialize_params(pmap: dict[str, Any]) -> dict[str, Any]:

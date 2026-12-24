@@ -24,7 +24,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `$onecho[S\|V]`/`$offecho` (`>`, `>>`, `.tag`; only below the working or scratch directory) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | `$abort`, `$exit`, `$goto`/`$label`, `$log`, `$hidden`, `$eolcom`, `$inlinecom` | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | Switches `$onglobal`, `$onmulti`, `$onmultir`, `$ondotl`, `$oninline`, `$oneolcom`, `$onmacro`, `$onrecurse`, `$oncheckerrorlevel` and their `$off` forms | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py` (all recorded per line; `$onundf`, `$oneps`, `$ondelim`, `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py`, `tests/test_m4_semantics.py` (all recorded per line; `$onundf` and `$onstrictsingleton` take effect; `$oneps`, `$ondelim`, `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `$call`, `$call.checkerrorlevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | `$onembeddedcode[S\|V]`/`$offembeddedcode` for Python (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py`, `tests/test_m3_embedded.py` (`Connect:` raises an error, [#21](https://github.com/star-boy-95/opengams/issues/21)) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | `$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$loadr`, `$loadm`, `$loaddcr`, `$loaddcm`, `$unload`: renaming (`a=b`), projection (`a<b.dim1`, `a<b`, `a<=b`), fields (`p=x.l`), all labels (`a=*`) | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
@@ -51,14 +51,26 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `Sets`, `Alias`, `Scalars`, `Parameters`, `Table` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
 | `Variables` (`Free`, `Positive`, `Negative`, `Binary`, `Integer`), inline `/ ... /` bounds | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `Equations` (`=e=`, `=l=`, `=g=`, `=n=`), `Model` (`/ all - eq /`), `Solve` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
-| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Abort`, `Display` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py` (`conopt4` → `ipopt` notice); wider options planned | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
-| `Singleton Set`, `Acronyms` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `Put` files & `put_utility` (`shell` opt-in `--allow-exec`) | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until`, `Break`, `Continue`, `Abort[$cond]` with text and symbols, `Display` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Set filters as indices in targets, sums, loops and equation heads (`x(sub(i),t)`, `sum((map(i,j),k), ..)`, `e(ts(t)).. `), nested or with literals; `sameas` as a domain; brackets `[]` and `{}` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Parameters, variables and equations declared without domain (the first use supplies it); models built from other models (`/ base - eq + eq2 /`) | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill` of symbols and of `x.lo` etc., `seed`, `strictSingleton`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` (`conopt*`, `knitro`, `minos`, `snopt` → `ipopt` with a notice); other options raise an error | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `Singleton Set` (used without control, cleared by assignment), `Acronyms`, `Alias(x,*)` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `File`, `put`, `puttl`, `puthd`, `putpage`, `putclose` with cursor control, formats and file attributes; `put_utility` `log`, `msg`, `msglog`, `ren`, `inc`, and `exec`, `shell` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` (see the notes below) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `execute 'command'`, `execute.checkErrorLevel`, `errorLevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#13](https://github.com/star-boy-95/opengams/issues/13) |
 | `execute_load`, `execute_loaddc`, `execute_unload` (renaming, projection, fields, `$` condition) for `.gdx` and `.ogdx.json` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | `embeddedCode Python:` … `endEmbeddedCode`, `pauseEmbeddedCode`, `continueEmbeddedCode` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | Large scalar `.gms` models (>2,000 terms, ~10k equations) | Supported | `tests/test_m1_nonlinear.py` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
+| Sparse execution: `$` conditions, set filters and zero factors drive assignments, sums, loops and equation generation through hash indexes | Supported | `tests/test_m4_sparse.py` (compared with a brute-force oracle) | [#16](https://github.com/star-boy-95/opengams/issues/16) |
+
+**Execution notes.**
+- Elements are visited and added in the order of the program's labels, as in GAMS, which decides the last digit of a sum and so comparisons such as `sum(..) ne 1`. Comparisons are exact. `ord` and lags are refused on a set whose data come in another order.
+- Undefined operations (`x/0`, `x/EPS`, `0*INF`, a negative base in `**`) stop the run with an `EvaluationError`; GAMS would continue with `UNDF` and count an execution error. In equations, `x**n` with a constant integer `n` still accepts a negative `x`.
+- With `holdfixed`, fixed variables become constants and rows left without variables are checked and dropped. Variables whose coefficients all vanish are not part of a model.
+- After a solve, `.l` and `.m` hold the solver's last point even if it is infeasible. `numinfes` and `suminfes` are `NA` when the solver returns no point.
+- `uniform` and `normal` are reproducible (`option seed`), but do not give the numbers GAMS gives.
+- Without `--allow-exec`, put files must lie below the working or the scratch directory. Check runs and Studio write none. A put line longer than `.pw` is an error. `.tf` 4–6 and `.nr` 4 raise an error.
+- Acronym values are written to GDX files, but loading them raises an error.
 
 ---
 
@@ -69,8 +81,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `sum`, `min`, `max`, `abs`, `sign`, `mod`, `round`, `floor`, `ceil`, `trunc`, `sqr`, `sqrt`, `exp`, `log`, `log10`, `log2`, `power`, trig | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `ord`, `card`, `sameas`, `diag`, `ifthen` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
 | `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Supported | `tests/test_m1_nonlinear.py` (smoothing parameter must be constant in equations) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
-| `prod`, `smin`, `smax`, `mapval`, `uniform`, `timeElapsed`, `execError` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| Exact `EPS` semantics (`$` truthiness, `EPS`-only sum stays `EPS`, `/ EPS` errors) | Partly Supported | Basic `eps_keys` tracking (`tests/test_reaudit_fixes.py`); full propagation in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `prod`, `smin`, `smax`, `mapval`, `uniform`, `uniformInt`, `normal`, `timeElapsed`, `execError`, `errorLevel`, `heapSize`, `centropy`, `edist`, `errorf`, `frac`, `fact`, `bool_*`, `rel_*`, `imp`, `eqv` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Extended range arithmetic for `EPS`, `NA`, `UNDF`, `+INF`, `-INF` as in the GAMS tables: `$` on `EPS` is true, a sum of only `EPS` stays `EPS`, `/ EPS` errors | Supported | `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 
 ---
 
@@ -79,12 +91,12 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | Variable/equation `.l`, `.lo`, `.up`, `.fx`, `.m` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| Variable/equation `.scale` | Partly Supported | `tests/test_m3_integration.py`: preserved by binary GDX loads and unloads and loadable into a parameter (`p=x.scale`). Reading or assigning `x.scale` in GAMS expressions raises an error until M4, and OGDX JSON does not store it | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| Set `.tl`, `.te`, `.val`, `.pos` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Variable/equation `.scale`, variable `.range` | Supported | `tests/test_m3_integration.py`, `tests/test_m4_semantics.py`. `.scale` can be read, assigned, killed and exchanged by GDX (not OGDX JSON). With `scaleOpt` set it is not passed to the solvers, which scale the model themselves; a notice says so | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Set `.tl`, `.te`, `.val`, `.pos`, `.ord`, `.off`, `.len`, `.first`, `.last`, `.rev`; `x.ts` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |
-| Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `iterusd` | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
-| Model attrs `numinfes`, `suminfes`, `optfile`, `solvelink`, `savepoint`, `resgen` | Not Supported | Planned in M4 (`solvelink` modes in Post-P3) | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `resgen`, `iterusd`, `numinfes`, `suminfes` (results can be overwritten) | Supported | `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
+| Model attrs `optfile`, `solvelink`, `savepoint` | Partly Supported | `tests/test_m4_semantics.py`: stored and readable. Solver option files are not read (logged), every solve runs in the same process, and no savepoint file is written | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 
 ---
 

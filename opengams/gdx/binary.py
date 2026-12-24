@@ -19,7 +19,7 @@ import struct
 import zlib
 from bisect import bisect_right
 from contextlib import contextmanager
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError
@@ -480,7 +480,7 @@ class _Uels:
         self.number[label] = nr
 
 
-def _put_value(out: bytearray, value: float, what: str) -> None:
+def _put_value(out: bytearray, value: float, what: str, acronyms: int) -> None:
     if value == 0.0:
         out.append(4 if math.copysign(1.0, value) < 0 else 5)
     elif value == 1.0:
@@ -497,7 +497,7 @@ def _put_value(out: bytearray, value: float, what: str) -> None:
         out.append(2)
     elif value == -math.inf:
         out.append(3)
-    elif value >= _ACRONYM:
+    elif value >= _ACRONYM and value not in [_ACRONYM * (n + 1) for n in range(acronyms)]:
         raise OpenGAMSError(f"{what}: {value!r} is in the range GDX reserves for acronyms")
     else:
         out.append(10)
@@ -531,7 +531,7 @@ def _records(symbol: GdxSymbol, uels: _Uels, texts: dict[str, int]) -> list[tupl
     return rows
 
 
-def _data(what: str, dim: int, rows: list[tuple[tuple, Any]]) -> bytearray:
+def _data(what: str, dim: int, rows: list[tuple[tuple, Any]], acronyms: int) -> bytearray:
     out = bytearray(b"\x06_DATA_")
     out.append(dim)
     out += _I32.pack(len(rows))
@@ -561,7 +561,7 @@ def _data(what: str, dim: int, rows: list[tuple[tuple, Any]]) -> bytearray:
                 low, packer = bounds[d]
                 out += packer.pack(key[d] - low)
         for value in values:
-            _put_value(out, value, what)
+            _put_value(out, value, what, acronyms)
         previous = key
     out.append(255)
     return out
@@ -572,14 +572,18 @@ def write_gdx(
     symbols: Iterable[GdxSymbol],
     uels: Iterable[str] = (),
     compress: bool = False,
+    acronyms: Sequence[str] = (),
 ) -> None:
-    """Write a GDX file. The old file, if any, survives a failed write."""
+    """Write a GDX file; the value 1e301 * n stands for the n-th acronym.
+
+    The old file, if any, survives a failed write.
+    """
     path = os.fspath(path)
     temp = f"{path}.{os.urandom(6).hex()}.tmp"
     try:
         try:
             with open(temp, "xb") as f, _no_gc():
-                _write(f, list(symbols), uels, compress)
+                _write(f, list(symbols), uels, compress, acronyms)
             os.replace(temp, path)
         finally:
             if os.path.exists(temp):
@@ -588,7 +592,9 @@ def write_gdx(
         raise OpenGAMSError(f"cannot write GDX file {path}: {e.strerror or e}") from e
 
 
-def _write(f: Any, symbols: list[GdxSymbol], uels: Iterable[str], compress: bool) -> None:
+def _write(
+    f: Any, symbols: list[GdxSymbol], uels: Iterable[str], compress: bool, acronyms: Sequence[str]
+) -> None:
     table = _Uels()
     for label in uels:
         table.add(label, "uels")
@@ -664,7 +670,7 @@ def _write(f: Any, symbols: list[GdxSymbol], uels: Iterable[str], compress: bool
                 raise OpenGAMSError(f"{what}: more than {_MAX_RECORDS} records")
             has_text = int(kind == "set" and any(values[0] for _, values in rows))
             position = f.tell()
-            f.write(_pack(_data(what, dim, rows), compress and dim > 0))
+            f.write(_pack(_data(what, dim, rows, len(acronyms)), compress and dim > 0))
             if kind == "set":  # aliases may name any set, domains only one-dimensional ones
                 members = {key[0] for key, _ in rows} if dim == 1 else None
                 sets[symbol.name.lower()] = (nr, symbol.name, dim, members)
@@ -711,7 +717,8 @@ def _write(f: Any, symbols: list[GdxSymbol], uels: Iterable[str], compress: bool
     set_texts = b"".join(_string(t, "set text") for t in texts)
     texts_at = section("_SETT_", _I32.pack(len(texts)) + set_texts)
     uels_at = section("_UEL_", _I32.pack(len(table.labels)) + b"".join(table.labels))
-    acronyms_at = section("_ACRO_", _I32.pack(0))
+    acronyms_at = section("_ACRO_", _I32.pack(len(acronyms)) + b"".join(
+        _string(name, "acronym") + _string("", "acronym") + _I32.pack(n) for n, name in enumerate(acronyms, 1)))
     doms = _I32.pack(len(domain_names)) + b"".join(_string(n, "domain") for n in domain_names)
     domains_at = section("_DOMS_", doms + _string("_DOMS_", "marker") + relaxed + _I32.pack(-1))
 

@@ -61,6 +61,21 @@ Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py`
   - Benchmark M1 (`qcp.gms`, `cns.gms`) and M4 (`gtapSamV6.gms` full data load + instantiation) before building M5/M6.
   - Target budget: full 36-year baseline (2015–2050, 9,452 eqs/year) in **< 10 minutes** wall-clock time (GAMS reference: ~30s). If pure-Python dictionary/hash-join generation projects > 6 minutes across 36 years, introduce a NumPy/compiled sparse-kernel core before M5.
 
+- **M4 benchmark (December 2026, 8-thread ThinkPad laptop in use by other jobs, Python 3.12):**
+
+  | `gtapSamV6.gms`, Ghana | Seconds |
+  |---|---:|
+  | Preprocessing, with compile-time GDX, Excel and embedded Python | 1.4 |
+  | Parsing | 0.4 |
+  | `execute_load`/`execute_unload` (4 million records) | 8.5 |
+  | Data calculations | 3.1 |
+  | Generating the balancing QCP (922 × 2,512) | 0.1 |
+  | IPOPT, with certification | 3.2 |
+  | Writing both workbooks | 0.8 |
+  | **Total** | **17.6** |
+
+  A first look at `run.gms` (M5) generates the 2015 CNS with 9,452 equations and variables, as GAMS does, in 1.5–2 s, after 0.3–0.6 s of statements per year. IPOPT takes 2.5–5 s for a system of this size (`cns.gms`), and reading data and calibration about 25 s once. That projects to **3–5 minutes for 36 years** if each year solves at the first attempt, so no compiled core is planned. The hot spots left are the Python certification of each solve, the text of every generated row, and conditions on `x.l`, which are tested tuple by tuple.
+
 ### 3.3 Equation Generator, Iterative AD & Sparse Hessian (`parser.py`, `ad.py`, `solvers/ipopt.py`)
 - **Recursion-Free Parsing & Instantiation**:
   - Replace recursive AST walks in `_eval_algebraic` and `_eval_numeric` with an explicit iterative evaluator and flatten long `+`/`-` chains so 10,000+ term equations parse and instantiate safely within Python's default recursion limit.

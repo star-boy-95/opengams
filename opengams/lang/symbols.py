@@ -365,9 +365,9 @@ class SymbolScanner:
         firsts = self._firsts
         if token[0] in "'\"":
             self.quoted.add(low[1:-1])
-        if token in "([":
+        if token in "([{":
             firsts.append(None)
-        elif token in ")]":
+        elif token in ")]}":
             if len(firsts) > 1:
                 firsts.pop()
         elif token == ";":
