@@ -514,6 +514,15 @@ class LoadConsistencyTests(DataCase):
                             f"n = sum({top}(i,j), p(i,j));\nVariable z; Equation e({top}); e({top}).. z =g= p({top});\n")
         self.assertEqual(ctx.params["n"].get(()), 2)
 
+    def test_alias_of_a_multidimensional_set(self):
+        for data in ("", " / a.a /"):
+            self.run_gams(f"Set i / a /, ij(i,i){data}; Alias (ij, k); Parameter p(k); execute_unload 'x.gdx';")
+            with self.subTest(data=data), GdxFile(self.path("x.gdx")) as gdx:
+                self.assertEqual([(gdx.symbols["k"].alias_of, gdx.symbols[n].dim) for n in ("k", "p")], [("ij", 2)] * 2)
+                self.assertEqual(gdx.symbols["p"].domain, ["*", "*"])
+            ctx = self.run_gams("Set i, k(i,i); execute_loaddc 'x.gdx', i, k;")
+            self.assertEqual(len(ctx.sets["k"].elements), int(bool(data)))
+
     def test_definition_decides_the_equation_type(self):
         write_gdx(self.path("e.gdx"), [GdxSymbol("e", "equ", subtype="g")])
         self.run_gams("Variable x; Equation e;\n$gdxin e.gdx\n$load e\n$gdxin\ne.. x =l= 1;\n"

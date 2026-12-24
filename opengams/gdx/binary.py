@@ -665,8 +665,9 @@ def _write(f: Any, symbols: list[GdxSymbol], uels: Iterable[str], compress: bool
             has_text = int(kind == "set" and any(values[0] for _, values in rows))
             position = f.tell()
             f.write(_pack(_data(what, dim, rows), compress and dim > 0))
-            if kind == "set" and dim == 1:
-                sets[symbol.name.lower()] = (nr, symbol.name, 1, {key[0] for key, _ in rows})
+            if kind == "set":  # aliases may name any set, domains only one-dimensional ones
+                members = {key[0] for key, _ in rows} if dim == 1 else None
+                sets[symbol.name.lower()] = (nr, symbol.name, dim, members)
 
             domain = list(symbol.domain) or ["*"] * dim
             if len(domain) != dim:
