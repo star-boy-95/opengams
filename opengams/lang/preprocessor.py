@@ -1462,7 +1462,8 @@ class Preprocessor:
             if language.lower() != "python":
                 raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
-                                     find_file=functools.partial(self._find_file, extension=""))
+                                     find_file=functools.partial(self._find_file, extension=""),
+                                     default_merge="replace" if self.modes.get("multi") == "r" else None)
             for key, value in session.run(action.body, self.env, args=args.strip()).items():
                 self.env.pop(key, None)  # keeps the order in which variables were set
                 self.env[key] = value

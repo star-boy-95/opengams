@@ -595,8 +595,10 @@ class EmbeddedPython:
         system_dir: str = "",
         log: Callable[[str], None] = print,
         find_file: Optional[Callable[[str], Optional[str]]] = None,
+        default_merge: Optional[str] = None,
     ) -> None:
         self.store = store
+        self.default_merge = default_merge
         self.work_dir = os.path.abspath(work_dir)
         self.scratch_dir = scratch_dir
         self.system_dir = system_dir
@@ -640,12 +642,22 @@ class EmbeddedPython:
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
         """Keep records for a symbol until the block ends, with those written before unless ``merge`` is "replace".
 
-        The options are None unless asked for.
+        The options are None unless asked for. They hold for all records kept, so a later write does
+        not take back that the old data were replaced, or that the records before it are checked.
         """
         self.accept(name, symbol)
         name = _follow(name, self._meta).name
         key = name.lower()
-        before = self._written[key].records if key in self._written and merge != "replace" else {}
+        merge = merge or self.default_merge
+        before: dict[Key, Any] = {}
+        if merge != "replace":
+            merge_before, check_before = self._options.get(key, (None, None))
+            if merge_before == "replace":
+                merge = "replace"
+            if key in self._written:
+                before = self._written[key].records
+                if check_before == "checked":
+                    check = "checked"
         self._written[key] = replace(symbol, name=name, records={**before, **symbol.records})
         self._options[key] = (merge, check)
 
@@ -710,5 +722,5 @@ class EmbeddedPython:
         return self._written[key]
 
     def options(self, name: str) -> tuple[Optional[str], Optional[str]]:
-        """(merge, domain check) that the last ``gams.set`` asked for explicitly, else None."""
+        """(merge, domain check) for what ``output`` returns; None if not asked for."""
         return self._options.get(_follow(name, self._meta).name.lower(), (None, None))

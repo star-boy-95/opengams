@@ -488,6 +488,17 @@ m.write('zero.gdx', symbols=['i', 'p'])
             ("gt.Alias(m, 'ss', gt.Container().addSet('s'))", "same container"),
             ("gt.Parameter(m, 'p', m['s'], records=[('a', 1)]); m.data.pop('s'); gt.Set(m, 's', records=['b']); "
              "m.write('no.gdx')", "same container"),
+            # an alias changed after its use as a domain, and only its user is written
+            *((f"j = m.addAlias('j', m['s']); k = m.addAlias('k', j); m.addParameter('p', j, records=[('zz', 1)]); {change}; "
+               "m.write('no.gdx', symbols=['p'])", message) for change, message in (
+                ("j.alias_with = gt.Container().addSet('s', records=['zz'])", "p: s is not a set or alias of the same"),
+                ("k.alias_with = gt.Container().addSet('s', records=['zz']); j.alias_with = k", "p: s is not a set or alias of"),
+                ("n = gt.Container(); j.alias_with = n.addAlias('k', n.addSet('s', records=['zz']))", "p: k is not a set or"),
+                ("m.data['f'] = j.alias_with = gt.Container().addSet('f', records=['zz'])", "p: f is not a set or alias of"),
+                ("j.alias_with = k; k.alias_with = j", "p: the alias j refers to itself"),
+                ("j.alias_with = m.addSet('two', ['*', '*'], records=[('zz', 'a')])", "not one-dimensional"),
+                ("j.alias_with = 's'", "'s' is not a Set or an Alias"))),
+            ("gt.Alias(m, 'ss', gt.Parameter(m, 'p'))", "is not a Set or an Alias"),
         ):
             with self.subTest(code=code), self.assertRaisesRegex(OpenGAMSError, message):
                 self.python(f"m = gt.Container()\ngt.Set(m, 's', records=['a'])\n{code}")
@@ -862,6 +873,32 @@ endEmbeddedCode sum1 last again
 """)
         self.assertEqual(self.values(ctx, "sum1"), {("a",): 1.0, ("b",): 2.0})
         self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("b",): 2.0}))
+
+    def test_replaced_records_stay_replaced(self):
+        head = "Set i / a, b, c /, one(i) / a /; Parameter p(i) / a 1 /, r(i) / b 2 /, q(i) / c 3 /, v(one);\n"
+        a, b, c = {("a",): 1.0}, {("b",): 2.0}, {("c",): 3.0}
+        python = ("from gams.connect import ConnectDatabase\nfor name, mode in [('p', '{}'), ('r', '{}')]:\n"
+                  "    db = ConnectDatabase('', gams)\n    db.execute({{'GAMSReader': {{'symbols': [{{'name': name}}]}}}})\n"
+                  "    db.execute({{'GAMSWriter': {{'mergeType': mode, 'symbols': [{{'name': name, 'newName': 'q'}}]}}}})\n")
+        calls = "gams.set('q', gams.db['p'], mergeType='{}')\ngams.set('q', gams.db['r'], mergeType='{}')\n"
+        connect = ("- GAMSReader: {{symbols: [{{name: p}}, {{name: r}}]}}\n- GAMSWriter:\n    symbols:\n"
+                   "      - {{name: p, newName: q, mergeType: {}}}\n      - {{name: r, newName: q, mergeType: {}}}\n")
+        for modes, expected in ((("replace", "merge"), {**a, **b}), (("merge", "replace"), b),
+                                (("replace", "replace"), b), (("merge", "merge"), {**a, **b, **c})):
+            for language, code in (("Python", python), ("Python", calls), ("Connect", connect)):
+                block = f"{language}:\n{code.format(*modes)}"
+                for source in (f"embeddedCode {block}endEmbeddedCode q\n", f"$onEmbeddedCode {block}$offEmbeddedCode q\n"):
+                    with self.subTest(modes=modes, source=source):
+                        self.assertEqual(self.values(self.gams(head + source), "q"), expected)
+        for modes, expected in ((("default", "merge"), {**a, **b}), (("merge", "default"), b), (("default", "default"), b)):
+            for language, code in (("Python", python), ("Connect", connect)):
+                with self.subTest(modes=modes, language=language):
+                    ctx = self.gams(f"{head}$onMultiR\n$onEmbeddedCode {language}:\n{code.format(*modes)}$offEmbeddedCode q\n")
+                    self.assertEqual(self.values(ctx, "q"), expected)
+        # nor does a later write turn off the domain check of the records before it
+        with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+            self.gams(head + "embeddedCode Python:\ngams.set('v', [('b', 1.0)], domCheck='checked')\n"
+                      "gams.set('v', [('a', 1.0)], mergeType='merge', domCheck='filtered')\nendEmbeddedCode v\n")
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(
