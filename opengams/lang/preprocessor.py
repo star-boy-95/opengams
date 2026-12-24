@@ -1276,6 +1276,7 @@ class Preprocessor:
                 self._unload(action.items)
             else:
                 assert self.gdx_in is not None
+                self.gdx_in.acronyms = [name for name, kind in self.symbols.kinds.items() if kind == "acr"]
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
                 for item in self._domains_first(action.items):

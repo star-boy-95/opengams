@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Functions `ncpvupow`, `ncpvusin`, `sigmoid`** in expressions and equations, with exact first and second derivatives.
 - **Optional IPOPT solver (`ipopt`)** for NLP, QCP, DNLP and CNS, driven by a compiled tape with exact sparse Jacobian and Lagrangian Hessian (`opengams/solvers/nlsystem.py`). Stationary points are certified as locally optimal only after ruling out saddles and maxima, and CNS models as solved only when IPOPT converged and the unscaled residuals vanish. It is the default for CNS and for nonlinear models above 500 rows or columns when installed. Requests for `conopt*`, `knitro`, `minos` or `snopt` use IPOPT instead, with a logged warning and a note in the solver message.
 - Optional extras `ipopt`, `excel` and `manage`; model attributes `domlim`, `resusd` and `iterusd`.
+- MANAGE-WB simulations run from the baseline's GDX file. For Ghana, 2015–2030, `none` reproduces the baseline, and `numtest` (exchange rate +10%) raises nominal GDP by 10% and leaves real GDP and sector output unchanged, all within 1e-6 (`tests/test_m6_scenarios.py`).
 
 ### Changed
 
@@ -47,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
 - An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.
 - `RecursionError` on equations, assignments and conditions with thousands of terms; long linear sums now build in linear time.
+- `$load` and `execute_load` read acronym values, matched by name. They raised an error, which stopped every MANAGE-WB simulation at the file its baseline had written.
+- A scalar that is 0 in a GDX file replaces the scalar's data under `$onMulti`. It was skipped, so a flag declared as 1 stayed on.
+- A symbol declared without domain gets its dimension from the equations that use it even if a load comes before the first solve. The load refused it as a scalar.
 
 ## [0.1.2] - 2026-12-24
 

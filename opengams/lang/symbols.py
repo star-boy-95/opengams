@@ -113,7 +113,9 @@ class SymbolScanner:
         spelling = self.labels
         for key, value in records.items():
             key = tuple([spelling.setdefault(label.lower(), label) for label in key])
-            if value != "" or key not in old:  # an element without text keeps the old text
+            if value == 0.0 and not is_eps(value):  # erases, as in the runtime
+                old.pop(key, None)
+            elif value != "" or key not in old:  # an element without text keeps the old text
                 old[key] = value
         self.data[name] = old
 

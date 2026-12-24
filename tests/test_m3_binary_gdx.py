@@ -235,7 +235,7 @@ class ErrorTest(Temp):
         self.fails(patch(entry, entry[:8] + struct.pack("<i", -1)), "bad symbol")
         self.fails(patch(b"\x05_UEL_" + struct.pack("<i", 2), b"\x05_UEL_" + struct.pack("<i", 2**31 - 1)), "count")
         acronym = patch(struct.pack("<d", 7.5), struct.pack("<d", 3 * 10.0e300))
-        self.fails(acronym, "acronym values are not supported")
+        self.fails(acronym, "acronym number 3 is not declared")
 
     def test_zlib_bomb(self):
         write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5})])

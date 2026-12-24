@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from itertools import chain
 from operator import itemgetter
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
@@ -18,6 +18,8 @@ from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSy
 
 class OgdxFile:
     """An OGDX JSON file with the interface of GdxFile."""
+
+    acronyms: Sequence[str] = ()
 
     def __init__(self, path: str) -> None:
         ctx = ExecutionContext()

@@ -1,0 +1,290 @@
+"""Milestone 6: Baseline -> GDX -> Simulation, homogeneity in the exchange rate and the speed gate (#18).
+
+SMALL_ECONOMY is a synthetic CGE with the structure of MANAGE-WB's run.gms: a baseline unloads every
+symbol, and a simulation reads them back, shocks the exchange rate and solves year by year.
+
+GhanaScenarioTests runs the real model. Set OPENGAMS_MANAGE_WB_DIR to a patched MANAGE-WB checkout,
+which is never part of this repository; the test works on copies.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from opengams import run_gams
+from opengams.errors import OpenGAMSError
+from opengams.gdx.binary import GdxFile
+from opengams.ir import ModelStatus
+
+SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
+HAS_IPOPT = all(importlib.util.find_spec(name) for name in ("numpy", "cyipopt"))
+HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
+MACRO = ("rgdpmp", "gdpmp", "er")
+
+
+def levels(path, *names):
+    """{symbol: {key: level}} of variables in a GDX file, read through the binary reader."""
+    with GdxFile(path) as file:
+        return {name: {key: record[0] for key, record in file.load(name).records.items()} for name in names}
+
+
+# Two sectors, two factors, one traded good at a world price and a fixed foreign transfer. Every
+# nominal variable is proportional to er; Walras' law leaves the market of the traded good redundant.
+SMALL_ECONOMY = """
+$if not set shock $set shock 1
+Set i / trd, ntr /;
+$ifthen %task%==Baseline
+  Set t / 2014*2020 /, tt(t); Singleton Set t0(t) / 2014 /;
+  Parameters be(i) / trd 0.4, ntr 0.7 /, sh(i) / trd 0.45, ntr 0.55 /, ls(t), ks(t), ft(t), p0(i);
+  tt(t) = yes;
+  ls(t) = 100 * 1.02**(t.pos - 1);
+  ks(t) = 80 * 1.035**(t.pos - 1);
+  ft(t) = 5 * 1.01**(t.pos - 1);
+$else
+  Set t, tt(t); Singleton Set t0(t);
+$gdxin bau.gdx
+$load t tt t0
+$gdxin
+  Parameters be(i), sh(i), ls(t), ks(t), ft(t), p0(i);
+$endif
+Set ts(t);
+Positive Variables p(i,t), x(i,t), l(i,t), k(i,t), c(i,t), w(t), r(t);
+Variables y(t), er(t), gdpmp(t), rgdpmp(t), walras(t);
+Equations e_x(i,t), e_l(i,t), e_k(i,t), e_c(i,t), e_y(t), e_ls(t), e_ks(t), e_p(t), e_ntr(t), e_trd(t), e_gdp(t), e_rgdp(t);
+e_x(i,ts(t))..  x(i,t) =e= l(i,t)**be(i) * k(i,t)**(1 - be(i));
+e_l(i,ts(t))..  w(t)*l(i,t) =e= be(i)*p(i,t)*x(i,t);
+e_k(i,ts(t))..  r(t)*k(i,t) =e= (1 - be(i))*p(i,t)*x(i,t);
+e_c(i,ts(t))..  p(i,t)*c(i,t) =e= sh(i)*y(t);
+e_y(ts(t))..    y(t) =e= w(t)*ls(t) + r(t)*ks(t) + er(t)*ft(t);
+e_ls(ts(t))..   sum(i, l(i,t)) =e= ls(t);
+e_ks(ts(t))..   sum(i, k(i,t)) =e= ks(t);
+e_p(ts(t))..    p('trd',t) =e= er(t);
+e_ntr(ts(t))..  x('ntr',t) =e= c('ntr',t);
+e_trd(ts(t))..  x('trd',t) + ft(t) =e= c('trd',t) + walras(t);
+e_gdp(ts(t))..  gdpmp(t) =e= sum(i, p(i,t)*x(i,t));
+e_rgdp(ts(t)).. rgdpmp(t) =e= sum(i, p0(i)*x(i,t));
+Model cge / all /;
+
+$ifthen %task%==Baseline
+  p.l(i,t) = 1; x.l(i,t) = 50; l.l(i,t) = 50; k.l(i,t) = 40; c.l(i,t) = 50; w.l(t) = 0.5; r.l(t) = 0.5; y.l(t) = 90;
+  p0(i) = 1; er.fx(t) = 1;
+$else
+  execute_load 'bau.gdx' p,x,l,k,c,w,r,y,er,gdpmp,rgdpmp,walras,be,sh,ls,ks,ft,p0;
+* the baseline fixed the years it had solved
+  option kill=x.lo, kill=x.up;
+  er.fx(t) = er.l(t0) * %shock%;
+$endif
+p.lo(i,t) = 1e-6; l.lo(i,t) = 1e-6; k.lo(i,t) = 1e-6; w.lo(t) = 1e-6; r.lo(t) = 1e-6;
+
+cge.holdfixed = 1;
+loop(tt,
+  option kill=ts; ts(tt) = yes;
+  solve cge using cns;
+  abort$(cge.modelstat <> 16 or cge.numequ <> cge.numvar) "not solved";
+  x.fx(i,tt) = x.l(i,tt);
+);
+option kill=ts;
+execute_unload '%out%.gdx';
+"""
+
+
+class WorkDir(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.dir = Path(temp.name)
+
+    def run_gams(self, source, **settings):
+        head = "".join(f"$setglobal {name} {value}\n" for name, value in settings.items())
+        return run_gams(head + source, base_dir=str(self.dir))
+
+
+class HandoffTests(WorkDir):
+    """What a simulation needs from the baseline's GDX file; no solver involved."""
+
+    def test_everything_survives_and_past_years_can_be_released(self):
+        self.run_gams(
+            "Set t / 2014*2016 /; Singleton Set t0(t) / 2014 /; Alias (t, tf);\n"
+            "Parameter g(t) / 2015 eps, 2016 3 /; Positive Variable x(t); Variable er(t);\n"
+            "x.l(t) = 1.5 * t.pos; x.fx('2015') = 0.1 + 0.2; x.m('2016') = 7; er.fx(t) = 1 / 3;\n"
+            "execute_unload 'bau.gdx';")
+        ctx = self.run_gams(
+            "Set t; Singleton Set t0(t);\n$gdxin bau\n$load t t0\n$gdxin\n"
+            "Parameter g(t), seen(t), fixed; Positive Variable x(t); Variable er(t);\n"
+            "execute_load 'bau'; seen(t)$g(t) = 1; fixed = x.up('2015');\n"
+            "option kill=x.lo, kill=x.up; er.fx(t) = er.l(t0) * 1.1;\n"
+            "execute_unload 'sim.gdx';")
+        self.assertEqual(set(ctx.params["seen"].values), {("2015",), ("2016",)})
+        self.assertEqual(ctx.params["fixed"].get(()), 0.1 + 0.2)
+        with GdxFile(self.dir / "sim.gdx") as file:
+            x, er = file.load("x").records, file.load("er").records
+            self.assertEqual(file.load("t0").subtype, "singleton")
+        inf = float("inf")
+        self.assertEqual(x, {("2014",): (1.5, 0, 0, inf, 1), ("2015",): (0.1 + 0.2, 0, 0, inf, 1), ("2016",): (4.5, 7, 0, inf, 1)})
+        shocked = 1 / 3 * 1.1
+        self.assertEqual(er, {(year,): (shocked, 0, shocked, shocked, 1) for year in ("2014", "2015", "2016")})
+
+
+    def test_acronyms_are_matched_by_name(self):
+        """Each program numbers its acronyms itself; the closure rule of MANAGE-WB is one."""
+        self.run_gams("Set i / a, b, c /; Acronym red, green; Scalar rule; Parameter p(i); Variable x(i);\n"
+                      "rule = green; p('a') = red; p('b') = 2; x.l('c') = green; execute_unload 'a.gdx';")
+        reader = "Set i / a, b, c /; Acronym {}; Scalar rule, ok; Parameter p(i); Variable x(i);\n{}\n" \
+                 "ok = (rule = green) + (p('a') = red) + (p('b') = 2) + (x.l('c') = green);"
+        for load in ("execute_load 'a.gdx' rule, p, x;", "$gdxin a.gdx\n$load rule p x\n$gdxin"):
+            with self.subTest(load=load):
+                ctx = self.run_gams(reader.format("blue, Green, red", load))
+                self.assertEqual(ctx.params["ok"].get(()), 4.0)
+                with self.assertRaisesRegex(OpenGAMSError, "acronym red is not declared"):
+                    self.run_gams(reader.format("green", load))
+
+    def test_loaded_zero_replaces_the_data_of_a_scalar(self):
+        """A scalar that is 0 has no record in the file, and still switches off a flag that is 1 by default."""
+        self.run_gams("Set i / a, b /; Scalar flag / 1 /; Parameter p(i) / a 1 /; flag = 0; execute_unload 'f.gdx';")
+        for mode in ("$onmulti", "$onmultir"):
+            with self.subTest(mode=mode):
+                ctx = self.run_gams(f"Set i / a, b /; Scalar flag / 1 /, seen; Parameter p(i) / b 3 /;\n{mode}\n"
+                                    "$gdxin f\n$loaddc flag p\n$gdxin\n$ife flag=0 seen = 1;\n")
+                self.assertEqual((ctx.params["flag"].get(()), ctx.params["seen"].get(())), (0.0, 1.0))
+                self.assertEqual(ctx.params["p"].get(("b",)), 3.0 if mode == "$onmulti" else 0.0)
+
+    def test_equation_gives_a_variable_its_dimension_before_the_first_solve(self):
+        source = ("Set t / 1*3 /, k / a, b /, kt(k,t) / a.1, b.3 /; Variables w, two, s; Equations e(t), f;\n"
+                  "e(t).. w(t) + sum(kt(k,t), two(kt)) =e= 0; f.. s =e= sum(t, w(t)); Model m / all /;\n")
+        self.run_gams(source + "w.l(t) = t.pos; two.l(kt) = 5; s.l = 7; execute_unload 'w.gdx', w, two, s;")
+        ctx = self.run_gams(source + "execute_load 'w.gdx', w, two, s;")
+        self.assertEqual(ctx.vars["w"].level, {("1",): 1.0, ("2",): 2.0, ("3",): 3.0})
+        self.assertEqual(ctx.vars["two"].level, {("a", "1"): 5.0, ("b", "3"): 5.0})
+        self.assertEqual(ctx.vars["s"].level, {(): 7.0})
+        with self.assertRaisesRegex(OpenGAMSError, "'s' has 0 dimension"):
+            self.run_gams(source + "execute_load 'w.gdx', s=w;")
+
+
+@unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")
+class SmallEconomyTests(WorkDir):
+    def simulate(self, name, shock):
+        ctx = self.run_gams(SMALL_ECONOMY, task="Simulation", shock=shock, out=name)
+        self.assertEqual(len(ctx.solves), 7)
+        return levels(self.dir / f"{name}.gdx", "p", "x", "w", "y", "walras", *MACRO)
+
+    def test_no_shock_and_numeraire_shock(self):
+        self.run_gams(SMALL_ECONOMY, task="Baseline", out="bau")
+        bau = levels(self.dir / "bau.gdx", "p", "x", "w", "y", "walras", *MACRO)
+        self.assertGreater(bau["rgdpmp"][("2020",)] / bau["rgdpmp"][("2014",)], 1.1)
+        self.assertNotAlmostEqual(bau["p"][("ntr", "2020")], bau["p"][("ntr", "2014")], places=3)
+        for name, shock in (("none", 1.0), ("numtest", 1.1)):
+            sim = self.simulate(name, shock)
+            for symbol, factor in (("p", shock), ("w", shock), ("y", shock), ("gdpmp", shock), ("er", shock),
+                                   ("x", 1.0), ("rgdpmp", 1.0)):
+                self.assertEqual(set(sim[symbol]), set(bau[symbol]))
+                for key, value in bau[symbol].items():
+                    with self.subTest(scenario=name, symbol=symbol, key=key):
+                        self.assertLess(abs(sim[symbol][key] / (factor * value) - 1.0), 1e-9)
+            self.assertLess(max(map(abs, sim["walras"].values())), 1e-7)
+
+
+# Runs one model file as the CLI does, then reports the time it took and checks every solve.
+RUNNER = """
+import json, sys, time
+from opengams.ir import row_violations
+from opengams.lang.runtime import GAMSRuntime
+started = time.perf_counter()
+name = sys.argv[1]
+source = open(name, encoding="utf-8", errors="replace").read()
+ctx = GAMSRuntime(filename=name, allow_exec=True).run_source(source)
+seconds = time.perf_counter() - started
+solves = [(s.model_name, s.problem.num_eqs, s.problem.num_vars, s.result.model_status.value,
+           len(row_violations(s.problem, s.result.primal, 1e-7))) for s in ctx.solves if s.model_name.startswith("cge")]
+json.dump({"seconds": seconds, "solves": solves}, open(sys.argv[2], "w"))
+"""
+
+
+@unittest.skipUnless(SOURCE, "OPENGAMS_MANAGE_WB_DIR is not set")
+@unittest.skipUnless(HAS_IPOPT and HAS_OPENPYXL, "needs cyipopt and openpyxl")
+class GhanaScenarioTests(unittest.TestCase):
+    """Prepare SAM, Baseline 2015-2050, then ``none`` and ``numtest`` 2015-2030."""
+
+    @classmethod
+    def setUpClass(cls):
+        temp = tempfile.TemporaryDirectory(prefix="m6-")
+        cls.addClassCleanup(temp.cleanup)
+        cls.temp = Path(temp.name)
+        cls.report = {}
+        base = cls.temp / "base"
+        shutil.copytree(SOURCE, base, ignore=shutil.ignore_patterns(".git", "GHA"))
+        cls.finish("sam", cls.start("sam", base, "gtapSamV6.gms", "Prepare GTAP SAM", "Version=gtapData9",
+                                    "regName=GHA", "QCPSolver=IPOPT"))
+        cls.finish("bau", cls.start("bau", base, "run.gms", "Baseline", "RegGtapName=GHA",
+                                    "bridgeFile=BaseBridge_GHA_GTAP_9", "lastYear=2100", "lastSimYear=2050",
+                                    "shk_file=none", "nlpSolver=ipopt"))
+        runs = {}
+        for shock in ("none", "numtest"):  # independent of each other, so side by side
+            shutil.copytree(base, cls.temp / shock)
+            runs[shock] = cls.start(shock, cls.temp / shock, "run.gms", "Simulation", "RegGtapName=GHA", "bauFile=GHA_BaU",
+                                    "lastSimYear=2030", f"shk_file={shock}", "outputGDX=on", "nlpSolver=ipopt")
+        for shock, run in runs.items():
+            cls.finish(shock, run)
+        cls.bau = levels(base / "res" / "GHA" / "GHA_BaU.gdx", *MACRO, "xp")
+
+    @classmethod
+    def start(cls, name, root, model, *settings):
+        subprocess.run([sys.executable, "mac/settings.py", *settings], cwd=root, check=True)
+        env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
+        with open(cls.temp / f"{name}.log", "w") as log:
+            run = subprocess.Popen([sys.executable, "-c", RUNNER, model, str(cls.temp / f"{name}.json")],
+                                   cwd=root, env=env, stdout=log, stderr=subprocess.STDOUT)
+        cls.addClassCleanup(run.wait)
+        cls.addClassCleanup(run.kill)
+        return run
+
+    @classmethod
+    def finish(cls, name, run):
+        if run.wait():
+            raise AssertionError(f"{name} failed:\n" + (cls.temp / f"{name}.log").read_text(errors="replace")[-3000:])
+        cls.report[name] = json.loads((cls.temp / f"{name}.json").read_text())
+        print(f"{name}: {cls.report[name]['seconds']:.1f} s", file=sys.stderr)
+
+    def test_every_year_solves_at_the_first_attempt(self):
+        for name, years in (("bau", 36), ("none", 16), ("numtest", 16)):
+            with self.subTest(run=name):
+                solves = self.report[name]["solves"]
+                self.assertEqual(len(solves), years)
+                for model, rows, columns, status, violated in solves:
+                    self.assertEqual((rows, columns, status, violated), (9452, 9452, ModelStatus.SOLVED.value, 0), model)
+
+    def test_baseline_takes_less_than_ten_minutes(self):
+        self.assertLess(self.report["bau"]["seconds"], 600)
+
+    def compare(self, shock, **factors):
+        """Largest relative error of each variable against the baseline times its factor, 2015-2030."""
+        (output,) = (path for path in (self.temp / shock / "res" / "GHA").glob("*.gdx") if path.name != "GHA_BaU.gdx")
+        found = levels(output, *factors)
+        years = {str(year) for year in range(2015, 2031)}
+        for name, factor in factors.items():
+            errors = {}
+            for key, value in self.bau[name].items():
+                if key[-1] in years and abs(value) > 1e-6:
+                    errors[key] = abs(found[name][key] / (factor * value) - 1.0)
+            worst = max(errors, key=errors.get)
+            print(f"{shock} {name}: max relative error {errors[worst]:.2e} at {worst}, {len(errors)} values", file=sys.stderr)
+            with self.subTest(scenario=shock, variable=name):
+                self.assertEqual({key[-1] for key in errors}, years)
+                self.assertLess(errors[worst], 1e-6)
+
+    def test_none_reproduces_the_baseline(self):
+        self.compare("none", rgdpmp=1.0, gdpmp=1.0, er=1.0, xp=1.0)
+
+    def test_numtest_raises_prices_and_no_quantity(self):
+        self.compare("numtest", rgdpmp=1.0, gdpmp=1.1, er=1.1, xp=1.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

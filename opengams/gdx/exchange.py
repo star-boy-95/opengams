@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import replace
 from operator import itemgetter
 from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
 
@@ -29,6 +30,7 @@ class LoadItem(NamedTuple):
 class DataFile(Protocol):
     symbols: SymbolTable
     uels: list[str]
+    acronyms: Sequence[str]  # of the reading program, in the order of declaration
 
     def load(self, name: str) -> GdxSymbol: ...
 
@@ -132,6 +134,8 @@ def _checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) -
         )
     if dim is not None and symbol.dim != dim:
         raise OpenGAMSError(f"{item.target!r} has {dim} dimension(s), but {item.source!r} in the file has {symbol.dim}")
+    if kind == "par" and not symbol.dim and not symbol.records:  # no record means 0, which $onMulti must not skip
+        return replace(symbol, records={(): 0.0})
     return symbol
 
 

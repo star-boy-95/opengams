@@ -1009,6 +1009,19 @@ class GAMSRuntime:
             self._validate_domain_sets(eq.domain, stmt.line)
         self._check_equation_head(eq, stmt)
         eq.definition = stmt
+        for ref in ast.walk(stmt):  # a load may come before the first solve
+            if isinstance(ref, ast.SymbolRef) and ref.indices:
+                symbol = self.ctx.vars.get(ref.name) or self.ctx.params.get(ref.name)
+                if symbol is not None and not symbol.domain:
+                    self.ev.infer_domain(symbol, self._arity(ref.indices))
+
+    def _arity(self, indices: list[ast.IndexArg]) -> int:
+        """Number of positions that ``indices`` fill; x(arc(i,j)) and x(arc) fill two."""
+        return sum(
+            1 if not isinstance(arg.expr, ast.SymbolRef)
+            else self._arity(arg.expr.indices) if arg.expr.indices else self.ctx.dimension([arg.expr.name])
+            for arg in indices
+        )
 
     def _equation_scope(self, stmt: ast.EqDef) -> Scope:
         scope = Scope(Unit(), {}, {}, in_equation=True)
@@ -1076,6 +1089,7 @@ class GAMSRuntime:
         if path is None:
             raise OpenGAMSError(f"File not found: {stmt.filename}")
         file = open_data(path)
+        file.acronyms = self.ctx.acronyms
         try:
             items, new = stmt.items, []
             if not items:
