@@ -9,6 +9,7 @@ Handles GAMS conventions:
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 from opengams.errors import LexError
@@ -28,16 +29,22 @@ class Token:
 
 MULTI_OPS = (
     "=e=", "=l=", "=g=", "=n=",
-    "..", "**", "++", "--", "<>", "<=", ">=",
+    "..", "**", "++", "--", "<=>", "->", "<>", "<=", ">=",
 )
 
-SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%")
+SINGLE_CHARS = set("+-*/^$()[]{},;:=<>.%@#")
+OPENING = {")": "(", "]": "[", "}": "{"}
+# Runs matched at once: character-by-character scanning dominated the parse of long programs
+_BLANKS = re.compile(r"[ \t\r]+")
+_WORD = re.compile(r"\w+")
+
 
 def tokenize(pre: PreprocessedSource) -> list[Token]:
     """Tokenize preprocessed GAMS source into a stream of Tokens."""
     src = pre.text
     n = len(src)
     tokens: list[Token] = []
+    brackets: list[int] = []  # token indices of the open ( [ {
     i = 0
     line = 1
     col = 1
@@ -47,7 +54,8 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
 
         # Newline
         if ch == "\n":
-            tokens.append(Token("NEWLINE", "\n", line, col, i))
+            if not tokens or tokens[-1].kind != "NEWLINE":  # runs of blank lines would slow the parser down
+                tokens.append(Token("NEWLINE", "\n", line, col, i))
             i += 1
             line += 1
             col = 1
@@ -55,8 +63,9 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
 
         # Whitespace
         if ch in (" ", "\t", "\r"):
-            i += 1
-            col += 1
+            end = _BLANKS.match(src, i).end()
+            col += end - i
+            i = end
             continue
 
         # Quoted string ('...' or "...")
@@ -121,6 +130,25 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             tokens.append(Token("NUMBER", src[start_i:i], line, start_col, start_off))
             continue
 
+        # Identifier
+        if ch.isalpha() or ch == "_":
+            start_col = col
+            start_off = i
+            start_i = i
+            end = _WORD.match(src, i).end()
+            col += end - i
+            i = end
+            if line in pre.code_blocks and src[start_i:i].lower().removeprefix("continue").startswith("embeddedcode"):
+                block = pre.code_blocks[line]
+                tokens.append(Token("CODE", str(line), line, start_col, start_off))
+                for _ in range(block.last_line - line):
+                    i = src.index("\n", i) + 1
+                i += block.end_col
+                line, col = block.last_line, block.end_col + 1
+                continue
+            tokens.append(Token("IDENT", src[start_i:i], line, start_col, start_off))
+            continue
+
         # Multi-character operators (check case-insensitively for =e=, =l=, =g=, =n=)
         matched_op = None
         for op in MULTI_OPS:
@@ -134,31 +162,15 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             col += len(matched_op)
             continue
 
-        # Identifier
-        if ch.isalpha() or ch == "_":
-            start_col = col
-            start_off = i
-            start_i = i
-            i += 1
-            col += 1
-            while i < n and (src[i].isalnum() or src[i] == "_"):
-                i += 1
-                col += 1
-            if line in pre.code_blocks and src[start_i:i].lower().removeprefix("continue").startswith("embeddedcode"):
-                block = pre.code_blocks[line]
-                tokens.append(Token("CODE", str(line), line, start_col, start_off))
-                for _ in range(block.last_line - line):
-                    i = src.index("\n", i) + 1
-                i += block.end_col
-                line, col = block.last_line, block.end_col + 1
-                continue
-            tokens.append(Token("IDENT", src[start_i:i], line, start_col, start_off))
-            continue
-
         # Single-character punctuation / operators
         if ch in SINGLE_CHARS:
             kind = "PUNCT" if ch in "()[]{},;:%" else "OP"
             tokens.append(Token(kind, ch, line, col, i))
+            if ch in "([{":
+                brackets.append(len(tokens) - 1)
+            elif ch in OPENING and brackets and tokens[brackets[-1]].value == OPENING[ch]:
+                # [ ] and { } mean ( ); a mismatched pair keeps its spelling, so the parser rejects it
+                tokens[brackets.pop()].value, tokens[-1].value = "(", ")"
             i += 1
             col += 1
             continue

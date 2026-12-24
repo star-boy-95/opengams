@@ -38,7 +38,11 @@ class StringLit(Expr):
 
 @dataclass
 class IndexArg(Node):
-    """A single index argument such as i, 'seattle', t-1, t+1, t--1, t++1, t-k."""
+    """A single index argument such as i, 'seattle', t-1, t+1, t--1, t++1, t-k.
+
+    ``expr`` is a StringLit, or a SymbolRef: an index, or a set filter with its own ``indices``
+    such as arc(i,j) in ``x(arc(i,j)) = 1`` or ``sum((arc(i,j),k), ...)``.
+    """
 
     expr: Expr = field(default_factory=Expr)
     lag: int = 0
@@ -64,7 +68,7 @@ class UnaryOp(Expr):
 
 @dataclass
 class BinaryOp(Expr):
-    op: str = ""  # '+', '-', '*', '/', '**', '=', '<>', '<', '<=', '>', '>=', 'and', 'or', 'xor'
+    op: str = ""  # '+', '-', '*', '/', '**', '=', '<>', '<', '<=', '>', '>=', 'and', 'or', 'xor', 'imp', 'eqv'
     left: Expr = field(default_factory=Expr)
     right: Expr = field(default_factory=Expr)
 
@@ -79,11 +83,10 @@ class DollarCond(Expr):
 
 @dataclass
 class DomainSpec(Node):
-    """Domain specification for aggregations/loops: e.g. (i, j)$(cond) or i."""
+    """Domain of an aggregation, loop or equation definition: i, (i,j)$(cond), arc(i,j), (arc(i,j),k)."""
 
-    indices: list[str] = field(default_factory=list)
-    set_ref: Optional[str] = None  # Optional explicit subset/relation name like arc(i,j)
-    cond: Optional[Expr] = None
+    items: list[IndexArg] = field(default_factory=list)
+    cond: Optional[Expr] = None  # several conditions are joined with "and"
 
 
 @dataclass
@@ -126,6 +129,7 @@ class SetDeclItem(Node):
     description: str = ""
     elements: list[SetEntry] = field(default_factory=list)
     has_data: bool = False
+    singleton: bool = False
 
 
 @dataclass
@@ -136,6 +140,23 @@ class SetDecl(Statement):
 @dataclass
 class AliasDecl(Statement):
     names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class AcronymDecl(Statement):
+    names: list[str] = field(default_factory=list)
+
+
+@dataclass
+class FileDeclItem(Node):
+    name: str = ""
+    description: str = ""
+    path: str = ""  # external name; empty: <name>.put
+
+
+@dataclass
+class FileDecl(Statement):
+    items: list[FileDeclItem] = field(default_factory=list)
 
 
 @dataclass
@@ -207,7 +228,7 @@ class EqDef(Statement):
     """Equation definition: eq_name(i,j)$(cond).. lhs =e= rhs;"""
 
     name: str = ""
-    indices: list[str] = field(default_factory=list)
+    indices: list[IndexArg] = field(default_factory=list)
     cond: Optional[Expr] = None
     lhs: Expr = field(default_factory=Expr)
     sense: str = "=e="  # '=e=', '=l=', '=g=', '=n='
@@ -220,6 +241,7 @@ class ModelDeclItem(Node):
     description: str = ""
     equations: list[str] = field(default_factory=list)  # ['all'] or list of eq names
     excluded_equations: list[str] = field(default_factory=list)
+    pairs: dict[str, str] = field(default_factory=dict)  # MCP pairing eq.var: {equation: variable}
 
 
 @dataclass
@@ -279,6 +301,24 @@ class WhileStmt(Statement):
 
 
 @dataclass
+class RepeatStmt(Statement):
+    """repeat( body until cond );"""
+
+    body: list[Statement] = field(default_factory=list)
+    cond: Expr = field(default_factory=Expr)
+
+
+@dataclass
+class BreakStmt(Statement):
+    cond: Optional[Expr] = None
+
+
+@dataclass
+class ContinueStmt(Statement):
+    cond: Optional[Expr] = None
+
+
+@dataclass
 class ForStmt(Statement):
     var_name: str = ""
     start: Expr = field(default_factory=Expr)
@@ -292,6 +332,28 @@ class ForStmt(Statement):
 class AbortStmt(Statement):
     cond: Optional[Expr] = None
     message: str = ""
+    items: list[Expr] = field(default_factory=list)  # symbols to display after the message
+
+
+@dataclass
+class PutItem(Node):
+    """One item of a put statement: a line break, a cursor move or a value with its format."""
+
+    kind: str = "value"  # 'value', '/' (new line), '@' (column) or '#' (row)
+    expr: Optional[Expr] = None  # text, number or set reference; the target of '@' and '#'
+    justify: str = ""  # '<' left, '>' right, '<>' centred; empty: file default
+    width: Optional[Expr] = None
+    decimals: Optional[Expr] = None
+
+
+@dataclass
+class PutStmt(Statement):
+    """put, puttl, puthd, putclose, putpage and put_utility[$cond] [file] items;"""
+
+    action: str = "put"
+    cond: Optional[Expr] = None
+    files: list[tuple[str, list[PutItem]]] = field(default_factory=list)  # "" = the current file
+    utility: Optional[Expr] = None  # first item of put_utility: 'log', 'shell', ...
 
 
 @dataclass

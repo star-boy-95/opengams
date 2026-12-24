@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+from itertools import chain
+from operator import itemgetter
 from typing import Any, Iterable, Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, is_eps
+from opengams.gdx.model import VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, is_eps
 from opengams.gdx.ogdx import load_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
@@ -35,37 +37,33 @@ def store(
 ) -> None:
     """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels."""
     name = ctx.resolve_set_name(name)
-    folded: dict[str, str] = {}
-    for key in records:
-        for label in key:
-            if label not in folded:
-                folded[label] = label.lower()
-                labels.setdefault(folded[label], label)
-    data = ((tuple([folded[label] for label in key]), value) for key, value in records.items())
+    folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
+    for label, low in folded.items():
+        labels.setdefault(low, label)
+    if symbol.dim:
+        keys = zip(*[map(folded.__getitem__, map(itemgetter(n), records)) for n in range(symbol.dim)])
+    else:
+        keys = iter(records)
+    data = zip(keys, records.values())
     target = {"set": ctx.sets, "par": ctx.params, "var": ctx.vars, "equ": ctx.eqs}[symbol.kind][name]
     if not target.domain and symbol.dim > (symbol.kind == "set"):  # declared without domain: the data decide
         target.domain = ["*"] * symbol.dim
     if isinstance(target, SetSymbol):
         if replace:
-            target.elements.clear()
-            target.element_set.clear()
-            target.element_descs.clear()
+            target.clear()
         for key, text in data:
             target.add(key, text)
     elif isinstance(target, ParamSymbol):
         target.is_scalar = not target.domain
         if replace:
-            target.values.clear()
-            target.eps_keys.clear()
-        for key, value in data:
-            target.set(key, value, is_eps=is_eps(value))
+            target.clear()
+        target.load(list(records.values()), keys)
     else:
         if isinstance(target, EqSymbol) and (replace or not target.loaded_type):
             target.loaded_type = symbol.subtype
-        fields = (target.level, target.marginal, target.lower, target.upper, target.scale)
+        fields = target.fields()
         if replace:
-            for values in fields:
-                values.clear()
+            target.clear()
         low, up = target.default_bounds() if isinstance(target, VarSymbol) else (None, None)
         defaults = (0.0, 0.0, low, up, 1.0)
         for key, record in data:
@@ -111,17 +109,16 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         elements = ctx.sets[name]
         dim = ctx.set_dimension(elements)
         out = GdxSymbol(name, "set", dim, elements.description, _domain(elements.domain, dim))
+        out.subtype = "singleton" if elements.singleton else ""
         if records:
             texts = elements.element_descs
             out.records = {spell(key): texts.get(key, "") for key in elements.elements}
     elif name in ctx.params:
         parameter = ctx.params[name]
-        dim = len(next(iter(parameter.values or parameter.eps_keys), ())) or ctx.dimension(parameter.domain)
+        dim = len(next(iter(parameter.values), ())) or ctx.dimension(parameter.domain)
         out = GdxSymbol(name, "par", dim, parameter.description, _domain(parameter.domain, dim))
         if records:
-            eps = parameter.eps_keys
-            out.records = {spell(key): EPS if key in eps else value for key, value in parameter.values.items()}
-            out.records.update((spell(key), EPS) for key in eps if key not in parameter.values)
+            out.records = {spell(key): value for key, value in parameter.values.items()}
     elif name in ctx.vars or name in ctx.eqs:
         variable = ctx.vars.get(name) or ctx.eqs[name]
         dim = ctx.dimension(variable.domain)
@@ -134,7 +131,8 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
             low, up = {"g": (0.0, VAR_DEFAULTS["free"][3]), "l": (VAR_DEFAULTS["free"][2], 0.0),
                        "n": VAR_DEFAULTS["free"][2:4]}.get(out.subtype, (0.0, 0.0))
         if records:
-            fields = (variable.level, variable.marginal, variable.lower, variable.upper, variable.scale)
+            variable.expand(ctx.members)
+            fields = variable.fields()
             defaults = (0.0, 0.0, low, up, 1.0)
             for key in dict.fromkeys(key for values in fields for key in values):
                 out.records[spell(key)] = tuple(
@@ -191,7 +189,9 @@ def unload(
     folder = os.path.dirname(path)
     if folder:
         os.makedirs(folder, exist_ok=True)
-    write_gdx(path, export_symbols(ctx, labels, items), uels=labels.values(), compress=compress)
+    write_gdx(
+        path, export_symbols(ctx, labels, items), uels=labels.values(), compress=compress, acronyms=ctx.acronyms
+    )
 
 
 class ContextStore:

@@ -15,6 +15,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Binary GDX (`opengams/gdx/binary.py`)**: reads and writes GDX version 7 in pure Python, with set texts, variables, equations, domains, aliases, `EPS`, infinities, `NA` and `UNDF`. `$gdxin`, `$gdxout`, the `$load` family, `$unload`, `execute_load`, `execute_loaddc` and `execute_unload` use it, with renaming and projection (`a<b.dim1`). OGDX JSON files still work everywhere, and now store equation types. Each load statement checks domains against the sets it leaves behind, in whatever order the symbols are listed, and a failed `execute_load` changes nothing.
 - **Built-in `gdxxrw` (`opengams/gdx/excel.py`)**: `$call gdxxrw ...` and `execute 'gdxxrw ...'` run inside OpenGAMS on `openpyxl` (`pip install opengams[excel]`), for reading and writing `.xlsx`.
 - **Embedded Python (`opengams/lang/embedded.py`)** at compile and execution time with `--allow-exec`: `gams.get`, `gams.set`, `gams.db`, `gams.ws` and `gams.printLog`. Environment variables it sets reach `%sysenv.x%`. GAMS Connect raises `NotSupportedError`.
+- **Sparse execution engine (`opengams/lang/evaluator.py`, `storage.py`)**: statements and equations are compiled once into closures, and `$` conditions, set filters and zero factors are joined through hash indexes instead of walking the Cartesian product. MANAGE-WB's `gtapSamV6.gms` runs from start to finish for Ghana without GAMS, and its balancing problem has the same rows, coefficients, bounds and levels as the one GAMS generates. A loop sees changes its body makes to its `$` condition, and `0 * INF`, `0 * NA` and `0 * UNDF` are never skipped.
+- **Exact extended range arithmetic (`opengams/lang/arith.py`)** for `EPS`, `NA`, `UNDF` and infinities, following the GAMS tables, with `mapVal` and `$onUndf`.
+- **Statements**: `singleton set`, `acronym`, `alias(x,*)`, `file`/`put`/`put_utility`, `repeat`, `break`, `continue`, `abort` with symbols, `option kill=x.lo`, `option seed`, set filters as indices, equation heads such as `e(ts(t))..`, symbols without declared domain, models built from models, `[]` and `{}`.
+- **Functions** `uniform`, `uniformInt`, `normal`, `timeElapsed`, `execError`, `heapSize`, `centropy`, `edist`, `errorf`, `frac`, `fact` and more; **attributes** `.scale`, `.range`, `.tl`, `.te`, `.ts`, `.off`, `.len`, and `numinfes`, `suminfes`, `resgen`, `optfile`, `solvelink`, `savepoint`.
 - **`execute 'command'`** and `errorLevel`, with `--allow-exec`; the literal `na` in expressions.
 - **`$onmulti`, `$onmultir` and `$ondotl`** semantics at run time.
 - **`CNS` models**: `Solve m using CNS;` (no objective), a squareness check (equality rows vs. unfixed variables), model status `16 Solved`, `option cns = ...`, and CNS models in the Python API.
@@ -24,6 +28,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- IPOPT runs on one OpenMP thread unless `OMP_NUM_THREADS` is set. Threads made these sparse solves several times slower, and different from run to run.
+- Comparisons and conditions are exact: `1e-20` is true, and values within `1e-12` are no longer equal.
+- `a ** b` with a negative `a`, and `power(a,n)` with a fractional `n`, are errors in numeric expressions, as in GAMS.
+- Sets are visited in the order of the program's labels; `ord` and lags are refused on a set whose data come in another order.
+- `holdfixed` removes fixed variables from the generated model, and variables without any coefficient are left out, so `numvar` and `numequ` agree with GAMS.
+- After an unsuccessful solve, `.l` and `.m` keep the last point of the solver instead of being cleared, if it returned one.
 - `%name%` follows GAMS scoping: `$set` is visible in included files but no longer in the including file, and quotes around a value are removed.
 - `execute_load` leaves out records outside the declared domain, as GAMS does, and logs how many; use `execute_loaddc` to make them an error. `execute_unload` writes binary GDX unless the file name ends in `.json`.
 - `%sysenv.x%` and the names of included, GDX and Excel files match without case when there is no exact match.

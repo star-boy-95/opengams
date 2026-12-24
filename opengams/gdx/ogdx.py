@@ -91,19 +91,9 @@ def context_to_ogdx_dict(
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
-        eps_keys = getattr(sym, "eps_keys", set())
-        ordered_keys = list(sym.values.keys())
-        seen_keys = set(ordered_keys)
-        for ek in sorted(eps_keys):
-            if ek not in seen_keys:
-                ordered_keys.append(ek)
-                seen_keys.add(ek)
-        entries: list[dict[str, Any]] = []
-        for k in ordered_keys:
-            if k in eps_keys:
-                entries.append({"key": list(k), "value": "EPS"})
-            else:
-                entries.append({"key": list(k), "value": _clean_num(sym.values[k])})
+        entries = [
+            {"key": list(k), "value": _clean_num(v) if v else "EPS"} for k, v in sym.values.items()
+        ]
         payload["parameters"][name] = {
             "domain": flat(sym.domain),
             "description": sym.description,
@@ -114,6 +104,7 @@ def context_to_ogdx_dict(
     for name, sym in ctx.vars.items():
         if want is not None and name not in want:
             continue
+        sym.expand(ctx.members)
         keys = _var_record_keys(sym)
         payload["variables"][name] = {
             "domain": flat(sym.domain),
@@ -402,9 +393,7 @@ def load_ogdx(
         if sym is None:
             sym = SetSymbol(name=low, domain=dom, description=desc)
         else:
-            sym.elements.clear()
-            sym.element_set.clear()
-            sym.element_descs.clear()
+            sym.clear()
             if not sym.domain and set_dims[low] > 1:
                 sym.domain = ["*"] * set_dims[low]
         for elem in elems:
@@ -415,15 +404,10 @@ def load_ogdx(
         sym = ctx.params.get(low)
         if sym is None:
             sym = ParamSymbol(name=low, domain=dom, description=desc, is_scalar=is_scalar)
-        sym.values.clear()
-        if hasattr(sym, "eps_keys"):
-            sym.eps_keys.clear()
+        sym.clear()
         for key, is_eps, val in parsed_entries:
-            if is_eps:
-                sym.eps_keys.add(key)
-                sym.values.pop(key, None)
-            elif val is not None:
-                sym.set(key, val)
+            if is_eps or val is not None:
+                sym.set(key, val or 0.0, is_eps)
         ctx.params[low] = sym
 
     for low, dom, vtype, desc, parsed_vrecs in staged_vars:
@@ -431,12 +415,7 @@ def load_ogdx(
         if sym is None:
             sym = VarSymbol(name=low, domain=dom, var_type=vtype, description=desc)
         else:
-            sym.level.clear()
-            sym.marginal.clear()
-            sym.lower.clear()
-            sym.upper.clear()
-            if hasattr(sym, "fixed"):
-                sym.fixed.clear()
+            sym.clear()
         dlo, dup = sym.default_bounds()
         for key, lvl, mrg, lo, up in parsed_vrecs:
             if lvl is not None:
@@ -490,11 +469,12 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         headers = list(p.domain) + ["value"]
         writer.writerow(headers)
         for k, v in p.values.items():
-            writer.writerow(list(k) + [v])
+            writer.writerow(list(k) + [v or "EPS"])
         return buf.getvalue()
 
     if name in ctx.vars:
         v = ctx.vars[name]
+        v.expand(ctx.members)
         headers = list(v.domain) + ["lower", "level", "upper", "marginal"]
         writer.writerow(headers)
         keys = _var_record_keys(v)

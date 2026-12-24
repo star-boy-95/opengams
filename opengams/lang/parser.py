@@ -9,6 +9,7 @@ from opengams.errors import LexError, ParseError
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import NA, UNDF
 from opengams.lang import ast_nodes as ast
+from opengams.lang.arith import ACRONYM
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -31,7 +32,15 @@ DECL_KEYWORDS = {
     "for",
     "abort",
     "execute_unload", "execute_load", "execute_loaddc", "execute",
+    "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
+    "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
 }
+PUT_ACTIONS = {
+    "put": "put", "puttl": "puttl", "puttitle": "puttl", "puthd": "puthd", "putheader": "puthd",
+    "putclose": "putclose", "putpage": "putpage", "put_utility": "put_utility", "put_utilities": "put_utility",
+}
+# Attributes of set elements and identifiers that take no index: the "(" after them starts another put item
+_UNINDEXED_ATTRS = {"tl", "ts", "tn"}
 
 VAR_TYPE_KEYWORDS = {"free", "positive", "nonnegative", "negative", "binary", "integer"}
 AGGREGATE_FUNCS = {"sum", "prod", "smin", "smax"}
@@ -40,7 +49,7 @@ PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "mcp", "cns
 
 # Switches that change the meaning of data or statements in ways the runtime does not implement yet.
 _UNIMPLEMENTED_MODES = {
-    "delim", "dotscale", "embedded", "end", "eps", "epstozero", "undf", "uni", "warning",
+    "delim", "dotscale", "embedded", "end", "eps", "epstozero", "uni", "warning",
 }
 
 
@@ -83,6 +92,20 @@ class GAMSParser:
         self.tokens = tokens
         self.pre = pre
         self.pos = 0
+        self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
+        self.files: set[str] = set()
+        self._more_aliases = False  # inside "alias (a,b), (c,d);"
+        self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
+        self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
+        stack: list[int] = []
+        for index, token in enumerate(tokens):
+            if token.kind == "PUNCT":
+                if token.value == "(":
+                    stack.append(index)
+                elif token.value == ")" and stack:
+                    stack.pop()
+                elif token.value == "," and stack:
+                    self._comma_parens.add(stack[-1])
 
     # ------------------------------------------------------------------
     # Token navigation helpers
@@ -94,18 +117,26 @@ class GAMSParser:
             return self.tokens[-1]
         return self.tokens[idx]
 
-    def peek_non_nl(self, offset: int = 0) -> Token:
-        """Peek the offset-th non-NEWLINE token ahead."""
-        idx = self.pos
-        seen = 0
-        while idx < len(self.tokens):
-            tok = self.tokens[idx]
-            if tok.kind != "NEWLINE":
-                if seen == offset:
-                    return tok
-                seen += 1
-            idx += 1
-        return self.tokens[-1]
+    def peek_non_nl(self) -> Token:
+        """The next token that is not a NEWLINE."""
+        tok = self.tokens[self.pos]
+        return self.peek(1) if tok.kind == "NEWLINE" else tok  # the lexer emits no two NEWLINEs in a row
+
+    def _at(self, value: str) -> bool:
+        """Whether the next token on this line is the punctuation or operator ``value``."""
+        tok = self.peek()
+        return tok.value == value and tok.kind in ("PUNCT", "OP")
+
+    def _ends_statement(self) -> bool:
+        tok = self.peek()
+        return tok.kind == "EOF" or (tok.kind == "PUNCT" and tok.value in (";", ")"))
+
+    def _at_keyword(self) -> bool:
+        """Whether a reserved word follows, which ends a statement that lacks its ';'."""
+        tok = self.peek()
+        if tok.kind != "IDENT" or (self.peek(1).value == "." and tok.value.lower() == "file"):
+            return False
+        return tok.value.lower() in DECL_KEYWORDS | {"else", "elseif", "until"}
 
     def skip_newlines(self) -> None:
         while self.pos < len(self.tokens) and self.tokens[self.pos].kind == "NEWLINE":
@@ -174,11 +205,32 @@ class GAMSParser:
             self.advance()
             self.consume_optional_semicolon()
             return ast.EmbeddedCodeStmt(line=tok.line, block=self.pre.code_blocks[tok.line])
+        if self._more_aliases and tok.value == "(":
+            return self.parse_alias_decl()
         if tok.kind != "IDENT":
             raise ParseError(f"Unexpected token {tok.value!r} at start of statement", tok.line, tok.col)
 
         kw = tok.value.lower()
 
+        if kw in PUT_ACTIONS:
+            return self.parse_put_stmt()
+        if kw in ("putclear", "putfmcl"):
+            raise ParseError(f"{tok.value} is not supported", tok.line, tok.col)
+        if kw == "singleton":
+            self.advance()
+            nxt = self.peek_non_nl()
+            if nxt.value.lower() not in ("set", "sets"):
+                raise ParseError(f"Expected 'Set(s)' after 'singleton', got {nxt.value!r}", nxt.line, nxt.col)
+            self.skip_newlines()
+            return self.parse_set_decl(singleton=True)
+        if kw in ("acronym", "acronyms"):
+            return self.parse_acronym_decl()
+        if kw in ("file", "files") and self.peek(1).value != ".":  # "file.pw = 80;" sets the current file
+            return self.parse_file_decl()
+        if kw == "repeat":
+            return self.parse_repeat_stmt()
+        if kw in ("break", "continue"):
+            return self.parse_jump_stmt()
         if kw in ("set", "sets"):
             return self.parse_set_decl()
         if kw == "alias":
@@ -334,7 +386,7 @@ class GAMSParser:
     # Sets & Aliases
     # ------------------------------------------------------------------
 
-    def parse_set_decl(self) -> ast.SetDecl:
+    def parse_set_decl(self, singleton: bool = False) -> ast.SetDecl:
         kw = self.advance()
         items: list[ast.SetDeclItem] = []
 
@@ -352,7 +404,7 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             domain = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
 
@@ -371,6 +423,7 @@ class GAMSParser:
                     description=desc,
                     elements=elements,
                     has_data=has_data,
+                    singleton=singleton,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -378,21 +431,74 @@ class GAMSParser:
 
         return ast.SetDecl(line=kw.line, items=items)
 
+    def _expect_name(self) -> Token:
+        """The name of a symbol being declared."""
+        tok = self.expect("IDENT")
+        self.declared.add(tok.value.lower())
+        return tok
+
     def parse_alias_decl(self) -> ast.AliasDecl:
-        kw = self.advance()
+        first = self.peek()
+        if not self._more_aliases:
+            self.advance()
         self.expect("PUNCT", "(")
         names: list[str] = []
         while True:
-            t = self.expect("IDENT")
-            names.append(t.value.lower())
-            self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                self.advance()
-                continue
-            break
+            if self.match("OP", "*"):
+                names.append("*")
+            else:
+                names.append(self._expect_name().value.lower())
+            if not self.match("PUNCT", ","):
+                break
         self.expect("PUNCT", ")")
+        # Each further group of the statement, with or without ",", is a declaration of its own
+        self.match("PUNCT", ",")
+        self._more_aliases = self.peek_non_nl().value == "("
+        if not self._more_aliases:
+            self.consume_optional_semicolon()
+        return ast.AliasDecl(line=first.line, names=names)
+
+    def parse_acronym_decl(self) -> ast.AcronymDecl:
+        kw = self.advance()
+        names: list[str] = []
+        while True:
+            self.skip_newlines()
+            if self.match("PUNCT", ","):
+                continue
+            if self._ends_statement() or (names and self._at_keyword()):
+                break
+            names.append(self._expect_name().value.lower())
+            self.acronyms.setdefault(names[-1], ACRONYM * (len(self.acronyms) + 1))
+            self._read_description_until_delim()
         self.consume_optional_semicolon()
-        return ast.AliasDecl(line=kw.line, names=names)
+        return ast.AcronymDecl(line=kw.line, names=names)
+
+    def parse_file_decl(self) -> ast.FileDecl:
+        kw = self.advance()
+        items: list[ast.FileDeclItem] = []
+        while True:
+            self.skip_newlines()
+            if self.match("PUNCT", ","):
+                continue
+            if self._ends_statement() or (items and self._at_keyword()):
+                break
+            name_tok = self._expect_name()
+            item = ast.FileDeclItem(line=name_tok.line, name=name_tok.value.lower())
+            item.description = self._read_description_until_delim()
+            if self.peek_non_nl().value == "/":
+                self.skip_newlines()
+                path = self._extract_slash_block().strip()
+                if path[:1] in ("'", '"') and path[-1:] == path[:1]:
+                    path = path[1:-1]
+                    if not path:
+                        raise ParseError("A put file that writes to the log (/''/) is not supported", item.line)
+                item.path = path
+                if not (self.peek().kind == "NEWLINE" or self.peek().value == "," or self._ends_statement()):
+                    raise ParseError("Quote a file name that contains '/'", item.line)
+            self.files.add(item.name)
+            items.append(item)
+        self.consume_optional_semicolon()
+        return ast.FileDecl(line=kw.line, items=items)
 
     # ------------------------------------------------------------------
     # Scalars, Parameters, Tables
@@ -416,7 +522,7 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             desc = self._read_description_until_delim(stop_on_slash=True)
             val: Optional[float] = None
             is_eps = False
@@ -426,7 +532,7 @@ class GAMSParser:
                 has_data = True
                 if raw:
                     is_eps = raw.lower() == "eps"
-                    val = _parse_gams_number(raw, name_tok.line)
+                    val = _parse_gams_number(raw, name_tok.line, self.acronyms)
             items.append(
                 ast.ScalarDeclItem(
                     line=name_tok.line,
@@ -460,7 +566,7 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             domain = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
 
@@ -469,7 +575,7 @@ class GAMSParser:
             has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block()
-                data, eps_keys = _parse_param_data(raw, len(domain), name_tok.line)
+                data, eps_keys = _parse_param_data(raw, len(domain), name_tok.line, acronyms=self.acronyms)
                 has_data = True
 
             items.append(
@@ -490,7 +596,7 @@ class GAMSParser:
 
     def parse_table_decl(self) -> ast.TableDecl:
         kw = self.advance()
-        name_tok = self.expect("IDENT")
+        name_tok = self._expect_name()
         domain = self._parse_optional_domain()
         desc = self._read_description_until_delim(stop_on_slash=False)
 
@@ -516,7 +622,7 @@ class GAMSParser:
         end_off = semi_tok.raw_offset
         raw_table = self.pre.text[start_off:end_off]
 
-        data, eps_keys = _parse_table_body(raw_table, len(domain), name_tok.line)
+        data, eps_keys = _parse_table_body(raw_table, len(domain), name_tok.line, acronyms=self.acronyms)
         return ast.TableDecl(
             line=kw.line,
             name=name_tok.value.lower(),
@@ -564,7 +670,7 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             domain = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
             initial_attrs: list[tuple[tuple[str, ...], str, float]] = []
@@ -602,7 +708,7 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             domain = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=False)
             items.append(
@@ -620,13 +726,15 @@ class GAMSParser:
 
     def parse_eq_def(self) -> ast.EqDef:
         name_tok = self.expect("IDENT")
-        indices: list[str] = []
-        if self.peek().kind == "PUNCT" and self.peek().value == "(":
-            indices = self._parse_optional_domain()
-
-        cond: Optional[ast.Expr] = None
-        if self.match("OP", "$"):
-            cond = self._parse_dollar_cond_expr()
+        indices: list[ast.IndexArg] = []
+        if self._at("("):
+            self.advance()
+            indices = self._parse_index_list()
+            for arg in indices:
+                if arg.lag_expr is not None:
+                    raise ParseError("A lag or lead cannot be part of an equation domain", arg.line)
+        conds: list[ast.Expr] = []
+        self._parse_conditions(conds)
 
         self.expect("OP", "..")
         lhs = self.parse_expr()
@@ -645,7 +753,7 @@ class GAMSParser:
             line=name_tok.line,
             name=name_tok.value.lower(),
             indices=indices,
-            cond=cond,
+            cond=_all_of(conds),
             lhs=lhs,
             sense=sense,
             rhs=rhs,
@@ -673,13 +781,14 @@ class GAMSParser:
             if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
                 break
 
-            name_tok = self.expect("IDENT")
+            name_tok = self._expect_name()
             desc = self._read_description_until_delim(stop_on_slash=True)
             eqs: list[str] = ["all"]
             excluded_eqs: list[str] = []
+            pairs: dict[str, str] = {}
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block()
-                eqs, excluded_eqs = _parse_model_equations(raw, name_tok.line)
+                eqs, excluded_eqs, pairs = _parse_model_equations(raw, name_tok.line)
             items.append(
                 ast.ModelDeclItem(
                     line=name_tok.line,
@@ -687,6 +796,7 @@ class GAMSParser:
                     description=desc,
                     equations=eqs,
                     excluded_equations=excluded_eqs,
+                    pairs=pairs,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -713,31 +823,30 @@ class GAMSParser:
         sense = "minimizing"
         objective = ""
 
-        # GAMS allows either:
-        #   solve m using lp minimizing z;
-        #   solve m minimizing z using lp;
-        for _ in range(2):
+        # "using" and the direction may come in either order
+        seen: set[str] = set()
+        while True:
             self.skip_newlines()
             nxt = self.peek()
-            if nxt.kind != "IDENT":
-                break
-            low = nxt.value.lower()
-            if low == "using":
-                self.advance()
-                pt = self.expect("IDENT").value.lower()
-                if pt not in PROBLEM_TYPES:
-                    raise ParseError(f"Unknown problem type {pt!r}", nxt.line, nxt.col)
-                problem_type = pt
-            elif low in ("minimizing", "minimising", "min"):
-                self.advance()
-                sense = "minimizing"
-                objective = self.expect("IDENT").value.lower()
-            elif low in ("maximizing", "maximising", "max"):
-                self.advance()
-                sense = "maximizing"
-                objective = self.expect("IDENT").value.lower()
+            low = nxt.value.lower() if nxt.kind == "IDENT" else ""
+            if low in ("using", "use"):
+                part = "using"
+            elif low in ("minimizing", "minimising", "min", "maximizing", "maximising", "max"):
+                part = "direction"
             else:
                 break
+            if part in seen:
+                raise ParseError(f"Solve statement repeats {nxt.value!r}", nxt.line, nxt.col)
+            seen.add(part)
+            self.advance()
+            value = self.expect("IDENT").value.lower()
+            if part == "using":
+                if value not in PROBLEM_TYPES:
+                    raise ParseError(f"Unknown problem type {value!r}", nxt.line, nxt.col)
+                problem_type = value
+            else:
+                sense = "minimizing" if low.startswith("min") else "maximizing"
+                objective = value
 
         self.consume_optional_semicolon()
         if problem_type == "cns":
@@ -777,12 +886,11 @@ class GAMSParser:
         kw = self.advance()
         opts: dict[str, Any] = {}
         items: list[tuple[str, str, Any]] = []
-        while True:
+        while True:  # commas between the options are optional
             self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ";":
-                self.advance()
-                break
-            if self.peek().kind == "EOF":
+            if self.match("PUNCT", ","):
+                continue
+            if self._ends_statement() or (items and self._at_keyword()):
                 break
             key = self.expect("IDENT").value.lower()
             val: Any = True
@@ -802,6 +910,8 @@ class GAMSParser:
                 elif not neg and t.kind in ("IDENT", "STRING"):
                     self.advance()
                     val = t.value.lower() if t.kind == "IDENT" else t.value
+                    if t.kind == "IDENT" and self.match("OP", ".", skip_nl=False):  # kill=x.l
+                        val += "." + self.expect("IDENT", skip_nl=False).value.lower()
                 else:
                     raise ParseError(f"Invalid option value {t.value!r}", t.line, t.col)
             elif self.peek().kind == "PUNCT" and self.peek().value == ":":
@@ -816,33 +926,57 @@ class GAMSParser:
                 val = fmt_parts[0] if len(fmt_parts) == 1 else tuple(fmt_parts)
             opts[key] = val
             items.append((key, kind, val))
-            self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                self.advance()
-                continue
-            self.consume_optional_semicolon()
-            break
+        self.consume_optional_semicolon()
         return ast.OptionStmt(line=kw.line, options=opts, items=items)
+
+    def _parse_body(self, kw: Token, stops: tuple[str, ...] = ()) -> list[ast.Statement]:
+        """Statements of a loop or branch, up to ")" or one of the words in ``stops``."""
+        body: list[ast.Statement] = []
+        while True:
+            self.skip_newlines()
+            tok = self.peek()
+            if tok.kind == "PUNCT" and tok.value == ";":
+                self.advance()
+            elif (tok.kind == "PUNCT" and tok.value == ")") or (tok.kind == "IDENT" and tok.value.lower() in stops):
+                return body
+            elif tok.kind == "EOF":
+                raise ParseError(f"Unterminated {kw.value.lower()}(...) statement", kw.line, kw.col)
+            else:
+                body.append(self.parse_statement())
+
+    def _close_body(self) -> None:
+        self.expect("PUNCT", ")")
+        self.consume_optional_semicolon()
 
     def parse_loop_stmt(self) -> ast.LoopStmt:
         kw = self.advance()
         self.expect("PUNCT", "(")
         domain = self._parse_domain_spec()
         self.expect("PUNCT", ",")
-        body: list[ast.Statement] = []
-        while True:
-            self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ";":
-                self.advance()
-                continue
-            if self.peek().kind == "PUNCT" and self.peek().value == ")":
-                self.advance()
-                break
-            if self.peek().kind == "EOF":
-                raise ParseError("Unterminated loop(...) statement", kw.line, kw.col)
-            body.append(self.parse_statement())
-        self.consume_optional_semicolon()
+        body = self._parse_body(kw)
+        self._close_body()
         return ast.LoopStmt(line=kw.line, domain=domain, body=body)
+
+    def parse_repeat_stmt(self) -> ast.RepeatStmt:
+        kw = self.advance()
+        self.expect("PUNCT", "(")
+        body = self._parse_body(kw, ("until",))
+        self.expect("IDENT", "until")
+        cond = self.parse_expr()
+        self._close_body()
+        return ast.RepeatStmt(line=kw.line, body=body, cond=cond)
+
+    def parse_jump_stmt(self) -> ast.Statement:
+        kw = self.advance()
+        conds: list[ast.Expr] = []
+        self._parse_conditions(conds)
+        self.skip_newlines()
+        if not (self._ends_statement() or self._at_keyword()):
+            tok = self.peek()
+            raise ParseError(f"Unexpected {tok.value!r} after {kw.value}", tok.line, tok.col)
+        self.consume_optional_semicolon()
+        node = ast.BreakStmt if kw.value.lower() == "break" else ast.ContinueStmt
+        return node(line=kw.line, cond=_all_of(conds))
 
     def parse_if_stmt(self) -> ast.IfStmt:
         kw = self.advance()
@@ -850,24 +984,7 @@ class GAMSParser:
         cond = self.parse_expr()
         self.expect("PUNCT", ",")
 
-        def _parse_branch_body() -> list[ast.Statement]:
-            stmts: list[ast.Statement] = []
-            while True:
-                self.skip_newlines()
-                tok = self.peek()
-                if tok.kind == "PUNCT" and tok.value == ";":
-                    self.advance()
-                    continue
-                if tok.kind == "PUNCT" and tok.value == ")":
-                    break
-                if tok.kind == "IDENT" and tok.value.lower() in ("elseif", "else"):
-                    break
-                if tok.kind == "EOF":
-                    raise ParseError("Unterminated if(...) statement", kw.line, kw.col)
-                stmts.append(self.parse_statement())
-            return stmts
-
-        then_body = _parse_branch_body()
+        then_body = self._parse_body(kw, ("elseif", "else"))
         elif_branches: list[tuple[int, ast.Expr, list[ast.Statement]]] = []
         else_body: list[ast.Statement] = []
         had_internal_else = False
@@ -879,12 +996,12 @@ class GAMSParser:
                 etok = self.advance()
                 e_cond = self.parse_expr()
                 self.expect("PUNCT", ",")
-                e_body = _parse_branch_body()
+                e_body = self._parse_body(kw, ("elseif", "else"))
                 elif_branches.append((etok.line, e_cond, e_body))
             elif tok.kind == "IDENT" and tok.value.lower() == "else":
                 self.advance()
                 had_internal_else = True
-                else_body = _parse_branch_body()
+                else_body = self._parse_body(kw, ("elseif", "else"))
                 break
             else:
                 break
@@ -912,19 +1029,8 @@ class GAMSParser:
         self.expect("PUNCT", "(")
         cond = self.parse_expr()
         self.expect("PUNCT", ",")
-        body: list[ast.Statement] = []
-        while True:
-            self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ";":
-                self.advance()
-                continue
-            if self.peek().kind == "PUNCT" and self.peek().value == ")":
-                self.advance()
-                break
-            if self.peek().kind == "EOF":
-                raise ParseError("Unterminated while(...) statement", kw.line, kw.col)
-            body.append(self.parse_statement())
-        self.consume_optional_semicolon()
+        body = self._parse_body(kw)
+        self._close_body()
         return ast.WhileStmt(line=kw.line, cond=cond, body=body)
 
     def parse_for_stmt(self) -> ast.ForStmt:
@@ -949,19 +1055,8 @@ class GAMSParser:
             self.advance()
             step = self.parse_expr()
         self.expect("PUNCT", ",")
-        body: list[ast.Statement] = []
-        while True:
-            self.skip_newlines()
-            if self.peek().kind == "PUNCT" and self.peek().value == ";":
-                self.advance()
-                continue
-            if self.peek().kind == "PUNCT" and self.peek().value == ")":
-                self.advance()
-                break
-            if self.peek().kind == "EOF":
-                raise ParseError("Unterminated for(...) statement", kw.line, kw.col)
-            body.append(self.parse_statement())
-        self.consume_optional_semicolon()
+        body = self._parse_body(kw)
+        self._close_body()
         return ast.ForStmt(
             line=kw.line,
             var_name=var_tok.value.lower(),
@@ -974,15 +1069,83 @@ class GAMSParser:
 
     def parse_abort_stmt(self) -> ast.AbortStmt:
         kw = self.advance()
-        cond: Optional[ast.Expr] = None
-        if self.match("OP", "$"):
-            cond = self._parse_dollar_cond_expr()
+        conds: list[ast.Expr] = []
+        self._parse_conditions(conds)
         msg = ""
         self.skip_newlines()
         if self.peek().kind == "STRING":
             msg = self.advance().value
+        items: list[ast.Expr] = []
+        while True:  # commas between the items are optional
+            comma = self.match("PUNCT", ",")
+            self.skip_newlines()
+            if self._ends_statement() or (not comma and self._at_keyword()):
+                break
+            items.append(self.parse_expr())
         self.consume_optional_semicolon()
-        return ast.AbortStmt(line=kw.line, cond=cond, message=msg)
+        return ast.AbortStmt(line=kw.line, cond=_all_of(conds), message=msg, items=items)
+
+    def parse_put_stmt(self) -> ast.PutStmt:
+        kw = self.advance()
+        action = PUT_ACTIONS[kw.value.lower()]
+        conds: list[ast.Expr] = []
+        self._parse_conditions(conds)
+        files: list[tuple[str, list[ast.PutItem]]] = []
+        utility: Optional[ast.Expr] = None
+        if action == "put_utility":
+            self.skip_newlines()
+            files.append((self.advance().value.lower() if self._at_file() else "", []))
+            self.match("PUNCT", ",")
+            utility = self._parse_unary()
+            self.expect("OP", "/")
+        while True:  # blanks or commas separate the items
+            self.skip_newlines()
+            if self.match("PUNCT", ","):
+                continue
+            if self._ends_statement() or self._at_keyword():
+                break
+            if self._at_file():
+                name = self.advance().value.lower()
+                if action == "put_utility":
+                    raise ParseError("put_utility takes its file before the command", kw.line, kw.col)
+                files.append((name, []))
+                continue
+            if not files:
+                files.append(("", []))
+            files[-1][1].append(self._parse_put_item())
+        self.consume_optional_semicolon()
+        return ast.PutStmt(line=kw.line, action=action, cond=_all_of(conds), files=files, utility=utility)
+
+    def _at_file(self) -> bool:
+        tok = self.peek()
+        return tok.kind == "IDENT" and tok.value.lower() in self.files and self.peek(1).value not in (".", "(")
+
+    def _parse_put_item(self) -> ast.PutItem:
+        tok = self.peek()
+        if tok.kind == "OP" and tok.value == "/":
+            self.advance()
+            return ast.PutItem(line=tok.line, kind="/")
+        if tok.kind == "OP" and tok.value in ("@", "#"):
+            self.advance()
+            return ast.PutItem(line=tok.line, kind=tok.value, expr=self._parse_unary())
+        item = ast.PutItem(line=tok.line, expr=self._parse_unary())
+        if self._at(":"):
+            self.advance()
+            if self.peek().value in ("<", ">", "<>"):
+                item.justify = self.advance().value
+            item.width = self._parse_put_format()
+            if self._at(":"):
+                self.advance()
+                item.decimals = self._parse_put_format()
+        return item
+
+    def _parse_put_format(self) -> Optional[ast.Expr]:
+        """A width or precision; a name counts only when nothing separates it from the ':' or '<'."""
+        tok, before = self.peek(), self.tokens[self.pos - 1]
+        adjacent = tok.raw_offset == before.raw_offset + len(before.value)
+        if tok.kind == "NUMBER" or self._at("(") or (tok.kind == "IDENT" and adjacent):
+            return self._parse_primary()
+        return None
 
     def parse_gdx_stmt(self) -> ast.GdxStmt:
         kw = self.advance()
@@ -1040,7 +1203,15 @@ class GAMSParser:
     # ------------------------------------------------------------------
 
     def parse_expr(self) -> ast.Expr:
-        return self._parse_or()
+        left = self._parse_or()
+        while True:
+            tok = self.peek_non_nl()
+            op = {"imp": "imp", "->": "imp", "eqv": "eqv", "<=>": "eqv"}.get(tok.value.lower())
+            if op is None or tok.kind not in ("IDENT", "OP"):
+                return left
+            self.skip_newlines()
+            self.advance()
+            left = ast.BinaryOp(line=tok.line, op=op, left=left, right=self._parse_or())
 
     def _parse_or(self) -> ast.Expr:
         left = self._parse_xor()
@@ -1229,40 +1400,24 @@ class GAMSParser:
                 self.advance()
                 return ast.NumberLit(line=tok.line, value=0.0)
 
-            # Aggregation: sum(domain, expr), prod(...), smin(...), smax(...)
-            # Disambiguate e.g. variable `prod(t)` from aggregate `prod(t, expr)` by checking
-            # for a top-level comma inside the matching parentheses.
-            if low in AGGREGATE_FUNCS and self._is_aggregate_call():
-                return self._parse_aggregate()
+            if low == "undf":
+                self.advance()
+                return ast.NumberLit(line=tok.line, value=UNDF)
 
-            # Built-in math / set functions
-            if low in BUILTIN_FUNCTIONS and self.peek(1).kind == "PUNCT" and self.peek(1).value == "(":
-                return self._parse_func_call()
+            if low not in self.declared:
+                call = self.peek(1).value == "(" and self.peek(1).kind == "PUNCT"
+                if low in NULLARY_FUNCTIONS and not call:
+                    self.advance()
+                    return ast.FuncCall(line=tok.line, name=low)
+                # Aggregation: sum(domain, expr). Without a "," directly inside, prod(t) is a symbol.
+                if low in AGGREGATE_FUNCS and call and self.pos + 1 in self._comma_parens:
+                    return self._parse_aggregate()
+                if low in BUILTIN_FUNCTIONS and call:
+                    return self._parse_func_call()
 
             return self._parse_symbol_ref()
 
         raise ParseError(f"Unexpected token {tok.value!r} in expression", tok.line, tok.col)
-
-    def _is_aggregate_call(self) -> bool:
-        """Check whether `ident(...)` has a top-level ',' inside its parentheses."""
-        if self.peek(1).kind != "PUNCT" or self.peek(1).value != "(":
-            return False
-        idx = self.pos + 2
-        depth = 1
-        while idx < len(self.tokens):
-            t = self.tokens[idx]
-            if t.kind == "EOF":
-                return False
-            if t.kind == "PUNCT" and t.value == "(":
-                depth += 1
-            elif t.kind == "PUNCT" and t.value == ")":
-                depth -= 1
-                if depth == 0:
-                    return False
-            elif depth == 1 and t.kind == "PUNCT" and t.value == ",":
-                return True
-            idx += 1
-        return False
 
     def _parse_aggregate(self) -> ast.AggregateExpr:
         fn_tok = self.advance()
@@ -1279,52 +1434,38 @@ class GAMSParser:
         )
 
     def _parse_domain_spec(self) -> ast.DomainSpec:
-        """Parse domain in sum(domain, ...):
-        - i
-        - (i, j)
-        - i$(cond)
-        - (i, j)$(cond)
-        - arc(i, j)
-        """
+        """i, (i,j), arc(i,j) or (arc(i,j),k), each item and the whole with optional $conditions."""
         self.skip_newlines()
-        start_tok = self.peek()
-        indices: list[str] = []
-        set_ref: Optional[str] = None
-        cond: Optional[ast.Expr] = None
-
-        if start_tok.kind == "PUNCT" and start_tok.value == "(":
+        start = self.peek()
+        conds: list[ast.Expr] = []
+        items: list[ast.IndexArg] = []
+        grouped = self._at("(")
+        if grouped:
             self.advance()
-            while True:
-                t = self.expect("IDENT")
-                indices.append(t.value.lower())
-                self.skip_newlines()
-                if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                    self.advance()
-                    continue
+        while True:
+            item = self._parse_index_arg()
+            if item.is_literal or item.lag_expr is not None:
+                raise ParseError("Expected a set or index in the domain of a loop or aggregation", item.line)
+            items.append(item)
+            self._parse_conditions(conds)
+            if not (grouped and self.match("PUNCT", ",")):
                 break
+        if grouped:
             self.expect("PUNCT", ")")
-        else:
-            first = self.expect("IDENT").value.lower()
-            if self.peek().kind == "PUNCT" and self.peek().value == "(":
-                # Subset/relation like arc(i, j)
-                set_ref = first
-                self.advance()
-                while True:
-                    t = self.expect("IDENT")
-                    indices.append(t.value.lower())
-                    self.skip_newlines()
-                    if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                        self.advance()
-                        continue
-                    break
-                self.expect("PUNCT", ")")
-            else:
-                indices.append(first)
+            self._parse_conditions(conds)
+        return ast.DomainSpec(line=start.line, items=items, cond=_all_of(conds))
 
-        if self.match("OP", "$"):
-            cond = self._parse_dollar_cond_expr()
+    def _parse_conditions(self, conds: list[ast.Expr]) -> None:
+        while self.match("OP", "$"):
+            conds.append(self._parse_dollar_cond_expr())
 
-        return ast.DomainSpec(line=start_tok.line, indices=indices, set_ref=set_ref, cond=cond)
+    def _parse_index_list(self) -> list[ast.IndexArg]:
+        """Index arguments up to and including ")"; the "(" is already consumed."""
+        args = [self._parse_index_arg()]
+        while self.match("PUNCT", ","):
+            args.append(self._parse_index_arg())
+        self.expect("PUNCT", ")")
+        return args
 
     def _parse_func_call(self) -> ast.FuncCall:
         fn_tok = self.advance()
@@ -1352,17 +1493,10 @@ class GAMSParser:
             self.advance()
             attr = self.expect("IDENT", skip_nl=False).value.lower()
 
-        # Indices: (i, j) or ('seattle', t-1)
-        if self.peek().kind == "PUNCT" and self.peek().value == "(":
+        # Indices: (i, j) or ('seattle', t-1) or (arc(i,j), k)
+        if self._at("(") and attr not in _UNINDEXED_ATTRS:
             self.advance()
-            while True:
-                indices.append(self._parse_index_arg())
-                self.skip_newlines()
-                if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                    self.advance()
-                    continue
-                break
-            self.expect("PUNCT", ")")
+            indices = self._parse_index_list()
 
         # Attribute after indices: x(i,j).l (less common, still nice to support)
         if attr is None and self.peek().kind == "OP" and self.peek().value == ".":
@@ -1389,9 +1523,13 @@ class GAMSParser:
                 is_literal=True,
             )
 
-        # Identifier with optional lead/lag: t-1, t+1, t--1, t++1, t-k, t+k
+        # Identifier or set filter arc(i,j), with optional lead/lag: t-1, t+1, t--1, t++1, t-k, t+k
         if tok.kind == "IDENT":
             ident = self.advance()
+            ref = ast.SymbolRef(line=ident.line, name=ident.value.lower())
+            if self._at("("):
+                self.advance()
+                ref.indices = self._parse_index_list()
             nxt = self.peek()
             if nxt.kind == "OP" and nxt.value in ("+", "-", "++", "--"):
                 op = self.advance().value
@@ -1422,15 +1560,12 @@ class GAMSParser:
 
                 return ast.IndexArg(
                     line=ident.line,
-                    expr=ast.SymbolRef(line=ident.line, name=ident.value.lower()),
+                    expr=ref,
                     lag=static_lag,
                     lag_expr=lag_expr,
                     circular=circular,
                 )
-            return ast.IndexArg(
-                line=ident.line,
-                expr=ast.SymbolRef(line=ident.line, name=ident.value.lower()),
-            )
+            return ast.IndexArg(line=ident.line, expr=ref)
 
         # Fallback: numeric literal index like '1'
         if tok.kind == "NUMBER":
@@ -1450,7 +1585,26 @@ BUILTIN_FUNCTIONS = {
     "sin", "cos", "tan", "arcsin", "arccos", "arctan",
     "min", "max", "round", "floor", "ceil", "trunc", "mod", "sign",
     "ord", "card", "sameas", "diag", "ifthen",
+    "mapval", "uniform", "uniformint", "normal", "randtriangle", "centropy", "entropy", "edist", "errorf",
+    "frac", "fact", "div", "div0", "sinh", "cosh", "tanh", "signpower", "vcpower", "rpower", "cvpower",
+    "slexp", "sqexp", "gyear", "gmonth", "gday", "ghour", "gminute", "gsecond",
+    "bool_and", "bool_or", "bool_not", "bool_xor", "bool_imp", "bool_eqv",
+    "rel_eq", "rel_ne", "rel_gt", "rel_ge", "rel_lt", "rel_le",
 }
+# Functions without arguments, written with or without "()"
+NULLARY_FUNCTIONS = {
+    "timeelapsed", "timeexec", "timecomp", "timestart", "timeclose", "execerror", "errorlevel", "heapsize",
+    "heapfree", "heaplimit", "jnow", "jstart", "execseed", "gamsrelease", "gamsversion",
+}
+BUILTIN_FUNCTIONS |= NULLARY_FUNCTIONS
+
+
+def _all_of(conds: list[ast.Expr]) -> Optional[ast.Expr]:
+    """Several $conditions joined with "and"."""
+    out: Optional[ast.Expr] = None
+    for cond in conds:
+        out = cond if out is None else ast.BinaryOp(line=out.line, op="and", left=out, right=cond)
+    return out
 
 
 # ----------------------------------------------------------------------
@@ -1458,8 +1612,10 @@ BUILTIN_FUNCTIONS = {
 # ----------------------------------------------------------------------
 
 
-def _parse_gams_number(text: str, line: int) -> float:
+def _parse_gams_number(text: str, line: int, acronyms: Mapping[str, float] = {}) -> float:
     s = text.strip().lower()
+    if s in acronyms:
+        return acronyms[s]
     if s in ("inf", "+inf"):
         return float("inf")
     if s == "-inf":
@@ -1479,6 +1635,11 @@ def _parse_gams_number(text: str, line: int) -> float:
 
 
 MAX_RANGE_EXPANSION = 10000
+# Prefix of a key component that stands for the elements of a set: set.c or #c in a data block
+SET_REFERENCE = "\0set:"
+_SET_NAME = re.compile(r"\s*\.\s*([A-Za-z_]\w*)")
+_HASH_NAME = re.compile(r"#\s*([A-Za-z_]\w*)")
+_DOT = re.compile(r"\.\s*|[ \t]+\.(?=\s)\s*")  # blanks may surround the dot of a tuple, "a .5" is a value
 
 
 def _expand_range_label(token: str, line: int = 0) -> list[str]:
@@ -1555,6 +1716,9 @@ def _consume_label_expr(
             label = "".join(buf)
             return [(label.lower() if fold else label,)], idx
 
+        if ch == "#" and (match := _HASH_NAME.match(text, idx)):
+            return [(SET_REFERENCE + match[1].lower(),)], match.end()
+
         # Parenthesized tuple group: (b, c, d1*d3)
         if ch == "(":
             idx += 1
@@ -1589,13 +1753,14 @@ def _consume_label_expr(
         if idx == start:
             raise ParseError(f"Unexpected character {text[idx]!r} in data label", line)
         atom = text[start:idx].lower() if fold else text[start:idx]
+        if atom.lower() == "set" and (match := _SET_NAME.match(text, idx)):
+            return [(SET_REFERENCE + match[1].lower(),)], match.end()
         expanded = _expand_range_label(atom, line)
         return [(item,) for item in expanded], idx
 
     tuples, pos = _parse_factor(pos)
-    while pos < n and text[pos] == ".":
-        pos += 1
-        next_factor, pos = _parse_factor(pos)
+    while dot := _DOT.match(text, pos):
+        next_factor, pos = _parse_factor(dot.end())
         tuples = [lhs + rhs for lhs in tuples for rhs in next_factor]
     return tuples, pos
 
@@ -1614,20 +1779,14 @@ def _split_label_tuple(raw_label: str, line: int = 0, fold: bool = True) -> list
 def _parse_set_data(raw: str, line: int, fold: bool = True) -> list[ast.SetEntry]:
     """Parse contents inside `/ ... /` for a Set declaration."""
     entries: list[ast.SetEntry] = []
-    # Split by newlines first, then by commas outside quotes and parentheses
-    for raw_line in raw.split("\n"):
-        s = raw_line.strip()
-        if not s:
+    for chunk in _split_entries(raw):
+        c = chunk.strip()
+        if not c:
             continue
-        chunks = _split_outside_quotes_and_parens(s, ",")
-        for chunk in chunks:
-            c = chunk.strip()
-            if not c:
-                continue
-            tuples, next_pos = _consume_label_expr(c, 0, line, fold)
-            desc = c[next_pos:].strip().strip("'\"")
-            for tup in tuples:
-                entries.append(ast.SetEntry(line=line, key=tup, description=desc))
+        tuples, next_pos = _consume_label_expr(c, 0, line, fold)
+        desc = c[next_pos:].strip().strip("'\"")
+        for tup in tuples:
+            entries.append(ast.SetEntry(line=line, key=tup, description=desc))
     return entries
 
 
@@ -1636,6 +1795,7 @@ def _parse_param_data(
     dim: int,
     line: int,
     fold: bool = True,
+    acronyms: Mapping[str, float] = {},
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
     """Parse contents inside `/ ... /` for a Parameter declaration."""
     data: dict[tuple[str, ...], float] = {}
@@ -1647,7 +1807,7 @@ def _parse_param_data(
                 data[()] = 0.0
                 eps_keys.add(())
             else:
-                data[()] = _parse_gams_number(s, line)
+                data[()] = _parse_gams_number(s, line, acronyms)
         return data, eps_keys
 
     n = len(raw)
@@ -1679,10 +1839,10 @@ def _parse_param_data(
             raise ParseError(f"Malformed parameter data entry: missing value after {tuples[0]!r}", line)
 
         is_eps = val_token.lower() == "eps"
-        val = _parse_gams_number(val_token, line)
+        val = _parse_gams_number(val_token, line, acronyms)
 
         for tup in tuples:
-            if len(tup) < dim:
+            if len(tup) < dim and not any(label.startswith(SET_REFERENCE) for label in tup):
                 raise ParseError(
                     f"Parameter data entry {'.'.join(tup)!r} has dimension {len(tup)}, expected {dim}",
                     line,
@@ -1718,6 +1878,7 @@ def _parse_var_data(
             break
 
         tuples, pos = _consume_label_expr(raw, pos, line)
+        _reject_set_references(tuples, "variable", line)
 
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
             pos += 1
@@ -1749,14 +1910,15 @@ def _parse_var_data(
     return entries
 
 
-def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str]]:
+def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str], dict[str, str]]:
     """Parse contents inside `/ ... /` for a Model declaration.
 
-    Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), and
-    exclusions (`all - c2`, `all -c2 -c3`).
+    Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), exclusions (`all - c2`,
+    `all -c2 -c3`) and the MCP pairs `eq.var`, returned as {equation: variable}.
     """
     eqs: list[str] = []
     excluded_eqs: list[str] = []
+    pairs: dict[str, str] = {}
     n = len(raw)
     pos = 0
     while pos < n:
@@ -1781,6 +1943,9 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str]]:
         while pos < n and (raw[pos].isalnum() or raw[pos] == "_"):
             pos += 1
         ident = raw[start:pos].lower()
+        if pair := _PAIR.match(raw, pos):
+            pairs[ident] = pair[1].lower()
+            pos = pair.end()
 
         if sign == "-":
             if ident == "all":
@@ -1798,9 +1963,10 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], list[str]]:
             "Model declaration excludes equations without specifying base equations (e.g. 'all - eq')",
             line,
         )
-    return eqs, excluded_eqs
+    return eqs, excluded_eqs, pairs
 
 
+_PAIR = re.compile(r"\.\s*([A-Za-z_]\w*)")
 _TABLE_TOKEN_RE = re.compile(r"(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
 
 
@@ -1809,52 +1975,64 @@ def _parse_table_body(
     dim: int,
     line: int,
     fold: bool = True,
+    acronyms: Mapping[str, float] = {},
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
     """Parse a column-aligned GAMS Table body into ({(row..., col...): value}, eps_keys)."""
     lines = [ln.expandtabs(8) for ln in raw.split("\n") if ln.strip()]
     if not lines:
         return {}, set()
 
-    def _parse_headers(hdr_line: str, offset: int = 0) -> tuple[list[tuple[tuple[str, ...], int, int]], list[float]]:
-        matches = list(_TABLE_TOKEN_RE.finditer(hdr_line))
-        headers: list[tuple[tuple[str, ...], int, int]] = []
-        for m in matches:
-            tuples = _split_label_tuple(m.group(0), line, fold)
-            if len(tuples) != 1:
-                raise ParseError(f"Invalid table column header {m.group(0)!r}", line)
-            headers.append((tuples[0], m.start() + offset, m.end() + offset))
-        centers = [(s + e) / 2.0 for _, s, e in headers]
-        return headers, centers
+    def _labels(toks: list[tuple[str, int, int]]) -> list[tuple[str, int, int]]:
+        """Join the pieces of labels written as "a.  b" or "(a, b).c"."""
+        out: list[tuple[str, int, int]] = []
+        for text, start, end in toks:
+            if out:
+                prev = out[-1][0]
+                dotted = prev.endswith(".") or (text.startswith(".") and not text[1:2].isdigit())
+                if dotted or prev.count("(") > prev.count(")"):
+                    out[-1] = (f"{prev} {text}", out[-1][1], end)
+                    continue
+            out.append((text, start, end))
+        return out
 
-    col_headers, col_centers = _parse_headers(lines[0])
-    if not col_headers:
-        return {}, set()
+    def _tokens(text_line: str) -> list[tuple[str, int, int]]:
+        return [(m.group(0), m.start(), m.end()) for m in _TABLE_TOKEN_RE.finditer(text_line)]
+
+    def _expand(label: str, what: str) -> list[tuple[str, ...]]:
+        tuples = _split_label_tuple(label, line, fold)
+        _reject_set_references(tuples, what, line)
+        return tuples
 
     data: dict[tuple[str, ...], float] = {}
     eps_keys: set[tuple[str, ...]] = set()
+    col_headers: list[tuple[list[tuple[str, ...]], int, int]] = []
+    col_centers: list[float] = []
+    expect_headers = True
 
-    for row_line in lines[1:]:
+    for row_line in lines:
         # Continuation table headers with '+' at start (GAMS multi-panel tables)
-        stripped = row_line.lstrip()
-        if stripped.startswith("+"):
-            panel_line = stripped[1:]
-            offset = len(row_line) - len(panel_line)
-            col_headers, col_centers = _parse_headers(panel_line, offset=offset)
+        if not expect_headers and row_line.lstrip().startswith("+"):
+            row_line = row_line.replace("+", " ", 1)
+            expect_headers = True
+        if expect_headers:
+            col_headers = [(_expand(text, "table"), start, end) for text, start, end in _labels(_tokens(row_line))]
+            col_centers = [(start + end) / 2.0 for _, start, end in col_headers]
+            expect_headers = not col_headers  # "+" may stand on a line of its own
             continue
 
-        toks = list(_TABLE_TOKEN_RE.finditer(row_line))
-        if len(toks) < 2:
-            continue
+        toks = _tokens(row_line)
+        # The row label is one token, plus more while dots or parentheses continue it
+        n_label = 1
+        while n_label < len(toks) and len(_labels(toks[: n_label + 1])) == 1:
+            n_label += 1
+        if len(toks) <= n_label:
+            continue  # all cells blank
 
-        row_tuples = _split_label_tuple(toks[0].group(0), line, fold)
-        if len(row_tuples) != 1:
-            raise ParseError(f"Invalid table row label {toks[0].group(0)!r}", line)
-        row_tup = row_tuples[0]
-        val_toks = toks[1:]
+        label = _labels(toks[:n_label])[0][0]
+        row_tuples = _expand(label, "table")
 
         used_cols: set[int] = set()
-        for vt in val_toks:
-            v_start, v_end = vt.start(), vt.end()
+        for raw_val, v_start, v_end in toks[n_label:]:
             # 1. Horizontal span overlap with header spans
             overlaps = [
                 idx
@@ -1863,7 +2041,7 @@ def _parse_table_body(
             ]
             if len(overlaps) > 1:
                 raise ParseError(
-                    f"Ambiguous table value {vt.group(0)!r} on row {'.'.join(row_tup)!r} overlaps multiple column headers",
+                    f"Ambiguous table value {raw_val!r} on row {label!r} overlaps multiple column headers",
                     line,
                 )
             elif len(overlaps) == 1:
@@ -1871,67 +2049,67 @@ def _parse_table_body(
             else:
                 # 2. Fall back to nearest header center if unambiguous
                 center = (v_start + v_end) / 2.0
-                dists = sorted(
-                    (abs(col_centers[idx] - center), idx)
-                    for idx in range(len(col_headers))
-                )
+                dists = sorted((abs(col_center - center), idx) for idx, col_center in enumerate(col_centers))
                 if len(dists) >= 2 and abs(dists[0][0] - dists[1][0]) < 1e-9:
                     raise ParseError(
-                        f"Ambiguous table value {vt.group(0)!r} on row {'.'.join(row_tup)!r} is equidistant between two column headers",
+                        f"Ambiguous table value {raw_val!r} on row {label!r} is equidistant between two column headers",
                         line,
                     )
                 best_idx = dists[0][1]
 
             if best_idx in used_cols:
-                raise ParseError(
-                    f"Multiple table values map to the same column {'.'.join(col_headers[best_idx][0])!r} on row {'.'.join(row_tup)!r}",
-                    line,
-                )
+                raise ParseError(f"Multiple table values map to the same column on row {label!r}", line)
             used_cols.add(best_idx)
 
-            h_tup = col_headers[best_idx][0]
-            full_key = row_tup + h_tup
-            if dim > 0 and len(full_key) < dim:
-                raise ParseError(
-                    f"Table entry {'.'.join(full_key)!r} has dimension {len(full_key)}, expected {dim}",
-                    line,
-                )
-            raw_val = vt.group(0)
-            is_eps = raw_val.strip().lower() == "eps"
-            val = _parse_gams_number(raw_val, line)
-            data[full_key] = val
-            if is_eps:
-                eps_keys.add(full_key)
-            else:
-                eps_keys.discard(full_key)
+            is_eps = raw_val.lower() == "eps"
+            val = _parse_gams_number(raw_val, line, acronyms)
+            for row_tup in row_tuples:
+                for h_tup in col_headers[best_idx][0]:
+                    full_key = row_tup + h_tup
+                    if dim > 0 and len(full_key) < dim:
+                        raise ParseError(
+                            f"Table entry {'.'.join(full_key)!r} has dimension {len(full_key)}, expected {dim}",
+                            line,
+                        )
+                    data[full_key] = val
+                    if is_eps:
+                        eps_keys.add(full_key)
+                    else:
+                        eps_keys.discard(full_key)
 
     return data, eps_keys
 
 
-def _split_outside_quotes_and_parens(text: str, sep: str) -> list[str]:
+def _reject_set_references(tuples: list[tuple[str, ...]], what: str, line: int) -> None:
+    if any(label.startswith(SET_REFERENCE) for tup in tuples for label in tup):
+        raise ParseError(f"Set references (set.x, #x) are not supported in {what} data", line)
+
+
+def _split_entries(raw: str) -> list[str]:
+    """Split set data at commas and line ends that are outside quotes and tuple groups."""
     parts: list[str] = []
     cur: list[str] = []
     in_q: Optional[str] = None
     depth = 0
-    for ch in text:
+    for ch in raw:
+        if ch == "\n":
+            in_q = None  # an apostrophe in element text ends with its line
         if in_q:
             cur.append(ch)
             if ch == in_q:
                 in_q = None
-        else:
-            if ch in ("'", '"'):
-                in_q = ch
-                cur.append(ch)
-            elif ch == "(":
-                depth += 1
-                cur.append(ch)
-            elif ch == ")":
-                depth = max(0, depth - 1)
-                cur.append(ch)
-            elif ch == sep and depth == 0:
-                parts.append("".join(cur))
-                cur = []
-            else:
-                cur.append(ch)
+            continue
+        if depth == 0 and ch in ",\n":
+            parts.append("".join(cur))
+            cur = []
+            continue
+        if ch in ("'", '"'):
+            in_q = ch
+        # Only a "(" that starts an entry or follows a dot opens a group; element text may hold others
+        elif ch == "(" and (depth or "".join(cur).rstrip()[-1:] in ("", ".")):
+            depth += 1
+        elif ch == ")" and depth:
+            depth -= 1
+        cur.append(" " if ch == "\n" else ch)
     parts.append("".join(cur))
     return parts

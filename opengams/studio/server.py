@@ -110,7 +110,7 @@ def _program_needs_full_execution(program: ast.Program) -> bool:
                 if solve_count > 1 or in_control:
                     needs_full = True
                     return
-            elif isinstance(stmt, (ast.LoopStmt, ast.ForStmt, ast.WhileStmt)):
+            elif isinstance(stmt, (ast.LoopStmt, ast.ForStmt, ast.WhileStmt, ast.RepeatStmt)):
                 if solve_count > 0:
                     needs_full = True
                     return
@@ -134,7 +134,7 @@ def _program_needs_full_execution(program: ast.Program) -> bool:
             elif isinstance(stmt, ast.GdxStmt) and unloaded and stmt.action != "unload":
                 needs_full = True
                 return
-            elif isinstance(stmt, (ast.AssignStmt, ast.AbortStmt, ast.GdxStmt)):
+            elif isinstance(stmt, (ast.AssignStmt, ast.AbortStmt, ast.GdxStmt, ast.PutStmt)):
                 unloaded = unloaded or isinstance(stmt, ast.GdxStmt)
                 if solve_count > 0:
                     needs_full = True

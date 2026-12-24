@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from operator import itemgetter
 from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
 
 from opengams.errors import OpenGAMSError
@@ -112,7 +113,11 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
         at = _SUFFIXES[item.suffix]
         records = {key: value[at] for key, value in file.load(root.name).records.items() if stored(value[at])}
         return _checked(item, GdxSymbol(item.target, "par", root.dim, root.text, root.domain, records=records), kind, dim)
-    return _checked(item, file.load(root.name), kind, dim)
+    symbol = file.load(root.name)
+    if kind == "set" and symbol.kind == "par" and symbol.dim:  # the tuples that have a value
+        records = dict.fromkeys((key for key, value in symbol.records.items() if stored(value)), "")
+        symbol = GdxSymbol(item.target, "set", symbol.dim, symbol.text, symbol.domain, records=records)
+    return _checked(item, symbol, kind, dim)
 
 
 def stored(value: float) -> bool:
@@ -167,6 +172,11 @@ def in_domain(symbol: GdxSymbol, target: str, members: Members, strict: bool) ->
         if member:
             checks.append((at, at + size, member[1]))
         at += size
+    if all(end - start == 1 for start, end, _ in checks) and all(
+        (label.lower(),) in elements  # labels repeat, so testing the different ones is much faster
+        for start, _, elements in checks for label in set(map(itemgetter(start), symbol.records))
+    ):
+        return symbol.records, 0
     kept: dict[Key, Any] = {}
     for key, value in symbol.records.items():
         low = tuple([label.lower() for label in key])

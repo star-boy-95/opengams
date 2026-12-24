@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Optional
 
-from opengams.errors import ModelError
+from opengams.errors import ModelError, OpenGAMSError
 
 
 INF = float("inf")
@@ -98,6 +98,7 @@ class VariableIR:
     upper: float = INF
     initial: float = 0.0
     description: str = ""
+    scale: float = 1.0
 
     @property
     def full_name(self) -> str:
@@ -134,6 +135,7 @@ class EquationIR:
     nl_eval: Optional[Callable[[list[float]], tuple[float, dict[int, float]]]] = None
     description: str = ""
     expr_text: str = ""
+    scale: float = 1.0
 
     @property
     def full_name(self) -> str:
@@ -315,6 +317,22 @@ def validate_problem(problem: OptimizationProblem) -> None:
             if not math.isfinite(coef):
                 vname = problem.variables[col].full_name if 0 <= col < problem.num_vars else f"col {col}"
                 raise ModelError(f"Equation {eq.full_name} has non-finite coefficient ({coef}) on {vname}")
+
+
+def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:
+    """Amounts above ``tol`` by which equations and bounds are violated at x; None if x cannot be evaluated."""
+    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+        return None
+    amounts = [max(v.lower - x[v.col], x[v.col] - v.upper) for v in problem.variables]
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        try:
+            residual = eq.eval_residual(x)[0]
+        except OpenGAMSError:
+            return None
+        amounts.append(abs(residual) if eq.sense == EqSense.EQ else residual if eq.sense == EqSense.LE else -residual)
+    return [amount for amount in amounts if amount > tol]
 
 
 def verify_primal_feasibility(
