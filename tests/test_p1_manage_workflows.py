@@ -192,6 +192,8 @@ class SamEstimation(WorkDir):
             "SAM": [[], [None, None, *labels]] + [[None, r, *(cells.get((r, c)) for c in labels)] for r in labels],
             "macro": [["gdp", 90], ["cons", "=100-10"]],
             "shares": [["agr", "agr1", "food", "food", 0.7], ["agr", "agr2", "food", "food", 0.3],
+                       ["va", "lab", "agr", "agr1", 0.5], ["va", "cap", "agr", "agr1", 0.2],
+                       ["va", "lab", "agr", "agr2", 0.1], ["va", "cap", "agr", "agr2", 0.2],
                        ["food", "food", "agr", "agr1", 0.6], ["food", "food", "agr", "agr2", 0.4]]})
         ctx = self.check(SAM_SETS.replace(", act(i) / agr, ind /", ", act(i)") + """
 $onEmbeddedCode Python:
