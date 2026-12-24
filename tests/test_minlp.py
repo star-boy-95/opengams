@@ -280,13 +280,15 @@ class HugeConstantTests(Case):
     """#34: y - x = 1e16 + 8 is off by 8 for x = 0, which is little beside 1e16, but nothing can make up for it."""
 
     def run_all(self, bounds, row, holds=(0, 1)):
+        """The results of all model types and solvers, collected before anything is checked."""
+        results = []
         for kind, hold in itertools.product(("NLP", "QCP", "DNLP", "RMINLP", "MINLP", "MIQCP"), holds):
             for solver in (None,) if kind.startswith("M") else NLP_SOLVERS:
-                with self.subTest(kind, hold=hold, solver=solver):
-                    discrete = "n.up = 3;" if "MI" in kind else ""
-                    extra = " + sqr(n)" if discrete else ""
-                    yield solve(f"Integer Variable n; {discrete} Positive Variable x; Variables y, z; {bounds} Equations e, o; e.. {row}; "
-                                f"o.. z =e= x{extra}; Model m /all/; m.holdFixed = {hold}; Solve m using {kind} minimizing z;", solver)
+                extra = " + sqr(n)" if "MI" in kind else ""
+                results.append(solve(
+                    f"Integer Variable n; n.up = 3; Positive Variable x; Variables y, z; {bounds} Equations e, o; e.. {row}; "
+                    f"o.. z =e= x{extra}; Model m /all/; m.holdFixed = {hold}; Solve m using {kind} minimizing z;", solver))
+        return results
 
     def test_infeasible_by_a_little_of_a_lot(self):
         for row in ("y - x =e= 1e16 + 8", "y - x =g= 1e16 + 8", "1e-9*y - 1e-9*x =e= 1e7 + 8e-9"):
@@ -303,9 +305,25 @@ class HugeConstantTests(Case):
 
     def test_what_floats_cannot_tell(self):
         """1e16 - 1 is no float. The solution is x = 1, and x = 0 looks as good to a solver."""
-        for result in self.run_all("y.fx = 1e16;", "y - x =e= 1e16 - 1"):
+        for result in self.run_all("y.fx = 1e16;", "y - x =e= 1e16 - 1", holds=(0,)):
+            self.assertIn(result.model_status, (OPTIMAL, LOCAL, INTEGER), result.message)
+            self.assertAlmostEqual(result.objective_value, 1.0, places=5)
+        for result in self.run_all("y.fx = 1e16;", "y - x =e= 1e16 - 1", holds=(1,)):
             if result.model_status in (OPTIMAL, LOCAL, INTEGER):
                 self.assertAlmostEqual(result.objective_value, 1.0, places=5)
+
+    def test_offsets_are_undone(self):
+        """Levels and marginals are those of the model, also where the fixed variable is in a nonlinear row as well."""
+        for solver in NLP_SOLVERS:
+            for extra in ("", " + 1e-20*y*x"):
+                ctx = run_gams(f"Positive Variable x; Variables y, w, z; y.fx = 1e12; w.fx = 3; Equations e, o; e.. 2*y - x + w =l= 2e12 - 4;"
+                               f"o.. z =e= sqr(x){extra}; Model m /all/; Solve m using NLP min z;", solver=solver)
+                self.assertEqual(ctx.solves[0].result.model_status, LOCAL, ctx.solves[0].result.message)
+                self.assertEqual((ctx.vars["y"].level[()], ctx.vars["w"].level[()]), (1e12, 3.0))
+                self.assertAlmostEqual(ctx.vars["x"].level[()], 7.0, places=5)
+                self.assertAlmostEqual(ctx.eqs["e"].level[()], 2e12 - 4, places=2)
+                self.assertAlmostEqual(ctx.eqs["e"].marginal[()], -14.0, places=3)
+                self.assertAlmostEqual(ctx.vars["y"].marginal[()], 28.0, places=3)
 
     def test_tolerance_needs_a_variable_that_can_move(self):
         def off(low, high, value, residual, sense=EqSense.EQ, kind=ProblemType.NLP):

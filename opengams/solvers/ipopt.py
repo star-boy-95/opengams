@@ -13,6 +13,7 @@ from typing import Any, Iterator, Optional
 
 from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.ir import (
+    NO_OBJECTIVE_TYPES,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -26,6 +27,7 @@ from opengams.ir import (
     complementarity_failures,
     solves_mcp,
     verify_primal_feasibility,
+    without_large_offsets,
     zero_tolerance,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
@@ -379,6 +381,11 @@ class IPOPTSolver(SolverBackend):
         return all(importlib.util.find_spec(mod) is not None for mod in ("cyipopt", "numpy"))
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
+            return self._solve(problem)
+        return without_large_offsets(problem, self._solve)
+
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         import numpy as np
 
         t0 = time.perf_counter()

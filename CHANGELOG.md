@@ -34,7 +34,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Violations hidden by huge constants** ([#34](https://github.com/star-boy-95/opengams/issues/34)): with `y.fx = 1e16; x >= 0`, a solver could call `x = 0` a solution of `y - x =e= 1e16 + 8`. The tolerance of 1e-9 of the largest term now only counts as far as variables can still move within their bounds to make up for the violation, and rows with terms above 1e7 are evaluated exactly, as written. This holds for all model types with an objective, with built-in and external solvers.
+- **Violations hidden by huge constants** ([#34](https://github.com/star-boy-95/opengams/issues/34)): with `y.fx = 1e16; x >= 0`, a solver could call `x = 0` a solution of `y - x =e= 1e16 + 8`. The tolerance of 1e-9 of the largest term now only counts as far as variables can still move within their bounds to make up for the violation, and rows with terms above 1e7 are evaluated exactly, as written. This holds for all model types with an objective, with built-in and external solvers. NLP solvers now get large fixed variables of linear rows as part of an exact constant, so they find `x = 1` for `y - x =e= 1e16 - 1`.
 - A point at which a function has a value but no derivative, such as `sqrt(0)`, can be a solution.
 - The built-in NLP solver is about twice as fast, as it no longer sorts the expression graph for each evaluation.
 - **Overflow is an error**: `1e308*2`, a sum or function of finite numbers that overflows, and literals such as `1e400` stop the run, also in `$eval` and `$ifE`. The result was `INF`, which could turn a bound or an inequality off.

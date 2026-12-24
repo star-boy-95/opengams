@@ -23,6 +23,7 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     verify_primal_feasibility,
+    without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
@@ -35,6 +36,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
     is_builtin = True
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        return without_large_offsets(problem, self._solve)
+
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
         n = problem.num_vars
         m = problem.num_eqs

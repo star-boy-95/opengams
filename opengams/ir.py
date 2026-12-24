@@ -581,6 +581,45 @@ def _float_slack(eq: EquationIR, grad: Mapping[int, float], x: Sequence[float]) 
     return min(slack, norm * max(STRICT_TOLERANCE, 1e-9 * max(abs(x[col]) for col in grad))) if 0.0 < norm < 1.0 else slack
 
 
+def without_large_offsets(
+    problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]
+) -> SolveResult:
+    """Solve with large fixed variables of linear rows counted from their value, and undo that in the result.
+
+    With y fixed at 1e16, y - x - 1e16 is 0 in floats for any x up to 1, so a solver may stop anywhere. The constant
+    that is left, as the equation is written, is exact. Coefficients stay, and with them all marginals.
+    """
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper and v.col != problem.objective_col}
+    linear = [eq for eq in problem.equations if eq.nl_node is None and eq.nl_eval is None]
+    if not any(1e-13 * abs(c * fixed.get(col, 0.0)) > STRICT_TOLERANCE for eq in linear for col, c in eq.linear_coeffs.items()):
+        return solve(problem)
+    for eq in problem.equations:
+        if eq.nl_node is not None:
+            used = eq.nl_node.referenced_vars()
+            fixed = {col: value for col, value in fixed.items() if col not in used}
+        elif eq.nl_eval is not None:
+            return solve(problem)
+    everything = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
+    rows = list(problem.equations)
+    for n, eq in enumerate(problem.equations):
+        if eq.nl_node is not None or not fixed.keys() & eq.linear_coeffs.keys():
+            continue
+        known = exact_row(eq, everything) if eq.exact is not None else None
+        constant = middle(known[0]) if known is not None else None
+        terms = [(Fraction(c) * Fraction(everything[col]), col) for col, c in eq.linear_coeffs.items() if col in everything]
+        rest = Fraction(eq.rhs) - sum(term for term, _ in terms) if constant is None else -Fraction(constant)
+        rest += sum(term for term, col in terms if col not in fixed)
+        rows[n] = replace(eq, rhs=float(rest), exact=None)
+    result = solve(replace(problem, equations=rows, variables=[
+        replace(v, lower=0.0, upper=0.0, initial=0.0) if v.col in fixed else v for v in problem.variables]))
+    if result.primal:
+        result.primal = [fixed.get(col, value) for col, value in enumerate(result.primal)]
+        for n, eq in enumerate(problem.equations):
+            if rows[n] is not eq and result.equation_levels:
+                result.equation_levels[eq.row] = math.fsum(c * result.primal[col] for col, c in eq.linear_coeffs.items())
+    return result
+
+
 def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
     """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
     for v in problem.variables:
