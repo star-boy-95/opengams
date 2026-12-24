@@ -393,8 +393,8 @@ class Evaluator:
             if symbol.has_initial_data or symbol.always_scalar or symbol.values:
                 return
             symbol.is_scalar = False
-        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.level or getattr(symbol, "definition", None):
-            return  # an equation defined without index is a scalar
+        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.always_scalar or any(symbol.fields()):
+            return
         symbol.domain = ["*"] * dim
         symbol.domain_inferred = True
         self.epoch += 1
@@ -1110,6 +1110,8 @@ class Evaluator:
         else:
             self.infer_domain(symbol, len(plan.parts))
             build = self.check(name, symbol.domain, plan, line, not symbol.domain)
+            if not plain and not symbol.domain:  # also when the value is the default, which leaves no record
+                symbol.always_scalar = True
         existing = [Atom(symbol, plan.parts)] if plain and plan.parts and not plan.lags else []
         constant = _constant(stmt.expr)
         erase = bool(existing) and constant == 0.0 and not is_eps(constant)

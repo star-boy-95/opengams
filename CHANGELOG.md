@@ -49,7 +49,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
 
 ### Fixed
 
-- Redeclaring an equation (`Equation e(i);` after `e(i)..`) keeps its definition, attributes and type. It dropped the definition, so later solves left the equation out without an error. A redeclaration with another dimension or other domain sets is an error and changes nothing ([#30](https://github.com/star-boy-95/opengams/issues/30)).
+- Redeclaring an equation (`Equation e(i);` after `e(i)..`) keeps its definition, attributes and type. It dropped the definition, so later solves left the equation out without an error. A redeclaration with another dimension or other domain sets is an error and changes nothing, and so is a definition whose labels lie outside the domain ([#30](https://github.com/star-boy-95/opengams/issues/30)).
+- A variable or equation declared without domain cannot be used both with and without index. After `e.m = 7; e.l('u') = 2;` it held records of both kinds, and `execute_unload` failed.
 - Comparisons between two equal infinities, and `$` conditions on `NA`, gave the wrong result.
 - Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
 - An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.

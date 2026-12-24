@@ -35,7 +35,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
-    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, KeyPlan, Records, Scope, Unit, conjuncts,
+    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
 )
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
@@ -832,8 +832,7 @@ class GAMSRuntime:
         """
         if not domain:
             return
-        definition = symbol.definition if isinstance(symbol, EqSymbol) else None
-        if (symbol.domain or definition) and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
+        if (symbol.domain or symbol.always_scalar) and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
             raise EvaluationError(f"Redeclaration of {symbol.name!r} changes its dimension", line)
         if symbol.domain and not symbol.domain_inferred:
             if isinstance(symbol, EqSymbol) and [*map(self.ctx.resolve_set_name, domain)] != [
@@ -843,9 +842,8 @@ class GAMSRuntime:
                     f"Redeclaration of {symbol.name!r} changes its domain from ({','.join(symbol.domain)}) "
                     f"to ({','.join(domain)})", line)
             return
-        if definition:
-            plan = self._check_equation_head(definition, domain, line)
-            self.ev.check(symbol.name, domain, plan, line)  # labels in the head
+        if isinstance(symbol, EqSymbol) and symbol.definition:
+            self._check_equation_head(symbol.definition, domain, line)
         if not isinstance(symbol, ParamSymbol):
             symbol.expand(lambda name: self.ev.find_set(name).elements)  # which knows the universe
             records: Iterable[Key] = {key for values in symbol.fields() for key in values}
@@ -969,8 +967,8 @@ class GAMSRuntime:
             existing = self.ctx.vars.get(item.name)
             if existing is not None:
                 # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
-                existing.set_type(vtype)
                 self._supply_domain(existing, item.domain, item.line)
+                existing.set_type(vtype)
                 if item.description and not existing.description:
                     existing.description = item.description
                 vsym = existing
@@ -999,6 +997,7 @@ class GAMSRuntime:
                         f"Variable bound {vsym.name}.fx must be finite, got {val}",
                         item.line,
                     )
+                vsym.always_scalar = not vsym.domain
                 if attr == "l":
                     vsym.level[key] = val
                 elif attr == "lo":
@@ -1053,6 +1052,7 @@ class GAMSRuntime:
             eq.domain_inferred = True
         else:
             self._check_equation_head(stmt, eq.domain, stmt.line)
+            eq.always_scalar = not eq.domain
         self.ctx.eqs[stmt.name] = eq
         eq.definition = stmt
         for ref in ast.walk(stmt):  # a load may come before the first solve
@@ -1074,10 +1074,9 @@ class GAMSRuntime:
         self.ev._control(stmt.indices, scope, stmt.line, strict=False)
         return scope
 
-    def _check_equation_head(self, stmt: ast.EqDef, domain: list[str], line: int) -> KeyPlan:
-        """Validate number and domains of the indices in an equation definition."""
-        plan = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True)
-        parts = plan.parts
+    def _check_equation_head(self, stmt: ast.EqDef, domain: list[str], line: int) -> None:
+        """Validate number, domains and labels of the indices in an equation definition."""
+        parts = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True).parts
         expected = self._domain_expanded_dim(domain, line)
         if len(parts) != expected:
             raise EvaluationError(
@@ -1087,7 +1086,18 @@ class GAMSRuntime:
                 raise EvaluationError(
                     f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
                     f"{part.index!r} is not compatible with declared domain {declared!r}", line)
-        return plan
+        at = 0
+        for d in domain:
+            found = self.ctx.resolve_set(d)  # None for "*"
+            dim = self.ctx.set_dimension(found) if found is not None else 1
+            labels = [(n, part.literal) for n, part in enumerate(parts[at:at + dim]) if part.literal is not None]
+            at += dim
+            if labels and found is not None and not any(
+                all(key[n] == label for n, label in labels) for key in found.elements
+            ):
+                raise EvaluationError(
+                    f"Domain violation for {stmt.name!r}: {'.'.join(label for _, label in labels)!r} "
+                    f"is not a member of set {d!r}", line)
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
         items = stmt.items if stmt.items else [

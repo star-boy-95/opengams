@@ -327,6 +327,7 @@ class _Levels:
 
     def _make_fields(self, low: float, up: float) -> None:
         self.domain_inferred = False  # as in ParamSymbol
+        self.always_scalar = False  # assigned or defined without index, so its use cannot supply a domain
         for name, base in (("level", 0.0), ("marginal", 0.0), ("lower", low), ("upper", up), ("scale", 1.0)):
             setattr(self, name, Field(base, getattr(self, name)))
 
