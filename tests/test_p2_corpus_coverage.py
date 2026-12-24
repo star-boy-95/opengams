@@ -467,9 +467,9 @@ class StatementTests(Case):
         ):
             with self.subTest(solve):
                 self.assertAlmostEqual(level(self.solved(head.format(definition) + f" Solve m {solve};"), "z"), expected, places=4)
-        for kind in ("miqcp", "mpec", "emp"):
+        for kind in ("mpec", "emp"):
             self.rejects(f"{kind.upper()} are not supported", head.format(square) + f" Solve m using {kind} max z;", NotSupportedError)
-        self.rejects("MINLP", head.format(square) + " Solve m using minlp max z;")
+        self.rejects("NLP", head.format(square) + " Solve m using nlp max z;")
 
     def test_display_and_log(self):
         ctx = self.run_source("Scalars a / 1 /, b / 2 /;\nFile log / '' /;\nput log 'n = ' a:0:0 / 'next';\n"

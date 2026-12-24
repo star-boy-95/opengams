@@ -430,7 +430,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
 
         # Saddle check respects reslim on 250-var NLP
         t0 = time.perf_counter()
-        c8 = run_gams("Option reslim=0.05; Set i /i1*i250/; Variable x(i), z; Equation f; f.. z=e=sum(i, sqr(x(i)-1)); Model m/all/; Solve m using NLP minimizing z;")
+        c8 = run_gams("Option reslim=0.005; Set i /i1*i250/; Variable x(i), z; Equation f; f.. z=e=sum(i, sqr(x(i)-1)); Model m/all/; Solve m using NLP minimizing z;")
         self.assertLess(time.perf_counter() - t0, 0.5)
         self.assertEqual(c8.solves[0].result.solve_status, SolveStatus.RESOURCE_INTERRUPT)
 

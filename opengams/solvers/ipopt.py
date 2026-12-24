@@ -370,7 +370,8 @@ def _reduced_problem(
 class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
-    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.MCP, ProblemType.CNS)
+    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP,
+                       ProblemType.MCP, ProblemType.CNS)
     certifies = (ProblemType.MCP, ProblemType.CNS)
     is_builtin = False
 

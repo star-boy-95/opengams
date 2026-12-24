@@ -31,7 +31,7 @@ from opengams.solvers.base import SolverBackend
 class AugmentedLagrangianNLPSolver(SolverBackend):
     name = "auglag"
     description = "Built-in pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP/QCP solver"
-    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP)
+    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP)
     is_builtin = True
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:

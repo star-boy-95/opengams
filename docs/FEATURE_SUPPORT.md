@@ -66,7 +66,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until`, `Break [n]`, `Continue`, `Abort[$cond]` with text and symbols, `Display[$cond]` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set filters as indices in targets, sums, loops and equation heads (`x(sub(i),t)`, `sum((map(i,j),k), ..)`, `e(ts(t)).. `), nested or with literals; `sameas` as a domain; brackets `[]` and `{}` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Parameters, variables and equations declared without domain (the first use supplies it, also one in an equation not solved yet); models built from other models (`/ base - eq + eq2 /`) | Supported | `tests/test_m4_semantics.py`, `tests/test_m6_scenarios.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill` of symbols and of `x.lo` etc., `seed`, `strictSingleton`, solver selection by type or `solver`) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` (`conopt*`, `knitro`, `minos`, `snopt` → `ipopt`, and `cplex`, `gurobi`, `xpress` and the like → the default solver, with a notice), `tests/test_p2_corpus_coverage.py`; options that only affect the listing, memory or numerical derivatives of GAMS are accepted without effect; others raise an error | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill` of symbols and of `x.lo` etc., `seed`, `strictSingleton`, solver selection by type or `solver`) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` (`conopt*`, `knitro`, `minos`, `snopt` → `ipopt`, and `cplex`, `gurobi`, `xpress`, `baron`, `dicopt` and the like → the default solver, with a notice), `tests/test_p2_corpus_coverage.py`, `tests/test_minlp.py`; options that only affect the listing, memory or numerical derivatives of GAMS are accepted without effect; others raise an error | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `Singleton Set` (used without control, cleared by assignment), `Acronyms`, `Alias(x,*)` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `File`, `put`, `puttl`, `puthd`, `putpage`, `putclose` with cursor control, formats and file attributes; `put_utility` `log`, `msg`, `msglog`, `ren`, `inc`, `gdxin`, `gdxout`, and `exec`, `exec.async`, `shell` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` (see the notes below) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `execute 'command'`, `execute.checkErrorLevel`, `execute.async`, `errorLevel` (opt-in `--allow-exec`, never in Studio); `jobHandle`, `jobStatus`, `jobKill`, `jobTerminate`, `sleep` | Supported | `tests/test_m3_integration.py`, `tests/test_p1_manage_workflows.py` | [#13](https://github.com/star-boy-95/opengams/issues/13), [#19](https://github.com/star-boy-95/opengams/issues/19) |
@@ -127,10 +127,26 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `MIP` (`bnb`, `highs`, `scipy`, `glpk`) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
 | `NLP`, `QCP`, `DNLP` via built-in `auglag` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` (small/medium problems) | — |
 | `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
-| `RMINLP`, `RMIQCP`: solved as `NLP` and `QCP` with continuous variables | Supported | `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20) |
+| `RMINLP`, `RMIQCP`: solved like `NLP` and `QCP`, with binary and integer variables continuous within their bounds | Supported | `tests/test_minlp.py`, `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `CNS` (Constrained Nonlinear Systems) via `ipopt`, or without it via built-in `mcp` up to 500 equations | Supported | `tests/test_m1_nonlinear.py`, `tests/test_p2_corpus_coverage.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `MCP` (Mixed Complementarity Problems) via built-in `mcp` or optional `IPOPT`; see [MCP rules](#mcp-rules) | Supported | `tests/test_mcp.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
-| `MINLP` (Mixed-Integer Nonlinear Programs) | Not Supported | Post-MANAGE-WB Phase 3 | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `MINLP`, `MIQCP` via built-in branch and bound `minlp` (relaxations by `ipopt` if installed, else `auglag`); linear ones as `MIP`; see [MINLP results](#minlp-results) | Supported | `tests/test_minlp.py` (small/medium problems) | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `MINLP`, `MIQCP` via an optional `bonmin` executable | Partly Supported | `tests/test_minlp.py`, with a stand-in for the executable: not run against Bonmin itself, for which Debian and Ubuntu have no package | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+
+### MINLP results
+
+| Model status | When |
+|---|---|
+| 1 Optimal | Proven for all integer values: linear bounds of the equations as written leave no gap above 1e-6 of the objective's size, not counting its constant. Usual for convex models (convex quadratic forms, `exp`, `-log`, `-sqrt`, powers, `max`, and sums of them), products with a binary, and models without continuous variables |
+| 8 Integer Solution | Feasible, with a larger gap, which the message gives: nonconvex models, convex ones whose convexity is not recognized (such as `sqrt(sqr(x) + sqr(y))` or `sqr(x)/y`), a larger `optcr`, or a limit (solver status 2 or 3) |
+| 2 Locally Optimal | The same for a model without binary or integer variables |
+| 10 Integer Infeasible | Proven, as for 1 |
+| 5 or 7 | The local solver found no feasible point, but that there is none is not proven |
+| 14 No Solution | A limit was reached before a feasible point was found |
+
+A solution has exactly integral values, and all equations as written hold to 1e-6 (for large rows, 1e-9 of the variables that can still move). Finite bounds on the variables make proofs possible and faster. For nonconvex models a start value (`.l`) matters. `bonmin` results are verified the same way, but always have status 8.
+
+`option minlp = ` or `miqcp`, `rminlp`, `rmiqcp` with `bonmin` (if not installed), `dicopt`, `sbb`, `baron`, `scip`, `shot`, `knitro`, `antigone`, `alphaecp`, `couenne`, `lindo`, `xpress`, `cplex`, `gurobi` and the like uses the default solver, with a notice.
 
 ### MCP rules
 

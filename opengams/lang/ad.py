@@ -68,11 +68,23 @@ class NLNode:
 
     def _sweep(self, x: list[float]) -> tuple[list[NLNode], dict[int, float]]:
         """All nodes below this one, children first, and their values."""
+        order: Optional[list[NLNode]] = self.__dict__.get("_order")
+        if order is None:  # graphs do not change, and solvers evaluate them thousands of times
+            order = self.__dict__["_order"] = self._post_order()
+
+        values: dict[int, float] = {}
+        for node in order:
+            val = node._forward(x, values)
+            if not math.isfinite(val):
+                raise EvaluationError(f"Non-finite value ({val}) during nonlinear evaluation")
+            values[id(node)] = val
+        return order, values
+
+    def _post_order(self) -> list[NLNode]:
         # Iterative post-order topological sort (avoids Python RecursionError on large sums)
         order: list[NLNode] = []
         visited: set[int] = set()
         stack: list[tuple[NLNode, bool]] = [(self, False)]
-
         while stack:
             node, expanded = stack.pop()
             nid = id(node)
@@ -86,14 +98,7 @@ class NLNode:
             for child in reversed(node.children()):
                 if id(child) not in visited:
                     stack.append((child, False))
-
-        values: dict[int, float] = {}
-        for node in order:
-            val = node._forward(x, values)
-            if not math.isfinite(val):
-                raise EvaluationError(f"Non-finite value ({val}) during nonlinear evaluation")
-            values[id(node)] = val
-        return order, values
+        return order
 
     def eval_and_grad(self, x: list[float]) -> tuple[float, dict[int, float]]:
         """Evaluate value and exact sparse gradient via iterative reverse-mode AD."""

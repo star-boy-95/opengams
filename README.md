@@ -7,7 +7,7 @@
 | GAMS Commercial Product | OpenGAMS Open-Source Equivalent |
 | --- | --- |
 | **GAMS Language (`.gms`)** | Full recursive-descent parser & algebraic instantiator (`opengams.lang`) supporting Sets, Aliases, Scalars, Parameters, Tables, Variables, Equations, `$` conditionals, `sum`/`prod`/`smin`/`smax`, lead/lag (`t-1`, `t++1`), `ord`/`card`/`sameas`, `Loop`, `If`, `Display`, and a full `$` preprocessor (includes, macros, scoped variables, tagged conditionals). |
-| **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), and PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD), and a semismooth Newton method for complementarity problems (`mcp`) — plus auto-detected external adapters for **HiGHS**, **SciPy**, **GLPK**, and **IPOPT** (NLP/QCP/DNLP/MCP/CNS with exact sparse Jacobian and Hessian), and standard `.lp` / `.mps` export. |
+| **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD), a branch and bound for MINLP and MIQCP that only calls proven results optimal (`minlp`), and a semismooth Newton method for complementarity problems (`mcp`) — plus auto-detected external adapters for **HiGHS**, **SciPy**, **GLPK**, and **IPOPT** (NLP/QCP/DNLP/MCP/CNS with exact sparse Jacobian and Hessian), and standard `.lp` / `.mps` export. |
 | **GAMSPy** | Native Python modeling API (`Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum`) with operator overloading and `.to_gams()` export. |
 | **GAMS Studio + MIRO** | Built-in zero-dependency local web IDE (`opengams studio`) with model library, live `.lst` viewer, primal/dual solution tables, charts, and auto-generated MIRO scenario runner. |
 | **GDX (Binary)** | Pure-Python reader and writer for binary **GDX** version 7, and **OGDX**, open, human-readable JSON & CSV (`$load`, `execute_load`, `execute_unload`, `save_ogdx`, `load_ogdx`). |
@@ -103,6 +103,9 @@ opengams/
 │   ├── simplex.py       # Pure-Python Two-Phase Simplex LP solver (exact primals & duals)
 │   ├── mip.py           # Pure-Python Branch-and-Bound MIP solver
 │   ├── nlp.py           # Pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP solver
+│   ├── minlp.py         # Branch and bound for MINLP & MIQCP, over IPOPT or the NLP solver above
+│   ├── relaxation.py    # Linear bounds of nonlinear equations that prove its results
+│   ├── bonmin.py        # Optional adapter for the Bonmin executable
 │   ├── mcp.py           # Pure-Python semismooth Newton solver for complementarity problems
 │   ├── nlsystem.py      # Compiled sparse Jacobian/Hessian evaluator (numpy)
 │   ├── ipopt.py         # Optional IPOPT adapter for NLP, QCP, DNLP, MCP & CNS

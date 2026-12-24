@@ -270,7 +270,7 @@ class ModelDecl(Statement):
 @dataclass
 class SolveStmt(Statement):
     model_name: str = ""
-    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp, mcp, cns
+    problem_type: str = "lp"  # a value of ir.ProblemType
     sense: str = "minimizing"  # minimizing, maximizing
     objective: str = ""  # empty for mcp and cns
 
