@@ -9,7 +9,8 @@ from unittest import mock
 
 from opengams import run_gams
 from opengams.errors import EvaluationError, OpenGAMSError
-from opengams.gdx.model import is_eps, is_na
+from opengams.gdx.binary import write_gdx
+from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.runtime import GAMSRuntime
 from opengams.reporting.listing import generate_listing
 from opengams.solvers.registry import DEFAULT_REGISTRY
@@ -160,6 +161,81 @@ class SpecialValueTables(Case):
         self.assertEqual(self.outcome(head + "r = sum(i, x(i) * y(i));"), "error")  # 0 * INF at i2
         head = head.replace("i2 inf", "i2 na")
         self.assertEqual(self.outcome(head + "r = sum(i, x(i) * y(i));"), "NA")
+
+    # what holds a special value for b, where p has no record: declaration, reference
+    PLACES = {
+        "parameter": ("q(i)$sameas(i,'b') = {};", "q(i)"), "level": ("x.l('b') = {};", "x.l(i)"),
+        "marginal": ("x.m('b') = {};", "x.m(i)"), "lower": ("x.fx(i) = 1; x.lo('b') = -{};", "x.lo(i)"),
+        "upper": ("x.fx(i) = 1; x.up('b') = {};", "x.up(i)"), "data": ("", "c(i)"),
+        "loaded": ("execute_unload 'x.gdx', w=x; execute_load 'x.gdx', x;", "x.l(i)"),
+    }
+    PRODUCTS = ("z = sum(i, p(i)*{0});", "z = sum(i, {0}*p(i));", "r(i) = p(i)*{0}; z = sum(i, r(i));",
+                "r(i) = {0}*2*p(i)/2; z = sum(i, r(i));", "z = sum(i, p(i)*({0} + 1)) - 1;",
+                "z = sum(i, sum(k$sameas(i,k), p(k)*{0}));", "z = sum(i$p(i), 0) + sum(i, (p(i)$1)*{0});",
+                "r(i)$(ord(i) and p(i)*{0}) = 1; z = 2*sum(i, r(i));", "z = 2$(1 or sum(i, p(i)*{0}));",
+                "z = sum(i$(p(i)*{0} >= 0), p(i)) + 1;", "r(i)$(p(i)*{0} >= 0) = p(i); z = 2*sum(i, r(i));")
+
+    def places(self, value):
+        for place, (setup, ref) in self.PLACES.items():
+            head = (f"$onUndf\nSet i /a,b/; Alias (i,k); Parameter p(i) /a 1/, q(i) /a 2/, c(i) /a 2, b {value}/, r(i);\n"
+                    f"Scalar z; Variable x(i), w(i); x.l('a') = 2; x.m('a') = 2; w.l(i) = 2; w.l('b') = {value};\n")
+            if place in ("lower", "upper"):
+                setup += " x.fx('a') = 2;"
+            yield place, head + setup.format(value) + "\n", ref
+
+    def outcome_in(self, source):
+        with tempfile.TemporaryDirectory() as directory:
+            try:
+                return value(run(source, base_dir=directory), "z")
+            except EvaluationError as exc:
+                return "error" if "zero and infinity" in str(exc) or "Division by" in str(exc) else str(exc)
+
+    def test_zero_factor_does_not_hide_infinity(self):
+        for bad, wants in (("inf", "error"), ("5", 2.0)):
+            for place, head, ref in self.places(bad):
+                for product in self.PRODUCTS:
+                    with self.subTest(place=place, value=bad, product=product):
+                        self.assertEqual(self.outcome_in(head + product.format(ref)), wants)
+
+    def test_default_bounds_are_infinite(self):
+        head = "Set i /a,b/; Parameter p(i) /a 1/; Scalar z; Variable x(i); Positive Variable y(i); x.fx('a') = 2;\n"
+        for ref, want in (("x.up", "error"), ("x.lo", "error"), ("y.up", "error"), ("y.lo", 0.0)):
+            with self.subTest(ref):
+                self.assertEqual(self.outcome_in(head + f"z = sum(i, p(i)*{ref}(i));"), want)
+
+    def test_zero_factor_does_not_hide_na_and_undf(self):
+        """Statements cannot store NA or UNDF in a variable, but a file can hold them."""
+        for bad in ("na", "undf"):
+            head = f"$onUndf\nSet i /a,b/; Parameter p(i) /a 1/, q(i) /a 2, b {bad}/, r(i); Scalar z;\n"
+            for text in ("z = sum(i, p(i)*q(i));", "z = sum(i, q(i)*p(i));", "r(i) = p(i)*q(i); z = sum(i, r(i));"):
+                with self.subTest(value=bad, text=text):
+                    self.assertEqual(self.outcome_in(head + text), bad.upper())
+        for attr in range(2):
+            for bad in (NA, UNDF):
+                record = [2.0, 2.0, -INF, INF, 1.0]
+                spoiled = list(record)
+                spoiled[attr] = bad
+                symbol = GdxSymbol("x", "var", 1, "", ["*"])
+                symbol.subtype = "free"
+                symbol.records = {("a",): tuple(record), ("b",): tuple(spoiled)}
+                with self.subTest(attr="lm"[attr], value=bad), tempfile.TemporaryDirectory() as directory:
+                    write_gdx(os.path.join(directory, "x.gdx"), [symbol])
+                    ctx = run("$onUndf\nSet i /a,b/; Parameter p(i) /a 1/; Scalar z; Variable x(i);\n"
+                              f"execute_load 'x.gdx', x;  z = sum(i, p(i)*x.{'lm'[attr]}(i));", base_dir=directory)
+                    self.assertEqual(value(ctx, "z"), tag(bad))
+
+    def test_zero_numerator_does_not_hide_a_zero_divisor(self):
+        for bad, want in (("0", "error"), ("eps", "error"), ("inf", 0.5), ("4", 0.5)):
+            for place, head, ref in self.places(bad):
+                for text in ("z = sum(i, p(i)/{0});", "r(i) = p(i)/{0}; z = sum(i, r(i));", "z = sum(i, p(i)*(1/{0}));"):
+                    with self.subTest(place=place, value=bad, text=text):
+                        self.assertEqual(self.outcome_in(head + text.format(ref)), want)
+
+    def test_infinite_level_in_an_equation(self):
+        source = ("Set i /a,b/; Parameter p(i) /a 1/; Variable x(i), z; Equation e; x.l('b') = inf;\n"
+                  "e.. z =e= sum(i, p(i)*x.l(i)*x(i)); Model m /e/; solve m using lp minimizing z;")
+        with self.assertRaisesRegex(EvaluationError, "Non-finite"):
+            run(source, check_only=True)
 
     # exponentiation: rows a in -4, 2.5, 0, EPS, INF, -INF, NA, UNDF; columns b as in table 15
     POWER_A = ["(-4)", "2.5", "0", "eps", "inf", "(-inf)", "na", "undf"]
@@ -634,6 +710,13 @@ Model m / all /;
             with self.subTest(tail=tail), self.assertRaisesRegex(EvaluationError, "(?i)attribute"):
                 run(self.LP.format(cap=3, yup=10) + tail)
 
+    def test_savepoint_is_announced(self):
+        for setting, expected in {"m.savepoint = 1;": True, "option savepoint = 2;": True, "m.savepoint = 0;": False,
+                                  "option savepoint = 1; m.savepoint = 0;": False}.items():
+            with self.subTest(setting):
+                ctx = run(self.LP.format(cap=3, yup=10) + setting + "\nsolve m using lp maximizing z;")
+                self.assertEqual("savepoint files are not written" in "\n".join(ctx.log), expected)
+
     def test_optfile_and_scaleopt_are_announced(self):
         ctx = run(self.LP.format(cap=3, yup=10) + "x.scale = 10;\nm.optfile = 1;  m.scaleopt = 1;\n"
                   "Solve m using lp min z;\nSolve m using lp min z;")
@@ -778,6 +861,44 @@ while(1,  k = k + 1;  for(w = 1 to 10, if(w = 2, break));  break$(k = 3););
     def test_loop_condition_is_evaluated_every_iteration(self):
         ctx = run("Set i / i1*i5 /;  Scalar go / 1 /, n;\nloop(i$go,  n = n + 1;  go$(n = 2) = 0;);")
         self.expect(ctx, n=2.0)
+
+    def test_loop_condition_changed_by_the_body(self):
+        head = ("Set i /a,b,c,e/, d(i) /a/; Alias (i,k), (d,dd); Singleton Set s(i) /a/; Set none(i), m(i,k) /a.a/;\n"
+                "Parameter p(i) /a 1/; Scalar z, n;\nexecute_unload 'd.gdx', i;\n")
+        cases = {
+            "loop(i$d(i), z = z + 1; d(i+1) = yes;);": 4,
+            "loop(i$dd(i), z = z + 1; d(i+1) = yes;);": 4,  # through an alias
+            "loop(i$d(i), z = z + 1; dd(i+1)$(ord(i) < 3) = yes;);": 3,
+            "loop(i$(d(i) and ord(i) < 3), z = z + 1; d(i+1) = yes;);": 2,
+            "loop(i$(d(i) or z), z = z + 1; d(k) = no;);": 4,
+            "loop(i$(not d(i)), z = z + 1; d(i+1) = yes;);": 2,
+            "loop(i$d(i-1), z = z + 1; d(i) = yes;);": 3,
+            "loop(i$d(i+n), z = z + 1; n = -1;);": 2,  # the lag changes
+            "loop(i$p(i), z = z + 1; p(i+1) = 1;);": 4,
+            "loop(i$(p(i) > 0), z = z + 1; p(i+1) = 2 - z;);": 2,
+            "d(i) = yes; loop(i$d(i), z = z + 1; d(i+1) = no;);": 2,
+            "d(i) = yes; loop(i$d(i), z = z + 1; option clear = d;);": 1,
+            "d(i) = yes; loop(i$d(i), z = z + 1; option kill = d;);": 1,
+            "loop(i$none(i), z = z + 1; none(k) = yes;);": 0,  # no iteration, so no change
+            "option clear = d; d('b') = yes; loop(i$d(i), z = z + 1; execute_load 'd.gdx', d=i;);": 3,
+            "loop(i$sameas(i,s), z = z + 1; s(i+1) = yes;);": 4,
+            "loop(i$s(i), z = z + 1; s(i+1) = yes;);": 4,
+            "loop(i$m(i,s), z = z + 1; s(i+1) = yes; m(k,k) = yes;);": 4,
+            "loop(i$m(i,s), z = z + 1; m(k,k) = yes; s(i+1) = yes; option clear = s;);": 1,
+            "loop(i$m(i,s), z = z + 1; m(k,'a') = yes; if(z = 2, option clear = s););": 2,
+            "loop((i,k)$m(i,k), z = z + 1; m(i,k+1) = yes; m(i+1,'e') = yes;);": 7,
+            "loop((i,k)$(d(i) and d(k)), z = z + 1; d(i+1) = yes;);": 13,
+            "loop(i$d(i), z = z + 1; loop(k$d(k), d(k+1) = yes;););": 4,
+            "loop(i$d(i), z = z + 1; if(z = 2, break); d(i+1) = yes;);": 2,
+        }
+        for text, count in cases.items():
+            with self.subTest(text), tempfile.TemporaryDirectory() as directory:
+                self.assertEqual(run(head + text, base_dir=directory).params["z"].get(()), count)
+
+    def test_loop_condition_changed_by_embedded_code(self):
+        ctx = run("Set i /a,b,c/, d(i) /a/; Scalar z;\nloop(i$d(i), z = z + 1;\nembeddedCode Python:\n"
+                  "gams.set('d', ['a', 'b', 'c'])\nendEmbeddedCode d\n);", allow_exec=True)
+        self.expect(ctx, z=3.0)
 
     def test_loop_on_solvestat(self):
         ctx = run("""

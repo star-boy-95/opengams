@@ -82,7 +82,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `ord`, `card`, `sameas`, `diag`, `ifthen` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
 | `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Supported | `tests/test_m1_nonlinear.py` (smoothing parameter must be constant in equations) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `prod`, `smin`, `smax`, `mapval`, `uniform`, `uniformInt`, `normal`, `timeElapsed`, `execError`, `errorLevel`, `heapSize`, `centropy`, `edist`, `errorf`, `frac`, `fact`, `bool_*`, `rel_*`, `imp`, `eqv` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| Extended range arithmetic for `EPS`, `NA`, `UNDF`, `+INF`, `-INF` as in the GAMS tables: `$` on `EPS` is true, a sum of only `EPS` stays `EPS`, `/ EPS` errors | Supported | `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Extended range arithmetic for `EPS`, `NA`, `UNDF`, `+INF`, `-INF` as in the GAMS tables: `$` on `EPS` is true, a sum of only `EPS` stays `EPS`, `/ EPS` errors | Supported | `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py`. Skipping zero factors never hides `0 * INF`, `0 * NA`, `0 * UNDF` or a division by zero. In the `$` condition of an indexed operation, a part after `and` is not evaluated where a set or parameter before or after it already excludes the tuple, so an error there goes unnoticed | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 
 ---
 
@@ -96,7 +96,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |
 | Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `resgen`, `iterusd`, `numinfes`, `suminfes` (results can be overwritten) | Supported | `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
-| Model attrs `optfile`, `solvelink`, `savepoint` | Partly Supported | `tests/test_m4_semantics.py`: stored and readable. Solver option files are not read (logged), every solve runs in the same process, and no savepoint file is written | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Model attrs `optfile`, `solvelink`, `savepoint` | Partly Supported | `tests/test_m4_semantics.py`: stored and readable. Solver option files are not read and savepoint files are not written (both logged), and every solve runs in the same process | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 
 ---
 

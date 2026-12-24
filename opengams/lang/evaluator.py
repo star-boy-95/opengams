@@ -9,6 +9,7 @@ others through hash indexes, instead of testing every tuple of the Cartesian pro
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass, field
 from operator import itemgetter
@@ -47,6 +48,7 @@ Number = Callable[[Frame], float]
 Step = Callable[[Frame], Iterator[None]]  # fills slots of the frame, once per tuple
 Test = Callable[[Frame], bool]
 IndexEnv = dict[str, tuple[str, Key]]  # controlled index -> (set name, labels)
+Records = Union[ParamSymbol, Field]
 
 
 class Implied(tuple[str, Key]):
@@ -97,6 +99,11 @@ def conjuncts(cond: Optional[ast.Expr]) -> list[ast.Expr]:
     if not spine:
         return [cond]
     return [part for node in (first, *(n.right for n in spine)) for part in conjuncts(node)]
+
+
+def has_varying_lag(ref: ast.SymbolRef) -> bool:
+    """Whether a lag such as i+n takes its size from data."""
+    return any(arg.lag_expr is not None and _constant(arg.lag_expr) is None for arg in ref.indices)
 
 
 @dataclass
@@ -158,11 +165,15 @@ class Unit:
         for name, bind in self.outer.items():
             for slot, label in zip(bind.slots, env[name][1]):
                 frame[slot] = label
-        for bind in self.singles.values():
-            if bind.set is not None and bind.set.elements:
-                for slot, label in zip(bind.slots, bind.set.elements[0]):
-                    frame[slot] = label
+        self.read_singles(frame)
         return frame
+
+    def read_singles(self, frame: Frame) -> None:
+        """Put the current elements of the singleton sets into the frame."""
+        for bind in self.singles.values():
+            if bind.set is not None:
+                for slot, label in zip(bind.slots, bind.set.elements[0] if bind.set.elements else itertools.repeat(None)):
+                    frame[slot] = label
 
     def __call__(self, env: IndexEnv) -> Any:
         return self.run(self.start(env))
@@ -801,12 +812,15 @@ class Evaluator:
         first, spine = unwind_left(expr, LOGICAL_OPS)
         start = self.cond(first, sc)
         steps = [(node.op, self.cond(node.right, sc)) for node in spine]
-        if len(steps) == 1 and self.is_safe(spine[0].right, []):
+        params: list[Records] = []
+        if len(steps) == 1 and self.is_safe(spine[0].right, params):
             op, right = steps[0]
+            if isinstance(spine[0].right, ast.SymbolRef):
+                params = []  # whether a record exists can always be told
             if op == "and":
-                return lambda f: start(f) and right(f)
+                return lambda f: start(f) & right(f) if _special(params) else start(f) and right(f)
             if op == "or":
-                return lambda f: start(f) or right(f)
+                return lambda f: start(f) | right(f) if _special(params) else start(f) or right(f)
 
         def run(f: Frame) -> bool:
             acc = start(f)
@@ -837,9 +851,12 @@ class Evaluator:
 
     # -- sparse domains -------------------------------------------------
 
-    def is_safe(self, expr: ast.Expr, params: list[ParamSymbol]) -> bool:
+    def is_safe(self, expr: ast.Expr, params: list[Records]) -> bool:
         """Whether evaluating ``expr`` cannot fail or give a special value, so that a term with a
-        zero factor may be skipped. ``params`` collects parameters that must stay free of special values.
+        zero factor may be skipped. ``params`` collects what must stay free of special values.
+
+        shortcut: a product of finite factors that overflows to infinity counts as finite; check the
+        result of ``mul`` if a program ever gets there.
         """
         if isinstance(expr, ast.NumberLit):
             return math.isfinite(expr.value)
@@ -860,16 +877,16 @@ class Evaluator:
             return expr.name in ("abs", "sqr", "ord", "card", "sameas", "diag") and (
                 expr.name not in ("abs", "sqr") or all(self.is_safe(a, params) for a in expr.args))
         if isinstance(expr, ast.SymbolRef):
-            if any(arg.lag_expr is not None and _constant(arg.lag_expr) is None for arg in expr.indices):
+            if has_varying_lag(expr):
                 return False
             if expr.name in self.ctx.params and expr.attr is None:
                 params.append(self.ctx.params[expr.name])
                 return True
             if self.find_set(expr.name) is not None:
                 return expr.attr != "val"
-            # shortcut: 0 * x.l passes silently where a statement made x.l infinite; track it like
-            # ParamSymbol.special if a program ever does that
-            return expr.name in self.ctx.vars and expr.attr in (None, "l", "m")
+            if expr.name in self.ctx.vars and expr.attr in (None, "l", "m"):  # bounds are often infinite
+                params.append(getattr(self.ctx.vars[expr.name], FIELD_NAMES[expr.attr or "l"]))
+                return True
         return False
 
     def _atom(self, ref: Optional[ast.Expr], sc: Scope) -> Optional[Atom]:
@@ -953,11 +970,14 @@ class Evaluator:
                 atoms.append(atom)
         return Domain(free, atoms, rest, self.rt.rank, implied)
 
-    def _factors(self, body: ast.Expr) -> tuple[list[ast.Expr], list[ParamSymbol]]:
-        """Factors of a product that may be used as drivers, and parameters that must hold no special value."""
+    def _factors(self, body: ast.Expr, conds: Sequence[ast.Expr] = ()) -> tuple[list[ast.Expr], list[Records]]:
+        """Factors of a product that may be used as drivers, and what must hold no special value.
+
+        ``conds`` are its conditions, which a zero factor would leave unevaluated as well.
+        """
         first, spine = unwind_left(body, frozenset({"*", "/"}))
-        params: list[ParamSymbol] = []
-        if not self.is_safe(body, params):
+        params: list[Records] = []
+        if not all([self.is_safe(e, params) for e in (body, *conds) if e is body or not isinstance(e, ast.SymbolRef)]):
             return [], []
         factors: list[ast.Expr] = []
         for node in (first, *(n.right for n in spine if n.op == "*")):
@@ -977,12 +997,12 @@ class Evaluator:
         """
         inner, body, conds = sc.inner(), expr.body, conjuncts(expr.domain.cond)
         drivers: list[ast.Expr] = []
-        params: list[ParamSymbol] = []
+        params: list[Records] = []
         if expr.func == "sum":
             while isinstance(body, ast.DollarCond):
                 conds += conjuncts(body.cond)
                 body = body.expr
-            drivers, params = self._factors(body)
+            drivers, params = self._factors(body, conds)
         domain = self.domain(expr.domain.items, conds, inner, expr.line)
         atoms = [atom for ref in drivers if (atom := self._atom(ref, inner)) is not None]
         return domain.walk(atoms, params, ordered), inner, body
@@ -1063,9 +1083,9 @@ class Evaluator:
         constant = _constant(stmt.expr)
         erase = bool(existing) and constant == 0.0 and not is_eps(constant)
         factors: list[Atom] = []
-        finite: list[ParamSymbol] = []
+        finite: list[Records] = []
         if existing and not erase and isinstance(symbol, ParamSymbol):
-            refs, finite = self._factors(stmt.expr)
+            refs, finite = self._factors(stmt.expr, conds)
             factors = [atom for factor in refs if (atom := self._atom(factor, sc)) is not None]
         if erase and not getattr(symbol, "singleton", False):
             walk = domain.walk(existing)  # only records that exist can be erased
@@ -1406,11 +1426,11 @@ class Domain:
     rank: Callable[[Key], Any]
     implied: dict[str, Bind]
 
-    def walk(self, drivers: Sequence[Atom] = (), finite: Sequence[ParamSymbol] = (), ordered: bool = False) -> Step:
+    def walk(self, drivers: Sequence[Atom] = (), finite: Sequence[Records] = (), ordered: bool = False) -> Step:
         """Compile an iterator that fills the slots of the indices, tuple by tuple.
 
-        ``drivers`` are factors: the result vanishes where they have no record, as long as no
-        parameter in ``finite`` holds a special value. With ``ordered`` the tuples come in the order
+        ``drivers`` are factors: the result vanishes where they have no record, as long as nothing
+        in ``finite`` holds a special value. With ``ordered`` the tuples come in the order
         of the Cartesian product.
         """
         plan = _Plan(self.free, [*self.atoms, *drivers], self.rank)
@@ -1421,12 +1441,13 @@ class Domain:
         sparse, dense = walk, self.walk(ordered=ordered)
 
         def choose(f: Frame) -> Iterator[None]:
-            for symbol in finite:
-                if symbol.special:
-                    return dense(f)
-            return sparse(f)
+            return dense(f) if _special(finite) else sparse(f)
 
         return choose
+
+    def scan(self) -> Step:
+        """Every tuple of the indices in label order, one at a time; the records are tested as they are by then."""
+        return _filtered(_nest([_scan(bind) for _, bind in self.free], []), [*map(_test, self.atoms), *self.rest])
 
 
 class _Plan:
@@ -1668,6 +1689,14 @@ def _implied(cond: ast.Expr) -> Optional[ast.Expr]:
     ):
         return cond.left
     return None
+
+
+def _special(params: Sequence[Records]) -> bool:
+    """Whether any of them may hold a value for which 0 * x is not 0."""
+    for records in params:
+        if records.special:
+            return True
+    return False
 
 
 def _constant(expr: Optional[ast.Expr]) -> Optional[float]:

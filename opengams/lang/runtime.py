@@ -35,7 +35,8 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
-    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Scope, Unit, conjuncts, unwind_left
+    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Scope, Unit, conjuncts, has_varying_lag,
+    unwind_left
 )
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
@@ -1396,33 +1397,55 @@ class GAMSRuntime:
             symbol.arrange(self.rank, new=len(added))
 
     def _exec_loop(self, stmt: ast.LoopStmt, env: IndexEnv) -> None:
-        """Visit the domain in the order of the labels; conditions are tested as the loop proceeds."""
-        conds = conjuncts(stmt.domain.cond)
-        sets = [c for c in conds if isinstance(c, ast.SymbolRef) and c.attr is None and c.name not in self.ctx.params]
-        rest = [c for c in conds if not any(c is s for s in sets)]
+        """Visit the domain in the order of the labels; conditions are tested as the loop proceeds.
 
-        def compiled(scope: Scope) -> Callable[[Frame], tuple[list[tuple[str, str, type]], list[list[Key]]]]:
+        Sets in the condition choose the tuples in advance. A tuple they left out can only be due after
+        such a set, or a singleton set used as its index, has grown; then all later tuples are visited.
+        """
+        conds = conjuncts(stmt.domain.cond)
+        sets = [c for c in conds if isinstance(c, ast.SymbolRef) and c.attr is None
+                and c.name not in self.ctx.params and not has_varying_lag(c)]
+        watched = [found for c in sets if (found := self.ev.find_set(c.name)) is not None]
+
+        def compiled(scope: Scope) -> Callable[[Frame], tuple[list[tuple[str, str, type]], Iterator[list[Key]]]]:
             domain = self.ev.domain(stmt.domain.items, sets, scope, stmt.line)
-            walk = domain.walk()
+            walk, scan = domain.walk(), domain.scan()
             binds = [*domain.free, *domain.implied.items()]
             names = [
                 (name, bind.set.name, tuple if n < len(domain.free) else Implied)
                 for n, (name, bind) in enumerate(binds) if bind.set is not None
             ]
 
-            def visit(f: Frame) -> tuple[list[tuple[str, str, type]], list[list[Key]]]:
-                found = [[tuple([f[slot] for slot in bind.slots]) for _, bind in binds] for _ in walk(f)]
-                found.sort(key=lambda keys: [self.rank(key) for key in keys])
-                return names, found
+            def place(keys: list[Key]) -> list[list[int]]:
+                return [self.rank(key) for key in keys]
 
-            return visit
+            def tuples(f: Frame) -> Iterator[list[Key]]:
+                found = [[tuple([f[slot] for slot in bind.slots]) for _, bind in binds] for _ in walk(f)]
+                found.sort(key=place)
+                symbols = [*watched, *(bind.set for bind in scope.unit.singles.values() if bind.set is not None)]
+                before = [symbol.grown for symbol in symbols]
+                for keys in found:
+                    yield keys
+                    if [symbol.grown for symbol in symbols] != before:
+                        break
+                else:
+                    return
+                last = place(keys)
+                scope.unit.read_singles(f)
+                for _ in scan(f):
+                    keys = [tuple([f[slot] for slot in bind.slots]) for _, bind in binds]
+                    if place(keys) > last:
+                        yield keys
+                        scope.unit.read_singles(f)
+
+            return lambda f: (names, tuples(f))
 
         names, tuples = self.ev.unit(stmt, "loop", env, compiled)(env)
         for keys in tuples:
             inner = dict(env)
             for (name, set_name, entry), key in zip(names, keys):
                 inner[name] = entry((set_name, key))
-            if all([self._eval_cond(cond, inner) for cond in rest]) and not self._run_body(stmt.body, inner):
+            if all([self._eval_cond(cond, inner) for cond in conds]) and not self._run_body(stmt.body, inner):
                 break
 
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
@@ -1692,6 +1715,9 @@ class GAMSRuntime:
         if msym.options.get("optfile"):
             number = msym.options["optfile"]
             self.notice(f"{msym.name}.optfile = {number:g}: solver option files are not read by OpenGAMS")
+        savepoint = msym.options.get("savepoint", self.ctx.options.get("savepoint"))
+        if savepoint:
+            self.notice(f"{msym.name}.savepoint = {savepoint:g}: savepoint files are not written by OpenGAMS")
 
         if self.check_only:
             self._had_skipped_solve = True

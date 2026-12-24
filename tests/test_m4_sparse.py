@@ -2,7 +2,8 @@
 
 The oracle runs random programs by dense loops over ``itertools.product`` with the special-value
 operations of ``opengams.lang.arith``. A program is a tree of tuples that is printed as GAMS for
-the engine and interpreted directly here; a statement on which the oracle raises is left out.
+the engine and interpreted directly here. Programs leave out statements on which the oracle raises;
+for single statements the engine has to raise as well.
 ``python tests/test_m4_sparse.py 0 20000`` runs that many random programs of each kind.
 """
 
@@ -11,6 +12,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import tempfile
 import time
@@ -296,6 +298,7 @@ class Generator:
     def __init__(self, seed, oracle=None):
         self.rng = random.Random(seed)
         self.oracle = oracle
+        self.infinite = False  # use the parameter with infinite data often
 
     def chance(self, p):
         return self.rng.random() < p
@@ -338,7 +341,7 @@ class Generator:
         return ("idx", name)
 
     def ref(self, scope):
-        name = self.rng.choice(list(PARAMS))
+        name = SPECIAL if self.infinite and self.chance(0.4) else self.rng.choice(list(PARAMS))
         return ("ref", name, [self.index(x, scope) for x in PARAMS[name]])
 
     def mem(self, scope):
@@ -487,8 +490,13 @@ class Generator:
             names = [n for n in ("i", "s", "j", "k") if n not in scope]
             if names:
                 name = self.rng.choice(names)
-                cond = self.ref([*scope, name]) if self.chance(0.3) else None
+                cond = self.cond([*scope, name], 1) if self.chance(0.6) else None
                 body = [self.statement([*scope, name], level + 1) for _ in range(self.rng.randint(1, 3))]
+                if name == "i" and self.chance(0.5):  # the body changes the set it depends on
+                    choice = self.rng.choice(["d", "e", "sg"])
+                    cond = ("mem", choice, [("idx", name)])
+                    target = ("lag", name, self.rng.choice([-1, 1, 2]), self.chance(0.3))
+                    body.append(("assign", choice, [target], None, ("num", self.rng.choice([1.0, 1.0, 0.0]))))
                 return ("loop", [name], cond, body)
         if r < 0.3:
             name = self.rng.choice(["d", "e", "md", "sg"])
@@ -566,6 +574,42 @@ def check_program(test, seed, directory):
         got = ctx.sets[name].elements
         if got != oracle.sets[name]:
             test.fail(f"seed {seed}: set {name} is {got}, naive {oracle.sets[name]}\n{source}")
+
+
+def check_failure(test, seed, directory):
+    """One statement that may multiply by infinity, with the infinite data in a parameter and in a variable."""
+    gen = Generator(seed)
+    gen.data()
+    gen.infinite = True
+    oracle = gen.oracle
+    # not NA, on which a comparison raises: a false first condition hides that, see FEATURE_SUPPORT.md
+    oracle.params["r"] = {k: v if v == v else INF for k, v in oracle.params["r"].items()}
+    stmt = gen.statement([])
+    text = show_statement(stmt)
+    if re.search(r"(clear|kill) = r\b|'snap.gdx', \w|\br\([^()]*\)(\$.*)? = [^;]*;", text):
+        return
+    lines = gen.declarations()[:-1]
+    try:
+        oracle.run(stmt, {}, None)
+        failure = ""
+    except ERRORS as exc:
+        failure = str(exc)
+        if "order-dependent" in failure:
+            return
+    for form in ("r", "x.l", "x.m"):
+        source = "\n".join([*lines, "Variable x(i); x.l(i) = r(i); x.m(i) = r(i);", re.sub(r"\br\(", form + "(", text)])
+        try:
+            ctx = run_gams(source, base_dir=directory)
+        except OpenGAMSError as exc:
+            if not failure:
+                test.fail(f"seed {seed}: {exc}\n{source}")
+            continue
+        if failure:
+            test.fail(f"seed {seed}: passes, but naive {failure}\n{source}")
+        for name in PARAMS:
+            test.assertEqual(canon(ctx.params[name].values), canon(oracle.params[name]), f"seed {seed}: {name}\n{source}")
+        for name in ("d", "e", "sg", "md"):
+            test.assertEqual(ctx.sets[name].elements, oracle.sets[name], f"seed {seed}: {name}\n{source}")
 
 
 # -- equations -------------------------------------------------------------
@@ -934,6 +978,11 @@ class RandomPrograms(unittest.TestCase):
             for seed in range(350):
                 check_program(self, seed, directory)
 
+    def test_failures(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for seed in range(400):
+                check_failure(self, seed, directory)
+
     def test_equations(self):
         for seed in range(200):
             check_equations(self, seed)
@@ -1050,6 +1099,13 @@ class Speed(unittest.TestCase):
             "Model mm /all/; mm.holdfixed = 1; solve mm using lp minimizing obj;", check_only=True)
         self.assertEqual(len(ctx.solves[0].problem.variables), 2001)
 
+    def test_loop_over_a_map_that_the_body_shrinks(self):  # 0.1 s
+        ctx = self.timed(
+            "Set i /i1*i400/, j /j1*j400/, k /k1*k100/; Singleton Set s(k) /k1/;\n"
+            f"Set m(i,j,k) / {self.records((400, 400, 100), 2000)} /, n(i,j,k); n(i,j,s) = yes$(ord(i) = ord(j)); Scalar c, e;\n"
+            "loop((i,j,k)$m(i,j,k), c = c + 1; m(i,j,k) = no;); loop((i,j)$n(i,j,s), e = e + 1;);", limit=10.0)
+        self.assertEqual([ctx.params[n].values[()] for n in "ce"], [2000.0, 400.0])
+
     def growth(self, program, n=1500):
         """Time for four times as many loop iterations, over the time for n: 4 when linear, 16 when quadratic."""
         times = []
@@ -1069,6 +1125,7 @@ class Speed(unittest.TestCase):
 
     def test_growing_a_set_one_element_at_a_time(self):
         self.assertLess(self.growth("Set t /t1*t{n}/, d(t); loop(t, d(t) = yes;);"), 10.0)
+        self.assertLess(self.growth("Set t /t1*t{n}/, d(t) /t1/; loop(t$d(t), d(t+1) = yes;);"), 10.0)
 
 
 if __name__ == "__main__":
@@ -1076,10 +1133,12 @@ if __name__ == "__main__":
         case, failures = unittest.TestCase(), {}
         with tempfile.TemporaryDirectory() as scratch:
             for n in range(int(sys.argv[1]), int(sys.argv[2])):
-                for kind in (sys.argv[3].split(",") if len(sys.argv) > 3 else ["assign", "equations", "blanket"]):
+                for kind in (sys.argv[3].split(",") if len(sys.argv) > 3 else ["assign", "failures", "equations", "blanket"]):
                     try:
                         if kind == "assign":
                             check_program(case, n, scratch)
+                        elif kind == "failures":
+                            check_failure(case, n, scratch)
                         elif kind == "equations":
                             check_equations(case, n)
                         else:

@@ -106,6 +106,7 @@ class SetSymbol:
     def __post_init__(self) -> None:
         self.keys = Keys()
         self.version = 0
+        self.grown = 0  # number of additions, by which a loop notices that more tuples may meet its condition
         self._cached: dict[Any, tuple[int, Any]] = {}
 
     def add(self, key: Key, desc: str = "") -> None:
@@ -113,6 +114,7 @@ class SetSymbol:
             self.elements.append(key)
             self.element_set.add(key)
             self.version += 1
+            self.grown += 1
             if self.keys.maps:
                 self.keys.add(key)
         if desc:
@@ -196,7 +198,8 @@ class ParamSymbol:
 
     def __post_init__(self) -> None:
         self.keys = Keys()
-        self.special = False  # may hold NA, UNDF or an infinity, for which 0 * x is not 0
+        # may hold NA, UNDF or an infinity, for which 0 * x is not 0
+        self.special = not all(map(math.isfinite, self.values.values()))
 
     @property
     def eps_keys(self) -> set[Key]:
@@ -249,14 +252,21 @@ class Field(dict[Key, float]):
 
     An assignment such as ``x.fx(i,j)$(not a(i,j)) = 0`` over millions of tuples only changes the
     default; ``blanket`` then tells that the default is not the one of the variable's type.
+    ``special`` is as in ParamSymbol.
     """
 
-    __slots__ = ("base", "default", "blanket")
+    __slots__ = ("base", "default", "blanket", "special")
 
     def __init__(self, base: float, values: Iterable[Any] = ()) -> None:
         super().__init__(values)
         self.base = self.default = base
         self.blanket = False
+        self.special = not all(map(math.isfinite, (base, *self.values())))
+
+    def __setitem__(self, key: Key, value: float) -> None:
+        super().__setitem__(key, value)
+        if value - value != 0.0:
+            self.special = True
 
     def __missing__(self, key: Key) -> float:
         return self.default
@@ -265,6 +275,7 @@ class Field(dict[Key, float]):
         super().clear()
         self.default = self.base
         self.blanket = False
+        self.special = not math.isfinite(self.base)
 
     def is_base(self, value: float) -> bool:
         return value == self.base and is_eps(value) == is_eps(self.base)
@@ -272,6 +283,7 @@ class Field(dict[Key, float]):
     def rebase(self, base: float) -> None:
         """Follow a changed variable type."""
         self.base = base
+        self.special = self.special or not math.isfinite(base)
         if not self.blanket:
             self.default = base
 
