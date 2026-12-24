@@ -180,9 +180,9 @@ Embedded `Connect:` blocks at compile time and at execution time, and `ConnectDa
 | `PandasExcelWriter` | `file`, `symbols`: `name`, `range`, `rowDimension`, `toExcelArguments: {merge_cells: False}` |
 
 - The YAML subset has block and flow collections, quoted and plain text, numbers and comments. Anchors, tags, `|`, `>` and flow collections over several lines are errors.
-- All symbols of a block are stored, or none. Without `mergeType`, `$onMulti[R]` decides at compile time; at execution time records are merged.
-- With `columnDimension: 0` the range starts with a header row, which is skipped, and with `rowDimension: 0` with an index column. A blank row label repeats the one above. A record without a value is left out; `valueSubstitutions: {.nan: …}` keeps it.
-- Where pandas would guess, reading stops with an error that names the cell: text, truth values, dates and Excel errors in place of a number, data below a blank column label, repeated records, and formulas that OpenGAMS cannot compute.
+- All symbols of a block are stored, or none. `GAMSWriter` takes either `writeAll: True`, which skips symbols that the program does not declare, or a list of `symbols`, where an undeclared one is an error. Without `mergeType`, `$onMulti[R]` decides at compile time; at execution time records are merged.
+- With `columnDimension: 0` the range starts with a header row, which is skipped, and with `rowDimension: 0` with an index column. A blank row label repeats the one above. A record without a value is left out; `valueSubstitutions: {.nan: …}` keeps it, also in a column that has only a header.
+- Where pandas would guess, reading stops with an error that names the cell: text, truth values, dates, Excel errors and numbers that are not finite in place of a number, data below a blank column label, repeated records, and formulas that OpenGAMS cannot compute.
 - The writers change only the cells they fill, and only write parameters with labels in rows and columns.
 
 ### Programs that OpenGAMS replaces

@@ -29,6 +29,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------- YAML subset
 
 _KEY = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?!-\s)[^\s'"\[\]{}].*?)\s*:(?:\s+|$)""")
+_QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*\"""")
 _FLOAT = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?\Z")
 _ESCAPES = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "0": "\0", " ": " "}
 
@@ -40,14 +41,16 @@ class YamlError(OpenGAMSError):
 
 
 def _strip_comment(text: str) -> str:
-    quote = ""
-    for i, char in enumerate(text):
-        if quote:
-            quote = "" if char == quote else quote
-        elif char in "'\"" and (not i or text[i - 1] in " \t[{,:-"):
-            quote = char
-        elif char == "#" and (not i or text[i - 1] in " \t"):
-            return text[:i]
+    at = 0
+    while at < len(text):
+        if text[at] == "#" and (not at or text[at - 1] in " \t"):
+            return text[:at]
+        before = text[:at].rstrip()
+        # a quote opens quoted text only where a value or key can start
+        starts = not before.strip("- \t") or before[-1] in "[{" or (before[-1] == ":" and text[at - 1] in " \t") or (
+            before[-1] == "," and ("[" in before or "{" in before))
+        quoted = _QUOTED.match(text, at) if starts else None
+        at = quoted.end() if quoted else at + 1
     return text
 
 
@@ -181,8 +184,12 @@ class _Yaml:
                 at += 1
             if text[at:at + 1] == closer:
                 return (sequence if opener == "[" else mapping), at + 1
+            if text[at:at + 1] == ",":
+                raise YamlError(f"empty item in {text!r}", number)
             value, at = self._flow(text, at, number, inside=True)
             if opener == "{":
+                if isinstance(value, (list, dict)):
+                    raise YamlError(f"a list or mapping cannot be a key: {text!r}", number)
                 match = re.compile(r"\s*:\s*").match(text, at)
                 if not match:
                     raise YamlError(f"expected 'key: value' in {text!r}", number)
@@ -229,6 +236,9 @@ class GamsSymbols(Protocol):
     def declared(self, name: str) -> bool: ...
 
     def read(self, name: str) -> Optional[GdxSymbol]: ...
+
+    def accept(self, name: str, symbol: GdxSymbol) -> None:
+        """Raise if ``write`` could not take the symbol."""
 
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None: ...
 
@@ -344,33 +354,40 @@ class ConnectDatabase:
         default = modes(options)
         items = _symbols(options, required=False)
         options.finish()
-        if write_all is True or not items:
-            if write_all is False:
-                raise OpenGAMSError("Connect: GAMSWriter: writeAll is False and symbols is missing")
-            planned = [(symbol.name, symbol, *default) for symbol in self.container.values()]
-        else:
-            planned = []
-            for item in items:
-                name = item.get("name", str)
-                new = item.get("newName", str, name)
-                merge, check = modes(item)
-                item.finish()
-                if name.lower() not in self.container:
-                    raise OpenGAMSError(f"Connect: GAMSWriter: {name} is not in the Connect database")
-                planned.append((new, self.container[name.lower()], merge, check))
-        for name, symbol, merge, check in planned:
-            if not self.gams.declared(name):
-                logger.warning("Connect: GAMSWriter: %s is not declared in the program, skipped", name)
-                continue
-            self.gams.write(name, symbol, merge, check)
+        chosen = []
+        for item in items:
+            name = item.get("name", str)
+            chosen.append((name, item.get("newName", str, name), *modes(item)))
+            item.finish()
+        listed = isinstance(options.given.get("symbols"), list)
+        if listed and (write_all is True or not items):
+            raise OpenGAMSError("Connect: GAMSWriter: give either writeAll: True or a list of symbols")
+        if not listed and write_all is False:
+            raise OpenGAMSError("Connect: GAMSWriter: writeAll is False and symbols is missing")
+        planned: list[Write] = []
+        for name, new, merge, check in chosen:
+            if name.lower() not in self.container:
+                raise OpenGAMSError(f"Connect: GAMSWriter: {name} is not in the Connect database")
+            if not self.gams.declared(new):
+                raise OpenGAMSError(f"Connect: GAMSWriter: {new} is not declared in the program")
+            planned.append((new, self.container[name.lower()], merge, check))
+        if not listed:
+            for symbol in self.container.values():
+                if self.gams.declared(symbol.name):
+                    planned.append((symbol.name, symbol, *default))
+                else:
+                    logger.warning("Connect: GAMSWriter: %s is not declared in the program, skipped", symbol.name)
+        for name, symbol, _, _ in planned:  # all of them, before the first is written
+            self.gams.accept(name, symbol)
+        for write in planned:
+            self.gams.write(*write)
 
     # -- Excel ---------------------------------------------------------------------------------
 
     def _read_excel(self, options: _Options) -> None:
         file = options.get("file", str)
         items = _symbols(options)
-        for name in ("rowDimension", "columnDimension", "type", "multiColumnBlankRow"):
-            options.known.add(name)  # defaults for the symbols
+        _layout(options)  # defaults for the symbols, checked even if every symbol has its own
         options.finish()
         path = self._path(file)
         if not os.path.isfile(path):
@@ -433,6 +450,9 @@ class _Block:
             raise NotSupportedError(f"Connect: GAMSReader: {name} was written earlier in the same block")
         return symbol
 
+    def accept(self, name: str, symbol: GdxSymbol) -> None:
+        pass  # the caller checks kinds and domains when it stores all writes of the block, or none
+
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
         self.writes.append((name, symbol, merge, check))
 
@@ -459,16 +479,41 @@ def _range(options: _Options, name: str, default: Any = _REQUIRED) -> str:
     return where
 
 
+def _layout(options: _Options) -> tuple[int, int, str, bool]:
+    """rowDimension, columnDimension, kind, and whether a blank row follows the headers."""
+    rows, columns = options.get("rowDimension", int, 1), options.get("columnDimension", int, 1)
+    kind = options.get("type", str, "par", ("par", "parameter", "set"))
+    gap = options.get("multiColumnBlankRow", bool, True) and columns > 1
+    return rows, columns, "set" if kind == "set" else "par", gap
+
+
+def _substitutions(name: str, given: dict[Any, Any], kind: str) -> list[tuple[Any, Any]]:
+    """valueSubstitutions as (cell value, record value); NaN stands for a blank cell, None drops the record."""
+    out: list[tuple[Any, Any]] = []
+    for old, new in given.items():
+        if old is None or isinstance(old, bool):  # yes would match 1
+            raise OpenGAMSError(f"Connect: {name}: valueSubstitutions: {old!r} is not a number or text (.nan is a blank cell)")
+        if isinstance(new, float) and new != new:
+            new = None
+        elif kind == "set":
+            new = "" if new is None else str(new)
+        else:
+            new = _SPECIAL.get(new.lower(), new) if isinstance(new, str) else new
+            if isinstance(new, bool) or not isinstance(new, (int, float)):
+                raise OpenGAMSError(f"Connect: {name}: valueSubstitutions: {new!r} is not a number")
+            new = float(new)
+        out.append((old, new))
+    return out
+
+
 def _read_symbol(book: Any, name: str, options: _Options) -> GdxSymbol:
     """One set or parameter of a PandasExcelReader."""
     where = _range(options, name)
-    rows = options.get("rowDimension", int, 1)
-    columns = options.get("columnDimension", int, 1)
-    kind = options.get("type", str, "par", ("par", "parameter", "set"))
-    gap = options.get("multiColumnBlankRow", bool, True) and columns > 1
-    substitutes = options.get("valueSubstitutions", dict, {})
+    rows, columns, kind, gap = _layout(options)
+    substitutes = _substitutions(name, options.get("valueSubstitutions", dict, {}), kind)
     options.finish()
-    kind = "set" if kind == "set" else "par"
+    blanks = [new for old, new in substitutes if isinstance(old, float) and old != old]
+    dense = bool(blanks) and blanks[0] is not None  # blank cells give records, too
     if not rows and not columns:
         raise NotSupportedError(f"Connect: {name}: rowDimension and columnDimension are both 0")
     if rows + columns > 20:
@@ -498,18 +543,20 @@ def _read_symbol(book: Any, name: str, options: _Options) -> GdxSymbol:
         value = cells[at]
         if isinstance(value, (dt.date, dt.time, dt.timedelta)):
             raise fail(at, "holds a date, which cannot be a label; store it as text")
+        if isinstance(value, float) and not math.isfinite(value):
+            raise fail(at, "holds a number that is not finite")
         text = excel._label(value)
         if text in excel._ERRORS:
             raise fail(at, f"holds the Excel error {text}")
         return text
 
     heads: dict[int, Key] = {}
-    data = sorted(at for at in cells if at[0] >= top and at[1] >= left)
-    for c in sorted({at[1] for at in data}) if columns else [left]:
+    used = {c for r, c in cells if c >= left and (r >= top or dense and r < row + columns)}
+    for c in sorted(used) if columns else [left]:
         levels = [(r, c) for r in range(row, row + columns)]
         missing = next((at for at in levels if at not in cells), None)
         if missing:
-            raise fail(missing, "is blank, but there are data below it: every column needs its labels")
+            raise fail(missing, "is blank, but its column is not: every column needs its labels")
         heads[c] = tuple(map(label, levels))
     if gap and (extra := next((at for at in sorted(cells) if at[0] == top - 1 and at[1] >= left), None)):
         raise fail(extra, "must be blank: with columnDimension > 1 a blank row follows the headers "
@@ -518,19 +565,11 @@ def _read_symbol(book: Any, name: str, options: _Options) -> GdxSymbol:
     def value_at(at: tuple[int, int]) -> Any:
         """The value of a cell after substitution, None to leave the record out."""
         value = cells.get(at)
-        for old, new in substitutes.items():
-            blank = isinstance(old, float) and old != old
-            if (value is None) if blank else (value is not None and type(value) is not bool and value == old):
-                if isinstance(new, float) and new != new:
-                    return None
-                if kind == "set":
-                    return "" if new is None else str(new)
-                new = _SPECIAL.get(new.lower(), new) if isinstance(new, str) else new
-                if isinstance(new, bool) or not isinstance(new, (int, float)):
-                    raise OpenGAMSError(f"Connect: {name}: valueSubstitutions: {new!r} is not a number")
-                return float(new)
         if value is None:
-            return None
+            return blanks[0] if dense else None
+        for old, new in substitutes:
+            if type(value) is not bool and value == old:
+                return new
         if kind == "set":
             text = label(at)
             if len(text.encode()) > 255:
@@ -538,22 +577,22 @@ def _read_symbol(book: Any, name: str, options: _Options) -> GdxSymbol:
             return " ".join(text.splitlines())
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise fail(at, f"holds {str(value)[:30]!r}, which is not a number (see valueSubstitutions)")
+        if not math.isfinite(value):
+            raise fail(at, "holds a number that is not finite (see valueSubstitutions)")
         return float(value) + 0.0  # a stored -0.0 is zero, not EPS
 
     records: dict[Key, Any] = {}
     seen: dict[Key, tuple[int, int]] = {}
     above: list[Optional[str]] = [None] * rows
-    dense = any(isinstance(old, float) and old != old for old in substitutes)
-    for r in sorted({at[0] for at in cells if at[0] >= top}):
+    for r in sorted({at[0] for at in cells if at[0] >= top}) if rows else [top]:
         labels = [(r, c) for c in range(col, col + rows)]
-        filled = any(at in cells for at in labels)
-        if not filled and not any((r, c) in cells for c in heads):
+        if rows and not any(at in cells for at in labels) and not any((r, c) in cells for c in heads):
             continue
         for level, at in enumerate(labels):  # a blank label repeats the one above, as documented
             if at in cells:
                 above[level] = label(at)
         for c, tail in heads.items():
-            value = value_at((r, c)) if (r, c) in cells or dense else None
+            value = value_at((r, c))
             if value is None:
                 continue
             if None in above:

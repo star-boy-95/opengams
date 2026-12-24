@@ -414,6 +414,8 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
+        if merge != MergeType.MERGE:  # a second gams.set replaces the first
+            self._session._written.pop(info.name.lower(), None)
         self._session.write(
             info.name, replace(info, records=records),
             None if merge == MergeType.DEFAULT else merge,
@@ -629,13 +631,22 @@ class EmbeddedPython:
             return None
         return self._current(_follow(name, self._meta).name)
 
-    def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
-        """Keep records for a symbol until the block ends; options are None unless asked for."""
+    def accept(self, name: str, symbol: GdxSymbol) -> None:
+        """Raise if a symbol cannot take the records of another."""
         info = _follow(name, self._meta)
         if (symbol.kind, symbol.dim) != (info.kind, info.dim) and (info.domain or info.kind != symbol.kind):
             raise OpenGAMSError(f"cannot write '{symbol.name}' into '{info.name}': type or dimension differs")
-        key = info.name.lower()
-        self._written[key] = replace(symbol, name=info.name)
+
+    def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
+        """Keep records for a symbol until the block ends, with those written before unless ``merge`` is "replace".
+
+        The options are None unless asked for.
+        """
+        self.accept(name, symbol)
+        name = _follow(name, self._meta).name
+        key = name.lower()
+        before = self._written[key].records if key in self._written and merge != "replace" else {}
+        self._written[key] = replace(symbol, name=name, records={**before, **symbol.records})
         self._options[key] = (merge, check)
 
     def run(self, code: str, env: Mapping[str, Optional[str]], filename: str = "<embedded code>",

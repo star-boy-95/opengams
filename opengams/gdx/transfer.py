@@ -77,8 +77,10 @@ class _Symbol:
         for item in self.domain:
             if not isinstance(item, (str, Set, Alias)):
                 raise OpenGAMSError(f"{name}: a domain is a set, an alias or a name, not {item!r}")
-            if isinstance(item, (Set, Alias)) and item.dimension != 1:
-                raise OpenGAMSError(f"{name}: domain set {item.name} is not one-dimensional")
+            if isinstance(item, (Set, Alias)):
+                container._require(item, name)
+                if item.dimension != 1:
+                    raise OpenGAMSError(f"{name}: domain set {item.name} is not one-dimensional")
         self._records: dict[Key, Any] = {}
         if records is not None:
             self.setRecords(records)
@@ -120,6 +122,7 @@ class _Symbol:
         for at, item in enumerate(self.domain):
             if isinstance(item, str):
                 continue
+            self.container._require(item, self.name)
             source = item.alias_with if isinstance(item, Alias) else item
             members = {key[0].rstrip().lower() for key in source._records}
             for key in self._records:
@@ -169,6 +172,7 @@ class Alias:
         alias_with = alias_with.alias_with if isinstance(alias_with, Alias) else alias_with
         if not isinstance(alias_with, Set):
             raise OpenGAMSError(f"{name}: alias_with must be a Set")
+        container._require(alias_with, name)
         self.container, self.name, self.alias_with = container, name, alias_with
         self.dimension = alias_with.dimension
         container._add(self)
@@ -176,6 +180,7 @@ class Alias:
     records = property(lambda self: self.alias_with.records)
 
     def _export(self, eps_to_zero: bool) -> GdxSymbol:
+        self.container._require(self.alias_with, self.name)
         return GdxSymbol(self.name, "alias", 1, alias_of=self.alias_with.name)
 
 
@@ -195,6 +200,11 @@ class Container:
         if self._find(symbol.name) is not None:
             raise OpenGAMSError(f"symbol {symbol.name!r} already exists in the container")
         self.data[symbol.name] = symbol
+
+    def _require(self, item: Union[Set, Alias], user: str) -> None:
+        """A symbol refers to sets by name, so they must be those of its own container."""
+        if self._find(item.name) is not item:
+            raise OpenGAMSError(f"{user}: {item.name} is not a set or alias of the same container")
 
     def _find(self, name: str) -> Any:
         return next((s for key, s in self.data.items() if key.lower() == name.lower()), None)

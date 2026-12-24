@@ -12,8 +12,10 @@ import os
 import random
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from statistics import NormalDist, fmean, median
+from unittest import mock
 
 from opengams import run_gams
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
@@ -22,7 +24,7 @@ from opengams.gdx.connect import parse_yaml, run_block
 from opengams.gdx.model import EPS, GdxSymbol, is_eps
 from opengams.ir import ModelStatus, row_violations
 from opengams.lang.external import _gams_command, start_command
-from opengams.lang.lhs import parse_input, sample
+from opengams.lang.lhs import parse_input, run_lhs, sample
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
@@ -337,6 +339,31 @@ class LatinHypercube(WorkDir):
             with self.subTest(text=text), self.assertRaisesRegex(error, message):
                 sample(parse_input(text), random.Random(1))
 
+    def test_extreme_bounds_give_finite_numbers(self):
+        big, tiny = 1.7e308, 5e-324
+        for line, low, high in (
+            ("x UNIFORM -1e308 1e308", -1e308, 1e308), (f"x UNIFORM {-big} {big}", -big, big),
+            (f"x TRIANGULAR {-big} 0 {big}", -big, big), (f"x TRIANGULAR {-big} {big} {big}", -big, big),
+            (f"x LOGUNIFORM {tiny} {big}", tiny, big), ("x LOGUNIFORM 1 1.0000000000000002", 1, 1.0000000000000002),
+            (f"x BOUNDED NORMAL 0 1e308 {-big} {big}", -big, big), (f"x BOUNDED NORMAL {big} 1e300 {-big} {big}", -big, big),
+            (f"x BOUNDED LOGNORMAL-N 700 100 1 {big}", 1, big), ("x TRUNCATED NORMAL 0 1e300 0 1", -1e302, 1e302),
+        ):
+            for pval in (1, 2):
+                with self.subTest(line=line, pval=pval):
+                    self.write("in.txt", f"LHSOBS 50\nLHSRSEED 1\nLHSPVAL {pval}\nLHSOUT x.gms\nDATASET:\n{line}")
+                    run_lhs(str(self.dir / "in.txt"), str(self.dir))
+                    values = [float(row.split()[-1]) for row in self.read("x.gms").splitlines() if row.startswith("  ") and " " in row.strip()]
+                    self.assertEqual(len(values), 51)  # the point estimate and the draws
+                    self.assertTrue(all(low <= value <= high for value in values), values)
+        (self.dir / "x.gms").unlink()
+        for line, message in (("x LOGUNIFORM 1 -1", "line 5: bounds: 1 is not below -1"), ("x LOGUNIFORM 0 1", "must be positive"),
+                              ("x BOUNDED LOGNORMAL 1 2 1 -1", "not below"), ("x NORMAL 0 1e308", "x is too large"),
+                              ("x EXPONENTIAL 1e-310", "x is too large"), ("x UNIFORM 0 1e999", "not a number")):
+            with self.subTest(line=line), self.assertRaisesRegex(OpenGAMSError, message):
+                self.write("in.txt", f"LHSOBS 50\nLHSRSEED 1\nLHSOUT x.gms\nDATASET:\n{line}")
+                run_lhs(str(self.dir / "in.txt"), str(self.dir))
+        self.assertFalse((self.dir / "x.gms").exists())
+
     LHS = """LHSTITL a test
 LHSOBS 4
 LHSSEED {seed}
@@ -455,6 +482,12 @@ m.write('zero.gdx', symbols=['i', 'p'])
             ("gt.Set(m, 't', domain_forwarding=True)", "domain_forwarding"),
             ("m.addVariable('x')", "addVariable"), ("gt.Variable(m, 'x')", "Variable"),
             ("m.write(gt.Container())", "GDX file"),
+            # sets of another container, with other elements under the same name
+            ("i = gt.Container().addSet('s', records=['zz']); gt.Parameter(m, 'p', [i], records=[('zz', 1)])", "same container"),
+            ("n = gt.Container(); i = gt.Alias(n, 's', gt.Set(n, 'z')); gt.Set(m, 't', i)", "same container"),
+            ("gt.Alias(m, 'ss', gt.Container().addSet('s'))", "same container"),
+            ("gt.Parameter(m, 'p', m['s'], records=[('a', 1)]); m.data.pop('s'); gt.Set(m, 's', records=['b']); "
+             "m.write('no.gdx')", "same container"),
         ):
             with self.subTest(code=code), self.assertRaisesRegex(OpenGAMSError, message):
                 self.python(f"m = gt.Container()\ngt.Set(m, 's', records=['a'])\n{code}")
@@ -720,13 +753,16 @@ class Yaml(unittest.TestCase):
 
     def test_scalars(self):
         for text, value in (("7", 7), ("-1", -1), ("007", "007"), ("1e3", "1e3"), ("1.5e-3", 0.0015), ("no", False),
-                            ("~", None), ("''", ""), ("a#b", "a#b"), ("http://x", "http://x"), ("'x: y'", "x: y")):
+                            ("~", None), ("''", ""), ("a#b", "a#b"), (r'"foo\" # not a comment" # one', 'foo" # not a comment'),
+                            ("'it''s # text' # one", "it's # text"), ("it's # one", "it's"), ("x 'y # one'", "x 'y"),
+                            ("[1, 'a # b', ] # one", [1, "a # b"]), ("[~, '']", [None, ""]), (r'"\\" # one', "\\"), ("http://x", "http://x"), ("'x: y'", "x: y")):
             with self.subTest(text=text):
                 self.assertEqual(parse_yaml(f"k: {text}")["k"], value)
 
     def test_refused(self):
         for text, line in (("a: 1\na: 2", 2), ("a: &x 1", 1), ("a: *x", 1), ("a: !t 1", 1), ("a: |\n  x", 1), ("a: b: c", 1),
                            ("\ta: 1", 1), ("a:\n  - 1\n   - 2", 3), ("a: 'x", 1), ("a: [1, 2", 1), ("a: {b}", 1), ("---\na: 1", 1),
+                           ("a: {[a]: 2}", 1), ("a: {{b: 1}: 2}", 1), ("a: [1,,2]", 1), ("a: [,1]", 1), ("a: {b: 1,,c: 2}", 1),
                            ("a: 1\n  b: 2", 2), ("a: 1\nb", 2), ('a: "\\q"', 1), ("a: {b: 1, b: 2}", 1), ("a: x\n  y", 2)):
             with self.subTest(text=text), self.assertRaises(OpenGAMSError) as caught:
                 parse_yaml(text)
@@ -746,6 +782,12 @@ class ConnectWithoutExcel(WorkDir):
             ("- GAMSWriter:\n    duplicateRecords: first", LexError, "duplicateRecords"),
             ("- GAMSWriter:\n    symbols:\n      - name: q", LexError, "q is not in the Connect database"),
             ("- GAMSReader:\n    symbols:\n      - name: q", LexError, "q is not a symbol"),
+            ("- GAMSWriter: {writeAll: true, symbols: [{name: typo, unsupported: 42}]}", NotSupportedError, "option unsupported"),
+            ("- GAMSWriter: {writeAll: true, symbols: [{name: p}]}", LexError, "either writeAll"),
+            ("- GAMSWriter: {symbols: []}", LexError, "either writeAll"),
+            ("- GAMSWriter: {writeAll: false}", LexError, "symbols is missing"),
+            ("- PandasExcelReader: {file: a.xlsx, symbols: [], type: scalar}", LexError, "type must be one of"),
+            ("- PandasExcelReader: {file: a.xlsx, rowDimension: x, symbols: [{name: p, rowDimension: 1}]}", LexError, "for rowDimension"),
             ("GAMSWriter:\n  writeAll: True", LexError, "must be a list"),
             ("- a: 1\n  a: 2", LexError, "given twice"),
         ):
@@ -783,6 +825,43 @@ endEmbeddedCode r
             symbol = GdxSymbol("p", "par", 0, records={(): 1.0})
             run_block("- GAMSReader: {symbols: [{name: p}]}\n- GAMSWriter:\n- GAMSReader: {symbols: [{name: p, newName: q}]}",
                       lambda name, records: symbol, str(self.dir))
+
+    def test_writer_stores_all_or_nothing(self):
+        read = "- GAMSReader: {symbols: [{name: p}]}\n"
+        head = "Set i / a /, s(i), j / b /; Parameter p(i), q(i), two(i,i), other(j); q(i) = 1; p('a') = 7;\n"
+        for second, message in (("missing", "missing is not declared"), ("s", "'s' is a set"), ("two", "has 2 dimension"),
+                                ("other, domainCheckType: checked", "Domain violation")):
+            writer = f"- GAMSWriter:\n    symbols: [{{name: p, newName: q}}, {{name: p, newName: {second}}}]\n"
+            python = ("from gams.connect import ConnectDatabase\ncdb = ConnectDatabase('', ecdb=gams)\n"
+                      "cdb.execute({'GAMSReader': {'symbols': [{'name': 'p'}]}})\ntry:\n  cdb.execute({'GAMSWriter': "
+                      f"{{'symbols': [{{'name': 'p', 'newName': 'q'}}, {{'name': 'p', 'newName': '{second}'}}]}}}})\n"
+                      "except Exception as error:\n  print(error)\n")
+            with self.subTest(second=second):
+                runtime = GAMSRuntime(base_dir=str(self.dir), allow_exec=True)
+                with self.assertRaisesRegex(EvaluationError, message):
+                    runtime.run_source(head + f"embeddedCode Connect:\n{read}{writer}endEmbeddedCode\n")
+                self.assertEqual(self.values(runtime.ctx, "q"), {("a",): 1.0})
+                with self.assertRaisesRegex(LexError, message):
+                    self.gams(head.replace("p(i),", "p(i) / a 7 /,") + f"$onEmbeddedCode Connect:\n{read}{writer}$offEmbeddedCode\n")
+                if "," not in second:  # caught in Python, so the program goes on: q has not been written
+                    with self.assertRaisesRegex(EvaluationError, "never stored it"):
+                        self.gams(head + f"embeddedCode Python:\n{python}endEmbeddedCode q\n")
+
+    def test_writers_in_python_add_up(self):
+        ctx = self.gams("""
+Set i / a, b /; Parameter p(i) / a 1 /, r(i) / b 2 /, sum1(i), last(i), again(i);
+embeddedCode Python:
+from gams.connect import ConnectDatabase
+for name in ('p', 'r'):
+    cdb = ConnectDatabase(gams._system_directory, gams)
+    cdb.execute({'GAMSReader': {'symbols': [{'name': name}]}})
+    cdb.execute({'GAMSWriter': {'mergeType': 'merge', 'symbols': [{'name': name, 'newName': 'sum1'}]}})
+    cdb.execute({'GAMSWriter': {'mergeType': 'replace', 'symbols': [{'name': name, 'newName': 'last'}]}})
+    gams.set('again', gams.db[name])
+endEmbeddedCode sum1 last again
+""")
+        self.assertEqual(self.values(ctx, "sum1"), {("a",): 1.0, ("b",): 2.0})
+        self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("b",): 2.0}))
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(
@@ -910,7 +989,7 @@ Scalar nExo; nExo = sum(blocks, input(blocks,"exo","exo","-","-","-","-",t0));
             ([years, [*bad, True]], "not a number"),
             ([years, [*bad, "#N/A"]], "not a number"),
             ([years, [*bad, "=FOO(1)"]], "H2 holds a formula that was saved without a result"),
-            ([[*years, None], [*bad, 1, 2]], "I1 is blank, but there are data below it"),
+            ([[*years, None], [*bad, 1, 2]], "I1 is blank, but its column is not"),
             ([years, [None, *bad[1:], 1]], "A2 is blank, but its row has data"),
             ([[*years[:-1], 2050], [*bad, 1]], "Domain violation.*2050"),
             ([years, ["Unknown", *bad[1:], 1]], "Domain violation.*[Uu]nknown"),
@@ -980,6 +1059,65 @@ endEmbeddedCode
             with self.subTest(options=options), self.assertRaisesRegex(OpenGAMSError, message):
                 self.gams("Parameter p;\nembeddedCode Connect:\n- PandasExcelReader:\n    file: b.xlsx\n    symbols:\n"
                           f"      - {{name: p, {options}}}\nendEmbeddedCode\n")
+
+    def connect(self, symbol, kind="Parameter p(*,*)"):
+        """Read ``p`` from b.xlsx with these options."""
+        ctx = self.gams(f"{kind};\nembeddedCode Connect:\n- PandasExcelReader:\n    file: b.xlsx\n    symbols:\n"
+                        f"      - {{name: p, {symbol}}}\n- GAMSWriter:\nendEmbeddedCode\n")
+        return self.values(ctx, "p") if kind.startswith("P") else {k: t for k, t in ctx.sets["p"].element_descs.items()}
+
+    def test_blank_cells_under_a_header_are_substituted(self):
+        self.workbook("b.xlsx", {
+            "one": [[None, "x", "y"], ["a", 4, None]], "wide": [[None, "x", None, "z"], ["a", 4], ["b"], [], [None, None, None, 5]],
+            "deep": [[None, "x", "x"], [None, "u", "v"], [], ["a", 1, None]], "row": [[None, "x", "y"]],
+            "half": [[None, "x", "x"], [None, "u", None], [], ["a", 1, None]]})
+        a, b = "a", "b"
+        for options, expected in (
+            ("range: one!A1:C2, valueSubstitutions: {.nan: 7}", {(a, "x"): 4, (a, "y"): 7}),
+            ("range: one!A1, valueSubstitutions: {.nan: 7}", {(a, "x"): 4, (a, "y"): 7}),
+            ("range: one!A1:B2, valueSubstitutions: {.nan: 7}", {(a, "x"): 4}),
+            ("range: one!A1", {(a, "x"): 4}), ("range: one!A1, valueSubstitutions: {.nan: .nan}", {(a, "x"): 4}),
+            ("range: wide!A1:D3, valueSubstitutions: {.nan: 7}", {(a, "x"): 4, (a, "z"): 7, (b, "x"): 7, (b, "z"): 7}),
+            ("range: deep!A1, columnDimension: 2, valueSubstitutions: {.nan: 7}", {(a, "x", "u"): 1, (a, "x", "v"): 7}),
+            ("range: half!A1, columnDimension: 2", {(a, "x", "u"): 1}),
+            ("range: row!A1:C2, rowDimension: 0, valueSubstitutions: {.nan: 7}", {("x",): 7, ("y",): 7}),
+        ):
+            with self.subTest(options=options):
+                stars = ",".join("*" * len(next(iter(expected))))
+                self.assertEqual(self.connect(options, f"Parameter p({stars})"), expected)
+        self.assertEqual(self.connect("range: one!A1, type: set, valueSubstitutions: {.nan: none}", "Set p(*,*)"),
+                         {(a, "x"): "4", (a, "y"): "none"})
+        for options, message in (("range: half!A1, columnDimension: 2, valueSubstitutions: {.nan: 7}", "C2 is blank"),
+                                 ("range: one!A1, valueSubstitutions: {99: text}", "'text' is not a number"),
+                                 ("range: one!A1, valueSubstitutions: {yes: 1}", "True is not a number or text")):
+            with self.subTest(options=options), self.assertRaisesRegex(OpenGAMSError, message):
+                self.connect(options)
+
+    def test_numbers_that_are_not_finite(self):
+        import openpyxl
+
+        self.workbook("b.xlsx", {"one": [[None, "x", "y"], ["a", 4, 5]]})
+        load = openpyxl.load_workbook
+        for at, bad, message in (("C2", math.inf, "C2 holds a number that is not finite"), ("C2", -math.inf, "C2"),
+                                 ("C2", math.nan, "C2 holds a number that is not finite"), ("C1", math.inf, "C1"), ("A2", math.nan, "A2")):
+            def patched(*args, **options):
+                book = load(*args, **options)
+                book["one"][at]._value = bad
+                return book
+
+            with self.subTest(at=at, bad=bad), mock.patch("openpyxl.load_workbook", patched):
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    self.connect("range: one!A1")
+                if bad == math.inf and at == "C2":  # asked for, it is GAMS's INF
+                    self.assertEqual(self.connect("range: one!A1, valueSubstitutions: {.inf: inf}")[("a", "y")], math.inf)
+        # a file can hold one, too: a number beyond the range of floats
+        with zipfile.ZipFile(self.dir / "b.xlsx") as archive:
+            parts = {name: archive.read(name) for name in archive.namelist()}
+        with zipfile.ZipFile(self.dir / "b.xlsx", "w") as archive:
+            for name, data in parts.items():
+                archive.writestr(name, data.replace(b"<v>5</v>", b"<v>1E+999</v>"))
+        with self.assertRaisesRegex(OpenGAMSError, "C2 holds a number that is not finite"):
+            self.connect("range: one!A1")
 
     def test_export_from_embedded_python(self):
         """Both spellings of ConnectDatabase write sheets that the reader gets back; other cells of the workbook stay."""

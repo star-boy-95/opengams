@@ -57,25 +57,39 @@ def _positive(value: float, what: str) -> None:
 
 def _uniform(low: float, high: float) -> Quantile:
     _between(low, high, "bounds")
-    return lambda q: low + q * (high - low)
+    return lambda q: min(max(low * (1.0 - q) + high * q, low), high)  # high - low may overflow
 
 
 def _loguniform(low: float, high: float) -> Quantile:
     _positive(low, "lower bound")
+    _between(low, high, "bounds")
+    if math.log(low) == math.log(high):
+        return _uniform(low, high)  # the bounds are neighbours
     inner = _uniform(math.log(low), math.log(high))
-    return lambda q: math.exp(inner(q))
+    return lambda q: _exp(inner(q), low, high)
+
+
+def _exp(x: float, low: float, high: float) -> float:
+    """exp(x) within bounds, which rounding may miss or which may be the largest float."""
+    try:
+        return min(max(math.exp(x), low), high)
+    except OverflowError:
+        return high
 
 
 def _triangular(low: float, mode: float, high: float) -> Quantile:
     _between(low, high, "bounds")
     if not low <= mode <= high:
         raise OpenGAMSError(f"mode {mode:g} lies outside {low:g} to {high:g}")
-    at = (mode - low) / (high - low)
+    size = max(abs(low), abs(high))  # differences and products of the bounds may overflow
+    a, m, b = low / size, mode / size, high / size
 
     def quantile(q: float) -> float:
-        if q < at:
-            return low + math.sqrt(q * (high - low) * (mode - low))
-        return high - math.sqrt((1.0 - q) * (high - low) * (high - mode))
+        if q * (b - a) < m - a:
+            unit = a + math.sqrt(q * (b - a) * (m - a))
+        else:
+            unit = b - math.sqrt((1.0 - q) * (b - a) * (b - m))
+        return min(max(size * unit, low), high)
 
     return quantile
 
@@ -115,9 +129,11 @@ def _log_of(normal: Callable[..., Quantile], error_factor: bool, log_bounds: boo
             spread = math.log(spread) / 1.645
             mean = math.log(mean) - spread * spread / 2.0
         if log_bounds:
-            for limit in limits:
-                _positive(limit, "bound")
-            limits = tuple(map(math.log, limits))
+            low, high = limits
+            _positive(low, "lower bound")
+            _between(low, high, "bounds")
+            inner = normal(mean, spread, math.log(low), math.log(high))
+            return lambda q: _exp(inner(q), low, high)
         inner = normal(mean, spread, *limits)
         return lambda q: math.exp(inner(q))
 
@@ -221,6 +237,8 @@ def parse_input(text: str) -> _Input:
             raise NotSupportedError(f"lhs: line {number}: {exc.message}") from exc
         except OpenGAMSError as exc:
             raise OpenGAMSError(f"lhs: line {number}: {exc}") from exc
+        except (ArithmeticError, ValueError) as exc:
+            raise OpenGAMSError(f"lhs: line {number}: parameters out of range ({exc})") from exc
     names = [v.name.lower() for v in result.variables]
     if not names:
         raise OpenGAMSError("lhs: the input file defines no variables (DATASET: is missing or empty)")
@@ -293,7 +311,13 @@ def sample(data: _Input, rng: random.Random) -> list[list[float]]:
         column = []
         for stratum in strata:
             draw = rng.random() or 0.5
-            column.append(variable.quantile(min(draw if stratum is None else (stratum + draw) / n, _ALMOST_ONE)))
+            probability = min(draw if stratum is None else (stratum + draw) / n, _ALMOST_ONE)
+            try:
+                column.append(variable.quantile(probability))
+            except OverflowError:
+                column.append(math.inf)
+        if not all(map(math.isfinite, column)):
+            raise OpenGAMSError(f"lhs: a draw of {variable.name} is too large for a floating point number")
         columns.append(column)
     k = len(columns)
     if "random pairing" in options:
@@ -327,6 +351,12 @@ def sample(data: _Input, rng: random.Random) -> list[list[float]]:
 # --- the output file -----------------------------------------------------------------------------
 
 
+def _middle(column: list[float], statistic: Callable[[list[float]], float]) -> float:
+    """Mean or median, where the sum of two values may overflow."""
+    size = max(map(abs, column)) or 1.0
+    return size * statistic([value / size for value in column])
+
+
 def _gams_source(data: _Input, samples: list[list[list[float]]]) -> Iterable[str]:
     n = len(samples[0][0])
     title = " ".join(data.options.get("lhstitl", "").split())
@@ -344,7 +374,7 @@ def _gams_source(data: _Input, samples: list[list[list[float]]]) -> Iterable[str
     for number, variable in enumerate(data.variables):
         if kind == 0 and variable.point is None:
             raise OpenGAMSError(f"lhs: LHSPVAL 0 needs a point value for {variable.name}")
-        value = variable.point if kind == 0 else (fmean if kind == 1 else median)(samples[0][number])
+        value = variable.point if kind == 0 else _middle(samples[0][number], fmean if kind == 1 else median)
         yield f"  '{variable.name}' {value!r}"
     yield "/ ;"
     yield "Parameter LHSample(rep,var,obs) /"
@@ -360,10 +390,7 @@ def run_lhs(source: str, work_dir: str) -> str:
     with open(source, encoding="utf-8", errors="replace") as handle:
         data = parse_input(handle.read())
     rng = random.Random(_whole(data.options, "lhsseed"))
-    try:
-        samples = [sample(data, rng) for _ in range(_whole(data.options, "lhsreps", 1) or 1)]
-    except OverflowError:
-        raise OpenGAMSError("lhs: a draw is too large for a floating point number") from None
+    samples = [sample(data, rng) for _ in range(_whole(data.options, "lhsreps", 1) or 1)]
     outputs = {key: data.options.get(key, "").strip().strip("\"'") for key in ("lhsout", "lhsmsg")}
     if not outputs["lhsout"]:
         raise OpenGAMSError("lhs: the required keyword LHSOUT is missing")
