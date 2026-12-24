@@ -1299,7 +1299,7 @@ loop(blocks,
         ctx = self.gams("$setglobal book out\n" + self.SHEETS)
         self.assertEqual(self.values(ctx, "input")["sector shares", "gdp", "endo", "-", "-", "-", "output", "2022"], 2.5)
         for task, message in (("{'ExcelWriter': {'file': 'a.xlsx', 'symbols': [{'name': 'zz'}]}}", "not in the Connect database"),
-                              ("{'GDXWriter': {}}", "agent GDXWriter")):
+                              ("{'SQLWriter': {}}", "agent SQLWriter")):
             with self.subTest(task=task), self.assertRaisesRegex(OpenGAMSError, message):
                 self.gams("embeddedCode Python:\nfrom gams.connect import ConnectDatabase\n"
                           f"ConnectDatabase('', ecdb=gams).execute({task})\nendEmbeddedCode\n")

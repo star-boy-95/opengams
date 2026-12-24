@@ -419,6 +419,7 @@ o.. z =e= sum(i, v(i)*x(i)); c.. sum(i, w(i)*x(i)) =l= 31.5; Model m / all /;
             for link in (5, 6):
                 ctx = self.gams(self.KNAPSACK + f"m.threads = {threads}; m.solveLink = {link}; Solve m using mip max z;\n"
                                 "Scalar r; r = readyCollect(m.handle); r = handleCollect(m.handle);", forced_solver="highs")
+                self.assertEqual(self.gams(f"Scalar cap / 1 /; {LP} Solve m using lp max z;", forced_solver="highs").solves[0].result.nodes, 0)
                 self.assertEqual(ctx.solves[0].result.model_status, 1, (threads, link))
 
     def test_solver_attributes_without_effect_are_announced(self):

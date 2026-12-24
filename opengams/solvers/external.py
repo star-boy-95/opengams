@@ -800,7 +800,7 @@ def _interpret_highs_result(
         equation_levels=eq_levels,
         duals=duals,
         iterations=int(getattr(info, "simplex_iteration_count", 0)),
-        nodes=int(getattr(info, "mip_node_count", 0)),
+        nodes=max(0, int(getattr(info, "mip_node_count", 0))),  # -1 for an LP
         solve_time=elapsed,
         mip_gap=mip_gap,
         best_bound=bound if math.isfinite(bound) else None,
