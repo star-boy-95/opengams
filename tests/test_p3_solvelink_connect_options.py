@@ -625,6 +625,8 @@ class CSV(ConnectCase):
             ("i,j,j\na,1,2\n", "indexColumns: 1, valueColumns: '2:3'", "occurs twice"),
             ("i,v\na,1\n", "header: maybe, indexColumns: 1, valueColumns: 2", "invalid value 'maybe'"),
             ("i,v\na,1\n", "header: [5], indexColumns: 1", "header must list rows"),
+            (f"i,v\n{'x' * 64},1\n", "indexColumns: 1, valueColumns: 2", "cannot be a label"),
+            ('i,v\n"a\nb",1\n', "indexColumns: 1, valueColumns: 2", "cannot be a label"),
         ):
             with self.subTest(text=text, options=options):
                 self.write("in.csv", text)

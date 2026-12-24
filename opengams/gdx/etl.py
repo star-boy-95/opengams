@@ -33,7 +33,11 @@ _SPECIAL = {"INF": math.inf, "+INF": math.inf, "-INF": -math.inf, "EPS": EPS, "N
 
 
 def add(records: dict[Key, Any], seen: set[Key], where: str, key: Key, value: Any, hint: str = "") -> None:
-    """Add a record that must not be there yet; labels are compared without case."""
+    """Add a record that must not be there yet; labels are compared without case, and have to be possible in GAMS."""
+    for label in key:
+        if len(label.encode()) > 63 or any(char < " " for char in label) or '"' in label and "'" in label:
+            raise OpenGAMSError(f"Connect: {where}: {label[:30]!r} cannot be a label: it has more than 63 bytes, a line break "
+                                "or TAB, or both kinds of quotes")
     folded = tuple(map(str.lower, key))
     if folded in seen:
         raise OpenGAMSError(f"Connect: {where}: record ({', '.join(key)}) occurs twice{hint}")
