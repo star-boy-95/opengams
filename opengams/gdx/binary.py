@@ -126,10 +126,15 @@ class _Cursor:
 
 
 class GdxFile:
-    """An open GDX file. Symbol metadata is read at once, records on ``load``."""
+    """An open GDX file. Symbol metadata is read at once, records on ``load``.
+
+    Every program numbers its acronyms itself, so ``load`` matches them by name: set ``acronyms`` to
+    the lower-case names of the reading program, in the order of their declaration.
+    """
 
     def __init__(self, path: str | os.PathLike) -> None:
         self.path = os.fspath(path)
+        self.acronyms: Sequence[str] = ()
         self._loaded: set[str] = set()
         try:
             self._file = open(self.path, "rb")
@@ -396,7 +401,7 @@ class GdxFile:
                     value = unpack_f64(buf, pos + 1)[0]
                     pos += 9
                     if acronym <= value < inf:
-                        self._acronym_error(value)
+                        value = self._acronym(value)
                 else:
                     value = special[sv]
                     pos += 1
@@ -417,7 +422,7 @@ class GdxFile:
                         value = unpack_f64(buf, pos + 1)[0]
                         pos += 9
                         if acronym <= value < inf:
-                            self._acronym_error(value)
+                            value = self._acronym(value)
                     else:
                         value = special[sv]
                         pos += 1
@@ -428,10 +433,13 @@ class GdxFile:
             raise ValueError(f"{len(records)} records where the symbol table says {count}")
         return records
 
-    def _acronym_error(self, value: float) -> None:
+    def _acronym(self, value: float) -> float:
+        """The number that the reading program gave the acronym stored as ``value``."""
         index = round(value / _ACRONYM)
         name = self._acronyms.get(index) or f"number {index}"
-        raise OpenGAMSError(f"acronym values are not supported (acronym {name})")
+        if name.lower() not in self.acronyms:
+            raise OpenGAMSError(f"acronym {name} is not declared by the reading program")
+        return _ACRONYM * (self.acronyms.index(name.lower()) + 1)
 
 
 def _string(text: str, what: str, limit: int = 255) -> bytes:

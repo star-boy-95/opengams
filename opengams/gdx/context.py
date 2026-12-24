@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from itertools import chain
 from operator import itemgetter
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
@@ -18,6 +18,8 @@ from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSy
 
 class OgdxFile:
     """An OGDX JSON file with the interface of GdxFile."""
+
+    acronyms: Sequence[str] = ()
 
     def __init__(self, path: str) -> None:
         ctx = ExecutionContext()
@@ -48,6 +50,7 @@ def store(
     target = {"set": ctx.sets, "par": ctx.params, "var": ctx.vars, "equ": ctx.eqs}[symbol.kind][name]
     if not target.domain and symbol.dim > (symbol.kind == "set"):  # declared without domain: the data decide
         target.domain = ["*"] * symbol.dim
+        target.domain_inferred = True
     if isinstance(target, SetSymbol):
         if replace:
             target.clear()
@@ -89,6 +92,9 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
         ctx.vars[name] = VarSymbol(name, domain, VarType(symbol.subtype), symbol.text)
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
+    declared = ctx.params.get(name) or ctx.vars.get(name)
+    if declared is not None and domain:
+        declared.domain_inferred = True
 
 
 # ---------------------------------------------------------------------------

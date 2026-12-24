@@ -202,6 +202,7 @@ class ParamSymbol:
     always_scalar: bool = False  # from a Scalar statement, so its use cannot supply a domain
 
     def __post_init__(self) -> None:
+        self.domain_inferred = False  # from its use or data, until a declaration supplies one
         self.keys = Keys()
         # may hold NA, UNDF or an infinity, for which 0 * x is not 0
         self.special = not all(map(math.isfinite, self.values.values()))
@@ -246,10 +247,12 @@ class ParamSymbol:
         return key in self.values
 
     def clone(self) -> ParamSymbol:
-        return ParamSymbol(
+        copy = ParamSymbol(
             self.name, list(self.domain), self.description, dict(self.values), self.is_scalar, self.has_initial_data,
             self.always_scalar,
         )
+        copy.domain_inferred = self.domain_inferred
+        return copy
 
 
 class Field(dict[Key, float]):
@@ -323,6 +326,7 @@ class _Levels:
     domain: list[str]
 
     def _make_fields(self, low: float, up: float) -> None:
+        self.domain_inferred = False  # as in ParamSymbol
         for name, base in (("level", 0.0), ("marginal", 0.0), ("lower", low), ("upper", up), ("scale", 1.0)):
             setattr(self, name, Field(base, getattr(self, name)))
 

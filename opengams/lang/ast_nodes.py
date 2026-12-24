@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
 
 if TYPE_CHECKING:
     from opengams.gdx.exchange import LoadItem
@@ -13,6 +13,18 @@ if TYPE_CHECKING:
 @dataclass
 class Node:
     line: int = 0
+
+
+def walk(root: Node) -> Iterator[Node]:
+    """``root`` and all nodes below it; not recursive, since sums may be longer than the recursion limit."""
+    todo: list[Any] = [root]
+    while todo:
+        item = todo.pop()
+        if isinstance(item, Node):
+            yield item
+            todo.extend(vars(item).values())
+        elif isinstance(item, (list, tuple)):
+            todo.extend(item)
 
 
 # ---------------------------------------------------------------------------
