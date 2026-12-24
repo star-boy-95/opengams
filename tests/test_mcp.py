@@ -31,7 +31,7 @@ from opengams.ir import (
     VariableIR,
     complementarity_failures,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
 from opengams.lang.precise import PRECISIONS, _Rules, _Undecided, precise_interval, precise_value
 from opengams.lang.runtime import GAMSRuntime, Match
@@ -634,8 +634,24 @@ class OffsetTests(unittest.TestCase):
             ("1$((1e16 + 1) - 1e16)", undecided),
             ("((1e16 + 1) > 1e16)", undecided),
             ("(not ((1e16 + 1) = 1e16))", undecided),
+            ("rel_gt(1e16 + 1, 1e16)", undecided),
+            ("bool_and((1e16 + 1) - 1e16, 1)", undecided),
+            ("bool_not(bool_not((1e16 + 1) - 1e16))", undecided),
+            ("sum(i, 1$((1e16 + 1) - 1e16))", undecided),
+            ("sum(i$((1e16 + 1) - 1e16), 1)", undecided),
+            ("prod(i$((1e16 + 1) - 1e16), 2) - 1", undecided),
+            ("smax(i$((1e16 + 1) - 1e16 + ord(i) > 0), ord(i)$((1e16 + 1) - 1e16))", undecided),
+            ("round(0.4, (1e16 + 1) - 1e16)", undecided),
+            ("min(inf, (1e16 + 1) - 1e16)", wrong),
+            ("5/inf + ((1e16 + 1) - 1e16)", wrong),
+            ("(w.range - 1e16)", wrong),
+            ("(power(2, (1e16 + 1) - 1e16) - 1)", wrong),
+            ("-centropy(1, 1 + ((1e16 + 1) - 1e16))", wrong),
+            ("edist((1e16 + 1) - 1e16, 0)", wrong),
+            ("(slexp(1, (1e16 + 1) - 1e16/2 - 1e16/2) - 2)", wrong),
         ):
-            for solver, _, result in self.solve(f"Positive Variable x; Equation e; e.. -x =n= {rhs};"):
+            for solver, _, result in self.solve(
+                    f"Set i / a, b /; Variable w; w.lo = -1; w.up = 1e16; Positive Variable x; Equation e; e.. -x =n= {rhs};"):
                 self.assertFalse(result.is_optimal or result.has_feasible_solution, (rhs, result.message))
                 if solver != "ipopt":  # which may run into its limits
                     self.assertIn(result.model_status, statuses, (rhs, result.message))
@@ -644,7 +660,10 @@ class OffsetTests(unittest.TestCase):
         for rhs in ("round(2.4) - 2", "round(2.345, 2) - 2.35", "floor(-2.5) + 3", "ceil(3) - 3", "trunc(-2.5) + 2", "frac(2.5) - 0.5",
                     "mod(7, 3) - 1", "sign(-3) + 1", "fact(5) - 120", "errorf(0) - 0.5", "div0(1, 0) - 1e299", "entropy(1)", "cvpower(0, 0)",
                     "signpower(-2, 2) + 4", "ifthen(2 - 1, 0, 5)", "5$(2 - 2)", "(2 + 1 > 3)", "max(1, 2) - 2", "mapval(3)", "card(i) - 2",
-                    "sum(i$(ord(i) > card(i) - 1), 1) - 1", "sinh(1) - (exp(1) - exp(-1))/2", "slexp(2) - exp(2)", "sqexp(2) - exp(2)"):
+                    "sum(i$(ord(i) > card(i) - 1), 1) - 1", "sinh(1) - (exp(1) - exp(-1))/2", "slexp(2) - exp(2)", "sqexp(2) - exp(2)", "min(inf, 0)", "1/inf",
+                    "1$(x.up - 1 < inf)", "1$(x.up + 1 = inf) - 1", "x.up$(2 - 2)", "rel_gt(2 + 1, 2) - 1", "bool_or(0, 2 - 1) - 1",
+                    "sum(i$(ord(i)*0.5 > 0.75), 1) - 1", "smin(i$(ord(i)*0.5 > 0.75), ord(i)) - 2", "prod(i$(1 + 1), 1) - 1",
+                    "ncpvupow(0, 0, 1) + 0.1875", "ncpvusin(3, 0, 2)", "ncpvupow(1, 0)", "cos(5$0) - 1"):
             ctx = run(f"Set i / a, b /; Positive Variable x; Equation e; e.. -x =n= {rhs}; Model m / e.x /; Solve m using MCP;")
             self.assertTrue(outcome(ctx).is_optimal, (rhs, outcome(ctx).message))
 
@@ -703,7 +722,7 @@ class ConstantRowTests(unittest.TestCase):
         )):
             if kind == "LP" and "sqr" in body:
                 continue
-            with self.subTest(kind=kind, body=body), self.assertRaisesRegex(EvaluationError, "only fixed variables and is infeasible"):
+            with self.subTest(kind=kind, body=body), self.assertRaisesRegex(EvaluationError, "only fixed variables or terms that cancel and is infeasible"):
                 run(self.source(kind, body, 1, x))
 
     def test_without_holdfixed(self):
@@ -746,6 +765,54 @@ class ConstantRowTests(unittest.TestCase):
         for kind in ("LP", "MIP"):
             result = outcome(run(self.source(kind, "x =e= 1 + floor((1e16 + 1) - 1e16)", 0, "1")))
             self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_variables_that_cancel(self):
+        one = "((1e16 + 1) - 1e16)"  # 0 with floats
+        undecided, wrong, solved = ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INFEASIBLE, None
+        for bounds, body, status in (
+            ("x.lo = 2; y.up = -2;", f"{one}*(x - y) =e= 0", wrong),
+            ("x.lo = 2; y.up = -2;", f"{one}*(x - y) =l= 3", wrong),
+            ("x.lo = 2; y.up = -2;", f"{one}*(x - y) =g= 4", solved),
+            ("", f"{one}*(x - y) =e= 0", undecided),
+            ("x.lo = 0; y.lo = 0; x.up = 1; y.up = 1;", f"{one}*(x - y) =e= 0", undecided),
+            ("x.lo = 1; x.up = 2;", f"{one}*x - {one}*x + {one}*y =e= 0", undecided),
+            ("", "x + 1 =e= x + 1", solved),
+            ("", "0.1*x + y - 0.1*x =e= y", solved),
+            ("x.lo = 0; x.up = 1;", f"1e-9*{one}*x =e= 0", solved),
+        ):
+            for kind, hold, other in itertools.product(("LP", "NLP", "MIP"), (0, 1), ("", "k.. x + y =l= 100;")):
+                source = (f"Variables x, y, z; {bounds} Equations e, g{', k' if other else ''}; e.. {body}; {other} g.. z =e= 1;"
+                          f"Model m / all /; m.holdfixed = {hold}; Solve m using {kind} minimizing z;")
+                with self.subTest(source=source):
+                    if hold and status == wrong:
+                        with self.assertRaisesRegex(EvaluationError, "infeasible by"):
+                            run(source)
+                        continue
+                    result = outcome(run(source))
+                    if status is solved:
+                        self.assertTrue(result.is_optimal, result.message)
+                    else:
+                        self.assertEqual(result.model_status, status, result.message)
+
+    def test_smoothing_parameters(self):
+        for name, value in (("ncpvupow", -0.1875), ("ncpvusin", -0.5 + 1/math.pi)):
+            call = f"{name}(0, 0, (1e16 + 1) - 1e16)"  # 0 with floats
+            for hold in (0, 1):
+                for kind, (level, right) in itertools.product(("LP", "NLP", "MIP"), ((0, False), (value, True))):
+                    source = self.source(kind, f"x =e= {call}", hold, repr(level))
+                    with self.subTest(source=source):
+                        if hold and not right:
+                            with self.assertRaisesRegex(EvaluationError, "infeasible by"):
+                                run(source)
+                        else:
+                            result = outcome(run(source))
+                            self.assertEqual((result.is_optimal, result.model_status == ModelStatus.INFEASIBLE), (right, not right))
+                for solver in SOLVERS:
+                    ctx = run(f"option reslim = 2; Variable x; Equation e; e.. x =n= {call}; Model m / e.x /; m.holdfixed = {hold};"
+                              "Solve m using MCP;", solver)
+                    if solver == "mcp" or outcome(ctx).is_optimal:
+                        self.assertTrue(outcome(ctx).is_optimal, outcome(ctx).message)
+                        self.assertAlmostEqual(ctx.vars["x"].level[()], value, delta=1e-6)
 
     def test_rows_that_hold_up_to_rounding(self):
         for body, x in (("x =e= 1e14", "1e14"), ("x =e= 1e16", "1e16"), ("x =l= 1e16", "1e16"), ("x - 1e16 =g= 0", "1e16"),
@@ -875,6 +942,19 @@ class PythonAPITests(unittest.TestCase):
             result = Model(c, "m", problem=problem, objective=z).solve()
             self.assertEqual(result.model_status, ModelStatus.INFEASIBLE)
 
+    def test_variables_that_cancel(self):
+        for problem, (low, up, status) in itertools.product(("LP", "NLP", "MIP"), (
+            (2.0, -2.0, ModelStatus.INFEASIBLE), (-INF, INF, ModelStatus.INTERMEDIATE_NONOPTIMAL))):
+            c = Container()
+            x, y, z = Variable(c, "x"), Variable(c, "y"), Variable(c, "z")
+            x.set_lower((), low)
+            y.set_upper((), up)
+            Equation(c, "e").define((1e16 * x + x) - 1e16 * x - ((1e16 * y + y) - 1e16 * y) == 0)  # x = y
+            Equation(c, "g").define(z == 1)
+            Equation(c, "h").define(0.1 * x + 1 - 0.1 * x == 1)
+            self.assertEqual(Model(c, "m", problem=problem, objective=z).solve().model_status, status)
+            self.assertTrue(Model(c, "n", [c.equations["g"], c.equations["h"]], problem, objective=z).solve().is_optimal)
+
 
 class PreciseValueTests(unittest.TestCase):
     def test_operations_agree_with_floats(self):
@@ -907,13 +987,21 @@ class PreciseValueTests(unittest.TestCase):
         self.assertIsNone(precise_value(NLBinOp("*", NLConst(1e10), NLUnaryOp("sin", NLConst(1.0))), ()))
         self.assertIsNone(precise_value(NLUnaryOp("log", NLConst(-1.0)), ()))
         self.assertEqual(precise_interval(NLUnaryOp("log", NLConst(-1.0)), ()), (-INF, INF))
-        # a column that the model does not have must not matter
-        self.assertEqual(precise_value(NLBinOp("-", NLVar(0), NLVar(0)), ()), 0.0)
-        self.assertIsNone(precise_value(NLVar(0), ()))
-        offset = NLBinOp("-", NLConst(25.0), NLConst(1e18))  # which is no float
-        self.assertEqual(precise_value(NLBinOp("+", offset, NLBinOp("-", NLVar(0), NLVar(0))), ()), 25 - 1e18)
-        self.assertIsNone(precise_value(NLBinOp("+", offset, NLVar(0)), ()))
 
+    def test_variables_that_the_model_does_not_have(self):
+        x, y = NLAbsent(-1, 2.0, INF), NLAbsent(-2, -INF, -2.0)
+        lost = NLBinOp("-", NLBinOp("+", NLConst(1e16), NLConst(1.0)), NLConst(1e16))  # 1, but 0 with floats
+        self.assertEqual(precise_interval(NLBinOp("*", lost, NLBinOp("-", x, y)), ()), (4.0, INF))
+        self.assertEqual(precise_interval(NLBinOp("-", x, x), ()), (0.0, 0.0))
+        self.assertEqual(precise_interval(NLBinOp("-", NLBinOp("*", NLConst(0.1), x), NLBinOp("*", x, NLConst(0.1))), ()), (0.0, 0.0))
+        self.assertEqual(precise_interval(NLBinOp("*", NLConst(0.0), NLUnaryOp("abs", y)), ()), (0.0, 0.0))
+        self.assertEqual(precise_interval(NLBinOp("/", NLUnaryOp("-", x), NLConst(-4.0)), ()), (0.5, INF))
+        self.assertEqual(precise_interval(NLBinOp("max", x, y), ()), (2.0, INF))
+        self.assertEqual(precise_interval(NLBinOp("*", x, y), ()), (-INF, -4.0))
+        self.assertEqual(precise_interval(NLVar(0), [(1.0, 3.0)]), (1.0, 3.0))
+        offset = NLBinOp("-", NLConst(25.0), NLConst(1e18))  # which is no float
+        self.assertEqual(precise_value(NLBinOp("+", offset, NLBinOp("-", x, x)), ()), 25 - 1e18)
+        self.assertIsNone(precise_value(NLBinOp("+", offset, x), ()))
 
     def test_ranges_contain_the_values_inside_them(self):
         rng = random.Random(4)
@@ -930,7 +1018,7 @@ class PreciseValueTests(unittest.TestCase):
             f = binary.get(name) or FUNCTIONS[name][0]
             try:
                 if name.startswith("ncp"):
-                    found, f = rng.choice(rules).smooth_min(name, *box, Decimal(0.75)), lambda r, s, f=f: f(r, s, 0.75)
+                    found, f = rng.choice(rules).smooth_min(name, *box, (Decimal(0.25), Decimal(0.75))), lambda r, s, f=f: f(r, s, 0.5)
                 elif name in two[:5]:
                     found = rng.choice(rules).binary(name, *box)
                 else:

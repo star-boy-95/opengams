@@ -28,6 +28,7 @@ from opengams.ir import (
 )
 from opengams.lang.ad import (
     AffineExpr,
+    NLAbsent,
     NLBinOp,
     NLConst,
     NLNode,
@@ -254,8 +255,8 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
                 )
 
 
-def _remap_nl_node(root: NLNode, col_map: dict[int, int]) -> NLNode:
-    """Iteratively clone an NLNode DAG with variable columns remapped via col_map."""
+def _remap_nl_node(root: NLNode, col_map: dict[int, int], absent: Mapping[int, NLAbsent] = {}) -> NLNode:
+    """Iteratively clone an NLNode DAG with variable columns remapped via col_map, or replaced by ``absent``."""
     order: list[NLNode] = []
     visited: set[int] = set()
     stack: list[tuple[NLNode, bool]] = [(root, False)]
@@ -279,7 +280,7 @@ def _remap_nl_node(root: NLNode, col_map: dict[int, int]) -> NLNode:
         if isinstance(node, NLConst):
             cloned[nid] = NLConst(node.value)
         elif isinstance(node, NLVar):
-            cloned[nid] = NLVar(col_map[node.col])
+            cloned[nid] = absent.get(node.col) or NLVar(col_map[node.col])
         elif isinstance(node, NLUnaryOp):
             cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
         elif isinstance(node, NLSmoothMin):
@@ -718,10 +719,14 @@ class Model:
             col_to_orig_var.append((vsym, orig_vir.indices))
         self._col_to_orig_var = col_to_orig_var
 
+        written = {col for _, _, spec, _ in raw_eqs for side in (spec.lhs, spec.rhs) for col in side.exact.referenced_vars()}
+        absent = {}  # variables whose coefficients cancelled
+        for col in written - col_map.keys():
+            var = self.container._col_to_var[col]
+            absent[col] = NLAbsent(-1 - col, *self.container.variables[var.symbol]._effective_bounds(var.indices))
+
         def original(spec: ConstraintSpec) -> NLNode:
-            node = NLBinOp("-", spec.lhs.exact, spec.rhs.exact)
-            absent = node.referenced_vars() - col_map.keys()  # variables whose coefficients cancelled
-            return _remap_nl_node(node, {**col_map, **{col: len(col_map) + n for n, col in enumerate(absent)}})
+            return _remap_nl_node(NLBinOp("-", spec.lhs.exact, spec.rhs.exact), col_map, absent)
 
         eq_irs: list[EquationIR] = []
         for eq, key, spec, diff in raw_eqs:

@@ -6,7 +6,7 @@ import math
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.precise import Interval, middle, precise_interval
@@ -430,7 +430,7 @@ def _is_constant(eq: EquationIR, variables: Sequence[VariableIR]) -> bool:
     return True
 
 
-def residual_interval(eq: EquationIR, x: Sequence[float]) -> Interval:
+def residual_interval(eq: EquationIR, x: Sequence[Union[float, Interval]]) -> Interval:
     """An interval that contains lhs - rhs of the equation as written; infinite where nothing can be said."""
     node = eq.exact() if eq.exact is not None else None
     if node is None and eq.nl_node is None:
@@ -480,22 +480,24 @@ def _float_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
 
 
 def check_constant_rows(problem: OptimizationProblem) -> tuple[Optional[str], list[str], OptimizationProblem]:
-    """Settle the equations that contain only fixed variables, exactly.
+    """Settle the equations in which only fixed variables are left, exactly.
 
+    A variable that is written in such an equation, but cancelled, may have any value within its bounds.
     Returns an error if one does not hold, the names of those that cannot be settled, and the problem to solve.
     There a row that the solver, which only knows floats, might judge differently is turned into =n=.
     """
     x = [v.lower if v.lower == v.upper else 0.0 for v in problem.variables]
+    ranges = [v.lower if v.lower == v.upper else (v.lower, v.upper) for v in problem.variables]
     undecided = list(problem.undecided)
     equations = list(problem.equations)
     for n, eq in enumerate(problem.equations):
         if eq.sense == EqSense.FREE or eq.pair_col >= 0 or not _is_constant(eq, problem.variables):
             continue
-        low, high = residual_interval(eq, x)
+        low, high = residual_interval(eq, ranges)
         verdict = holds(eq.sense, (low, high))
         if verdict is False:
             gap = max(low, -high)
-            return f"Equation {eq.full_name} has only fixed variables and is infeasible by {gap:g}", [], problem
+            return f"Equation {eq.full_name} has only fixed variables or terms that cancel and is infeasible by {gap:g}", [], problem
         if verdict is None:
             undecided.append(eq.full_name)
         elif low == high and _float_residual(eq, x) == low:

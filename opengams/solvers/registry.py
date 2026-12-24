@@ -177,7 +177,7 @@ class SolverRegistry:
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
             result.message += (
-                f"; {', '.join(undecided[:5])} with only fixed variables cannot be checked to 1e-6, because terms are too "
+                f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
         return result
 

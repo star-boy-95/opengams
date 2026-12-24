@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import math
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
-from typing import Callable, Optional, Sequence
+from typing import Callable, Optional, Sequence, Union
 
-from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar, SMOOTH_MIN_FUNCS
 
 Interval = tuple[float, float]
 _Range = tuple[Decimal, Decimal]
+_Form = tuple[_Range, dict[int, _Range]]  # constant and coefficients of variables that are only known as ranges
 
 UNKNOWN: Interval = (-math.inf, math.inf)
 PRECISIONS = (40, 128)  # digits; the second only where the first leaves too much open
@@ -34,13 +35,15 @@ class _Undecided(Exception):
     """The value is undefined, too large, or not covered by the rules below."""
 
 
-def precise_interval(root: NLNode, x: Sequence[float]) -> Interval:
+def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Interval:
     """An interval that contains the value of the graph at x; ``UNKNOWN`` if nothing can be said.
 
-    Columns from len(x) on are variables that are not in the model, because their coefficients cancelled. The
-    value must not depend on them.
+    An entry of x may be an interval, and an ``NLAbsent`` is one: then all values of the variable are covered.
     """
-    order = _post_order(root)
+    found = _evaluate(_post_order(root), x)
+    return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
+
+
     absent = {node.col for node in order if isinstance(node, NLVar) and node.col >= len(x)}
     fills = (0.0, 1.0) if absent else (0.0,)
     ranges = [_evaluate(order, [*x, *[fill] * (max(absent, default=0) + 1 - len(x))]) for fill in fills]
@@ -53,7 +56,7 @@ def precise_interval(root: NLNode, x: Sequence[float]) -> Interval:
     return _outward(low, -math.inf), _outward(high, math.inf)
 
 
-def precise_value(root: NLNode, x: Sequence[float]) -> Optional[float]:
+def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
     """The value of the graph at x if it is known, else None."""
     return middle(precise_interval(root, x))
 
@@ -81,14 +84,14 @@ def _post_order(root: NLNode) -> list[NLNode]:
     return order
 
 
-def _evaluate(order: list[NLNode], x: Sequence[float]) -> Optional[_Range]:
+def _evaluate(order: list[NLNode], x: Sequence[Union[float, Interval]]) -> Optional[_Range]:
     found: Optional[_Range] = None
     for digits in PRECISIONS:
         try:
             found = _Rules(digits).run(order, x)
         except (_Undecided, ArithmeticError, ValueError):
             continue
-        if found[1] - found[0] <= _SHARP:
+        if found[0] == found[1] or found[1] - found[0] <= _SHARP:
             break
     return found
 
@@ -108,21 +111,33 @@ class _Rules:
         self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
         self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
 
-    def run(self, order: list[NLNode], x: Sequence[float]) -> _Range:
+    def run(self, order: list[NLNode], x: Sequence[Union[float, Interval]]) -> _Range:
         values: dict[int, _Range] = {}
+        forms: dict[int, _Form] = {}
+        domains: dict[int, _Range] = {}
         for node in order:
             if isinstance(node, NLConst):
-                point = Decimal(node.value)
-                value = (point, point)
+                value = (Decimal(node.value),) * 2
             elif isinstance(node, NLVar):
-                point = Decimal(x[node.col])
-                value = (point, point)
+                at = (node.lower, node.upper) if isinstance(node, NLAbsent) else x[node.col]
+                if isinstance(at, tuple):
+                    value = domains[node.col] = Decimal(at[0]), Decimal(at[1])
+                    forms[id(node)] = (_ZERO, _ZERO), {node.col: (_ONE, _ONE)}
+                else:
+                    value = (Decimal(at),) * 2
+            elif forms and (form := self.linear(node, values, forms)) is not None:
+                forms[id(node)] = form
+                value = form[0]
+                for col, factor in form[1].items():
+                    value = self.add(value, self.mul(factor, domains[col]))
             elif isinstance(node, NLUnaryOp):
                 value = self.function(node.op, [values[id(node.arg)]])
             elif isinstance(node, NLSmoothMin):
-                value = self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], Decimal(node.mu))
+                value = self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], (Decimal(node.mu),) * 2)
             elif isinstance(node, NLBinOp):
                 value = self.binary(node.op, values[id(node.left)], values[id(node.right)])
+            elif isinstance(node, NLFunction) and node.name == "infinite" and math.isinf(node.value):
+                value = (Decimal(node.value),) * 2
             elif isinstance(node, NLFunction):
                 value = self.function(node.name, [values[id(arg)] for arg in node.args])
                 if node.name in STEP_FUNCTIONS:
@@ -133,6 +148,31 @@ class _Rules:
                 raise _Undecided(type(node).__name__)
             values[id(node)] = value
         return values[id(order[-1])]
+
+    def linear(self, node: NLNode, values: dict[int, _Range], forms: dict[int, _Form]) -> Optional[_Form]:
+        """The node as a linear form of the variables that are ranges, so that ``x - x`` is 0; None if it is not."""
+        parts = [forms.get(id(child)) for child in node.children()]
+        if parts.count(None) == len(parts):
+            return None
+        minus = (-_ONE, -_ONE)
+        if isinstance(node, NLUnaryOp):
+            return parts[0] if node.op == "+" else _each(parts[0], minus, self.mul) if node.op == "-" else None
+        if not isinstance(node, NLBinOp):
+            return None
+        left, right = values[id(node.left)], values[id(node.right)]
+        if node.op in ("+", "-"):
+            a, b = parts[0] or (left, {}), parts[1] or (right, {})
+            if node.op == "-":
+                b = _each(b, minus, self.mul)
+            factors = dict(a[1])
+            for col, factor in b[1].items():
+                factors[col] = self.add(factors[col], factor) if col in factors else factor
+            return self.add(a[0], b[0]), {col: factor for col, factor in factors.items() if factor[0] or factor[1]}
+        if node.op == "*" and None in parts:
+            return _each(parts[0], right, self.mul) if parts[1] is None else _each(parts[1], left, self.mul)
+        if node.op == "/" and parts[1] is None:
+            return _each(parts[0], right, self.div)
+        return None
 
     # -- arithmetic -----------------------------------------------------
 
@@ -145,7 +185,8 @@ class _Rules:
     def mul(self, a: _Range, b: _Range) -> _Range:
         if a[0] == a[1] and b[0] == b[1]:
             return self.down.multiply(a[0], b[0]), self.up.multiply(a[0], b[0])
-        return (min(self.down.multiply(p, q) for p in a for q in b), max(self.up.multiply(p, q) for p in a for q in b))
+        pairs = [(p, q) if p and q else (_ZERO, _ZERO) for p in a for q in b]  # 0 times an unbounded range is 0
+        return min(self.down.multiply(p, q) for p, q in pairs), max(self.up.multiply(p, q) for p, q in pairs)
 
     def div(self, a: _Range, b: _Range) -> _Range:
         if b[0] <= 0 <= b[1]:
@@ -299,9 +340,12 @@ class _Rules:
         return (self.down.subtract(low, self.up.multiply(_LIBM, max(abs(low), _ONE))),
                 self.up.add(high, self.up.multiply(_LIBM, max(abs(high), _ONE))))
 
-    def smooth_min(self, op: str, a: _Range, b: _Range, mu: Decimal) -> _Range:
-        """ncpvupow and ncpvusin increase in both arguments."""
-        def point(r: Decimal, s: Decimal) -> _Range:
+    def smooth_min(self, op: str, a: _Range, b: _Range, smoothing: _Range) -> _Range:
+        """ncpvupow and ncpvusin increase in both arguments, and decrease in the smoothing parameter."""
+        if smoothing[0] < 0:
+            raise _Undecided("a smoothing parameter that may be negative")
+
+        def point(r: Decimal, s: Decimal, mu: Decimal) -> _Range:
             smaller = min(r, s)
             t = self.sub((r, r), (s, s))
             size = self.abs(t)
@@ -319,7 +363,7 @@ class _Rules:
             low, high = self.mul((_HALF, _HALF), self.sub(self.add((r, r), (s, s)), self.mul((mu, mu), h)))
             return (min(low, smaller), max(high, smaller)) if size[1] >= mu else (low, high)
 
-        return point(a[0], b[0])[0], point(a[1], b[1])[1]
+        return point(a[0], b[0], smoothing[1])[0], point(a[1], b[1], smoothing[0])[1]
 
     def step(self, f: Callable[[Decimal], Decimal], a: _Range) -> _Range:
         return f(a[0]), f(a[1])
@@ -359,6 +403,8 @@ class _Rules:
             return self.neg(self.increasing(lambda v: -math.acos(v), a, (-1.0, 1.0)))
         if name == "errorf":
             return self.increasing(lambda v: 0.5 * math.erfc(-v / math.sqrt(2.0)), a)
+        if name in SMOOTH_MIN_FUNCS:
+            return self.smooth_min(name, a, b, args[2] if len(args) > 2 else (_ZERO, _ZERO))
         if name == "round":
             return self.round(*args)
         if name in ("floor", "ceil", "trunc"):
@@ -395,6 +441,12 @@ class _Rules:
 # Functions that jump: the value of the equation with floats and as written may differ by a whole step
 STEP_FUNCTIONS = frozenset({"round", "floor", "ceil", "trunc", "frac", "mod", "sign", "div0"})
 _MODES = {"floor": ROUND_FLOOR, "ceil": ROUND_CEILING, "trunc": "ROUND_DOWN", ROUND_FLOOR: ROUND_FLOOR}
+
+
+def _each(form: Optional[_Form], by: _Range, combine: Callable[[_Range, _Range], _Range]) -> _Form:
+    assert form is not None
+    factors = {col: combine(factor, by) for col, factor in form[1].items()}
+    return combine(form[0], by), {col: factor for col, factor in factors.items() if factor[0] or factor[1]}
 
 
 def abs_exact(value: Decimal) -> Decimal:

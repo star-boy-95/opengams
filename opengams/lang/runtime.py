@@ -36,7 +36,8 @@ from opengams.ir import (
 )
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
-    AffineExpr, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg, sym_sub,
+    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg,
+    sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
@@ -202,7 +203,7 @@ class Originals:
         self.undecided: list[str] = []  # rows of fixed variables that were left out without knowing if they hold
 
     def get(self, equation: str, key: Key) -> Optional[NLNode]:
-        """lhs - rhs, where columns above those of the model are variables whose coefficients cancelled."""
+        """lhs - rhs, with an ``NLAbsent`` for each variable that the model does not have."""
         if equation not in self.rows:
             if self.runtime is None:
                 return None
@@ -1945,7 +1946,7 @@ class GAMSRuntime:
                     if verdict is None:
                         originals.undecided.append(constant[key].full_name)
                     elif not verdict:
-                        raise EvaluationError(f"Equation {constant[key].full_name} has only fixed variables and is "
+                        raise EvaluationError(f"Equation {constant[key].full_name} has only fixed variables or terms that cancel and is "
                                               f"infeasible by {max(low, -high):g}")
         except EvaluationError as exc:
             raise EvaluationError(exc.message, exc.line or edef.line) from exc
@@ -1981,14 +1982,15 @@ class GAMSRuntime:
         keys: Optional[set[Key]] = None,
     ) -> dict[Key, NLNode]:
         """lhs - rhs of the rows of an equation as written: no constants folded, and fixed variables as constants."""
-        absent: dict[tuple[str, Key], int] = {}
+        absent: dict[tuple[str, Key], NLAbsent] = {}
 
         def variable(symbol: VarSymbol, key: Key) -> NLNode:
             low, up = symbol.effective_bounds(key)
             if low == up:
                 return NLConst(low)
             col = columns.get((symbol.name, key))
-            return NLVar(absent.setdefault((symbol.name, key), len(columns) + len(absent)) if col is None else col)
+            return NLVar(col) if col is not None else absent.setdefault(
+                (symbol.name, key), NLAbsent(-1 - len(absent), low, up))
 
         scope = Scope(Unit(), {}, {}, in_equation=True)
         with self.ev.unfolded(variable):

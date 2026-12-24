@@ -139,7 +139,8 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
   - values are large: a float of 1e11 has steps of 1.5e-5, more than the tolerance;
   - terms cancel in more than 128 digits, or `sin`, `cos`, `tan` and their inverses, or `errorf`, which are only known as floats, have large factors;
   - `round`, `floor`, `mod`, a comparison or a `$` condition comes out differently with floats and exactly, as `round((1e16 + 1) - 1e16)`.
-- Conditions on the indices of a `sum` or on the equation itself choose which terms and rows exist. They are evaluated with floats, as in GAMS.
+- If the coefficients of a variable cancel, so that no solver sees it in a row, the check covers every value within its bounds. `((1e16 + 1) - 1e16)*(x - y) =e= 0` with free `x` and `y` is therefore undecided, and infeasible if the bounds keep `x` and `y` apart.
+- Conditions on the equation itself choose which rows exist. They are evaluated with floats, as in GAMS.
 - Not supported: `(e1,e2):(x1,x2)`; `mcprholdfx` prints no list.
 
 ---
