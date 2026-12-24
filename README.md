@@ -6,7 +6,7 @@
 
 | GAMS Commercial Product | OpenGAMS Open-Source Equivalent |
 | --- | --- |
-| **GAMS Language (`.gms`)** | Full recursive-descent parser & algebraic instantiator (`opengams.lang`) supporting Sets, Aliases, Scalars, Parameters, Tables, Variables, Equations, `$` conditionals, `sum`/`prod`/`smin`/`smax`, lead/lag (`t-1`, `t++1`), `ord`/`card`/`sameas`, `Loop`, `If`, `Display`, `$title`, `$ontext`/`$offtext`, `$set`, `$include`. |
+| **GAMS Language (`.gms`)** | Full recursive-descent parser & algebraic instantiator (`opengams.lang`) supporting Sets, Aliases, Scalars, Parameters, Tables, Variables, Equations, `$` conditionals, `sum`/`prod`/`smin`/`smax`, lead/lag (`t-1`, `t++1`), `ord`/`card`/`sameas`, `Loop`, `If`, `Display`, and a full `$` preprocessor (includes, macros, scoped variables, tagged conditionals). |
 | **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), and PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD) — plus auto-detected external adapters for **HiGHS**, **SciPy**, **GLPK**, and **IPOPT** (NLP/QCP/DNLP/CNS with exact sparse Jacobian and Hessian), and standard `.lp` / `.mps` export. |
 | **GAMSPy** | Native Python modeling API (`Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum`) with operator overloading and `.to_gams()` export. |
 | **GAMS Studio + MIRO** | Built-in zero-dependency local web IDE (`opengams studio`) with model library, live `.lst` viewer, primal/dual solution tables, charts, and auto-generated MIRO scenario runner. |
@@ -89,7 +89,8 @@ print(transport.to_gams())  # Export directly to .gms syntax!
 ```
 opengams/
 ├── lang/
-│   ├── lexer.py         # Preprocessor ($title, $ontext, $set, $include, col-1 *) + Tokenizer
+│   ├── preprocessor.py  # Dollar directives, macros, includes, conditionals, source map
+│   ├── lexer.py         # Tokenizer
 │   ├── parser.py        # Recursive-descent GAMS parser (incl. column-aligned Table & /data/)
 │   ├── ast_nodes.py     # Typed AST definitions
 │   ├── ad.py            # Exact Affine expressions + Reverse-mode Automatic Differentiation DAG

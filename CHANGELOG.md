@@ -9,13 +9,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Full GAMS preprocessor (`opengams/lang/preprocessor.py`)**: `$ifthen`/`$if` families with tags, scoped variables, `$eval`, `$macro`, `$batinclude`/`$libinclude`, `$onecho`, `$goto`, `$abort`/`$exit`, `$on`/`$off` switches and compile-time variables. `$gdxin`/`$load` and embedded code are recorded for M3 and refused at run time. MANAGE-WB's `gtapSamV6.gms` and `run.gms` preprocess completely.
+- **Exact error locations**: lexer, parser and runtime errors name the original file, line and include chain.
+- **`--allow-exec`** (run, check, export; off by default, never in Studio) permits `$call`. **`--gams-arg`** sets GAMS options (`optdir=opt`) and double-dash parameters (`--gams-arg=--n=5`).
+- **`$onmulti`, `$onmultir` and `$ondotl`** semantics at run time.
 - **`CNS` models**: `Solve m using CNS;` (no objective), a squareness check (equality rows vs. unfixed variables), model status `16 Solved`, `option cns = ...`, and CNS models in the Python API.
 - **Functions `ncpvupow`, `ncpvusin`, `sigmoid`** in expressions and equations, with exact first and second derivatives.
 - **Optional IPOPT solver (`ipopt`)** for NLP, QCP, DNLP and CNS, driven by a compiled tape with exact sparse Jacobian and Lagrangian Hessian (`opengams/solvers/nlsystem.py`). Stationary points are certified as locally optimal only after ruling out saddles and maxima, and CNS models as solved only when IPOPT converged and the unscaled residuals vanish. It is the default for CNS and for nonlinear models above 500 rows or columns when installed. Requests for `conopt*`, `knitro`, `minos` or `snopt` use IPOPT instead, with a logged warning and a note in the solver message.
 - Optional extras `ipopt`, `excel` and `manage`; model attributes `domlim`, `resusd` and `iterusd`.
 
+### Changed
+
+- `%name%` follows GAMS scoping: `$set` is visible in included files but no longer in the including file, and quotes around a value are removed.
+- `$include` looks in the working directory before the including file's directory, and tries the `.gms` extension.
+
 ### Fixed
 
+- Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
+- An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.
 - `RecursionError` on equations, assignments and conditions with thousands of terms; long linear sums now build in linear time.
 
 ## [0.1.2] - 2026-12-24

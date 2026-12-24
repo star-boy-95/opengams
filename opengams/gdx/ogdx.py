@@ -190,8 +190,11 @@ def load_ogdx(
     ctx: ExecutionContext,
     path: str | Path,
     symbols: Optional[list[str]] = None,
-) -> None:
-    """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext."""
+) -> set[str]:
+    """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext.
+
+    Returns the names of the loaded sets and parameters.
+    """
     target = Path(path)
     if not target.exists():
         raise OpenGAMSError(f"OGDX file not found: {target}")
@@ -456,6 +459,8 @@ def load_ogdx(
             if mrg is not None:
                 sym.marginal[key] = mrg
         ctx.eqs[low] = sym
+
+    return {staged[0] for staged in (*staged_sets, *staged_params)}
 
 
 def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:

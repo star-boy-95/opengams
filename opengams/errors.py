@@ -2,38 +2,71 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple, Optional
+
+
+class SourceOrigin(NamedTuple):
+    """Where a preprocessed line came from: file, 1-based line, and the include stack (outermost first)."""
+
+    file: Optional[str]
+    line: int
+    include_chain: tuple[tuple[Optional[str], int], ...] = ()
+
 
 class OpenGAMSError(Exception):
     """Base exception for all OpenGAMS errors."""
 
 
-class LexError(OpenGAMSError):
-    """Raised when the GAMS lexer encounters invalid syntax."""
+class SourceError(OpenGAMSError):
+    """An error tied to a source position; ``locate`` pins it to the original file and line."""
+
+    _has_col = True
 
     def __init__(self, message: str, line: int = 0, col: int = 0) -> None:
+        self.message = message
         self.line = line
         self.col = col
-        loc = f" (line {line}, col {col})" if line else ""
-        super().__init__(f"LexError{loc}: {message}")
+        self.file: Optional[str] = None
+        self.include_chain: tuple[tuple[Optional[str], int], ...] = ()
+        self.located = False
+        super().__init__(self._render())
+
+    def _render(self) -> str:
+        loc = ""
+        if self.line:
+            where = f"{self.file}, " if self.file else ""
+            col = f", col {self.col}" if self._has_col else ""
+            loc = f" ({where}line {self.line}{col})"
+        chain = "".join(
+            f"\n    included from {name or '<source>'}, line {line}"
+            for name, line in reversed(self.include_chain)
+        )
+        return f"{type(self).__name__}{loc}: {self.message}{chain}"
+
+    def locate(self, origin: Optional[SourceOrigin]) -> SourceError:
+        """Replace the preprocessed line number by the original (file, line, include chain)."""
+        if origin is not None and not self.located:
+            self.file, self.line, self.include_chain = origin
+            self.located = True
+            self.args = (self._render(),)
+        return self
 
 
-class ParseError(OpenGAMSError):
+class LexError(SourceError):
+    """Raised when the GAMS preprocessor or lexer encounters invalid syntax."""
+
+
+class ParseError(SourceError):
     """Raised when the GAMS parser encounters unexpected tokens."""
 
-    def __init__(self, message: str, line: int = 0, col: int = 0) -> None:
-        self.line = line
-        self.col = col
-        loc = f" (line {line}, col {col})" if line else ""
-        super().__init__(f"ParseError{loc}: {message}")
 
-
-class EvaluationError(OpenGAMSError):
+class EvaluationError(SourceError):
     """Raised during algebraic model instantiation or statement execution."""
 
+    _has_col = False
+
     def __init__(self, message: str, line: int = 0) -> None:
-        self.line = line
-        loc = f" (line {line})" if line else ""
-        super().__init__(f"EvaluationError{loc}: {message}")
+        super().__init__(message, line)
 
 
 class ModelError(OpenGAMSError):

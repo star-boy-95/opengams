@@ -14,19 +14,30 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | `$title`, `$stitle`, `$ontext`/`$offtext`, `$eolcom` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
-| `$set`, `$setglobal`, `$setlocal`, `%macro%` | Partly Supported | `tests/test_opengams.py` (flat scope; needs scoped frames + `$dropglobal`) | [#9](https://github.com/star-boy-95/opengams/issues/9) |
-| `$eval`, `$evalglobal`, `$setenv`, `$macro` | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#9](https://github.com/star-boy-95/opengams/issues/9) |
-| Compile-time vars (`%system.*%`, `%gams.*%`, `%sysenv.*%`) | Not Supported | Planned in M2 | [#9](https://github.com/star-boy-95/opengams/issues/9) |
-| Indented `$` / `$$` directives & `SourceMap` file/line errors | Partly Supported | Indented `$` supported; `$$` & include `SourceMap` planned | [#9](https://github.com/star-boy-95/opengams/issues/9) |
-| `$if`, `$ifi`, `$ife`, `$ifthen*`, `$elseif*`, `$else`, `$endif` (+ `.tag`) | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#10](https://github.com/star-boy-95/opengams/issues/10) |
-| Condition predicates (`not`, `exist`, `dexist`, `set`, `setglobal`, `defined`, `errorfree`) | Not Supported | Planned in M2 | [#10](https://github.com/star-boy-95/opengams/issues/10) |
-| `$include` | Supported | `tests/test_audit_regressions.py` (cycle & sandbox checks) | — |
-| `$batinclude` (`%1`, `%2`, ...) & `$libinclude` | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| `$onecho` / `$offecho` | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| Mode toggles (`$onempty`/`$offempty`, `$onlisting`, `$onsymlist`) | Partly Supported | Accepted as no-ops; `$onmulti`, `$onglobal`, `$ondotl` planned | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| `$abort`, `$exit` | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| `$call`, `$onembeddedcode`/`$offembeddedcode` (opt-in `--allow-exec`) | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#11](https://github.com/star-boy-95/opengams/issues/11), [#14](https://github.com/star-boy-95/opengams/issues/14) |
-| `$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$unload` (incl. `a<b.dim1`) | Not Supported | Explicit `LexError` (`tests/test_reaudit_fixes.py`) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| `$set`, `$setlocal`, `$setglobal`, `$drop`, `$droplocal`, `$dropglobal`, `%name%` (local → scoped → global, single pass) | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
+| `$eval`, `$evallocal`, `$evalglobal`, `$setenv`, `$dropenv`, `$macro` (arguments, continuation, `&`/`&&`, nesting) | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
+| Compile-time variables: `%system.{fn,fp,fe,ifile,incname,incline,line,dirsep,filesys,gamsrelease}%`, `%gams.{scrdir,wdir,optdir}%`, `%sysenv.NAME%`, `--gams-arg` options and double-dash parameters | Supported | `tests/test_m2_preprocessor.py` (other `%system.*%`/`%gams.*%` names raise an error) | [#9](https://github.com/star-boy-95/opengams/issues/9) |
+| `$$` and indented `$` directives; original file, line and include chain in lexer, parser and runtime errors | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
+| `$if`, `$ifi`, `$ife`, `$ifthen*`, `$elseif*`, `$else`, `$endif` (+ `.tag`) | Supported | `tests/test_m2_preprocessor.py` | [#10](https://github.com/star-boy-95/opengams/issues/10) |
+| Conditions `not`, `exist`, `dexist`, `set`, `setlocal`, `setglobal`, `setenv`, `defined`, `declared`, `errorfree`, `errorlevel`, `uelexist`, `*type`, string and numeric comparison | Supported | `tests/test_m2_preprocessor.py` | [#10](https://github.com/star-boy-95/opengams/issues/10) |
+| `$include`, `$batinclude`, `$libinclude` (`%1`, `%2`, …, `%*`), `$onrecurse` | Supported | `tests/test_m2_preprocessor.py`, `tests/test_audit_regressions.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| `$onecho[S\|V]`/`$offecho` (`>`, `>>`, `.tag`; only below the working or scratch directory) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| `$abort`, `$exit`, `$goto`/`$label`, `$log`, `$hidden`, `$eolcom`, `$inlinecom` | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| Switches `$onglobal`, `$onmulti`, `$onmultir`, `$ondotl`, `$oninline`, `$oneolcom`, `$onmacro`, `$onrecurse`, `$oncheckerrorlevel` and their `$off` forms | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py` (all recorded per line; `$onundf`, `$oneps`, `$ondelim`, `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `$call`, `$call.checkerrorlevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
+| `$onembeddedcode`/`$offembeddedcode` (opt-in `--allow-exec`) | Partly Supported | `tests/test_m2_preprocessor.py` (preprocessed and recorded; running it raises an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| `$gdxin`, `$gdxout`, `$load*`, `$unload` (incl. `a<b.dim1`) | Partly Supported | `tests/test_m2_preprocessor.py` (preprocessed and recorded; running it raises an error) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+
+**Preprocessor notes.** Where the GAMS documentation leaves room, or OpenGAMS differs on purpose:
+- An indented single `$name` is a directive only when `name` is a known directive that is not followed by `(`. Anything else stays code, such as a line starting with `$ flag(i)`.
+- `defined` is true for symbols with a data statement, a `$load` or an assignment.
+- `%system.fn%`, `fp` and `fe` describe the main input file; `%system.incname%` and `incline` the current one. `%system.gamsrelease%` is `55.2`.
+- `%sysenv.NAME%` is case-sensitive outside Windows.
+- `$setenv` changes `%sysenv.NAME%` and the environment of `$call` commands, not the calling process.
+- The 255-character limit on compile-time variables is not enforced; a line may grow to 80,000 characters.
+- Data redefined without `$onmulti` is accepted, although GAMS reports an error. Under `$onmulti` or `$onmultir`, data for a symbol that a statement has already changed is refused, because GAMS would apply them first.
+- Conditions that depend on a GDX load or embedded code that has not run count as false and are listed in `PreprocessedSource.assumptions`. Such a source can be preprocessed but not run.
 
 ---
 

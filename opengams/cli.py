@@ -12,12 +12,13 @@ from typing import Any, Optional
 from opengams.errors import OpenGAMSError
 from opengams.gdx import ogdx as ogdx_mod
 from opengams.gdx.ogdx import save_ogdx
+from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.solvers.registry import DEFAULT_REGISTRY
-from opengams.studio.server import _needs_full_execution_for_export
+from opengams.studio.server import _program_needs_full_execution
 
 
 def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
@@ -52,6 +53,26 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
                 raise OpenGAMSError(f"Conflicting scalar and indexed --param overrides for {pname_low!r}")
             overrides[pname_low] = val
     return overrides
+
+
+def _parse_gams_args(raw_args: Optional[list[str]]) -> dict[str, str]:
+    args: dict[str, str] = {}
+    for item in raw_args or []:
+        name, sep, value = item.partition("=")
+        if not sep or not name.lstrip("-").strip():
+            raise OpenGAMSError(f"Invalid --gams-arg format {item!r}; expected option=value or --name=value")
+        args[name.strip()] = value
+    return args
+
+
+def _source_options(args: argparse.Namespace, path: Path) -> dict[str, Any]:
+    """Preprocessor options shared by run, check and export."""
+    return {
+        "base_dir": str(path.parent.resolve()),
+        "filename": path.name,
+        "allow_exec": args.allow_exec,
+        "gams_args": _parse_gams_args(args.gams_arg),
+    }
 
 
 def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) -> None:
@@ -146,8 +167,8 @@ def _cmd_run(args: argparse.Namespace) -> int:
     overrides = _parse_param_overrides(args.param or [])
     rt = GAMSRuntime(
         forced_solver=args.solver,
-        base_dir=str(path.parent.resolve()),
         param_overrides=overrides,
+        **_source_options(args, path),
     )
     ctx = rt.run_source(path.read_text(encoding="utf-8"))
     _validate_param_overrides(overrides, ctx)
@@ -171,7 +192,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
-    rt = GAMSRuntime(base_dir=str(path.parent.resolve()), check_only=True)
+    rt = GAMSRuntime(check_only=True, **_source_options(args, path))
     ctx = rt.run_source(path.read_text(encoding="utf-8"))
     print(f"Syntax & instantiation OK: {path.name}")
     print(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
@@ -192,24 +213,19 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return 1
 
     overrides = _parse_param_overrides(args.param or [])
-    base_dir = str(path.parent.resolve())
-    source = path.read_text(encoding="utf-8")
+    options = _source_options(args, path)
+    program = parse_gams(path.read_text(encoding="utf-8"), **options)
 
     fmt = args.format.lower()
-    if fmt == "json":
-        check_only = False
-    else:
-        check_only = not _needs_full_execution_for_export(
-            source, base_dir=base_dir, allow_file_io=True
-        )
+    check_only = fmt != "json" and not _program_needs_full_execution(program)
 
     rt = GAMSRuntime(
         forced_solver=getattr(args, "solver", None),
-        base_dir=base_dir,
         param_overrides=overrides,
         check_only=check_only,
+        **options,
     )
-    ctx = rt.run_source(source)
+    ctx = rt.run_program(program)
     _validate_param_overrides(overrides, ctx)
 
     if fmt == "json":
@@ -282,6 +298,20 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_source_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--allow-exec",
+        action="store_true",
+        help="Permit $call to run shell commands from the model file (only for sources you trust)",
+    )
+    parser.add_argument(
+        "--gams-arg",
+        action="append",
+        metavar="NAME=VALUE",
+        help="GAMS option (--gams-arg optdir=opt) or double-dash parameter (--gams-arg=--n=5); repeatable",
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="opengams",
@@ -296,10 +326,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--ogdx", default=None, help="Write OGDX JSON results to path")
     p_run.add_argument("--json", action="store_true", help="Print structured JSON output instead of listing")
     p_run.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
+    _add_source_options(p_run)
     p_run.set_defaults(func=_cmd_run)
 
     p_chk = sub.add_parser("check", help="Parse and instantiate a .gms file without solving")
     p_chk.add_argument("file", help="Path to .gms model file")
+    _add_source_options(p_chk)
     p_chk.set_defaults(func=_cmd_check)
 
     p_exp = sub.add_parser("export", help="Export a .gms model to LP, MPS, or OGDX JSON format")
@@ -308,6 +340,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exp.add_argument("-o", "--output", default=None, help="Output file path")
     p_exp.add_argument("--solver", default=None, help="Solver backend (used for multi-solve or OGDX JSON export)")
     p_exp.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
+    _add_source_options(p_exp)
     p_exp.set_defaults(func=_cmd_export)
 
     p_slv = sub.add_parser("solvers", help="List built-in and detected external solvers")

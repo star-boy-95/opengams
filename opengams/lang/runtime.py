@@ -6,7 +6,7 @@ import itertools
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Union
 
 from opengams.errors import EvaluationError, ModelError
 from opengams.ir import (
@@ -46,6 +46,7 @@ from opengams.lang.ad import (
     sym_var,
 )
 from opengams.lang.parser import _split_label_tuple, parse_gams
+from opengams.lang.preprocessor import ModeLog
 
 
 # Type alias: active index env maps index name -> (canonical_set_name, element_tuple)
@@ -297,6 +298,7 @@ class ExecutionContext:
     aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical set name
     params: dict[str, ParamSymbol] = field(default_factory=dict)
     initial_params: dict[str, ParamSymbol] = field(default_factory=dict)
+    assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
     applied_overrides: set[str] = field(default_factory=set)
     unknown_param_overrides: list[str] = field(default_factory=list)
     vars: dict[str, VarSymbol] = field(default_factory=dict)
@@ -343,6 +345,9 @@ class GAMSRuntime:
         param_overrides: Optional[dict[str, Any]] = None,
         check_only: bool = False,
         allow_file_io: bool = True,
+        allow_exec: bool = False,
+        gams_args: Optional[Mapping[str, str]] = None,
+        filename: Optional[str] = None,
     ) -> None:
         self.solve_callback = solve_callback
         self.forced_solver = forced_solver
@@ -350,23 +355,44 @@ class GAMSRuntime:
         self.param_overrides = {k.lower(): v for k, v in (param_overrides or {}).items()}
         self.check_only = check_only
         self.allow_file_io = allow_file_io
+        self.allow_exec = allow_exec
+        self.gams_args = gams_args
+        self.filename = filename
+        self._modes: Optional[ModeLog] = None
         self._in_equation_generation = False
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
 
     def run_source(self, source: str) -> ExecutionContext:
-        program = parse_gams(source, base_dir=self.base_dir, allow_file_io=self.allow_file_io)
+        program = parse_gams(
+            source,
+            base_dir=self.base_dir,
+            allow_file_io=self.allow_file_io,
+            filename=self.filename,
+            allow_exec=self.allow_exec,
+            gams_args=self.gams_args,
+        )
         return self.run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
         self.ctx.title = program.title
         self.ctx.source = program.source
+        self._modes = program.modes
         for stmt in program.statements:
-            self._exec_stmt(stmt, env={})
+            try:
+                self._exec_stmt(stmt, env={})
+            except EvaluationError as exc:
+                if program.source_map is None:
+                    raise
+                raise exc.locate(program.source_map.origin(exc.line or stmt.line))
         self.ctx.unknown_param_overrides = sorted(
             k for k in self.param_overrides if k not in self.ctx.applied_overrides
         )
         return self.ctx
+
+    def _mode(self, name: str, line: int) -> Union[bool, str]:
+        """State of the $on<name>/$off<name> switch at a preprocessed source line."""
+        return self._modes is not None and self._modes.at(name, line)
 
     # ------------------------------------------------------------------
     # Statement execution
@@ -477,6 +503,7 @@ class GAMSRuntime:
         else:
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
+        self.ctx.assigned.add(vname)
 
         start_val = self._eval_numeric(stmt.start, env)
         end_val = self._eval_numeric(stmt.end, env)
@@ -547,6 +574,7 @@ class GAMSRuntime:
             self.ctx.options[key] = val
 
     def _clear_symbol(self, sym_name: str, op: str, line: int) -> None:
+        self.ctx.assigned.add(self.ctx.resolve_set_name(sym_name))
         if sym_name in self.ctx.params:
             psym = self.ctx.params[sym_name]
             psym.values.clear()
@@ -595,10 +623,36 @@ class GAMSRuntime:
                 if item.description:
                     sym.description = item.description
             if item.has_data:
+                self._check_data_order(item.name, item.line)
+                if self._mode("multi", item.line) == "r":
+                    self._check_replaceable(sym, {entry.key for entry in item.elements}, item.line)
+                    sym.elements.clear()
+                    sym.element_set.clear()
+                    sym.element_descs.clear()
                 for entry in item.elements:
                     if sym.domain:
                         self._validate_key(item.name, sym.domain, entry.key, item.line)
                     sym.add(entry.key, entry.description)
+
+    def _check_data_order(self, name: str, line: int) -> None:
+        """Data statements run in source order here, but before all other statements in GAMS."""
+        if name in self.ctx.assigned and self._mode("multi", line):
+            raise EvaluationError(
+                f"Data statement for {name!r} under $onMulti[R] follows an assignment: GAMS would apply "
+                "the data before the assignment, which is not supported",
+                line,
+            )
+
+    def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
+        """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
+        if sym.element_set <= new_keys:
+            return
+        for other in (*self.ctx.sets.values(), *self.ctx.params.values(), *self.ctx.vars.values()):
+            if other is not sym and any(self.ctx.resolve_set_name(d) == sym.name for d in other.domain):
+                raise EvaluationError(
+                    f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported",
+                    line,
+                )
 
     def _exec_alias_decl(self, stmt: ast.AliasDecl) -> None:
         if len(stmt.names) < 2:
@@ -626,12 +680,15 @@ class GAMSRuntime:
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
+            existing = self._redeclared(item, item.has_data)
+            if existing is not None and item.value is None:
+                continue
             sym = ParamSymbol(
                 name=item.name,
                 domain=[],
                 description=item.description,
                 is_scalar=True,
-                has_initial_data=(item.value is not None),
+                has_initial_data=item.has_data,
             )
             val = item.value if item.value is not None else 0.0
             is_eps = item.is_eps
@@ -704,6 +761,28 @@ class GAMSRuntime:
                     return matches[0]
         return parts
 
+    def _redeclared(self, item: Any, has_data: bool) -> Optional[ParamSymbol]:
+        """The existing parameter that this declaration adds to, or None if it starts afresh.
+
+        A declaration without data never changes the values; one with data adds under $onMulti.
+        """
+        existing = self.ctx.params.get(item.name)
+        multi = self._mode("multi", item.line)
+        if existing is None or (has_data and not multi):
+            return None
+        if has_data:
+            self._check_data_order(item.name, item.line)
+        domain = getattr(item, "domain", [])
+        if domain and not existing.domain and not existing.values:
+            return None  # "Parameter p; Parameter p(i);" supplies the domain later
+        if domain and len(domain) != len(existing.domain):
+            raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
+        if multi == "r" and has_data:
+            return None
+        existing.description = existing.description or item.description
+        existing.has_initial_data = existing.has_initial_data or has_data
+        return existing
+
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:
         for item in stmt.items:
             if item.domain:
@@ -715,6 +794,10 @@ class GAMSRuntime:
                 is_scalar=(len(item.domain) == 0),
                 has_initial_data=item.has_data,
             )
+            existing = self._redeclared(item, item.has_data)
+            if existing is not None and not item.has_data:
+                continue
+            sym = existing or sym
             if item.has_data:
                 for k, v in item.data.items():
                     self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
@@ -753,6 +836,7 @@ class GAMSRuntime:
             description=stmt.description,
             has_initial_data=True,
         )
+        sym = self._redeclared(stmt, True) or sym
         for k, v in stmt.data.items():
             self._validate_key(stmt.name, stmt.domain, k, stmt.line)
             sym.set(k, v, is_eps=(k in stmt.eps_keys))
@@ -893,7 +977,7 @@ class GAMSRuntime:
         if stmt.action == "unload":
             save_ogdx(self.ctx, path, symbols=stmt.symbols or None)
         else:
-            load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
+            self.ctx.assigned |= load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays
@@ -950,6 +1034,8 @@ class GAMSRuntime:
             target_kind = "set"
         else:
             raise EvaluationError(f"Cannot assign to undeclared symbol {name!r}", stmt.line)
+
+        self.ctx.assigned.add(name)
 
         # Determine free index variables in target indices
         free_indices: list[tuple[str, str]] = []  # (idx_var_name, set_name)
@@ -2050,6 +2136,8 @@ class GAMSRuntime:
 
         # Variable attribute (x.l, x.m, x.lo, x.up)
         if name in self.ctx.vars:
+            if attr is None and not self._in_equation_generation and self._mode("dotl", ref.line):
+                attr = "l"
             if attr is None:
                 if self._in_equation_generation:
                     raise EvaluationError(

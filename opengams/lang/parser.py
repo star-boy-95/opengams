@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Optional
+from typing import Any, Mapping, Optional
 
-from opengams.errors import ParseError
+from opengams.errors import LexError, ParseError
 from opengams.lang import ast_nodes as ast
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
@@ -36,16 +36,52 @@ AGGREGATE_FUNCS = {"sum", "prod", "smin", "smax"}
 PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "mcp", "cns"}
 
 
+# Switches that change the meaning of data or statements in ways the runtime does not implement yet.
+_UNIMPLEMENTED_MODES = {
+    "delim", "dotscale", "embedded", "end", "eps", "epstozero", "undf", "uni", "warning",
+}
+
+
 def parse_gams(
     source: str,
     base_dir: Optional[str] = None,
     allow_file_io: bool = True,
+    *,
+    filename: Optional[str] = None,
+    allow_exec: bool = False,
+    gams_args: Optional[Mapping[str, str]] = None,
 ) -> ast.Program:
     """Parse GAMS source text into a Program AST."""
-    pre = preprocess_gams(source, base_dir=base_dir, allow_file_io=allow_file_io)
-    tokens = tokenize(pre)
-    parser = GAMSParser(tokens, pre)
-    return parser.parse_program()
+    pre = preprocess_gams(
+        source,
+        base_dir=base_dir,
+        allow_file_io=allow_file_io,
+        filename=filename,
+        allow_exec=allow_exec,
+        gams_args=gams_args,
+    )
+    _reject_unsupported(pre)
+    try:
+        return GAMSParser(tokenize(pre), pre).parse_program()
+    except (LexError, ParseError) as exc:
+        raise exc.locate(pre.source_map.origin(exc.line))
+
+
+def _reject_unsupported(pre: PreprocessedSource) -> None:
+    """Refuse sources whose compile-time work or switches would otherwise be silently lost."""
+    for action in pre.pending:
+        if action.kind == "embeddedcode":
+            message = "Embedded code is not yet supported (M3 #14)"
+        elif action.kind == "call":
+            continue  # only skipped because of an earlier pending action
+        else:
+            message = f"${action.kind}: Binary GDX loading not yet supported (M3 #12)"
+        raise LexError(message, action.line, 1).locate(action.origin)
+    for line, name, value in pre.modes.events:
+        if value and name in _UNIMPLEMENTED_MODES:
+            raise ParseError(f"$on{name} is not yet supported by the runtime", line, 1).locate(
+                pre.source_map.origin(line)
+            )
 
 
 class GAMSParser:
@@ -130,6 +166,8 @@ class GAMSParser:
             title=self.pre.title,
             statements=stmts,
             source=self.pre.text,
+            source_map=self.pre.source_map,
+            modes=self.pre.modes,
         )
 
     def parse_statement(self) -> ast.Statement:
@@ -379,8 +417,10 @@ class GAMSParser:
             desc = self._read_description_until_delim(stop_on_slash=True)
             val: Optional[float] = None
             is_eps = False
+            has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block().strip()
+                has_data = True
                 if raw:
                     is_eps = raw.lower() == "eps"
                     val = _parse_gams_number(raw, name_tok.line)
@@ -391,6 +431,7 @@ class GAMSParser:
                     description=desc,
                     value=val,
                     is_eps=is_eps,
+                    has_data=has_data,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
