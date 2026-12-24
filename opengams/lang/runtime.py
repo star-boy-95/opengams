@@ -1456,7 +1456,7 @@ class GAMSRuntime:
             inner = dict(env)
             for (name, set_name, entry), key in zip(names, keys):
                 inner[name] = entry((set_name, key))
-            if all([self._eval_cond(cond, inner) for cond in conds]) and not self._run_body(stmt.body, inner):
+            if all(self._eval_cond(cond, inner) for cond in conds) and not self._run_body(stmt.body, inner):
                 break
 
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:

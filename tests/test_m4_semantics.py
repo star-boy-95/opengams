@@ -284,7 +284,10 @@ class SpecialValueTables(Case):
             ("r(i)$({0}) = 5$p(i); z = sum(i, r(i));", "r(i)$p(i) = 5$({0}); z = sum(i, r(i));"),
             ("none(i)$(({0}) and p(i)) = 0; z = 5;", "none(i)$(p(i) and ({0})) = 0; z = 5;"),
             ("d(i)$(({0}) and p(i)) = no; z = 5;", "d(i)$(p(i) and ({0})) = no; z = 5;"),
-            ("loop(i$(({0}) and d(i)), z = 5;);", "loop(i$(d(i)$t(i)), z = 5$({0}););"),
+            ("loop(i$(({0}) and d(i)), z = 5;);", "loop(i$(d(i) and ({0})), z = 5;);"),
+            ("loop(i$(({0}) and p(i)), z = 5;);", "loop(i$(p(i) and ({0})), z = 5;);"),
+            ("loop(i$(({0}) and p(i) > 0), z = 5;);", "loop(i$(p(i) > 0 and ({0})), z = 5;);"),
+            ("loop(i$(p(i)$({0})), z = 5;);", "loop(i$(({0})$p(i)), z = 5;);"),
             ("loop(i$(d(i)$({0})), z = 5;);", "loop(d(i)$({0}), z = 5;);"),
             ("z = 5; e.. o =e= sum(i, (x(i)$p(i))$({0}));" + solve, "z = 5; e.. o =e= sum(i, (x(i)$({0}))$p(i));" + solve),
             ("z = 5; e.. o =e= 1; g(i)$(({0}) and p(i)).. x(i) =e= 1;" + solve,
@@ -299,6 +302,16 @@ class SpecialValueTables(Case):
                     continue
                 with self.subTest(second.format(condition)):
                     self.expect(run(head + second.format(condition), check_only=" solve" in second), z=5.0)
+
+    def test_loop_guard_after_its_set_has_grown(self):
+        """From then on the loop visits every later tuple, and d still guards the condition after it."""
+        head = "Set i /1*4/, d(i) /1/; Parameter t(i) /1 1, 2 1, 4 1/; Scalar z;\n"
+        for condition in ("d(i) and 1/t(i)", "(1/t(i))$d(i)"):
+            with self.subTest(condition):
+                ctx = run(head + f"loop(i$({condition}), z = z + 1; d('2') = yes; d('4') = yes;);")
+                self.expect(ctx, z=3.0)  # 3 is not in d, and t has no record for it
+                with self.assertRaisesRegex(EvaluationError, "Division by zero"):
+                    run(head + f"loop(i$({condition}), z = z + 1; d('3') = yes;);")
 
     def test_loop_meets_infinity_on_the_way(self):
         """The filter d chooses the tuples until the condition before it can fail."""
