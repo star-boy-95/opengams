@@ -1913,8 +1913,7 @@ class GAMSRuntime:
         if flipped:
             sense = {EqSense.LE: EqSense.GE, EqSense.GE: EqSense.LE}.get(sense, sense)
 
-        constant: list[tuple[EquationIR, float]] = []  # rows without variables, and their lhs - rhs
-        chance = self.system.random.getstate()
+        constant: dict[Key, EquationIR] = {}  # rows without variables
         try:
             for key, lhs, rhs in self.ev.unit(edef, "equation", {}, self._equation_rows(esym), in_equation=True)({}):
                 if flipped:
@@ -1929,7 +1928,7 @@ class GAMSRuntime:
                     row.linear_coeffs = diff.coeffs
                     row.rhs = 0.0 if diff.const == 0.0 else -diff.const
                     if hold_fixed and not diff.coeffs and match is None:
-                        constant.append((row, diff.const))
+                        constant[key] = row
                         continue
                 else:
                     assert isinstance(diff, NLNode)
@@ -1938,18 +1937,14 @@ class GAMSRuntime:
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
-            if chance != self.system.random.getstate():
-                originals.rows[esym.name] = {}  # random numbers would come out differently the next time
-            elif constant and sense != EqSense.FREE:
-                exact = self.original_rows(esym.name, {}, match, {row.indices for row, _ in constant})
-                constant = [(row, precise_value(exact[row.indices], ())) for row, _ in constant]
-            for row, value in constant:
-                gap = sense_violation(sense, value)
-                if gap > STRICT_TOLERANCE:
-                    raise EvaluationError(
-                        f"Equation {row.full_name} has only fixed variables and is infeasible by {gap:g}"
-                        if gap < INF else f"Equation {row.full_name} has only fixed variables, but these are too large "
-                        "to tell whether it holds")
+            if constant and sense != EqSense.FREE:
+                for key, node in self.original_rows(esym.name, {}, match, set(constant)).items():
+                    gap = sense_violation(sense, precise_value(node, ()))
+                    if gap > STRICT_TOLERANCE:
+                        what = f"Equation {constant[key].full_name} has only fixed variables"
+                        raise EvaluationError(
+                            f"{what} and is infeasible by {gap:g}" if gap < INF
+                            else f"{what}, but they are too large to tell whether it holds")
         except EvaluationError as exc:
             raise EvaluationError(exc.message, exc.line or edef.line) from exc
 
