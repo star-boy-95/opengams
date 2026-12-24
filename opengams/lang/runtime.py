@@ -670,6 +670,7 @@ class GAMSRuntime:
                 if val not in FIXED_OPTIONS[key]:
                     raise EvaluationError(
                         f"Option {key} = {val} is not supported, only {FIXED_OPTIONS[key][0]}", stmt.line)
+                val = FIXED_OPTIONS[key][-1]
             elif key in ("clear", "kill"):
                 if kind != "assign" or not isinstance(val, str):
                     raise EvaluationError(

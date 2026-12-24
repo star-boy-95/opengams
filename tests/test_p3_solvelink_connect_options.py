@@ -21,7 +21,7 @@ from opengams.gdx.binary import GdxFile
 from opengams.gdx.connect import parse_yaml
 from opengams.gdx.model import EPS, is_eps, is_na
 from opengams.lang.preprocessor import scratch_dir
-from opengams.lang.runtime import GAMSRuntime
+from opengams.lang.runtime import MODEL_NUMBERS, MODEL_RESULT_ATTRS, GAMSRuntime
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 from opengams.studio.server import handle_export_request, handle_run_request
 
@@ -349,6 +349,11 @@ option lp = highs, mip = cplex, rmip = default, nlp = conopt, dnlp = ipopt, qcp 
                         "d = m.threads; m.threads = 2; e = m.threads; m.threads = na; f = m.threads; g = m.solPrint; i = m.integer2;\n"
                         "m.resLim = 9; j = m.resLim; m.solPrint = %solPrint.silent%; k = m.solPrint; l = %solveOpt.merge% + %solPrint.quiet%;")
         self.assertEqual(self.scalars(ctx, *"abqdefgijkl"), [2.0, 1.0, 0.25, 3.0, 2.0, 3.0, 2.0, 8.0, 9.0, 2.0, 3.0])
+
+    def test_every_attribute_can_be_read(self):
+        words = "option solveOpt = merge, solPrint = off, sysOut = on, intVarUp = 0;\n"
+        read = "".join(f"r = m.{name};\n" for name in (*MODEL_NUMBERS, *MODEL_RESULT_ATTRS, "solveOpt"))
+        self.gams(f"Scalars cap / 1 /, r; {LP}{words}{read}Solve m using lp max z;\n{read}")
 
     KNAPSACK = """
 Set i / i1*i12 /; Binary Variable x(i); Variable z; Equations o, c; Parameter v(i), w(i);
