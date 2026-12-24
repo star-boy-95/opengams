@@ -1093,12 +1093,82 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                 {"variables": {"x": {"domain": [], "type": "bogus", "records": [{"key": [], "level": 1}]}}},
                 {"variables": {"x": {"domain": [], "type": "free", "records": [{"key": ["i1"], "level": 1}]}}},
                 {"parameters": {"p": {"domain": [], "is_scalar": True, "values": [{"key": [], "value": "NaN"}]}}},
+                {
+                    "sets": {"s": {"domain": [], "elements": [["a"]]}},
+                    "parameters": {"p_new": {"domain": ["s"], "values": [{"key": ["b"], "value": 1.0}]}},
+                    "variables": {"x": {"domain": [], "type": "free", "records": [{"key": [], "level": 1.0}]}},
+                },
             ):
                 p_b = Path(tmp) / "bad_v012.ogdx.json"
                 p_b.write_text(json.dumps(bad_payload), encoding="utf-8")
                 with self.assertRaises(OpenGAMSError):
                     load_ogdx(ctx_fx2, p_b)
             self.assertEqual(ctx_fx2.vars["x"].effective_bounds(()), (7.0, 7.0))
+
+            # Opus Note 2: staged set updates are respected through set aliases
+            ctx_al = run_gams("Set i / a /; Alias(i, j); Parameter q(j);")
+            p_al = Path(tmp) / "alias_update.ogdx.json"
+            p_al.write_text(
+                json.dumps(
+                    {
+                        "sets": {"i": {"domain": [], "elements": [["a"], ["b"]]}},
+                        "parameters": {"q": {"domain": ["j"], "values": [{"key": ["b"], "value": 5.0}]}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            load_ogdx(ctx_al, p_al)
+            self.assertEqual(ctx_al.params["q"].get(("b",)), 5.0)
+
+        # Final round regressions (49e33f8):
+        # Opus Blocker: strict retry interior tolerance preserves OPTIMAL 1000 on near-parallel free vars
+        c_opus_free = run_gams(
+            "Variables z, x, w; Equations o, c, e; "
+            "o.. z =e= x - w; c.. x =l= 1e12; e.. w =e= 0.999999999*x; "
+            "Model m /all/; Solve m using lp maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_opus_free.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_opus_free.solves[0].result.objective_value, 1000.0, places=3)
+
+        # Astra #1: math.fsum objective extraction handles 1e16*x + y - 1e16 = 1 without cancellation
+        c_fsum_lp = run_gams(
+            "Positive Variables x, y; x.up = 1; y.up = 1; Variable z; Equation f; "
+            "f.. z =e= 1e16*x + y - 1e16; Model m /all/; Solve m using LP maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_fsum_lp.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_fsum_lp.solves[0].result.objective_value, 1.0, places=6)
+
+        c_fsum_mip = run_gams(
+            "Option optca=0, optcr=0; Binary Variables x, y; Variable z; Equation f; "
+            "f.. z =e= 1e16*x + y - 1e16; Model m /all/; Solve m using MIP maximizing z;",
+            solver="bnb",
+        )
+        self.assertEqual(c_fsum_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_fsum_mip.solves[0].result.objective_value, 1.0, places=6)
+
+        # Astra #2: constrained NLP flat-tail with equation cap x =l= 1e12 starting at x.l = 1e10
+        for c_src, c_target in (
+            (
+                "Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+                "f.. z =e= 1e14 + log(x); c.. x =l= 1e12; "
+                "Model m /all/; Solve m using NLP maximizing z;",
+                1e14 + math.log(1e12),
+            ),
+            (
+                "Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+                "f.. z =e= 1e16*(power(x, 1e-16) - 1); c.. x =l= 1e12; "
+                "Model m /all/; Solve m using NLP maximizing z;",
+                math.log(1e12),
+            ),
+        ):
+            c_cnlp = run_gams(c_src)
+            r_cnlp = c_cnlp.solves[0].result
+            if r_cnlp.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
+            else:
+                self.assertEqual(r_cnlp.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 
 
 if __name__ == "__main__":

@@ -822,6 +822,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         # Final KKT stationarity residual on UNSCALED original Lagrangian gradient projected onto [lo, up].
         # Scale tolerance by objective gradient norm (NEVER by abs(obj_val), which masks large-offset non-optima!).
+        final_obj_grad = [0.0] * n
         try:
             _, final_obj_grad = eval_objective_raw(x)
             obj_grad_norm = max((abs(g) for g in final_obj_grad), default=0.0)
@@ -893,8 +894,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                 val_small_ok = math.isfinite(po_small) and po_small < cur_min_obj - local_tol
                                 # Offset-invariant gradient check for huge-offset flat tails (e.g. 1e14 + log(x),
                                 # 1e16*(power(x, 1e-16) - 1)) where float64 ULP masks small log/power gains.
+                                # Safe for constrained and unconstrained models because sv1/sv2 and bv1/bv2
+                                # verify primal feasibility along the step and raw objective gradient signs match.
+                                g_cur_j = final_obj_grad[j]
                                 grad_small_ok = (
-                                    is_unconstrained
+                                    math.isfinite(g_cur_j)
+                                    and (g_cur_j * d_sign) < 0.0
                                     and math.isfinite(g_small_vec[j])
                                     and (g_small_vec[j] * d_sign) < 0.0
                                 )
@@ -913,7 +918,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                             grad_small_ok
                                             and math.isfinite(g_big_vec[j])
                                             and (g_big_vec[j] * d_sign) < 0.0
-                                            and abs(0.5 * (grad_l + g_big_vec[j]) * (0.5 * max_step)) > 1e-5
+                                            and abs(0.5 * (g_cur_j + g_big_vec[j]) * (0.5 * max_step)) > 1e-5
                                         )
                                         if val_big_ok or grad_big_ok:
                                             has_feasible_large_descent = True

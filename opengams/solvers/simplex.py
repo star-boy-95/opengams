@@ -314,9 +314,11 @@ class SimplexLPSolver(SolverBackend):
             primal = list(var_shift)
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs - sum(
-                    a * primal[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
-                )
+                rem_terms = [obj_eq.rhs]
+                for c, a in obj_eq.linear_coeffs.items():
+                    if c != obj_col:
+                        rem_terms.append(-a * primal[c])
+                rem = math.fsum(rem_terms)
                 val_obj = rem / obj_eq_coef
                 primal[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
@@ -532,9 +534,11 @@ class SimplexLPSolver(SolverBackend):
 
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs - sum(
-                    a * prim[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
-                )
+                rem_terms = [obj_eq.rhs]
+                for c, a in obj_eq.linear_coeffs.items():
+                    if c != obj_col:
+                        rem_terms.append(-a * prim[c])
+                rem = math.fsum(rem_terms)
                 val_obj = rem / obj_eq_coef
                 prim[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
@@ -565,7 +569,13 @@ class SimplexLPSolver(SolverBackend):
         if status2 == "optimal" and total_iters < iter_limit:
             primal_chk, duals_chk, rc_chk = _extract_solution()
             dual_ok, _ = _check_dual_feasibility(
-                problem, primal_chk, duals_chk, rc_chk, sense_sign, obj_eq_idx
+                problem,
+                primal_chk,
+                duals_chk,
+                rc_chk,
+                sense_sign,
+                obj_eq_idx,
+                strict_interior=True,
             )
             if not dual_ok and any(T2[m_p2][j] < -1e-16 for j in range(n_cols)):
                 rem_iters2 = max(0, iter_limit - total_iters)
@@ -665,6 +675,7 @@ def _check_dual_feasibility(
     reduced_costs: list[float],
     sense_sign: float,
     obj_eq_idx: Optional[int],
+    strict_interior: bool = False,
 ) -> tuple[bool, str]:
     """Verify both variable reduced costs AND equation dual signs / complementary slackness."""
     obj_col = problem.objective_col
@@ -727,7 +738,11 @@ def _check_dual_feasibility(
             if not math.isfinite(lo) and rc_min > tight_tol:
                 return False, f"Improving reduced cost on unbounded-below {v.full_name}: {rc_min:.3e}"
         elif not at_lo and not at_up:
-            interior_tol = max(1e-11, 1e-8 * col_dual_scale)
+            interior_tol = (
+                tight_tol
+                if strict_interior
+                else max(1e-11, 1e-8 * col_dual_scale)
+            )
             if abs(rc_min) > interior_tol:
                 return False, f"Nonzero reduced cost on interior {v.full_name}: {rc_min:.3e}"
     return True, ""
