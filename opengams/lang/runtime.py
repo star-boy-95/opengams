@@ -381,30 +381,8 @@ class GAMSRuntime:
         """
         if isinstance(stmt, DECLARATIONS):
             self.ev.epoch += 1
-        if isinstance(stmt, ast.SetDecl):
             with self._all_or_nothing(stmt):
-                self._exec_set_decl(stmt)
-        elif isinstance(stmt, ast.AliasDecl):
-            self._exec_alias_decl(stmt)
-        elif isinstance(stmt, ast.ScalarDecl):
-            with self._all_or_nothing(stmt):
-                self._exec_scalar_decl(stmt)
-        elif isinstance(stmt, ast.ParamDecl):
-            with self._all_or_nothing(stmt):
-                self._exec_param_decl(stmt)
-        elif isinstance(stmt, ast.TableDecl):
-            with self._all_or_nothing(stmt):
-                self._exec_table_decl(stmt)
-        elif isinstance(stmt, ast.VarDecl):
-            with self._all_or_nothing(stmt):
-                self._exec_var_decl(stmt)
-        elif isinstance(stmt, ast.EqDecl):
-            with self._all_or_nothing(stmt):
-                self._exec_eq_decl(stmt)
-        elif isinstance(stmt, ast.EqDef):
-            self._exec_eq_def(stmt)
-        elif isinstance(stmt, ast.ModelDecl):
-            self._exec_model_decl(stmt)
+                self._exec_declaration(stmt)
         elif isinstance(stmt, ast.OptionStmt):
             self._exec_option(stmt)
         elif isinstance(stmt, ast.AssignStmt):
@@ -448,11 +426,6 @@ class GAMSRuntime:
             if not self.check_only and (stmt.cond is None or self._eval_cond(stmt.cond, env)):
                 with self._errors(stmt.line):
                     self.put.execute(stmt, env)
-        elif isinstance(stmt, ast.FileDecl):
-            for file in stmt.items:
-                self.put.declare(file)
-        elif isinstance(stmt, ast.AcronymDecl):
-            self.ctx.acronyms += [name for name in stmt.names if name not in self.ctx.acronyms]
         elif isinstance(stmt, ast.RepeatStmt):
             self._exec_repeat(stmt, env)
         elif isinstance(stmt, (ast.BreakStmt, ast.ContinueStmt)):
@@ -460,6 +433,32 @@ class GAMSRuntime:
                 raise LoopControl(isinstance(stmt, ast.BreakStmt))
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
+
+    def _exec_declaration(self, stmt: ast.Statement) -> None:
+        if isinstance(stmt, ast.SetDecl):
+            self._exec_set_decl(stmt)
+        elif isinstance(stmt, ast.AliasDecl):
+            for names in stmt.groups:
+                self._exec_alias_decl(names, stmt.line)
+        elif isinstance(stmt, ast.ScalarDecl):
+            self._exec_scalar_decl(stmt)
+        elif isinstance(stmt, ast.ParamDecl):
+            self._exec_param_decl(stmt)
+        elif isinstance(stmt, ast.TableDecl):
+            self._exec_table_decl(stmt)
+        elif isinstance(stmt, ast.VarDecl):
+            self._exec_var_decl(stmt)
+        elif isinstance(stmt, ast.EqDecl):
+            self._exec_eq_decl(stmt)
+        elif isinstance(stmt, ast.EqDef):
+            self._exec_eq_def(stmt)
+        elif isinstance(stmt, ast.ModelDecl):
+            self._exec_model_decl(stmt)
+        elif isinstance(stmt, ast.FileDecl):
+            for file in stmt.items:
+                self.put.declare(file)
+        elif isinstance(stmt, ast.AcronymDecl):
+            self.ctx.acronyms += [name for name in dict.fromkeys(stmt.names) if name not in self.ctx.acronyms]
 
     def _expr_uses_model_attr(self, expr: Optional[ast.Expr]) -> bool:
         if expr is None:
@@ -621,11 +620,13 @@ class GAMSRuntime:
     def _all_or_nothing(self, stmt: Any) -> Iterator[None]:
         """If a declaration fails, undo what it did to its symbols: type, domain, records, all of it."""
         ctx = self.ctx
-        names = [item.name for item in getattr(stmt, "items", (stmt,))]
-        tables: tuple[dict[str, Any], ...] = (ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params)
+        names = [item.name for item in getattr(stmt, "items", None) or (stmt,) if hasattr(item, "name")]
+        tables: tuple[dict[str, Any], ...] = (
+            ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params, ctx.models, self.put.files)
         states = [(table, name, table.get(name), snapshot(table[name]) if name in table else {})
                   for table in tables for name in names]
         loads, overrides = dict(self._loads), set(ctx.applied_overrides)
+        aliases, acronyms = dict(ctx.aliases), list(ctx.acronyms)
         try:
             yield
         except Exception:
@@ -636,6 +637,7 @@ class GAMSRuntime:
                     restore(symbol, state)
                     table[name] = symbol
             self._loads, ctx.applied_overrides = loads, overrides
+            ctx.aliases, ctx.acronyms = aliases, acronyms
             self.ev.epoch += 1
             raise
 
@@ -736,36 +738,28 @@ class GAMSRuntime:
                     line,
                 )
 
-    def _exec_alias_decl(self, stmt: ast.AliasDecl) -> None:
-        if len(stmt.names) < 2:
-            raise EvaluationError("Alias requires at least 2 set names", stmt.line)
-        if "*" in stmt.names:  # aliases of the universe
-            for nm in stmt.names:
-                if nm != "*":
-                    if self.ctx.resolve_set(nm) is not None:
-                        raise EvaluationError(f"Alias({nm}, *): {nm!r} is already a set", stmt.line)
-                    self.ctx.aliases[nm] = "*"
-            return
-        roots: list[str] = []
-        for nm in stmt.names:
-            resolved = self.ctx.resolve_set_name(nm)
-            if resolved in self.ctx.sets:
-                roots.append(resolved)
-        unique_roots = list(dict.fromkeys(roots))
-        if not unique_roots:
-            raise EvaluationError(
-                f"Unknown set in Alias({', '.join(stmt.names)})",
-                stmt.line,
-            )
-        if len(unique_roots) > 1:
-            raise EvaluationError(
-                f"Alias({', '.join(stmt.names)}) references multiple distinct sets",
-                stmt.line,
-            )
-        root = unique_roots[0]
-        for nm in stmt.names:
-            if nm != root and self.ctx.resolve_set_name(nm) != root:
-                self.ctx.aliases[nm] = root
+    def _exec_alias_decl(self, names: list[str], line: int) -> None:
+        what = f"Alias({', '.join(names)})"
+        if len(names) < 2:
+            raise EvaluationError("Alias requires at least 2 set names", line)
+        ctx = self.ctx
+        known = {name: root for name in names if (root := ctx.resolve_set_name(name)) == "*" or root in ctx.sets}
+        roots = list(dict.fromkeys(known.values()))
+        if not roots:
+            raise EvaluationError(f"Unknown set in {what}", line)
+        if "*" in names and len(roots) > 1:
+            name = next(name for name, root in known.items() if root != "*")
+            raise EvaluationError(f"{what}: {name!r} is already a set", line)
+        if len(roots) > 1:
+            raise EvaluationError(f"{what} references multiple distinct sets", line)
+        others = {"parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs, "model": ctx.models,
+                  "acronym": ctx.acronyms, "file": self.put.files}
+        new = [name for name in names if name not in known]
+        for name in new:
+            for kind, table in others.items():
+                if name in table:
+                    raise EvaluationError(f"{what}: {name!r} is already declared as {kind}", line)
+        ctx.aliases.update(dict.fromkeys(new, roots[0]))
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
@@ -1144,7 +1138,8 @@ class GAMSRuntime:
                 part.set is not found or part.offset != n for n, part in enumerate(here)
             ):
                 open_ended = True
-        if open_ended and stmt.cond is None:  # a condition may leave the others out, which the solve tests
+        # A condition may leave out the tuples that do not fit. Only the solve can tell, unless it is always true.
+        if open_ended and (stmt.cond is None or self.ev.settled(stmt.cond)):
             scope = Scope(Unit(), {}, {}, in_equation=True)
             walk = self.ev.domain(stmt.indices, [], scope, line, strict=False).walk()
             build = self.ev.check(stmt.name, domain, self.ev.key(stmt.indices, scope, filters=True), line)

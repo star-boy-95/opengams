@@ -94,7 +94,6 @@ class GAMSParser:
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
         self.files: set[str] = set()
-        self._more_aliases = False  # inside "alias (a,b), (c,d);"
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
@@ -205,8 +204,6 @@ class GAMSParser:
             self.advance()
             self.consume_optional_semicolon()
             return ast.EmbeddedCodeStmt(line=tok.line, block=self.pre.code_blocks[tok.line])
-        if self._more_aliases and tok.value == "(":
-            return self.parse_alias_decl()
         if tok.kind != "IDENT":
             raise ParseError(f"Unexpected token {tok.value!r} at start of statement", tok.line, tok.col)
 
@@ -438,25 +435,24 @@ class GAMSParser:
         return tok
 
     def parse_alias_decl(self) -> ast.AliasDecl:
-        first = self.peek()
-        if not self._more_aliases:
-            self.advance()
-        self.expect("PUNCT", "(")
-        names: list[str] = []
-        while True:
-            if self.match("OP", "*"):
-                names.append("*")
-            else:
-                names.append(self._expect_name().value.lower())
-            if not self.match("PUNCT", ","):
-                break
-        self.expect("PUNCT", ")")
-        # Each further group of the statement, with or without ",", is a declaration of its own
-        self.match("PUNCT", ",")
-        self._more_aliases = self.peek_non_nl().value == "("
-        if not self._more_aliases:
-            self.consume_optional_semicolon()
-        return ast.AliasDecl(line=first.line, names=names)
+        first = self.advance()
+        groups: list[list[str]] = []
+        while not groups or self.peek_non_nl().value == "(":
+            self.skip_newlines()
+            self.expect("PUNCT", "(")
+            names: list[str] = []
+            while True:
+                if self.match("OP", "*"):
+                    names.append("*")
+                else:
+                    names.append(self._expect_name().value.lower())
+                if not self.match("PUNCT", ","):
+                    break
+            self.expect("PUNCT", ")")
+            groups.append(names)
+            self.match("PUNCT", ",")  # optional between groups
+        self.consume_optional_semicolon()
+        return ast.AliasDecl(line=first.line, groups=groups)
 
     def parse_acronym_decl(self) -> ast.AcronymDecl:
         kw = self.advance()

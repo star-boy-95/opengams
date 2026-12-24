@@ -243,6 +243,30 @@ class HeadSetTests(Case):
         ctx = self.run_lines(self.SETS, "Parameter q(m,m), r(i,m);", "q(m,mm) = 1; r(i,m) = 1;")
         self.assertEqual((len(ctx.params["q"].values), len(ctx.params["r"].values)), (1, 2))
 
+    def test_condition_that_is_always_true(self):
+        """Such a condition leaves nothing out, so the tuples are tested as without it."""
+        lines = (self.SETS, "Scalar one / 1 /;", "Equation e(i,m,i);", "e('u',m,'v').. y =g= 1;")
+        for cond in ("1", "(1 and 2)", "(not 0)", "(2 > 1)", "(1 or one)", "(one or 1)", "(one imp 1)", "(0 imp one)", "1$1", "(1$1)", "yes",
+                     "eps", "inf", "(1 xor 0)", "(0 eqv 0)", "(max(1,2) = 2)", "sameas('a','a')", "rel_gt(2,1)", "bool_not(0)"):
+            for head in ((f"$onMultiR\ne(m,mm)${cond}.. y =l= 3;"), f"Equation f(i,m,i); f(m,mm)${cond}.. y =l= 3;"):
+                with self.subTest(head=head):
+                    with self.assertRaisesRegex(OpenGAMSError, "'v.u' is not a member of set 'm'"):
+                        self.run_lines(*lines, head)
+                    self.assertEqual(self.equation.definition.sense, "=g=")
+                    if "f" in self.runtime.ctx.eqs:
+                        self.assertIsNone(self.runtime.ctx.eqs["f"].definition)
+        self.assertAlmostEqual(self.run_lines(*lines, SOLVE).vars["y"].level[()], 1.0)
+
+    def test_condition_that_may_be_false(self):
+        """It may leave out what does not fit, and symbols may change until the solve."""
+        lines = (self.SETS, "Scalar one / 1 /; Set never(i,i);", "Equation e(i,m,i);", "e('u',m,'v').. y =g= 9;", "$onMultiR")
+        for cond in ("0", "no", "(one and 0)", "(not 1)", "one", "(1 and one)", "never(m)", "(1 and never(mm))", "(card(never) > 0)", "sum(never, 1)"):
+            with self.subTest(cond=cond):
+                ctx = self.run_lines(*lines, f"e(m,mm)${cond}.. y =g= 3;", "one = 0;", SOLVE)
+                self.assertNotIn("e", {row.symbol for row in ctx.solves[0].problem.equations})
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+            self.run_lines(*lines, "e(m,mm)$one.. y =g= 3;", SOLVE)
+
     def test_accepted(self):
         """What passes the check at the definition also passes the one at the solve."""
         for domain, head, rows in (
@@ -305,6 +329,53 @@ class FailedDeclarationTests(Case):
         self.rejects("Domain violation|follows an assignment", "Parameter q; q('u') = 1;", "Parameter r / 5 /, q(i) / v 2, outside 3 /;")
         self.rejects("Domain violation", "Parameter q(i,i) / u.u 1 /;", "Table q(i,i)\n   u  outside\nu  2  3\n;")
         self.rejects("changes its dimension", "Scalar r / 1 /; Parameter q(i) / u 1 /;", "Scalars r / 2 /, q / 3 /;")
+
+    def test_aliases(self):
+        before = "Alias (*,all); Parameter p; Variable w; Model mod / all /; Acronym red; File out;"
+        for statement, message in (
+            ("Alias (*,a,i);", "'i' is already a set"), ("Alias (a,*,b,ii);", "'ii' is already a set"), ("Alias (a,b);", "Unknown set"),
+            ("Alias (i,a,j);", "multiple distinct sets"), ("Alias (a,i,all);", "multiple distinct sets"), ("Alias (i,a), (*,b,i);", "'i' is already a set"),
+            ("Alias (i,a) (a,b) (b,j);", "multiple distinct sets"), ("Alias (i,a), (j);", "at least 2"),
+            ("Alias (i,a,p);", "'p' is already declared as parameter"), ("Alias (*,a,w);", "already declared as variable"),
+            ("Alias (i,a,obj);", "already declared as equation"), ("Alias (i,a,mod);", "already declared as model"),
+            ("Alias (i,a,red);", "already declared as acronym"), ("Alias (i,a,out);", "already declared as file"),
+        ):
+            with self.subTest(statement=statement):
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    self.run_lines(before, statement)
+                self.assertEqual(self.runtime.ctx.aliases, {"ii": "i", "all": "*"})
+        ctx = self.run_lines("Alias (i,a,a,i), (*,all), (all,every)\n(a,b); Alias (b,i); Alias (*,all,*);")
+        self.assertEqual(ctx.aliases, {"ii": "i", "a": "i", "all": "*", "every": "*", "b": "i"})
+
+    def test_every_declaration_is_undone(self):
+        """Whatever a handler did before it failed; models, files and acronyms have no error of their own today."""
+        before = "Model mod / obj /; mod.optfile = 3; File out / 'a.txt' /; Acronym red; Alias (i,a);"
+        for statement in ("Models mod / all /, late / obj /;", "Files late, out / 'b.txt' /;", "Acronyms blue, red;", "Alias (i,b), (a,c);",
+                          "Set s / u /;", "Scalar s / 1 /;", "Equation s;", "s.. y =e= 1;"):
+            with self.subTest(statement=statement):
+                self.run_lines(before)
+                runtime, ctx = self.runtime, self.runtime.ctx
+
+                def state():
+                    return ([{name: dict(vars(symbol)) for name, symbol in table.items()} for table in (ctx.models, runtime.put.files)],
+                            dict(ctx.aliases), list(ctx.acronyms), list(ctx.sets), list(ctx.params), list(ctx.eqs))
+
+                expected, run = state(), runtime._exec_declaration
+
+                def fail_late(stmt):
+                    run(stmt)
+                    self.assertNotEqual(state(), expected)
+                    raise OpenGAMSError("late")
+
+                with unittest.mock.patch.object(runtime, "_exec_declaration", fail_late), self.assertRaisesRegex(OpenGAMSError, "late"):
+                    runtime._exec_stmt(parse_gams(statement).statements[0], {})
+                self.assertEqual(state(), expected)
+
+    def test_repeated_acronym_is_numbered_once(self):
+        ctx = self.run_lines("Acronyms red, red, blue; Parameter q, ok; q = blue; ok = (q = blue); execute_unload 'q.gdx', q;")
+        self.assertEqual((ctx.acronyms, ctx.params["ok"].get(())), (["red", "blue"], 1.0))
+        ctx = self.run_lines("Acronym blue; Parameter q, ok; execute_load 'q.gdx', q; ok = (q = blue);")
+        self.assertEqual(ctx.params["ok"].get(()), 1.0)
 
     def test_program_can_go_on(self):
         """Lookups by index see the restored records."""

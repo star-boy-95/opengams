@@ -51,6 +51,7 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
 
 - Redeclaring an equation (`Equation e(i);` after `e(i)..`) keeps its definition, attributes and type. It dropped the definition, so later solves left the equation out without an error. A redeclaration with another dimension or other domain sets is an error and changes nothing, and so is a definition whose labels or sets do not fit the domain, position by position in multi-dimensional sets ([#30](https://github.com/star-boy-95/opengams/issues/30)).
 - A declaration that fails changes none of its symbols. `Positive Variable x / m 9, u.l 3 /;` for a scalar `x` was an error, but left the new type and marginal behind.
+- `Alias` refuses a name that is already another kind of symbol or an alias of another set; it hid the symbol or changed the alias silently. An acronym repeated in one statement no longer shifts the numbers of those after it.
 - An index list such as `p(m,mm)` over the domain `(i,m,i)` is tested. The halves of two tuples of `m` passed as one.
 - A variable or equation declared without domain cannot be used both with and without index. After `e.m = 7; e.l('u') = 2;` it held records of both kinds, and `execute_unload` failed.
 - Comparisons between two equal infinities, and `$` conditions on `NA`, gave the wrong result.

@@ -151,7 +151,7 @@ class SetDecl(Statement):
 
 @dataclass
 class AliasDecl(Statement):
-    names: list[str] = field(default_factory=list)
+    groups: list[list[str]] = field(default_factory=list)  # alias (a,b), (c,d);
 
 
 @dataclass

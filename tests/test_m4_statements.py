@@ -152,7 +152,7 @@ class StatementTests(unittest.TestCase):
         self.assertEqual(stmts[1].names, ["red", "green", "blue"])
         self.assertEqual([(f.name, f.description, f.path) for f in stmts[2].items],
                          [("f", "report", "out/a.txt"), ("g", "", "b.txt"), ("h", "", "")])
-        self.assertEqual([s.names for s in stmts[4:]], [["uel", "*"], ["i", "ii"], ["j", "jj"], ["k", "kk"]])
+        self.assertEqual([s.groups for s in stmts[4:]], [[["uel", "*"]], [["i", "ii"], ["j", "jj"], ["k", "kk"]]])
         for source in ("File f / dir/a.txt /;", "File f / '' /;", "singleton parameter p;"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 statements(source)

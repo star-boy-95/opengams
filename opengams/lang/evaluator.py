@@ -812,6 +812,38 @@ class Evaluator:
 
         return stored
 
+    def settled(self, expr: ast.Expr) -> Optional[bool]:
+        """Truth of a condition that is the same whatever symbols and indices hold; None if they matter."""
+        if isinstance(expr, ast.BinaryOp) and expr.op in LOGICAL_OPS:
+            first, spine = unwind_left(expr, LOGICAL_OPS)
+            acc = self.settled(first)
+            for node in spine:
+                b = self.settled(node.right)
+                if node.op == "and" and False in (acc, b):
+                    acc = False
+                elif node.op == "or" and True in (acc, b) or node.op == "imp" and (acc is False or b is True):
+                    acc = True
+                elif acc is None or b is None:
+                    acc = None
+                else:
+                    acc = {"and": True, "or": False, "imp": False, "xor": acc != b, "eqv": acc == b}[node.op]
+            return acc
+        if isinstance(expr, ast.UnaryOp) and expr.op == "not":
+            value = self.settled(expr.operand)
+            return None if value is None else not value
+        if isinstance(expr, ast.DollarCond):
+            return self.settled(ast.BinaryOp(expr.line, "and", expr.cond, expr.expr))
+        for node in ast.walk(expr):
+            if isinstance(node, (ast.SymbolRef, ast.AggregateExpr)) or isinstance(node, ast.FuncCall) and not (
+                node.name in FUNCTIONS or node.name in ("sameas", "diag", "ifthen", "mapval")
+                or node.name.startswith(("rel_", "bool_"))
+            ):
+                return None
+        try:
+            return self.condition(expr, {})
+        except EvaluationError:  # an undefined operation, which the solve reports
+            return None
+
     def _logical(self, expr: ast.BinaryOp, sc: Scope) -> Test:
         """Both sides are evaluated, as in GAMS, unless the right one cannot fail."""
         first, spine = unwind_left(expr, LOGICAL_OPS)
