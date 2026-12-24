@@ -417,8 +417,10 @@ class GAMSParser:
             desc = self._read_description_until_delim(stop_on_slash=True)
             val: Optional[float] = None
             is_eps = False
+            has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 raw = self._extract_slash_block().strip()
+                has_data = True
                 if raw:
                     is_eps = raw.lower() == "eps"
                     val = _parse_gams_number(raw, name_tok.line)
@@ -429,6 +431,7 @@ class GAMSParser:
                     description=desc,
                     value=val,
                     is_eps=is_eps,
+                    has_data=has_data,
                 )
             )
             if self.peek().kind == "PUNCT" and self.peek().value == ",":

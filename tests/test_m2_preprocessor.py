@@ -1498,13 +1498,40 @@ class CompileTimeMatchesRuntime(TreeCase):
     def test_every_redeclaration_sequence_agrees(self):
         for expression, declarations in (
             ("card(i)", ("Set i /a,b/;", "Set i /b,c,d/;", "Set i;", "Set i / /;")),
-            ("a", ("Scalar a /1/;", "Scalar a /2/;", "Scalar a;")),
+            ("a", ("Scalar a /1/;", "Scalar a /2/;", "Scalar a;", "Scalar a / /;")),
+            ("a", ("Parameter a /1/;", "Parameter a /2/;", "Parameter a;", "Parameter a / /;")),
         ):
             steps = [switch + declaration + "\n" for switch in self.SWITCHES for declaration in declarations]
             for first, second in itertools.product(steps, repeat=2):
                 body = declarations[0] + "\n" + first + second
                 compiled, actual = self.values(body, expression)
                 self.assertEqual(compiled, actual, body)
+
+    def test_empty_data(self):
+        for kind in ("Scalar", "Parameter"):
+            for switches, expected in (
+                ("$onmultir\n", 0.0),
+                ("$onmultir\n$offmulti\n", 0.0),
+                ("$onempty\n$onmultir\n", 0.0),
+                ("$onmulti\n", 1.0),
+            ):
+                body = f"{kind} a /1/;\n{switches}{kind} a / /;"
+                with self.subTest(body=body):
+                    self.assertEqual(self.values(body, "a"), (expected, expected))
+        for switches, expected in (("$onmultir\n", 0), ("$onempty\n$onmultir\n", 0), ("$onmulti\n", 2)):
+            body = f"Set i /a,b/;\n{switches}Set i / /;"
+            with self.subTest(body=body):
+                self.assertEqual(self.values(body, "card(i)"), (expected, expected))
+
+    def test_empty_indexed_parameter_is_not_a_scalar(self):
+        with self.assertRaisesRegex(LexError, "value of p"):
+            pp("Set i /a/;\nParameter p(i) / /;\n$eval n p\n")
+
+    def test_empty_data_clears_indexed_parameter(self):
+        for switch, expected in (("$onmulti", {("a",): 1.0}), ("$onmultir", {})):
+            with self.subTest(switch=switch):
+                ctx = run_gams(f"Set i /a/;\nParameter p(i) /a 1/;\n{switch}\nParameter p(i) / /;\n")
+                self.assertEqual(nonzero(ctx.params["p"]), expected)
 
     def test_switch_inside_include_is_undone(self):
         for option, expected in (("", 2), ("$onglobal\n", 1)):
@@ -1525,6 +1552,65 @@ class CompileTimeMatchesRuntime(TreeCase):
     def test_domain_supplied_by_a_later_declaration(self):
         ctx = run_gams("Set i /a/;\nParameter p;\nParameter p(i);\np(i) = 3;\n")
         self.assertEqual(ctx.params["p"].values, {("a",): 3.0})
+
+
+class DataBeforeAssignments(TreeCase):
+    """GAMS applies all data statements first; an order that would matter here must be refused."""
+
+    SYMBOLS = {
+        "scalar": ("Scalar a /1/;", "Scalar a;", "Scalar a /2/;", "a = {};"),
+        "parameter": ("Parameter a /1/;", "Parameter a;", "Parameter a /2/;", "a = {};"),
+        "indexed": ("Set i /x/;\nParameter a(i) /x 1/;", "Parameter a(i);", "Parameter a(i) /x 2/;", "a('x') = {};"),
+        "table": ("Set i /x/;\nTable a(i,i)\n   x\nx  1\n;", "Parameter a(i,i);", "Table a(i,i)\n   x\nx  2\n;",
+                  "a('x','x') = {};"),
+    }
+
+    def assert_refused(self, src):
+        with self.assertRaisesRegex(EvaluationError, "follows an assignment") as ctx:
+            run_gams(src)
+        self.assertGreater(ctx.exception.line, 1)
+
+    def test_redeclaration_without_data_does_not_hide_an_assignment(self):
+        for kind, (first, bare, data, assign) in self.SYMBOLS.items():
+            for switch in ("$onmulti", "$onmultir"):
+                for value in (9, 1):  # 1 repeats the initial value
+                    with self.subTest(kind=kind, switch=switch, value=value):
+                        self.assert_refused("\n".join([first, assign.format(value), bare, switch, bare, data]))
+
+    def test_redeclaration_without_data_keeps_values(self):
+        for kind, (first, bare, data, assign) in self.SYMBOLS.items():
+            for switch in ("", "$onmulti", "$onmultir"):
+                with self.subTest(kind=kind, switch=switch):
+                    ctx = run_gams("\n".join([first, assign.format(9), switch, bare]))
+                    self.assertEqual(list(nonzero(ctx.params["a"]).values()), [9.0])
+                    self.assertEqual(list(nonzero(ctx.initial_params["a"]).values()), [1.0])
+
+    def test_data_before_any_assignment_is_accepted(self):
+        for kind, (first, bare, data, assign) in self.SYMBOLS.items():
+            for switch in ("$onmulti", "$onmultir"):
+                with self.subTest(kind=kind, switch=switch):
+                    ctx = run_gams("\n".join([first, bare, switch, data, assign.format(9)]))
+                    self.assertEqual(list(nonzero(ctx.params["a"]).values()), [9.0])
+                    self.assertEqual(list(nonzero(ctx.initial_params["a"]).values()), [2.0])
+
+    def test_other_statements_that_change_a_symbol(self):
+        for change in ("option clear=a;", "option kill=a;", "for(a = 1 to 1, b = 2);", "loop(i, a = 1);"):
+            with self.subTest(change=change):
+                self.assert_refused(f"Set i /x/;\nScalar a /1/, b;\n{change}\n$onmulti\nScalar a /2/;")
+
+    def test_sets(self):
+        for switch in ("$onmulti", "$onmultir"):
+            for change in ("i('b') = yes;", "i('a') = no;", "option clear=i;"):
+                with self.subTest(switch=switch, change=change):
+                    self.assert_refused(f"Set i(*) /a/;\n{change}\n{switch}\nSet i /a,c/;")
+
+    def test_execute_load(self):
+        base = self.tree()
+        run_gams("Scalar A /5/;\nexecute_unload 'd.ogdx.json', A;", base_dir=base)
+        for symbols in (" A", ""):
+            with self.subTest(symbols=symbols), self.assertRaisesRegex(EvaluationError, "follows an assignment"):
+                run_gams(f"Scalar a /1/;\nexecute_load 'd.ogdx.json'{',' if symbols else ''}{symbols};\n"
+                         "$onmulti\nScalar a /2/;", base_dir=base)
 
 
 MANAGE_WB = os.environ.get("OPENGAMS_MANAGE_WB_DIR")

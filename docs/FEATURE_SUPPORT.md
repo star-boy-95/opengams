@@ -36,7 +36,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 - `%sysenv.NAME%` is case-sensitive outside Windows.
 - `$setenv` changes `%sysenv.NAME%` and the environment of `$call` commands, not the calling process.
 - The 255-character limit on compile-time variables is not enforced; a line may grow to 80,000 characters.
-- Data redefined without `$onmulti` is accepted, although GAMS reports an error. Data statements that follow an assignment under `$onmulti` are refused, because GAMS would apply them first.
+- Data redefined without `$onmulti` is accepted, although GAMS reports an error. Under `$onmulti` or `$onmultir`, data for a symbol that a statement has already changed is refused, because GAMS would apply them first.
 - Conditions that depend on a GDX load or embedded code that has not run count as false and are listed in `PreprocessedSource.assumptions`. Such a source can be preprocessed but not run.
 
 ---

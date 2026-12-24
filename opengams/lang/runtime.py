@@ -298,6 +298,7 @@ class ExecutionContext:
     aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical set name
     params: dict[str, ParamSymbol] = field(default_factory=dict)
     initial_params: dict[str, ParamSymbol] = field(default_factory=dict)
+    assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
     applied_overrides: set[str] = field(default_factory=set)
     unknown_param_overrides: list[str] = field(default_factory=list)
     vars: dict[str, VarSymbol] = field(default_factory=dict)
@@ -502,6 +503,7 @@ class GAMSRuntime:
         else:
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
+        self.ctx.assigned.add(vname)
 
         start_val = self._eval_numeric(stmt.start, env)
         end_val = self._eval_numeric(stmt.end, env)
@@ -572,6 +574,7 @@ class GAMSRuntime:
             self.ctx.options[key] = val
 
     def _clear_symbol(self, sym_name: str, op: str, line: int) -> None:
+        self.ctx.assigned.add(self.ctx.resolve_set_name(sym_name))
         if sym_name in self.ctx.params:
             psym = self.ctx.params[sym_name]
             psym.values.clear()
@@ -620,6 +623,7 @@ class GAMSRuntime:
                 if item.description:
                     sym.description = item.description
             if item.has_data:
+                self._check_data_order(item.name, item.line)
                 if self._mode("multi", item.line) == "r":
                     self._check_replaceable(sym, {entry.key for entry in item.elements}, item.line)
                     sym.elements.clear()
@@ -629,6 +633,15 @@ class GAMSRuntime:
                     if sym.domain:
                         self._validate_key(item.name, sym.domain, entry.key, item.line)
                     sym.add(entry.key, entry.description)
+
+    def _check_data_order(self, name: str, line: int) -> None:
+        """Data statements run in source order here, but before all other statements in GAMS."""
+        if name in self.ctx.assigned and self._mode("multi", line):
+            raise EvaluationError(
+                f"Data statement for {name!r} under $onMulti[R] follows an assignment: GAMS would apply "
+                "the data before the assignment, which is not supported",
+                line,
+            )
 
     def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
         """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
@@ -667,14 +680,15 @@ class GAMSRuntime:
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
-            if self._redeclared(item, item.value is not None) is not None and item.value is None:
+            existing = self._redeclared(item, item.has_data)
+            if existing is not None and item.value is None:
                 continue
             sym = ParamSymbol(
                 name=item.name,
                 domain=[],
                 description=item.description,
                 is_scalar=True,
-                has_initial_data=(item.value is not None),
+                has_initial_data=item.has_data,
             )
             val = item.value if item.value is not None else 0.0
             is_eps = item.is_eps
@@ -761,13 +775,8 @@ class GAMSRuntime:
             return None  # "Parameter p; Parameter p(i);" supplies the domain later
         if domain and len(domain) != len(existing.domain):
             raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
-        initial = self.ctx.initial_params.get(item.name)
-        if has_data and existing.values != (initial.values if initial else {}):
-            raise EvaluationError(
-                f"Data statement for {item.name!r} under $onMulti[R] follows an assignment: GAMS would apply "
-                "the data before the assignment, which is not supported",
-                item.line,
-            )
+        if has_data:
+            self._check_data_order(item.name, item.line)
         if multi == "r" and has_data:
             return None
         existing.description = existing.description or item.description
@@ -785,7 +794,10 @@ class GAMSRuntime:
                 is_scalar=(len(item.domain) == 0),
                 has_initial_data=item.has_data,
             )
-            sym = self._redeclared(item, item.has_data) or sym
+            existing = self._redeclared(item, item.has_data)
+            if existing is not None and not item.has_data:
+                continue
+            sym = existing or sym
             if item.has_data:
                 for k, v in item.data.items():
                     self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
@@ -966,6 +978,7 @@ class GAMSRuntime:
             save_ogdx(self.ctx, path, symbols=stmt.symbols or None)
         else:
             load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
+            self.ctx.assigned.update(stmt.symbols or (*self.ctx.sets, *self.ctx.params))
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays
@@ -1022,6 +1035,8 @@ class GAMSRuntime:
             target_kind = "set"
         else:
             raise EvaluationError(f"Cannot assign to undeclared symbol {name!r}", stmt.line)
+
+        self.ctx.assigned.add(name)
 
         # Determine free index variables in target indices
         free_indices: list[tuple[str, str]] = []  # (idx_var_name, set_name)

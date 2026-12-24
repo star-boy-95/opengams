@@ -8,7 +8,7 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
-from typing import Iterable, Optional
+from typing import Iterable, Optional, Union
 
 _TOKEN = re.compile(
     r"""'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
@@ -38,13 +38,15 @@ class SymbolScanner:
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
-        self.replace = False  # $onMultiR is active for the line being fed
+        self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
         # Data statements that make up the current value. Replaced ones move to _old_data,
         # because GAMS keeps their labels as unique elements.
         self.data: dict[str, list[str]] = {}
         self._old_data: list[tuple[str, str]] = []
         self._opaque: set[str] = set()  # current value includes a $load
-        self._name_replaces = False
+        self._name_multi: Union[bool, str] = False
+        self._after_name = False
+        self._indexed: set[str] = set()
         self._alias: dict[str, str] = {}
         self._state = "start"
         self._kind = ""
@@ -101,11 +103,12 @@ class SymbolScanner:
 
     def scalar(self, name: str) -> Optional[float]:
         """Value from the last data statement: merging and replacing agree for a scalar."""
-        segments = [raw for raw in self.data.get(name, ()) if raw.strip()]
-        if self.kinds.get(name) != "par" or name in self._opaque or not segments:
+        segments = self.data.get(name)
+        if self.kinds.get(name) != "par" or name in self._opaque or name in self._indexed or not segments:
             return None
+        values = [raw for raw in segments if raw.strip()]
         try:
-            return float(segments[-1])
+            return float(values[-1]) if values else 0.0
         except ValueError:
             return None
 
@@ -171,13 +174,17 @@ class SymbolScanner:
             self._begin(low)
         elif _IDENT.match(token):
             self._name = low
-            self._name_replaces = self.replace  # the runtime also reads the switch at the name
+            self._name_multi = self.multi  # the runtime also reads the switch at the name
+            self._after_name = True
             self.kinds.setdefault(low, self._kind)
             self._depth = 0
             self._state = "text"
 
     def _in_text(self, token: str, low: str) -> None:
         """After a declared name: optional (domain), optional text, optional / data /."""
+        if self._after_name and token == "(" and self._name:
+            self._indexed.add(self._name)
+        self._after_name = False
         if token == "(":
             self._depth += 1
         elif token == ")":
@@ -212,7 +219,8 @@ class SymbolScanner:
             return
         if self._name:
             self.defined.add(self._name)
-            if self._name_replaces:
+            # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
+            if self._name_multi == "r" or (self._kind == "par" and not self._name_multi):
                 self._old_data += [(self._name, raw) for raw in self.data.pop(self._name, ())]
                 self._opaque.discard(self._name)
             self.data.setdefault(self._name, []).append(self._raw)

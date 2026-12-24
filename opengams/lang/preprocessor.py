@@ -249,7 +249,7 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, bool]] = []  # code and whether $onMultiR was active
+        self._unscanned: list[tuple[str, Any]] = []  # code and state of $onMulti
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -324,12 +324,12 @@ class Preprocessor:
         self.out.append(text)
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
-            self._unscanned.append((text, self.modes.get("multi") == "r"))
+            self._unscanned.append((text, self.modes.get("multi", False)))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, self._scanner.replace in self._unscanned:
+        for text, self._scanner.multi in self._unscanned:
             self._scanner.feed(text)
         self._unscanned.clear()
         return self._scanner

@@ -143,6 +143,7 @@ class ScalarDeclItem(Node):
     description: str = ""
     value: Optional[float] = None
     is_eps: bool = False
+    has_data: bool = False  # true for "/ /", too
 
 
 @dataclass
