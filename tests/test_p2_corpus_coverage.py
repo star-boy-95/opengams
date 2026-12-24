@@ -960,7 +960,8 @@ class CertificationTests(Case):
         shapes = [lambda t: NLUnaryOp(rng.choice(("sqr", "sqrt", "exp", "log", "abs", "sin", "tanh", "sinh", "entropy")), t),
                   lambda t: NLBinOp("*", t, y), lambda t: NLBinOp("/", t, y), lambda t: NLBinOp("/", y, t), lambda t: NLBinOp("+", t, x),
                   lambda t: NLBinOp("**", y, t), lambda t: NLBinOp("**", t, NLConst(rng.choice((-2.0, -0.5, 0.5, 1.5, 3.0)))),
-                  lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("-", t, NLBinOp("*", rounded, x)),
+                  lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("**", NLBinOp("-", t, NLConst(0.7)), NLConst(rng.choice((2.0, 4.0)))),
+                  lambda t: NLBinOp("-", t, NLBinOp("*", rounded, x)),
                   lambda t: NLBinOp("+", t, NLBinOp("*", x, NLUnaryOp("log", NLBinOp("*", rounded, x)))), lambda t: NLBinOp("*", NLConst(rng.choice((1e-3, 7.0, 1e8))), t)]
         cleared = unbounded = 0
         for number in 750 * [lost, rounded]:
@@ -1015,7 +1016,7 @@ class CertificationTests(Case):
         # Far more than rounding can do to them is needed to change what these rows say
         for row in ("x + y/3 + sqr(max(0, x - 5))", "x + 1/3*y + sqr(y)/7", "sqr(x) + sqr(y/3)", "x + sqr(y/3 + 0.1)",
                     "x*(0.3*p**(1/3) + (1 - 0.3)*q**(1/3))**3/(1 + t)", "x*(1 + t) + p*q*(1 + t)", "x + p/q/3",
-                    "x*1.1 + p*log(p*0.7*1.1)/3", "x + sum(i, 0.3**ord(i)*log(p + 1/3))"):
+                    "x*1.1 + p*log(p*0.7*1.1)/3", "x + sqr((p - 0.7)/(0.7 + 1e-6)) + power(q*1.1 - 0.7*1.1, 4)", "x + sum(i, 0.3**ord(i)*log(p + 1/3))"):
             for bound in ("100", "1e6", "inf"):
                 with self.subTest(row, bound=bound):
                     problem = GAMSRuntime(check_only=True).run_source(

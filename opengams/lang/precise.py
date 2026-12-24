@@ -156,12 +156,13 @@ def _times(a: float, b: float) -> float:
     return a * b if a and b else 0.0  # no error stays none, whatever multiplies it
 
 
-def _all_errors(op: str, ranges: Sequence[_Range], found: Sequence[_Errors]) -> _Errors:
-    """The errors of an operation, of which some keep relative errors relative."""
+def _all_errors(op: str, ranges: Sequence[_Range], found: Sequence[_Errors], square: bool = False) -> _Errors:
+    """The errors of an operation, of which some keep relative errors relative. ``square``: a product of equal factors."""
     lost, rounded, shares = (list(errors) for errors in zip(*found))
     share = extra = 0.0
     if any(shares) or any(rounded):
         sizes = [float(max(map(abs, ends))) for ends in ranges]
+        exponent = 2.0 if square else sizes[1] if op == "**" and float(ranges[1][0]) == float(ranges[1][1]) > 0.0 else 0.0
         if op in ("*", "/"):
             share, shares = sum(shares), []
         elif op in _LARGEST_LOG:  # log(u*(1 + share)) = log(u) + share
@@ -170,10 +171,14 @@ def _all_errors(op: str, ranges: Sequence[_Range], found: Sequence[_Errors]) -> 
             share, shares, rounded = rounded[0] + _times(shares[0], sizes[0]), [], [0.0]
         elif op in ("min", "max", "abs", "sqrt"):
             share, shares = max(shares), []
-        elif op == "**" and ranges[0][0] >= 0 and sizes[1] < math.inf:
+        elif op == "**" and sizes[1] < math.inf and (ranges[0][0] >= 0 or exponent and not (shares[1] or rounded[1])):
             # No positive float has a logarithm beyond 745. A rounded exponent is not 0, so that 0 stays 0 as well
             share, shares = sizes[1] * shares[0] + 745.0 * (sizes[1] * shares[1] + rounded[1]), []
             rounded[1] = 0.0
+        if not shares and 1.0 <= exponent < 1e3 and rounded[0] < 1e-3 / exponent:
+            # n*|u|**(n - 1)*error <= n*error*(1 + |u|**n): a small error, and a small relative one
+            extra = 1.1 * exponent * rounded[0]
+            share, rounded = share + extra, [0.0, 0.0]
         rounded = [error + _times(part, size) for error, part, size in zip(rounded, shares, sizes)] if shares else rounded
     return _amplified(op, ranges, lost), _amplified(op, ranges, rounded) + extra, share
 
@@ -371,12 +376,13 @@ class _Rules:
                     span = self.constant(node, {id(c): r for c, r in zip(nodes, (a, *rest))}, {})
             except (_Undecided, ArithmeticError, ValueError):
                 span = _ANY  # but the sign may still be known, such as that of 1/x or x**0.3 for x >= 0
-                if op in ("exp", "cosh") or op == "**" and a[0] >= 0 or op == "/" and a[0] >= 0 and rest[0][0] >= 0:
+                even = op == "**" and rest[0][0] == rest[0][1] and rest[0][0] % 2 == 0
+                if op in ("exp", "cosh") or even or op == "**" and a[0] >= 0 or op == "/" and a[0] >= 0 and rest[0][0] >= 0:
                     span = _ZERO, _ANY[1]
             if op in _LARGEST_LOG:
                 self.logs[term] = children[0]
                 span = max(span[0], -_LARGEST_LOG[op]), min(span[1], _LARGEST_LOG[op])
-            errors = _all_errors(op, (a, *rest), found)
+            errors = _all_errors(op, (a, *rest), found, op == "*" and keys[0] == keys[1])
             if op == "*" and (known := self.times_own_log(keys)) is not None:
                 span, errors = (max(span[0], known[0]), span[1]), known[1]
             self.terms[term] = span, errors
