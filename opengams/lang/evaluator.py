@@ -122,6 +122,7 @@ class KeyPart:
     index: str = ""  # the plain index that fills the position
     set: Optional[SetSymbol] = None
     literal: Optional[str] = None
+    offset: int = 0  # position within the tuple of a multi-dimensional set
 
 
 @dataclass
@@ -289,7 +290,9 @@ class Evaluator:
             raise EvaluationError(
                 f"Uncontrolled set/index {name!r} (quote literal labels like '{name}')", arg.line)
         if arg.lag_expr is None and not arg.lag:
-            plan.parts += [KeyPart(slot, name if len(bind.slots) == 1 else "", bind.set) for slot in bind.slots]
+            plan.parts += [
+                KeyPart(slot, name if len(bind.slots) == 1 else "", bind.set, offset=n) for n, slot in enumerate(bind.slots)
+            ]
             return
         if len(bind.slots) != 1:
             raise EvaluationError(f"Lag/lead not supported on multi-dimensional set {name!r}", arg.line)
@@ -363,8 +366,9 @@ class Evaluator:
             if all(p.literal is not None for p in here):
                 self._member(name, tuple([p.literal or "" for p in here]), symbol, d, line)
             elif not all(p.set is not None and (
-                    p.set is symbol or dim == 1 and self.rt._is_set_compatible_with_domain(p.set.name, symbol.name)
-            ) for p in here):
+                    p.set is symbol and p.offset == n
+                    or dim == 1 and self.rt._is_set_compatible_with_domain(p.set.name, symbol.name)
+            ) for n, p in enumerate(here)):
                 tests.append((at, at + dim, symbol, d))
             at += dim
         if not tests:

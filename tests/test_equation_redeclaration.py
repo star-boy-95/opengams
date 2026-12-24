@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.context import export_symbol
+from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import GAMSRuntime
 
 MODES = ("", "$onMulti", "$onMultiR")
@@ -198,6 +200,123 @@ class HeadLabelTests(Case):
                 self.assertEqual(sum(row.symbol == "e" for row in ctx.solves[0].problem.equations), rows)
 
 
+class HeadSetTests(Case):
+    """Every position of a multi-dimensional set in a head is checked before the definition is stored."""
+
+    SETS = ("Sets ij(i,j) / u.outside /, si(sub,i) / u.v /, nm(m) / u.v /, vv(i,i) / v.v /, mi(m,i) / u.v.u /, mj(m,j) / u.v.outside /,\n"
+            "any(*,*) / u.v /, stray(*,*) / u.zz /, none / u.v /, later(*,*); Alias (m,mm);")
+    GOOD = {"i,i": "e(i,ii)", "m": "e(m)", "i,i,i": "e(i,ii,'u')", "sub,i": "e(sub,i)", "i,j": "e(i,j)", "*,*": "e(i,ii)"}
+
+    def test_replacement_reported_in_the_audit(self):
+        lines = ("Sets a / u /, b / w /, ab(a,b) / u.w /; Alias (a,k);", "Equation e(a,a);", "e(a,k).. y =g= 1;")
+        self.runtime = GAMSRuntime()
+        with self.assertRaisesRegex(OpenGAMSError, "index set 'b' is not compatible with declared domain 'a'"):
+            self.run_lines(*lines, "$onMultiR", "e(ab).. y =l= 3;")
+        self.assertEqual((self.equation.definition.sense, self.equation.domain), ("=g=", ["a", "a"]))
+        self.assertAlmostEqual(self.run_lines(*lines, SOLVE).vars["y"].level[()], 1.0)
+
+    def test_rejected(self):
+        mismatch, violation = "Domain mismatch in equation 'e'", "Domain violation for 'e'"
+        for domain, head, message in (
+            ("i,i", "ij", mismatch), ("i,i", "ij(i,j)", mismatch), ("i,i", "stray", violation), ("sub,i", "m", mismatch),
+            ("m", "ij", mismatch), ("m", "vv", violation), ("m", "stray", violation), ("m", "i,ii", violation), ("m", "i,'v'", violation),
+            ("i,i,i", "mj", mismatch), ("i,i,i", "m,j", mismatch), ("i,i,i", "j,m", mismatch), ("i,i,i", "m,'outside'", violation),
+            ("i,i,i", "i,stray", violation),
+        ):
+            good = self.GOOD[domain]
+            for lines, kept in ((("Equation e(%s);" % domain,), None),
+                                (("Equation e(%s);" % domain, f"{good}.. y =g= 1;", "$onMultiR"), "=g=")):
+                with self.subTest(domain=domain, head=head, replaced=kept):
+                    with self.assertRaisesRegex(OpenGAMSError, message):
+                        self.run_lines(self.SETS, *lines, f"e({head}).. y =l= 3;")
+                    definition = self.equation.definition
+                    self.assertEqual(definition and definition.sense, kept)
+            with self.subTest(domain=domain, head=head, late=True):
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    self.run_lines(self.SETS, "Equation e;", f"e({head}).. y =l= 3;", f"Equation e({domain});")
+                self.assertTrue(self.equation.domain_inferred)
+
+    def test_halves_of_two_tuples_are_not_a_tuple(self):
+        for lines in (("Equation e(i,m,i);", "e(m,mm).. y =g= 1;"), ("Parameter q(i,m,i);", "q(m,mm) = 1;")):
+            with self.subTest(lines=lines), self.assertRaisesRegex(OpenGAMSError, "'v.u' is not a member of set 'm'"):
+                self.run_lines(self.SETS, *lines)
+        ctx = self.run_lines(self.SETS, "Parameter q(m,m), r(i,m);", "q(m,mm) = 1; r(i,m) = 1;")
+        self.assertEqual((len(ctx.params["q"].values), len(ctx.params["r"].values)), (1, 2))
+
+    def test_accepted(self):
+        """What passes the check at the definition also passes the one at the solve."""
+        for domain, head, rows in (
+            ("i,i", "m", 1), ("i,i", "mm", 1), ("i,i", "nm", 1), ("i,i", "si", 1), ("i,i", "any", 1), ("i,i", "none", 1), ("i,i", "later", 0),
+            ("i,i", "stray)$m(stray", 0), ("i,j", "ij", 1), ("sub,i", "si", 1), ("*,*", "ij", 1), ("m", "nm", 1), ("m", "any", 1),
+            ("m", "m(i,ii)", 1), ("m", "i,ii)$m(i,ii", 1), ("i,i,i", "mi", 1), ("i,i,i", "m,i", 2), ("i,i,i", "'v',m", 1), ("i,i,i", "i,any", 2),
+        ):
+            with self.subTest(domain=domain, head=head):
+                ctx = self.run_lines(self.SETS, f"Equation e({domain});", f"{self.GOOD[domain]}.. y =g= 9;", "$onMultiR",
+                                     f"e({head}).. y =g= 3;", SOLVE)
+                self.assertEqual(sum(row.symbol == "e" for row in ctx.solves[0].problem.equations), rows)
+
+
+class FailedDeclarationTests(Case):
+    """A declaration that fails changes none of its symbols."""
+
+    def rejects(self, message, before, statement):
+        for mode in MODES:
+            with self.subTest(before=before, statement=statement, mode=mode):
+                def state():
+                    ctx = self.runtime.ctx
+                    return [{name: {k: v for k, v in vars(symbol).items() if k not in ("keys", "_cached")} for name, symbol in table.items()}
+                            for table in (ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params)]
+
+                self.run_lines(before, mode)
+                expected = state()
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    self.run_lines(before, mode, statement)
+                self.assertEqual(state(), expected)
+
+    def test_variables(self):
+        self.rejects("arity mismatch for scalar 'w'", "Variable w; w.m = 7;", "Positive Variable w / m 9, u.l 3 /;")
+        kept = self.runtime.ctx.vars["w"]
+        self.assertEqual((kept.var_type.value, kept.marginal, kept.level, kept.lower[()]), ("free", {(): 7.0}, {}, float("-inf")))
+        for data, message in (("u.m 9, outside.l 3", "Domain violation"), ("u.m 9, l 3", "arity mismatch"), ("u.m 9, u.v.l 3", "arity mismatch"),
+                              ("u.up 9, v.fx inf", "must be finite")):
+            self.rejects(message, "Variable w(i) 'text'; w.m('u') = 7; w.lo(i) = -2;", f"Positive Variable w / {data} /;")
+            self.rejects(message, "Variable w; w.m('u') = 7;", f"Positive Variable w(i) 'text' / {data} /;")
+        self.rejects("arity mismatch", "Variable w;", "Positive Variable w / u.l 3, m 9 /;")
+        self.rejects("Domain violation", "Variable w; w.l('outside') = 7;", "Positive Variable w(i) / u.l 3 /;")
+        self.rejects("arity mismatch", "Variable w, v; v.l = 1;", "Positive Variables v / l 5 /, new, w / u.l 3, m 9 /;")
+        self.assertNotIn("new", self.runtime.ctx.vars)
+
+    def test_blanket_values(self):
+        with unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", 1):
+            self.run_lines("Variable w; Alias (a,*); w.lo(a) = 5;")
+            with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+                self.run_lines("Variable w; Alias (a,*); w.lo(a) = 5;", "Positive Variable w(i);")
+        kept = self.runtime.ctx.vars["w"]
+        self.assertEqual((kept.lower.default, kept.lower.blanket, kept.lower.base, dict(kept.lower)), (5.0, True, float("-inf"), {}))
+
+    def test_equations(self):
+        self.rejects("changes its dimension", "Equations e(i), f(i) 'text'; e(i).. y =g= 1;", "Equations new, f, e 'late', e(i,i);")
+
+    def test_sets_and_parameters(self):
+        self.rejects("Domain violation", "Set s(i) / u /; Parameter q(s) / u 1 /;", "Set s(i) 'late' / u, v, zz /;")
+        self.rejects("Domain violation", "Set s / u, zz /;", "Set s(i);")
+        self.rejects("more than one element", "Singleton Set s(i) / u /;", "Set s(i) / u, v /;")
+        self.rejects("Domain violation", "Parameter q(i) / u 1 /;", "Parameter q(i) / v 2, outside 3 /;")
+        self.rejects("Domain violation|follows an assignment", "Parameter q; q('u') = 1;", "Parameter r / 5 /, q(i) / v 2, outside 3 /;")
+        self.rejects("Domain violation", "Parameter q(i,i) / u.u 1 /;", "Table q(i,i)\n   u  outside\nu  2  3\n;")
+        self.rejects("changes its dimension", "Scalar r / 1 /; Parameter q(i) / u 1 /;", "Scalars r / 2 /, q / 3 /;")
+
+    def test_program_can_go_on(self):
+        """Lookups by index see the restored records."""
+        self.run_lines("Set s(i,i) / u.v /; Parameter q(i), n; n = sum(s(i,ii), 1);")
+        runtime = self.runtime
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+            runtime._exec_stmt(parse_gams("Set s(i,i) / v.v, u.zz /;").statements[0], {})
+        for line in "n = sum(s('v',i), 1);", "n = n + 10 * sum(s('u',i), 1);":
+            runtime._exec_stmt(parse_gams("Parameter n;" + line).statements[1], {})
+        self.assertEqual(runtime.ctx.params["n"].get(()), 10.0)
+
+
 class MixedDimensionTests(Case):
     """A symbol without domain is a scalar or indexed from its first assignment on, whichever attribute that sets."""
 
@@ -249,7 +368,7 @@ class MixedDimensionTests(Case):
             with self.subTest(mode=mode):
                 with self.assertRaisesRegex(OpenGAMSError, "'w' is a scalar"):
                     self.run_lines("Variable w / m 5 /;", mode, "$gdxin d.gdx", "$load w", "$gdxin")
-                self.assertEqual((self.runtime.ctx.vars["w"].domain, self.runtime.ctx.vars["w"].marginal), ([], {(): 5.0}))
+                self.assertNotIn("w", self.runtime.ctx.vars)
 
     def test_consistent_use_is_exported(self):
         for name, declared in (("e", "Equation e;"), ("w", "Variable w;")):

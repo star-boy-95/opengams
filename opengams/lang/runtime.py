@@ -43,7 +43,7 @@ from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
-from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol
+from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -382,19 +382,25 @@ class GAMSRuntime:
         if isinstance(stmt, DECLARATIONS):
             self.ev.epoch += 1
         if isinstance(stmt, ast.SetDecl):
-            self._exec_set_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_set_decl(stmt)
         elif isinstance(stmt, ast.AliasDecl):
             self._exec_alias_decl(stmt)
         elif isinstance(stmt, ast.ScalarDecl):
-            self._exec_scalar_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_scalar_decl(stmt)
         elif isinstance(stmt, ast.ParamDecl):
-            self._exec_param_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_param_decl(stmt)
         elif isinstance(stmt, ast.TableDecl):
-            self._exec_table_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_table_decl(stmt)
         elif isinstance(stmt, ast.VarDecl):
-            self._exec_var_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_var_decl(stmt)
         elif isinstance(stmt, ast.EqDecl):
-            self._exec_eq_decl(stmt)
+            with self._all_or_nothing(stmt):
+                self._exec_eq_decl(stmt)
         elif isinstance(stmt, ast.EqDef):
             self._exec_eq_def(stmt)
         elif isinstance(stmt, ast.ModelDecl):
@@ -610,6 +616,28 @@ class GAMSRuntime:
             getattr(levels, FIELD_OPTIONS[attr]).clear()
         else:
             raise EvaluationError(f"Cannot {op} attribute '.{attr}' of {sym_name!r}", line)
+
+    @contextmanager
+    def _all_or_nothing(self, stmt: Any) -> Iterator[None]:
+        """If a declaration fails, undo what it did to its symbols: type, domain, records, all of it."""
+        ctx = self.ctx
+        names = [item.name for item in getattr(stmt, "items", (stmt,))]
+        tables: tuple[dict[str, Any], ...] = (ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params)
+        states = [(table, name, table.get(name), snapshot(table[name]) if name in table else {})
+                  for table in tables for name in names]
+        loads, overrides = dict(self._loads), set(ctx.applied_overrides)
+        try:
+            yield
+        except Exception:
+            for table, name, symbol, state in states:
+                if symbol is None:
+                    table.pop(name, None)
+                else:
+                    restore(symbol, state)
+                    table[name] = symbol
+            self._loads, ctx.applied_overrides = loads, overrides
+            self.ev.epoch += 1
+            raise
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
@@ -846,7 +874,7 @@ class GAMSRuntime:
             self._check_equation_head(symbol.definition, domain, line)
         if not isinstance(symbol, ParamSymbol):
             symbol.expand(lambda name: self.ev.find_set(name).elements)  # which knows the universe
-            records: Iterable[Key] = {key for values in symbol.fields() for key in values}
+            records: Iterable[Key] = dict.fromkeys(key for values in symbol.fields() for key in values)
         else:
             records = symbol.values
         for key in records:
@@ -1081,23 +1109,55 @@ class GAMSRuntime:
         if len(parts) != expected:
             raise EvaluationError(
                 f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", line)
-        for pos, (part, declared) in enumerate(zip(parts, self._expand_domain_atomic(domain, line))):
-            if part.index and part.set is not None and not self._is_set_compatible_with_domain(part.set.name, declared):
-                raise EvaluationError(
-                    f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
-                    f"{part.index!r} is not compatible with declared domain {declared!r}", line)
+        own: list[Optional[str]] = []  # per position the set of its labels, as far as declarations tell
+        while len(own) < len(parts):
+            part = parts[len(own)]
+            if part.index or part.set is None:
+                own.append(part.set.name if part.set is not None else None)
+            else:  # one position of a multi-dimensional set
+                own += self._component_sets([part.set.name], line)
+        declared_sets = self._component_sets(domain, line)
+        open_ended = False  # whether only the tuples themselves can tell that they are in the domain
+        for pos, (part, name, declared) in enumerate(zip(parts, own, declared_sets)):
+            if name is None or declared == "*" or self._is_set_compatible_with_domain(name, declared):
+                continue
+            if name == "*" and not part.index:
+                open_ended = True
+                continue
+            raise EvaluationError(
+                f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
+                f"{part.index or name!r} is not compatible with declared domain {declared!r}", line)
         at = 0
         for d in domain:
             found = self.ctx.resolve_set(d)  # None for "*"
             dim = self.ctx.set_dimension(found) if found is not None else 1
-            labels = [(n, part.literal) for n, part in enumerate(parts[at:at + dim]) if part.literal is not None]
+            here = parts[at:at + dim]
             at += dim
-            if labels and found is not None and not any(
-                all(key[n] == label for n, label in labels) for key in found.elements
-            ):
+            if found is None:
+                continue
+            labels = [(n, part.literal) for n, part in enumerate(here) if part.literal is not None]
+            if labels and not any(all(key[n] == label for n, label in labels) for key in found.elements):
                 raise EvaluationError(
                     f"Domain violation for {stmt.name!r}: {'.'.join(label for _, label in labels)!r} "
                     f"is not a member of set {d!r}", line)
+            if dim > 1 and found.elements and any(  # without elements, data may still come
+                part.set is not found or part.offset != n for n, part in enumerate(here)
+            ):
+                open_ended = True
+        if open_ended and stmt.cond is None:  # a condition may leave the others out, which the solve tests
+            scope = Scope(Unit(), {}, {}, in_equation=True)
+            walk = self.ev.domain(stmt.indices, [], scope, line, strict=False).walk()
+            build = self.ev.check(stmt.name, domain, self.ev.key(stmt.indices, scope, filters=True), line)
+            frame = scope.unit.start({})
+            for _ in walk(frame):
+                build(frame)
+
+    def _component_sets(self, domain: list[str], line: int) -> list[str]:
+        """The one-dimensional set of every position; ``*`` where a multi-dimensional set declares none."""
+        return [
+            "*" if name == "*" or self._domain_expanded_dim([name], line) > 1 else name
+            for name in self._expand_domain_atomic(domain, line)
+        ]
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
         items = stmt.items if stmt.items else [
