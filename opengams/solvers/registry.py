@@ -58,7 +58,7 @@ class SolverRegistry:
 
     def _needs_high_precision_builtin(self, problem: OptimizationProblem) -> bool:
         """Detect extreme scaling or Big-M magnitudes where external defaults (1e-6/1e-9 drops) lose accuracy."""
-        if problem.num_vars > 250 or problem.num_eqs > 250:
+        if problem.num_vars > 250 or (problem.num_eqs > 250 and not (problem.num_vars <= 50 and problem.num_eqs <= 1000)):
             return False
         import math as _math
 
@@ -129,6 +129,27 @@ class SolverRegistry:
         else:
             backend = self.select_default(problem)
         result = backend.solve(problem)
+        can_fallback = (
+            is_auto
+            and not backend.is_builtin
+            and problem.num_vars <= 250
+            and (problem.num_eqs <= 250 or (problem.num_vars <= 50 and problem.num_eqs <= 1000))
+            and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
+        )
+        # In auto mode, fall back to built-in exact solver when an external backend returns an
+        # ambiguous ERROR_UNKNOWN (e.g. HiGHS kUnboundedOrInfeasible MIP or dropped small coeff),
+        # or when SciPy returns INFEASIBLE/UNBOUNDED (confirming upstream linprog edge cases).
+        if can_fallback and (
+            result.model_status == ModelStatus.ERROR_UNKNOWN
+            or (
+                backend.name == "scipy"
+                and result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.UNBOUNDED)
+            )
+        ):
+            fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
+            fb = self._solvers.get(fallback_name)
+            if fb and fb.supports(problem.problem_type):
+                return self.solve(problem, solver_name=fallback_name)
         if result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION:
             is_feas, max_viol, feas_msg = verify_primal_feasibility(
                 problem,
@@ -138,7 +159,7 @@ class SolverRegistry:
             )
             if not is_feas:
                 # In auto mode, fall back to built-in exact solver if an external backend violates feasibility
-                if is_auto and not backend.is_builtin and problem.num_vars <= 250:
+                if can_fallback:
                     fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
                     fb = self._solvers.get(fallback_name)
                     if fb and fb.supports(problem.problem_type):

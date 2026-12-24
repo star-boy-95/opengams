@@ -233,16 +233,21 @@ class SimplexLPSolver(SolverBackend):
                     row_scale[r_idx] *= rmax
 
         # Scale structural columns that do NOT appear in structural rows using their upper bound
-        # or objective coefficient so mixed-scale bounded/unconstrained variables stay O(1).
+        # or objective coefficient so mixed-scale bounded/unconstrained variables stay O(1),
+        # while avoiding blowing up `|c_j| / col_scale[j]` past 1e10 (which swamps small objective terms).
         ub_map = {sc: bval for sc, bval in ub_rows}
         for sc in range(n_struct):
             if col_rows[sc]:
                 continue
             bval = ub_map.get(sc)
+            c_abs = abs(c_obj_struct[sc])
             if bval is not None and bval > 0.0:
-                col_scale[sc] = 1.0 / bval
-            elif abs(c_obj_struct[sc]) > 0.0:
-                col_scale[sc] = abs(c_obj_struct[sc])
+                if c_abs * bval <= 1e10:
+                    col_scale[sc] = 1.0 / bval
+                elif c_abs > 0.0:
+                    col_scale[sc] = max(1.0 / bval, c_abs / 1e6)
+            elif c_abs > 0.0:
+                col_scale[sc] = c_abs
 
         # 2c. Build equilibrated standard-form rows: M z = d, z >= 0
         # Tuple: (row_coeffs, rhs, orig_eq_idx_or_None, flipped, slack_col, row_scale, orig_rhs)
@@ -309,11 +314,13 @@ class SimplexLPSolver(SolverBackend):
             primal = list(var_shift)
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs - sum(
-                    a * primal[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
-                )
+                rem_terms = [obj_eq.rhs]
+                for c, a in obj_eq.linear_coeffs.items():
+                    if c != obj_col:
+                        rem_terms.append(-a * primal[c])
+                rem = math.fsum(rem_terms)
                 val_obj = rem / obj_eq_coef
-                primal[obj_col] = 0.0 if abs(val_obj) < 1e-15 else val_obj
+                primal[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
             eq_levels = _compute_equation_levels(problem, primal)
             duals = [0.0] * m_orig
@@ -527,11 +534,13 @@ class SimplexLPSolver(SolverBackend):
 
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs - sum(
-                    a * prim[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
-                )
+                rem_terms = [obj_eq.rhs]
+                for c, a in obj_eq.linear_coeffs.items():
+                    if c != obj_col:
+                        rem_terms.append(-a * prim[c])
+                rem = math.fsum(rem_terms)
                 val_obj = rem / obj_eq_coef
-                prim[obj_col] = 0.0 if abs(val_obj) < 1e-15 else val_obj
+                prim[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
             # Exact duals directly from shadow objective row U2[m_p2]:
             # At optimality: c_p2 - pi_p2^T A = T2[m_p2] >= 0 with pi_p2 = -U2[m_p2],
@@ -554,16 +563,25 @@ class SimplexLPSolver(SolverBackend):
             rc_vec = _compute_reduced_costs(problem, d_vec)
             return prim, d_vec, rc_vec
 
-        # Dual feasibility verification: if any nonbasic variable still has a wrong-sign
-        # reduced cost (e.g., extreme mixed scale < 1e-13), continue pivoting with 1e-15 tolerance.
+        # Dual feasibility verification: if any variable reduced cost or equation dual still
+        # violates dual feasibility (e.g. mixed scales below PHASE2_TOL), continue pivoting with
+        # tighter enter_tol=1e-16 before deciding whether optimality is actually proven.
         if status2 == "optimal" and total_iters < iter_limit:
-            primal_chk, _, rc_chk = _extract_solution()
-            dual_ok = _check_dual_feasibility(problem, primal_chk, rc_chk, sense_sign, obj_eq_idx)
-            if not dual_ok and any(T2[m_p2][j] < -1e-15 for j in range(n_cols)):
+            primal_chk, duals_chk, rc_chk = _extract_solution()
+            dual_ok, _ = _check_dual_feasibility(
+                problem,
+                primal_chk,
+                duals_chk,
+                rc_chk,
+                sense_sign,
+                obj_eq_idx,
+                strict_interior=True,
+            )
+            if not dual_ok and any(T2[m_p2][j] < -1e-16 for j in range(n_cols)):
                 rem_iters2 = max(0, iter_limit - total_iters)
                 status2, iters3 = _run_simplex(
                     T2, basis2, m_p2, n_cols, rem_iters2,
-                    deadline=deadline, U=U2, u_rows=m_p2 + 1, u_cols=m_std, enter_tol=1e-15,
+                    deadline=deadline, U=U2, u_rows=m_p2 + 1, u_cols=m_std, enter_tol=1e-16,
                 )
                 total_iters += iters3
 
@@ -600,7 +618,7 @@ class SimplexLPSolver(SolverBackend):
         obj_val = primal[obj_col]
         eq_levels = _compute_equation_levels(problem, primal)
 
-        # 6. Independent primal feasibility & finiteness verification
+        # 6. Independent primal AND dual feasibility verification (NEVER certify OPTIMAL if dual fails!)
         is_feas, _, feas_msg = verify_primal_feasibility(
             problem, primal, feas_tol=1e-5, check_integrality=False
         )
@@ -615,6 +633,24 @@ class SimplexLPSolver(SolverBackend):
                 iterations=total_iters,
                 solve_time=time.perf_counter() - t0,
                 message=f"Simplex solution failed feasibility verification: {feas_msg}",
+            )
+
+        dual_ok, dual_msg = _check_dual_feasibility(
+            problem, primal, duals, reduced_costs, sense_sign, obj_eq_idx
+        )
+        if not dual_ok:
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                objective_value=obj_val if math.isfinite(obj_val) else None,
+                primal=primal,
+                reduced_costs=reduced_costs,
+                equation_levels=eq_levels,
+                duals=duals,
+                iterations=total_iters,
+                solve_time=time.perf_counter() - t0,
+                message=f"Simplex solution failed dual feasibility verification: {dual_msg}",
             )
 
         return SolveResult(
@@ -635,12 +671,41 @@ class SimplexLPSolver(SolverBackend):
 def _check_dual_feasibility(
     problem: OptimizationProblem,
     primal: list[float],
+    duals: list[float],
     reduced_costs: list[float],
     sense_sign: float,
     obj_eq_idx: Optional[int],
-) -> bool:
-    """Verify nonbasic reduced costs have dual-feasible signs relative to variable bounds."""
+    strict_interior: bool = False,
+) -> tuple[bool, str]:
+    """Verify both variable reduced costs AND equation dual signs / complementary slackness."""
     obj_col = problem.objective_col
+
+    # 1. Equation dual sign & complementary slackness check
+    max_dual = max((abs(d) for d in duals), default=0.0)
+    dual_tol = 1e-9 * max(1.0, max_dual)
+    for eq in problem.equations:
+        if eq.sense in (EqSense.FREE, EqSense.EQ) or eq.row == obj_eq_idx:
+            continue
+        d_min = sense_sign * duals[eq.row]
+        if eq.sense == EqSense.LE:
+            if d_min > dual_tol:
+                return False, f"Wrong-sign dual on <= equation {eq.full_name}: {duals[eq.row]:.3e}"
+        elif eq.sense == EqSense.GE:
+            if d_min < -dual_tol:
+                return False, f"Wrong-sign dual on >= equation {eq.full_name}: {duals[eq.row]:.3e}"
+
+        # Complementary slackness: a strictly slack inequality cannot carry a large nonzero dual
+        lvl = sum(coef * primal[col] for col, coef in eq.linear_coeffs.items())
+        slack = (eq.rhs - lvl) if eq.sense == EqSense.LE else (lvl - eq.rhs)
+        row_scale = max((abs(c) for c in eq.linear_coeffs.values()), default=1.0)
+        if slack > 1e-6 * max(1.0, abs(eq.rhs), row_scale) and abs(duals[eq.row]) > 1e-7 * max(1.0, max_dual):
+            return (
+                False,
+                f"Complementary slackness violated on {eq.full_name} (slack={slack:.3e}, dual={duals[eq.row]:.3e})",
+            )
+
+    # 2. Variable reduced-cost dual feasibility check (scaled per column so tiny objective terms
+    # like 1e-10*y on [0,1] are caught while normal float64 roundoff on 1e6 rows is accepted).
     for v in problem.variables:
         if obj_eq_idx is not None and v.col == obj_col:
             continue
@@ -649,29 +714,38 @@ def _check_dual_feasibility(
             continue
         val = primal[v.col]
         rc_min = sense_sign * reduced_costs[v.col]
-        tol = 1e-9
+        col_dual_scale = 0.0
+        for eq in problem.equations:
+            a_ij = eq.linear_coeffs.get(v.col, 0.0)
+            if a_ij != 0.0:
+                col_dual_scale = max(col_dual_scale, abs(duals[eq.row] * a_ij))
+        tol = max(1e-12, 1e-10 * col_dual_scale)
+        tight_tol = max(1e-15, 1e-12 * col_dual_scale)
         at_lo = math.isfinite(lo) and val <= lo + 1e-7 * max(1.0, abs(lo))
         at_up = math.isfinite(up) and val >= up - 1e-7 * max(1.0, abs(up))
         if at_lo and not at_up:
-            # Increasing x from lo must not strictly improve min objective
             if rc_min < -tol:
-                return False
-            if math.isfinite(up) and rc_min * (up - lo) < -tol:
-                return False
-            if not math.isfinite(up) and rc_min < -1e-15:
-                return False
+                return False, f"Negative reduced cost on {v.full_name} at lower bound: {rc_min:.3e}"
+            if math.isfinite(up) and rc_min * (up - lo) < -tight_tol:
+                return False, f"Improving reduced cost on bounded {v.full_name}: {rc_min:.3e}"
+            if not math.isfinite(up) and rc_min < -tight_tol:
+                return False, f"Improving reduced cost on unbounded-above {v.full_name}: {rc_min:.3e}"
         elif at_up and not at_lo:
-            # Decreasing x from up must not strictly improve min objective
             if rc_min > tol:
-                return False
-            if math.isfinite(lo) and rc_min * (up - lo) > tol:
-                return False
-            if not math.isfinite(lo) and rc_min > 1e-15:
-                return False
+                return False, f"Positive reduced cost on {v.full_name} at upper bound: {rc_min:.3e}"
+            if math.isfinite(lo) and rc_min * (up - lo) > tight_tol:
+                return False, f"Improving reduced cost on bounded {v.full_name}: {rc_min:.3e}"
+            if not math.isfinite(lo) and rc_min > tight_tol:
+                return False, f"Improving reduced cost on unbounded-below {v.full_name}: {rc_min:.3e}"
         elif not at_lo and not at_up:
-            if abs(rc_min) > tol:
-                return False
-    return True
+            interior_tol = (
+                tight_tol
+                if strict_interior
+                else max(1e-11, 1e-8 * col_dual_scale)
+            )
+            if abs(rc_min) > interior_tol:
+                return False, f"Nonzero reduced cost on interior {v.full_name}: {rc_min:.3e}"
+    return True, ""
 
 
 def _compute_equation_levels(problem: OptimizationProblem, primal: list[float]) -> list[float]:

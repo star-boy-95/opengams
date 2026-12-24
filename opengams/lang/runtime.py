@@ -1190,7 +1190,7 @@ class GAMSRuntime:
 
                     if isinstance(diff, AffineExpr):
                         diff.prune()
-                        rhs_val = 0.0 if abs(diff.const) < 1e-15 else -diff.const
+                        rhs_val = 0.0 if diff.const == 0.0 else -diff.const
                         equations_ir.append(
                             EquationIR(
                                 row=row,
@@ -1209,7 +1209,7 @@ class GAMSRuntime:
                         # Preserve pure constant RHS for accurate GAMS listing & activity levels
                         nl_rhs = 0.0
                         if isinstance(rhs_expr, AffineExpr) and rhs_expr.is_constant():
-                            nl_rhs = 0.0 if abs(rhs_expr.const) < 1e-15 else rhs_expr.const
+                            nl_rhs = 0.0 if rhs_expr.const == 0.0 else rhs_expr.const
 
                         def _make_eval(node: NLNode) -> Callable[[list[float]], tuple[float, dict[int, float]]]:
                             return lambda x_vec: node.eval_and_grad(x_vec)
@@ -1928,6 +1928,9 @@ class GAMSRuntime:
             if fn == "ceil":
                 _require_argc(1)
                 return float(math.ceil(args[0]))
+            if fn == "trunc":
+                _require_argc(1)
+                return float(math.trunc(args[0]))
             if fn == "mod":
                 _require_argc(2)
                 if abs(args[1]) <= 1e-300:
@@ -2013,14 +2016,19 @@ class GAMSRuntime:
 
         # Variable attribute (x.l, x.m, x.lo, x.up)
         if name in self.ctx.vars:
-            if attr is None and self._in_equation_generation:
+            if attr is None:
+                if self._in_equation_generation:
+                    raise EvaluationError(
+                        f"Decision variable {name!r} cannot appear in an endogenous condition or unsupported function inside an equation",
+                        ref.line,
+                    )
                 raise EvaluationError(
-                    f"Decision variable {name!r} cannot appear in an endogenous condition or unsupported function inside an equation",
+                    f"Variable {name!r} cannot be referenced in a numeric expression without an attribute suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)",
                     ref.line,
                 )
             vsym = self.ctx.vars[name]
             self._validate_key(name, vsym.domain, key, ref.line, is_scalar=(len(vsym.domain) == 0))
-            if attr == "l" or attr is None:
+            if attr == "l":
                 return vsym.level.get(key, 0.0)
             if attr == "m":
                 return vsym.marginal.get(key, 0.0)

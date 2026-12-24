@@ -163,6 +163,9 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
         if include_integrality:
             if v.var_type == VarType.BINARY:
                 binaries.append(name)
+                if lo <= 1.0 and up >= 0.0:
+                    lo = max(0.0, lo)
+                    up = min(1.0, up)
             elif v.var_type == VarType.INTEGER:
                 generals.append(name)
 
@@ -247,6 +250,9 @@ def export_mps(problem: OptimizationProblem) -> str:
     for v in problem.variables:
         lo, up = v.lower, v.upper
         name = v.lp_name
+        if include_integrality and v.var_type == VarType.BINARY and lo <= 1.0 and up >= 0.0:
+            lo = max(0.0, lo)
+            up = min(1.0, up)
         is_fixed = math.isfinite(lo) and math.isfinite(up) and lo == up
         if include_integrality and v.var_type == VarType.BINARY:
             if is_fixed:
@@ -401,6 +407,17 @@ def _compute_ruiz_scales(
                         if nnz_in_row > 1:
                             col_rows_constr_multi[col].append((eq.row, float(val)))
 
+    # Pre-normalize single-variable constraint rows (e.g. `1e6 * x <= 1e6`) by their single
+    # coefficient BEFORE the column sweep so redundant row multipliers never distort col_scales[x]
+    # and crush `x`'s coefficient in the objective row (fixes C1: `z = x - 1e6*y; 1e6*x <= 1e6`).
+    for r in active_rows:
+        if r == obj_eq_row:
+            continue
+        eq = problem.equations[r]
+        nz_vals = [abs(float(v)) for v in eq.linear_coeffs.values() if float(v) != 0.0]
+        if len(nz_vals) == 1 and nz_vals[0] > 0.0:
+            row_scales[r] = nz_vals[0]
+
     # Run continuous-column infinity-norm sweep BEFORE row sweep so continuous variables
     # (e.g. 1e6*y or 1e9*y in MIPs) absorb their own scale before row scaling shrinks fixed
     # discrete columns (which must keep col_scale=1.0) or small RHS values.
@@ -453,6 +470,34 @@ def _compute_ruiz_scales(
         rmax = max(abs(float(val)) / (rs * col_scales[col]) for col, val in eq.linear_coeffs.items() if val != 0.0)
         if rmax > 0.0:
             row_scales[r] *= rmax
+
+    # Safety check: if Ruiz scaling pushed any nonzero coefficient below 1e-11 (risking HiGHS
+    # small_matrix_value drops) while the unscaled matrix had min_nz >= 1e-11, fall back to
+    # row-only scaling or unscaled matrices.
+    def _min_scaled_nz(rscales: list[float], cscales: list[float]) -> float:
+        mn = float("inf")
+        for r in active_rows:
+            eq = problem.equations[r]
+            rs = rscales[r]
+            for col, val in eq.linear_coeffs.items():
+                av = abs(float(val))
+                if av > 0.0:
+                    sv = av / (rs * cscales[col])
+                    if sv < mn:
+                        mn = sv
+        return mn
+
+    min_scaled = _min_scaled_nz(row_scales, col_scales)
+    if min_scaled < 1e-11:
+        ones_r = [1.0] * m
+        ones_c = [1.0] * n
+        min_unscaled = _min_scaled_nz(ones_r, ones_c)
+        row_only = _compute_row_scales(problem)
+        min_row_only = _min_scaled_nz(row_only, ones_c)
+        if min_row_only > min_scaled and min_row_only >= 1e-11:
+            return row_only, ones_c
+        if min_unscaled > min_scaled:
+            return ones_r, ones_c
 
     return row_scales, col_scales
 
@@ -517,83 +562,104 @@ class HiGHSSolver(SolverBackend):
                 message="Infeasible variable bounds or discrete domain",
             )
 
-        h = highspy.Highs()
-        h.silent()
-
         opts = problem.options or {}
-        h.setOptionValue("primal_feasibility_tolerance", 1e-9)
-        h.setOptionValue("dual_feasibility_tolerance", 1e-9)
-        h.setOptionValue("mip_feasibility_tolerance", 1e-9)
-        # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
-        h.setOptionValue("small_matrix_value", 1e-12)
-        if "reslim" in opts and opts["reslim"] is not None:
-            h.setOptionValue("time_limit", float(opts["reslim"]))
-        if "optcr" in opts and opts["optcr"] is not None:
-            h.setOptionValue("mip_rel_gap", float(opts["optcr"]))
-        if "optca" in opts and opts["optca"] is not None:
-            h.setOptionValue("mip_abs_gap", float(opts["optca"]))
-        if "iterlim" in opts and opts["iterlim"] is not None:
-            h.setOptionValue("simplex_iteration_limit", int(opts["iterlim"]))
-
         k_error = getattr(getattr(highspy, "HighsStatus", None), "kError", None)
-
-        def _check_status(st: Any, op_name: str) -> None:
-            if k_error is not None and st == k_error:
-                raise SolverError(f"HiGHS {op_name} returned error status: {st}")
-
+        k_warning = getattr(getattr(highspy, "HighsStatus", None), "kWarning", None)
         inf = highspy.kHighsInf
-        h.changeObjectiveSense(
-            highspy.ObjSense.kMinimize
-            if problem.sense == ObjSense.MIN
-            else highspy.ObjSense.kMaximize
-        )
-
-        # Build directly in exact IR column order 0..n-1 with Ruiz row + column equilibration
-        obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
-        row_scales, col_scales = _compute_ruiz_scales(problem, tight_bounds)
         is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
-        for v, (tlo, tup) in zip(problem.variables, tight_bounds):
-            cs = col_scales[v.col]
-            lo = (tlo * cs) if math.isfinite(tlo) else -inf
-            up = (tup * cs) if math.isfinite(tup) else inf
-            _check_status(h.addVar(lo, up), f"addVar({v.full_name})")
-        _check_status(
-            h.changeColCost(problem.objective_col, 1.0 / col_scales[problem.objective_col]),
-            "changeColCost",
-        )
 
-        if is_mip:
-            for v in problem.variables:
-                if v.var_type in (VarType.BINARY, VarType.INTEGER):
-                    _check_status(
-                        h.changeColIntegrality(v.col, highspy.HighsVarType.kInteger),
-                        f"changeColIntegrality({v.full_name})",
-                    )
+        obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
+        ruiz_r, ruiz_c = _compute_ruiz_scales(problem, tight_bounds)
 
-        # Build directly in exact IR row order 0..m-1 with row + column equilibration
-        for eq in problem.equations:
-            scale = row_scales[eq.row]
-            eff_rhs = 0.0 if (obj_shift_row is not None and eq.row == obj_shift_row) else float(eq.rhs)
-            if eq.sense == EqSense.EQ:
-                rhs_s = eff_rhs / scale
-                rlo, rup = rhs_s, rhs_s
-            elif eq.sense == EqSense.LE:
-                rlo, rup = -inf, eff_rhs / scale
-            elif eq.sense == EqSense.GE:
-                rlo, rup = eff_rhs / scale, inf
-            else:
-                rlo, rup = -inf, inf
-            cols = [int(c) for c, val in eq.linear_coeffs.items() if float(val) != 0.0]
-            vals = [float(eq.linear_coeffs[c]) / (scale * col_scales[c]) for c in cols]
-            _check_status(
-                h.addRow(rlo, rup, len(cols), cols, vals),
-                f"addRow({eq.full_name})",
+        def _build_and_run_highs(
+            r_scales: list[float], c_scales: list[float]
+        ) -> tuple[Any, Any, Any, bool]:
+            h = highspy.Highs()
+            h.silent()
+            h.setOptionValue("primal_feasibility_tolerance", 1e-9)
+            h.setOptionValue("dual_feasibility_tolerance", 1e-9)
+            h.setOptionValue("mip_feasibility_tolerance", 1e-9)
+            # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
+            h.setOptionValue("small_matrix_value", 1e-12)
+            if "reslim" in opts and opts["reslim"] is not None:
+                h.setOptionValue("time_limit", float(opts["reslim"]))
+            if "optcr" in opts and opts["optcr"] is not None:
+                h.setOptionValue("mip_rel_gap", float(opts["optcr"]))
+            if "optca" in opts and opts["optca"] is not None:
+                h.setOptionValue("mip_abs_gap", float(opts["optca"]))
+            if "iterlim" in opts and opts["iterlim"] is not None:
+                h.setOptionValue("simplex_iteration_limit", int(opts["iterlim"]))
+
+            def _check_status(st: Any, op_name: str) -> None:
+                if k_error is not None and st == k_error:
+                    raise SolverError(f"HiGHS {op_name} returned error status: {st}")
+
+            h.changeObjectiveSense(
+                highspy.ObjSense.kMinimize
+                if problem.sense == ObjSense.MIN
+                else highspy.ObjSense.kMaximize
             )
+            for v, (tlo, tup) in zip(problem.variables, tight_bounds):
+                cs = c_scales[v.col]
+                lo = (tlo * cs) if math.isfinite(tlo) else -inf
+                up = (tup * cs) if math.isfinite(tup) else inf
+                _check_status(h.addVar(lo, up), f"addVar({v.full_name})")
+            _check_status(
+                h.changeColCost(problem.objective_col, 1.0 / c_scales[problem.objective_col]),
+                "changeColCost",
+            )
+            if is_mip:
+                for v in problem.variables:
+                    if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                        _check_status(
+                            h.changeColIntegrality(v.col, highspy.HighsVarType.kInteger),
+                            f"changeColIntegrality({v.full_name})",
+                        )
 
-        h.run()
-        status = h.getModelStatus()
-        sol = h.getSolution()
-        info = h.getInfo()
+            dropped_coeff = False
+            for eq in problem.equations:
+                scale = r_scales[eq.row]
+                eff_rhs = 0.0 if (obj_shift_row is not None and eq.row == obj_shift_row) else float(eq.rhs)
+                if eq.sense == EqSense.EQ:
+                    rhs_s = eff_rhs / scale
+                    rlo, rup = rhs_s, rhs_s
+                elif eq.sense == EqSense.LE:
+                    rlo, rup = -inf, eff_rhs / scale
+                elif eq.sense == EqSense.GE:
+                    rlo, rup = eff_rhs / scale, inf
+                else:
+                    rlo, rup = -inf, inf
+                cols = [int(c) for c, val in eq.linear_coeffs.items() if float(val) != 0.0]
+                vals = [float(eq.linear_coeffs[c]) / (scale * c_scales[c]) for c in cols]
+                if any(0.0 < abs(v) <= 1e-12 for v in vals):
+                    dropped_coeff = True
+                st_row = h.addRow(rlo, rup, len(cols), cols, vals)
+                _check_status(st_row, f"addRow({eq.full_name})")
+                if k_warning is not None and st_row == k_warning:
+                    dropped_coeff = True
+
+            if dropped_coeff:
+                return None, None, None, True
+            h.run()
+            return h.getModelStatus(), h.getSolution(), h.getInfo(), False
+
+        row_scales, col_scales = ruiz_r, ruiz_c
+        status, sol, info, dropped = _build_and_run_highs(row_scales, col_scales)
+        if dropped:
+            # Retry unscaled if Ruiz equilibration triggered a small-coefficient drop
+            ones_r = [1.0] * problem.num_eqs
+            ones_c = [1.0] * problem.num_vars
+            if row_scales != ones_r or col_scales != ones_c:
+                row_scales, col_scales = ones_r, ones_c
+                status, sol, info, dropped = _build_and_run_highs(row_scales, col_scales)
+        if dropped:
+            return SolveResult(
+                solver_name=self.name,
+                solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                model_status=ModelStatus.ERROR_UNKNOWN,
+                solve_time=time.perf_counter() - t0,
+                message="HiGHS dropped nonzero matrix coefficient(s) at or below small_matrix_value=1e-12",
+            )
 
         return _interpret_highs_result(
             problem=problem,
@@ -854,7 +920,69 @@ class SciPySolver(SolverBackend):
         opts = problem.options or {}
 
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
-        row_scales, col_scales = _compute_ruiz_scales(problem, tight_bounds)
+        has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
+
+        # For SciPy MIPs, bypass Ruiz scaling on well-conditioned models (presolve=False handles
+        # ordinary 1e+-3 MIPs cleanly without scaling distortion) and apply Ruiz only when extreme
+        # coefficients or bounds are present (e.g. k=1e6 / k=1e9 MIPs).
+        use_ruiz = True
+        if has_int:
+            min_nz = float("inf")
+            max_nz = 0.0
+            for eq in problem.equations:
+                if eq.sense == EqSense.FREE:
+                    continue
+                for val in eq.linear_coeffs.values():
+                    av = abs(float(val))
+                    if av > 0.0:
+                        min_nz = min(min_nz, av)
+                        max_nz = max(max_nz, av)
+            has_extreme_bnd = any(
+                (math.isfinite(b) and b != 0.0 and (abs(b) > 1e5 or abs(b) < 1e-5))
+                for lo_b, up_b in tight_bounds
+                for b in (lo_b, up_b)
+            )
+            use_ruiz = (
+                (max_nz > 0.0 and (min_nz < 1e-5 or max_nz > 1e5 or (max_nz / min_nz) >= 1e5))
+                or has_extreme_bnd
+            )
+
+        if use_ruiz:
+            row_scales, col_scales = _compute_ruiz_scales(problem, tight_bounds)
+        else:
+            row_scales, col_scales = [1.0] * m, [1.0] * n
+
+        # Guard against SciPy/HiGHS default small_matrix_value=1e-9 dropping tiny scaled entries:
+        # if Ruiz scaling creates a <= 1e-9 coefficient, retry with row-only scaling, then unscaled,
+        # and return ERROR_UNKNOWN only if all three still have a <= 1e-9 nonzero entry.
+        def _has_tiny_scipy_coeff(rscales: list[float], cscales: list[float]) -> bool:
+            for eq in problem.equations:
+                if eq.sense == EqSense.FREE:
+                    continue
+                sc = rscales[eq.row]
+                for col, coef in eq.linear_coeffs.items():
+                    if coef != 0.0 and abs(float(coef) / (sc * cscales[col])) <= 1e-9:
+                        return True
+            return False
+
+        if _has_tiny_scipy_coeff(row_scales, col_scales):
+            ones_c = [1.0] * n
+            row_only = _compute_row_scales(problem)
+            if not _has_tiny_scipy_coeff(row_only, ones_c):
+                row_scales, col_scales = row_only, ones_c
+            else:
+                ones_r = [1.0] * m
+                if not _has_tiny_scipy_coeff(ones_r, ones_c):
+                    row_scales, col_scales = ones_r, ones_c
+                else:
+                    return SolveResult(
+                        solver_name=self.name,
+                        solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                        model_status=ModelStatus.ERROR_UNKNOWN,
+                        solve_time=time.perf_counter() - t0,
+                        message="SciPy/HiGHS matrix coefficient at or below 1e-9 small_matrix_value threshold",
+                    )
+
         c = np.zeros(n)
         c[problem.objective_col] = sense_sign / col_scales[problem.objective_col]
 
@@ -867,7 +995,6 @@ class SciPySolver(SolverBackend):
             dtype=float,
         )
 
-        has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
         if has_int:
             A = np.zeros((m, n))
             lb = np.full(m, -np.inf)

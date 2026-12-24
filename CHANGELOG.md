@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-24
+
+### Fixed
+
+- **External Ruiz scaling & dropped-coefficient protection (`opengams/solvers/external.py`, `opengams/solvers/registry.py`)**:
+  - Pre-normalized single-variable constraint rows before the column sweep so row multipliers (e.g., `1e6*x <= 1e6`) never crush coefficients in the objective row (`z = x - 1e6*y`).
+  - Added a post-scaling minimum-coefficient guard, checked HiGHS `addRow` `kWarning` statuses with automatic unscaled retry, and refused to certify `OPTIMAL` if HiGHS/SciPy drops coefficients below `small_matrix_value`.
+  - Applied Ruiz scaling to SciPy MIPs only when coefficients or bounds are extreme (fixing rare wrong `OPTIMAL` on ordinary `1e±3` explicit `--solver scipy` MIPs).
+  - Intersected valid `BINARY` bounds with `[0, 1]` during CPLEX `.lp` and `.mps` export so `set_upper((), 2)` matches native solves.
+  - Extended high-precision auto-routing and `auto`-mode fallback (`ERROR_UNKNOWN`, SciPy `INFEASIBLE`/`UNBOUNDED` confirmation) to handle padded low-variable models up to 1,000 rows and HiGHS `kUnboundedOrInfeasible` MIPs cleanly.
+- **Simplex dual feasibility & scaling (`opengams/solvers/simplex.py`)**:
+  - Extended `_check_dual_feasibility` to verify inequality equation dual signs, complementary slackness, and per-column scale-aware variable reduced costs (`1e-10*y`), retrying with `enter_tol=1e-16` and refusing to certify `OPTIMAL` if dual feasibility still fails.
+  - Guarded unconstrained bounded column scaling against blowing up `|c_j| / col_scale[j]` past `1e10` (fixing `max x - 1e7*y` with `y.up = 1e8`).
+- **NLP feasibility alignment, objective elimination & offset tolerance (`opengams/solvers/nlp.py`)**:
+  - Aligned `compute_violations` with `verify_primal_feasibility`'s row-norm check (`row_norm < 1.0`), eliminating false `LOCALLY_INFEASIBLE` on feasible convex QPs such as `0.6*x <= 2.5`.
+  - Replaced `abs(coef) > 1e-15` with `coef != 0.0` in `_find_eliminable_obj_eq` so tiny caps on `z` (`1e-15*z <= 1e-11`, `1e-16*z <= 1`) are never ignored.
+  - Switched flat-tail monotone descent thresholds to `math.ulp(max(1, |obj|))` (catching `max 1e11 + log(x)` with `x.up = 1e12`).
+- **Language, AD, Python API & OGDX (`opengams/lang/runtime.py`, `opengams/lang/parser.py`, `opengams/lang/ad.py`, `opengams/api.py`, `opengams/gdx/ogdx.py`)**:
+  - Preserved exact nonzero RHS values (`<= 1e-15`) during equation generation in both `.gms` and `OpenGAMSPy` (`1e-16*x <= 1e-16`).
+  - Fixed reverse-mode AD derivative of `power(x, b)` for `0 < |b| < 1e-15` (`1e16*(power(x, 1e-16) - 1)`).
+  - Made `load_ogdx` strictly schema-validated and fully transactional so malformed OGDX files raise `OpenGAMSError` without mutating existing symbol bounds.
+  - Rejected bare variable references (`r = x;`) without attribute suffixes in numeric expressions and added the standard GAMS `trunc()` built-in function.
+
 ## [0.1.1] - 2026-12-23
 
 ### Fixed
@@ -42,6 +65,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/star-boy-95/opengams/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/star-boy-95/opengams/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/star-boy-95/opengams/releases/tag/v0.1.0

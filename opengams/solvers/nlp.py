@@ -220,18 +220,32 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             return val, grad
 
         def compute_violations(xv: list[float]) -> tuple[float, float]:
-            """Return (max_unscaled_violation, max_scaled_violation)."""
+            """Return (max_unscaled_or_rownorm_violation, max_scaled_violation).
+
+            Includes row-norm division when row_norm < 1.0 to match verify_primal_feasibility,
+            preventing premature outer-loop exit on rows like `0.6*x <= 2.5`.
+            """
             mv_raw = 0.0
             mv_scaled = 0.0
             for idx, eq in enumerate(eq_constraints):
-                c, _ = eq.eval_residual(xv)
+                c, cg = eq.eval_residual(xv)
                 ac = abs(c)
-                mv_raw = max(mv_raw, ac)
+                if eq.is_linear and eq.linear_coeffs:
+                    rn = max((abs(v) for v in eq.linear_coeffs.values()), default=1.0)
+                else:
+                    rn = max((abs(v) for v in cg.values()), default=1.0)
+                eff_v = max(ac, ac / rn) if (0.0 < rn < 1.0) else ac
+                mv_raw = max(mv_raw, eff_v)
                 mv_scaled = max(mv_scaled, ac / eq_scales[idx])
             for idx, (eq, sgn) in enumerate(ineq_constraints):
-                r, _ = eq.eval_residual(xv)
+                r, rg = eq.eval_residual(xv)
                 gv = max(0.0, sgn * r)
-                mv_raw = max(mv_raw, gv)
+                if eq.is_linear and eq.linear_coeffs:
+                    rn = max((abs(v) for v in eq.linear_coeffs.values()), default=1.0)
+                else:
+                    rn = max((abs(v) for v in rg.values()), default=1.0)
+                eff_v = max(gv, gv / rn) if (0.0 < rn < 1.0) else gv
+                mv_raw = max(mv_raw, eff_v)
                 mv_scaled = max(mv_scaled, gv / ineq_scales[idx])
             return mv_raw, mv_scaled
 
@@ -808,6 +822,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         # Final KKT stationarity residual on UNSCALED original Lagrangian gradient projected onto [lo, up].
         # Scale tolerance by objective gradient norm (NEVER by abs(obj_val), which masks large-offset non-optima!).
+        final_obj_grad = [0.0] * n
         try:
             _, final_obj_grad = eval_objective_raw(x)
             obj_grad_norm = max((abs(g) for g in final_obj_grad), default=0.0)
@@ -867,22 +882,83 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if abs(x[j]) > 10.0 or abs(grad_l) < 1e-3:
                         large_checks_done += 1
                         max_step = min(max(1.0, abs(x[j])), dist_to_bnd)
-                        imp_tol = max(1e-6, 1e-12 * abs(cur_min_obj))
-                        local_tol = max(1e-9, 1e-13 * abs(cur_min_obj))
+                        obj_ulp = math.ulp(max(1.0, abs(cur_min_obj)))
+                        imp_tol = max(1e-6, 64.0 * obj_ulp)
+                        local_tol = max(1e-9, 16.0 * obj_ulp)
                         try:
-                            xp_small = list(x)
-                            xp_small[j] = x[j] + 0.01 * max_step * d_sign
-                            sv1, sv2 = compute_violations(xp_small)
-                            if sv1 <= max(1e-6, base_vraw + 1e-9) and sv2 <= max(1e-6, base_vscl + 1e-9):
-                                po_small, _ = eval_objective_raw(xp_small)
-                                if math.isfinite(po_small) and po_small < cur_min_obj - local_tol:
+                            # Adaptively backtrack the probe step when an equation constraint blocks a
+                            # full 50% step (e.g., x.l=1e10 with c.. x =l= 1.0004e10).
+                            g_cur_j = final_obj_grad[j]
+                            feas_vraw_lim = max(1e-9, base_vraw + 1e-9)
+                            feas_vscl_lim = max(1e-9, base_vscl + 1e-9)
+                            min_step = max(
+                                1e-12 * max(1.0, abs(x[j])),
+                                1e-6 / max(abs(g_cur_j), 1e-18) if math.isfinite(g_cur_j) and g_cur_j != 0.0 else 0.0,
+                            )
+                            big_delta = 0.5 * max_step
+                            last_infeas: Optional[float] = None
+                            for _ in range(48):
+                                if big_delta < min_step or time.perf_counter() >= deadline:
+                                    break
+                                xp_big = list(x)
+                                xp_big[j] = x[j] + big_delta * d_sign
+                                bv1, bv2 = compute_violations(xp_big)
+                                if bv1 > feas_vraw_lim or bv2 > feas_vscl_lim:
+                                    last_infeas = big_delta
+                                    big_delta *= 0.5
+                                    continue
+                                if last_infeas is not None:
+                                    # Refine the feasible step toward the constraint boundary via bisection
+                                    lo_d, hi_d = big_delta, last_infeas
+                                    for _ in range(12):
+                                        if time.perf_counter() >= deadline:
+                                            break
+                                        mid_d = 0.5 * (lo_d + hi_d)
+                                        xp_mid = list(x)
+                                        xp_mid[j] = x[j] + mid_d * d_sign
+                                        mv1, mv2 = compute_violations(xp_mid)
+                                        if mv1 <= feas_vraw_lim and mv2 <= feas_vscl_lim:
+                                            lo_d = mid_d
+                                        else:
+                                            hi_d = mid_d
+                                    big_delta = lo_d
                                     xp_big = list(x)
-                                    xp_big[j] = x[j] + 0.5 * max_step * d_sign
-                                    bv1, bv2 = compute_violations(xp_big)
-                                    if bv1 <= max(1e-6, base_vraw + 1e-9) and bv2 <= max(1e-6, base_vscl + 1e-9):
-                                        po_big, _ = eval_objective_raw(xp_big)
-                                        if math.isfinite(po_big) and po_big < min(cur_min_obj - imp_tol, po_small):
-                                            has_feasible_large_descent = True
+                                    xp_big[j] = x[j] + big_delta * d_sign
+                                xp_small = list(x)
+                                xp_small[j] = x[j] + 0.1 * big_delta * d_sign
+                                sv1, sv2 = compute_violations(xp_small)
+                                if sv1 > feas_vraw_lim or sv2 > feas_vscl_lim:
+                                    last_infeas = big_delta
+                                    big_delta *= 0.5
+                                    continue
+                                po_small, g_small_vec = eval_objective_raw(xp_small)
+                                val_small_ok = math.isfinite(po_small) and po_small < cur_min_obj - local_tol
+                                # Offset-invariant gradient check for huge-offset flat tails (e.g. 1e14 + log(x),
+                                # 1e16*(power(x, 1e-16) - 1)) where float64 ULP masks small log/power gains.
+                                # Safe for constrained and unconstrained models because sv1/sv2 and bv1/bv2
+                                # verify primal feasibility along the step and raw objective gradient signs match.
+                                grad_small_ok = (
+                                    math.isfinite(g_cur_j)
+                                    and (g_cur_j * d_sign) < 0.0
+                                    and math.isfinite(g_small_vec[j])
+                                    and (g_small_vec[j] * d_sign) < 0.0
+                                )
+                                if val_small_ok or grad_small_ok:
+                                    po_big, g_big_vec = eval_objective_raw(xp_big)
+                                    val_big_ok = (
+                                        val_small_ok
+                                        and math.isfinite(po_big)
+                                        and po_big < min(cur_min_obj - imp_tol, po_small)
+                                    )
+                                    grad_big_ok = (
+                                        grad_small_ok
+                                        and math.isfinite(g_big_vec[j])
+                                        and (g_big_vec[j] * d_sign) < 0.0
+                                        and abs(0.5 * (g_cur_j + g_big_vec[j]) * big_delta) > 1e-5
+                                    )
+                                    if val_big_ok or grad_big_ok:
+                                        has_feasible_large_descent = True
+                                break
                         except (EvaluationError, OverflowError, ValueError):
                             pass
 
@@ -998,7 +1074,7 @@ def _find_eliminable_obj_eq(
     containing: list[EquationIR] = []
     for eq in problem.equations:
         if eq.is_linear:
-            if abs(eq.linear_coeffs.get(obj_col, 0.0)) > 1e-15:
+            if eq.linear_coeffs.get(obj_col, 0.0) != 0.0:
                 containing.append(eq)
         else:
             if eq.nl_node is None:
