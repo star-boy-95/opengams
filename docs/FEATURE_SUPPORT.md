@@ -38,12 +38,12 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `Variables` (`Free`, `Positive`, `Negative`, `Binary`, `Integer`), inline `/ ... /` bounds | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `Equations` (`=e=`, `=l=`, `=g=`, `=n=`), `Model` (`/ all - eq /`), `Solve` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Abort`, `Display` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`; wider options & `conopt4` notice planned | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py` (`conopt4` → `ipopt` notice); wider options planned | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `Singleton Set`, `Acronyms` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `Put` files & `put_utility` (`shell` opt-in `--allow-exec`) | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `Execute` (opt-in `--allow-exec`, built-in `gdxxrw` hook) | Not Supported | Planned in M3/M4 | [#13](https://github.com/star-boy-95/opengams/issues/13), [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `execute_load`, `execute_unload` | Partly Supported | OGDX JSON supported (`tests/test_opengams.py`); binary `.gdx` & `execute_loaddc` in M3 | [#12](https://github.com/star-boy-95/opengams/issues/12) |
-| Large scalar `.gms` models (>2,000 terms, ~10k equations) | Not Supported | Hits `RecursionError` on `fixtures/qcp.gms` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
+| Large scalar `.gms` models (>2,000 terms, ~10k equations) | Supported | `tests/test_m1_nonlinear.py` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
 
 ---
 
@@ -53,7 +53,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 |---|---|---|---|
 | `sum`, `min`, `max`, `abs`, `sign`, `mod`, `round`, `floor`, `ceil`, `trunc`, `sqr`, `sqrt`, `exp`, `log`, `log10`, `log2`, `power`, trig | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `ord`, `card`, `sameas`, `diag`, `ifthen` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Not Supported | Planned in M1 | [#7](https://github.com/star-boy-95/opengams/issues/7) |
+| `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Supported | `tests/test_m1_nonlinear.py` (smoothing parameter must be constant in equations) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `prod`, `smin`, `smax`, `mapval`, `uniform`, `timeElapsed`, `execError` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Exact `EPS` semantics (`$` truthiness, `EPS`-only sum stays `EPS`, `/ EPS` errors) | Partly Supported | Basic `eps_keys` tracking (`tests/test_reaudit_fixes.py`); full propagation in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 
@@ -68,7 +68,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Set `.tl`, `.te`, `.val`, `.pos` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Load domain projections `.dim1`–`.dim7` | Not Supported | Planned in M3 | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |
-| Model status & extended attrs (`solvestat`, `modelstat`, `numinfes`, `suminfes`, `numequ`, `numvar`, `optfile`, `solvelink`, `savepoint`, `resusd`, `resgen`, `iterusd`, `domlim`) | Not Supported | `domlim` in M1; remaining in M4 (`solvelink` modes in Post-P3) | [#7](https://github.com/star-boy-95/opengams/issues/7), [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `iterusd` | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
+| Model attrs `numinfes`, `suminfes`, `optfile`, `solvelink`, `savepoint`, `resgen` | Not Supported | Planned in M4 (`solvelink` modes in Post-P3) | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 
 ---
 
@@ -79,8 +80,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `LP`, `RMIP` (`simplex`, `highs`, `scipy`, `glpk`) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
 | `MIP` (`bnb`, `highs`, `scipy`, `glpk`) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
 | `NLP`, `QCP`, `DNLP` via built-in `auglag` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` (small/medium problems) | — |
-| `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Not Supported | Planned in M1 | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
-| `CNS` (Constrained Nonlinear Systems) | Not Supported | Planned in M1 | [#7](https://github.com/star-boy-95/opengams/issues/7) |
+| `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
+| `CNS` (Constrained Nonlinear Systems) | Supported | `tests/test_m1_nonlinear.py` (solving requires `ipopt`) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `MCP` (Mixed Complementarity Problems) | Not Supported | Post-MANAGE-WB Phase 1 | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `MINLP` (Mixed-Integer Nonlinear Programs) | Not Supported | Post-MANAGE-WB Phase 3 | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 

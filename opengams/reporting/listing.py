@@ -33,6 +33,7 @@ MODEL_STATUS_LABELS = {
     ModelStatus.INTEGER_INFEASIBLE: "10 Integer Infeasible",
     ModelStatus.ERROR_UNKNOWN: "13 Error Unknown",
     ModelStatus.NO_SOLUTION: "14 No Solution Returned",
+    ModelStatus.SOLVED: "16 Solved",
 }
 
 
@@ -129,8 +130,12 @@ def _format_solve_record(
     # Solve summary
     lines.append("               S O L V E      S U M M A R Y")
     lines.append("")
-    lines.append(f"     MODEL   {prob.model_name:<20} OBJECTIVE  {prob.objective_var}")
-    lines.append(f"     TYPE    {prob.problem_type.value.upper():<20} DIRECTION  {prob.sense.value.upper()}")
+    if prob.objective_var:
+        lines.append(f"     MODEL   {prob.model_name:<20} OBJECTIVE  {prob.objective_var}")
+        lines.append(f"     TYPE    {prob.problem_type.value.upper():<20} DIRECTION  {prob.sense.value.upper()}")
+    else:
+        lines.append(f"     MODEL   {prob.model_name}")
+        lines.append(f"     TYPE    {prob.problem_type.value.upper()}")
     lines.append(f"     SOLVER  {res.solver_name.upper():<20} FROM LINE  {sr.line}")
     lines.append("")
     lines.append(f"**** SOLVER STATUS     {SOLVE_STATUS_LABELS.get(res.solve_status, str(res.solve_status))}")

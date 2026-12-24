@@ -51,3 +51,17 @@ jobs:
         run: python -m unittest discover -s tests -v
       - name: Verify opengams CLI entrypoint
         run: opengams solvers
+
+  test-ipopt:
+    name: Test with IPOPT
+    runs-on: instabox-medium
+    # cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
+    container: python:3.13-trixie
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install IPOPT and package with the ipopt extra
+        run: |
+          apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
+          pip install -e ".[ipopt]"
+      - name: Run test suite with IPOPT enabled
+        run: python -m unittest discover -s tests -v

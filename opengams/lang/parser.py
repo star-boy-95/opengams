@@ -696,7 +696,10 @@ class GAMSParser:
                 break
 
         self.consume_optional_semicolon()
-        if not objective:
+        if problem_type == "cns":
+            if objective:
+                raise ParseError("Solve ... using CNS takes no objective variable or direction", kw.line, kw.col)
+        elif not objective:
             raise ParseError("Solve statement missing objective variable (minimizing/maximizing <var>)", kw.line, kw.col)
 
         return ast.SolveStmt(
@@ -1364,6 +1367,7 @@ class GAMSParser:
 
 
 BUILTIN_FUNCTIONS = {
+    "ncpvupow", "ncpvusin", "sigmoid",
     "exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "power",
     "sin", "cos", "tan", "arcsin", "arccos", "arctan",
     "min", "max", "round", "floor", "ceil", "trunc", "mod", "sign",

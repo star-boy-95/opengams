@@ -229,9 +229,9 @@ class ModelDecl(Statement):
 @dataclass
 class SolveStmt(Statement):
     model_name: str = ""
-    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp
+    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp, cns
     sense: str = "minimizing"  # minimizing, maximizing
-    objective: str = ""
+    objective: str = ""  # empty for cns
 
 
 @dataclass
