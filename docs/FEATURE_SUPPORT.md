@@ -171,7 +171,7 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 - The end of the program ends the threads. Solves that have not started are dropped, running ones are waited for, at most until their `resLim`. The log names solves that were never collected.
 - `holdFixed` is ignored for these solves, as in GAMS, unless `option holdFixedAsync = 1`.
 - After `solveLink` 4 and 7 the handle stays valid; GAMS forgets it.
-- **Speed**: threads share one Python interpreter. HiGHS, SciPy, GLPK and Bonmin compute in parallel. The built-in solvers and IPOPT (one at a time, since its linear solver MUMPS is not safe in several threads) gain nothing, and `resLim` counts the time they wait for each other.
+- **Speed**: threads share one Python interpreter. HiGHS, GLPK and Bonmin compute in parallel; whether SciPy does depends on its version. The built-in solvers and IPOPT (one at a time, since its linear solver MUMPS is not safe in several threads) gain nothing, and `resLim` counts the time they wait for each other.
 
 ---
 
