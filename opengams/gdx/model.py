@@ -79,7 +79,10 @@ def domain_dimension(
         else:
             opened.add(name)
             todo.extend(missing)
-    return sum(known[name] for name in domain)
+    total = sum(known[name] for name in domain)
+    if total > MAX_DIM:
+        raise OpenGAMSError(f"The domain ({', '.join(domain)}) has more than {MAX_DIM} index positions")
+    return total
 
 
 @dataclass

@@ -494,6 +494,43 @@ class LoadConsistencyTests(DataCase):
                     load_ogdx(ctx, path)
                 self.assertEqual(snapshot(ctx), before)
 
+    def test_direct_ogdx_load_with_an_oversized_domain_changes_nothing(self):
+        path = Path(self.path("big.ogdx.json"))
+        source = ("Set i / old /, ij(i,i) / old.old /, s / old /; Parameter p(i) / old 5 /; Variable x(i); x.l(i) = 3;\n"
+                  "Equation e(i); e(i).. x(i) =g= 1;")
+        new_i = {"i": {"domain": ["*"], "elements": [["new"]]}}
+        new_ij = {**new_i, "ij": {"domain": ["i", "i"], "elements": [["new", "new"]]}}
+        empty_ij = {**new_i, "ij": {"domain": ["i", "i"], "elements": []}}
+
+        def payload(section, name, domain, sets):
+            data = {"sets": dict(sets)}
+            data.setdefault(section, {})[name] = {"domain": domain}
+            return data
+
+        def attempt(data):
+            path.write_text(json.dumps(data))
+            ctx = self.run_gams(source)
+            before = snapshot(ctx)
+            with self.assertRaisesRegex(OpenGAMSError, "more than 20 index positions"):
+                load_ogdx(ctx, path)
+            self.assertEqual(snapshot(ctx), before)
+
+        symbols = (("sets", "s", "t"), ("parameters", "p", "q"), ("variables", "x", "y"), ("equations", "e", "f"))
+        for section, old, new in symbols:
+            for name in (old, new):
+                for sets in (new_i, new_ij, empty_ij):  # ij only in the model, filled, empty
+                    with self.subTest(section=section, name=name, sets=list(sets)):
+                        attempt(payload(section, name, ["ij"] * 11, sets))
+            with self.subTest(section=section, stars=21):
+                attempt(payload(section, new, ["*"] * 21, new_i))
+            path.write_text(json.dumps(payload(section, new, ["ij"] * 10, new_ij)))  # 20 positions are fine
+            ctx = self.run_gams(source)
+            load_ogdx(ctx, path)
+            table = {"sets": ctx.sets, "parameters": ctx.params, "variables": ctx.vars, "equations": ctx.eqs}[section]
+            self.assertEqual(ctx.dimension(table[new].domain), 20)
+        with self.subTest(elements=21):
+            attempt({"sets": {**new_i, "t": {"domain": [], "elements": [["a"] * 21]}}})
+
     def test_many_chained_sets_load_in_linear_time(self):
         sets = {"s0": {"domain": ["*", "*"]}, **{f"s{n}": {"domain": [f"s{n - 1}"]} for n in range(1, 20_000)}}
         Path(self.path("long.ogdx.json")).write_text(json.dumps({"sets": dict(reversed(sets.items()))}))

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EQU_TYPES, domain_dimension
+from opengams.gdx.model import EQU_TYPES, MAX_DIM, domain_dimension
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -230,6 +230,8 @@ def load_ogdx(
         desc = str(sdata.get("description", ""))
         elems_raw = _require_list(sdata.get("elements", []), f"set {low!r}.elements")
         elems = [_parse_key(el, f"set {low!r}.elements[{i}]") for i, el in enumerate(elems_raw)]
+        if any(len(elem) > MAX_DIM for elem in elems):
+            raise OpenGAMSError(f"Set {low!r} has elements with more than {MAX_DIM} index positions")
         staged_sets.append((low, dom, desc, elems))
 
     staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
