@@ -462,6 +462,8 @@ class IPOPTSolver(SolverBackend):
             model, start = (subproblem, points[-1]) if subproblem else _gap_problem(problem, x)
             session = _Session(model, deadline)
             session.iterations = iterations
+            if not len(session.system.jac_rows):
+                break  # constants only, which IPOPT refuses
             run = session.solve(np.array(start))
             iterations = session.iterations
             first = first or run
@@ -469,27 +471,26 @@ class IPOPTSolver(SolverBackend):
             if not all(map(math.isfinite, point)):
                 break
             points.append([min(max(value, v.lower), v.upper) for value, v in zip(point, problem.variables)])
-            if is_solution(problem, points[-1]) or iterations >= session.iterlim or time.perf_counter() > deadline:
-                break
             subproblem, at_bound = _reduced_problem(problem, points[-1])
-            if subproblem is None or at_bound in tried or len(tried) == 5:
+            if subproblem is None:
+                break
+            points.append([v.lower if v.lower == v.upper else value
+                           for value, v in zip(points[-1], subproblem.variables)])
+            if (is_solution(problem, points[-1]) or not subproblem.equations or at_bound in tried or len(tried) == 5
+                    or iterations >= session.iterlim or time.perf_counter() > deadline):
                 break
             tried.add(at_bound)
-            if not subproblem.equations:
-                points.append([v.lower if v.lower == v.upper else value
-                               for value, v in zip(points[-1], subproblem.variables)])
-                break
 
         def gap(point: list[float]) -> float:
             failures = complementarity_failures(problem, point)
             return math.inf if failures is None else sum(amount for amount, _ in failures)
 
-        raw_msg = first.info["status_msg"]
+        raw_msg = first.info["status_msg"] if first else "no equation contains a variable"
         failure = SolveStatus.NORMAL_COMPLETION
-        if first.status not in (_SOLVED, _ACCEPTABLE, 2):
+        if first and first.status not in (_SOLVED, _ACCEPTABLE, 2):
             failure = _FAILURES.get(first.status, (SolveStatus.TERMINATED_BY_SOLVER, None))[0]
         return mcp_result(
-            problem, self.name, min(points, key=gap), failure, iterations,
+            problem, self.name, min(reversed(points), key=gap), failure, iterations,
             f"IPOPT: {raw_msg.decode() if isinstance(raw_msg, bytes) else raw_msg}", t0)
 
     @staticmethod

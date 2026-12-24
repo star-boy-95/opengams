@@ -221,7 +221,8 @@ class MatchingTests(unittest.TestCase):
         for rhs, level in ((0, 2.0), (3, 7.0)):
             ctx = run(source.format(rhs, "x.lo = 2; x.up = 7;"))
             self.assertEqual((outcome(ctx).model_status, ctx.vars["x"].level[()]), (ModelStatus.OPTIMAL, level))
-        self.assertFalse(outcome(run(source.format(0, ""))).is_optimal)
+        for solver in (*SOLVERS, None):
+            self.assertFalse(outcome(run(source.format(0, ""), solver)).is_optimal)
 
     def test_variable_list(self):  # as MANAGE-WB's e_einn:(einn | frontBGP)
         source = "Variables x, y; Equations e; e.. x + y =e= 3; {} Model m / e:(x|y) /; m.holdfixed = {}; Solve m using MCP;"
@@ -326,7 +327,6 @@ option seed = 1;
 a(i,j) = (uniform(0,0.8)/card(i)) $ (uniform(0,1) < {density});
 cost(i) = uniform(0.5,2) * (1 + 0.7$(mod(ord(i),3) = 0));
 share(i) = 1/card(i);
-Set twin(i,j) 'j can be made by the process of i'; twin(i,j) = no;
 Positive Variables y(i), old(i), p(i), w(f); Variable income;
 Equations zero(i), zeroOld(i), market(i), factor(f), budget;
 zero(i)..    sum(j, a(j,i)*p(j)) + cost(i)*sqrt(w('k')*w('l')) =g= p(i);
@@ -460,7 +460,7 @@ class RefusalTests(unittest.TestCase):
             ("-1 - 1e-3*x =g= 0", "x.lo = 0;"),
             ("sqr(x) =e= -1", "x.l = 2;"),
             ("sqr(x) =e= -1e-7", "x.l = 2;"),
-            ("exp(-x) =e= 0", ""),  # only in the limit
+            ("1/(1 + sqr(x)) =e= 0", "x.l = 1;"),  # only in the limit
             ("-1/(1 + x) =g= 0", "x.lo = 0;"),  # so is this
         ):
             self.assertUnsolved(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;")
