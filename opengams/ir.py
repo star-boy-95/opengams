@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import itertools
 import math
+import random
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
@@ -494,20 +496,54 @@ def misjudged_rows(problem: OptimizationProblem, x: Sequence[float]) -> list[str
 
 
 def _nonlinear_row_differs(eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]]) -> bool:
-    slack = STRICT_TOLERANCE
-    for point in points:
-        try:
-            value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
-            exact = exact_residual(eq, point)
-        except (OpenGAMSError, ArithmeticError, ValueError):
-            continue
-        allowed = _float_slack(eq, grad, point)
-        # Away from a solution lhs - rhs may be large itself, and then its last digits are only rounded
-        if exact is not None and abs(value - exact) > max(allowed, 1e-15 * abs(value)):
-            return True
-        slack = min(slack, allowed)
+    slacks = [_slack_unless_different(eq, point) for point in points]
+    if None in slacks:
+        return True
     node = eq.exact() if eq.exact is not None else None
-    return node is not None and loses_constants(node, lambda col: (variables[col].lower, variables[col].upper), 1e-3 * slack)
+    if node is None:
+        return False
+    found = loses_constants(node, lambda col: (variables[col].lower, variables[col].upper),
+                            1e-3 * min(STRICT_TOLERANCE, *slacks), min(STRICT_TOLERANCE, max(slacks)))  # type: ignore[type-var]
+    if found is not None:
+        return found
+    # Rounding matters far out if large terms cancel there, as in (1 + 1e-16)*sqr(y) - (sqr(y + 1) - 2*y - 1)
+    rng = random.Random(0)
+    point = list(points[0])
+    columns = sorted(col for col in node.referenced_vars() if col >= 0)
+    for size, bound in itertools.product((1e2, 1e6, 1e12), (0, 1, None)):  # the others at a bound, or anywhere
+        for col in columns:
+            ends = variables[col].lower, variables[col].upper
+            low, high = max(ends[0], min(ends[1], 0.0) - size), min(ends[1], max(ends[0], 0.0) + size)
+            if (low, high) == ends:
+                point[col] = rng.uniform(low, high) if bound is None else ends[bound]
+            else:
+                point[col] = rng.choice([v for v, end in zip((low, high), ends) if v != end]) * rng.uniform(0.5, 1.0)
+        if _cancels(eq, point) and _slack_unless_different(eq, point) is None:
+            return True
+    return False
+
+
+def _cancels(eq: EquationIR, point: Sequence[float]) -> bool:
+    """Whether lhs - rhs is so much smaller than a number in it that rounding may decide its sign."""
+    if eq.nl_node is None:
+        return True
+    try:
+        values = eq.nl_node.node_values(point)
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return False  # undefined there
+    return abs(values[-1]) <= 1e-6 * max(map(abs, values))
+
+
+def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[float]:
+    """How far floats may be off in the row at a point; None if they are further off."""
+    try:
+        value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
+        exact = exact_residual(eq, point)
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return STRICT_TOLERANCE
+    slack = _float_slack(eq, grad, point)
+    # Away from a solution lhs - rhs may be large itself, and then its last digits are only rounded
+    return None if exact is not None and abs(value - exact) > max(slack, 1e-15 * abs(value)) else slack
 
 
 def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:

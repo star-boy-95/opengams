@@ -17,7 +17,7 @@ from pathlib import Path
 
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.model import is_eps
-from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR
+from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, misjudged_rows
 from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
 from opengams.lang.precise import _amplified, affine_intervals, loses_constants, precise_interval, precise_value
@@ -961,20 +961,54 @@ class CertificationTests(Case):
                   lambda t: NLBinOp("**", y, t), lambda t: NLBinOp("**", t, NLConst(rng.choice((-2.0, -0.5, 0.5, 1.5, 3.0)))),
                   lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("*", NLConst(rng.choice((1e-3, 7.0, 1e8))), t)]
         cleared = 0
-        for _ in range(1500):
-            node = NLBinOp(rng.choice("*+"), lost, rng.choice((x, y, NLUnaryOp("exp", x))))
+        rounded = NLBinOp("+", NLConst(1.0), NLConst(1e-16))
+        for number in 750 * [lost, rounded]:
+            node = NLBinOp(rng.choice("*+"), number, rng.choice((x, y, NLUnaryOp("exp", x))))
             for _ in range(rng.randint(1, 4)):
                 node = rng.choice(shapes)(node)
             boxes = [(low, low * rng.choice((1.0, 3.0, 1e3))) for low in (10.0 ** rng.uniform(-3, 2) for _ in range(2))]
-            if loses_constants(node, boxes.__getitem__, 1e-9):
+            if loses_constants(node, boxes.__getitem__, 1e-9, 1e-9) is not False:
                 continue
             cleared += 1
             for _ in range(3):
                 point = [rng.choice((*box, rng.uniform(*box))) for box in boxes]
                 exact = precise_value(node, point)
+                try:
+                    value = node.value_at(point)
+                except OpenGAMSError:
+                    continue  # exp(448)**-2 underflows, and is a divisor
                 if exact is not None:
-                    self.assertAlmostEqual(node.value_at(point), exact, delta=1.1e-9 + 1e-12 * abs(exact))
+                    self.assertAlmostEqual(value, exact, delta=2.2e-9 + 1e-12 * abs(exact))
         self.assertGreater(cleared, 200)
+
+    def test_rounded_coefficients_of_terms_that_cancel(self):
+        # (1 + 1e-16)*sqr(y) is only rounded, but the other terms cancel sqr(y): 1e-16*1e18 = 100 decides at y = 1e9
+        other = "(sqr(y + 1) - 2*y - 1)"
+        base = f"(1 + 1e-16)*sqr(y) - {other}"
+        for row in (f"2 - ({base})", f"2 - 10*({base})*max(0, 0.5 - x)", f"2 - ({base}) + w", f"2 - abs({base})",
+                    f"2 - (abs((1 + 1e-16)*sqr(y)) - {other})", "2 - (power(y + (1 + 1e-16), 3) - power(y + 1, 3))"):
+            for bound, upper, kind in itertools.product(("1e9", "inf"), (1, 4), ("nlp", "qcp")):
+                self.refused(f"Positive Variables x, y, w; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= {row}; "
+                             f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+        self.refused("Positive Variables x, y, z; x.up = 1; y.up = 1e9; z.up = 1; Equation e; "
+                     f"e.. sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other}); Model m /all/; Solve m using nlp min x;",
+                     self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+
+    def test_rounded_coefficients_of_ordinary_rows(self):
+        # Far more than rounding can do to them is needed to change what these rows say
+        for row in ("x + y/3 + sqr(max(0, x - 5))", "x + 1/3*y + sqr(y)/7", "sqr(x) + sqr(y/3)", "x + sqr(y/3 + 0.1)",
+                    "x*(0.3*p**(1/3) + (1 - 0.3)*q**(1/3))**3/(1 + t)", "x*(1 + t) + p*q*(1 + t)"):
+            for bound in ("100", "1e6", "inf"):
+                with self.subTest(row, bound=bound):
+                    problem = GAMSRuntime(check_only=True).run_source(
+                        "Scalar t / 0.15 /; Positive Variables x, y, p, q; x.lo = 0.1; x.up = 9; y.l = 1; p.l = 1; q.l = 1; "
+                        f"y.up = {bound}; p.up = {bound}; q.up = {bound}; Equation e; e.. {row} =g= 1; Model m /all/; "
+                        "Solve m using nlp min x;").solves[-1].problem
+                    self.assertEqual(misjudged_rows(problem, []), [])
+        # Prices and quantities on both sides could cancel, but they do not
+        self.accepted("Scalar t / 0.15 /; Positive Variables x, y, p, q; x.lo = 0.1; x.up = 9; y.fx = 1; p.fx = 1; q.lo = 0.1; q.l = 1; "
+                      "Equation e; e.. x*(1 + t) + p*q*(1 + t) =e= y*p*0.7*1.1 + 1.53 + q*(1 + t); "
+                      "Model m /all/; Solve m using nlp min x;", 2.0, (None,), 5)
 
     def test_the_error_of_every_operation_is_bounded(self):
         rng = random.Random(3)

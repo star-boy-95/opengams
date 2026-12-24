@@ -20,6 +20,7 @@ from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLS
 Interval = tuple[float, float]
 _Range = tuple[Decimal, Decimal]
 _Term = Union[int, tuple]
+_Errors = tuple[float, float, float]  # from numbers that floats lose; from those they round; the latter relative to the value
 _Form = tuple[_Range, dict[int, _Range]]  # constant and coefficients of variables that are only known as ranges
 
 UNKNOWN: Interval = (-math.inf, math.inf)
@@ -29,6 +30,7 @@ _KNOWN = 1e-9  # and one this narrow stands for a number
 
 _ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
 _ANY = Decimal("-inf"), Decimal("inf")
+_EXACTLY: _Errors = (0.0, 0.0, 0.0)
 _EXP_MAX = 711  # exp, sinh and cosh of more overflow a float
 _TINY = Decimal("1e-400")  # bounds what underflows a float by far
 _PI = (Decimal("3.14159265358979323846264338327950288419716939937510"), Decimal("3.14159265358979323846264338327950288419716939937511"))
@@ -83,15 +85,22 @@ def absent_bounds(root: NLNode) -> dict[int, Interval]:
     return {node.col: (node.lower, node.upper) for node in _post_order(root) if isinstance(node, NLAbsent)}
 
 
-def loses_constants(root: NLNode, bounds: Callable[[int], Interval], limit: float) -> bool:
-    """Whether constants or coefficients that floats lose may change the value of the graph by more than ``limit``.
+def loses_constants(root: NLNode, bounds: Callable[[int], Interval], limit: float, rounding: float) -> Optional[bool]:
+    """Whether constants or coefficients that floats change may change the value of the graph by too much.
 
     No point is sampled, since a lost factor does not show where its partner vanishes. The largest effect within the
-    bounds of the variables is followed through every operation instead; where there is no bound for it, the answer is yes.
+    bounds of the variables is followed through every operation instead. For numbers that are lost it must stay below
+    ``limit``, or the answer is yes. For those that are only rounded, such as 1/3, it must stay below ``rounding``;
+    where it has no bound, as with most variables of an economic model, the answer is None: it depends on the point.
     """
     order = _post_order(root)
-    # Most graphs lose nothing at all, and then the ranges are not needed
-    return all(rules.loses(order) and rules.loses(order, bounds, limit) for rules in map(_Rules, PRECISIONS))
+    found: Optional[bool] = True
+    for rules in map(_Rules, PRECISIONS):
+        # Most graphs change no number at all, and then the ranges are not needed
+        found = rules.loses(order) and rules.loses(order, bounds, limit, rounding)
+        if not found:
+            break
+    return found
 
 
 def middle(interval: Interval) -> Optional[float]:
@@ -139,11 +148,29 @@ def _outward(value: Decimal, direction: float) -> float:
 def _gap(value: float, exact: _Range) -> float:
     if exact[0] == exact[1] == value:  # also where both are infinite
         return 0.0
-    return max(abs(_outward(end, math.inf if end > value else -math.inf) - value) for end in exact)
+    return float(max(abs(end - Decimal(value)) for end in exact))
 
 
 def _times(a: float, b: float) -> float:
     return a * b if a and b else 0.0  # no error stays none, whatever multiplies it
+
+
+def _all_errors(op: str, ranges: Sequence[_Range], found: Sequence[_Errors]) -> _Errors:
+    """The errors of an operation, of which some keep relative errors relative."""
+    lost, rounded, shares = (list(errors) for errors in zip(*found))
+    share = 0.0
+    if any(shares) or any(rounded):
+        sizes = [float(max(map(abs, ends))) for ends in ranges]
+        if op in ("*", "/"):
+            share, shares = sum(shares), []
+        elif op in ("min", "max", "abs", "sqrt"):
+            share, shares = max(shares), []
+        elif op == "**" and ranges[0][0] >= 0 and sizes[1] < math.inf:
+            # No positive float has a logarithm beyond 745. A rounded exponent is not 0, so that 0 stays 0 as well
+            share, shares = sizes[1] * shares[0] + 745.0 * (sizes[1] * shares[1] + rounded[1]), []
+            rounded[1] = 0.0
+        rounded = [error + _times(part, size) for error, part, size in zip(rounded, shares, sizes)] if shares else rounded
+    return _amplified(op, ranges, lost), _amplified(op, ranges, rounded), share
 
 
 def _amplified(op: str, ranges: Sequence[_Range], errors: Sequence[float]) -> float:
@@ -209,7 +236,7 @@ class _Rules:
         traps = [DivisionByZero, InvalidOperation, Overflow]
         self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
         self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
-        self.terms: dict[_Term, tuple[_Range, float]] = {}  # range and error of the terms of ``loses``
+        self.terms: dict[_Term, tuple[_Range, _Errors]] = {}  # range and errors of the terms of ``loses``
 
     def affine(self, order: list[NLNode], fixed: Mapping[int, float]) -> Optional[_Form]:
         """The last node as a linear form of all variables. Other nodes may be unknown as long as they cancel."""
@@ -249,7 +276,9 @@ class _Rules:
         last = id(order[-1])
         return forms.get(last) or ((values[last], {}) if last in values else None)
 
-    def loses(self, order: list[NLNode], bounds: Optional[Callable[[int], Interval]] = None, limit: float = 0.0) -> bool:
+    def loses(
+        self, order: list[NLNode], bounds: Optional[Callable[[int], Interval]] = None, limit: float = 0.0, rounding: float = 0.0
+    ) -> Optional[bool]:
         """Follow constants and coefficients in floats and in intervals; without bounds, any difference counts."""
         parts: dict[int, _Part] = {}
         keys: dict[int, _Term] = {}  # equal for equal expressions
@@ -265,7 +294,7 @@ class _Rules:
                     keys[id(node)] = node.col
                     if bounds is not None:
                         low, high = (node.lower, node.upper) if isinstance(node, NLAbsent) else bounds(node.col)
-                        self.terms[node.col] = (Decimal(low), Decimal(high)), 0.0
+                        self.terms[node.col] = (Decimal(low), Decimal(high)), _EXACTLY
                     parts[id(node)] = _Part(0.0, (_ZERO, _ZERO), {node.col: (1.0, (_ONE, _ONE))})
                     continue
                 name = (op, getattr(node, "mu", None), node.value if isinstance(node, NLConst) else None,
@@ -287,7 +316,10 @@ class _Rules:
                 else:
                     part = self.term(node, op, children, [keys[id(child)] for child in nodes], names, bounds is not None)
                 parts[id(node)] = part
-            return not self.effect(parts[id(order[-1])]) <= limit
+            lost, rounded, _ = self.effect(parts[id(order[-1])], root=True)
+            if not lost <= limit or rounding < rounded < math.inf or bounds is None and rounded:
+                return True
+            return None if rounded == math.inf else False
         except (_Undecided, OpenGAMSError, ArithmeticError, ValueError):
             return True
 
@@ -300,10 +332,10 @@ class _Rules:
         if square:
             op, children, keys, nodes = "*", [children[0]] * 2, [keys[0]] * 2, [nodes[0]] * 2
         factors: list[Optional[_Part]] = []
-        operands: list[tuple[_Range, float]] = []
+        operands: list[tuple[_Range, _Errors]] = []
         for i, child in enumerate(children):
             factor: Optional[_Part] = None
-            operand = (_ONE, _ONE), 0.0
+            operand = (_ONE, _ONE), _EXACTLY
             if op in ("*", "/") and len(child.factors) == 1 and not (child.value or any(child.exact) or child.peak):
                 ((keys[i], number),) = child.factors.items()
                 factor = _Part(*number)
@@ -311,18 +343,18 @@ class _Rules:
             elif op == "/" and not child.factors:
                 keys[i], factor = ("1",), child
             else:
-                error = self.effect(child)
-                if not math.isfinite(error) or error and not ranges:
+                errors = self.effect(child)
+                if not math.isfinite(errors[0]) or any(errors) and not ranges:
                     raise _Undecided("a constant or coefficient is lost")
                 if ranges:
-                    operand = self.span(child), error
+                    operand = self.span(child), errors
             factors.append(factor)
             operands.append(operand)
         if op == "*":
             keys.sort(key=repr)
         term = names.setdefault(("term", op, getattr(node, "mu", None), *keys), ("", len(names)))
         if ranges and term not in self.terms:
-            (a, *rest), errors = zip(*operands)
+            (a, *rest), found = zip(*operands)
             try:
                 if op == "*":
                     span = self.sqr(a) if keys[0] == keys[1] else self.mul(a, rest[0])
@@ -332,7 +364,7 @@ class _Rules:
                     span = self.constant(node, {id(c): r for c, r in zip(nodes, (a, *rest))}, {})
             except (_Undecided, ArithmeticError, ValueError):
                 span = _ANY
-            self.terms[term] = span, _amplified(op, (a, *rest), errors)
+            self.terms[term] = span, _all_errors(op, (a, *rest), found)
         part = _Part(0.0, (_ZERO, _ZERO), {term: (1.0, (_ONE, _ONE))})
         for i, factor in enumerate(factors):
             if factor is not None:
@@ -348,21 +380,45 @@ class _Rules:
         except ArithmeticError:
             return _ANY
 
-    def effect(self, part: _Part) -> float:
-        """How far the part may be off because of numbers that floats lose; infinity if there is no bound for it."""
-        total = 0.0
-        for term, (value, exact) in ((None, (part.value, part.exact)), *part.factors.items()):
-            gap, size = _gap(value, exact), float(max(map(abs, exact)))
-            span, error = self.terms.get(term, (_ANY, 0.0)) if term is not None else ((_ONE, _ONE), 0.0)
-            total += _times(size, error)
-            # Not ordinary rounding, or the last of 128 digits, as in x/3 - x/3
-            if gap and not gap <= 1e-12 * size and not (gap <= 1e-60 and exact[0] <= Decimal(value) <= exact[1]):
-                total += _times(gap, float(max(map(abs, span)))) if gap <= 1e-15 else math.inf
+    def effect(self, part: _Part, root: bool = False) -> _Errors:
+        """How far the part may be off, see ``_Errors``."""
+        entries = [((_ONE, _ONE), _EXACTLY, part.value, part.exact)]
+        entries += [(*self.terms.get(term, (_ANY, _EXACTLY)), *number) for term, number in part.factors.items()]
+        lost = rounded = 0.0
+        shares: list[float] = []  # relative errors
+        sizes: list[float] = []
+        signs: set[int] = set()
+        for span, errors, value, exact in entries:
+            factor, reach = (float(max(map(abs, ends))) for ends in (exact, span))
+            if not factor and not value:
+                continue
+            lost += _times(factor, errors[0])
+            rounded += _times(factor, errors[1])
+            share, gap = errors[2], _gap(value, exact)
+            # The last of 128 digits, as in x/3 - x/3, is no difference
+            if gap and not (gap <= 1e-60 and exact[0] <= Decimal(value) <= exact[1]):
+                if gap <= 1e-12 * factor:
+                    share += gap / factor if gap > 1e-30 * factor else 0.0  # not the last of 40 digits either
+                else:
+                    lost += _times(gap, reach) if gap <= 1e-15 else math.inf
+            shares.append(share)
+            sizes.append(_times(factor, reach))
+            signs.add(0 if span[0] < 0 < span[1] else 1 if (span[1] > 0) == (value > 0) else -1)
         # sqr(x) + 1e16 - 1e16 has no wrong constant, but sqr(x) is gone
         if part.peak and not abs(part.value) >= 1e-6 * part.peak and any(isinstance(term, tuple) for term in part.factors):
-            rounding = part.peak * 2.0**-52
-            total += rounding if rounding <= _KNOWN else math.inf
-        return total
+            digits = part.peak * 2.0**-52
+            lost += digits if digits <= _KNOWN else math.inf
+        if not root and (len(sizes) < 2 or len(signs) == 1 and 0 not in signs):
+            return lost, rounded, max(shares, default=0.0)  # nothing cancels
+        finite, unbounded = sum(size for size in sizes if size < math.inf), sizes.count(math.inf)
+        for i, (share, size) in enumerate(zip(shares, sizes)):
+            if share:
+                # A term counts as far as the others can cancel it
+                others = math.inf if unbounded > (size == math.inf) else finite * (1 + 1e-12) - (size if size < math.inf else 0.0)
+                if root and not i and part.value and others == math.inf and share * size > _KNOWN:
+                    size = math.inf  # a constant as large as the variables may become
+                rounded += _times(share, min(size, others))
+        return lost, rounded, 0.0
 
     def summed(self, a: _Part, b: _Part, reuse: bool = False) -> _Part:
         factors = a.factors if reuse else dict(a.factors)
