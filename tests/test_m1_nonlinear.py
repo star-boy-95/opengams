@@ -445,13 +445,44 @@ class TestIPOPTCertification(unittest.TestCase):
                         self.assertFalse(ok)
 
     def test_return_to_same_point_is_certified_despite_rounding_noise(self):
-        # A genuine minimum at x = 1 of a nonconvex function; reported objectives differ by rounding only
-        source = """Variables z, x; Equation e; e.. z =e= 1e9 + sqr(sqr(x) - 1);
+        # A genuine minimum of a nonconvex function; reported points and objectives differ by rounding only
+        for shift in (0.0, 1e6):
+            for offset in (1e9, 1e14):
+                source = f"""Variables z, x; Equation e; e.. z =e= {offset!r} + sqr(sqr(x - {shift!r}) - 1);
+                    Model m /all/; Solve m using NLP min z;"""
+                ulp = math.ulp(offset)
+                noise = iter([0.0, 3 * ulp, -2 * ulp] + [0.0, 2 * ulp] * 9)
+                session, start = self.session(
+                    source, lambda _, x0: ([offset - next(noise), shift + 1.0 + 2 * math.ulp(shift)], [-1.0])
+                )
+                _, ok, why = session.confirm_minimum(session.solve(start))
+                self.assertTrue(ok, why)
+
+    def test_shifted_variable_does_not_hide_movement(self):
+        # Movement of 0.5 is tiny relative to x = 1e6, but reaches a better point
+        for offset, visible in ((0.0, True), (1e14, True), (1e17, False)):
+            for half in (0.5, 0.01):
+                best = offset - half * half
+                if visible and offset - best <= 1e-6:
+                    continue  # 1e-4 is not representable at 1e14; covered by the unresolved case below
+                source = f"""Variables z, x; Equation e; e.. z =e= {offset!r} - sqr(x - 1000000);
+                    x.lo = {1e6 - half!r}; x.up = {1e6 + half!r}; Model m /all/; Solve m using NLP min z;"""
+                session, start = self.session(
+                    source, lambda _, x0: ([offset, 1e6] if x0[1] in (0.0, 1e6) else [best, 1e6 + half], [-1.0])
+                )
+                run_, ok, why = session.confirm_minimum(session.solve(start))
+                if visible:
+                    self.assertEqual((run_.x.tolist(), ok), ([best, 1e6 + half], True), why)
+                else:
+                    self.assertFalse(ok)
+
+    def test_drop_is_followed_however_small_the_step(self):
+        source = """Variables z, x; Equation e; e.. z =e= -1e14*sqr(x - 1000); x.lo = 999.9999999; x.up = 1000.0000001;
             Model m /all/; Solve m using NLP min z;"""
-        noise = iter((0.0, 6e-6, -6e-6))
-        session, start = self.session(source, lambda _, x0: ([1e9 - next(noise), 1.0 + 1e-9 * x0[1]], [-1.0]))
-        _, ok, why = session.confirm_minimum(session.solve(start))
-        self.assertTrue(ok, why)
+        near = [-1e14 * (1000.0000001 - 1000.0) ** 2, 1000.0000001]
+        session, start = self.session(source, lambda _, x0: ([0.0, 1000.0] if x0[1] == 0.0 else near, [-1.0]))
+        run_, ok, why = session.confirm_minimum(session.solve(start))
+        self.assertEqual((run_.x.tolist(), ok), (near, True), why)
 
     def test_strict_retry_is_checked_again(self):
         source = """Variables z, x; Equations e, c; e.. z =e= 1e9*x + sqr(x); c.. 1e-5*x =g= 0;
@@ -621,6 +652,22 @@ class TestIPOPT(unittest.TestCase):
             result = self.solve_one(f"Variables z, x; Equation e; e.. z =e= {offset!r} + sqr(sqr(x) - 1); x.l = 2;")
             self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
             self.assertAlmostEqual(abs(result.primal[1]), 1.0, places=4)
+
+    def test_shifted_variables(self):
+        self.goal = "using NLP minimizing z;"
+        result = self.solve_one(
+            "Variables z, x; Equation e; e.. z =e= 1e14 - sqr(x - 1000000); x.lo = 999999.5; x.up = 1000000.5; x.l = 1000000;"
+        )
+        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertGreater(abs(result.primal[1] - 1e6), 0.4)
+        else:
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+        for offset in (0.0, 1e7):
+            result = self.solve_one(
+                f"Variables z, x; Equation e; e.. z =e= {offset!r} + sqr(x - 1000000) + power(x - 1000000, 4); x.l = 1000002;"
+            )
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+            self.assertAlmostEqual(result.primal[1], 1e6, places=4)
 
     def test_large_saddle_is_escaped(self):
         self.goal = "using NLP minimizing z;"

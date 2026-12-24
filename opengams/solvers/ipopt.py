@@ -202,6 +202,8 @@ class _Session:
         import numpy as np
 
         system = self.system
+        # Movement below this is solver noise. It must not scale with |x|: an offset in x says nothing about distance.
+        same_point = np.minimum(1e-6, 1e-4 * (self.ub - self.lb))
         for _ in range(5):
             if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
@@ -216,15 +218,14 @@ class _Session:
             unresolved = False
             for start in self._perturbed_starts(run.x):
                 trial = self.solve(start, local=True)
-                moved = bool(np.any(np.abs(trial.x - run.x) > 1e-6 * np.maximum(1.0, np.abs(run.x))))
+                moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
                 drop = objective - (system.objective(trial.x) + trial.leak)
-                # Rounding excuses a difference only at the same point. Elsewhere it hides improvements instead.
-                if drop > _OBJ_TOL + (0.0 if moved else rounding):
+                if drop > _OBJ_TOL:
                     if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
                         better = trial
                         break
                 elif moved and drop + rounding > _OBJ_TOL:
-                    unresolved = True
+                    unresolved = True  # rounding of a large objective may hide an improvement
                 elif trial.status == _SOLVED:
                     returned += 1
             if better is None and unresolved:
