@@ -97,10 +97,11 @@ def _build_allowed_hosts(
 def _program_needs_full_execution(program: ast.Program) -> bool:
     """Return True if LP/MPS export requires full execution (solving intermediate models)."""
     solve_count = 0
+    unloaded = False
     needs_full = False
 
     def _walk(stmts: list[ast.Statement], in_control: bool) -> None:
-        nonlocal solve_count, needs_full
+        nonlocal solve_count, unloaded, needs_full
         for stmt in stmts:
             if needs_full:
                 return
@@ -127,7 +128,14 @@ def _program_needs_full_execution(program: ast.Program) -> bool:
                         elif hasattr(branch, "body"):
                             _walk(branch.body, True)
                 _walk(stmt.else_body, True)
+            elif isinstance(stmt, (ast.ExecuteStmt, ast.EmbeddedCodeStmt)):
+                needs_full = True  # a check run skips these, but later statements may use their results
+                return
+            elif isinstance(stmt, ast.GdxStmt) and unloaded and stmt.action != "unload":
+                needs_full = True
+                return
             elif isinstance(stmt, (ast.AssignStmt, ast.AbortStmt, ast.GdxStmt)):
+                unloaded = unloaded or isinstance(stmt, ast.GdxStmt)
                 if solve_count > 0:
                     needs_full = True
                     return

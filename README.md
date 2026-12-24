@@ -10,7 +10,9 @@
 | **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), and PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD) — plus auto-detected external adapters for **HiGHS**, **SciPy**, **GLPK**, and **IPOPT** (NLP/QCP/DNLP/CNS with exact sparse Jacobian and Hessian), and standard `.lp` / `.mps` export. |
 | **GAMSPy** | Native Python modeling API (`Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum`) with operator overloading and `.to_gams()` export. |
 | **GAMS Studio + MIRO** | Built-in zero-dependency local web IDE (`opengams studio`) with model library, live `.lst` viewer, primal/dual solution tables, charts, and auto-generated MIRO scenario runner. |
-| **GDX (Binary)** | **OGDX** (`opengams.gdx`) — open, human-readable JSON & CSV data exchange (`execute_unload`, `execute_load`, `save_ogdx`, `load_ogdx`). |
+| **GDX (Binary)** | Pure-Python reader and writer for binary **GDX** version 7, and **OGDX**, open, human-readable JSON & CSV (`$load`, `execute_load`, `execute_unload`, `save_ogdx`, `load_ogdx`). |
+| **GDXXRW** | Built-in replacement for `$call gdxxrw` and `execute 'gdxxrw ...'` (`pip install opengams[excel]`, needs `--allow-exec`). |
+| **Embedded Code** | `$onEmbeddedCode Python:` and `embeddedCode Python:` with `gams.get`, `gams.set` and `gams.db` (needs `--allow-exec`). |
 | **GAMS Listing (`.lst`)** | Authentic `.lst` report generator with equation listing, model statistics, solve summary, equation/variable levels & marginals, and formatted `Display` tables. |
 
 ## Quickstart (Zero External Dependencies)
@@ -106,6 +108,9 @@ opengams/
 ├── reporting/
 │   └── listing.py       # GAMS-style .lst report generator & JSON serializer
 ├── gdx/
+│   ├── binary.py        # Binary GDX reader & writer
+│   ├── excel.py         # Built-in gdxxrw (Excel, optional openpyxl)
+│   ├── exchange.py      # Loading and unloading rules ($load, execute_load, ...)
 │   └── ogdx.py          # Open GAMS Data Exchange (JSON & CSV)
 ├── studio/
 │   ├── server.py        # Local HTTP server & REST API for Studio + MIRO

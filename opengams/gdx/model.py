@@ -1,0 +1,125 @@
+"""Symbols and records as exchanged between GDX files, Excel, embedded Python and the runtime."""
+
+from __future__ import annotations
+
+import math
+import struct
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+from opengams.errors import OpenGAMSError
+
+Key = tuple[str, ...]
+
+# Special values are floats, so records stay plain numbers. EPS is negative zero: it counts as 0
+# in arithmetic and survives storage, but only is_eps() tells it from 0. NA and UNDF are NaNs that
+# differ in their payload.
+EPS = -0.0
+UNDF = math.nan
+NA: float = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_07A2))[0]
+_NA_BITS = struct.pack("<d", NA)
+
+MAX_DIM = 20
+FIELDS = ("level", "marginal", "lower", "upper", "scale")  # order of variable and equation records
+
+# GDX subtypes: the variable type, or the equation type (GMS_EQUTYPE_*).
+VAR_TYPES = ("unknown", "binary", "integer", "positive", "negative", "free", "sos1", "sos2", "semicont", "semiint")
+_INF = math.inf
+VAR_DEFAULTS: dict[str, tuple[float, ...]] = {
+    "unknown": (0.0, 0.0, 0.0, 0.0, 1.0),
+    "binary": (0.0, 0.0, 0.0, 1.0, 1.0),
+    "integer": (0.0, 0.0, 0.0, _INF, 1.0),
+    "positive": (0.0, 0.0, 0.0, _INF, 1.0),
+    "negative": (0.0, 0.0, -_INF, 0.0, 1.0),
+    "free": (0.0, 0.0, -_INF, _INF, 1.0),
+    "sos1": (0.0, 0.0, 0.0, _INF, 1.0),
+    "sos2": (0.0, 0.0, 0.0, _INF, 1.0),
+    "semicont": (0.0, 0.0, 1.0, _INF, 1.0),
+    "semiint": (0.0, 0.0, 1.0, _INF, 1.0),
+}
+EQU_TYPES = {53: "e", 54: "g", 55: "l", 56: "n", 57: "x", 58: "c", 59: "b"}
+
+
+def is_eps(value: float) -> bool:
+    return value == 0.0 and math.copysign(1.0, value) < 0.0
+
+
+def is_na(value: float) -> bool:
+    return value != value and struct.pack("<d", value) == _NA_BITS
+
+
+def domain_dimension(
+    domain: Sequence[str],
+    find: Callable[[str], Optional[tuple[int, Sequence[str]]]],
+    known: Optional[dict[str, int]] = None,
+) -> int:
+    """Number of index positions of ``domain``, whose sets may be multi-dimensional or nested.
+
+    ``find`` gives the length of a set's elements (0 when it is empty) and the set's own domain,
+    which decides for an empty set; None for an unknown set, which counts as one position.
+    ``known`` keeps the sizes found, for further calls over the same sets.
+    """
+    known = {} if known is None else known
+    known["*"] = 1
+    opened: set[str] = set()
+    todo = list(domain)
+    while todo:  # not recursive: chains may be longer than the recursion limit
+        name = todo[-1]
+        if name in known:
+            todo.pop()
+            continue
+        size, parents = find(name) or (1, ())
+        missing = [parent for parent in parents if parent not in known]
+        if not missing:
+            known[name] = size or sum(known[parent] for parent in parents) or 1
+            if not size and known[name] > MAX_DIM:  # also stops domains that double at every level
+                raise OpenGAMSError(f"Set {name!r} has more than {MAX_DIM} index positions")
+        elif name in opened:
+            raise OpenGAMSError(f"The domain of set {name!r} is circular")
+        else:
+            opened.add(name)
+            todo.extend(missing)
+    total = sum(known[name] for name in domain)
+    if total > MAX_DIM:
+        raise OpenGAMSError(f"The domain ({', '.join(domain)}) has more than {MAX_DIM} index positions")
+    return total
+
+
+@dataclass
+class GdxSymbol:
+    """One symbol. Labels keep their spelling, but are compared without case.
+
+    Record values: explanatory text (set), a float (par), or a 5-tuple in the order of FIELDS
+    (var, equ). A scalar has the single key ``()``. An alias has no records; ``alias_of`` names
+    its set, or is ``"*"``.
+    """
+
+    name: str
+    kind: str  # set, par, var, equ, alias
+    dim: int = 0
+    text: str = ""
+    domain: list[str] = field(default_factory=list)  # set names or "*", one per dimension
+    subtype: str = ""  # var: one of VAR_TYPES; equ: a value of EQU_TYPES; set: "singleton" or ""
+    records: dict[Key, Any] = field(default_factory=dict)
+    alias_of: str = ""
+
+    def labels(self) -> Iterable[str]:
+        for key in self.records:
+            yield from key
+
+
+class SymbolTable(dict[str, GdxSymbol]):
+    """Symbols in file order, looked up without case."""
+
+    def __init__(self, symbols: Iterable[GdxSymbol] = ()) -> None:
+        super().__init__((s.name.lower(), s) for s in symbols)
+
+    def find(self, name: str) -> Optional[GdxSymbol]:
+        return self.get(name.lower())
+
+    def follow(self, name: str) -> Optional[GdxSymbol]:
+        """Like find, but an alias yields its set."""
+        symbol = self.find(name)
+        while symbol is not None and symbol.kind == "alias" and symbol.alias_of != "*":
+            symbol = self.find(symbol.alias_of)
+        return symbol

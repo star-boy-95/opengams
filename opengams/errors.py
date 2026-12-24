@@ -52,6 +52,12 @@ class SourceError(OpenGAMSError):
         return self
 
 
+class NotSupportedError(SourceError):
+    """Raised for documented GAMS features that OpenGAMS does not offer yet."""
+
+    _has_col = False
+
+
 class LexError(SourceError):
     """Raised when the GAMS preprocessor or lexer encounters invalid syntax."""
 

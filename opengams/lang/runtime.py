@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import itertools
+import logging
 import math
 import os
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Mapping, Optional, Union
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError
+from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.gdx.exchange import (
+    LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+)
+from opengams.gdx.model import GdxSymbol, Key, domain_dimension
 from opengams.ir import (
     INF,
     EqSense,
@@ -46,8 +53,11 @@ from opengams.lang.ad import (
     sym_var,
 )
 from opengams.lang.parser import _split_label_tuple, parse_gams
-from opengams.lang.preprocessor import ModeLog
+from opengams.lang.embedded import EmbeddedPython
+from opengams.lang.external import ignore_case, run_command
+from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 
+logger = logging.getLogger(__name__)
 
 # Type alias: active index env maps index name -> (canonical_set_name, element_tuple)
 IndexEnv = dict[str, tuple[str, tuple[str, ...]]]
@@ -164,14 +174,6 @@ class SetSymbol:
             self.element_set.remove(key)
             self.elements = [e for e in self.elements if e != key]
 
-    @property
-    def dim(self) -> int:
-        if self.elements:
-            return len(self.elements[0])
-        if self.domain:
-            return len(self.domain)
-        return 1
-
     def members_1d(self) -> list[str]:
         return [e[0] for e in self.elements]
 
@@ -201,7 +203,7 @@ class ParamSymbol:
             self.eps_keys.discard(key)
 
     def is_nonzero_or_eps(self, key: tuple[str, ...]) -> bool:
-        return (key in self.eps_keys) or (abs(self.values.get(key, 0.0)) > 1e-12)
+        return (key in self.eps_keys) or not abs(self.values.get(key, 0.0)) <= 1e-12  # true for NA, too
 
     def clone(self) -> ParamSymbol:
         return ParamSymbol(
@@ -226,6 +228,7 @@ class VarSymbol:
     marginal: dict[tuple[str, ...], float] = field(default_factory=dict)
     lower: dict[tuple[str, ...], float] = field(default_factory=dict)
     upper: dict[tuple[str, ...], float] = field(default_factory=dict)
+    scale: dict[tuple[str, ...], float] = field(default_factory=dict)
 
     def default_bounds(self) -> tuple[float, float]:
         if self.var_type == VarType.POSITIVE:
@@ -258,6 +261,13 @@ class EqSymbol:
     marginal: dict[tuple[str, ...], float] = field(default_factory=dict)
     lower: dict[tuple[str, ...], float] = field(default_factory=dict)
     upper: dict[tuple[str, ...], float] = field(default_factory=dict)
+    scale: dict[tuple[str, ...], float] = field(default_factory=dict)
+    loaded_type: str = ""  # type letter from a data file, for an equation without definition
+
+    @property
+    def type_letter(self) -> str:
+        """e, l, g or n as in =e=, or another GDX equation type."""
+        return self.definition.sense[1].lower() if self.definition else self.loaded_type or "e"
 
 
 @dataclass
@@ -315,12 +325,29 @@ class ExecutionContext:
     display_formats: dict[str, Any] = field(default_factory=dict)
     displays: list[DisplayRecord] = field(default_factory=list)
     solves: list[SolveRecord] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)  # output of execute and embedded code
 
     def resolve_set(self, name: str) -> Optional[SetSymbol]:
         low = name.lower()
         while low in self.aliases:
             low = self.aliases[low]
         return self.sets.get(low)
+
+    def dimension(self, domain: Sequence[str], changed: Mapping[str, tuple[int, Any]] = {}) -> int:
+        """Index positions of a domain; ``changed`` gives the dimension of sets about to change."""
+
+        def find(name: str) -> Optional[tuple[int, Sequence[str]]]:
+            found = self.resolve_set(name)
+            if found is None:
+                return None
+            if found.name in changed:
+                return changed[found.name][0], ()
+            return len(found.elements[0]) if found.elements else 0, found.domain
+
+        return domain_dimension(domain, find)
+
+    def set_dimension(self, symbol: SetSymbol) -> int:
+        return len(symbol.elements[0]) if symbol.elements else self.dimension(symbol.domain) or 1
 
     def resolve_set_name(self, name: str) -> str:
         low = name.lower()
@@ -362,6 +389,11 @@ class GAMSRuntime:
         self._in_equation_generation = False
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
+        self.errorlevel = 0
+        self._loads: dict[str, list[CompileLoad]] = {}
+        self._env: dict[str, Optional[str]] = {}
+        self._source_labels: Callable[[], dict[str, str]] = dict
+        self._session: Optional[EmbeddedPython] = None  # paused embedded code
 
     def run_source(self, source: str) -> ExecutionContext:
         program = parse_gams(
@@ -378,10 +410,14 @@ class GAMSRuntime:
         self.ctx.title = program.title
         self.ctx.source = program.source
         self._modes = program.modes
+        self._env = dict(program.env)
+        self._source_labels = program.labels
+        for load in program.loads:
+            self._loads.setdefault(load.name, []).append(load)
         for stmt in program.statements:
             try:
                 self._exec_stmt(stmt, env={})
-            except EvaluationError as exc:
+            except (EvaluationError, NotSupportedError) as exc:
                 if program.source_map is None:
                     raise
                 raise exc.locate(program.source_map.origin(exc.line or stmt.line))
@@ -451,7 +487,12 @@ class GAMSRuntime:
             if should_abort:
                 raise EvaluationError(f"Aborted: {stmt.message or 'condition triggered'}", stmt.line)
         elif isinstance(stmt, ast.GdxStmt):
-            self._exec_gdx(stmt)
+            if stmt.cond is None or self._eval_cond(stmt.cond, env):
+                self._exec_gdx(stmt)
+        elif isinstance(stmt, ast.ExecuteStmt):
+            self._exec_execute(stmt)
+        elif isinstance(stmt, ast.EmbeddedCodeStmt):
+            self._exec_embedded(stmt)
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
 
@@ -616,7 +657,7 @@ class GAMSRuntime:
                 )
                 self.ctx.sets[item.name] = sym
             else:
-                if item.domain and not sym.domain:
+                if item.domain and (not sym.domain or sym.domain == ["*"] * len(item.domain)):
                     sym.domain = item.domain
                     for existing_key in sym.elements:
                         self._validate_key(item.name, sym.domain, existing_key, item.line)
@@ -633,6 +674,19 @@ class GAMSRuntime:
                     if sym.domain:
                         self._validate_key(item.name, sym.domain, entry.key, item.line)
                     sym.add(entry.key, entry.description)
+            self._apply_loads(item.name)
+
+    def _apply_loads(self, name: str) -> None:
+        """Give a symbol what $load and compile-time code loaded, right after its declaration.
+
+        GAMS loads while compiling, so every statement of the program sees the loaded records.
+        """
+        if name not in self._loads:
+            return
+        from opengams.gdx.context import store
+
+        for load in self._loads.pop(name):
+            store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
 
     def _check_data_order(self, name: str, line: int) -> None:
         """Data statements run in source order here, but before all other statements in GAMS."""
@@ -704,8 +758,10 @@ class GAMSRuntime:
                 is_eps = False
                 overridden = True
                 self.ctx.applied_overrides.add(item.name)
+                self._loads.pop(item.name, None)
             sym.set((), val, is_eps=is_eps)
             self.ctx.params[item.name] = sym
+            self._apply_loads(item.name)
             if sym.has_initial_data or overridden:
                 sym.has_initial_data = True
                 self.ctx.initial_params[item.name] = sym.clone()
@@ -802,6 +858,8 @@ class GAMSRuntime:
                 for k, v in item.data.items():
                     self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=(k in item.eps_keys))
+            self.ctx.params[item.name] = sym
+            self._apply_loads(item.name)
             # Apply MIRO/CLI parameter overrides if provided
             overridden = False
             if item.name in self.param_overrides:
@@ -822,7 +880,6 @@ class GAMSRuntime:
                         f"Incompatible override type for parameter {item.name!r}",
                         item.line,
                     )
-            self.ctx.params[item.name] = sym
             if sym.has_initial_data or overridden:
                 sym.has_initial_data = True
                 self.ctx.initial_params[item.name] = sym.clone()
@@ -840,6 +897,8 @@ class GAMSRuntime:
         for k, v in stmt.data.items():
             self._validate_key(stmt.name, stmt.domain, k, stmt.line)
             sym.set(k, v, is_eps=(k in stmt.eps_keys))
+        self.ctx.params[stmt.name] = sym
+        self._apply_loads(stmt.name)
         if stmt.name in self.param_overrides:
             ov = self.param_overrides[stmt.name]
             if not isinstance(ov, dict):
@@ -852,7 +911,6 @@ class GAMSRuntime:
                 self._validate_key(stmt.name, stmt.domain, kt, stmt.line)
                 sym.set(kt, float(v))
             self.ctx.applied_overrides.add(stmt.name)
-        self.ctx.params[stmt.name] = sym
         self.ctx.initial_params[stmt.name] = sym.clone()
 
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
@@ -910,6 +968,7 @@ class GAMSRuntime:
                         f"Unknown variable attribute '.{attr}' on {vsym.name!r}",
                         item.line,
                     )
+            self._apply_loads(item.name)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:
@@ -920,6 +979,7 @@ class GAMSRuntime:
                 domain=item.domain,
                 description=item.description,
             )
+            self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
         eq = self.ctx.eqs.get(stmt.name)
@@ -968,16 +1028,188 @@ class GAMSRuntime:
             )
         if self.check_only and stmt.action == "unload":
             return
+        with self._errors(stmt.line):
+            if stmt.action == "unload":
+                from opengams.gdx.context import unload
 
-        from opengams.gdx.ogdx import load_ogdx, save_ogdx
+                unload(self.ctx, self._path(default_extension(stmt.filename)), self._labels, stmt.items,
+                       wants_compression(self._env))
+            else:
+                self._load(stmt, strict=stmt.action == "loaddc")
 
-        path = stmt.filename
-        if not os.path.isabs(path):
-            path = os.path.join(self.base_dir, path)
-        if stmt.action == "unload":
-            save_ogdx(self.ctx, path, symbols=stmt.symbols or None)
-        else:
-            self.ctx.assigned |= load_ogdx(self.ctx, path, symbols=stmt.symbols or None)
+    def _load(self, stmt: ast.GdxStmt, strict: bool) -> None:
+        path = self._find_file(default_extension(stmt.filename))
+        if path is None:
+            raise OpenGAMSError(f"File not found: {stmt.filename}")
+        file = open_data(path)
+        try:
+            items, new = stmt.items, []
+            if not items:
+                known = [s for s in file.symbols.values() if s.kind != "alias"]
+                items = [LoadItem(s.name, s.name) for s in known]
+                new = [s for s in known if self._kind_of(s.name) is None]
+            self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, True),
+                            f"execute_{stmt.action}", new)
+        finally:
+            file.close()
+
+    def _store_all(
+        self,
+        items: list[LoadItem],
+        fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, bool]],
+        what: str,
+        new: Sequence[GdxSymbol] = (),
+    ) -> None:
+        """Check the records of all items, then store them: a failure changes nothing.
+
+        ``fetch`` gives an item's records, whether the domain is enforced, and whether they
+        replace the old ones. ``new`` symbols are declared first.
+        """
+        from opengams.gdx.context import check_declarable, declare, store
+
+        fresh = {symbol.name.lower(): symbol for symbol in new}
+        for symbol in new:
+            check_declarable(symbol)
+        sets: dict[str, tuple[int, set[Key]]] = {}  # dimension and elements after this load
+        staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
+        messages: list[str] = []
+        for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
+            name = self.ctx.resolve_set_name(item.target)
+            if name in fresh:
+                kind, dim = fresh[name].kind, None
+            else:
+                kind, dim = self._kind_of(name) or "", self._dimension_of(name, sets)
+            if not kind:
+                raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
+            symbol, strict, replace = fetch(item, kind, dim)
+            records, dropped = self._in_domain(symbol, name, strict, sets)
+            if dropped:
+                messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
+            if kind == "set":
+                elements = {tuple(map(str.lower, key)) for key in records}
+                if not replace:
+                    elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
+                sets[name] = (symbol.dim, elements)
+            staged.append((name, symbol, records, replace))
+        for symbol in new:
+            declare(self.ctx, symbol)
+        for name, symbol, records, replace in staged:
+            store(self.ctx, name, symbol, records, self._labels, replace)
+            self.ctx.assigned.add(name)
+        for message in messages:
+            self._print(message)
+
+    def _in_domain(
+        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, set[Key]]]
+    ) -> tuple[dict[Key, Any], int]:
+        """Records inside the declared domain of ``name``; ``sets`` holds sets about to change."""
+        members: list[Optional[tuple[int, set[Key]]]] = []
+        for domain in self._get_symbol_domain(name):
+            elements = self.ctx.resolve_set(domain) if domain != "*" else None
+            if elements is None:
+                members.append(None)
+            else:
+                members.append(sets.get(elements.name) or (self.ctx.dimension([domain], sets), elements.element_set))
+        return in_domain(symbol, name, members, strict)
+
+    def _kind_of(self, name: str) -> Optional[str]:
+        name = self.ctx.resolve_set_name(name)
+        kinds = (("set", self.ctx.sets), ("par", self.ctx.params), ("var", self.ctx.vars), ("equ", self.ctx.eqs))
+        return next((kind for kind, symbols in kinds if name in symbols), None)
+
+    def _dimension_of(self, name: str, sets: Mapping[str, tuple[int, set[Key]]]) -> Optional[int]:
+        """Dimension of a declared symbol; None for a set declared without domain and still empty."""
+        domain = self._get_symbol_domain(name)
+        if domain or name not in self.ctx.sets:
+            return self.ctx.dimension(domain, sets)
+        elements = self.ctx.sets[name].elements
+        return len(elements[0]) if elements else None
+
+    # ------------------------------------------------------------------
+    # Files and external code
+    # ------------------------------------------------------------------
+
+    @functools.cached_property
+    def _labels(self) -> dict[str, str]:
+        """Unique elements in the order GAMS would list them: lower case -> spelling."""
+        return dict(self._source_labels())
+
+    @contextmanager
+    def _errors(self, line: int) -> Iterator[None]:
+        """Give errors of the data layer and of embedded code their source line."""
+        try:
+            yield
+        except EvaluationError:
+            raise
+        except OpenGAMSError as exc:
+            line += getattr(exc, "embedded_line", None) or 0
+            if isinstance(exc, NotSupportedError):
+                raise NotSupportedError(exc.message, line) from exc
+            raise EvaluationError(exc.message if isinstance(exc, SourceError) else str(exc), line) from exc
+
+    def _path(self, name: str) -> str:
+        if os.sep == "/":
+            name = name.replace("\\", "/")
+        return os.path.join(self.base_dir, name)
+
+    def _find_file(self, name: str) -> Optional[str]:
+        found = ignore_case(self._path(name))
+        return found if found is not None and os.path.isfile(found) else None
+
+    def _print(self, message: str) -> None:
+        self.ctx.log.append(message)
+        logger.info("%s", message)
+
+    def _require_exec(self, what: str, line: int) -> None:
+        if not (self.allow_exec and self.allow_file_io):
+            raise EvaluationError(
+                f"{what} runs external code and is disabled by default: "
+                "pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
+                line,
+            )
+
+    def _exec_execute(self, stmt: ast.ExecuteStmt) -> None:
+        self._require_exec("execute", stmt.line)
+        if self.check_only:
+            return
+        with self._errors(stmt.line):
+            self.errorlevel, output = run_command(
+                stmt.command, os.path.abspath(self.base_dir), self._env, self._find_file
+            )
+        if output:
+            self._print(output)
+        if self.errorlevel and stmt.check:
+            raise EvaluationError(f"execute failed with return code {self.errorlevel}: {stmt.command}", stmt.line)
+
+    def _exec_embedded(self, stmt: ast.EmbeddedCodeStmt) -> None:
+        self._require_exec("embeddedCode", stmt.line)
+        block = stmt.block
+        assert block is not None
+        if self.check_only:
+            return
+        from opengams.gdx.context import ContextStore
+
+        with self._errors(stmt.line):
+            if block.language:
+                if block.language.lower() != "python":
+                    raise NotSupportedError(f"Embedded code for {block.language} is not supported (#21)")
+                self._session = EmbeddedPython(
+                    ContextStore(self.ctx, self._labels), os.path.abspath(self.base_dir), scratch_dir(),
+                    log=self._print, find_file=self._find_file,
+                )
+            elif self._session is None:
+                raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
+            session = self._session
+            for key, value in session.run(block.body, self._env, args=block.args).items():
+                self._env.pop(key, None)
+                self._env[key] = value
+            def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
+                merge, check = session.options(item.target)
+                return session.output(item.target), check == "checked", merge != "merge"
+
+            self._store_all(block.outputs, written, "embeddedCode")
+            if not block.pause:
+                self._session = None
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays
@@ -1078,7 +1310,7 @@ class GAMSRuntime:
                         stmt.line,
                     )
 
-            val = self._eval_numeric(stmt.expr, combo_env)
+            val = self._eval_numeric(stmt.expr, combo_env) + 0.0  # -0.0 would mean EPS in a GDX file
             is_eps = self._is_eps_expr(stmt.expr, combo_env) if target_kind == "param" else False
 
             if target_kind == "var":
@@ -1178,7 +1410,7 @@ class GAMSRuntime:
 
         if name in self.ctx.sets:
             s = self.ctx.sets[name]
-            return DisplayRecord(line, label, [e for e in s.elements], dim=s.dim)
+            return DisplayRecord(line, label, [e for e in s.elements], dim=self.ctx.set_dimension(s))
 
         raise EvaluationError(f"Unknown symbol {name!r} in display statement", line)
 
@@ -1429,20 +1661,20 @@ class GAMSRuntime:
         if result.has_feasible_solution and result.primal:
             for v in problem.variables:
                 vsym = self.ctx.vars[v.symbol]
-                vsym.level[v.indices] = result.primal[v.col]
+                vsym.level[v.indices] = result.primal[v.col] + 0.0
                 if result.reduced_costs and v.col < len(result.reduced_costs):
-                    vsym.marginal[v.indices] = result.reduced_costs[v.col]
+                    vsym.marginal[v.indices] = result.reduced_costs[v.col] + 0.0
                 else:
                     vsym.marginal.pop(v.indices, None)
 
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
                 if result.equation_levels and eq.row < len(result.equation_levels):
-                    esym.level[eq.indices] = result.equation_levels[eq.row]
+                    esym.level[eq.indices] = result.equation_levels[eq.row] + 0.0
                 else:
                     esym.level.pop(eq.indices, None)
                 if result.duals and eq.row < len(result.duals):
-                    esym.marginal[eq.indices] = result.duals[eq.row]
+                    esym.marginal[eq.indices] = result.duals[eq.row] + 0.0
                 else:
                     esym.marginal.pop(eq.indices, None)
         else:
@@ -1500,25 +1732,29 @@ class GAMSRuntime:
                 ssym = self.ctx.resolve_set(d)
                 if ssym is None:
                     raise EvaluationError(f"Unknown domain set {d!r}", line)
-                total += ssym.dim
+                total += self.ctx.set_dimension(ssym)
         return total
 
     def _expand_domain_atomic(self, domain: list[str], line: int = 0) -> list[str]:
         """Expand a domain list (possibly containing multi-dim sets) into per-coordinate set names."""
         out: list[str] = []
-        for d in domain:
+        todo = [(d, 0) for d in reversed(domain)]  # not recursive: chains may be very long
+        while todo:
+            d, dim = todo.pop()
             if d == "*":
                 out.append("*")
                 continue
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
                 raise EvaluationError(f"Unknown domain set {d!r}", line)
-            if ssym.dim <= 1:
+            dim = dim or self.ctx.set_dimension(ssym)
+            if dim <= 1:
                 out.append(ssym.name)
             elif ssym.domain:
-                out.extend(self._expand_domain_atomic(ssym.domain, line))
+                # an only parent has the same size, so a chain is measured once
+                todo.extend((p, dim if len(ssym.domain) == 1 else 0) for p in reversed(ssym.domain))
             else:
-                out.extend([ssym.name] * ssym.dim)
+                out.extend([ssym.name] * dim)
         return out
 
     def _is_set_compatible_with_domain(self, idx_set_name: str, declared_dom_name: str) -> bool:
@@ -1604,7 +1840,7 @@ class GAMSRuntime:
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
                 raise EvaluationError(f"Unknown domain set {d!r} for {symbol_name!r}", line)
-            kdim = ssym.dim
+            kdim = self.ctx.set_dimension(ssym)
             sub = key[offset : offset + kdim]
             if sub not in ssym.element_set:
                 raise EvaluationError(
@@ -1667,7 +1903,7 @@ class GAMSRuntime:
             rel_set = self.ctx.resolve_set(dom.set_ref)
             if rel_set is None:
                 raise EvaluationError(f"Unknown relation set {dom.set_ref!r}", dom.line)
-            rel_arity = self._domain_expanded_dim(rel_set.domain, dom.line) if rel_set.domain else rel_set.dim
+            rel_arity = self.ctx.set_dimension(rel_set)
             if rel_arity != len(dom.indices):
                 raise EvaluationError(
                     f"Relation set {dom.set_ref!r} has arity {rel_arity}, got {len(dom.indices)}",
@@ -1817,7 +2053,7 @@ class GAMSRuntime:
                 return False
             self._validate_key(expr.name, psym.domain, key, expr.line, is_scalar=psym.is_scalar)
             return psym.is_nonzero_or_eps(key)
-        return abs(self._eval_numeric(expr, env)) > 1e-12
+        return not abs(self._eval_numeric(expr, env)) <= 1e-12  # NA and UNDF are true
 
     def _eval_numeric(self, expr: ast.Expr, env: IndexEnv) -> float:
         if isinstance(expr, ast.NumberLit):
@@ -1901,6 +2137,13 @@ class GAMSRuntime:
             if not math.isfinite(res):
                 raise EvaluationError(f"Overflow/non-finite result in {a} ** {b}", line)
             return float(res)
+        if a != a or b != b:  # NA or UNDF
+            if op in ("=", "<>"):
+                return 1.0 if (a != a and b != b) == (op == "=") else 0.0
+            if op in ("<", "<=", ">", ">="):
+                raise EvaluationError(f"Cannot order NA or UNDF with {op!r}", line)
+        if a == b and op in ("=", "<>", "<", "<=", ">", ">="):  # INF - INF is not a number
+            return 1.0 if op in ("=", "<=", ">=") else 0.0
         if op == "=":
             return 1.0 if abs(a - b) <= 1e-12 else 0.0
         if op == "<>":
@@ -2126,7 +2369,7 @@ class GAMSRuntime:
             if ssym.domain:
                 self._validate_key(name, ssym.domain, key, ref.line)
             else:
-                expected = ssym.dim
+                expected = self.ctx.set_dimension(ssym)
                 if len(key) != expected:
                     raise EvaluationError(
                         f"Index arity mismatch for set {name!r}: expected {expected}, got {len(key)}",
@@ -2176,6 +2419,8 @@ class GAMSRuntime:
                 raise EvaluationError(f"Model attribute {name}.{attr} cannot be indexed", ref.line)
             return self._get_model_attr(self.ctx.models[name], attr, ref.line)
 
+        if name == "errorlevel" and attr is None and not key:
+            return float(self.errorlevel)
         raise EvaluationError(f"Undeclared symbol {name!r}", ref.line)
 
     def _get_model_attr(self, m: ModelSymbol, attr: str, line: int) -> float:

@@ -42,6 +42,9 @@ manage = [
 [project.scripts]
 opengams = "opengams.cli:main"
 
+[tool.setuptools]
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["opengams*"]

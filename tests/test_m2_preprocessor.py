@@ -662,7 +662,7 @@ class MacroTests(TreeCase):
 
 class GdxAndEmbeddedTests(TreeCase):
     def items(self, spec, directive="$load"):
-        pre = pp(f"$gdxin d.gdx\n{directive} {spec}\n")
+        pre = pp(f"$gdxin d.gdx\n{directive} {spec}\n", dry_run=True)
         action = pre.actions[-1]
         return [(i.target, i.op, i.source, i.suffix) for i in action.items]
 
@@ -692,7 +692,7 @@ class GdxAndEmbeddedTests(TreeCase):
 
     def test_actions_record_origin(self):
         base = self.tree({"g.gms": "\n$gdxin %1\n$load a\n$gdxin\n"})
-        pre = pp("x\n$batinclude g data.gdx\n", base_dir=base)
+        pre = pp("x\n$batinclude g data.gdx\n", base_dir=base, dry_run=True)
         self.assertEqual([(a.kind, a.origin.line, a.done) for a in pre.actions],
                          [("gdxin", 2, False), ("load", 3, False), ("gdxin", 4, False)])
         self.assertEqual(pre.actions[0].text, "data.gdx")
@@ -708,19 +708,7 @@ class GdxAndEmbeddedTests(TreeCase):
             "Set i, j; Parameter a, b;\n$if defined a early\n$gdxin d.gdx\n$load i a=b\n"
             "$if defined a A\n$if defined I I\n$if defined b B\n$if not defined j J\n"
         )
-        self.assertEqual(code(pp(src)), ["Set i, j; Parameter a, b;", "A", "I", "J"])
-
-    def test_runtime_refuses_gdx(self):
-        for directive in ("$gdxin d.gdx\n$load a", "$gdxin d.gdx", "$gdxout o.gdx\n$unload a"):
-            with self.subTest(directive=directive):
-                with self.assertRaisesRegex(LexError, "M3 #12") as ctx:
-                    run_gams(f"Parameter a;\n\n{directive}\n", filename="m.gms")
-                self.assertEqual((ctx.exception.line, ctx.exception.file), (3, "m.gms"))
-
-    def test_runtime_refuses_embedded_code(self):
-        with self.assertRaisesRegex(LexError, "M3 #14") as ctx:
-            run_gams("x\n$onEmbeddedCode Python:\nprint(1)\n$offEmbeddedCode\n", allow_exec=True)
-        self.assertEqual(ctx.exception.line, 2)
+        self.assertEqual(code(pp(src, dry_run=True)), ["Set i, j; Parameter a, b;", "A", "I", "J"])
 
 
 class SecurityTests(TreeCase):
@@ -1380,12 +1368,13 @@ class AuditRegressions(TreeCase):
             ("Set i /i1*i3/;", "I2", ["x=1;"]),
             ("Set i /i1*i3/;", "i4", []),
             ("Parameter p(*) / seattle 1 /;", "seattle", ["x=1;"]),
+            ("Table t(*,*)\n   a\nb  1\n;", "seattle", []),
+            ("Table t(*,*)\n   a\nb  1\n;", "A", ["x=1;"]),
         ):
             with self.subTest(data=data, label=label):
-                self.assertEqual(code(f"{data}\n$if uelexist {label} x=1;")[1:], expected)
-        for unsure in ("Set i(*);\ni('seattle') = yes;", "Table t(*,*)\n   a\nb  1\n;"):
-            with self.subTest(unsure=unsure), self.assertRaises(LexError):
-                pp(f"{unsure}\n$if uelexist seattle x=1;")
+                self.assertEqual(code(f"{data}\n$if uelexist {label} x=1;")[data.count("\n") + 1:], expected)
+        with self.assertRaises(LexError):
+            pp("Set i(*);\ni('seattle') = yes;\n$if uelexist seattle x=1;")
 
     def test_hostile_input_raises_lexerror(self):
         base = self.tree({"b.gms": "x = %" + "1" * 5000 + ";\n"})
@@ -1431,10 +1420,11 @@ class AuditRegressions(TreeCase):
         self.assertEqual(code("$if not '%gams.mip%'=='' x=1;\n$if '%gams.mip%'=='' y=1;"), ["y=1;"])
 
     def test_assumptions_need_pending_work(self):
-        src = "Set j; $if 1==1 k;\nSet i / set.j /;\n"
+        src = "Set i / %undefined% /;\n"
         with self.assertRaisesRegex(LexError, "not known at compile time"):
             pp(src + "$ife card(i)>0 x=1;")
-        pre = pp("$gdxin a.gdx\nSet i;\n$load i\n$ife card(i)>0 x=1;\n$ife not card(i)>0 y=1;\n")
+        pre = pp("$gdxin a.gdx\nSet i;\n$load i\n$ife card(i)>0 x=1;\n$ife not card(i)>0 y=1;\n",
+                 dry_run=True)
         self.assertEqual(code(pre), ["Set i;"])
         self.assertEqual([origin.line for origin, _ in pre.assumptions], [4, 5])
 
@@ -1447,11 +1437,11 @@ class AuditRegressions(TreeCase):
         with mock.patch.dict(os.environ):
             os.environ.pop("mode", None)
             os.environ.pop("MODE", None)
-            pre = pp(src, base_dir=self.tree(), allow_exec=True)
+            pre = pp(src, base_dir=self.tree(), allow_exec=True, dry_run=True)
             self.assertEqual(code(pre), ["z=1;"])
             self.assertEqual({origin.line for origin, _ in pre.assumptions}, {5, 6, 7, 8})
             self.assertEqual(code(src.replace("mode%>1", "mode%==2"), base_dir=self.tree(), allow_exec=True,
-                                  env={"mode": "2"}), ["y=1;", "z=1;"])
+                                  dry_run=True, env={"mode": "2"}), ["y=1;", "z=1;"])
 
 
 class CompileTimeMatchesRuntime(TreeCase):
@@ -1545,8 +1535,8 @@ class CompileTimeMatchesRuntime(TreeCase):
 
     def test_data_replacing_a_load_is_known(self):
         head = "$gdxin f.gdx\nSet i;\n$load i\n"
-        self.assertEqual(log(head + "$onmultir\nSet i /a,b/;\n$eval n card(i)\n$log %n%"), ["2"])
-        added = pp(head + "$onmulti\nSet i /a,b/;\n$ife card(i)=2 x=1;")
+        self.assertEqual(log(head + "$onmultir\nSet i /a,b/;\n$eval n card(i)\n$log %n%", dry_run=True), ["2"])
+        added = pp(head + "$onmulti\nSet i /a,b/;\n$ife card(i)=2 x=1;", dry_run=True)
         self.assertEqual(len(added.assumptions), 1)
 
     def test_domain_supplied_by_a_later_declaration(self):

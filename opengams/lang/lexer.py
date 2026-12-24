@@ -19,7 +19,7 @@ __all__ = ["PreprocessedSource", "Token", "preprocess_gams", "tokenize"]
 
 @dataclass
 class Token:
-    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, EOF
+    kind: str  # IDENT, NUMBER, STRING, OP, PUNCT, NEWLINE, CODE (embeddedCode block, by first line), EOF
     value: str
     line: int
     col: int
@@ -144,6 +144,14 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             while i < n and (src[i].isalnum() or src[i] == "_"):
                 i += 1
                 col += 1
+            if line in pre.code_blocks and src[start_i:i].lower().removeprefix("continue").startswith("embeddedcode"):
+                block = pre.code_blocks[line]
+                tokens.append(Token("CODE", str(line), line, start_col, start_off))
+                for _ in range(block.last_line - line):
+                    i = src.index("\n", i) + 1
+                i += block.end_col
+                line, col = block.last_line, block.end_col + 1
+                continue
             tokens.append(Token("IDENT", src[start_i:i], line, start_col, start_off))
             continue
 

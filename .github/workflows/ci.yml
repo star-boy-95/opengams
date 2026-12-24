@@ -45,9 +45,9 @@ jobs:
           python-version: "3.12"
       - name: Install GLPK CLI (glpsol)
         run: sudo apt-get update -qq && sudo apt-get install -y -qq glpk-utils
-      - name: Install package with optional solver backends
-        run: pip install -e ".[solvers]"
-      - name: Run test suite with external solvers enabled
+      - name: Install package with optional solver and Excel backends
+        run: pip install -e ".[solvers,excel]"
+      - name: Run test suite with external solvers and Excel enabled
         run: python -m unittest discover -s tests -v
       - name: Verify opengams CLI entrypoint
         run: opengams solvers
@@ -62,6 +62,6 @@ jobs:
       - name: Install IPOPT and package with the ipopt extra
         run: |
           apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
-          pip install -e ".[ipopt]"
-      - name: Run test suite with IPOPT enabled
+          pip install -e ".[ipopt,excel]"
+      - name: Run test suite with IPOPT and Excel enabled
         run: python -m unittest discover -s tests -v
