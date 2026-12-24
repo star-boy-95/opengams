@@ -253,12 +253,14 @@ class GhanaScenarioTests(unittest.TestCase):
         print(f"{name}: {cls.report[name]['seconds']:.1f} s", file=sys.stderr)
 
     def test_every_year_solves_at_the_first_attempt(self):
-        for name, years in (("bau", 36), ("none", 16), ("numtest", 16)):
+        # A simulation keeps the baseline's labour productivity (chixFacL) and frees real GDP instead. MANAGE-WB
+        # then fixes lambdaXFac of the 5 labour nests in 51 activities, and drops these e_lambdaXFac rows.
+        for name, years, size in (("bau", 36, 9452), ("none", 16, 9452 - 5 * 51), ("numtest", 16, 9452 - 5 * 51)):
             with self.subTest(run=name):
                 solves = self.report[name]["solves"]
                 self.assertEqual(len(solves), years)
                 for model, rows, columns, status, violated in solves:
-                    self.assertEqual((rows, columns, status, violated), (9452, 9452, ModelStatus.SOLVED.value, 0), model)
+                    self.assertEqual((rows, columns, status, violated), (size, size, ModelStatus.SOLVED.value, 0), model)
 
     def test_baseline_takes_less_than_ten_minutes(self):
         self.assertLess(self.report["bau"]["seconds"], 600)
