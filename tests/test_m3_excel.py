@@ -456,6 +456,31 @@ class WriteTests(_Excel):
                 got = self.computed(formula, T=[["x", "y", "=S!B1"], [1, "=NOW()", 3]])
                 self.assertIsNone(got)
 
+    def test_formulas_see_whitespace_in_cells(self) -> None:
+        data = {"T": [[" ", "", " x "], [None, "=A1", "=A1&C1"]]}
+        for formula, expected in {
+            '=IF(T!A1=" ",11,22)': 11, '=IF(T!A1="",11,22)': 22, '=IF(T!A2="",11,22)': 11, '=IF(T!B2=" ",11,22)': 11,
+            '="a"&T!A1&"b"': "a b", '=IF(T!C2="  x ",11,22)': 11, '=HLOOKUP(" ",T!A1:C2,1,0)&"y"': "y",
+        }.items():
+            with self.subTest(formula):
+                self.assertEqual(self.computed(formula, **data), expected)
+        self.book(S=[["a", 1], ["=T!A1", 2], ["=T!C1", 3]], **data)  # labels are trimmed, and blank ones skipped
+        self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 1, ("x",): 3})
+
+    def test_formulas_never_yield_infinity(self) -> None:
+        for formula in ('=--"1e999"', '="-1e999"+0', '=MAX("1e999",1)', '=IF("1e999">1,1,2)'):
+            with self.subTest(formula):
+                self.assertIsNone(self.computed(formula))
+        for formula in ("=1e308*10", "=-1e308-1e308", "=1e308/1e-10", "=1e308*10-1e308*10", "=MAX(1e308*10,1)"):
+            with self.subTest(formula):
+                self.book(S=[["a", formula], ["b", 1]])
+                out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
+                got = self.gdx("in.gdx")["p"]
+                self.assertIn("#NUM!", out)  # a warning, and Undf as for errors Excel has stored
+                self.assertTrue(math.isnan(got["a",]) and not is_na(got["a",]))
+                self.assertEqual(got["b",], 1)
+
     def test_errors_of_computed_formulas(self) -> None:
         self.book(S=[["a", 1], ['=HLOOKUP("q",S!A1:B1,1,0)', 2], ["c", "=1/0"], ["d", "=B3+1"], ["e", "=Nowhere!A1"]])
         out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")

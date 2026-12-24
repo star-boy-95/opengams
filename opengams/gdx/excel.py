@@ -501,6 +501,8 @@ class _Formulas:
             found[k] = self.done[(sheet, *k)]
             if found[k] is _Unknown:
                 raise _Unknown
+        if any(isinstance(v, float) and not math.isfinite(v) for v in found.values()):
+            raise _Unknown  # a stored number beyond the range of Excel
         return found
 
     def _scalar(self, tree: Any, here: tuple) -> Any:
@@ -557,7 +559,8 @@ class _Formulas:
             return 0.0
         if isinstance(value, str):
             if re.fullmatch(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*", value):
-                return float(value)
+                if math.isfinite(float(value)):
+                    return float(value)
             raise _Unknown  # #VALUE!, or a date, percentage or currency that Excel would convert
         return float(value)
 
@@ -664,7 +667,9 @@ class _Book:
             ws = next((w for w in self._book.worksheets if w.title.lower() == key), None)
             if ws is None:
                 raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}")
-            values = self._values(ws)
+            # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
+            values = {k: c.value for k, c in ws._cells.items()
+                      if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
             uncached = self._uncached(self._names[ws.title])
             if uncached:
                 formulas = self._stale()
@@ -672,17 +677,11 @@ class _Book:
                     value = formulas.compute(key, cell)
                     if value is not _Unknown:
                         uncached.discard(cell)
-                        if value != "":
+                        if not isinstance(value, str) or value.strip():
                             values[cell] = value
             merged = [m.bounds for m in ws.merged_cells.ranges]
             self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
         return self._sheets[key]
-
-    @staticmethod
-    def _values(ws: Any) -> dict:
-        # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
-        return {k: c.value for k, c in ws._cells.items()
-                if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
 
     def _stale(self) -> _Formulas:
         """The formulas without a result in the whole workbook, because formulas refer to other sheets."""
@@ -694,7 +693,8 @@ class _Book:
             for ws in self._book.worksheets:
                 cells = source[ws.title]._cells
                 stale = self._uncached(self._names[ws.title])
-                sheets[ws.title.lower()] = (self._values(ws), {k: cells[k].value for k in stale if k in cells})
+                raw = {k: c.value for k, c in ws._cells.items() if c.value is not None}  # " " is not blank to a formula
+                sheets[ws.title.lower()] = (raw, {k: cells[k].value for k in stale if k in cells})
             self._formulas = _Formulas(sheets)
         return self._formulas
 

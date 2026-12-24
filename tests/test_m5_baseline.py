@@ -74,7 +74,7 @@ class BaselineTests(unittest.TestCase):
     def assertClose(self, pairs, tolerance):
         """``pairs`` maps a label to (value, reference)."""
         off = {label: abs(value - expected) / abs(expected) for label, (value, expected) in pairs.items()}
-        bad = sorted((label for label in off if not off[label] <= tolerance), key=off.get, reverse=True)
+        bad = sorted((label for label in off if not off[label] < tolerance), key=off.get, reverse=True)
         self.assertEqual(bad, [], "; ".join(f"{label}: relative error {off[label]:.2e}" for label in bad[:10]))
 
     def test_every_year_solves(self):
