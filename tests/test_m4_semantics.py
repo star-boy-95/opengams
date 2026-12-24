@@ -62,9 +62,10 @@ SPECIAL = {"Z": 0.0, "E": "EPS", "P": "INF", "M": "-INF", "N": "NA", "U": "UNDF"
 TABLES = {
     "+": ["faaPMNU", "b0EPMNU", "bEEPMNU", "PPPP0NU", "MMM0MNU", "NNNNNNU", "UUUUUUU"],
     "-": ["faaMPNU", "B0EMPNU", "BEEMPNU", "PPP0PNU", "MMMM0NU", "NNNNNNU", "UUUUUUU"],
-    "*": ["f00sSNU", "000xxNU", "00ExxNU", "txxPMNU", "TxxMPNU", "NNNNNNU", "UUUUUUU"],
+    # the documented tables have 0 for a number times EPS and for EPS / number; GAMS 55.2 gives EPS
+    "*": ["f0EsSNU", "000xxNU", "E0ExxNU", "txxPMNU", "TxxMPNU", "NNNNNNU", "UUUUUUU"],
     # UNDF / 0 is not judged: "the resulting UNDF ... does not trigger additional error messages"
-    "/": ["fxx00NU", "0xx00NU", "0xx00NU", "txxpmNU", "TxxmpNU", "NxxNNNU", "U??UUUU"],
+    "/": ["fxx00NU", "0xx00NU", "Exx00NU", "txxpmNU", "TxxmpNU", "NxxNNNU", "U??UUUU"],
 }
 
 

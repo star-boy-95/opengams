@@ -67,7 +67,7 @@ def _unquote(word: str) -> str:
 def _words(text: str) -> list[str]:
     """Split like GDXXRW: quotes group, backslashes are ordinary, blanks around '=' are allowed."""
     if _TOKEN.sub("", text).strip():
-        raise OpenGAMSError(f"gdxxrw: unterminated quote in {text!r}")
+        raise OpenGAMSError(f"unterminated quote in {text!r}")
     words: list[str] = []
     for word in _WORD.findall(text):
         if words and (word.startswith("=") or words[-1].endswith("=")):
@@ -1293,7 +1293,7 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     right = left + (len(columns) if cdim else 1) - 1
     if bottom > (last_row or _MAX_ROW) or right > (last_col or _MAX_COL):
         raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng or 'of the sheet'}")
-    if rng:  # no old rows or columns may survive; without rng that would wipe the first sheet
+    if rng and not entry.opts.get("overlay"):  # no old rows or columns may survive; without rng that would wipe the first sheet
         for r, c in sheet.content():
             if (row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
                     and (r, c) not in sheet.written):
@@ -1348,6 +1348,18 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
         _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes)
     book.save(target)
     notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
+
+
+def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
+    """Write (symbol, range, rdim) over the cells of a workbook, new or old; other cells stay, as with GAMS Connect."""
+    path = os.path.realpath(path)
+    first = _range(items[0][1])[0] or "Sheet1" if items else "Sheet1"
+    book = _Workbook(_parts(path) if os.path.exists(path) else _blank_workbook(first))
+    texts = {"epsout": "EPS", "naout": "NA", "pinfout": "INF", "minfout": "-INF", "undfout": "UNDEF"}
+    for symbol, where, rdim in items:
+        entry = _Entry("par", symbol.name, opts={"rng": where, "rdim": rdim, "overlay": True})
+        _write_symbol(book.sheet(_range(where)[0]), None, entry, symbol, {}, texts, _Notes())
+    book.save(path)
 
 
 # ---------------------------------------------------------------------------------- entry point

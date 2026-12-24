@@ -2,7 +2,8 @@
 
 Embedded code is arbitrary Python and is run as such; whether it may run at all is the caller's
 decision. Behaviour follows the GAMS "Embedded Code Facility" documentation and, where that is
-silent (formats of ``str(record)``), the MIT-licensed ``gamsapi`` package.
+silent (formats of ``str(record)``), the MIT-licensed ``gamsapi`` package. ``import gams.transfer`` and
+``import gams.connect`` give the parts of these packages that OpenGAMS has; other ``gams`` modules are refused.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ import os
 import sys
 import threading
 import traceback
+import types
 import weakref
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
@@ -24,6 +26,7 @@ from types import CodeType
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
 
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
+from opengams.gdx import connect, transfer
 from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
@@ -411,9 +414,8 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
-        key = info.name.lower()
-        self._session._written[key] = replace(info, records=records)
-        self._session._options[key] = (
+        self._session.write(
+            info.name, replace(info, records=records),
             None if merge == MergeType.DEFAULT else merge,
             None if check == DomainCheckType.DEFAULT else check,
         )
@@ -472,12 +474,51 @@ def _is_gams(module: str) -> bool:
     return module.partition(".")[0].startswith("gams")
 
 
+def _refuse_import(name: str) -> None:
+    raise NotSupportedError(f"import of '{name}': of the GAMS Python packages, only parts of gams.transfer and "
+                            "gams.connect are supported yet (see OpenGAMS issue #21)")
+
+
 class _GamsImportBlocker(importlib.abc.MetaPathFinder):
     def find_spec(self, fullname: str, path: Any = None, target: Any = None) -> None:
         if _is_gams(fullname):
-            raise NotSupportedError(
-                f"import of '{fullname}': GAMS Connect and the GAMS Python packages are not supported yet "
-                "(see OpenGAMS issue #21)")
+            _refuse_import(fullname)
+
+
+def _gams_modules(session: EmbeddedPython) -> dict[str, types.ModuleType]:
+    """Stand-ins for the GAMS packages, by name."""
+
+    class ConnectDatabase(connect.ConnectDatabase):
+        def __init__(self, system_directory: str, ecdb: Any = None) -> None:
+            if not isinstance(ecdb, ECGamsDatabase):
+                raise NotSupportedError("ConnectDatabase needs the gams object: ConnectDatabase(dir, ecdb=gams)")
+            super().__init__(session, session.work_dir, session.find_file)
+
+        def exec_task(self, task: Any) -> None:
+            self.execute(task)
+
+    def module(name: str, **content: Any) -> types.ModuleType:
+        out = types.ModuleType(name)
+
+        def missing(attribute: str) -> None:
+            if attribute.startswith("__"):
+                raise AttributeError(attribute)
+            _refuse_import(f"{name}.{attribute}")
+
+        out.__dict__.update(content, __path__=[], __getattr__=missing)
+        return out
+
+    api = ("Container", "Set", "Parameter", "Alias", "SpecialValues")
+    shim = module("gams.transfer", **{item: getattr(transfer, item) for item in api})
+    connector = module("gams.connect", ConnectDatabase=ConnectDatabase)
+    old_connector = module("gams_connect.connectdatabase", ConnectDatabase=ConnectDatabase)
+    return {
+        "gams": module("gams", transfer=shim, connect=connector),
+        "gams.transfer": shim,
+        "gams.connect": connector,
+        "gams_connect": module("gams_connect", connectdatabase=old_connector),
+        "gams_connect.connectdatabase": old_connector,
+    }
 
 
 class _LogWriter(io.TextIOBase):
@@ -579,6 +620,24 @@ class EmbeddedPython:
             raise OpenGAMSError(f"no symbol named '{name}'")
         return symbol
 
+    def declared(self, name: str) -> bool:
+        return self._meta(name) is not None
+
+    def read(self, name: str) -> Optional[GdxSymbol]:
+        """A symbol with its records, an alias as its set; None if there is no such symbol."""
+        if not self.declared(name):
+            return None
+        return self._current(_follow(name, self._meta).name)
+
+    def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
+        """Keep records for a symbol until the block ends; options are None unless asked for."""
+        info = _follow(name, self._meta)
+        if (symbol.kind, symbol.dim) != (info.kind, info.dim) and (info.domain or info.kind != symbol.kind):
+            raise OpenGAMSError(f"cannot write '{symbol.name}' into '{info.name}': type or dimension differs")
+        key = info.name.lower()
+        self._written[key] = replace(symbol, name=info.name)
+        self._options[key] = (merge, check)
+
     def run(self, code: str, env: Mapping[str, Optional[str]], filename: str = "<embedded code>",
             args: str = "") -> dict[str, Optional[str]]:
         """Run one block and return the environment changes it made (None: variable deleted).
@@ -599,6 +658,7 @@ class EmbeddedPython:
             blocker = _GamsImportBlocker()
             hidden = {m: sys.modules.pop(m) for m in list(sys.modules) if _is_gams(m)}
             sys.meta_path.insert(0, blocker)
+            sys.modules.update(_gams_modules(self))
             try:
                 for name, value in env.items():
                     if value is None:

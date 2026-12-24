@@ -5,11 +5,11 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping, Optional
 
-from opengams.errors import LexError, ParseError
+from opengams.errors import LexError, NotSupportedError, ParseError
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import NA, UNDF
 from opengams.lang import ast_nodes as ast
-from opengams.lang.arith import ACRONYM
+from opengams.lang.arith import ACRONYM, FUNCTIONS
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -31,7 +31,7 @@ DECL_KEYWORDS = {
     "while",
     "for",
     "abort",
-    "execute_unload", "execute_load", "execute_loaddc", "execute",
+    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute", "function", "functions",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
 }
@@ -46,6 +46,9 @@ VAR_TYPE_KEYWORDS = {"free", "positive", "nonnegative", "negative", "binary", "i
 AGGREGATE_FUNCS = {"sum", "prod", "smin", "smax"}
 PROBLEM_TYPES = {"lp", "mip", "rmip", "nlp", "qcp", "dnlp", "minlp", "mcp", "cns"}
 
+
+# An unquoted Windows file name, set off by blanks. A POSIX folder substituted into it brings its own "/"
+_UNQUOTED_PATH = re.compile(r"""/[ \t]+([^\s'",;]*\\[^\s'",;]*)[ \t]+/(?=[ \t]*(?:[;,\n]|\Z))""")
 
 # Switches that change the meaning of data or statements in ways the runtime does not implement yet.
 _UNIMPLEMENTED_MODES = {
@@ -74,7 +77,7 @@ def parse_gams(
     _reject_unsupported(pre)
     try:
         return GAMSParser(tokenize(pre), pre).parse_program()
-    except (LexError, ParseError) as exc:
+    except (LexError, NotSupportedError, ParseError) as exc:
         raise exc.locate(pre.source_map.origin(exc.line))
 
 
@@ -94,6 +97,7 @@ class GAMSParser:
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
         self.files: set[str] = set()
+        self.functions: dict[str, str] = {}  # declared name -> library.function
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
@@ -260,7 +264,9 @@ class GAMSParser:
             return self.parse_for_stmt()
         if kw == "abort":
             return self.parse_abort_stmt()
-        if kw in ("execute_unload", "execute_load", "execute_loaddc"):
+        if kw in ("function", "functions") and self.peek(1).kind in ("IDENT", "NEWLINE"):
+            return self.parse_function_decl()
+        if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint"):
             return self.parse_gdx_stmt()
         if kw == "execute":
             return self.parse_execute_stmt()
@@ -483,7 +489,13 @@ class GAMSParser:
             item.description = self._read_description_until_delim()
             if self.peek_non_nl().value == "/":
                 self.skip_newlines()
-                path = self._extract_slash_block().strip()
+                unquoted = _UNQUOTED_PATH.match(self.pre.text, self.peek().raw_offset)
+                if unquoted:  # MANAGE-WB: / %scrdir%\curScen.gms /, where %scrdir% may contain "/"
+                    path = unquoted[1]
+                    while self.peek().raw_offset < unquoted.end() and self.peek().kind != "EOF":
+                        self.advance()
+                else:
+                    path = self._extract_slash_block().strip()
                 if path[:1] in ("'", '"') and path[-1:] == path[:1]:
                     path = path[1:-1]
                     if not path:
@@ -853,6 +865,8 @@ class GAMSParser:
 
     def parse_display_stmt(self) -> ast.DisplayStmt:
         kw = self.advance()
+        conds: list[ast.Expr] = []
+        self._parse_conditions(conds)
         items: list[ast.Expr] = []
         while True:
             self.skip_newlines()
@@ -868,7 +882,7 @@ class GAMSParser:
                 continue
             self.consume_optional_semicolon()
             break
-        return ast.DisplayStmt(line=kw.line, items=items)
+        return ast.DisplayStmt(line=kw.line, items=items, cond=_all_of(conds))
 
     def parse_option_stmt(self) -> ast.OptionStmt:
         kw = self.advance()
@@ -1138,7 +1152,8 @@ class GAMSParser:
     def parse_gdx_stmt(self) -> ast.GdxStmt:
         kw = self.advance()
         cond = self._parse_dollar_cond_expr() if self.match("OP", "$") else None
-        fname = self.expect("STRING").value
+        name = self.match("STRING")
+        fname = name.value if name else ""
         items: list[LoadItem] = []
         while True:  # commas between the symbols are optional
             comma = self.match("PUNCT", ",")
@@ -1166,15 +1181,43 @@ class GAMSParser:
 
     def parse_execute_stmt(self) -> ast.ExecuteStmt:
         kw = self.advance()
-        check = False
+        check, wait = False, True
         if self.match("OP", ".", skip_nl=False):
             tok = self.expect("IDENT", skip_nl=False)
             check = tok.value.lower() == "checkerrorlevel"
-            if not check:
+            wait = tok.value.lower() != "async"
+            if not check and wait:
                 raise ParseError(f"Unsupported statement execute.{tok.value}", tok.line, tok.col)
         command = self.expect("STRING").value
         self.consume_optional_semicolon()
-        return ast.ExecuteStmt(line=kw.line, command=command, check=check)
+        return ast.ExecuteStmt(line=kw.line, command=command, check=check, wait=wait)
+
+    def parse_function_decl(self) -> ast.FunctionDecl:
+        """``Function pdf / stolib.pdfNormal /;`` names functions of the libraries that $funcLibIn opened."""
+        kw = self.advance()
+        while True:
+            self.skip_newlines()
+            if self.match("PUNCT", ","):
+                continue
+            if self._ends_statement() or self._at_keyword():
+                break
+            name = self._expect_name()
+            self._read_description_until_delim()
+            self.expect("OP", "/")
+            library = self.expect("IDENT")
+            self.expect("OP", ".")
+            function = self.expect("IDENT")
+            self.expect("OP", "/")
+            root = self.pre.libraries.get(library.value.lower())
+            if root is None:
+                raise ParseError(f"Function library {library.value!r} is not known ($funcLibIn)", library.line, library.col)
+            full = f"{root}.{function.value.lower()}"
+            if full not in FUNCTIONS:
+                raise NotSupportedError(f"Function {function.value!r} of the library {root} is not supported", function.line)
+            self.functions[name.value.lower()] = full
+            self.declared.discard(name.value.lower())
+        self.consume_optional_semicolon()
+        return ast.FunctionDecl(line=kw.line)
 
     def parse_assign_stmt(self) -> ast.AssignStmt:
         target = self._parse_symbol_ref()
@@ -1400,7 +1443,7 @@ class GAMSParser:
                 # Aggregation: sum(domain, expr). Without a "," directly inside, prod(t) is a symbol.
                 if low in AGGREGATE_FUNCS and call and self.pos + 1 in self._comma_parens:
                     return self._parse_aggregate()
-                if low in BUILTIN_FUNCTIONS and call:
+                if (low in self.functions or low in BUILTIN_FUNCTIONS) and call:
                     return self._parse_func_call()
 
             return self._parse_symbol_ref()
@@ -1469,7 +1512,8 @@ class GAMSParser:
                     continue
                 break
         self.expect("PUNCT", ")")
-        return ast.FuncCall(line=fn_tok.line, name=fn_tok.value.lower(), args=args)
+        name = fn_tok.value.lower()
+        return ast.FuncCall(line=fn_tok.line, name=self.functions.get(name, name), args=args)
 
     def _parse_symbol_ref(self) -> ast.SymbolRef:
         name_tok = self.expect("IDENT")
@@ -1577,12 +1621,13 @@ BUILTIN_FUNCTIONS = {
     "frac", "fact", "div", "div0", "sinh", "cosh", "tanh", "signpower", "vcpower", "rpower", "cvpower",
     "slexp", "sqexp", "gyear", "gmonth", "gday", "ghour", "gminute", "gsecond",
     "bool_and", "bool_or", "bool_not", "bool_xor", "bool_imp", "bool_eqv",
+    "jobstatus", "jobkill", "jobterminate", "sleep",
     "rel_eq", "rel_ne", "rel_gt", "rel_ge", "rel_lt", "rel_le",
 }
 # Functions without arguments, written with or without "()"
 NULLARY_FUNCTIONS = {
     "timeelapsed", "timeexec", "timecomp", "timestart", "timeclose", "execerror", "errorlevel", "heapsize",
-    "heapfree", "heaplimit", "jnow", "jstart", "execseed", "gamsrelease", "gamsversion",
+    "heapfree", "heaplimit", "jnow", "jstart", "execseed", "gamsrelease", "gamsversion", "jobhandle",
 }
 BUILTIN_FUNCTIONS |= NULLARY_FUNCTIONS
 

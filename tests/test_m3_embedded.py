@@ -350,12 +350,11 @@ class RunTests(Case):
         sys.modules["gams"] = fake
         self.addCleanup(sys.modules.pop, "gams", None)
         finders = list(sys.meta_path)
-        for code in ("from gams.connect import ConnectDatabase",
-                     "from gams_connect.connectdatabase import ConnectDatabase",
-                     "from gams import transfer", "import gams", "import gamspy"):
+        for code in ("import gams.magic", "from gams import magic", "from gams_connect.agents import x",
+                     "from gams.transfer import Variable", "import gams\ngams.numpy", "import gamspy"):
             with self.subTest(code=code):
                 error = self.fails("x = 1\n" + code, "issue #21", NotSupportedError)
-                self.assertEqual(error.embedded_line, 2)
+                self.assertEqual(error.embedded_line, code.count("\n") + 2)
                 self.assertEqual(str(error).count("NotSupportedError"), 1)
                 self.assertIs(sys.modules["gams"], fake)
         self.assertEqual(sys.meta_path, finders)

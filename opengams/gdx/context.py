@@ -35,9 +35,13 @@ class OgdxFile:
 
 
 def store(
-    ctx: ExecutionContext, name: str, symbol: GdxSymbol, records: dict[Key, Any], labels: dict[str, str], replace: bool = True
+    ctx: ExecutionContext, name: str, symbol: GdxSymbol, records: dict[Key, Any], labels: dict[str, str], replace: bool = True,
+    point: bool = False,
 ) -> None:
-    """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels."""
+    """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels.
+
+    With ``point``, a variable or equation takes only levels and marginals, also those that are 0.
+    """
     name = ctx.resolve_set_name(name)
     folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
     for label, low in folded.items():
@@ -71,6 +75,8 @@ def store(
             target.clear()
         low, up = target.default_bounds() if isinstance(target, VarSymbol) else (None, None)
         defaults = (0.0, 0.0, low, up, 1.0)
+        if point:
+            fields, defaults = fields[:2], (None, None)
         for key, record in data:
             for values, value, default in zip(fields, record, defaults):
                 if value != default or (is_eps(value) and not default):

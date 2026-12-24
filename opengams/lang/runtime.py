@@ -13,8 +13,9 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    KIND_NAMES, LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
@@ -46,7 +47,7 @@ from opengams.lang.evaluator import (
 )
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
-from opengams.lang.external import ignore_case, run_command
+from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
@@ -369,6 +370,7 @@ class GAMSRuntime:
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
+        self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
     def run_source(self, source: str) -> ExecutionContext:
         program = parse_gams(
@@ -398,10 +400,16 @@ class GAMSRuntime:
             raise
         with self._errors(0):
             self.put.close_all()
+            self._check_execerror()
         self.ctx.unknown_param_overrides = sorted(
             k for k in self.param_overrides if k not in self.ctx.applied_overrides
         )
         return self.ctx
+
+    def _check_execerror(self, line: int = 0) -> None:
+        """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
+        if self.system.execerror > 0:
+            raise EvaluationError(f"{self.system.execerror} execution error(s) (see the log)", line)
 
     def _exec_top(self, stmt: ast.Statement, program: ast.Program) -> None:
         try:
@@ -431,6 +439,8 @@ class GAMSRuntime:
             self.ev.epoch += 1
             with self._all_or_nothing(stmt):
                 self._exec_declaration(stmt)
+        elif isinstance(stmt, ast.FunctionDecl):
+            pass
         elif isinstance(stmt, ast.OptionStmt):
             self._exec_option(stmt)
         elif isinstance(stmt, ast.AssignStmt):
@@ -1289,30 +1299,45 @@ class GAMSRuntime:
         if self.check_only and stmt.action == "unload":
             return
         with self._errors(stmt.line):
+            filename = stmt.filename or self._gdx.get("gdxout" if stmt.action == "unload" else "gdxin", "")
+            if not filename:
+                raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
+                                    f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
             if stmt.action == "unload":
                 from opengams.gdx.context import unload
 
-                unload(self.ctx, self._path(default_extension(stmt.filename)), self._labels, stmt.items,
+                unload(self.ctx, self._path(default_extension(filename)), self._labels, stmt.items,
                        wants_compression(self._env))
             else:
-                self._load(stmt, strict=stmt.action == "loaddc")
+                self._load(stmt, filename)
 
-    def _load(self, stmt: ast.GdxStmt, strict: bool) -> None:
-        path = self._find_file(default_extension(stmt.filename))
+    def _load(self, stmt: ast.GdxStmt, filename: str) -> None:
+        path = self._find_file(default_extension(filename))
+        if path is None and not stmt.filename:
+            # GAMS counts the error and goes on: after a batch of runs, a model asks execError which ones failed
+            self._print(f"*** execute_{stmt.action}: file not found: {filename}")
+            self.system.execerror += 1
+            return
         if path is None:
-            raise OpenGAMSError(f"File not found: {stmt.filename}")
+            raise OpenGAMSError(f"File not found: {filename}")
+        strict, point = stmt.action == "loaddc", stmt.action == "loadpoint"
         file = open_data(path)
         file.acronyms = self.ctx.acronyms
         try:
             items, new = stmt.items, []
+            if point and not items:  # the variables and equations of the program; the others are left alone
+                items = [LoadItem(s.name, s.name) for s in file.symbols.values()
+                         if s.kind in ("var", "equ") and self._kind_of(s.name) == s.kind]
+                if not items:
+                    return
             if not items:
                 known = [s for s in file.symbols.values() if s.kind != "alias"]
                 for symbol in known:
                     self._check_free(symbol.name.lower(), KIND_NAMES[symbol.kind], stmt.line)
                 items = [LoadItem(s.name, s.name) for s in known]
                 new = [s for s in known if self._kind_of(s.name) is None]
-            self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, True),
-                            f"execute_{stmt.action}", new)
+            self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
+                            f"execute_{stmt.action}", new, point)
         finally:
             file.close()
 
@@ -1322,11 +1347,13 @@ class GAMSRuntime:
         fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, bool]],
         what: str,
         new: Sequence[GdxSymbol] = (),
+        point: bool = False,
     ) -> None:
         """Check the records of all items, then store them: a failure changes nothing.
 
         ``fetch`` gives an item's records, whether the domain is enforced, and whether they
-        replace the old ones. ``new`` symbols are declared first.
+        replace the old ones. ``new`` symbols are declared first. Of variables and equations, a
+        ``point`` holds only the levels and marginals.
         """
         from opengams.gdx.context import check_declarable, declare, store
 
@@ -1357,7 +1384,7 @@ class GAMSRuntime:
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
-            store(self.ctx, name, symbol, records, self._labels, replace)
+            store(self.ctx, name, symbol, records, self._labels, replace, point)
             self.ctx.assigned.add(name)
             if name in self.ctx.sets:
                 self.ctx.sets[name].arrange(self.rank)
@@ -1484,6 +1511,10 @@ class GAMSRuntime:
             self._print(text)
         elif kind in ("exec", "shell", "exec.checkerrorlevel", "shell.checkerrorlevel"):
             self._exec_execute(ast.ExecuteStmt(line, text, kind.endswith("checkerrorlevel")), f"put_utility '{kind}'")
+        elif kind == "exec.async":
+            self._exec_execute(ast.ExecuteStmt(line, text, wait=False), f"put_utility '{kind}'")
+        elif kind in ("gdxin", "gdxout"):
+            self._gdx[kind] = text.strip()
         else:
             raise NotSupportedError(f"put_utility {kind!r} is not supported", line)
 
@@ -1531,6 +1562,11 @@ class GAMSRuntime:
         self._require_exec(what, stmt.line)
         if self.check_only:
             return
+        if not stmt.wait:
+            with self._errors(stmt.line):
+                self.system.start_job(start_command(
+                    stmt.command, os.path.abspath(self.base_dir), self._env, self._find_file))
+            return
         with self._errors(stmt.line):
             self.system.errorlevel, output = run_command(
                 stmt.command, os.path.abspath(self.base_dir), self._env, self._find_file
@@ -1549,11 +1585,25 @@ class GAMSRuntime:
         from opengams.gdx.context import ContextStore
 
         with self._errors(stmt.line):
+            store = ContextStore(self.ctx, self._labels)
+            if block.language.lower() == "connect":
+                writes = run_block(block.body, store.symbol, os.path.abspath(self.base_dir), self._find_file)
+                names = {self.ctx.resolve_set_name(write[0]) for write in writes}
+                for item in block.outputs:
+                    if self.ctx.resolve_set_name(item.target) not in names:
+                        raise OpenGAMSError(f"{item.target!r} is listed after the Connect code, but no GAMSWriter wrote it")
+
+                def connected(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
+                    name, symbol, merge, check = writes[int(item.source)]
+                    return checked(LoadItem(name, symbol.name), symbol, kind, dim), check == "checked", merge == "replace"
+
+                self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(writes)], connected, "Connect")
+                return
             if block.language:
                 if block.language.lower() != "python":
                     raise NotSupportedError(f"Embedded code for {block.language} is not supported (#21)")
                 self._session = EmbeddedPython(
-                    ContextStore(self.ctx, self._labels), os.path.abspath(self.base_dir), scratch_dir(),
+                    store, os.path.abspath(self.base_dir), scratch_dir(),
                     log=self._print, find_file=self._find_file,
                 )
             elif self._session is None:
@@ -1689,6 +1739,8 @@ class GAMSRuntime:
                 break
 
     def _exec_display(self, stmt: ast.DisplayStmt, env: IndexEnv) -> None:
+        if stmt.cond is not None and not self._eval_cond(stmt.cond, env):
+            return
         for item in stmt.items:
             if isinstance(item, ast.StringLit):
                 self.ctx.displays.append(DisplayRecord(stmt.line, "", item.value, dim=0))
@@ -2002,6 +2054,7 @@ class GAMSRuntime:
         return rows
 
     def _exec_solve(self, stmt: ast.SolveStmt) -> None:
+        self._check_execerror(stmt.line)
         started = time.perf_counter()
         problem = self.instantiate_model(
             model_name=stmt.model_name,

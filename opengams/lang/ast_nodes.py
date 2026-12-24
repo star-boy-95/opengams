@@ -160,6 +160,11 @@ class AcronymDecl(Statement):
 
 
 @dataclass
+class FunctionDecl(Statement):
+    """Function declarations; the parser has already replaced the names."""
+
+
+@dataclass
 class FileDeclItem(Node):
     name: str = ""
     description: str = ""
@@ -282,6 +287,7 @@ class AssignStmt(Statement):
 @dataclass
 class DisplayStmt(Statement):
     items: list[Expr] = field(default_factory=list)
+    cond: Optional[Expr] = None
 
 
 @dataclass
@@ -369,18 +375,19 @@ class PutStmt(Statement):
 class GdxStmt(Statement):
     """execute_unload, execute_load and execute_loaddc for GDX and OGDX JSON files."""
 
-    action: str = "unload"  # 'unload', 'load' or 'loaddc'
-    filename: str = ""
+    action: str = "unload"  # 'unload', 'load', 'loaddc' or 'loadpoint'
+    filename: str = ""  # empty: the file of put_utility 'gdxin' or 'gdxout'
     items: list[LoadItem] = field(default_factory=list)
     cond: Optional[Expr] = None
 
 
 @dataclass
 class ExecuteStmt(Statement):
-    """execute[.checkErrorLevel] 'command';"""
+    """execute[.checkErrorLevel | .async] 'command';"""
 
     command: str = ""
     check: bool = False
+    wait: bool = True
 
 
 @dataclass

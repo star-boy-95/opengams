@@ -2,7 +2,7 @@
 
 This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
 
-**Release status:** `v0.2.0` completes milestones M1–M6. Upcoming: Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)).
+**Release status:** `v0.2.0` completes milestones M1–M6. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)) is complete and not released yet. Upcoming: P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)).
 
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.
@@ -28,7 +28,9 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Switches `$onglobal`, `$onmulti`, `$onmultir`, `$ondotl`, `$oninline`, `$oneolcom`, `$onmacro`, `$onrecurse`, `$oncheckerrorlevel` and their `$off` forms | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py`, `tests/test_m4_semantics.py` (all recorded per line; `$onundf` and `$onstrictsingleton` take effect; `$oneps`, `$ondelim`, `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `$call`, `$call.checkerrorlevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| `$onembeddedcode[S\|V]`/`$offembeddedcode` for Python (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py`, `tests/test_m3_embedded.py` (`Connect:` raises an error, [#21](https://github.com/star-boy-95/opengams/issues/21)) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| `$onembeddedcode[S\|V]`/`$offembeddedcode` for Python (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py`, `tests/test_m3_embedded.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| `$onembeddedcode Connect:` (opt-in `--allow-exec`, never in Studio) | Partly Supported | `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
+| `$funcLibIn` and `Function` declarations | Partly Supported | `tests/test_p1_manage_workflows.py` (`pdfNormal`, `cdfNormal` and `icdfNormal` of `stodclib`, not in equations; other libraries and functions raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$loadr`, `$loadm`, `$loaddcr`, `$loaddcm`, `$unload`: renaming (`a=b`), projection (`a<b.dim1`, `a<b`, `a<=b`), fields (`p=x.l`), all labels (`a=*`) | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 
 **Preprocessor notes.** Where the GAMS documentation leaves room, or OpenGAMS differs on purpose:
@@ -37,6 +39,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 - `%system.fn%`, `fp` and `fe` describe the main input file; `%system.incname%` and `incline` the current one. `%system.gamsrelease%` is `55.2`.
 - `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case, as Windows does; the variable set last wins.
 - On case-sensitive file systems, `$include`, `$if exist`, GDX and Excel file names and existing paths in `$call`/`execute` commands also match when only the case differs. An exact match wins, and several inexact matches count as none.
+- In a command, `gams model.gms …` and `%GAMSEXE%` run OpenGAMS; see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces). `%gamsexe%` is `gams` with `--allow-exec`, unless the model sets it.
+- A macro replaces its parameters in quoted text too, and drops every `&`, as GAMS 55.2 does.
 - `$setenv` changes `%sysenv.NAME%` and the environment of `$call` commands, not the calling process.
 - The 255-character limit on compile-time variables is not enforced; a line may grow to 80,000 characters.
 - Data redefined without `$onmulti` is accepted, although GAMS reports an error. Under `$onmulti` or `$onmultir`, data for a symbol that a statement has already changed is refused, because GAMS would apply them first.
@@ -54,14 +58,15 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `Variables` (`Free`, `Positive`, `Negative`, `Binary`, `Integer`), inline `/ ... /` bounds | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `Equations` (`=e=`, `=l=`, `=g=`, `=n=`), `Model` (`/ all - eq /`), `Solve` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | Redeclaring an equation keeps its definition, attributes and type; another dimension or other domain sets are an error, and so is a second definition without `$onMultiR`. The same holds for the list of a model; one name cannot be declared as two kinds of symbols | Supported | `tests/test_equation_redeclaration.py` | [#30](https://github.com/star-boy-95/opengams/issues/30) |
-| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until`, `Break`, `Continue`, `Abort[$cond]` with text and symbols, `Display` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until`, `Break`, `Continue`, `Abort[$cond]` with text and symbols, `Display[$cond]` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set filters as indices in targets, sums, loops and equation heads (`x(sub(i),t)`, `sum((map(i,j),k), ..)`, `e(ts(t)).. `), nested or with literals; `sameas` as a domain; brackets `[]` and `{}` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Parameters, variables and equations declared without domain (the first use supplies it, also one in an equation not solved yet); models built from other models (`/ base - eq + eq2 /`) | Supported | `tests/test_m4_semantics.py`, `tests/test_m6_scenarios.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill` of symbols and of `x.lo` etc., `seed`, `strictSingleton`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` (`conopt*`, `knitro`, `minos`, `snopt` → `ipopt` with a notice); other options raise an error | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `Singleton Set` (used without control, cleared by assignment), `Acronyms`, `Alias(x,*)` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `File`, `put`, `puttl`, `puthd`, `putpage`, `putclose` with cursor control, formats and file attributes; `put_utility` `log`, `msg`, `msglog`, `ren`, `inc`, and `exec`, `shell` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` (see the notes below) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `execute 'command'`, `execute.checkErrorLevel`, `errorLevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#13](https://github.com/star-boy-95/opengams/issues/13) |
+| `File`, `put`, `puttl`, `puthd`, `putpage`, `putclose` with cursor control, formats and file attributes; `put_utility` `log`, `msg`, `msglog`, `ren`, `inc`, `gdxin`, `gdxout`, and `exec`, `exec.async`, `shell` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` (see the notes below) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `execute 'command'`, `execute.checkErrorLevel`, `execute.async`, `errorLevel` (opt-in `--allow-exec`, never in Studio); `jobHandle`, `jobStatus`, `jobKill`, `jobTerminate`, `sleep` | Supported | `tests/test_m3_integration.py`, `tests/test_p1_manage_workflows.py` | [#13](https://github.com/star-boy-95/opengams/issues/13), [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `execute_load`, `execute_loaddc`, `execute_unload` (renaming, projection, fields, `$` condition) for `.gdx` and `.ogdx.json` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| `execute_loadpoint` (levels and marginals are merged, bounds stay), and `execute_load`, `execute_loadpoint`, `execute_unload` without a file after `put_utility` `gdxin`/`gdxout` | Supported | `tests/test_p1_manage_workflows.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `embeddedCode Python:` … `endEmbeddedCode`, `pauseEmbeddedCode`, `continueEmbeddedCode` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | Large scalar `.gms` models (>2,000 terms, ~10k equations) | Supported | `tests/test_m1_nonlinear.py` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
 | Sparse execution: `$` conditions, set filters and zero factors drive assignments, sums, loops and equation generation through hash indexes | Supported | `tests/test_m4_sparse.py` (compared with a brute-force oracle) | [#16](https://github.com/star-boy-95/opengams/issues/16) |
@@ -74,6 +79,9 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 - After a solve, `.l` and `.m` hold the solver's last point even if it is infeasible. `numinfes` and `suminfes` are `NA` when the solver returns no point.
 - `uniform` and `normal` are reproducible (`option seed`), but do not give the numbers GAMS gives.
 - Without `--allow-exec`, put files must lie below the working or the scratch directory. Check runs and Studio write none. A put line longer than `.pw` is an error. `.tf` 4–6 and `.nr` 4 raise an error.
+- A put line loses the blanks at its end, unless `.pc` is 7.
+- An unquoted file name in a `File` statement may contain `\` if blanks set it off, as in `File f / %scrdir%\a.gms /`.
+- When the file of `put_utility 'gdxin'` does not exist, a load counts an execution error and the program goes on, so that it can ask `execError` which of its runs failed. If `execError` is not reset, the next solve or the end of the program raises an error.
 - Acronym values in GDX files are matched by name, since every program numbers its acronyms itself. Loading one that the program does not declare raises an error.
 
 ---
@@ -86,7 +94,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `ord`, `card`, `sameas`, `diag`, `ifthen` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
 | `ncpvupow`, `ncpvusin`, `sigmoid` (numeric + AD 1st/2nd derivatives) | Supported | `tests/test_m1_nonlinear.py` (smoothing parameter must be constant in equations) | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | `prod`, `smin`, `smax`, `mapval`, `uniform`, `uniformInt`, `normal`, `timeElapsed`, `execError`, `errorLevel`, `heapSize`, `centropy`, `edist`, `errorf`, `frac`, `fact`, `bool_*`, `rel_*`, `imp`, `eqv` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| Extended range arithmetic for `EPS`, `NA`, `UNDF`, `+INF`, `-INF` as in the GAMS tables: `$` on `EPS` is true, a sum of only `EPS` stays `EPS`, `/ EPS` errors | Supported | `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py`. Skipping zero factors never hides `0 * INF`, `0 * NA`, `0 * UNDF`, a division by zero, a lag that is no integer or a failing `.val`, in statements and in equations. The conditions of an indexed operation apply in order, nested `$` from the outside in and `and` from left to right: one is not evaluated where an earlier one already excludes the tuple, so an error there goes unnoticed | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Extended range arithmetic for `EPS`, `NA`, `UNDF`, `+INF`, `-INF` as in the GAMS tables: `$` on `EPS` is true, a sum of only `EPS` stays `EPS`, `/ EPS` errors. A number times `EPS`, and `EPS` divided by a number, is `EPS`: GAMS 55.2 computes this, although its documentation says 0 | Supported | `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py`. Skipping zero factors never hides `0 * INF`, `0 * NA`, `0 * UNDF`, a division by zero, a lag that is no integer or a failing `.val`, in statements and in equations. The conditions of an indexed operation apply in order, nested `$` from the outside in and `and` from left to right: one is not evaluated where an earlier one already excludes the tuple, so an error there goes unnoticed | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 
 ---
 
@@ -153,6 +161,35 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 | Binary `.gdx` version 7, read (compressed or not) & write, pure Python | Supported | `tests/test_m3_binary_gdx.py` (other GDX versions raise an error), `tests/test_m6_scenarios.py` (acronym values) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Built-in `gdxxrw` for `.xlsx` in `$call` and `execute` (optional `openpyxl`, `pip install opengams[excel]`) | Supported | `tests/test_m3_excel.py`, `tests/test_m3_integration.py` (see the notes below) | [#13](https://github.com/star-boy-95/opengams/issues/13) |
 | Excel formulas saved without a result (as `openpyxl` and GAMS Connect write them): `+ - * / &`, comparisons, references across sheets, `IF`, `HLOOKUP` (exact match), `MAX`, `SUBSTITUTE`, `ADDRESS`, `COLUMN` | Partly Supported | `tests/test_m3_excel.py`. Computed when read. A formula outside this list, and any that depends on it, reads as blank with a warning; stored results are used as they are | [#17](https://github.com/star-boy-95/opengams/issues/17) |
-| Embedded Python API (`gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, `os.environ`) | Supported | `tests/test_m3_embedded.py` (label numbers, new control-API symbols and any `gams*` import raise an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
-| GAMS Connect ETL pipeline | Not Supported | Post-MANAGE-WB Phase 3 | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Embedded Python API (`gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, `os.environ`) | Supported | `tests/test_m3_embedded.py` (label numbers, new control-API symbols and `gams*` imports other than the two below raise an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| `gams.transfer` in embedded Python: `Container` (`read`, `write`, `addSet`, `addParameter`, `addAlias`), `Set`, `Parameter`, `Alias`, `SpecialValues`. Records are lists, tuples, dicts or DataFrames; pandas is optional | Partly Supported | `tests/test_p1_manage_workflows.py` (variables, equations, domain forwarding and everything else raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
+| GAMS Connect: `PandasExcelReader`, `GAMSWriter`, `GAMSReader`, `ExcelWriter`, `PandasExcelWriter` | Partly Supported | `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) (other agents and options raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Latin hypercube samples from input files of Sandia's LHS, in place of `lhs.exe` | Supported | `tests/test_p1_manage_workflows.py`, see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | Python Modeling API (`opengams.api`), CLI, Local Studio & MIRO | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
+
+### GAMS Connect
+
+Embedded `Connect:` blocks at compile time and at execution time, and `ConnectDatabase` in embedded Python (`gams.connect`, `gams_connect.connectdatabase`). Written from the public documentation; no pandas or PyYAML.
+
+| Agent | Options |
+|---|---|
+| `PandasExcelReader` | `file`, `symbols`: `name`, `range`, `rowDimension`, `columnDimension`, `type`, `valueSubstitutions`, `multiColumnBlankRow` |
+| `GAMSWriter` | `symbols`: `name`, `newName`; `writeAll`, `mergeType`, `domainCheckType` |
+| `GAMSReader` | `symbols`: `name`, `newName` |
+| `ExcelWriter` | `file`, `symbols`: `name`, `range`, `columnDimension` |
+| `PandasExcelWriter` | `file`, `symbols`: `name`, `range`, `rowDimension`, `toExcelArguments: {merge_cells: False}` |
+
+- The YAML subset has block and flow collections, quoted and plain text, numbers and comments. Anchors, tags, `|`, `>` and flow collections over several lines are errors.
+- All symbols of a block are stored, or none. Without `mergeType`, `$onMulti[R]` decides at compile time; at execution time records are merged.
+- With `columnDimension: 0` the range starts with a header row, which is skipped, and with `rowDimension: 0` with an index column. A blank row label repeats the one above. A record without a value is left out; `valueSubstitutions: {.nan: …}` keeps it.
+- Where pandas would guess, reading stops with an error that names the cell: text, truth values, dates and Excel errors in place of a number, data below a blank column label, repeated records, and formulas that OpenGAMS cannot compute.
+- The writers change only the cells they fill, and only write parameters with labels in rows and columns.
+
+### Programs that OpenGAMS replaces
+
+With `--allow-exec`, these commands in `$call`, `execute` and `put_utility` do not start the program they name:
+
+- `gdxxrw`: see above.
+- `gams model.gms --x=1 o=run.lst`, with any folder and also as `%GAMSEXE%`: runs OpenGAMS as a separate process with `--allow-exec`, in the folder of the caller. The listing goes to `model.lst` unless `output` is given, also when the run fails. `curdir`, `scrdir`, `optdir`, `libincdir` and `user1`–`user5` are passed on, options about the log and the listing have no effect, and any other option is an error.
+- `lhs.exe input.txt`: draws the sample in-process, reproducibly for a given `LHSSEED`, but not with the numbers of `lhs.exe`. `LHSOBS`, `LHSREPS`, `LHSPVAL`, `LHSOPTS`, `CORRELATE` and restricted pairing work as in the manual (Sandia report SAND2004-2439), and so do the uniform, loguniform, normal, lognormal, triangular and exponential distributions with their truncated and bounded forms. In `TRUNCATED NORMAL` the limits are quantiles, in `BOUNDED NORMAL` values. `LHSOUT` must name a `.gms` file; reports are not written.
+- `type a > b`, on systems where the shell has no such command.

@@ -733,7 +733,7 @@ class EmbeddedCodeTests(DataCase):
     def test_connect_and_other_languages(self):
         for src in ("$onEmbeddedCode Connect:\n- CSVReader:\n$offEmbeddedCode\n",
                     "embeddedCode Connect:\n- CSVReader:\nendEmbeddedCode\n",
-                    "$onEmbeddedCode Python:\nfrom gams.connect import ConnectDatabase\n$offEmbeddedCode\n"):
+                    "$onEmbeddedCode Python:\nfrom gams.magic import x\n$offEmbeddedCode\n"):
             with self.subTest(src=src), self.assertRaisesRegex(NotSupportedError, "#21") as err:
                 self.run_gams(src, allow_exec=True, filename="m.gms")
             self.assertEqual(err.exception.file, "m.gms")

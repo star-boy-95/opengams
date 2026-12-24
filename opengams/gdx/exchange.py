@@ -95,7 +95,7 @@ def domains_first(
 def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> GdxSymbol:
     """The records ``item`` asks for, as a symbol of the target's kind; ``dim`` None accepts any."""
     if item.source == "*":
-        return _checked(item, GdxSymbol(item.target, "set", 1, domain=["*"], records=dict.fromkeys(
+        return checked(item, GdxSymbol(item.target, "set", 1, domain=["*"], records=dict.fromkeys(
             ((label,) for label in file.uels), "")), kind, dim)
     source = file.symbols.find(item.source)
     if source is None:
@@ -106,7 +106,7 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
     if item.suffix.startswith("dim") or item.op in ("<", "<="):
         if kind != "set":
             raise OpenGAMSError(f"{item.target} {item.op} {item.source}: only a set can take the labels of a symbol")
-        return _checked(item, _project(file, item, root), kind, dim)
+        return checked(item, _project(file, item, root), kind, dim)
     if item.suffix:
         if item.suffix not in _SUFFIXES or root.kind not in ("var", "equ"):
             raise OpenGAMSError(f"{item.source}.{item.suffix} is not a field of a variable or equation")
@@ -114,19 +114,20 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
             raise OpenGAMSError(f"{item.source}.{item.suffix} can only be loaded into a parameter, not {item.target}")
         at = _SUFFIXES[item.suffix]
         records = {key: value[at] for key, value in file.load(root.name).records.items() if stored(value[at])}
-        return _checked(item, GdxSymbol(item.target, "par", root.dim, root.text, root.domain, records=records), kind, dim)
+        return checked(item, GdxSymbol(item.target, "par", root.dim, root.text, root.domain, records=records), kind, dim)
     symbol = file.load(root.name)
     if kind == "set" and symbol.kind == "par" and symbol.dim:  # the tuples that have a value
         records = dict.fromkeys((key for key, value in symbol.records.items() if stored(value)), "")
         symbol = GdxSymbol(item.target, "set", symbol.dim, symbol.text, symbol.domain, records=records)
-    return _checked(item, symbol, kind, dim)
+    return checked(item, symbol, kind, dim)
 
 
 def stored(value: float) -> bool:
     return value != 0.0 or is_eps(value)
 
 
-def _checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) -> GdxSymbol:
+def checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) -> GdxSymbol:
+    """``symbol`` if it fits the kind and dimension of the target of ``item``."""
     if symbol.kind != kind:
         raise OpenGAMSError(
             f"{item.target!r} is a {KIND_NAMES.get(kind, kind)}, "
