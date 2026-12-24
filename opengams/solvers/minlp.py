@@ -12,6 +12,7 @@ from __future__ import annotations
 import heapq
 import math
 import time
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Optional, Sequence, Union
@@ -205,7 +206,8 @@ class _Search:
             name = self.problem.equations[self.objective_row].full_name
             for row in self.rows:
                 if row.name == name and row.form.lin.get(self.goal):
-                    self.offset = -float(row.form.const / row.form.lin[self.goal])
+                    with suppress(OverflowError):
+                        self.offset = -float(row.form.const / row.form.lin[self.goal])
         self.root = box
         return None
 
@@ -338,7 +340,7 @@ class _Search:
             result = solver.solve(mip)
         except SolverError:
             return
-        if result.has_feasible_solution:
+        if result.has_feasible_solution and len(result.primal) == len(point) and all(map(math.isfinite, result.primal)):
             self.try_rounded(box, result.primal)
 
     def branch(self, box: Box, point: list[float], other: Optional[list[float]], bound: float, estimate: float) -> None:
@@ -525,7 +527,8 @@ class _Search:
                 result = solver.solve(lp)
             except SolverError:  # HiGHS refuses very large coefficients
                 continue
-            if result.model_status == ModelStatus.OPTIMAL and len(result.duals) == len(cuts):
+            if (result.model_status == ModelStatus.OPTIMAL and len(result.duals) == len(cuts)
+                    and len(result.primal) == len(low) and all(map(math.isfinite, result.primal))):
                 bound = self.dual_bound(cuts, result.duals, low, high, goal, sign)
                 if best[1] is None or bound > best[0]:
                     best = bound, result.primal

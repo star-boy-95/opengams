@@ -32,7 +32,7 @@ from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
 from opengams.solvers.external import HiGHSSolver
 from opengams.solvers.minlp import _Search
-from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, form_of, tighten
+from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, _eliminate, _is_psd, form_of, tighten
 from opengams.solvers.simplex import SimplexLPSolver
 
 HAS_IPOPT = all(importlib.util.find_spec(name) is not None for name in ("numpy", "cyipopt"))
@@ -396,8 +396,15 @@ class UnboundedColumnTests(Case):
         def refuse(self, problem):
             raise SolverError("a coefficient is too large")
 
+        def malformed(primal):
+            def answer(self, problem):
+                size = problem.num_vars if primal is None else primal
+                return SolveResult("lp", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0, [math.nan if primal is None else 0.0] * size,
+                                   duals=[0.0] * problem.num_eqs)
+            return answer
+
         source = DECLARE + "Equations o, c; c.. x + n =g= 2.5; o.. z =e= sqr(x) + 10*sqr(n - 2);" + END + "Solve m using MINLP min z;"
-        for answer in (lie, refuse):
+        for answer in (lie, refuse, malformed(0), malformed(1), malformed(99), malformed(None)):
             with mock.patch.object(SimplexLPSolver, "solve", answer), mock.patch.object(HiGHSSolver, "solve", answer):
                 result = solve(source)
             self.assertIn(result.model_status, (OPTIMAL, INTEGER), result.message)
@@ -434,6 +441,70 @@ class UnboundedColumnTests(Case):
             node = NLBinOp("-", NLBinOp("+", NLBinOp("*", x, x), NLBinOp("*", y, y)), NLBinOp("*", NLBinOp("*", NLConst(factor), x), y))
             line = Relaxation([-math.inf] * 2, [math.inf] * 2, [1.0, 2.0]).line(form_of(node, {}), 1)
             self.assertEqual(line is not None, convex)
+
+
+class ExtremeScaleTests(Case):
+    """Exact coefficients may be too small or too large for floats, or for their full precision."""
+
+    FREE = "Variables x, y, z; Binary Variable b; "
+
+    def results(self, rows):
+        names = ", ".join(row.split("..")[0] for row in rows.split(";") if ".." in row)
+        for kind in ("MINLP", "MIQCP"):
+            result = solve(self.FREE + f"Equations {names}; {rows}" + END + f"m.optCa = 0; m.optCr = 0; Solve m using {kind} minimizing z;")
+            yield result, f"{kind} {rows}: {result.message}"
+
+    def test_unbounded_is_not_optimal(self):
+        for objective in (
+            "sqr(1.7e-162*x) + sqr(y) - 4e-162*x*y",  # indefinite, but (1.7e-162)**2 has hardly a digit as a float
+            "sqr(1e160*x) + sqr(y) - 2.0000001e160*x*y", "-sqr(1e-200*x)", "sqr(y) - sqr(1e-170*x)", "(1e-200*x)*(1e-200*y)",
+        ):
+            for result, message in list(self.results(f"obj.. z =e= sqr(b) + {objective};")):
+                self.assertIn(result.model_status, (INTEGER, ModelStatus.UNBOUNDED), message)
+                self.assertNotIn("bound -1.0", message)  # neither a wrong bound
+        for result, message in list(self.results("obj.. z =e= sqr(b) - exp(1e-200*(1e-200*x));")):
+            self.assertNotEqual(result.model_status, OPTIMAL, message)
+
+    def test_feasible_far_out_is_not_infeasible(self):
+        for row in ("sqr(1e-200*x) =g= 1", "(1e-170*x)*(1e-170*y) =g= 1"):
+            for result, message in list(self.results(f"obj.. z =e= sqr(b); c.. {row};")):
+                self.assertNotIn(result.model_status, CLAIMS_INFEASIBLE, message)
+
+    def test_convex_is_still_proven(self):
+        for objective in ("sqr(1.7e-162*x) + sqr(y) - 3e-162*x*y", "sqr(1e-160*x) + sqr(y)", "sqr(1e160*x) + sqr(y)"):
+            for result, message in list(self.results(f"obj.. z =e= sqr(b - 0.3) + {objective};")):
+                self.assertEqual(result.model_status, OPTIMAL, message)
+                self.assertAlmostEqual(result.objective_value, 0.09, places=6)
+
+    def test_definiteness_does_not_depend_on_units(self):
+        rng = random.Random(2)
+        seen = set()
+        for _ in range(300):
+            n = rng.randint(1, 5)
+            factor = [[rng.randint(-3, 3) for _ in range(n)] for _ in range(rng.randint(1, n + 1))]
+            tiny = rng.choice((0, 0, Fraction(1, 10**9), Fraction(1, 10**25)))
+            units = [Fraction(10) ** rng.randint(-330, 330) for _ in range(n)]
+            quad = {}
+            for i, j in itertools.combinations_with_replacement(range(n), 2):
+                entry = sum(row[i] * row[j] for row in factor) - (tiny if i == j == 0 else 0)
+                if entry:
+                    quad[i, j] = entry * units[i] * units[j] * (1 if i == j else 2)
+            exact = [[quad.get((min(i, j), max(i, j)), Fraction(0)) / (1 if i == j else 2) for j in range(n)] for i in range(n)]
+            verdict = _is_psd(quad, frozenset(range(n)), 1)
+            self.assertEqual(verdict, _eliminate(exact), quad)
+            seen.add((verdict, bool(tiny)))
+        self.assertGreaterEqual(len(seen), 3)
+
+    def test_ranges_enclose_what_floats_lose(self):
+        free = [-math.inf], [math.inf]
+        x = NLVar(0)
+        for constant in (1e-200, 1.7e-162, 1e-300, 5e-324):
+            square = form_of(NLUnaryOp("sqr", NLBinOp("*", NLConst(constant), x)), {})
+            self.assertEqual(Relaxation(*free).range(square), (0.0, math.inf))
+            low, high = Relaxation([1.0], [2.0]).range(square)
+            self.assertTrue(low <= Fraction(constant) ** 2 and 4 * Fraction(constant) ** 2 <= Fraction(high))
+        low, high = Relaxation([1e200], [1e300]).range(form_of(NLUnaryOp("sqr", x), {}))
+        self.assertTrue(math.isfinite(low) and high == math.inf)
 
 
 class LimitTests(Case):

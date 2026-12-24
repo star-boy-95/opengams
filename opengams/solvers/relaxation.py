@@ -13,6 +13,7 @@ Where nothing can be derived, a cut is missing or a bound infinite. That weakens
 from __future__ import annotations
 
 import math
+import sys
 from collections import Counter
 from decimal import Decimal
 from fractions import Fraction
@@ -20,12 +21,13 @@ from typing import Any, Callable, Iterable, Optional, Sequence
 
 from opengams.ir import EqSense, EquationIR, VariableIR
 from opengams.lang.ad import NLAbsent, NLConst, NLNode, NLUnaryOp, NLVar
-from opengams.lang.precise import PRECISIONS, _Rules, _Undecided
+from opengams.lang.precise import PRECISIONS, _outward, _Rules, _Undecided
 
 Range = tuple[float, float]
 Line = tuple[Fraction, dict[int, Fraction]]  # constant and coefficients of an affine function
 
 INF = math.inf
+_LARGEST, _SMALLEST = sys.float_info.max, 5e-324
 ANY: Range = (-INF, INF)
 ROW_TOLERANCE = 1e-6  # solvers may violate a row by this, so nothing within it is called infeasible
 _ZERO, _ONE = Fraction(0), Fraction(1)
@@ -215,15 +217,32 @@ def _mul(a: float, b: float) -> float:
     return a * b if a and b else 0.0  # 0 times an unbounded range is 0
 
 
+def _enclosed(value: Fraction) -> Range:
+    """The value between two floats. They are equal if it is one, and may be 0 or infinite if it is out of their reach."""
+    try:
+        nearest = float(value)
+    except OverflowError:
+        return (_LARGEST, INF) if value > 0 else (-INF, -_LARGEST)
+    exact = Fraction(nearest)
+    return (nearest if exact <= value else math.nextafter(nearest, -INF),
+            nearest if exact >= value else math.nextafter(nearest, INF))
+
+
+def _reachable(low: float, high: float) -> Range:
+    """A lower end that overflowed is only known to be beyond the largest float, and likewise an upper one."""
+    return min(low, _LARGEST), max(high, -_LARGEST)
+
+
 def _times(a: Range, b: Range) -> Range:
     ends = [_mul(p, q) for p in a for q in b]
-    return _down(min(ends)), _up(max(ends))
+    low, high = _down(min(ends)), _up(max(ends))
+    if 0.0 in ends and any(p and q and not p * q for p in a for q in b):  # not 0, but too small for a float
+        low, high = min(low, -_SMALLEST), max(high, _SMALLEST)
+    return _reachable(low, high)
 
 
-def _scaled(a: Range, factor: float) -> Range:
-    """a * factor, where the factor is a rounded fraction."""
-    low, high = sorted((_mul(a[0], factor), _mul(a[1], factor)))
-    return _down(_down(low)), _up(_up(high))
+def _scaled(a: Range, factor: Fraction) -> Range:
+    return _times(a, _enclosed(factor))
 
 
 def _total(parts: Iterable[Range]) -> Range:
@@ -233,7 +252,9 @@ def _total(parts: Iterable[Range]) -> Range:
         low, high = low + a, high + b
         size += (abs(a) if a > -INF else 0.0) + (abs(b) if b < INF else 0.0)
     pad = 2e-16 * (count + 4) * size
-    return (low - pad if low > -INF else -INF), (high + pad if high < INF else INF)
+    if math.isnan(low) or math.isnan(high) or pad == INF:
+        return ANY
+    return _reachable(low - pad, high + pad)
 
 
 def _pow(u: float, p: float) -> float:
@@ -341,24 +362,22 @@ class Relaxation:
     def parts(self, form: Form) -> Iterable[tuple[object, Fraction, Range]]:
         """The terms of a form without its constant: key, coefficient, and range of the term."""
         for col, c in form.lin.items():
-            yield col, c, _scaled(self.column(col), float(c))
+            yield col, c, _scaled(self.column(col), c)
         for (i, j), c in form.quad.items():
-            yield (i, j), c, _scaled(self.pair(i, j), float(c))
+            yield (i, j), c, _scaled(self.pair(i, j), c)
         for atom, c in form.atoms.items():
-            yield atom, c, _scaled(self.atom(atom), float(c))
+            yield atom, c, _scaled(self.atom(atom), c)
 
     def pair(self, i: int, j: int) -> Range:
         a, b = self.column(i), self.column(j)
         if i != j:
             return _times(a, b)
         near, far = sorted(map(abs, a))
-        return 0.0 if a[0] <= 0.0 <= a[1] else _down(near * near), _up(far * far)
+        return 0.0 if a[0] <= 0.0 <= a[1] else max(0.0, _times((near, near), (near, near))[0]), _times((far, far), (far, far))[1]
 
     def range(self, form: Form) -> Range:
-        const = float(form.const)
-        if form.is_constant:
-            return _down(const), _up(const)
-        return _total([(_down(const), _up(const)), *(part for _, _, part in self.parts(form))])
+        const = _enclosed(form.const)
+        return const if form.is_constant else _total([const, *(part for _, _, part in self.parts(form))])
 
     def atom(self, atom: Atom) -> Range:
         found = self._ranges.get(atom)
@@ -395,6 +414,7 @@ class Relaxation:
         largest = max((abs(v) for v in u if math.isfinite(v)), default=0.0)
         pads = [0.0 if math.isinf(end) else _error(atom, largest, end) for end in (low, high)]
         low, high = low - pads[0], high + pads[1]
+        low, high = _reachable(low, high)
         return (max(low, 0.0) if op in ("exp", "base", "abs", "sqrt") or op == "pow" and u[0] >= 0.0 else low), high
 
     @staticmethod
@@ -403,7 +423,7 @@ class Relaxation:
         try:
             values = {id(child): (Decimal(low), Decimal(high)) for child, (low, high) in zip(atom.node.children(), args)}
             low, high = _Rules(PRECISIONS[0]).constant(atom.node, values, {})
-            return _down(float(low)), _up(float(high))
+            return _outward(low, -INF), _outward(high, INF)
         except (_Undecided, ArithmeticError, ValueError):
             return ANY
 
@@ -551,6 +571,8 @@ class Relaxation:
                     if _domain(atom, ANY)[0] == 0.0 or atom.param < 0.0:  # the slope at 0 may be infinite
                         at = min(max(at, 1e-9), u[1]) if u[0] >= 0.0 else max(min(at, -1e-9), u[0])
                     value, steep = _value(atom, at), _slope(atom, at)
+                    if at and abs(steep) < 1e-290:  # too small for its accuracy to be known
+                        return None
                     # The rounded slope lifts the line far from the point, by no more than this where it matters
                     reach = min(max(u[1] - at, at - u[0]), 1e6 * (1.0 + abs(at)))
                     pad = _error(atom, at, value) + 4e-15 * abs(steep) * (reach + abs(at))
@@ -598,12 +620,15 @@ def _is_psd(quad: dict[tuple[int, int], Fraction], free: frozenset[int], sign: i
             exact[b][a] += sign * c / 2
     if any(exact[k][k] < 0 or not exact[k][k] and any(exact[k]) for k in range(n)):
         return False
-    # In floats first, for a unit diagonal. If the matrix stays definite after it is reduced by far more than the
+    # In floats first. Powers of 2 bring the diagonal between 1/2 and 4, whatever its size. If the matrix stays definite after it is reduced by far more than the
     # rounding errors of the elimination, it is definite. The size of the pivots alone would not show that
-    size = [math.sqrt(exact[k][k]) or 1.0 for k in range(n)]
+    shift = [Fraction(2) ** -((exact[k][k].numerator.bit_length() - exact[k][k].denominator.bit_length()) // 2) for k in range(n)]
     margin = 1e-14 * n * n
-    scaled = [[float(value) / size[i] / size[j] - (margin if i == j else 0.0) for j, value in enumerate(row)]
-              for i, row in enumerate(exact)]
+    try:
+        scaled = [[float(value * shift[i] * shift[j]) - (margin if i == j else 0.0) if value else 0.0 for j, value in enumerate(row)]
+                  for i, row in enumerate(exact)]
+    except OverflowError:  # an entry far beyond those on the diagonal
+        return False
     return _eliminate(scaled) or n <= _EXACT_PSD and _eliminate(exact)
 
 
@@ -640,7 +665,7 @@ def _inverse(atom: Atom, wanted: Range, u: Range) -> Range:
     if op == "base":
         rate = math.log(p)
         inner = _inverse(Atom("exp", ()), wanted, ANY)
-        return _scaled(inner, 1.0 / rate) if rate else ANY
+        return _times(inner, (_down(1.0 / rate), _up(1.0 / rate))) if rate else ANY
     if op == "exp":
         if high <= 0.0:
             raise Infeasible("exp is not positive")
@@ -685,7 +710,7 @@ class Box:
             low = math.ceil(low - 1e-6) if math.isfinite(low) else low
             high = math.floor(high + 1e-6) if math.isfinite(high) else high
         else:  # a margin for the rounding of the operations that led here
-            low, high = (end - s * 1e-12 * abs(end) if math.isfinite(end) else end for end, s in ((low, 1.0), (high, -1.0)))
+            low, high = (end - s * (1e-12 * abs(end) + 1e-300) if math.isfinite(end) else end for end, s in ((low, 1.0), (high, -1.0)))
         new_low, new_high = max(old_low, float(low)), min(old_high, float(high))
         if new_low > new_high:
             if new_low - new_high > 1e-9 * max(1.0, abs(new_low)):
@@ -699,7 +724,7 @@ class Box:
 def _require(form: Form, wanted: Range, box: Box, depth: int = 0) -> bool:
     """Tighten the columns of a form whose value has to be in the wanted range."""
     ranges = Relaxation(box.low, box.high)
-    parts = [(None, _ONE, (_down(float(form.const)), _up(float(form.const)))), *ranges.parts(form)]
+    parts = [(None, _ONE, _enclosed(form.const)), *ranges.parts(form)]
     total = _total(part for _, _, part in parts)
     if total[0] > wanted[1] or total[1] < wanted[0]:
         raise Infeasible("an equation cannot hold")
@@ -720,7 +745,10 @@ def _require(form: Form, wanted: Range, box: Box, depth: int = 0) -> bool:
         high = INF if rest[0] is None else wanted[1] - rest[0] + margin
         if low == -INF and high == INF:
             continue
-        need = _scaled((low, high), 1.0 / float(c))
+        factor = _enclosed(c)
+        if factor[0] <= 0.0 <= factor[1]:
+            continue
+        need = _quotient((low, high), factor)
         if isinstance(key, int):
             changed |= box.restrict(key, need)
         elif isinstance(key, tuple):
@@ -738,8 +766,8 @@ def _require(form: Form, wanted: Range, box: Box, depth: int = 0) -> bool:
 
 
 def _quotient(a: Range, b: Range) -> Range:
-    inverse = tuple(sorted((1.0 / b[0], 1.0 / b[1])))
-    return _times(a, (_down(inverse[0]), _up(inverse[1])))
+    low, high = sorted((1.0 / b[0], 1.0 / b[1]))
+    return _times(a, _reachable(_down(low), _up(high)))
 
 
 def box_range(box: Box, col: int) -> Range:
