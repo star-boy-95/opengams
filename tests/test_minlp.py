@@ -24,14 +24,16 @@ from opengams import run_gams
 from opengams.api import Container, Equation, Model, Variable, exp, log
 from opengams.errors import OpenGAMSError, SolverError
 from opengams.ir import (
-    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveStatus, VariableIR, VarType,
+    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
     verify_primal_feasibility,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
+from opengams.solvers.external import HiGHSSolver
 from opengams.solvers.minlp import _Search
 from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, form_of, tighten
+from opengams.solvers.simplex import SimplexLPSolver
 
 HAS_IPOPT = all(importlib.util.find_spec(name) is not None for name in ("numpy", "cyipopt"))
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
@@ -385,6 +387,21 @@ class UnboundedColumnTests(Case):
         for result in self.both(self.FREE + "Equations o, e; e.. x + 2*y =e= 3;"
                                 "o.. z =e= sqr(b - 0.25) + sqr(222*x + 444*y - 2) + 153.00006103515625*x + 306*y;"):
             self.assertIn(result.model_status, (INTEGER, ModelStatus.UNBOUNDED), result.message)
+
+    def test_lp_solvers_cannot_make_claims(self):
+        """Whatever the LP solvers say, a feasible model is not infeasible, and a refusal does not stop the search."""
+        def lie(self, problem):
+            return SolveResult("lp", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE)
+
+        def refuse(self, problem):
+            raise SolverError("a coefficient is too large")
+
+        source = DECLARE + "Equations o, c; c.. x + n =g= 2.5; o.. z =e= sqr(x) + 10*sqr(n - 2);" + END + "Solve m using MINLP min z;"
+        for answer in (lie, refuse):
+            with mock.patch.object(SimplexLPSolver, "solve", answer), mock.patch.object(HiGHSSolver, "solve", answer):
+                result = solve(source)
+            self.assertIn(result.model_status, (OPTIMAL, INTEGER), result.message)
+            self.assertAlmostEqual(result.objective_value, 0.25, places=4)
 
     def test_exact_zero_slope_is_still_proven(self):
         for rows, expected in (

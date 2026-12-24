@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Optional, Sequence, Union
 
-from opengams.errors import OpenGAMSError
+from opengams.errors import OpenGAMSError, SolverError
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -55,6 +55,7 @@ PROOF_TOL = 1e-6  # accuracy of a nonlinear optimum, relative to the size of the
 CORRECTIONS = 20  # of multipliers, each of which may bring up another column, or a cut that does not fit
 MAX_LEVEL = 100  # shortcut: no bound if more unbounded columns need a correction; sparse elimination would allow more
 MAX_DIRECTIONS = 20
+REACH = 1e3
 CUT_ROUNDS = 30  # as long as they help
 NLP_ITERATIONS = 1000  # auglag needs a few hundred, or stalls
 
@@ -333,7 +334,10 @@ class _Search:
             mip.variables[col].var_type = VarType.INTEGER
         solver = HiGHSSolver() if len(self.lp_solvers) > 1 else BranchAndBoundMIPSolver()
         mip.options = {"reslim": 0.2 * max(0.0, self.deadline - time.perf_counter()), "nodlim": 500, "optcr": 0.05}
-        result = solver.solve(mip)
+        try:
+            result = solver.solve(mip)
+        except SolverError:
+            return
         if result.has_feasible_solution:
             self.try_rounded(box, result.primal)
 
@@ -440,36 +444,31 @@ class _Search:
         cuts: list[_Cut] = []
         primal: Optional[list[float]] = None
         infeasible = estimate == INF
-        around = False
+        start = point
         for n in range(rounds):
             # What single equations say about the box includes their tolerance, so an LP confirms it
             enough = target if n else self.best.value if self.best is not None else INF
             if self.expired() or bound >= enough or n and self.good_enough(bound):
                 break
+            if n == 1:
+                self.add_cuts_around(cuts, box, start)
             self.add_cuts(cuts, Relaxation(box.low, box.high, point))
-            if infeasible:
-                violation, primal = self.lp_bound(cuts, box, elastic=True)
-                if violation > ROW_TOLERANCE:
-                    raise Infeasible("no point of the linear relaxation is feasible")
-                if primal is None:
+            found, primal = self.lp_bound(cuts, box, elastic=infeasible)
+            if infeasible and found > ROW_TOLERANCE:
+                raise Infeasible("no point of the linear relaxation is feasible")
+            if primal is None:
+                if found == INF:
+                    infeasible = True  # so it seems; the elastic LP may prove it
+                elif n:
                     break
-                if primal[-1] > ROW_TOLERANCE and not around:
-                    around = self.add_cuts_around(cuts, box, point)
-            else:
-                found, primal = self.lp_bound(cuts, box)
-                if primal is None:
-                    infeasible = found == INF
-                    if not infeasible:
-                        if around or not self.add_cuts_around(cuts, box, point):
-                            break
-                        around = True
-                    continue
-                if found == -INF and not around:  # the LP solver takes a tiny slope for 0
-                    around = self.add_cuts_around(cuts, box, point)
+                continue
+            if not infeasible:
                 if n > 3 and found - bound < 0.05 * (target - bound):
                     break
                 bound = max(bound, found)
-            point = primal[:len(point)]
+            # Far out, where a tiny slope may lead, tangents are too steep for LP solvers
+            point = [min(max(value, at - REACH * (1.0 + abs(at))), at + REACH * (1.0 + abs(at))) if math.isinf(low) or math.isinf(high)
+                     else value for value, at, low, high in zip(primal, start, box.low, box.high)]
         return bound, primal
 
     def add_cuts(self, cuts: list[_Cut], relaxation: Relaxation) -> None:
@@ -483,17 +482,18 @@ class _Search:
             except _ERRORS:
                 continue
 
-    def add_cuts_around(self, cuts: list[_Cut], box: Box, point: Sequence[float]) -> bool:
-        """Cuts on both sides of the point in each unbounded direction, without which the LP may be unbounded."""
+    def add_cuts_around(self, cuts: list[_Cut], box: Box, point: Sequence[float]) -> None:
+        """Cuts on both sides of the point in each unbounded direction, without which the LP may be unbounded.
+
+        One tangent is enough only at the exact optimum. A slope that is off by 1e-15 already leads to infinity.
+        """
         endless = [col for row in self.rows if not row.form.is_affine for col in row.form.columns()
                    if math.isinf(box.low[col]) or math.isinf(box.high[col])]
-        directions = list(dict.fromkeys(endless))[:MAX_DIRECTIONS]
-        for col in directions:
+        for col in list(dict.fromkeys(endless))[:MAX_DIRECTIONS]:
             for step in (1.0, -1.0):
                 moved = list(point)
                 moved[col] = min(max(point[col] + step * max(1.0, abs(point[col])), box.low[col]), box.high[col])
                 self.add_cuts(cuts, Relaxation(box.low, box.high, moved))
-        return bool(directions)
 
     def lp_bound(self, cuts: list[_Cut], box: Box, elastic: bool = False) -> tuple[float, Optional[list[float]]]:
         """The least objective that the cuts allow, or with ``elastic`` the least violation, and a point that has it.
@@ -518,13 +518,22 @@ class _Search:
         if lp is None:
             return -INF, None
         seems_infeasible = False
+        best: tuple[float, Optional[list[float]]] = -INF, None
         for solver in self.lp_solvers:
             lp.options = {"reslim": max(0.0, self.deadline - time.perf_counter())}
-            result = solver.solve(lp)
+            try:
+                result = solver.solve(lp)
+            except SolverError:  # HiGHS refuses very large coefficients
+                continue
             if result.model_status == ModelStatus.OPTIMAL and len(result.duals) == len(cuts):
-                return self.dual_bound(cuts, result.duals, low, high, goal, sign), result.primal
+                bound = self.dual_bound(cuts, result.duals, low, high, goal, sign)
+                if best[1] is None or bound > best[0]:
+                    best = bound, result.primal
+                value = sign * result.primal[goal]
+                if bound >= value - ROW_TOLERANCE * max(1.0, abs(value)):
+                    break  # else the multipliers of another solver may prove more
             seems_infeasible |= result.model_status == ModelStatus.INFEASIBLE
-        return INF if seems_infeasible and not elastic else -INF, None
+        return (INF, None) if seems_infeasible and best[1] is None and not elastic else best
 
     @staticmethod
     def linear_problem(
