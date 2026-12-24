@@ -109,6 +109,11 @@ class SetSymbol:
         self.grown = 0  # number of additions, by which a loop notices that more tuples may meet its condition
         self._cached: dict[Any, tuple[int, Any]] = {}
 
+    @property
+    def special(self) -> bool:
+        """As in ParamSymbol: a lag on this set fails, which 0 * x(i+1) must not hide."""
+        return self.unordered
+
     def add(self, key: Key, desc: str = "") -> None:
         if key not in self.element_set:
             self.elements.append(key)

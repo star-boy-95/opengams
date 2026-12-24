@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import itertools
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Union
 
@@ -48,7 +48,7 @@ Number = Callable[[Frame], float]
 Step = Callable[[Frame], Iterator[None]]  # fills slots of the frame, once per tuple
 Test = Callable[[Frame], bool]
 IndexEnv = dict[str, tuple[str, Key]]  # controlled index -> (set name, labels)
-Records = Union[ParamSymbol, Field]
+Records = Union[ParamSymbol, Field, SetSymbol]
 
 
 class Implied(tuple[str, Key]):
@@ -813,10 +813,8 @@ class Evaluator:
         start = self.cond(first, sc)
         steps = [(node.op, self.cond(node.right, sc)) for node in spine]
         params: list[Records] = []
-        if len(steps) == 1 and self.is_safe(spine[0].right, params):
+        if len(steps) == 1 and self.is_safe_condition(spine[0].right, params):
             op, right = steps[0]
-            if isinstance(spine[0].right, ast.SymbolRef):
-                params = []  # whether a record exists can always be told
             if op == "and":
                 return lambda f: start(f) & right(f) if _special(params) else start(f) and right(f)
             if op == "or":
@@ -867,17 +865,21 @@ class Evaluator:
         if isinstance(expr, ast.BinaryOp):
             first, spine = unwind_left(expr, VALUE_OPS | LOGICAL_OPS)
             return self.is_safe(first, params) and all(
-                self.is_safe(node.right, params) and node.op != "**" and (node.op != "/" or bool(_constant(node.right)))
+                self.is_safe(node.right, params) and node.op != "**" and (
+                    node.op != "/" or abs(_constant(node.right) or 0.0) > 1e-300)
                 for node in spine
             )
         if isinstance(expr, ast.AggregateExpr):
             return expr.func == "sum" and self.is_safe(expr.body, params) and all(
                 self.is_safe(c, params) for c in conjuncts(expr.domain.cond))
         if isinstance(expr, ast.FuncCall):
-            return expr.name in ("abs", "sqr", "ord", "card", "sameas", "diag") and (
-                expr.name not in ("abs", "sqr") or all(self.is_safe(a, params) for a in expr.args))
+            if expr.name in ("ord", "card"):  # of a symbol, whose values do not matter; not of a text
+                return len(expr.args) == 1 and self.is_safe(expr.args[0], [])
+            return expr.name in ("abs", "sqr", "sameas", "diag") and all(
+                expr.name in ("sameas", "diag") and isinstance(a, ast.StringLit) or self.is_safe(a, params)
+                for a in expr.args)
         if isinstance(expr, ast.SymbolRef):
-            if has_varying_lag(expr):
+            if not self._has_safe_lags(expr, params):
                 return False
             if expr.name in self.ctx.params and expr.attr is None:
                 params.append(self.ctx.params[expr.name])
@@ -888,6 +890,23 @@ class Evaluator:
                 params.append(getattr(self.ctx.vars[expr.name], FIELD_NAMES[expr.attr or "l"]))
                 return True
         return False
+
+    def is_safe_condition(self, cond: ast.Expr, params: list[Records]) -> bool:
+        """The same for a condition: whether a record exists can be told whatever its value is."""
+        if isinstance(cond, ast.SymbolRef):
+            return cond.attr != "val" and self._has_safe_lags(cond, params)
+        return self.is_safe(cond, params)
+
+    def _has_safe_lags(self, ref: ast.SymbolRef, params: list[Records]) -> bool:
+        """Whether all lags are integers known in advance; ``params`` then collects the sets, which must be ordered."""
+        for arg in ref.indices:
+            if arg.lag_expr is not None or arg.lag:
+                lag = _constant(arg.lag_expr) if arg.lag_expr is not None else arg.lag
+                symbol = self.find_set(arg.expr.name) if isinstance(arg.expr, ast.SymbolRef) else None
+                if lag is None or symbol is None or not float(lag).is_integer():
+                    return False
+                params.append(symbol)
+        return True
 
     def _atom(self, ref: Optional[ast.Expr], sc: Scope) -> Optional[Atom]:
         """``ref`` as an atom of the join, if it is a plain reference to a set or parameter."""
@@ -977,7 +996,7 @@ class Evaluator:
         """
         first, spine = unwind_left(body, frozenset({"*", "/"}))
         params: list[Records] = []
-        if not all([self.is_safe(e, params) for e in (body, *conds) if e is body or not isinstance(e, ast.SymbolRef)]):
+        if not self.is_safe(body, params) or not all([self.is_safe_condition(c, params) for c in conds]):
             return [], []
         factors: list[ast.Expr] = []
         for node in (first, *(n.right for n in spine if n.op == "*")):
@@ -999,12 +1018,22 @@ class Evaluator:
         drivers: list[ast.Expr] = []
         params: list[Records] = []
         if expr.func == "sum":
-            while isinstance(body, ast.DollarCond):
-                conds += conjuncts(body.cond)
-                body = body.expr
-            drivers, params = self._factors(body, conds)
+            term, own = body, []  # the conditions of the body
+            while isinstance(term, ast.DollarCond):
+                own += conjuncts(term.cond)
+                term = term.expr
+            # They may only keep the ones of the domain from being evaluated where those cannot fail
+            safe = all([self.is_safe_condition(c, params) for c in conds])
+            if safe and not params:
+                body, conds = term, conds + own
+            factors, finite = self._factors(body, conds)
+            if factors:
+                drivers, params = factors, finite
+            elif safe and params:
+                drivers = own
         domain = self.domain(expr.domain.items, conds, inner, expr.line)
-        atoms = [atom for ref in drivers if (atom := self._atom(ref, inner)) is not None]
+        atoms = [atom for ref in drivers
+                 if (atom := self._atom(ref, inner) or self._atom(_implied(ref), inner)) is not None]
         return domain.walk(atoms, params, ordered), inner, body
 
     def _aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Number:
@@ -1087,8 +1116,9 @@ class Evaluator:
         if existing and not erase and isinstance(symbol, ParamSymbol):
             refs, finite = self._factors(stmt.expr, conds)
             factors = [atom for factor in refs if (atom := self._atom(factor, sc)) is not None]
-        if erase and not getattr(symbol, "singleton", False):
-            walk = domain.walk(existing)  # only records that exist can be erased
+        if erase and not getattr(symbol, "singleton", False) and all(
+                [self.is_safe_condition(c, finite) for c in conds]):
+            walk = domain.walk(existing, finite)  # only records that exist can be erased
         else:
             walk = domain.walk(factors, finite, ordered=isinstance(symbol, SetSymbol))
         value = self.num(stmt.expr, sc)
@@ -1267,21 +1297,64 @@ class Evaluator:
         steps = [("*", sym_mul, first)] + [(n.op, _located(FOLD[n.op], n.line), n.right) for n in spine]
         fixed = [(op, combine, self.sym(e, sc)) for op, combine, e in steps if not self.has_variable(e)]
         varying = [(op, combine, self.sym(e, sc)) for op, combine, e in steps if self.has_variable(e)]
+        checks: list[tuple[Callable[[Frame], SymExpr], bool, list[Records]]] = []
+        for part in [part for _, _, e in steps if self.has_variable(e) for part in self._constants(e)]:
+            params: list[Records] = []
+            safe = self.is_safe(part, params)
+            if params or not safe:
+                checks.append((self.sym(part, sc), safe, params))
 
         def product(f: Frame) -> SymExpr:
-            """Constants first: the variables of a term with coefficient zero are not in the model."""
+            """Constants first: the variables of a term with coefficient zero are not in the model.
+
+            Its other constants are still evaluated where they may fail.
+            """
             acc: SymExpr = 1.0
             for op, combine, factor in fixed:
                 acc = combine(acc, factor(f))
             if isinstance(acc, AffineExpr):
                 acc = acc.const
             if not acc:
+                for check, safe, params in checks:
+                    if not safe or _special(params):
+                        check(f)
                 return 0.0
             for op, combine, factor in varying:
                 acc = combine(acc, factor(f))
             return acc
 
         return product
+
+    def _constants(self, expr: ast.Expr) -> list[ast.Expr]:
+        """The largest parts without variables of an expression, under the conditions they stand under."""
+        if not self.has_variable(expr):
+            return [expr]
+        if isinstance(expr, ast.BinaryOp):
+            first, spine = unwind_left(expr, VALUE_OPS | LOGICAL_OPS)
+            start = next((n for n, node in enumerate(spine) if self.has_variable(node.right)), len(spine))
+            if self.has_variable(first):
+                start = 0
+            elif start:  # a constant beginning such as (a + b) in (a + b)*x stays whole
+                first = spine[start - 1]
+            return [*self._constants(first), *(part for node in spine[start:] for part in (
+                [ast.BinaryOp(node.line, "/", ast.NumberLit(node.line, 1.0), node.right)]
+                if node.op == "/" and not self.has_variable(node.right) else self._constants(node.right)))]
+        if isinstance(expr, ast.UnaryOp):
+            return self._constants(expr.operand)
+        if isinstance(expr, ast.DollarCond):
+            return [replace(expr, expr=part)
+                    for part in [ast.NumberLit(expr.line, 0.0), *self._constants(expr.expr)]]
+        if isinstance(expr, ast.AggregateExpr):
+            return [replace(expr, func="sum", body=part)
+                    for part in [ast.NumberLit(expr.line, 0.0), *self._constants(expr.body)]]
+        if isinstance(expr, ast.FuncCall):
+            args = expr.args
+            if expr.name == "ifthen" and len(args) == 3:  # only the chosen branch counts
+                args = [ast.DollarCond(expr.line, args[1], args[0]),
+                        ast.DollarCond(expr.line, args[2], ast.UnaryOp(expr.line, "not", args[0]))]
+            return [part for arg in args for part in self._constants(arg)]
+        # a variable: reading some attribute evaluates its lags
+        return [replace(expr, attr="scale")] if any(a.lag or a.lag_expr is not None for a in expr.indices) else []
 
     def _sym_aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Callable[[Frame], SymExpr]:
         walk, inner, body_expr = self.terms(expr, sc, ordered=False)

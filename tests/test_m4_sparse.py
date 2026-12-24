@@ -65,6 +65,8 @@ def show_index(spec):
         return spec[1]
     if spec[0] == "lit":
         return f"'{spec[1]}'"
+    if spec[0] == "vlag":
+        return f"{spec[1]}+({show(spec[2])})"
     _, name, lag, circular = spec  # ("lag", ...)
     sign = "-" if lag < 0 else "+"
     return f"{name}{sign * (2 if circular else 1)}{abs(lag)}"
@@ -108,6 +110,8 @@ def show(x):
         return f"({show(x[1])})$({show(x[2])})"
     if kind == "ord":
         return f"ord({x[1]})"
+    if kind == "val":
+        return f"{x[1]}.val"
     if kind == "card":
         return f"card({x[1]})"
     assert kind == "agg", x
@@ -160,6 +164,11 @@ class Oracle:
                 return env[spec[1]]
             members = self.labels(spec[1])  # a singleton set without control
             return members[0] if members else None
+        if spec[0] == "vlag":  # the size of the lag comes from data
+            lag = self.eval(spec[2], env)
+            if lag != lag or lag in (INF, -INF) or lag != round(lag):
+                raise EvaluationError("lag is not an integer", 0)
+            spec = ("lag", spec[1], round(lag), False)
         _, name, lag, circular = spec
         members = self.labels(name)
         at = members.index(env[name]) + lag
@@ -190,15 +199,26 @@ class Oracle:
             return self.key(x[2], env) in self.sets[x[1]]
         if kind == "not":
             return not self.truth(x[1], env)
-        if kind in ("and", "or"):
-            a, b = self.truth(x[1], env), self.truth(x[2], env)
+        if kind in ("and", "or", "dollar"):
+            kind, sides = "or" if kind == "or" else "and", []
+            for side in (x[2], x[1]) if x[0] == "dollar" else (x[1], x[2]):
+                if x[0] == "dollar" and sides == [False]:
+                    return False
+                try:
+                    sides.append(self.truth(side, env))
+                except ERRORS as exc:
+                    sides.append(exc)
+            a, b = sides
+            if kind == "and" and any(s is False for s in sides) and any(isinstance(s, Exception) for s in sides):
+                raise EvaluationError("order-dependent", 0)  # see FEATURE_SUPPORT.md
+            for side in sides:
+                if isinstance(side, Exception):
+                    raise side
             return (a and b) if kind == "and" else (a or b)
         if kind == "sameas":
             return self.label(x[1], env) == self.label(x[2], env)
         if kind == "cmp":
             return COMPARISONS[x[1]](self.eval(x[2], env), self.eval(x[3], env))
-        if kind == "dollar":
-            return self.truth(x[2], env) and self.truth(x[1], env)
         return is_true(self.eval(x, env))
 
     def eval(self, x, env):
@@ -215,6 +235,8 @@ class Oracle:
             return neg(self.eval(x[1], env))
         if kind == "dollar":
             return self.eval(x[1], env) if self.truth(x[2], env) else 0.0
+        if kind == "val":
+            raise EvaluationError("the labels are no numbers", 0)
         if kind == "ord":
             return self.labels(x[1]).index(env[x[1]]) + 1.0
         if kind == "card":
@@ -298,7 +320,7 @@ class Generator:
     def __init__(self, seed, oracle=None):
         self.rng = random.Random(seed)
         self.oracle = oracle
-        self.infinite = False  # use the parameter with infinite data often
+        self.infinite = False  # look for failures: infinite data often, lags from data and .val
 
     def chance(self, p):
         return self.rng.random() < p
@@ -336,6 +358,9 @@ class Generator:
         if not names or self.chance(0.08):
             return ("lit", self.rng.choice(LABELS[x]))
         name = self.rng.choice(names)
+        if self.infinite and name in ORDERED and self.chance(0.06) and self.oracle.sets[ROOT_SET.get(name, name)]:
+            source = ("ref", *self.rng.choice([("z", []), ("a", [("lit", "i1")]), ("t", [("lit", "j1")])]))
+            return ("vlag", name, ("bin", "/", ("num", 1.0), source) if self.chance(0.5) else source)
         if name in ORDERED and self.chance(0.1) and self.oracle.sets[ROOT_SET.get(name, name)]:
             return ("lag", name, self.rng.choice([-2, -1, 1, 2]), self.chance(0.3))
         return ("idx", name)
@@ -353,6 +378,8 @@ class Generator:
 
     def leaf(self, scope):
         r = self.rng.random()
+        if self.infinite and scope and self.chance(0.03):
+            return ("val", self.rng.choice(scope))
         if r < 0.55:
             return self.ref(scope)
         if r < 0.68:
@@ -837,6 +864,35 @@ def check_equations(test, seed):
         check_problem(test, gen, record.problem, rows, f"seed {seed}, solve {number + 1}\n{source}")
 
 
+def check_equation_failure(test, seed):
+    """One equation whose data may be infinite or lack a divisor: generating it fails where the naive way does."""
+    gen = Equations(seed)
+    gen.infinite = True
+    values = gen.oracle.params[SPECIAL]
+    values.update({k: INF for k in values if gen.chance(0.3)})
+    name = gen.rng.choice(list(EQUATIONS))
+    failure = ""
+    text, spec = gen.equation(name)
+    try:
+        gen.rows(spec, False)
+    except ERRORS as exc:
+        failure = str(exc)
+        if "order-dependent" in failure or "cancelled" in failure:
+            return
+    declare = [f"{gen.kind[v]} {v}" + (f"({','.join(d)});" if d else ";") for v, d in VARIABLES.items()]
+    source = "\n".join([
+        *gen.declarations()[:-1], *declare, f"Equation {name}{'(' + ','.join(EQUATIONS[name]) + ')' if EQUATIONS[name] else ''}, eobj;",
+        text, "eobj.. obj =e= 0;", "Model mm /all/;", "solve mm using nlp minimizing obj;"])
+    try:
+        run_gams(source, check_only=True)
+    except OpenGAMSError as exc:
+        if not failure:
+            test.fail(f"seed {seed}: {exc}\n{source}")
+    else:
+        if failure:
+            test.fail(f"seed {seed}: passes, but naive {failure}\n{source}")
+
+
 def check_problem(test, gen, problem, expected, message):
     names = {v.col: (v.symbol, v.indices) for v in problem.variables}
     test.assertEqual([(q.symbol, q.indices, q.sense.value) for q in problem.equations],
@@ -982,6 +1038,8 @@ class RandomPrograms(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             for seed in range(400):
                 check_failure(self, seed, directory)
+        for seed in range(400):
+            check_equation_failure(self, seed)
 
     def test_equations(self):
         for seed in range(200):
@@ -1133,12 +1191,14 @@ if __name__ == "__main__":
         case, failures = unittest.TestCase(), {}
         with tempfile.TemporaryDirectory() as scratch:
             for n in range(int(sys.argv[1]), int(sys.argv[2])):
-                for kind in (sys.argv[3].split(",") if len(sys.argv) > 3 else ["assign", "failures", "equations", "blanket"]):
+                for kind in (sys.argv[3].split(",") if len(sys.argv) > 3 else ["assign", "failures", "bad", "equations", "blanket"]):
                     try:
                         if kind == "assign":
                             check_program(case, n, scratch)
                         elif kind == "failures":
                             check_failure(case, n, scratch)
+                        elif kind == "bad":
+                            check_equation_failure(case, n)
                         elif kind == "equations":
                             check_equations(case, n)
                         else:

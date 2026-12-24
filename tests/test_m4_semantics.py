@@ -231,6 +231,67 @@ class SpecialValueTables(Case):
                     with self.subTest(place=place, value=bad, text=text):
                         self.assertEqual(self.outcome_in(head + text.format(ref)), want)
 
+    # p and t have no record for b, whose label is no number either; none has no record at all
+    SPARSE = ("Set i /1,b/, all /1,2,3/, u(all) /3,1/; Alias (i,k); Parameter p(i) /1 1/, q(i) /b 1/, t(i) /1 1/, r(i);\n"
+              "Parameter none(i), c(i) /1 2, b inf/, w(all); Scalar z, n /0.5/; Variable x(i), o; Equation e;\n")
+    SOLVE = " Model m /e/; solve m using nlp minimizing o;"
+
+    def test_zero_factor_does_not_hide_a_failing_lag_or_label(self):
+        lag, label = "Division by zero", "Cannot convert set label"
+        cases = {
+            "z = sum(i$q(i+(1/t(i))), p(i));": lag,
+            "z = sum(i$i.val, p(i));": label,
+            "r(i)$q(i+(1/t(i))) = p(i);": lag,
+            "r(i)$i.val = p(i);": label,
+            "z = sum(i$q(i+(1/t(i))), 5$p(i));": lag,
+            "z = sum(i$i.val, (1/t(i))$t(i));": label,
+            "z = sum(i$(none(i)*c(i) >= 0), 5$p(i));": "zero and infinity",
+            "z = sum(i$(i.val > 0), p(i));": label,
+            "z = sum(i, p(i)$q(i+(1/t(i))));": lag,
+            "z = sum(i, p(i)*q(i+(1/t(i))));": lag,
+            "z = sum(i, p(i)*i.val);": label,
+            "z = sum(i$q(i+n), none(i));": "must be an integer",
+            "z = sum(i$q(i+1.5), none(i));": "must be an integer",
+            "w(u) = 0*w(u) + 1; z = sum(u$w(u+1), 0*w(u));": "not ordered",
+            "z = sum(i, p(i)*sameas(i,1/t(i)));": lag,
+            "z = sum(i, p(i)*ord(i.tl,1/t(i)));": lag,
+            "z = 1$(0 and q('1') and sum(i, q(i+(1/t(i)))));": lag,
+            "z = 1$(n and sum(i$i.val, 1));": label,
+            # only records that exist can be erased, but the condition is evaluated for all
+            "r(i)$(1/t(i)) = 0;": lag,
+            "r(i)$i.val = 0;": label,
+            "r(i)$q(i+(1/t(i))) = 0;": lag,
+        }
+        for text, message in cases.items():
+            with self.subTest(text), self.assertRaisesRegex(EvaluationError, message):
+                run(self.SPARSE + text)
+
+    def test_zero_coefficient_does_not_hide_a_failing_constant(self):
+        lag, label = "Division by zero", "Cannot convert set label"
+        cases = {
+            "p(i)*(x(i) + 1/t(i))": lag, "p(i)*x(i)/t(i)": lag, "p(i)*(x(i)/t(i))": lag, "p(i)*x(i+(1/t(i)))": lag,
+            "p(i)*x(i)**(1/t(i))": lag, "p(i)*exp(x(i)/t(i))": lag, "p(i)*(x(i)$i.val)": label,
+            "p(i)*(x(i)$q(i+(1/t(i))))": lag, "p(i)*sum(k, x(k)*(1/t(k)))": lag, "p(i)*sum(k$(1/t(k)), x(k))": lag,
+            "p(i)*(x(i) + c(i))": "Non-finite", "p(i)*ifthen(q(i), x(i)/t(i), x(i))": lag,
+        }
+        for term, message in cases.items():
+            with self.subTest(term), self.assertRaisesRegex(EvaluationError, message):
+                run(f"{self.SPARSE}e.. o =e= sum(i, {term});{self.SOLVE}", check_only=True)
+
+    def test_zero_factor_still_skips_what_cannot_fail(self):
+        cases = {"z = sum(i$q(i+1), p(i));": 1.0, "z = sum(i, p(i)$c(i));": 1.0, "z = sum(i$c(i), p(i)*x.l(i)) + 1;": 1.0,
+                 "z = sum(i, p(i)*sameas(i,'1'));": 1.0, "z = sum(i, p(i)*ord(i)*card(c));": 2.0,
+                 "z = sum(i, (p(i)/t(i))$t(i));": 1.0, "r(i) = 3; r(i)$(c(i) > 5) = 0; z = sum(i, r(i));": 3.0}
+        for text, want in cases.items():
+            with self.subTest(text):
+                self.expect(run(self.SPARSE + text), z=want)
+        for term in ("p(i)*(x(i)$c(i))", "p(i)*((x(i)/t(i))$t(i))", "p(i)*ifthen(t(i), x(i)/t(i), x(i))",
+                     "p(i)*sum(k$t(k), x(i)/t(k))", "p(i)*x(i+1) + p(i)*x(i)",
+                     "p(i)*((c(i) - c(i) + 1)*x(i))", "p(i)*((c(i) or 1)*x(i))", "p(i)*(x(i)*(c(i) or 1))", "p(i)*ifthen(c(i), x(i), 1)"):
+            with self.subTest(term):
+                ctx = run(f"{self.SPARSE}e.. o =e= sum(i, {term});{self.SOLVE}", check_only=True)
+                self.assertIn(("1",), [v.indices for v in ctx.solves[0].problem.variables])
+
     def test_infinite_level_in_an_equation(self):
         source = ("Set i /a,b/; Parameter p(i) /a 1/; Variable x(i), z; Equation e; x.l('b') = inf;\n"
                   "e.. z =e= sum(i, p(i)*x.l(i)*x(i)); Model m /e/; solve m using lp minimizing z;")
