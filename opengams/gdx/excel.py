@@ -1,0 +1,1072 @@
+"""In-process replacement for the Windows tool GDXXRW (GDX <-> Excel), with optional openpyxl.
+
+openpyxl reads workbooks. Writing edits the sheet XML directly, because saving through openpyxl
+drops the cached results of every formula, and drawings and comments with them.
+https://www.gams.com/latest/docs/T_GDXXRW.html
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import logging
+import math
+import os
+import re
+import shutil
+import warnings
+import zipfile
+from dataclasses import dataclass, field
+from typing import Any, Callable, Optional
+from xml.dom import minidom
+from xml.parsers.expat import ExpatError
+
+from ..errors import OpenGAMSError
+from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, is_eps, is_na
+
+_log = logging.getLogger(__name__)
+
+_TOKEN = re.compile(r""""[^"]*"|'[^']*'|[^\s"']""")
+_WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
+_CELL = re.compile(r"\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$")
+_MAX_ROW, _MAX_COL = 1_048_576, 16_384
+_MAX_UNZIPPED = 1 << 29
+_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
+_BAD_XML = re.compile("[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]")
+
+_KINDS = ("par", "set", "dset", "var", "equ")
+_IGNORED = {"trace", "log", "logappend", "updlinks", "runmacros", "runmarcos", "rwait", "filter"}
+_FLAGS = {"merge", "clear", "dsettext", "squeeze"}
+_INTS = {"rdim", "cdim", "dim", "skipempty", "cmerge", "maxdupeerrors"}
+_OUT = {"epsout": "Eps", "naout": "NA", "pinfout": "+Inf", "minfout": "-Inf", "undfout": "Undf", "zeroout": "0"}
+_ALIASES = {"input": "i", "output": "o", "range": "rng", "se": "skipempty", "sq": "squeeze"}
+_VALUES = {"auto": "auto", "yn": "yn", "sparse": "sparse", "dense": "dense", "string": "dense", "all": "dense",
+           "nodata": "nodata"}
+_ATTRIBUTES = {"rng", "rdim", "cdim", "dim", "values", "merge", "clear"}  # meaningless without a symbol
+_SUFFIXES = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
+
+
+@dataclass
+class _Entry:
+    kind: str
+    name: str
+    suffix: str = ""
+    opts: dict[str, Any] = field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------------- command line
+
+
+def _unquote(word: str) -> str:
+    return re.sub(r""""([^"]*)"|'([^']*)'""", lambda m: m.group(1) or m.group(2) or "", word)
+
+
+def _words(text: str) -> list[str]:
+    """Split like GDXXRW: quotes group, backslashes are ordinary, blanks around '=' are allowed."""
+    if _TOKEN.sub("", text).strip():
+        raise OpenGAMSError(f"gdxxrw: unterminated quote in {text!r}")
+    words: list[str] = []
+    for word in _WORD.findall(text):
+        if words and (word.startswith("=") or words[-1].endswith("=")):
+            words[-1] += word
+        else:
+            words.append(word)
+    return [_unquote(w) for w in words]
+
+
+def _is_shell(command: str) -> bool:
+    quote = ""
+    for i, char in enumerate(command):
+        if quote:
+            if char == quote:
+                quote = ""
+            elif quote == '"' and (char == "`" or command.startswith("$(", i)):
+                return True
+        elif char in "\"'":
+            quote = char
+        elif char in ";|&<>`\n" or command.startswith("$(", i):
+            return True
+    return False
+
+
+def is_gdxxrw(command: str) -> bool:
+    """True for a plain GDXXRW call, false for anything that needs a shell."""
+    text = command.strip().removeprefix("=").lstrip()
+    match = _WORD.match(text)
+    if not match or _is_shell(text):
+        return False
+    return re.split(r"[\\/]", _unquote(match.group()).lstrip("="))[-1].lower() in ("gdxxrw", "gdxxrw.exe")
+
+
+def _flag(key: str, value: str) -> bool:
+    text = value.strip().lower()
+    if text in ("", "y", "yes", "1", "true", "on"):
+        return True
+    if text in ("n", "no", "0", "false", "off"):
+        return False
+    raise OpenGAMSError(f"gdxxrw: {key} expects yes or no, not {value!r}")
+
+
+def _option(key: str, value: str) -> Optional[tuple[str, Any]]:
+    """Canonical (name, value) of one option; None if it only concerns logging or the Excel window."""
+    key = _ALIASES.get(key.strip().lower(), key.strip().lower())
+    if key in _IGNORED:
+        return None
+    if key in _FLAGS:
+        return key, _flag(key, value)
+    if key in _INTS:
+        try:
+            number = int(value.strip())
+        except ValueError:
+            number = -1
+        if number < 0 or (key == "cmerge" and number > 2):
+            raise OpenGAMSError(f"gdxxrw: invalid value {value!r} for {key}")
+        return key, number
+    if key == "values":
+        if value.lower() not in _VALUES:
+            raise OpenGAMSError(f"gdxxrw: unsupported values={value!r}")
+        return key, _VALUES[value.lower()]
+    if key == "recalc":
+        if _flag(key, value):
+            raise OpenGAMSError("gdxxrw: reCalc=yes is not supported (formulas are not evaluated)")
+        return None
+    if key in _OUT or key in ("i", "o", "index", "rng"):
+        if not value:
+            raise OpenGAMSError(f"gdxxrw: {key}= needs a value")
+        return key, value
+    raise OpenGAMSError(f"gdxxrw: unknown or unsupported option {key!r}")
+
+
+class _Command:
+    def __init__(self) -> None:
+        self.opts: dict[str, Any] = {}  # options given before the first symbol
+        self.entries: list[_Entry] = []
+
+    def add(self, word: str) -> None:
+        key, sep, value = word.partition("=")
+        name = key.strip().lower()
+        if name in _KINDS:
+            symbol, _, suffix = value.strip().partition(".")
+            suffix = suffix.lower()
+            if not symbol or (suffix and (name in ("set", "dset") or suffix not in _SUFFIXES)):
+                raise OpenGAMSError(f"gdxxrw: invalid symbol {word!r}")
+            self.entries.append(_Entry(name, symbol, suffix))
+            return
+        if not sep and name not in _FLAGS and name not in _IGNORED:
+            raise OpenGAMSError(f"gdxxrw: unknown argument {word!r}")
+        option = _option(key, value)
+        if option is None:
+            return
+        key, parsed = option
+        if key in ("i", "o", "index") or key in _OUT:
+            self.opts[key] = parsed
+        elif self.entries:
+            self.entries[-1].opts[key] = parsed
+        elif key in _ATTRIBUTES:
+            raise OpenGAMSError(f"gdxxrw: {key} must follow the symbol it belongs to")
+        else:
+            self.opts[key] = parsed
+
+
+def _parse(command: str, resolve: Callable[[str], str]) -> _Command:
+    words = _words(command.strip().removeprefix("=").lstrip())
+    result = _Command()
+
+    def feed(items: list[str], depth: int) -> None:
+        for word in items:
+            if not word.startswith("@"):
+                result.add(word)
+                continue
+            if depth >= 8:
+                raise OpenGAMSError("gdxxrw: parameter files are nested too deeply")
+            path = resolve(word[1:])
+            with open(path, "rb") as handle:
+                raw = handle.read()
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                text = raw.decode("latin-1")
+            for line in text.splitlines():
+                if not line.lstrip().startswith("*"):
+                    feed(_words(line), depth + 1)
+
+    rest = words[1:]
+    if rest and "=" not in rest[0] and rest[0][:1] != "@" and rest[0].lower() not in _FLAGS | _IGNORED:
+        rest[0] = "i=" + rest[0]
+    feed(rest, 0)
+    return result
+
+
+def _without_unranged(entries: list[_Entry], notes: _Notes) -> list[_Entry]:
+    """`par=x @file` where the file names x again with a range: the bare mention adds nothing."""
+    ranged = {(e.name.lower(), e.suffix) for e in entries if "rng" in e.opts}
+    keep = []
+    for entry in entries:
+        if "rng" not in entry.opts and (entry.name.lower(), entry.suffix) in ranged:
+            notes.warn(f"{entry.kind}={entry.name} without rng ignored: it is listed again with a range")
+        else:
+            keep.append(entry)
+    return keep
+
+
+class _Notes(list):
+    def warn(self, message: str) -> None:
+        _log.warning("gdxxrw: %s", message)
+        self.append(f"warning: {message}")
+
+
+# ---------------------------------------------------------------------------------- cells and ranges
+
+
+def _column(letters: str) -> int:
+    number = 0
+    for char in letters.upper():
+        number = number * 26 + ord(char) - 64
+    return number
+
+
+def _a1(row: int, col: int) -> str:
+    letters = ""
+    while col:
+        col, rest = divmod(col - 1, 26)
+        letters = chr(65 + rest) + letters
+    return f"{letters}{row}"
+
+
+def _cell(text: str) -> tuple[int, int]:
+    match = _CELL.match(text.strip())
+    if match:
+        row, col = int(match.group(2)), _column(match.group(1))
+        if 1 <= row <= _MAX_ROW and col <= _MAX_COL:
+            return row, col
+    raise OpenGAMSError(f"gdxxrw: {text!r} is not a cell reference (named ranges are not supported)")
+
+
+def _range(text: str) -> tuple[str, int, int, Optional[int], Optional[int]]:
+    """(sheet or "", first row, first column, last row or None, last column or None)."""
+    sheet, _, cells = str(text).strip().rpartition("!")
+    sheet = sheet.strip()
+    if len(sheet) > 1 and sheet[0] == sheet[-1] == "'":
+        sheet = sheet[1:-1].replace("''", "'")
+    parts = re.split(r":|\.\.", cells.strip()) if cells.strip() else ["A1"]
+    if len(parts) > 2:
+        raise OpenGAMSError(f"gdxxrw: bad range {text!r}")
+    row, col = _cell(parts[0])
+    if len(parts) == 1:
+        return sheet, row, col, None, None
+    last_row, last_col = _cell(parts[1])
+    if last_row < row or last_col < col:
+        raise OpenGAMSError(f"gdxxrw: bad range {text!r}")
+    return sheet, row, col, last_row, last_col
+
+
+# ---------------------------------------------------------------------------------- reading a workbook
+
+
+def _openpyxl() -> Any:
+    try:
+        import openpyxl
+    except ImportError:
+        raise OpenGAMSError("gdxxrw needs openpyxl for Excel files: pip install opengams[excel]") from None
+    return openpyxl
+
+
+def _parts(path: str) -> dict[str, bytes]:
+    """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
+    if path.lower().endswith(".xls"):
+        raise OpenGAMSError(f"gdxxrw: {path}: the old .xls format is not supported, save it as .xlsx")
+    with zipfile.ZipFile(path) as archive:
+        if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
+            raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
+        parts = {i.filename: archive.read(i) for i in archive.infolist()}
+    for name, data in parts.items():
+        if name.endswith((".xml", ".rels", ".vml")) and (
+            b"<!DOCTYPE" in data or b"<!ENTITY" in data or data[:2] in (b"\xff\xfe", b"\xfe\xff")
+        ):
+            raise OpenGAMSError(f"gdxxrw: {path}: {name} declares a DTD or is not UTF-8, refusing to read it")
+    return parts
+
+
+def _elements(node: Any, tag: str, ns: str = _NS) -> list:
+    return node.getElementsByTagNameNS(ns, tag)
+
+
+def _sheet_parts(parts: dict[str, bytes]) -> tuple[str, dict[str, str]]:
+    """The workbook part and {sheet name: part name}, in workbook order."""
+    root = minidom.parseString(parts["_rels/.rels"])
+    book = next((r.getAttribute("Target").lstrip("/") for r in root.getElementsByTagName("Relationship")
+                 if r.getAttribute("Type").endswith("/officeDocument")), "xl/workbook.xml")
+    folder = book.rpartition("/")[0]
+    targets = {}
+    rels = minidom.parseString(parts[f"{folder}/_rels/{book.rpartition('/')[2]}.rels"])
+    for rel in rels.getElementsByTagName("Relationship"):
+        target = rel.getAttribute("Target")
+        targets[rel.getAttribute("Id")] = target.lstrip("/") if target.startswith("/") else f"{folder}/{target}"
+    sheets = {s.getAttribute("name"): targets[s.getAttributeNS(_REL_NS, "id")]
+              for s in _elements(minidom.parseString(parts[book]), "sheet")}
+    if not sheets:
+        raise OpenGAMSError("gdxxrw: not a workbook this tool understands (strict Open XML?)")
+    return book, sheets
+
+
+class _Sheet:
+    """The non-empty cells of a sheet; iteration never depends on the sheet's claimed size."""
+
+    def __init__(self, name: str, values: dict, merged: list, uncached: set) -> None:
+        self.name, self.values, self.merged, self.uncached = name, values, merged, uncached
+        self._filled: Optional[dict] = None
+
+    def filled(self) -> dict:
+        """Cells with merged areas taking the value of their top left cell."""
+        if self._filled is None:
+            self._filled = dict(self.values)
+            last_row = max((r for r, _ in self.values), default=0)
+            last_col = max((c for _, c in self.values), default=0)
+            budget = 2_000_000
+            for c1, r1, c2, r2 in self.merged:
+                value = self.values.get((r1, c1))
+                # an area beyond the used cells cannot add a label row or column of its own
+                r2, c2 = min(r2, max(last_row, r1) + 1000), min(c2, max(last_col, c1) + 1000)
+                budget -= (r2 - r1 + 1) * (c2 - c1 + 1)
+                if budget < 0:
+                    raise OpenGAMSError(f"gdxxrw: sheet {self.name}: merged areas are implausibly large")
+                if value is not None:
+                    self._filled.update({(r, c): value for r in range(r1, r2 + 1) for c in range(c1, c2 + 1)})
+        return self._filled
+
+
+class _Book:
+    def __init__(self, path: str) -> None:
+        openpyxl = _openpyxl()
+        self.path = path
+        self._parts = _parts(path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
+            self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
+        self._names = _sheet_parts(self._parts)[1]
+        self._sheets: dict[str, _Sheet] = {}
+        self.first = self._book.worksheets[0].title
+
+    def has(self, sheet: str) -> bool:
+        return any(ws.title.lower() == (sheet or self.first).lower() for ws in self._book.worksheets)
+
+    def sheet(self, name: str) -> _Sheet:
+        name = name or self.first
+        key = name.lower()
+        if key not in self._sheets:
+            ws = next((w for w in self._book.worksheets if w.title.lower() == key), None)
+            if ws is None:
+                raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}")
+            # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
+            values = {k: c.value for k, c in ws._cells.items()
+                      if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
+            merged = [m.bounds for m in ws.merged_cells.ranges]
+            self._sheets[key] = _Sheet(ws.title, values, merged, self._uncached(self._names[ws.title]))
+        return self._sheets[key]
+
+    def _uncached(self, part: str) -> set:
+        found = set()
+        xml = self._parts[part].decode("utf-8", "replace")
+        for attrs, body in re.findall(r"<(?:\w+:)?c\b([^>]*?)(?<!/)>(.*?)</(?:\w+:)?c>", xml, re.S):
+            if re.search(r"<(?:\w+:)?f\b", body) and not re.search(r"<(?:\w+:)?v>[^<]", body) and 't="str"' not in attrs:
+                ref = re.search(r'\br="([A-Z]+[0-9]+)"', attrs)
+                if ref:
+                    found.add(_cell(ref.group(1)))
+        return found
+
+
+def _label(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else format(value, ".15g")
+    if isinstance(value, dt.datetime) and value.time() == dt.time():
+        value = value.date()
+    if isinstance(value, (dt.date, dt.time)):
+        return value.isoformat()
+    return str(value).strip()
+
+
+_SPECIAL = {"eps": EPS, "na": NA, "undf": UNDF, "undef": UNDF, "inf": math.inf, "+inf": math.inf, "-inf": -math.inf}
+
+
+def _number(value: Any) -> Optional[float]:
+    """The parameter value of a cell, None if it is not one."""
+    if isinstance(value, bool):
+        return -1.0 if value else 0.0  # GDXXRW's (Visual Basic) truth values
+    if isinstance(value, (int, float)):
+        return float(value) + 0.0  # a stored -0.0 is zero, not EPS
+    if isinstance(value, (dt.date, dt.time, dt.timedelta)):
+        from openpyxl.utils.datetime import to_excel
+
+        return float(to_excel(value))
+    return _SPECIAL.get(str(value).strip().lower())
+
+
+def _within(cells: dict, first: int, last: Optional[int], along: int, across: range, skip: int) -> list[int]:
+    """Rows (along=0) or columns (along=1) of a block that have a label in one of ``across``.
+
+    Without an end cell the block ends once more than ``skip`` empty ones follow each other.
+    """
+    used = sorted({key[along] for key in cells if key[1 - along] in across and key[along] >= first})
+    if last is not None:
+        return [i for i in used if i <= last]
+    result, previous = [], first - 1
+    for index in used:
+        if index - previous - 1 > skip:
+            break
+        result.append(index)
+        previous = index
+    return result
+
+
+def _dimensions(entry: _Entry) -> tuple[int, int]:
+    rdim, cdim, dim = (entry.opts.get(k) for k in ("rdim", "cdim", "dim"))
+    if rdim is None and cdim is None:
+        if dim is None:
+            rdim, cdim = 1, 0 if entry.kind == "dset" else 1
+        else:
+            cdim = 1 if dim > 1 else 0
+            rdim = dim - cdim
+    elif rdim is None:
+        rdim = 0 if dim is None else dim - cdim
+    elif cdim is None:
+        cdim = 0 if dim is None else dim - rdim
+    if rdim < 0 or cdim < 0 or rdim + cdim > 20 or (dim is not None and rdim + cdim != dim):
+        raise OpenGAMSError(f"gdxxrw: {entry.name}: rdim, cdim and dim do not fit together")
+    if entry.kind == "dset" and rdim + cdim != 1:
+        raise OpenGAMSError(f"gdxxrw: dset {entry.name} needs exactly one of rdim=1 or cdim=1")
+    return rdim, cdim
+
+
+def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes) -> tuple[int, list[tuple[tuple, Any]]]:
+    """The dimension and records (with duplicates) of one symbol."""
+    if "rng" in entry.opts:
+        sheet_name, row, col, last_row, last_col = _range(entry.opts["rng"])
+    else:
+        sheet_name, row, col, last_row, last_col = "", 1, 1, None, None
+    sheet = book.sheet(sheet_name)
+    rdim, cdim = _dimensions(entry)
+    cmerge, skip = opts.get("cmerge", 0), opts.get("skipempty", 1)
+    heads = sheet.filled() if cmerge else sheet.values
+    data = sheet.filled() if cmerge == 2 else sheet.values
+    top, left = row + cdim, col + rdim  # first data cell
+    header_rows, label_cols = range(row, top), range(col, left)
+    columns = _within(heads, left, last_col, 1, header_rows, skip) if cdim else [left]
+    rows = _within(heads, top, last_row, 0, label_cols, skip) if rdim else [top]
+    seen: set = set()  # cells this symbol takes something from
+    bad: list[str] = []  # error cells used as labels
+
+    def labels(cells: list[tuple[int, int]]) -> Optional[tuple]:
+        # a blank among filled levels is the label "" (MANAGE-WB reads actPar(a,"depr",""))
+        seen.update(cells)
+        values = tuple(_label(heads.get(c)) for c in cells)
+        if not _ERRORS.intersection(values):
+            return values
+        bad.append(_a1(*cells[0]))
+        return None
+
+    column_keys = [(c, labels([(r, c) for r in header_rows])) for c in columns]
+    row_keys = [(r, labels([(r, c) for c in label_cols])) for r in rows]
+
+    mode = entry.opts.get("values", "auto")
+    if mode == "auto":
+        mode = "yn" if rdim and cdim else "dense"
+    squeeze = opts.get("squeeze", True)
+    records = []
+    unread: list[str] = []
+    for r, row_key in row_keys:
+        for c, column_key in column_keys:
+            if row_key is None or column_key is None:
+                continue
+            key = row_key + column_key
+            value = data.get((r, c))
+            if entry.kind != "dset" and mode != "nodata" or opts.get("dsettext"):
+                seen.add((r, c))
+            if entry.kind == "par":
+                if value is None:
+                    continue
+                number = _number(value)
+                if number is None:
+                    unread.append(f"{sheet.name}!{_a1(r, c)}={str(value)[:20]!r}")
+                    number = UNDF
+                if number == 0.0 and not is_eps(number) and squeeze:
+                    continue
+                records.append((key, number))
+                continue
+            text = _label(value)
+            if entry.kind == "dset":
+                text = text if opts.get("dsettext") else ""
+            elif mode == "yn":
+                if not text or text.lower() in ("0", "n", "no", "false"):
+                    continue
+                text = ""
+            elif mode == "sparse" and not text:
+                continue
+            elif mode == "nodata":
+                text = ""
+            text = " ".join(text.splitlines())
+            if len(text.encode()) > 255:
+                text = text.encode()[:255].decode(errors="ignore")
+                notes.warn(f"{entry.name}: explanatory text at {sheet.name}!{_a1(r, c)} cut to 255 bytes")
+            records.append((key, text))
+    # also the rows and columns that ended the block: a label formula without a result looks blank
+    end_row = last_row or max(rows, default=top) + skip + 1
+    end_col = last_col or max(columns, default=left) + skip + 1
+    missing = sorted(
+        (r, c) for r, c in sheet.uncached
+        if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
+    )
+    if missing:
+        notes.warn(f"{entry.name}: {len(missing)} formula cell(s) without a stored result read as blank "
+                   f"(open and save the workbook in Excel), first {sheet.name}!{_a1(*missing[0])}")
+    if bad:
+        notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
+                   f"first at {sheet.name}!{bad[0]}")
+    if unread:
+        notes.warn(f"{entry.name}: {len(unread)} cell(s) are not numbers, stored as Undf: {', '.join(unread[:5])}")
+    return rdim + cdim, records
+
+
+def _index(book: _Book, where: str, command: _Command, notes: _Notes) -> None:
+    """Append the symbols listed on an index sheet to the command."""
+    sheet_name, row, col, last_row, _ = _range(where)
+    sheet = book.sheet(sheet_name)
+    lines: dict[int, dict[int, str]] = {}
+    for (r, c), value in sheet.values.items():
+        if r >= row and c >= col and (last_row is None or r <= last_row):
+            lines.setdefault(r, {})[c - col] = _label(value)
+    heads = {c: text.lower() for c, text in lines.pop(row, {}).items() if c >= 3}
+    persistent: dict[str, Any] = {}
+    for r in sorted(lines):
+        line = lines[r]
+        options = {}
+        for c, value in sorted(line.items()):
+            if c < 3 or not value:
+                continue
+            key, _, value = (heads[c], "=", value) if c in heads else value.partition("=")
+            option = _option(key, value)
+            if option:
+                options[option[0]] = option[1]
+        kind = line.get(0, "").lower()
+        if not kind:
+            persistent.update(options)
+            continue
+        if kind not in _KINDS or not line.get(1):
+            raise OpenGAMSError(f"gdxxrw: index sheet {sheet.name} row {r}: expected par, set or dset and a name")
+        name, location = line[1], line.get(2, "")
+        if location:
+            target = _range(location)[0]
+            if not book.has(target):
+                notes.warn(f"index: no sheet for {name} ({location}), skipped")
+                continue
+            options["rng"] = location
+        elif (r, col + 2) in sheet.uncached:
+            raise OpenGAMSError(f"gdxxrw: {sheet.name}!{_a1(r, col + 2)}: the range is a formula without a result")
+        else:
+            notes.warn(f"index: {name} has no range, reading the first sheet")
+        command.entries.append(_Entry(kind, name, opts={**persistent, **options}))
+
+
+def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
+    from .binary import write_gdx
+
+    book = _Book(source)
+    if "index" in command.opts:
+        _index(book, command.opts["index"], command, notes)
+    entries = _without_unranged(command.entries, notes)
+    if not entries:
+        raise OpenGAMSError("gdxxrw: no symbols to read (give par=, set=, dset= or index=)")
+    symbols: dict[str, GdxSymbol] = {}
+    spellings: dict[str, dict] = {}
+    duplicates: dict[str, int] = {}
+    for entry in entries:
+        if entry.kind in ("var", "equ") or entry.suffix:
+            raise OpenGAMSError(f"gdxxrw: {entry.name}: variables and equations cannot be read from Excel")
+        if any(entry.opts.get(k) for k in ("merge", "clear")):
+            raise OpenGAMSError("gdxxrw: merge and clear apply to writing only")
+        opts = {**command.opts, **entry.opts}
+        dim, records = _read(book, entry, opts, notes)
+        kind = "par" if entry.kind == "par" else "set"
+        name = entry.name.lower()
+        symbol = symbols.setdefault(name, GdxSymbol(entry.name, kind, dim, domain=["*"] * dim))
+        if (symbol.kind, symbol.dim) != (kind, dim):
+            raise OpenGAMSError(f"gdxxrw: {entry.name} is listed twice with different type or dimension")
+        seen = spellings.setdefault(name, {})
+        for key, value in records:
+            folded = tuple(label.lower() for label in key)
+            if folded not in seen:
+                seen[folded] = key
+                symbol.records[key] = value
+            elif entry.kind != "dset":
+                duplicates[name] = duplicates.get(name, 0) + 1
+                if duplicates[name] > opts.get("maxdupeerrors", 0):
+                    raise OpenGAMSError(
+                        f"gdxxrw: {entry.name}: duplicate record ({', '.join(key)}), "
+                        f"more than maxDupeErrors={opts.get('maxdupeerrors', 0)}"
+                    )
+    for name, count in duplicates.items():
+        notes.warn(f"{symbols[name].name}: {count} duplicate record(s), first one kept")
+    write_gdx(target, list(symbols.values()))
+    notes.append(f"read {len(symbols)} symbol(s) from {source} into {target}")
+
+
+# ---------------------------------------------------------------------------------- writing a workbook
+
+
+def _children(node: Any, tag: str) -> list:
+    return [n for n in node.childNodes if n.nodeType == n.ELEMENT_NODE and n.localName == tag]
+
+
+def _serialize(doc: Any) -> bytes:
+    """minidom writes newlines in attributes literally, which a reparse would turn into blanks."""
+    marks = {"\t": "\ue009", "\n": "\ue00a", "\r": "\ue00d"}
+    stack = [doc.documentElement]
+    while stack:
+        node = stack.pop()
+        if node.nodeType == node.ELEMENT_NODE:
+            for attr in node.attributes.values():
+                attr.value = attr.value.translate(str.maketrans(marks))
+            stack.extend(node.childNodes)
+        elif node.nodeType == node.TEXT_NODE:
+            node.data = node.data.replace("\r", marks["\r"])
+    data = doc.toxml(encoding="UTF-8")
+    for char, mark in marks.items():
+        data = data.replace(mark.encode(), f"&#{ord(char)};".encode())
+    return data
+
+
+class _SheetXml:
+    def __init__(self, data: bytes) -> None:
+        self.doc = minidom.parseString(data)
+        self.root = self.doc.documentElement
+        self.data = _elements(self.root, "sheetData")[0]
+        self.prefix = f"{self.data.prefix}:" if self.data.prefix else ""
+        self.rows: dict[int, Any] = {}
+        self.cells: dict[tuple[int, int], Any] = {}
+        self.arrays: list[tuple[tuple[int, int], str]] = []
+        self._shared: Optional[dict[str, list]] = None  # shared formula index -> cells copying it
+        self.written: set[tuple[int, int]] = set()  # holds a value from this run
+        self.touched: set[tuple[int, int]] = set()
+        r = 0
+        for row in _children(self.data, "row"):
+            r = int(row.getAttribute("r") or r + 1)
+            row.setAttribute("r", str(r))
+            self.rows[r] = row
+            c = 0
+            for cell in _children(row, "c"):
+                c = _cell(cell.getAttribute("r"))[1] if cell.getAttribute("r") else c + 1
+                cell.setAttribute("r", _a1(r, c))
+                self.cells[r, c] = cell
+                for formula in _children(cell, "f"):
+                    if formula.getAttribute("t") in ("array", "dataTable") and formula.getAttribute("ref"):
+                        self.arrays.append(((r, c), formula.getAttribute("ref")))
+        self.styles = [(int(c.getAttribute("min")), int(c.getAttribute("max")), c.getAttribute("style"))
+                       for c in _elements(self.root, "col") if c.getAttribute("style")]
+
+    def _element(self, tag: str) -> Any:
+        return self.doc.createElementNS(_NS, self.prefix + tag)
+
+    def content(self) -> list[tuple[int, int]]:
+        return [k for k, cell in self.cells.items() if any(_children(cell, t) for t in ("f", "v", "is"))]
+
+    def _unshare(self, master: Any, formula: Any) -> None:
+        """Give every user of a shared formula its own copy before the master disappears."""
+        from openpyxl.formula.translate import Translator
+
+        if self._shared is None:
+            self._shared = {}
+            for cell in self.cells.values():
+                for other in _children(cell, "f"):
+                    if other.getAttribute("t") == "shared" and not other.firstChild:
+                        self._shared.setdefault(other.getAttribute("si"), []).append(cell)
+        source = Translator("=" + formula.firstChild.data, origin=master.getAttribute("r"))
+        for cell in self._shared.pop(formula.getAttribute("si"), ()):
+            for other in _children(cell, "f"):  # gone if the cell was overwritten meanwhile
+                other.appendChild(self.doc.createTextNode(source.translate_formula(cell.getAttribute("r"))[1:]))
+                for name in ("t", "si"):
+                    other.removeAttribute(name)
+
+    def put(self, r: int, c: int, value: Any) -> None:
+        """Set a cell to a str, a float or nothing, keeping its format."""
+        cell = self.cells.get((r, c))
+        if cell is None:
+            if value is None:
+                return
+            row = self.rows.get(r)
+            if row is None:
+                row = self.rows[r] = self._element("row")
+                row.setAttribute("r", str(r))
+                self.data.appendChild(row)
+            cell = self.cells[r, c] = row.appendChild(self._element("c"))
+            cell.setAttribute("r", _a1(r, c))
+            style = row.getAttribute("s") if row.getAttribute("customFormat") in ("1", "true") else next(
+                (s for low, high, s in self.styles if low <= c <= high), "")
+            if style:
+                cell.setAttribute("s", style)
+        for formula in _children(cell, "f"):
+            if formula.getAttribute("t") == "shared" and formula.firstChild:
+                self._unshare(cell, formula)
+        for tag in ("f", "v", "is"):
+            for child in _children(cell, tag):
+                cell.removeChild(child)
+        for name in ("t", "cm", "vm"):
+            if cell.hasAttribute(name):
+                cell.removeAttribute(name)
+        self.touched.add((r, c))
+        if value is None:
+            return
+        self.written.add((r, c))
+        if isinstance(value, str):
+            if _BAD_XML.search(value):
+                raise OpenGAMSError(f"gdxxrw: text {value!r} cannot be stored in Excel")
+            cell.setAttribute("t", "inlineStr")
+            text = self._element("t")
+            text.setAttribute("xml:space", "preserve")
+            text.appendChild(self.doc.createTextNode(value))
+            cell.appendChild(self._element("is")).appendChild(text)
+        else:
+            cell.appendChild(self._element("v")).appendChild(self.doc.createTextNode(repr(float(value))))
+
+    def save(self) -> bytes:
+        for anchor, ref in self.arrays:
+            _, r1, c1, r2, c2 = _range(ref)
+            if anchor not in self.touched and any(
+                r1 <= r <= (r2 or r1) and c1 <= c <= (c2 or c1) for r, c in self.touched
+            ):
+                raise OpenGAMSError(f"gdxxrw: cannot overwrite part of the array formula in {ref}")
+        by_row: dict[int, list[int]] = {}
+        for r, c in self.cells:
+            by_row.setdefault(r, []).append(c)
+        for r in sorted(self.rows):  # appendChild moves a node: this restores the required order
+            row = self.data.appendChild(self.rows[r])
+            for c in sorted(by_row.get(r, ())):
+                row.appendChild(self.cells[r, c])
+            if row.hasAttribute("spans"):
+                row.removeAttribute("spans")
+        if self.cells:
+            rows, columns = [k[0] for k in self.cells], [k[1] for k in self.cells]
+            for dimension in _elements(self.root, "dimension"):
+                dimension.setAttribute("ref", f"{_a1(min(rows), min(columns))}:{_a1(max(rows), max(columns))}")
+        return _serialize(self.doc)
+
+
+class _Workbook:
+    """Edits a workbook in place: parts that are not written to stay byte for byte."""
+
+    def __init__(self, parts: dict[str, bytes]) -> None:
+        self.parts = parts
+        self.part, self.names = _sheet_parts(parts)
+        self.sheets: dict[str, _SheetXml] = {}  # by part name
+        folder, _, base = self.part.rpartition("/")
+        self.folder, self.rels = folder, f"{folder}/_rels/{base}.rels"
+
+    def sheet(self, name: str) -> _SheetXml:
+        if not name:
+            part = next(iter(self.names.values()))
+        else:
+            part = next((p for n, p in self.names.items() if n.lower() == name.lower()), "")
+            if not part:
+                part = self._new_sheet(name)
+        if part not in self.sheets:
+            self.sheets[part] = _SheetXml(self.parts[part])
+        return self.sheets[part]
+
+    def _new_sheet(self, name: str) -> str:
+        if len(name) > 31 or re.search(r"[\[\]:*?/\\]", name) or _BAD_XML.search(name):
+            raise OpenGAMSError(f"gdxxrw: invalid sheet name {name!r}")
+        number = 1
+        while f"{self.folder}/worksheets/sheet{number}.xml" in self.parts:
+            number += 1
+        part = f"{self.folder}/worksheets/sheet{number}.xml"
+        self.parts[part] = f'<worksheet xmlns="{_NS}"><sheetData/></worksheet>'.encode()
+        rels = minidom.parseString(self.parts[self.rels])
+        rel = rels.documentElement.appendChild(rels.createElement("Relationship"))
+        rel.setAttribute("Id", f"rIdGdx{number}")
+        rel.setAttribute("Type", f"{_REL_NS}/worksheet")
+        rel.setAttribute("Target", f"/{part}")
+        self.parts[self.rels] = _serialize(rels)
+        types = minidom.parseString(self.parts["[Content_Types].xml"])
+        override = types.documentElement.appendChild(types.createElement("Override"))
+        override.setAttribute("PartName", f"/{part}")
+        override.setAttribute("ContentType",
+                              "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml")
+        self.parts["[Content_Types].xml"] = _serialize(types)
+        book = minidom.parseString(self.parts[self.part])
+        sheets = _elements(book, "sheets")[0]
+        sheet = sheets.appendChild(book.createElementNS(_NS, f"{sheets.prefix}:sheet" if sheets.prefix else "sheet"))
+        sheet.setAttribute("name", name)
+        ids = [int(s.getAttribute("sheetId")) for s in _elements(sheets, "sheet") if s.getAttribute("sheetId")]
+        sheet.setAttribute("sheetId", str(max(ids, default=0) + 1))
+        sheet.setAttribute("xmlns:gdx", _REL_NS)
+        sheet.setAttributeNS(_REL_NS, "gdx:id", f"rIdGdx{number}")
+        self.parts[self.part] = _serialize(book)
+        self.names[name] = part
+        return part
+
+    def _recalculate_on_open(self) -> None:
+        book = minidom.parseString(self.parts[self.part])
+        root = book.documentElement
+        found = _children(root, "calcPr")
+        if found:
+            calc = found[0]
+        else:
+            calc = book.createElementNS(_NS, f"{root.prefix}:calcPr" if root.prefix else "calcPr")
+            later = ("oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr", "smartTagTypes",
+                     "webPublishing", "fileRecoveryPr", "webPublishObjects", "extLst")
+            root.insertBefore(calc, next((n for n in root.childNodes if n.localName in later), None))
+        calc.setAttribute("fullCalcOnLoad", "1")
+        self.parts[self.part] = _serialize(book)
+        # a calculation chain that names a cell which lost its formula makes Excel "repair" the file
+        if self.parts.pop(f"{self.folder}/calcChain.xml", None) is not None:
+            for name in (self.rels, "[Content_Types].xml"):
+                doc = minidom.parseString(self.parts[name])
+                for node in list(doc.documentElement.childNodes):
+                    if node.nodeType == node.ELEMENT_NODE and "calcChain" in (
+                        node.getAttribute("Target") + node.getAttribute("PartName")
+                    ):
+                        doc.documentElement.removeChild(node)
+                self.parts[name] = _serialize(doc)
+
+    def save(self, path: str) -> None:
+        for part, sheet in self.sheets.items():
+            self.parts[part] = sheet.save()
+        self._recalculate_on_open()
+        temp = f"{path}.{os.urandom(6).hex()}.tmp"
+        try:
+            with zipfile.ZipFile(temp, "x", zipfile.ZIP_DEFLATED) as archive:
+                for name, data in self.parts.items():
+                    archive.writestr(name, data)
+            if os.path.exists(path):
+                shutil.copymode(path, temp)
+            os.replace(temp, path)
+        finally:
+            if os.path.exists(temp):
+                os.unlink(temp)
+
+
+def _blank_workbook(title: str) -> dict[str, bytes]:
+    book = _openpyxl().Workbook()
+    book.active.title = title
+    buffer = io.BytesIO()
+    book.save(buffer)
+    with zipfile.ZipFile(buffer) as archive:
+        return {n: archive.read(n) for n in archive.namelist()}
+
+
+def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> Any:
+    """What a record puts in its cell: a str, a float or None."""
+    if symbol.kind == "set":
+        mode = entry.opts.get("values", "auto")
+        if mode == "auto":
+            mode = opts["set_mode"]
+        if mode == "nodata":
+            return None
+        return "Y" if mode == "yn" else record or None
+    if symbol.kind == "par":
+        value = record
+    else:
+        position = FIELDS.index(_SUFFIXES[entry.suffix])
+        value = record[position]
+        default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
+        if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
+            return None
+    if is_eps(value):
+        key = "epsout"
+    elif is_na(value):
+        key = "naout"
+    elif value != value:
+        key = "undfout"
+    elif math.isinf(value):
+        key = "pinfout" if value > 0 else "minfout"
+    elif value == 0.0 and "zeroout" in opts:
+        key = "zeroout"
+    else:
+        return float(value)
+    text = opts.get(key, _OUT[key])
+    try:
+        number = float(text)
+    except ValueError:
+        return text
+    return number if math.isfinite(number) else text
+
+
+def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol: GdxSymbol, order: dict,
+                  opts: dict, notes: _Notes) -> None:
+    rng = entry.opts.get("rng")
+    sheet_name, row, col, last_row, last_col = _range(rng) if rng else ("", 1, 1, None, None)
+    rdim, cdim = entry.opts.get("rdim"), entry.opts.get("cdim")
+    if rdim is None and cdim is None:
+        cdim = min(symbol.dim, 1)
+    if rdim is None:
+        rdim = symbol.dim - cdim
+    if cdim is None:
+        cdim = symbol.dim - rdim
+    if rdim < 0 or cdim < 0 or rdim + cdim != symbol.dim or entry.opts.get("dim", symbol.dim) != symbol.dim:
+        raise OpenGAMSError(f"gdxxrw: {symbol.name} has dimension {symbol.dim}, rdim/cdim do not fit")
+    opts = {**opts, "set_mode": "yn" if rdim and cdim else "dense"}
+    top, left = row + cdim, col + rdim
+
+    def place(label: str) -> int:
+        return order.get(label.lower(), len(order))
+
+    values = {}
+    row_keys, column_keys = {}, {}  # folded key -> key
+    for key, record in symbol.records.items():
+        head, tail = key[:rdim], key[rdim:]
+        row_fold, column_fold = tuple(map(str.lower, head)), tuple(map(str.lower, tail))
+        row_keys.setdefault(row_fold, head)
+        column_keys.setdefault(column_fold, tail)
+        values[row_fold, column_fold] = _cell_value(entry, symbol, record, opts)
+    if not symbol.dim and not values and symbol.kind == "par":  # a zero scalar has no record
+        values[(), ()] = _cell_value(entry, symbol, 0.0, opts)
+        row_keys[()] = column_keys[()] = ()
+
+    merge, clear = entry.opts.get("merge"), entry.opts.get("clear")
+    if merge or clear:
+        rows_at: dict[tuple, int] = {}
+        columns_at: dict[tuple, int] = {}
+        if old is not None and old.has(sheet_name):
+            found = old.sheet(sheet_name)
+            cells, skip = found.filled() if opts.get("cmerge") else found.values, opts.get("skipempty", 1)
+            columns = _within(cells, left, last_col, 1, range(row, top), skip) if cdim else [left]
+            rows = _within(cells, top, last_row, 0, range(col, left), skip) if rdim else [top]
+            rows_at = {tuple(_label(cells.get((r, c))).lower() for c in range(col, left)): r for r in rows}
+            columns_at = {tuple(_label(cells.get((r, c))).lower() for r in range(row, top)): c for c in columns}
+            if clear:
+                for r in rows:
+                    for c in columns:
+                        if (r, c) not in sheet.written:
+                            sheet.put(r, c, None)
+        written = 0
+        for (row_fold, column_fold), value in values.items():
+            r, c = rows_at.get(row_fold), columns_at.get(column_fold)
+            if r is not None and c is not None:
+                sheet.put(r, c, value)
+                written += 1
+        if written < len(values):
+            notes.warn(f"{symbol.name}: {len(values) - written} record(s) have no matching labels in the sheet "
+                       f"and were not written")
+        return
+
+    def ordered(keys: dict) -> list:
+        return sorted(keys, key=lambda k: tuple(map(place, keys[k])))
+
+    rows, columns = ordered(row_keys), ordered(column_keys)
+    bottom = top + (len(rows) if rdim else 1) - 1
+    right = left + (len(columns) if cdim else 1) - 1
+    if bottom > (last_row or _MAX_ROW) or right > (last_col or _MAX_COL):
+        raise OpenGAMSError(f"gdxxrw: {symbol.name} does not fit into the range {rng or 'of the sheet'}")
+    if rng:  # no old rows or columns may survive; without rng that would wipe the first sheet
+        for r, c in sheet.content():
+            if (row <= r <= (last_row or _MAX_ROW) and col <= c <= (last_col or _MAX_COL)
+                    and (r, c) not in sheet.written):
+                sheet.put(r, c, None)
+    for j, column_fold in enumerate(columns):
+        for k, label in enumerate(column_keys[column_fold]):
+            sheet.put(row + k, left + j, label or None)
+    for i, row_fold in enumerate(rows):
+        for k, label in enumerate(row_keys[row_fold]):
+            sheet.put(top + i, col + k, label or None)
+    row_at = {key: top + i for i, key in enumerate(rows)}
+    column_at = {key: left + j for j, key in enumerate(columns)}
+    for (row_fold, column_fold), value in values.items():
+        if value is not None:
+            sheet.put(row_at[row_fold], column_at[column_fold], value)
+
+
+def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> None:
+    from .binary import GdxFile
+
+    if "index" in command.opts:
+        raise OpenGAMSError("gdxxrw: index= is only supported when reading Excel")
+    entries = _without_unranged(command.entries, notes)
+    if not entries:
+        raise OpenGAMSError("gdxxrw: no symbols to write (give par=, set=, var= or equ=)")
+    with GdxFile(source) as gdx:
+        order = {label.lower(): i for i, label in enumerate(gdx.uels)}
+        loaded = []
+        for entry in entries:
+            found = gdx.symbols.follow(entry.name)
+            if found is None:
+                raise OpenGAMSError(f"gdxxrw: {source}: no symbol named {entry.name!r}")
+            symbol = gdx.load(found.name)
+            variable = symbol.kind in ("var", "equ")
+            expected = {"par": ("par", "var", "equ"), "set": ("set",), "var": ("var",), "equ": ("equ",)}
+            if symbol.kind not in expected.get(entry.kind, ()) or variable != bool(entry.suffix):
+                hint = " (name a field such as .l)" if variable and not entry.suffix else ""
+                raise OpenGAMSError(f"gdxxrw: {entry.kind}={entry.name} does not fit a {symbol.kind}{hint}")
+            loaded.append((entry, symbol))
+
+    _openpyxl()
+    target = os.path.realpath(target)
+    exists = os.path.exists(target)
+    if not exists and not target.lower().endswith(".xlsx"):
+        raise OpenGAMSError(f"gdxxrw: cannot create a new macro workbook {target}")
+    first = next((s for s in (_range(e.opts["rng"])[0] for e, _ in loaded if "rng" in e.opts) if s), "Sheet1")
+    book = _Workbook(_parts(target) if exists else _blank_workbook(first))
+    needs_labels = any(e.opts.get("merge") or e.opts.get("clear") for e, _ in loaded)
+    old = _Book(target) if exists and needs_labels else None
+    for entry, symbol in loaded:
+        sheet = book.sheet(_range(entry.opts["rng"])[0] if "rng" in entry.opts else "")
+        _write_symbol(sheet, old, entry, symbol, order, {**command.opts, **entry.opts}, notes)
+    book.save(target)
+    notes.append(f"wrote {len(loaded)} symbol(s) from {source} into {target}")
+
+
+# ---------------------------------------------------------------------------------- entry point
+
+
+def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[str]] | None = None) -> str:
+    """Execute a whole GDXXRW command line and return a short log. Raises OpenGAMSError."""
+    if not is_gdxxrw(command):
+        raise OpenGAMSError(f"not a plain gdxxrw call: {command!r}")
+
+    def plain(path: str) -> str:
+        return os.path.normpath(path.replace("\\", "/") if os.sep == "/" else path)
+
+    def locate(path: str) -> Optional[str]:
+        path = plain(path)
+        found = find_file(path) if find_file else path
+        if found is None:
+            return None
+        found = os.path.join(work_dir, found)
+        return found if os.path.isfile(found) else None
+
+    def existing(path: str) -> str:
+        found = locate(path)
+        if found is None:
+            raise OpenGAMSError(f"gdxxrw: file not found: {path}")
+        return found
+
+    notes = _Notes()
+    try:
+        parsed = _parse(command, existing)
+        if "i" not in parsed.opts:
+            raise OpenGAMSError("gdxxrw: no input file")
+        source = existing(parsed.opts["i"])
+        stem, extension = os.path.splitext(os.path.basename(source))
+        to_excel = extension.lower() == ".gdx"
+        if not to_excel and extension.lower() not in (".xlsx", ".xlsm", ".xls"):
+            raise OpenGAMSError(f"gdxxrw: cannot tell the direction from input {source!r} (.gdx, .xlsx or .xlsm)")
+        wanted = (".xlsx", ".xlsm") if to_excel else (".gdx",)
+        output = parsed.opts.get("o", stem)
+        if not os.path.splitext(output)[1]:
+            output += wanted[0]
+        if os.path.splitext(output)[1].lower() not in wanted:
+            raise OpenGAMSError(f"gdxxrw: output {output!r} should end in {' or '.join(wanted)}")
+        target = os.path.join(work_dir, plain(output))
+        found = locate(output)
+        # only a different spelling of the same path: a finder may search include folders too
+        if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
+            target = found
+        (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
+    except OpenGAMSError:
+        raise
+    except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError) as error:
+        raise OpenGAMSError(f"gdxxrw failed: {type(error).__name__}: {error}") from error
+    return "\n".join(f"gdxxrw: {note}" for note in notes)
