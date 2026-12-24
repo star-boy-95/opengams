@@ -396,6 +396,7 @@ class Evaluator:
         elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.level:
             return
         symbol.domain = ["*"] * dim
+        symbol.domain_inferred = True
         self.epoch += 1
 
     def record_key(self, ref: ast.SymbolRef, symbol: Any, sc: Scope) -> Callable[[Frame], Key]:

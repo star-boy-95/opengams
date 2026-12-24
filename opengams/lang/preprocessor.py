@@ -1244,7 +1244,7 @@ class Preprocessor:
             path, symbols = self.gdx_out
             self.gdx_out = None
             with self._errors():
-                write_gdx(path, symbols, self.symbols.labels.values(), wants_compression(self.env))
+                write_gdx(path, symbols, self.symbols.labels.values(), wants_compression(self.env), self.symbols.acronyms)
 
     @contextmanager
     def _errors(self, line: Optional[int] = None) -> Iterator[None]:
@@ -1276,12 +1276,18 @@ class Preprocessor:
                 self._unload(action.items)
             else:
                 assert self.gdx_in is not None
-                self.gdx_in.acronyms = [name for name, kind in self.symbols.kinds.items() if kind == "acr"]
+                self.gdx_in.acronyms = self.symbols.acronyms
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
-                for item in self._domains_first(action.items):
-                    kind, dim = self._target(item.target)
-                    self._store(item.target, select(self.gdx_in, item, kind, dim), strict, mode, f"${name}")
+                loads = len(self.result.loads)
+                try:
+                    with self.symbols.all_or_nothing(item.target for item in action.items):
+                        for item in self._domains_first(action.items):
+                            kind, dim = self._target(item.target)
+                            self._store(item.target, select(self.gdx_in, item, kind, dim), strict, mode, f"${name}")
+                except Exception:
+                    del self.result.loads[loads:]
+                    raise
                 if not action.items:
                     self.result.log.append(f"{action.text or name}: " + ", ".join(
                         f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))

@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$load` and `execute_load` read acronym values, matched by name. They raised an error, which stopped every MANAGE-WB simulation at the file its baseline had written.
 - A scalar that is 0 in a GDX file replaces the scalar's data under `$onMulti`. It was skipped, so a flag declared as 1 stayed on.
 - A symbol declared without domain gets its dimension from the equations that use it even if a load comes before the first solve. The load refused it as a scalar.
+- A domain declared after the symbol was used or loaded replaces the inferred one and is enforced, also on the records already there. Redeclaring a variable or parameter with another dimension is an error.
+- A failed `$load` line changes nothing, as `execute_load` already did, and `$unload` writes acronym values.
 
 ## [0.1.2] - 2026-12-24
 

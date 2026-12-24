@@ -9,6 +9,7 @@ which is never part of this repository; the test works on copies.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import os
@@ -17,12 +18,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from opengams import run_gams
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.ir import ModelStatus
+from opengams.lang.preprocessor import Preprocessor
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 HAS_IPOPT = all(importlib.util.find_spec(name) for name in ("numpy", "cyipopt"))
@@ -166,6 +169,88 @@ class HandoffTests(WorkDir):
         self.assertEqual(ctx.vars["s"].level, {(): 7.0})
         with self.assertRaisesRegex(OpenGAMSError, "'s' has 0 dimension"):
             self.run_gams(source + "execute_load 'w.gdx', s=w;")
+
+    def test_failed_load_changes_nothing(self):
+        """As execute_load, a $load line stores all of its symbols or none."""
+        self.run_gams("Set i / a, b, new /; Acronym red; Scalar s; Parameter q(i) / a 1, new 2 /, r(i) / new 5 /;\n"
+                      "s = red; execute_unload 'a.gdx';")
+        head = "Set i / a, b /; Parameter q(i) / b 3 /, r(i); Scalar s, t / 7 /;\n$onmulti\n$gdxin a.gdx\n$load q=q\n"
+        for line, message in (("$loadr q r s", "acronym red is not declared"), ("$loadm t q s", "is not in the file"),
+                              ("$load q s", "acronym red is not declared"), ("$loaddc s=t q", "is not in the file"),
+                              ("$loaddc r", "Domain violation")):
+            with self.subTest(line=line):
+                pre = Preprocessor(base_dir=str(self.dir))
+                states = []
+                store = pre.symbols.all_or_nothing
+
+                def snapshot():
+                    table = pre.symbols
+                    return copy.deepcopy((table.data, table.defined, list(table.labels.items()), table.domains,
+                                          table.loaded_types, pre.result.loads))
+
+                def spy(names):
+                    states.append(snapshot())
+                    return store(names)
+
+                pre.symbols.all_or_nothing = spy
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    pre.run(head + line + "\n")
+                self.assertEqual(len(states), 2)  # the good line, then the failing one
+                self.assertEqual(snapshot(), states[-1])
+
+    def test_acronyms_survive_load_and_unload_at_compile_time(self):
+        self.run_gams("Set i / a, b /; Acronym red, green; Scalar s; Parameter p(i) / b 2 /; s = green; p('a') = red;\n"
+                      "execute_unload 'a.gdx', i, s, p;")
+        self.run_gams("Acronym green, blue, red; Set i; Scalar s; Parameter p(i);\n"
+                      "$gdxin a.gdx\n$load i s p\n$gdxin\n$gdxout b.gdx\n$unload i s p\n$gdxout\n")
+        ctx = self.run_gams("Acronym blue, red, green; Set i / a, b /; Scalar s, ok; Parameter p(i);\n"
+                            "execute_load 'b.gdx', s, p; ok = (s = green) + (p('a') = red) + (p('b') = 2);")
+        self.assertEqual(ctx.params["ok"].get(()), 3.0)
+
+
+class LateDomainTests(WorkDir):
+    """A domain inferred from an equation or from data gives way to a declared one, which is then enforced."""
+
+    HEAD = ("Set i / u, v /, j / outside /, m(i,i) / u.v /; Variable w; Parameter q; Equation e, f;\n"
+            "e(i).. w(i) * q(i) =e= 0;\n")
+
+    def rejects(self, message, *lines):
+        with self.subTest(lines=lines), self.assertRaisesRegex(OpenGAMSError, message):
+            self.run_gams(self.HEAD + "\n".join(lines))
+
+    def test_declared_domain_is_enforced(self):
+        self.rejects("Domain violation for 'w'", "Positive Variable w(i);", "w.l('outside') = 5;")
+        self.rejects("Domain violation for 'w'", "Positive Variable w(i) / outside.l 5 /;")
+        self.rejects("Domain violation for 'q'", "Parameter q(i);", "q('outside') = 5;")
+        self.rejects("Domain violation for 'q'", "$onmulti", "Parameter q(i) / u 3 /;", "q('outside') = 5;")
+        ctx = self.run_gams(self.HEAD + "Positive Variable w(i); Parameter q(i); w.l('u') = 5; q(i) = 2;")
+        self.assertEqual((ctx.vars["w"].domain, ctx.vars["w"].level), (["i"], {("u",): 5.0}))
+        self.assertEqual((ctx.params["q"].domain, ctx.params["q"].values), (["i"], {("u",): 2.0, ("v",): 2.0}))
+
+    def test_dimension_cannot_change(self):
+        for line in ("Positive Variable w(i,i);", "Positive Variable w(m);", "Parameter q(i,i);", "Parameter q(i,i) / u.u 1 /;",
+                     "Table q(i,i)\n   u\nu  1;"):
+            self.rejects("changes its dimension", line)
+        self.rejects("changes its dimension", "Variable x(i);", "Positive Variable x(i,i);")
+        ctx = self.run_gams(self.HEAD + "Variable w2; Parameter q2;\nf.. sum(m, w2(m) * q2(m)) =e= 0;\n"
+                            "Positive Variable w2(m); Parameter q2(m); w2.l(m) = 1; q2(m) = 2;")
+        self.assertEqual((ctx.vars["w2"].level, ctx.params["q2"].values), ({("u", "v"): 1.0}, {("u", "v"): 2.0}))
+
+    def test_existing_records_must_fit(self):
+        self.rejects("Domain violation for 'w'", "w.up('outside') = 5;", "Positive Variable w(i);")
+        self.rejects("Domain violation for 'q'", "q('outside') = 5;", "Parameter q(i);")
+        with unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", 1):  # one default for the whole universe
+            self.rejects("Domain violation for 'w'", "Alias (a,*);", "w.l(a) = 5;", "Positive Variable w(i);")
+        ctx = self.run_gams(self.HEAD + "w.l('u') = 5; w.lo('v') = -1; Positive Variable w(i); Positive Variable w;")
+        self.assertEqual((ctx.vars["w"].level, ctx.vars["w"].lower), ({("u",): 5.0}, {("v",): -1.0}))
+
+    def test_domain_from_data_gives_way_too(self):
+        self.run_gams("Set i / u, v /; Parameter p(i) / u 1 /; execute_unload 'p.gdx', p;")
+        load = "Set i / u, v /, j / v /; Parameter p;\n$gdxin p.gdx\n$load p\n$gdxin\n"
+        self.assertEqual(self.run_gams(load + "Parameter p(i); p('v') = 2;").params["p"].values, {("u",): 1.0, ("v",): 2.0})
+        for lines in ("Parameter p(i); p('zz') = 1;", "Parameter p(j);"):
+            with self.subTest(lines=lines), self.assertRaisesRegex(OpenGAMSError, "Domain violation for 'p'"):
+                self.run_gams(load + lines)
 
 
 @unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")

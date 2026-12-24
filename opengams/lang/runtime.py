@@ -825,6 +825,24 @@ class GAMSRuntime:
                     return matches[0]
         return parts
 
+    def _supply_domain(self, symbol: Union[ParamSymbol, VarSymbol], domain: list[str], line: int) -> None:
+        """A declared domain replaces one inferred from use or data; the dimension and the records must fit."""
+        if not domain:
+            return
+        if symbol.domain and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
+            raise EvaluationError(f"Redeclaration of {symbol.name!r} changes its dimension", line)
+        if symbol.domain and not symbol.domain_inferred:
+            return
+        if isinstance(symbol, VarSymbol):
+            symbol.expand(lambda name: self.ev.find_set(name).elements)  # which knows the universe
+            records: Iterable[Key] = {key for values in symbol.fields() for key in values}
+        else:
+            records = symbol.values
+        for key in records:
+            self._validate_key(symbol.name, domain, key, line)
+        symbol.domain, symbol.domain_inferred = domain, False
+        self.ev.epoch += 1
+
     def _redeclared(self, item: Any, has_data: bool) -> Optional[ParamSymbol]:
         """The existing parameter that this declaration adds to, or None if it starts afresh.
 
@@ -832,6 +850,8 @@ class GAMSRuntime:
         """
         existing = self.ctx.params.get(item.name)
         multi = self._mode("multi", item.line)
+        if existing is not None and existing.domain_inferred:
+            self._supply_domain(existing, getattr(item, "domain", []), item.line)
         if existing is None or (has_data and not multi):
             return None
         if has_data:
@@ -932,8 +952,7 @@ class GAMSRuntime:
             if existing is not None:
                 # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
                 existing.set_type(vtype)
-                if item.domain and not existing.domain:
-                    existing.domain = item.domain
+                self._supply_domain(existing, item.domain, item.line)
                 if item.description and not existing.description:
                     existing.description = item.description
                 vsym = existing

@@ -8,7 +8,8 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Optional, Union
+from contextlib import contextmanager
+from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
@@ -91,6 +92,27 @@ class SymbolScanner:
     def resolve(self, name: str) -> str:
         name = name.lower()
         return self._alias.get(name, name)
+
+    @property
+    def acronyms(self) -> list[str]:
+        """Lower-case names in the order of declaration, which is how their values are numbered."""
+        return [name for name, kind in self.kinds.items() if kind == "acr"]
+
+    @contextmanager
+    def all_or_nothing(self, names: Iterable[str]) -> Iterator[None]:
+        """If the block fails, forget what it stored into ``names``."""
+        names = [self.resolve(name) for name in names]
+        defined, labels = set(self.defined), dict(self.labels)
+        domains, types = dict(self.domains), dict(self.loaded_types)
+        data = {name: None if self.data[name] is None else dict(self.data[name]) for name in names if name in self.data}
+        try:
+            yield
+        except Exception:
+            self.defined, self.labels, self.domains, self.loaded_types = defined, labels, domains, types
+            for name in names:
+                self.data.pop(name, None)
+            self.data.update(data)
+            raise
 
     def is_defined(self, name: str) -> bool:
         return self.resolve(name) in self.defined
