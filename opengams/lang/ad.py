@@ -231,7 +231,7 @@ SMOOTH_MIN_FUNCS = ("ncpvupow", "ncpvusin")
 def smooth_min(name: str, r: float, s: float, mu: float) -> tuple[float, float]:
     """GAMS ncpVUpow / ncpVUsin (Veelken-Ulbrich smoothed min): return (value, d value / d r).
 
-    min(r, s) where |r - s| >= mu, else (r + s - h(r - s)) / 2 with h a C2 smoothing of |.|.
+    min(r, s) where |r - s| >= mu, else (r + s - mu * h((r - s) / mu)) / 2 with h a C2 smoothing of |.|.
     The derivative with respect to s is always 1 - d/dr.
     """
     if not mu >= 0.0:
@@ -241,12 +241,14 @@ def smooth_min(name: str, r: float, s: float, mu: float) -> tuple[float, float]:
         return (r, 1.0) if t < 0.0 else (s, 0.0 if t > 0.0 else 0.5)
     z = t / mu
     if name == "ncpvupow":
-        h = mu / 8.0 * (-(z**4) + 6.0 * z * z + 3.0)
-        dh = 0.5 * z * (3.0 - z * z)
+        zz = z * z
+        h = (3.0 + zz * (6.0 - zz)) / 8.0
+        dh = 0.5 * z * (3.0 - zz)
     else:
-        h = mu - 2.0 * mu / math.pi * math.cos(0.5 * math.pi * z)
+        h = 1.0 - 2.0 / math.pi * math.cos(0.5 * math.pi * z)
         dh = math.sin(0.5 * math.pi * z)
-    return 0.5 * (r + s - h), 0.5 * (1.0 - dh)
+    # Halve each term before adding, so nothing overflows for arguments or mu near 1e308
+    return 0.5 * r + 0.5 * s - 0.5 * mu * h, 0.5 * (1.0 - dh)
 
 
 class NLUnaryOp(NLNode):

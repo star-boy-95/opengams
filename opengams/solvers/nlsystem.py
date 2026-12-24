@@ -96,7 +96,7 @@ def _smooth_kernels(h: Callable, dh: Callable, d2h: Callable) -> tuple:
 
     def value(a: Any, b: Any, mu: Any) -> Any:
         inside, z = _smooth_z(a, b, mu)
-        return np.where(inside, 0.5 * (a + b - mu * h(z)), np.minimum(a, b))
+        return np.where(inside, 0.5 * a + 0.5 * b - 0.5 * mu * h(z), np.minimum(a, b))
 
     def first(a: Any, b: Any, f: Any, mu: Any) -> tuple:
         s = dh(_smooth_z(a, b, mu)[1])
@@ -131,7 +131,7 @@ BINARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
         None,
     ),
     "ncpvupow": _smooth_kernels(
-        lambda z: (-(z**4) + 6.0 * z * z + 3.0) / 8.0,
+        lambda z: (3.0 + z * z * (6.0 - z * z)) / 8.0,
         lambda z: 0.5 * z * (3.0 - z * z),
         lambda z: 1.5 * (1.0 - z * z),
     ),
@@ -405,6 +405,26 @@ class CompiledNLSystem:
         self._pair_node, self._pair_d2, self._pair_s1, self._pair_s2 = pair_idx
         keys, self._pair_out = np.unique(rows * max(self.n, 1) + cols, return_inverse=True)
         self.hess_rows, self.hess_cols = np.divmod(keys, max(self.n, 1))
+
+    def is_convex_quadratic(self, x: Any, lam: Any) -> bool:
+        """True only if the Lagrangian is proven convex: quadratic, with a diagonally dominant Hessian.
+
+        Sufficient, not necessary. A KKT point of such a problem is a global minimum.
+        """
+        if not {op for op, *_ in self._forward} <= {"sum", "sqr", "*", "powc"}:
+            return False
+        vals = self.hessian(x, lam)
+        # A polynomial's Hessian is constant iff it agrees at a random second point
+        other = np.asarray(x) + np.random.default_rng(1).uniform(1.0, 2.0, self.n)
+        if not np.array_equal(vals, self.hessian(other, lam)):
+            return False
+        diag = self.hess_rows == self.hess_cols
+        margin = np.zeros(self.n)
+        margin[self.hess_rows[diag]] = vals[diag]
+        off = np.abs(vals[~diag])
+        margin -= np.bincount(self.hess_rows[~diag], weights=off, minlength=self.n)
+        margin -= np.bincount(self.hess_cols[~diag], weights=off, minlength=self.n)
+        return bool(np.all(margin >= 0.0))
 
     # ------------------------------------------------------------------
     # Evaluation (results are cached for the most recent x)

@@ -141,9 +141,12 @@ class SolverRegistry:
             solver_name
             and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()
             and problem.problem_type in NONLINEAR_TYPES
-            and "ipopt" in self._solvers
-            and self._solvers["ipopt"].is_available()
         ):
+            if "ipopt" not in self._solvers or not self._solvers["ipopt"].is_available():
+                raise SolverError(
+                    f"Requested solver {solver_name!r} is a commercial solver that OpenGAMS does not provide, and its "
+                    "substitute IPOPT is not installed. Run: pip install 'opengams[ipopt]' (or 'opengams[manage]')"
+                )
             notice = f"Requested solver {solver_name!r} is not available; using 'ipopt' instead"
             logger.warning("%s", notice)
             result = self.solve(problem, "ipopt")

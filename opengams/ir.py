@@ -395,7 +395,9 @@ def verify_primal_feasibility(
             row_max_ax = 0.0
             row_max_x = 1.0
 
-        abs_tol = max(feas_tol, 1e-9 * max(abs(eq.rhs), row_max_ax))
+        # A CNS is judged by its residuals alone, so allow only rounding error beyond feas_tol there
+        rel_tol = 1e-14 if problem.problem_type == ProblemType.CNS else 1e-9
+        abs_tol = max(feas_tol, rel_tol * max(abs(eq.rhs), row_max_ax))
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
         norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)

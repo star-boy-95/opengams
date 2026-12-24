@@ -22,6 +22,7 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     VariableIR,
+    verify_primal_feasibility,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar, smooth_min
 from opengams.lang.runtime import GAMSRuntime
@@ -134,6 +135,15 @@ class TestSmoothFunctions(unittest.TestCase):
         with self.assertRaisesRegex(EvaluationError, "must be constant"):
             instantiate("Variables z, x; Equation e; e.. z =e= ncpvupow(x, 1, x); Model m /all/; Solve m using NLP min z;")
 
+    def test_no_overflow_near_the_largest_float(self):
+        big = 1e308
+        self.assertAlmostEqual(smooth_min("ncpvusin", 0, 0, big)[0] / big, 1 / math.pi - 0.5, places=14)
+        self.assertAlmostEqual(smooth_min("ncpvupow", 0, 0, big)[0] / big, -3 / 16, places=14)
+        for name in ("ncpvupow", "ncpvusin"):
+            self.assertEqual(smooth_min(name, big, big, 1.0), (big, 0.5))
+            self.assertEqual(smooth_min(name, big, -big, big)[0], -big)
+            self.assertEqual(param(f"{name}(1e308, 1e308, 1)"), big)
+
     def test_export_round_trip(self):
         node = NLSmoothMin("ncpvusin", NLUnaryOp("sigmoid", NLVar(0)), NLVar(1), 0.25)
         text = node.to_gams_str(["x", "y"])
@@ -189,6 +199,23 @@ class TestCNSModels(unittest.TestCase):
         result = registry.solve(instantiate(SQUARE + "Solve m using CNS;"), "liar")
         self.assertEqual(result.model_status, ModelStatus.ERROR_UNKNOWN)
         self.assertFalse(result.has_feasible_solution)
+
+    def test_large_rhs_does_not_hide_a_violated_row(self):
+        prob = instantiate(
+            "Variable x; Equations e, f; e.. x =e= 1e9; f.. x =l= 999999999.5; Model m /all/; Solve m using CNS;"
+        )
+        self.assertFalse(verify_primal_feasibility(prob, [999999999.75])[0])
+        prob.equations.pop()
+        self.assertTrue(verify_primal_feasibility(prob, [1e9])[0])
+
+    def test_commercial_solver_without_ipopt_gives_install_hint(self):
+        registry = SolverRegistry()
+        registry._solvers["ipopt"].is_available = lambda: False
+        nlp = "Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;"
+        for problem in (instantiate(SQUARE + "Solve m using CNS;"), instantiate(nlp)):
+            for name in ("conopt4", "CONOPT", "knitro", "minos", "snopt"):
+                with self.assertRaisesRegex(SolverError, rf"'{name}'.*opengams\[ipopt\].*opengams\[manage\]"):
+                    registry.solve(problem, name)
 
     @unittest.skipIf(HAS_IPOPT, "IPOPT installed")
     def test_missing_ipopt_is_explained(self):
@@ -299,6 +326,36 @@ class TestCompiledDerivatives(unittest.TestCase):
         self.assertAlmostEqual(vals[0, 0], -3 / 8 * 0.75, places=14)
         self.assertAlmostEqual(vals[1, 0], 3 / 8 * 0.75, places=14)
 
+    def test_smooth_functions_match_scalar_at_extremes(self):
+        from opengams.solvers.nlsystem import CompiledNLSystem
+
+        big = 1e308
+        variables = [VariableIR(j, f"x{j}", ()) for j in range(2)]
+        points = [(0.0, 0.0, big), (big, big, 1.0), (big, -big, big), (-big, -big, 1.0), (big, 0.5 * big, big),
+                  (1e-300, 0.0, 1e-299), (1e9, 1e9 + 0.5, 1.0), (2.0, 1.0, 0.0)]
+        for name in ("ncpvupow", "ncpvusin"):
+            for r, s, mu in points:
+                with self.subTest(name=name, r=r, s=s, mu=mu):
+                    node = NLSmoothMin(name, NLVar(0), NLVar(1), mu)
+                    eq = EquationIR(0, "e", (), EqSense.EQ, is_linear=False, nl_node=node)
+                    system = CompiledNLSystem(OptimizationProblem("m", ProblemType.CNS, ObjSense.MIN, "", -1, variables, [eq]))
+                    value, dr = smooth_min(name, r, s, mu)
+                    self.assertTrue(math.isfinite(value))
+                    self.assertTrue(math.isclose(system.constraints([r, s])[0], value, rel_tol=1e-15))
+                    jac = dict(zip(system.jac_cols.tolist(), system.jacobian([r, s]).tolist()))
+                    self.assertAlmostEqual(jac[0], dr, places=14)
+                    self.assertAlmostEqual(jac[1], 1.0 - dr, places=14)
+
+    def test_convexity_certificate(self):
+        from opengams.solvers.nlsystem import CompiledNLSystem
+
+        for body, expected in (
+            ("sqr(x) + 3*sqr(y - 1) + x*y", True), ("x + y", True), ("sqr(x) - sqr(y)", False), ("x*y", False),
+            ("power(x, 3)", False), ("-abs(x) + sqr(y)", False), ("exp(x) + sqr(y)", False),
+        ):
+            prob = instantiate(f"Variables z, x, y; Equation e; e.. {body} - z =e= 0; Model m /all/; Solve m using NLP min z;")
+            self.assertEqual(CompiledNLSystem(prob).is_convex_quadratic([0.0] * prob.num_vars, [1.0]), expected, body)
+
     def test_powers_at_zero_and_negative_base(self):
         eqs = [
             EquationIR(i, f"e{i}", (), EqSense.EQ, is_linear=False, nl_node=NLBinOp("**", NLVar(0), NLConst(p)))
@@ -390,6 +447,78 @@ class TestIPOPT(unittest.TestCase):
         self.assertFalse(run(bad_start, "ipopt").solves[0].result.has_feasible_solution)
         unbounded = "Variables z, x; Equation o; o.. z =e= -x; Model m /all/; Solve m using NLP min z;"
         self.assertFalse(run(unbounded, "ipopt").solves[0].result.has_feasible_solution)
+
+    def solve_one(self, text):
+        return run(text + " Model m /all/; Solve m " + self.goal, "ipopt").solves[0].result
+
+    def test_unconverged_cns_is_never_solved(self):
+        self.goal = "using CNS;"
+        result = self.solve_one("Variable x; Equations e, f; e.. x =e= 1e9; f.. x =l= 999999999.5;")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_INFEASIBLE)
+        self.assertFalse(result.has_feasible_solution)
+        tiny = "Variable x; Equation e; e.. sqr(x) =e= -1e-8; Model m /all/; {} Solve m using CNS;"
+        for opt, status in (("m.iterlim = 1;", SolveStatus.ITERATION_INTERRUPT), ("m.reslim = 0;", SolveStatus.RESOURCE_INTERRUPT)):
+            result = run(tiny.format(opt)).solves[0].result
+            self.assertEqual(result.solve_status, status)
+            self.assertFalse(result.has_feasible_solution)
+        self.assertFalse(run(tiny.format("x.l = 1;")).solves[0].result.has_feasible_solution)
+        result = self.solve_one("Variables x, y; Equations e, f; e.. x =e= 1e9; f.. x*y =e= 3e9; y.l = 1;")
+        self.assertEqual(result.model_status, ModelStatus.SOLVED)
+
+    def test_bound_relaxation_does_not_leak_into_objective(self):
+        for ptype in ("QCP", "NLP"):
+            self.goal = f"using {ptype} minimizing z;"
+            for limit in ("x.lo = 0;", "Equation c; c.. x =g= 0;", "Equation c; c.. -x =l= 0;"):
+                with self.subTest(ptype=ptype, limit=limit):
+                    result = self.solve_one(f"Variables z, x; Equation e; e.. z =e= 1e9*x + sqr(x); {limit}")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+                    self.assertAlmostEqual(result.objective_value, 0.0, places=6)
+                    self.assertGreaterEqual(result.primal[1], 0.0)
+
+    def test_saddles_and_maxima_are_escaped(self):
+        box = "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;"
+        cases = (
+            ("e.. z =e= x*y;" + box, "maximizing", 1.0),
+            ("e.. z =e= x*y;" + box, "minimizing", -1.0),
+            ("e.. z =e= sqr(x) - sqr(y);" + box, "minimizing", -1.0),
+            ("e.. z =e= sqr(x - 1) - sqr(y); x.l = 3; y.lo = -2; y.up = 2;", "minimizing", -4.0),  # not at the start
+            ("e.. z =e= sqr(x) + 2*sqr(y); c.. sqr(x) + sqr(y) =e= 1; y.l = 1;", "minimizing", 1.0),  # on a constraint
+            ("e.. z =e= cos(x) + sqr(y);", "minimizing", -1.0),
+            ("e.. z =e= power(x, 3) + sqr(y); x.lo = -2;", "minimizing", -8.0),  # zero curvature
+        )
+        for body, sense, best in cases:
+            with self.subTest(body=body, sense=sense):
+                self.goal = f"using NLP {sense} z;"
+                result = self.solve_one("Variables z, x, y; Equations e" + (", c; " if "c.." in body else "; ") + body)
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_unbounded_from_stationary_start(self):
+        self.goal = "using NLP minimizing z;"
+        for body in ("sqr(x) - sqr(y)", "-sqr(x) + sqr(y)", "-sqr(x) - sqr(y)"):
+            result = self.solve_one(f"Variables z, x, y; Equation e; e.. z =e= {body};")
+            self.assertEqual(result.model_status, ModelStatus.UNBOUNDED, body)
+            self.assertFalse(result.has_feasible_solution)
+
+    def test_genuine_minima_stay_certified(self):
+        self.goal = "using NLP minimizing z;"
+        for body, best in (
+            ("power(x, 4)", 0.0), ("sqr(x + y - 1)", 0.0), ("x*log(x); x.l = 0.001", -math.exp(-1)),
+            ("sqr(sqr(x) - 1) + sqr(y); x.l = 2", 0.0), ("1e-6/x + log(x); x.l = 1e-6", 1 + math.log(1e-6)),
+        ):
+            with self.subTest(body=body):
+                result = self.solve_one(f"Variables z, x, y; Equation e; e.. z =e= {body};")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_large_saddle_is_escaped(self):
+        self.goal = "using NLP minimizing z;"
+        result = self.solve_one(
+            "Set i /1*600/; Variables z, x(i); Equation e; x.lo(i) = -1; x.up(i) = 1; "
+            "e.. z =e= sum(i, sqr(x(i))$(ord(i) > 1)) - sum(i, sqr(x(i))$(ord(i) = 1));"
+        )
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, -1.0, places=6)
 
     def test_bound_only_problem(self):
         prob = OptimizationProblem("m", ProblemType.NLP, ObjSense.MIN, "x", 0, [VariableIR(0, "x", (), lower=2.0)], [])

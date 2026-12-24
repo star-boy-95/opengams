@@ -5,7 +5,8 @@ from __future__ import annotations
 import importlib.util
 import math
 import time
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import Any, Optional
 
 from opengams.errors import EvaluationError
 from opengams.ir import (
@@ -20,17 +21,27 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 
-# Ipopt ApplicationReturnStatus -> (solve status, model status) when no solution is certified
+# Ipopt ApplicationReturnStatus values
+_SOLVED = 0
+_ACCEPTABLE = 1
+_DIVERGING = 4
+_SQUARE_FEASIBLE = 6  # "feasible point for square problem found"
+
+# Ipopt status -> (solve status, model status) when no solution is certified
 _FAILURES = {
-    1: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL),  # acceptable level only
+    _ACCEPTABLE: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL),
     2: (SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE),
-    4: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),  # diverging iterates prove nothing
+    _DIVERGING: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),  # proves nothing by itself
     5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # stopped by our reslim check
     -1: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
     -10: (SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),  # more equality rows than free variables
     -13: (SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN),
 }
+
+# Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
+_SMALL = 500
 
 
 def _equation_level(eq: EquationIR, x: list[float]) -> float:
@@ -40,34 +51,50 @@ def _equation_level(eq: EquationIR, x: list[float]) -> float:
         return math.nan  # only reachable for =n= rows, which may be undefined at the solution
 
 
-class IPOPTSolver(SolverBackend):
-    name = "ipopt"
-    description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
-    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
-    is_builtin = False
+@dataclass
+class _Run:
+    """Outcome of one IPOPT call."""
 
-    def is_available(self) -> bool:
-        return all(importlib.util.find_spec(mod) is not None for mod in ("cyipopt", "numpy"))
+    x: Any
+    info: dict[str, Any]
+    iterations: int
+    regularization: float  # inertia correction IPOPT needed in its last step
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
-        import cyipopt
+    @property
+    def status(self) -> int:
+        return int(self.info["status"])
+
+    @property
+    def has_curvature_evidence(self) -> bool:
+        """True if the last KKT system had the inertia of a strict local minimum without correction."""
+        return self.iterations > 0 and self.regularization == 0.0
+
+
+class _Session:
+    """Repeated IPOPT solves of one compiled problem under a shared time and iteration budget."""
+
+    def __init__(self, problem: OptimizationProblem, deadline: float) -> None:
         import numpy as np
 
         from opengams.solvers.nlsystem import CompiledNLSystem
 
-        t0 = time.perf_counter()
-        for v in problem.variables:
-            if v.lower > v.upper:
-                return SolveResult(
-                    solver_name=self.name,
-                    solve_status=SolveStatus.NORMAL_COMPLETION,
-                    model_status=ModelStatus.LOCALLY_INFEASIBLE,
-                    message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]",
-                )
+        self.problem = problem
+        self.deadline = deadline
+        self.iterlim = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+        self.iterations = 0
+        self.system = CompiledNLSystem(problem)
+        senses = [eq.sense for eq in self.system.rows]
+        self.lb = np.array([v.lower for v in problem.variables])
+        self.ub = np.array([v.upper for v in problem.variables])
+        self.cl = np.array([-math.inf if s == EqSense.LE else 0.0 for s in senses])
+        self.cu = np.array([math.inf if s == EqSense.GE else 0.0 for s in senses])
 
-        deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
-        system = CompiledNLSystem(problem)
-        iterations = 0
+    def _run(self, x0: Any, bound_relax: float, local: bool) -> _Run:
+        import cyipopt
+
+        system = self.system
+        session = self
+        last = _Run(x0, {}, 0, 0.0)
 
         class Callbacks:
             objective = staticmethod(system.objective)
@@ -84,66 +111,169 @@ class IPOPTSolver(SolverBackend):
             def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
                 return system.hessian(x, lam)
 
-            def intermediate(self, alg_mod: int, iter_count: int, *_: Any) -> bool:
-                nonlocal iterations
-                iterations = iter_count
-                return time.perf_counter() < deadline
+            def intermediate(
+                self, alg_mod: int, iter_count: int, obj: float, inf_pr: float, inf_du: float, mu: float,
+                d_norm: float, regularization_size: float, *_: Any,
+            ) -> bool:
+                last.iterations = iter_count
+                last.regularization = regularization_size
+                return time.perf_counter() < session.deadline
 
-        senses = [eq.sense for eq in system.rows]
         nlp = cyipopt.Problem(
-            n=system.n,
-            m=system.m,
-            problem_obj=Callbacks(),
-            lb=np.array([v.lower for v in problem.variables]),
-            ub=np.array([v.upper for v in problem.variables]),
-            cl=np.array([-math.inf if s == EqSense.LE else 0.0 for s in senses]),
-            cu=np.array([math.inf if s == EqSense.GE else 0.0 for s in senses]),
+            n=system.n, m=system.m, problem_obj=Callbacks(), lb=self.lb, ub=self.ub, cl=self.cl, cu=self.cu
         )
-        for key, val in {
+        options: dict[str, Any] = {
             "print_level": 0,
             "sb": "yes",
-            "max_iter": int(problem.options.get("iterlim", 100000)),  # type: ignore[call-overload]
+            "max_iter": max(0, self.iterlim - self.iterations),
             "tol": 1e-9,
             # The next three apply to the original, unscaled problem
             "constr_viol_tol": 1e-7,
             "dual_inf_tol": 1e-4,
             "compl_inf_tol": 1e-6,
-            # GAMS/IPOPT defaults. Plain IPOPT relaxes bounds by 1e-8, which visibly shifts objectives that
-            # are sensitive to their bounds, and accepts "acceptable level" points.
-            "bound_relax_factor": 1e-10,
-            "acceptable_iter": 0,
+            "bound_relax_factor": bound_relax,
+            "acceptable_iter": 0,  # GAMS/IPOPT default: do not stop at "acceptable level" points
             "check_derivatives_for_naninf": "yes",
-        }.items():
+        }
+        if local:
+            # Stay near the given point instead of moving to the center of the feasible region
+            options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
+            options["max_iter"] = min(options["max_iter"], 200)
+        for key, val in options.items():
             nlp.add_option(key, val)
-        x_opt, info = nlp.solve(np.array([v.initial for v in problem.variables]))
+        last.x, last.info = nlp.solve(x0)
         nlp.close()
+        self.iterations += last.iterations
+        return last
 
-        x = x_opt.tolist()
-        status = int(info["status"])
-        raw_msg = info["status_msg"]
-        message = f"IPOPT: {raw_msg.decode() if isinstance(raw_msg, bytes) else raw_msg}"
+    def solve(self, x0: Any, local: bool = False) -> _Run:
+        """Solve with GAMS/IPOPT's bound relaxation (1e-10), or strictly if that visibly moves the objective."""
+        run = self._run(x0, 1e-10, local)
+        if run.status == _SOLVED and self._relaxation_gain(run) > 1e-6 * max(1.0, abs(self.system.objective(run.x))):
+            run = self._run(x0, 0.0, local)
+        return run
+
+    def _relaxation_gain(self, run: _Run) -> float:
+        """First-order estimate of the objective gained by exceeding bounds and inequality rows."""
+        import numpy as np
+
+        g = self.system.constraints(run.x)
+        return float(
+            np.dot(run.info["mult_x_L"], np.maximum(self.lb - run.x, 0.0))
+            + np.dot(run.info["mult_x_U"], np.maximum(run.x - self.ub, 0.0))
+            + np.dot(
+                np.abs(run.info["mult_g"]) * (self.cl != self.cu),
+                np.maximum(np.maximum(self.cl - g, g - self.cu), 0.0),
+            )
+        )
+
+    def _perturbed_starts(self, x: Any) -> list[Any]:
+        """Two opposite points about 1% away from x, moved closer if the model is undefined there."""
+        import numpy as np
+
+        rng = np.random.default_rng(0)
+        step = rng.uniform(0.5, 1.0, len(x)) * rng.choice([-1.0, 1.0], len(x)) * np.maximum(1.0, np.abs(x))
+        starts = []
+        for sign in (1.0, -1.0):
+            for scale in (1e-2, 1e-4, 1e-6, 1e-8):
+                point = np.clip(x + sign * scale * step, self.lb, self.ub)
+                if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.jacobian(point))):
+                    starts.append(point)
+                    break
+        return starts
+
+    def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
+        """Rule out saddles and maxima, which also satisfy IPOPT's first-order stopping test.
+
+        Returns the best run found, whether it is confirmed as a local minimum, and the reason if not.
+        """
+        system = self.system
+        for _ in range(5):
+            if system.is_convex_quadratic(run.x, run.info["mult_g"]):
+                return run, True, ""
+            if run.has_curvature_evidence and system.n > _SMALL:
+                return run, True, ""
+            objective = system.objective(run.x)
+            better: Optional[_Run] = None
+            returned = 0
+            for start in self._perturbed_starts(run.x):
+                trial = self.solve(start, local=True)
+                if system.objective(trial.x) < objective - 1e-6 * max(1.0, abs(objective)):
+                    if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
+                        better = trial
+                        break
+                elif trial.status == _SOLVED:
+                    returned += 1
+            if better is None:
+                if run.has_curvature_evidence or returned == 2:
+                    return run, True, ""
+                return run, False, "could not confirm that the stationary point is a local minimum"
+            run = better
+            if run.status != _SOLVED:
+                return run, False, "the stationary point found first is not a local minimum"
+        return run, False, "kept finding better points near stationary points"
+
+
+class IPOPTSolver(SolverBackend):
+    name = "ipopt"
+    description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
+    supported_types = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS)
+    is_builtin = False
+
+    def is_available(self) -> bool:
+        return all(importlib.util.find_spec(mod) is not None for mod in ("cyipopt", "numpy"))
+
+    def solve(self, problem: OptimizationProblem) -> SolveResult:
+        import numpy as np
+
+        t0 = time.perf_counter()
+        for v in problem.variables:
+            if v.lower > v.upper:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.NORMAL_COMPLETION,
+                    model_status=ModelStatus.LOCALLY_INFEASIBLE,
+                    message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]",
+                )
 
         is_cns = problem.problem_type == ProblemType.CNS
-        # A CNS is solved exactly when its residuals vanish, however IPOPT chose to stop
-        certified = is_cns or status == 0
+        deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+        session = _Session(problem, deadline)
+        run = session.solve(np.array([v.initial for v in problem.variables]))
+        certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
+        doubt = ""
+        if certified and not is_cns:
+            run, certified, doubt = session.confirm_minimum(run)
+
+        x = run.x.tolist()
+        raw_msg = run.info["status_msg"]
+        message = f"IPOPT: {raw_msg.decode() if isinstance(raw_msg, bytes) else raw_msg}"
+        if doubt:
+            message += f"; {doubt}"
         if certified:
             feasible, max_viol, why = verify_primal_feasibility(problem, x, feas_tol=1e-6)
             if not feasible:
                 certified = False
                 message += f"; original-equation check failed (max violation={max_viol:.3e}): {why}"
+
         if certified:
             solve_status = SolveStatus.NORMAL_COMPLETION
             model_status = ModelStatus.SOLVED if is_cns else ModelStatus.LOCALLY_OPTIMAL
+        elif not is_cns and (doubt or run.status == _DIVERGING) and self._is_proven_unbounded(problem, deadline):
+            solve_status, model_status = SolveStatus.NORMAL_COMPLETION, ModelStatus.UNBOUNDED
+            message += "; unboundedness proven by auglag"
+        elif doubt:
+            solve_status, model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
         else:
             solve_status, model_status = _FAILURES.get(
-                status, (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN)
+                run.status, (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN)
             )
 
         result = SolveResult(
             solver_name=self.name,
             solve_status=solve_status,
             model_status=model_status,
-            iterations=iterations,
+            iterations=session.iterations,
             message=message,
         )
         if all(map(math.isfinite, x)):
@@ -154,8 +284,17 @@ class IPOPTSolver(SolverBackend):
                 # GAMS marginals are d(objective)/d(rhs) in the model's own sense
                 sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
                 result.duals = [0.0] * problem.num_eqs
-                for eq, lam in zip(system.rows, info["mult_g"].tolist()):
+                for eq, lam in zip(session.system.rows, run.info["mult_g"].tolist()):
                     result.duals[eq.row] = -sign * lam
-                result.reduced_costs = (sign * (info["mult_x_L"] - info["mult_x_U"])).tolist()
+                result.reduced_costs = (sign * (run.info["mult_x_L"] - run.info["mult_x_U"])).tolist()
         result.solve_time = time.perf_counter() - t0
         return result
+
+    @staticmethod
+    def _is_proven_unbounded(problem: OptimizationProblem, deadline: float) -> bool:
+        """IPOPT itself can only hint at unboundedness; auglag reports UNBOUNDED solely with a symbolic proof."""
+        remaining = deadline - time.perf_counter()
+        if problem.num_vars > _SMALL or remaining <= 0.0:
+            return False
+        limited = replace(problem, options={**problem.options, "reslim": min(remaining, 5.0)})
+        return AugmentedLagrangianNLPSolver().solve(limited).model_status == ModelStatus.UNBOUNDED
