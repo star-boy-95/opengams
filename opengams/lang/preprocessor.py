@@ -1467,10 +1467,13 @@ class Preprocessor:
             for key, value in session.run(action.body, self.env, args=args.strip()).items():
                 self.env.pop(key, None)  # keeps the order in which variables were set
                 self.env[key] = value
-            self._store_all(
-                action.items,
-                lambda item, kind, dim: (session.output(item.target), *modes(*session.options(item.target))),
-                "$offEmbeddedCode")
+            staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
+
+            def stored(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
+                _, symbol, merge, check = staged[int(item.source)]
+                return (symbol, *modes(merge, check))
+
+            self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], stored, "$offEmbeddedCode")
         action.done = True
 
     def _require_outputs(self, items: list[LoadItem], written: list[str]) -> None:

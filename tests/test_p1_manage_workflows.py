@@ -895,10 +895,43 @@ endEmbeddedCode sum1 last again
                 with self.subTest(modes=modes, language=language):
                     ctx = self.gams(f"{head}$onMultiR\n$onEmbeddedCode {language}:\n{code.format(*modes)}$offEmbeddedCode q\n")
                     self.assertEqual(self.values(ctx, "q"), expected)
-        # nor does a later write turn off the domain check of the records before it
-        with self.assertRaisesRegex(EvaluationError, "Domain violation"):
-            self.gams(head + "embeddedCode Python:\ngams.set('v', [('b', 1.0)], domCheck='checked')\n"
-                      "gams.set('v', [('a', 1.0)], mergeType='merge', domCheck='filtered')\nendEmbeddedCode v\n")
+
+    def test_each_write_has_its_own_domain_check(self):
+        head = "Set i / a, b /, one(i) / a /; Parameter bad(i) / b 1 /, good(i) / a 2 /, v(one), after;\n"
+        calls = "gams.set('v', gams.db['bad']{})\ngams.set('v', gams.db['good'], mergeType='merge'{})\n"
+        connect = "- GAMSReader: {{symbols: [{{name: bad}}, {{name: good}}]}}\n- GAMSWriter:\n    symbols:\n" \
+                  "      - {{name: bad, newName: v{}}}\n      - {{name: good, newName: v, mergeType: merge{}}}\n"
+        python = ("from gams.connect import ConnectDatabase\nfor item in [dict(name='bad'{}), dict(name='good'{})]:\n"
+                  "    db = ConnectDatabase('', gams)\n    db.execute({{'GAMSReader': {{'symbols': [{{'name': item['name']}}]}}}})\n"
+                  "    db.execute({{'GAMSWriter': {{'symbols': [{{'newName': 'v', 'mergeType': 'merge', **item}}]}}}})\n")
+        compiled, run = "$onEmbeddedCode {}$offEmbeddedCode v\n", "embeddedCode {}endEmbeddedCode v\n"
+        for block, first, second, fails in (
+            ("$offFiltered\n" + compiled, None, "filtered", True), ("$offFiltered\n" + compiled, "filtered", None, False),
+            ("$onFiltered\n" + compiled, None, "checked", False), ("$onFiltered\n" + compiled, "checked", None, True),
+            (compiled, "checked", "filtered", True), (compiled, "filtered", "checked", False),
+            (run, None, "checked", False), (run, "checked", None, True),  # at run time the default is filtered
+            (run, "checked", "filtered", True), (run, "filtered", "checked", False),
+        ):
+            for language, code, option in (("Python", calls, ", domCheck='{}'"), ("Python", python, ", domainCheckType='{}'"),
+                                           ("Connect", connect, ", domainCheckType: {}")):
+                text = code.format(*(option.format(check) if check else "" for check in (first, second)))
+                source = head + block.format(f"{language}:\n{text}")
+                with self.subTest(source=source):
+                    if fails:
+                        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+                            self.gams(source)
+                    else:
+                        self.assertEqual(self.values(self.gams(source), "v"), {("a",): 2.0})
+
+    def test_a_later_write_wins(self):
+        code = ("gams.set('q', [('a', 1.0), ('b', 2.0)], mergeType='{0}')\ngams.set('q', [('A', 0.0), ('c', 5.0)], mergeType='merge')\n"
+                "gams.set('t', [('a', 'old')], mergeType='{0}')\ngams.set('t', [('a', 'new'), 'b'], mergeType='merge')\n")
+        for mode in ("replace", "merge"):
+            for block in ("$onEmbeddedCode Python:\n{}$offEmbeddedCode q t\n", "embeddedCode Python:\n{}endEmbeddedCode q t\n"):
+                with self.subTest(mode=mode, block=block):
+                    ctx = self.gams("Set i / a, b, c /, t(i); Parameter q(i);\n" + block.format(code.format(mode)))
+                    self.assertEqual({k: v for k, v in self.values(ctx, "q").items() if v}, {("b",): 2.0, ("c",): 5.0})
+                    self.assertEqual((ctx.sets["t"].element_set, ctx.sets["t"].element_descs.get(("a",))), ({("a",), ("b",)}, "new"))
 
     def test_dry_run_knows_what_is_unknown(self):
         pre = preprocess_gams(

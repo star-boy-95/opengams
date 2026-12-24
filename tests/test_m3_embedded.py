@@ -172,9 +172,9 @@ class SetTests(Case):
         self.run_code("gams.set('i', ['n'])\nresult = (list(gams.get('i')), list(gams.get('ii')),"
                       " len(gams.db['i']), gams.db['ii'].first_record().keys)")
         self.assertEqual(self.py._namespace["result"], (["n"], ["n"], 1, ["n"]))
-        self.assertEqual(self.py.options("i"), (None, None))
+        self.assertEqual([write[1:] for write in self.py.writes("i")], [(None, None)])
         self.run_code("gams.set('p0', [1], mergeType=MergeType.REPLACE, domCheck=DomainCheckType.CHECKED)")
-        self.assertEqual(self.py.options("P0"), ("replace", "checked"))
+        self.assertEqual([write[1:] for write in self.py.writes("P0")], [("replace", "checked")])
         self.assertEqual(self.value("list(gams.get('i'))"), ["i1", "I2"])  # the store is read anew
 
     def test_copy_symbol(self):

@@ -1612,11 +1612,13 @@ class GAMSRuntime:
             for key, value in session.run(block.body, self._env, args=block.args).items():
                 self._env.pop(key, None)
                 self._env[key] = value
-            def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
-                merge, check = session.options(item.target)
-                return session.output(item.target), check == "checked", merge != "merge"
+            staged = [(item.target, *write) for item in block.outputs for write in session.writes(item.target)]
 
-            self._store_all(block.outputs, written, "embeddedCode")
+            def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
+                _, symbol, merge, check = staged[int(item.source)]
+                return symbol, check == "checked", merge != "merge"
+
+            self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
             if not block.pause:
                 self._session = None
 

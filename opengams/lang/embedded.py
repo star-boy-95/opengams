@@ -605,7 +605,8 @@ class EmbeddedPython:
         self.log = log
         self.find_file = find_file
         self._written: dict[str, GdxSymbol] = {}
-        self._options: dict[str, tuple[Optional[str], Optional[str]]] = {}
+        self._writes: dict[str, list[tuple[GdxSymbol, Optional[str]]]] = {}  # with the domain check of each
+        self._merge: dict[str, Optional[str]] = {}
         self._runs = 0
         self._gams = ECGamsDatabase(self)
         api = (KeyType, KeyFormat, ValueFormat, RecordFormat, MergeType, DomainCheckType, GamsSet,
@@ -642,24 +643,19 @@ class EmbeddedPython:
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
         """Keep records for a symbol until the block ends, with those written before unless ``merge`` is "replace".
 
-        The options are None unless asked for. They hold for all records kept, so a later write does
-        not take back that the old data were replaced, or that the records before it are checked.
+        The options are None unless asked for. Each write keeps its own domain check, and a later one
+        does not take back that the old data were replaced.
         """
         self.accept(name, symbol)
         name = _follow(name, self._meta).name
         key = name.lower()
         merge = merge or self.default_merge
-        before: dict[Key, Any] = {}
-        if merge != "replace":
-            merge_before, check_before = self._options.get(key, (None, None))
-            if merge_before == "replace":
-                merge = "replace"
-            if key in self._written:
-                before = self._written[key].records
-                if check_before == "checked":
-                    check = "checked"
+        kept = key in self._written and merge != "replace"
+        before = self._written[key].records if kept else {}
         self._written[key] = replace(symbol, name=name, records={**before, **symbol.records})
-        self._options[key] = (merge, check)
+        self._writes[key] = [*(self._writes[key] if kept else ()), (symbol, check)]
+        if self._merge.get(key) != "replace":
+            self._merge[key] = merge
 
     def run(self, code: str, env: Mapping[str, Optional[str]], filename: str = "<embedded code>",
             args: str = "") -> dict[str, Optional[str]]:
@@ -672,7 +668,7 @@ class EmbeddedPython:
         KeyboardInterrupt passes through. What ``gams.set`` stored is read with ``output``.
         """
         with _LOCK:
-            self._written, self._options = {}, {}
+            self._written, self._writes, self._merge = {}, {}, {}
             self._gams.arguments = args
             self._runs += 1
             tag = f"{filename}#{self._runs}"  # tells frames of this block from earlier blocks
@@ -721,6 +717,7 @@ class EmbeddedPython:
             raise OpenGAMSError(f"'{name}' is listed after the embedded code, but gams.set never stored it")
         return self._written[key]
 
-    def options(self, name: str) -> tuple[Optional[str], Optional[str]]:
-        """(merge, domain check) for what ``output`` returns; None if not asked for."""
-        return self._options.get(_follow(name, self._meta).name.lower(), (None, None))
+    def writes(self, name: str) -> list[tuple[GdxSymbol, Optional[str], Optional[str]]]:
+        """What ``output`` is made of, to be stored in this order: (symbol, merge, domain check)."""
+        key = self.output(name).name.lower()
+        return [(symbol, "merge" if at else self._merge[key], check) for at, (symbol, check) in enumerate(self._writes[key])]
