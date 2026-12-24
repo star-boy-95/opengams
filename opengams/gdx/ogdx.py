@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx.model import EQU_TYPES
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -131,6 +132,7 @@ def context_to_ogdx_dict(
         keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
         payload["equations"][name] = {
             "domain": sym.domain,
+            "type": sym.type_letter,
             "description": sym.description,
             "records": [
                 {
@@ -362,7 +364,7 @@ def load_ogdx(
         staged_vars.append((low, dom, vtype, desc, parsed_vrecs))
 
     staged_eqs: list[
-        tuple[str, list[str], str, list[tuple[tuple[str, ...], Optional[float], Optional[float]]]]
+        tuple[str, list[str], str, str, list[tuple[tuple[str, ...], Optional[float], Optional[float]]]]
     ] = []
     for low, edata_raw in eqs_map.items():
         if want is not None and low not in want:
@@ -370,6 +372,9 @@ def load_ogdx(
         edata = _require_dict(edata_raw, f"equation {low!r}")
         dom = _parse_domain(edata.get("domain", []), f"equation {low!r}.domain")
         desc = str(edata.get("description", ""))
+        etype = edata.get("type", "")  # absent in files of OpenGAMS 0.1.2 and older
+        if etype != "" and etype not in EQU_TYPES.values():
+            raise OpenGAMSError(f"Malformed OGDX file {target}: invalid equation type {etype!r} for {low!r}")
         existing_eq = ctx.eqs.get(low)
         eff_domain = existing_eq.domain if existing_eq is not None else dom
         recs_raw = _require_list(edata.get("records", []), f"equation {low!r}.records")
@@ -381,7 +386,7 @@ def load_ogdx(
             lvl = _parse_num(rec.get("level"))
             mrg = _parse_num(rec.get("marginal"))
             parsed_erecs.append((key, lvl, mrg))
-        staged_eqs.append((low, dom, desc, parsed_erecs))
+        staged_eqs.append((low, dom, desc, etype, parsed_erecs))
 
     # Commit staged symbols atomically now that all validation succeeded
     for low, dom, desc, elems in staged_sets:
@@ -392,6 +397,8 @@ def load_ogdx(
             sym.elements.clear()
             sym.element_set.clear()
             sym.element_descs.clear()
+            if not sym.domain and len(dom) > 1:
+                sym.domain = ["*"] * len(dom)
         for elem in elems:
             sym.add(elem)
         ctx.sets[low] = sym
@@ -446,13 +453,14 @@ def load_ogdx(
                     sym.upper[key] = up
         ctx.vars[low] = sym
 
-    for low, dom, desc, parsed_erecs in staged_eqs:
+    for low, dom, desc, etype, parsed_erecs in staged_eqs:
         sym = ctx.eqs.get(low)
         if sym is None:
             sym = EqSymbol(name=low, domain=dom, description=desc)
         else:
             sym.level.clear()
             sym.marginal.clear()
+        sym.loaded_type = etype
         for key, lvl, mrg in parsed_erecs:
             if lvl is not None:
                 sym.level[key] = lvl

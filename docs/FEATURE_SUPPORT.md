@@ -79,7 +79,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | Variable/equation `.l`, `.lo`, `.up`, `.fx`, `.m` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| Variable/equation `.scale` | Not Supported | Kept when loading and unloading GDX; the attribute itself is planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Variable/equation `.scale` | Partly Supported | `tests/test_m3_integration.py`: preserved by binary GDX loads and unloads and loadable into a parameter (`p=x.scale`). Reading or assigning `x.scale` in GAMS expressions raises an error until M4, and OGDX JSON does not store it | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set `.tl`, `.te`, `.val`, `.pos` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |

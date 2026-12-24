@@ -295,6 +295,137 @@ class RuntimeLoadTests(DataCase):
             self.run_gams(head + "n$(p('a') > 1) = 1;")
 
 
+def snapshot(ctx):
+    return repr((ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.assigned, ctx.log))
+
+
+class LoadConsistencyTests(DataCase):
+    """Audit of PR #26: one load is one step, whatever the order and the file format."""
+
+    FORMATS = ("gdx", "ogdx.json")
+
+    def write(self, source, fmt):
+        self.run_gams(f"{source}\nexecute_unload 'x.{fmt}';")
+        return f"x.{fmt}"
+
+    def runtime(self, src, **kw):
+        from opengams.lang.runtime import GAMSRuntime
+
+        runtime = GAMSRuntime(base_dir=self.dir, **kw)
+        with self.assertRaises(EvaluationError) as err:
+            runtime.run_source(src)
+        return runtime.ctx, str(err.exception)
+
+    def test_domain_check_uses_the_sets_of_the_same_load(self):
+        for fmt in self.FORMATS:
+            name = self.write("Set i / b /; Parameter p(*) / a 7 /;", fmt)
+            head = "Set i / a /; Parameter p(i);\n"
+            for order in ("p, i", "i, p"):
+                with self.subTest(fmt=fmt, order=order):
+                    ctx, message = self.runtime(f"{head}execute_loaddc '{name}', {order};")
+                    self.assertIn("Domain violation", message)
+                    self.assertEqual((ctx.sets["i"].members_1d(), ctx.params["p"].values, ctx.log), (["a"], {}, []))
+                    ctx = self.run_gams(f"{head}execute_load '{name}', {order};")
+                    self.assertEqual((ctx.sets["i"].members_1d(), ctx.params["p"].values), (["b"], {}))
+                    with self.assertRaisesRegex(LexError, "Domain violation"):
+                        self.pp(f"{head}$gdxin {name}\n$loaddcr {order}\n")
+                    pre = self.pp(f"{head}$gdxin {name}\n$loadr {order}\n")
+                    self.assertEqual(next(x for x in pre.loads if x.name == "p").symbol.records, {})
+
+    def test_records_of_a_later_listed_domain_are_kept(self):
+        source = ("Set i / b /, s(i) / b /, ij(i,i) / b.b /; Parameter p(s) / b 7 /, q(i,i) / b.b 3 /;\n"
+                  "Variable x(i); x.l('b') = 2; Equation e(i); e(i).. x(i) =g= 1;")
+        old = "Set i / a /, s(i), ij(i,i); Alias (i, k); Parameter p(s), q(k,i); Variable x(k); Equation e(i);\n"
+        for fmt in self.FORMATS:
+            name = self.write(source, fmt)
+            for load in ("execute_load", "execute_loaddc"):
+                for target in ("i", "k=i"):
+                    with self.subTest(fmt=fmt, load=load, target=target):
+                        ctx = self.run_gams(f"{old}{load} '{name}', p, q, x, e, ij, s, {target};")
+                        self.assertEqual((ctx.params["p"].values, ctx.params["q"].values),
+                                         ({("b",): 7.0}, {("b", "b"): 3.0}))
+                        self.assertEqual((ctx.vars["x"].level, ctx.sets["ij"].elements), ({("b",): 2.0}, [("b", "b")]))
+                        self.assertEqual(ctx.log, [])
+            ctx = self.run_gams(f"{old.replace('/ a /', '')}$gdxin {name}\n$loaddc p q ij s i\n")
+            self.assertEqual((ctx.params["p"].values, ctx.sets["s"].elements), ({("b",): 7.0}, [("b",)]))
+
+    def test_embedded_outputs_in_any_order(self):
+        code = "gams.set('p', [('b', 7.0)])\ngams.set('i', ['b'])\n"
+        for block in (f"$onEmbeddedCode Python:\n{code}$offEmbeddedCode p i\n",
+                      f"embeddedCode Python:\n{code}endEmbeddedCode p i\n"):
+            with self.subTest(block=block):
+                ctx = self.run_gams("Set i; Parameter p(i);\n" + block, allow_exec=True)
+                self.assertEqual(ctx.params["p"].values, {("b",): 7.0})
+        ctx, _ = self.runtime("Set i / a /; Parameter p(i);\nembeddedCode Python:\n"
+                              "gams.set('i', ['b'])\nendEmbeddedCode i p\n", allow_exec=True)
+        self.assertEqual(ctx.sets["i"].members_1d(), ["a"])
+
+    def test_failed_load_of_everything_changes_nothing(self):
+        for fmt in self.FORMATS:
+            name = self.write("Set i / a /; Parameter p(i) / a 1 /; Variable v(i); v.l('a') = 1;", fmt)
+            for load in ("execute_load", "execute_loaddc"):
+                for declared in ("Scalar p / 5 /;", "Set v / z /;"):
+                    with self.subTest(fmt=fmt, load=load, declared=declared):
+                        ctx, _ = self.runtime(f"{declared} {load} '{name}';")
+                        self.assertEqual(snapshot(ctx), snapshot(self.run_gams(declared)))
+        write_gdx(self.path("sos.gdx"), [GdxSymbol("i", "set", 1), GdxSymbol("v", "var", 0, subtype="sos1")])
+        self.assertEqual(self.runtime("execute_load 'sos.gdx';")[0].sets, {})
+
+    def test_equation_type_survives(self):
+        for letter in "eglnxcb":
+            write_gdx(self.path("e.gdx"), [
+                GdxSymbol("e", "equ", 1, "", ["*"], letter, {("a",): (1.0, 2.0, 3.0, 4.0, 5.0)}), GdxSymbol("f", "equ", 0, "", [], letter)])
+            for load in ("execute_load 'e.gdx';", "Equation e(*), f; execute_load 'e.gdx', e, f;",
+                         "Equation e(*), f;\n$gdxin e.gdx\n$load e f\n$gdxout c.gdx\n$unload e f\n$gdxout\n"):
+                with self.subTest(letter=letter, load=load):
+                    self.run_gams(load + "\nexecute_unload 'out.gdx', e, f; execute_unload 'out.ogdx.json', e, f;")
+                    self.run_gams("execute_load 'out.ogdx.json'; execute_unload 'again.gdx';")
+                    for name in ["out.gdx", "again.gdx"] + ["c.gdx"] * ("$unload" in load):
+                        with GdxFile(self.path(name)) as gdx:
+                            self.assertEqual([gdx.load(s).subtype for s in "ef"], [letter] * 2, name)
+                            if name != "again.gdx":  # OGDX keeps level and marginal of an equation only
+                                self.assertEqual(gdx.load("e").records, {("a",): (1.0, 2.0, 3.0, 4.0, 5.0)})
+
+    def test_definition_decides_the_equation_type(self):
+        write_gdx(self.path("e.gdx"), [GdxSymbol("e", "equ", subtype="g")])
+        self.run_gams("Variable x; Equation e;\n$gdxin e.gdx\n$load e\n$gdxin\ne.. x =l= 1;\n"
+                      "execute_load 'e.gdx', e; execute_unload 'out.gdx', e;")
+        with GdxFile(self.path("out.gdx")) as gdx:
+            self.assertEqual(gdx.symbols["e"].subtype, "l")
+
+    def test_bad_equation_type_in_ogdx(self):
+        Path(self.path("b.ogdx.json")).write_text('{"equations": {"e": {"type": "q"}}}')
+        self.assertIn("invalid equation type", self.runtime("execute_load 'b.ogdx.json';")[1])
+
+    def test_empty_symbols_keep_their_dimension(self):
+        for fmt in self.FORMATS:
+            for dim in (1, 2, 3):
+                stars = ",".join("*" * dim)
+                name = self.write(f"Set ij({stars}); Parameter p({stars});", fmt)
+                for load in (f"Set ij; execute_load '{name}', ij;", f"execute_load '{name}';",
+                             f"Set ij;\n$gdxin {name}\n$load ij\n$gdxout c.gdx\n$unload ij\n$gdxout\n",
+                             f"Set ij;\n$gdxin {name}\n$load ij\n$gdxin\nexecute_loaddc '{name}', ij;"):
+                    with self.subTest(fmt=fmt, dim=dim, load=load):
+                        self.run_gams(load + "\nexecute_unload 'out.gdx', ij; execute_unload 'out.ogdx.json', ij;")
+                        self.run_gams("execute_load 'out.ogdx.json'; execute_unload 'again.gdx';")
+                        for out in ["out.gdx", "again.gdx"] + ["c.gdx"] * ("$unload" in load):
+                            with GdxFile(self.path(out)) as gdx:
+                                self.assertEqual(gdx.symbols["ij"].dim, dim, out)
+                with self.subTest(fmt=fmt, dim=dim, symbol="parameter"):
+                    ctx = self.run_gams(f"Parameter p;\n$gdxin {name}\n$load p\n")
+                    self.assertEqual(ctx.params["p"].domain, ["*"] * dim)
+
+    def test_loaded_dimension_is_enforced_and_refined(self):
+        name = self.write("Set ij(*,*);", "gdx")
+        head = f"Set ij;\n$gdxin {name}\n$load ij\n$gdxin\n"
+        with self.assertRaisesRegex(EvaluationError, "arity"):
+            self.run_gams(head + "ij('a') = yes;")
+        self.assertEqual(self.run_gams(head + "Set i / a /; Set ij(i,i);").sets["ij"].domain, ["i", "i"])
+        self.run_gams("Set i / a /, ij(i,i), sub(ij); execute_unload 'sub.gdx', sub;")  # empty, over a 2-D set
+        with GdxFile(self.path("sub.gdx")) as gdx:
+            self.assertEqual(gdx.symbols["sub"].dim, 2)
+
+
 class ExecuteTests(DataCase):
     def test_refused_by_default_and_in_studio(self):
         marker = self.path("marker")

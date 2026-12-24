@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import os
-from typing import Any, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile, is_gdx
@@ -63,6 +63,30 @@ def wants_compression(env: Mapping[str, Optional[str]]) -> bool:
 # ---------------------------------------------------------------------------
 # Loading
 # ---------------------------------------------------------------------------
+
+
+def domains_first(
+    items: Sequence[LoadItem], root: Callable[[str], str], domain: Callable[[str], Sequence[str]]
+) -> list[LoadItem]:
+    """The items of one load, each set ahead of the symbols declared over it.
+
+    Records are checked against the sets as the load leaves them, however the items are listed.
+    """
+    waiting: dict[str, list[LoadItem]] = {}
+    for item in items:
+        waiting.setdefault(root(item.target), []).append(item)
+    ordered: list[LoadItem] = []
+
+    def take(name: str) -> None:
+        if name in waiting:
+            found = waiting.pop(name)
+            for parent in domain(name):
+                take(root(parent))
+            ordered.extend(found)
+
+    for name in list(waiting):
+        take(name)
+    return ordered
 
 
 def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> GdxSymbol:

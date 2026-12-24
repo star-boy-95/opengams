@@ -28,7 +28,9 @@ from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import write_gdx
-from opengams.gdx.exchange import DataFile, LoadItem, default_extension, in_domain, open_data, select, wants_compression
+from opengams.gdx.exchange import (
+    DataFile, LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+)
 from opengams.gdx.model import GdxSymbol
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
@@ -1276,7 +1278,7 @@ class Preprocessor:
                 assert self.gdx_in is not None
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
-                for item in action.items:
+                for item in self._domains_first(action.items):
                     kind, dim = self._target(item.target)
                     self._store(item.target, select(self.gdx_in, item, kind, dim), strict, mode, f"${name}")
                 if not action.items:
@@ -1297,6 +1299,10 @@ class Preprocessor:
                 self._fail(f"$unload: {item.target!r} is not declared")
             symbol.name = item.source
             self.gdx_out[1].append(symbol)
+
+    def _domains_first(self, items: list[LoadItem]) -> list[LoadItem]:
+        table = self.symbols
+        return domains_first(items, table.resolve, lambda name: table.domains.get(name, ()))
 
     def _target(self, name: str) -> tuple[str, Optional[int]]:
         """Kind and dimension of a symbol that is about to receive records."""
@@ -1325,7 +1331,11 @@ class Preprocessor:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
             logger.info("%s", self.result.log[-1])
         table.store(name, records, replace=mode == "r")
-        loaded = GdxSymbol(name, symbol.kind, symbol.dim, records=dict(records))
+        if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
+            table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
+        if symbol.kind == "equ":
+            table.types.setdefault(name, symbol.subtype)
+        loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
         self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
@@ -1404,7 +1414,7 @@ class Preprocessor:
             for key, value in session.run(action.body, self.env, args=args.strip()).items():
                 self.env.pop(key, None)  # keeps the order in which variables were set
                 self.env[key] = value
-            for item in action.items:
+            for item in self._domains_first(action.items):
                 merge, check = session.options(item.target)
                 mode: Union[bool, str] = {"merge": True, "replace": "r"}.get(
                     merge or "", self.modes.get("multi", False))

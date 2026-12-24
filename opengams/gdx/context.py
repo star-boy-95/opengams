@@ -42,30 +42,31 @@ def store(
                 folded[label] = label.lower()
                 labels.setdefault(folded[label], label)
     data = ((tuple([folded[label] for label in key]), value) for key, value in records.items())
-    if symbol.kind == "set":
-        target = ctx.sets[name]
+    target = {"set": ctx.sets, "par": ctx.params, "var": ctx.vars, "equ": ctx.eqs}[symbol.kind][name]
+    if not target.domain and symbol.dim > (symbol.kind == "set"):  # declared without domain: the data decide
+        target.domain = ["*"] * symbol.dim
+    if isinstance(target, SetSymbol):
         if replace:
             target.elements.clear()
             target.element_set.clear()
             target.element_descs.clear()
         for key, text in data:
             target.add(key, text)
-    elif symbol.kind == "par":
-        parameter = ctx.params[name]
+    elif isinstance(target, ParamSymbol):
+        target.is_scalar = not target.domain
         if replace:
-            parameter.values.clear()
-            parameter.eps_keys.clear()
-        if not parameter.domain and symbol.dim:  # "Parameter p;" takes its dimension from the data
-            parameter.domain, parameter.is_scalar = ["*"] * symbol.dim, False
+            target.values.clear()
+            target.eps_keys.clear()
         for key, value in data:
-            parameter.set(key, value, is_eps=is_eps(value))
+            target.set(key, value, is_eps=is_eps(value))
     else:
-        variable = ctx.vars[name] if symbol.kind == "var" else ctx.eqs[name]
-        fields = (variable.level, variable.marginal, variable.lower, variable.upper, variable.scale)
+        if isinstance(target, EqSymbol):
+            target.loaded_type = symbol.subtype
+        fields = (target.level, target.marginal, target.lower, target.upper, target.scale)
         if replace:
             for values in fields:
                 values.clear()
-        low, up = variable.default_bounds() if isinstance(variable, VarSymbol) else (None, None)
+        low, up = target.default_bounds() if isinstance(target, VarSymbol) else (None, None)
         defaults = (0.0, 0.0, low, up, 1.0)
         for key, record in data:
             for values, value, default in zip(fields, record, defaults):
@@ -73,16 +74,20 @@ def store(
                     values[key] = value
 
 
+def check_declarable(symbol: GdxSymbol) -> None:
+    if symbol.kind == "var" and symbol.subtype not in VarType._value2member_map_:
+        raise OpenGAMSError(f"Variable type {symbol.subtype!r} of {symbol.name!r} is not supported")
+
+
 def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
     """Declare a symbol that only the file knows (execute_load without a symbol list)."""
+    check_declarable(symbol)
     name, domain = symbol.name.lower(), ["*"] * symbol.dim
     if symbol.kind == "set":
         ctx.sets[name] = SetSymbol(name, domain, symbol.text)
     elif symbol.kind == "par":
         ctx.params[name] = ParamSymbol(name, domain, symbol.text, is_scalar=not domain)
     elif symbol.kind == "var":
-        if symbol.subtype not in VarType._value2member_map_:
-            raise OpenGAMSError(f"Variable type {symbol.subtype!r} of {symbol.name!r} is not supported")
         ctx.vars[name] = VarSymbol(name, domain, VarType(symbol.subtype), symbol.text)
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
@@ -104,7 +109,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
 
     if name in ctx.sets:
         elements = ctx.sets[name]
-        dim = elements.dim
+        dim = _set_dimension(ctx, elements)
         out = GdxSymbol(name, "set", dim, elements.description, _domain(ctx, elements.domain, dim))
         if records:
             texts = elements.element_descs
@@ -125,7 +130,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
             out.kind, out.subtype = "var", variable.var_type.value
             low, up = variable.default_bounds()
         else:
-            out.subtype = variable.definition.sense[1] if variable.definition else "e"
+            out.subtype = variable.type_letter
             low, up = {"g": (0.0, VAR_DEFAULTS["free"][3]), "l": (VAR_DEFAULTS["free"][2], 0.0),
                        "n": VAR_DEFAULTS["free"][2:4]}.get(out.subtype, (0.0, 0.0))
         if records:
@@ -142,7 +147,13 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
 
 def _dimension(ctx: ExecutionContext, domain: list[str]) -> int:
     sets = (ctx.resolve_set(name) for name in domain)
-    return sum(s.dim if s is not None else 1 for s in sets)
+    return sum(_set_dimension(ctx, s) if s is not None else 1 for s in sets)
+
+
+def _set_dimension(ctx: ExecutionContext, elements: SetSymbol) -> int:
+    if elements.elements or not elements.domain:
+        return elements.dim
+    return _dimension(ctx, elements.domain)
 
 
 def _domain(ctx: ExecutionContext, domain: list[str], dim: int) -> list[str]:

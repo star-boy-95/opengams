@@ -36,7 +36,7 @@ jobs:
           python -m opengams library run trnsport
 
   test-external-solvers:
-    name: Test with Optional Solvers and Excel (SciPy + HiGHS + openpyxl)
+    name: Test with Optional Solvers (SciPy + HiGHS)
     runs-on: instabox-medium
     steps:
       - uses: actions/checkout@v4

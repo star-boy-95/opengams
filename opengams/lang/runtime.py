@@ -9,10 +9,12 @@ import math
 import os
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Mapping, Optional, Union
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
-from opengams.gdx.exchange import LoadItem, default_extension, in_domain, open_data, select, wants_compression
+from opengams.gdx.exchange import (
+    LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+)
 from opengams.gdx.model import GdxSymbol, Key
 from opengams.ir import (
     INF,
@@ -268,6 +270,12 @@ class EqSymbol:
     lower: dict[tuple[str, ...], float] = field(default_factory=dict)
     upper: dict[tuple[str, ...], float] = field(default_factory=dict)
     scale: dict[tuple[str, ...], float] = field(default_factory=dict)
+    loaded_type: str = ""  # type letter from a data file, for an equation without definition
+
+    @property
+    def type_letter(self) -> str:
+        """e, l, g or n as in =e=, or another GDX equation type."""
+        return self.definition.sense[1].lower() if self.definition else self.loaded_type or "e"
 
 
 @dataclass
@@ -641,7 +649,7 @@ class GAMSRuntime:
                 )
                 self.ctx.sets[item.name] = sym
             else:
-                if item.domain and not sym.domain:
+                if item.domain and (not sym.domain or sym.domain == ["*"] * len(item.domain)):
                     sym.domain = item.domain
                     for existing_key in sym.elements:
                         self._validate_key(item.name, sym.domain, existing_key, item.line)
@@ -1022,50 +1030,75 @@ class GAMSRuntime:
                 self._load(stmt, strict=stmt.action == "loaddc")
 
     def _load(self, stmt: ast.GdxStmt, strict: bool) -> None:
-        from opengams.gdx.context import declare, store
-
         path = self._find_file(default_extension(stmt.filename))
         if path is None:
             raise OpenGAMSError(f"File not found: {stmt.filename}")
         file = open_data(path)
         try:
-            items = stmt.items
+            items, new = stmt.items, []
             if not items:
                 known = [s for s in file.symbols.values() if s.kind != "alias"]
-                for symbol in known:
-                    if self._kind_of(symbol.name) is None:
-                        declare(self.ctx, symbol)
                 items = [LoadItem(s.name, s.name) for s in known]
-            staged: list[tuple[str, GdxSymbol, dict[Key, Any]]] = []
-            for item in items:  # nothing changes when one symbol fails
-                kind = self._kind_of(item.target)
-                if kind is None:
-                    raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
-                symbol = select(file, item, kind, self._dimension_of(item.target))
-                pending = {name: records for name, _, records in staged}
-                records, dropped = self._in_domain(symbol, item.target, strict, pending)
-                if dropped:
-                    self._print(f"execute_{stmt.action} {item.target}: {dropped} record(s) outside the domain left out")
-                staged.append((self.ctx.resolve_set_name(item.target), symbol, records))
-            for name, symbol, records in staged:
-                store(self.ctx, name, symbol, records, self._labels)
-                self.ctx.assigned.add(name)
+                new = [s for s in known if self._kind_of(s.name) is None]
+            self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, True),
+                            f"execute_{stmt.action}", new)
         finally:
             file.close()
 
-    def _in_domain(
-        self, symbol: GdxSymbol, name: str, strict: bool, pending: Mapping[str, dict[Key, Any]]
-    ) -> tuple[dict[Key, Any], int]:
-        """Records inside the declared domain of ``name``; ``pending`` holds sets about to be replaced."""
-        members: list[Optional[tuple[int, Any]]] = []
-        for domain in self._get_symbol_domain(self.ctx.resolve_set_name(name)):
-            elements = self.ctx.resolve_set(domain) if domain != "*" else None
-            if elements is None:
-                members.append(None)
-            elif elements.name in pending:
-                members.append((elements.dim, {tuple(map(str.lower, key)) for key in pending[elements.name]}))
+    def _store_all(
+        self,
+        items: list[LoadItem],
+        fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, bool]],
+        what: str,
+        new: Sequence[GdxSymbol] = (),
+    ) -> None:
+        """Check the records of all items, then store them: a failure changes nothing.
+
+        ``fetch`` gives an item's records, whether the domain is enforced, and whether they
+        replace the old ones. ``new`` symbols are declared first.
+        """
+        from opengams.gdx.context import check_declarable, declare, store
+
+        fresh = {symbol.name.lower(): symbol for symbol in new}
+        for symbol in new:
+            check_declarable(symbol)
+        sets: dict[str, tuple[int, set[Key]]] = {}  # dimension and elements after this load
+        staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
+        messages: list[str] = []
+        for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
+            name = self.ctx.resolve_set_name(item.target)
+            if name in fresh:
+                kind, dim = fresh[name].kind, None
             else:
-                members.append((elements.dim, elements.element_set))
+                kind, dim = self._kind_of(name) or "", self._dimension_of(name, sets)
+            if not kind:
+                raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
+            symbol, strict, replace = fetch(item, kind, dim)
+            records, dropped = self._in_domain(symbol, name, strict, sets)
+            if dropped:
+                messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
+            if kind == "set":
+                elements = {tuple(map(str.lower, key)) for key in records}
+                if not replace:
+                    elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
+                sets[name] = (symbol.dim, elements)
+            staged.append((name, symbol, records, replace))
+        for symbol in new:
+            declare(self.ctx, symbol)
+        for name, symbol, records, replace in staged:
+            store(self.ctx, name, symbol, records, self._labels, replace)
+            self.ctx.assigned.add(name)
+        for message in messages:
+            self._print(message)
+
+    def _in_domain(
+        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, set[Key]]]
+    ) -> tuple[dict[Key, Any], int]:
+        """Records inside the declared domain of ``name``; ``sets`` holds sets about to change."""
+        members: list[Optional[tuple[int, set[Key]]]] = []
+        for domain in self._get_symbol_domain(name):
+            elements = self.ctx.resolve_set(domain) if domain != "*" else None
+            members.append(sets.get(elements.name, (elements.dim, elements.element_set)) if elements else None)
         return in_domain(symbol, name, members, strict)
 
     def _kind_of(self, name: str) -> Optional[str]:
@@ -1073,12 +1106,12 @@ class GAMSRuntime:
         kinds = (("set", self.ctx.sets), ("par", self.ctx.params), ("var", self.ctx.vars), ("equ", self.ctx.eqs))
         return next((kind for kind, symbols in kinds if name in symbols), None)
 
-    def _dimension_of(self, name: str) -> Optional[int]:
+    def _dimension_of(self, name: str, sets: Mapping[str, tuple[int, set[Key]]]) -> Optional[int]:
         """Dimension of a declared symbol; None for a set declared without domain and still empty."""
-        name = self.ctx.resolve_set_name(name)
         domain = self._get_symbol_domain(name)
         if domain or name not in self.ctx.sets:
-            return self._domain_expanded_dim(domain)
+            changed = [sets.get(self.ctx.resolve_set_name(d)) for d in domain]
+            return sum(c[0] if c else self._domain_expanded_dim([d]) for c, d in zip(changed, domain))
         return self.ctx.sets[name].dim if self.ctx.sets[name].elements else None
 
     # ------------------------------------------------------------------
@@ -1143,7 +1176,7 @@ class GAMSRuntime:
         assert block is not None
         if self.check_only:
             return
-        from opengams.gdx.context import ContextStore, store
+        from opengams.gdx.context import ContextStore
 
         with self._errors(stmt.line):
             if block.language:
@@ -1159,17 +1192,11 @@ class GAMSRuntime:
             for key, value in session.run(block.body, self._env, args=block.args).items():
                 self._env.pop(key, None)
                 self._env[key] = value
-            for item in block.outputs:
-                kind = self._kind_of(item.target)
-                if kind is None:
-                    raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
+            def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
                 merge, check = session.options(item.target)
-                symbol = session.output(item.target)
-                records, dropped = self._in_domain(symbol, item.target, check == "checked", {})
-                if dropped:
-                    self._print(f"{item.target}: {dropped} record(s) outside the domain left out")
-                store(self.ctx, item.target, symbol, records, self._labels, replace=merge != "merge")
-                self.ctx.assigned.add(self.ctx.resolve_set_name(item.target))
+                return session.output(item.target), check == "checked", merge != "merge"
+
+            self._store_all(block.outputs, written, "embeddedCode")
             if not block.pause:
                 self._session = None
 

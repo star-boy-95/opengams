@@ -285,7 +285,7 @@ class SymbolScanner:
 
     def _in_text(self, token: str, low: str) -> None:
         """After a declared name: optional (domain), optional text, optional / data /."""
-        if self._after_name and token == "(" and self._name and not self.domains.get(self._name):
+        if self._after_name and token == "(" and self._name and set(self.domains.get(self._name, ())) <= {"*"}:
             self.domains[self._name] = []
             self._in_domain = True
         self._after_name = False
@@ -382,7 +382,7 @@ class SymbolScanner:
         elif token in ("=", "..") and firsts[-1] is not None:
             self._assign(firsts[-1])
         elif low[0] == "=" and low[1:2] in EQU_TYPES.values() and firsts[0] is not None:
-            self.types.setdefault(firsts[0], low[1])
+            self.types[firsts[0]] = low[1]
 
     def _assign(self, name: str) -> None:
         name = self.resolve(name)
