@@ -248,7 +248,7 @@ def load_ogdx(
 
     def _size(name: str) -> int:
         if name not in sizes:
-            sizes[name] = domain_dimension([name], _size_and_domain)
+            domain_dimension([name], _size_and_domain, sizes)
         return sizes[name]
 
     def _validate_staged_key(
@@ -385,6 +385,15 @@ def load_ogdx(
             parsed_erecs.append((key, lvl, mrg))
         staged_eqs.append((low, dom, desc, etype, parsed_erecs))
 
+    # Every domain must have a size, in the file itself and together with the sets of ctx
+    file_domains = {low: dom for low, dom, _, _ in staged_sets}
+    file_sizes: dict[str, int] = {}
+    set_dims: dict[str, int] = {}
+    for staged in (*staged_sets, *staged_params, *staged_vars, *staged_eqs):
+        domain_dimension(staged[1], lambda name: (0, file_domains.get(name, ())), file_sizes)
+        dim = domain_dimension(staged[1], _size_and_domain, sizes)
+        set_dims.setdefault(staged[0], dim)  # sets come first
+
     # Commit staged symbols atomically now that all validation succeeded
     for low, dom, desc, elems in staged_sets:
         sym = ctx.sets.get(low)
@@ -394,9 +403,8 @@ def load_ogdx(
             sym.elements.clear()
             sym.element_set.clear()
             sym.element_descs.clear()
-            dim = domain_dimension(dom, _size_and_domain)
-            if not sym.domain and dim > 1:
-                sym.domain = ["*"] * dim
+            if not sym.domain and set_dims[low] > 1:
+                sym.domain = ["*"] * set_dims[low]
         for elem in elems:
             sym.add(elem)
         ctx.sets[low] = sym

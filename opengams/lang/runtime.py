@@ -1738,18 +1738,21 @@ class GAMSRuntime:
     def _expand_domain_atomic(self, domain: list[str], line: int = 0) -> list[str]:
         """Expand a domain list (possibly containing multi-dim sets) into per-coordinate set names."""
         out: list[str] = []
-        for d in domain:
+        todo = [(d, 0) for d in reversed(domain)]  # not recursive: chains may be very long
+        while todo:
+            d, dim = todo.pop()
             if d == "*":
                 out.append("*")
                 continue
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
                 raise EvaluationError(f"Unknown domain set {d!r}", line)
-            dim = self.ctx.set_dimension(ssym)
+            dim = dim or self.ctx.set_dimension(ssym)
             if dim <= 1:
                 out.append(ssym.name)
             elif ssym.domain:
-                out.extend(self._expand_domain_atomic(ssym.domain, line))
+                # an only parent has the same size, so a chain is measured once
+                todo.extend((p, dim if len(ssym.domain) == 1 else 0) for p in reversed(ssym.domain))
             else:
                 out.extend([ssym.name] * dim)
         return out

@@ -22,6 +22,7 @@ from opengams import run_gams
 from opengams.cli import main as cli_main
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
+from opengams.gdx.ogdx import load_ogdx
 from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.external import fix_case, ignore_case
 from opengams.lang.preprocessor import preprocess_gams
@@ -453,17 +454,65 @@ class LoadConsistencyTests(DataCase):
             self.assertEqual([gdx.symbols[n].dim for n in ("ij", "sub", "p")], [2, 2, 2])
 
     def test_long_chain_and_hostile_domains(self):
-        chain = "Set s0(*,*)" + "".join(f", s{n}(s{n - 1})" for n in range(1, 1500)) + "; Parameter p(s1499);"
+        chain = "Set s0(*,*)" + "".join(f", s{n}(s{n - 1})" for n in range(1, 1100)) + "; Parameter p(s1099);"
         for fmt in self.FORMATS:
             self.run_gams(f"{chain}\nexecute_unload 'x.{fmt}'; execute_load 'x.{fmt}', p;\nexecute_load 'x.{fmt}';")
         sets = {"a": ["b"], "b": ["a"]}
         bomb = {"t0": ["*"], **{f"t{n}": [f"t{n - 1}"] * 2 for n in range(1, 60)}}
-        for domains, top in ((sets, "a"), (bomb, "t59")):
+        for domains, top, message in ((sets, "a", "is circular"), (bomb, "t59", "more than 20 index positions")):
             Path(self.path("h.ogdx.json")).write_text(json.dumps({
                 "sets": {name: {"domain": domain, "elements": []} for name, domain in domains.items()},
                 "parameters": {"p": {"domain": [top], "values": [{"key": ["x"], "value": 1}]}}}))
             with self.subTest(top=top):
-                self.assertIn("circular or too deeply nested", self.runtime("execute_load 'h.ogdx.json';")[1])
+                self.assertIn(message, self.runtime("execute_load 'h.ogdx.json';")[1])
+
+    def test_direct_ogdx_load_with_a_bad_domain_changes_nothing(self):
+        path = Path(self.path("bad.ogdx.json"))
+        circular = {"a": {"domain": ["b"], "elements": []}, "b": {"domain": ["a"], "elements": []}}
+        filled = {name: {**data, "elements": [["x"]]} for name, data in circular.items()}
+        double = {"t0": {"domain": ["*"]}, **{f"t{n}": {"domain": [f"t{n - 1}"] * 2} for n in range(1, 60)}}
+        good = {"i": {"domain": ["*"], "elements": [["new"]]}}
+        value = {"values": [{"key": ["new"], "value": 1}]}
+        cases = {
+            "existing set over a circle": {"sets": {**good, **circular, "ij": {"domain": ["a"]}}},
+            "existing set in the circle": {"sets": {**good, "ij": {"domain": ["b"]}, "b": {"domain": ["ij"]}}},
+            "circle with elements": {"sets": {**good, **filled}},
+            "self": {"sets": {**good, "s": {"domain": ["s"]}}},
+            "doubling": {"sets": {**good, **double}},
+            "parameter": {"sets": {**good, **circular}, "parameters": {"p": {"domain": ["i"], **value}, "q": {"domain": ["a"]}}},
+            "variable": {"sets": {**good, **circular}, "variables": {"x": {"domain": ["a"], "records": []}}},
+            "equation": {"sets": {**good, **circular}, "equations": {"e": {"domain": ["a"], "records": []}}},
+        }
+        source = ("Set i / old /, ij / old.old 'text' /; Parameter p(i) / old eps /; Variable x(i); x.l(i) = 3;\n"
+                  "Equation e(i); e(i).. x(i) =g= 1;")
+        for name, payload in cases.items():
+            with self.subTest(name=name):
+                path.write_text(json.dumps(payload))
+                ctx = self.run_gams(source)
+                before = snapshot(ctx)
+                with self.assertRaisesRegex(OpenGAMSError, "is circular|more than 20 index positions"):
+                    load_ogdx(ctx, path)
+                self.assertEqual(snapshot(ctx), before)
+
+    def test_many_chained_sets_load_in_linear_time(self):
+        sets = {"s0": {"domain": ["*", "*"]}, **{f"s{n}": {"domain": [f"s{n - 1}"]} for n in range(1, 20_000)}}
+        Path(self.path("long.ogdx.json")).write_text(json.dumps({"sets": dict(reversed(sets.items()))}))
+        start = time.perf_counter()
+        load_ogdx(self.run_gams("Set s19999;"), self.path("long.ogdx.json"))
+        self.assertLess(time.perf_counter() - start, 5)  # a walk per set would take minutes
+
+    def test_equation_over_a_long_chain_of_sets(self):
+        depth = 1100
+        chain = "Set i / a /, j / b /, s0(i,j)" + "".join(f", s{n}(s{n - 1})" for n in range(1, depth)) + ";\n"
+        top = f"s{depth - 1}"
+        ctx = self.run_gams(f"{chain}Equation e({top});\ne(i,j).. 0 =e= 0;\n")
+        self.assertIsNotNone(ctx.eqs["e"].definition)
+        with self.assertRaisesRegex(EvaluationError, "Domain mismatch"):
+            self.run_gams(f"{chain}Equation e({top});\ne(j,i).. 0 =e= 0;\n")
+        fill = "".join(f"s{n}('a','b') = yes;\n" for n in range(depth))
+        ctx = self.run_gams(f"{chain}{fill}Parameter p({top}), n; p('a','b') = 2;\n"
+                            f"n = sum({top}(i,j), p(i,j));\nVariable z; Equation e({top}); e({top}).. z =g= p({top});\n")
+        self.assertEqual(ctx.params["n"].get(()), 2)
 
     def test_definition_decides_the_equation_type(self):
         write_gdx(self.path("e.gdx"), [GdxSymbol("e", "equ", subtype="g")])

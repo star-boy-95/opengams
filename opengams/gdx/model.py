@@ -19,6 +19,7 @@ UNDF = math.nan
 NA: float = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_07A2))[0]
 _NA_BITS = struct.pack("<d", NA)
 
+MAX_DIM = 20
 FIELDS = ("level", "marginal", "lower", "upper", "scale")  # order of variable and equation records
 
 # GDX subtypes: the variable type, or the equation type (GMS_EQUTYPE_*).
@@ -48,27 +49,37 @@ def is_na(value: float) -> bool:
 
 
 def domain_dimension(
-    domain: Sequence[str], find: Callable[[str], Optional[tuple[int, Sequence[str]]]]
+    domain: Sequence[str],
+    find: Callable[[str], Optional[tuple[int, Sequence[str]]]],
+    known: Optional[dict[str, int]] = None,
 ) -> int:
     """Number of index positions of ``domain``, whose sets may be multi-dimensional or nested.
 
     ``find`` gives the length of a set's elements (0 when it is empty) and the set's own domain,
     which decides for an empty set; None for an unknown set, which counts as one position.
+    ``known`` keeps the sizes found, for further calls over the same sets.
     """
-    total = 0
-    names = list(domain)
-    for _ in range(100_000):  # files are not trusted: domains may be circular or grow exponentially
-        if not names:
-            return total
-        name = names.pop()
-        size, parents = (find(name) if name != "*" else None) or (1, ())
-        if size or not parents:
-            total += size or 1
+    known = {} if known is None else known
+    known["*"] = 1
+    opened: set[str] = set()
+    todo = list(domain)
+    while todo:  # not recursive: chains may be longer than the recursion limit
+        name = todo[-1]
+        if name in known:
+            todo.pop()
+            continue
+        size, parents = find(name) or (1, ())
+        missing = [parent for parent in parents if parent not in known]
+        if not missing:
+            known[name] = size or sum(known[parent] for parent in parents) or 1
+            if not size and known[name] > MAX_DIM:  # also stops domains that double at every level
+                raise OpenGAMSError(f"Set {name!r} has more than {MAX_DIM} index positions")
+        elif name in opened:
+            raise OpenGAMSError(f"The domain of set {name!r} is circular")
         else:
-            names.extend(parents)
-        if len(names) > 100_000:
-            break
-    raise OpenGAMSError(f"The domain ({', '.join(domain)}) is circular or too deeply nested")
+            opened.add(name)
+            todo.extend(missing)
+    return sum(known[name] for name in domain)
 
 
 @dataclass
