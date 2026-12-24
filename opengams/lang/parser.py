@@ -2259,6 +2259,8 @@ def _parse_table_body(
             raise ParseError("A table must be comma delimited ($onDelim) as a whole", line)
         source = raw.split("\n")
         for key, text, n in _delimited_table([source[n] for n in delimited], dim, line, fold):
+            if key in data:
+                raise ParseError(f"The comma delimited table has two values for {'.'.join(key)!r}", line)
             _store(key, text, _parse_gams_number(text, line, acronyms), delimited[n])
         return data, eps_keys
 

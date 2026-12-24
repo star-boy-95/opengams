@@ -139,6 +139,7 @@ class DelimitedDataTests(Case):
     def test_wrong_tables(self):
         for lines, message in (((",x", "a,1,2"), "no column label"), ((",x,,y", "a,1,5"), "no column label"),
                                ((",x", "a.b.c,1"), "Domain violation"), ((",x", "a,1 2"), "Invalid numeric"),
+                               ((",x,x", "a,1,2"), "two values"), ((",x", "a,1", "a,2"), "two values"),
                                ((",x", '"a,1'), "Invalid comma delimited"), ((",x", "zz,1"), "Domain violation")):
             with self.subTest(lines), self.assertRaisesRegex(OpenGAMSError, message):
                 self.table("i,j", *lines)

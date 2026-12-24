@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Corpus sweep** (`scripts/corpus_sweep.py`, [results](docs/CORPUS_SWEEP.md)): runs OpenGAMS over 304 programs from 47 public, permissively licensed repositories at pinned commits and ranks what stops them. The models are downloaded outside this repository. The features below close the most frequent gaps.
+- **Data**: `$onDelim` for tables and lists, `$onEps`, ranges with blanks, in the middle of a label or descending (`h01 * h24`, `a1b*a9b`, `2010*2000`), row labels such as `1 .2`, and data for a parameter whose domain was declared earlier or not at all. Descriptive text may contain apostrophes and characters such as `&`.
+- **Equations**: lags and leads in the head (`kk(t+1)..`), as in DICE. Rows such as `x =l= inf` always hold and are not binding; they were an error.
+- **Functions in equations**: `signpower`, `entropy`, `sinh`, `cosh`, `tanh`, `errorf`, `poly` and `div0`, with exact first and second derivatives. `arctan2`, `gamma`, `loggamma` and `binomial` of constants.
+- **`CNS` models without IPOPT**: the built-in solver `mcp` solves those with up to 500 equations. `RMINLP` and `RMIQCP` are solved as `NLP` and `QCP`.
+- **Preprocessor**: `$setArgs`, `$shift`, `$comment`, `$echo`, `$echoN`, `$stop`, `$error`, the conditions `dimension` and `gamsVersion`, conditions such as `set` in `$ifE`, `%modelStat.optimal%` and related constants, `%system.nullFile%`. Files that are not UTF-8 are read as Windows-1252. Directives that only change the listing are accepted.
+- **Statements**: `break n`, `File log / '' /` for output to the log, `display` items on lines of their own, `maximize` and similar spellings, `option solver`. `option lp = cplex`, `gurobi` and other solvers that OpenGAMS does not have use the default solver, with a logged warning.
 - **`MCP` models (mixed complementarity problems)**: `Solve m using MCP;` with matches in the model list: `eq.var`, `-eq.var` (the flipped equation), `eq:(var1|var2)` and `(eq1|eq2):var`. Models built from models keep their matches; `- eq` removes an equation with its match, and `- eq + eq.var` changes the match. `-eq.var` always means the flipped equation, and is an error if the list already contains `eq`. Rows, columns, bounds and senses follow the GAMS rules: `F = lhs - rhs` for every sense, the bounds of the variable decide which sign `F` may have, and an `=l=` row matched with a variable that has only a lower bound (or `=g=` and only an upper one) is an error. So are two rows for one column, a matched row without column, unmatched inequalities or bounded variables, and systems that are not square. `m.numredef` counts redefined rows.
 - **Built-in solver `mcp`** (`opengams/solvers/mcp.py`): a semismooth Newton method in pure Python with sparse elimination, for small and medium MCPs. With `cyipopt`, IPOPT solves MCPs with more than 500 rows and those the built-in solver cannot. A solution is reported as optimal only if the original, unscaled equations and bounds confirm it. Tiny or huge coefficients, large constants and narrow intervals do not loosen the tolerance of 1e-6: the equations as written, before any constants are combined, are evaluated in interval arithmetic with up to 128 digits (`opengams/lang/precise.py`), and a variable whose coefficients cancel may have any value within its bounds. If that does not settle whether an equation holds, the status is `7 Intermediate Nonoptimal`, neither optimal nor infeasible, and the message asks to scale the model.
 - `option mcp = path`, `miles` or `nlpec` uses these solvers instead, with a logged warning.
@@ -24,6 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`Model m /all/;` contains only the equations declared before it** ([#32](https://github.com/star-boy-95/opengams/issues/32)). It included later ones, too. Repeat the statement under `$onMultiR` to read `all` again.
+- An impossible range such as `a1*b9` is an error. It became one label, and `h01 *h24` became the element `h01` with a text.
+- Blanks at the end of a quoted label do not count: `'a '` and `'a'` are the same element.
+- A comma between two words with an apostrophe (`a farmer's field, b baker's shop`) separates two elements. The second one was lost.
+- A parameter may be called `pi`. The name stood for the number even then.
 - **Merged variable and equation records** (`opengams/gdx/context.py`): a record merged from embedded Python or a compile-time load replaces the old one as a whole. A level of 0 or an infinite bound used to leave the old number in place.
 - **Equation data in OGDX JSON and CSV files** (`opengams/gdx/ogdx.py`): levels and marginals that were assigned as one constant to 100,000 records or more are written. They were left out.
 - A number times `EPS`, and `EPS` divided by a number, is `EPS`, as GAMS 55.2 computes it; it was 0. So are `abs`, `sqr`, `sqrt`, `sign`, `trunc`, `floor`, `ceil`, `mod`, `max` and `min` of `EPS`. In `SAMest.gms`, SAM cells with a split share of zero got a share of one instead.
