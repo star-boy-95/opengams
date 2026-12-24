@@ -22,8 +22,10 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     VariableIR,
+    accurate_residual,
     complementarity_failures,
     verify_primal_feasibility,
+    zero_tolerance,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.solvers.base import SolverBackend
@@ -295,7 +297,7 @@ def _gap_problem(problem: OptimizationProblem, x: list[float]) -> tuple[Optimiza
         signs: dict[int, float] = {}
         if var is not None and (var.lower > -math.inf or var.upper < math.inf):
             try:
-                value = eq.eval_residual(x)[0]
+                value = accurate_residual(eq, x)[0]
             except (OpenGAMSError, ArithmeticError, ValueError):
                 value = 0.0
             if var.lower > -math.inf:
@@ -335,32 +337,31 @@ def _reduced_problem(
     rows: list[EquationIR] = []
     at_bound: set[tuple[int, float]] = set()
     for eq in problem.equations:
-        if eq.pair_col >= 0:
-            var = problem.variables[eq.pair_col]
-            if var.lower == var.upper:
-                continue
-            try:
-                value, grad = eq.eval_residual(x)
-            except (OpenGAMSError, ArithmeticError, ValueError):
-                return None, frozenset()
-            goal = x[var.col] - value / (max(map(abs, grad.values()), default=0.0) or 1.0)
+        var = variables[eq.pair_col] if eq.pair_col >= 0 else None
+        if var is not None and var.lower == var.upper:
+            continue
+        try:
+            value, grad = accurate_residual(eq, x)
+            allowed = zero_tolerance(eq, value, grad, x, problem.variables)
+        except (OpenGAMSError, ArithmeticError, ValueError):
+            return None, frozenset()
+        if var is not None:
+            unfixed = (abs(g) for col, g in grad.items() if problem.variables[col].lower < problem.variables[col].upper)
+            goal = x[var.col] - value / (max(unfixed, default=0.0) or 1.0)
             if goal <= var.lower or goal >= var.upper:
                 bound = var.lower if goal <= var.lower else var.upper
                 at_bound.add((var.col, bound))
                 variables[var.col] = replace(var, lower=bound, upper=bound)
                 continue
-        rows.append(replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1))
-    for row in rows:  # IPOPT stops at an absolute residual, which means little in a row of tiny coefficients
-        try:
-            grad = row.eval_residual(x)[1]
-        except (OpenGAMSError, ArithmeticError, ValueError):
-            return None, frozenset()
-        norm = max((abs(g) for col, g in grad.items() if variables[col].lower != variables[col].upper), default=0.0)
-        if 1e-12 < norm < 1.0:
-            row.linear_coeffs = {col: g / norm for col, g in row.linear_coeffs.items()}
-            row.rhs /= norm
+        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1)
+        # IPOPT stops at an absolute residual, so give each row the scale at which that is accurate enough
+        factor = min(1e-6 / allowed, 1e12) if allowed > 0.0 else 1e12
+        if factor > 1.0:
+            row.linear_coeffs = {col: g * factor for col, g in row.linear_coeffs.items()}
+            row.rhs *= factor
             if row.nl_node is not None:
-                row.nl_node = NLBinOp("*", NLConst(1.0 / norm), row.nl_node)
+                row.nl_node = NLBinOp("*", NLConst(factor), row.nl_node)
+        rows.append(row)
     reduced = replace(problem, problem_type=ProblemType.CNS, variables=variables, equations=rows)
     return reduced, frozenset(at_bound)
 

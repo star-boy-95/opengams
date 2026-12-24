@@ -25,6 +25,7 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    accurate_residual,
     complementarity_failures,
 )
 from opengams.solvers.base import SolverBackend
@@ -75,7 +76,7 @@ def mcp_result(
     result.reduced_costs = [0.0] * problem.num_vars
     for eq in problem.equations:
         try:
-            value = eq.eval_residual(x)[0]
+            value = accurate_residual(eq, x)[0]
         except _EVALUATION_ERRORS:
             value = math.nan
         col = eq.pair_col if eq.pair_col >= 0 else next(rest)
@@ -159,18 +160,21 @@ def _fischer(a: float, b: float) -> tuple[float, float, float]:
 class _Point:
     """F, its scaled Jacobian, and the Fischer-Burmeister residual at one point."""
 
-    __slots__ = ("y", "f", "jac", "phi", "da", "db", "merit")
+    __slots__ = ("x", "f", "jac", "phi", "da", "db", "merit")
 
 
 class _Newton:
-    """Scaled view of the unfixed part of a problem: y = x / col_scale, f = F * row_scale."""
+    """The unfixed part of a problem, with steps in units of col_scale and f = F * row_scale.
+
+    Points stay unscaled: bounds are met exactly, and a small interval far from 0 loses no digits.
+    """
 
     def __init__(self, problem: OptimizationProblem, deadline: float, iterlim: int) -> None:
         self.problem = problem
         self.deadline = deadline
         self.iterlim = iterlim
         self.iterations = 0
-        self.x = start_point(problem)  # fixed variables keep these values
+        self.start = start_point(problem)  # fixed variables keep these values
         self.cols = [v.col for v in problem.variables if v.lower != v.upper]
         self.n = len(self.cols)
         self.place = {col: k for k, col in enumerate(self.cols)}
@@ -180,33 +184,27 @@ class _Newton:
         self.rows = [by_col.get(col) or next(rest) for col in self.cols]
         self.col_scale = [1.0] * self.n
         self.row_scale = [1.0] * self.n
-        self.best: tuple[float, list[float]] = (math.inf, self.x)
-        self._rescale()
-        # Proximal term: weight * (y - center) is added to the matched rows
+        self.low = [problem.variables[col].lower for col in self.cols]
+        self.up = [problem.variables[col].upper for col in self.cols]
+        self.best: tuple[float, list[float]] = (math.inf, self.start)
+        # Proximal term: weight * (x - center) / col_scale is added to the matched rows
         self.weight = 0.0
         self.center = [0.0] * self.n
 
-    def _rescale(self) -> None:
-        low = [self.problem.variables[col].lower for col in self.cols]
-        up = [self.problem.variables[col].upper for col in self.cols]
-        self.low = [a / s for a, s in zip(low, self.col_scale)]
-        self.up = [a / s for a, s in zip(up, self.col_scale)]
-
-    def full(self, y: list[float]) -> list[float]:
-        """The unscaled point; a variable at its scaled bound is exactly at its bound."""
-        x = list(self.x)
-        for k, col in enumerate(self.cols):
-            v = self.problem.variables[col]
-            x[col] = (v.lower if y[k] <= self.low[k] else v.upper if y[k] >= self.up[k]
-                      else min(max(y[k] * self.col_scale[k], v.lower), v.upper))
-        return x
+    def full(self, x: list[float]) -> list[float]:
+        """The point with the fixed variables."""
+        out = list(self.start)
+        for value, col in zip(x, self.cols):
+            out[col] = value
+        return out
 
     def raw(self, x: list[float]) -> Optional[tuple[list[float], list[Row]]]:
         """Unscaled F and its gradients, or None where they are undefined."""
         values, grads = [], []
+        x = self.full(x)
         try:
             for eq in self.rows:
-                value, grad = eq.eval_residual(x)
+                value, grad = accurate_residual(eq, x)
                 if not (math.isfinite(value) and all(map(math.isfinite, grad.values()))):
                     return None
                 values.append(value)
@@ -221,7 +219,8 @@ class _Newton:
         if found is None:
             return False
         _, grads = found
-        self.col_scale = [min(max(abs(x[col]), 1e-6), 1e9) if abs(x[col]) > 1e-6 else 1.0 for col in self.cols]
+        self.col_scale = [
+            min(abs(v) if 1e-6 < abs(v) else 1.0, 1e9, up - lo) for v, lo, up in zip(x, self.low, self.up)]
         for _ in range(10 if balance else 1):
             self.row_scale = [
                 1.0 / max((abs(g) * self.col_scale[j] for j, g in row.items()), default=1.0) for row in grads]
@@ -231,28 +230,27 @@ class _Newton:
                     for j, g in row.items():
                         largest[j] = max(largest[j], abs(g) * scale * self.col_scale[j])
                 self.col_scale = [s / math.sqrt(m) if m > 0.0 else s for s, m in zip(self.col_scale, largest)]
-        self._rescale()
         return True
 
-    def at(self, y: list[float]) -> Optional[_Point]:
-        found = self.raw(self.full(y))
+    def at(self, x: list[float]) -> Optional[_Point]:
+        found = self.raw(x)
         if found is None:
             return None
         values, grads = found
         p = _Point()
-        p.y = y
+        p.x = x
         p.f = [v * s for v, s in zip(values, self.row_scale)]
         p.jac = [{j: g * s * self.col_scale[j] for j, g in row.items()} for row, s in zip(grads, self.row_scale)]
         if self.weight:
             for k, eq in enumerate(self.rows):
                 if eq.pair_col >= 0:
-                    p.f[k] += self.weight * (y[k] - self.center[k])
+                    p.f[k] += self.weight * (x[k] - self.center[k]) / self.col_scale[k]
                     p.jac[k][k] = p.jac[k].get(k, 0.0) + self.weight
         p.phi, p.da, p.db = [], [], []
         for k, f in enumerate(p.f):
-            # low <= y <= up is phi(y - low, -phi(up - y, -f)) = 0, where an infinite distance drops out
-            inner, upper_a, upper_b = _fischer(self.up[k] - y[k], -f)
-            value, a, b = _fischer(y[k] - self.low[k], -inner)
+            # low <= x <= up is phi(x - low, -phi(up - x, -f)) = 0, where an infinite distance drops out
+            inner, upper_a, upper_b = _fischer((self.up[k] - x[k]) / self.col_scale[k], -f)
+            value, a, b = _fischer((x[k] - self.low[k]) / self.col_scale[k], -inner)
             p.phi.append(value)
             p.da.append(a + b * upper_a)
             p.db.append(b * upper_b)
@@ -266,8 +264,10 @@ class _Newton:
             raise Interrupted(SolveStatus.RESOURCE_INTERRUPT)
         self.iterations += 1
 
-    def clamp(self, y: list[float]) -> list[float]:
-        return [min(max(v, lo), up) for v, lo, up in zip(y, self.low, self.up)]
+    def move(self, x: list[float], d: list[float], t: float = 1.0) -> list[float]:
+        """The point x + t*d in the units of the columns, moved into the bounds."""
+        return [min(max(v + t * s * c, lo), up)
+                for v, s, c, lo, up in zip(x, d, self.col_scale, self.low, self.up)]
 
     def _system(self, p: _Point) -> list[Row]:
         rows = []
@@ -289,15 +289,15 @@ class _Newton:
         return solve_sparse(normal, [-g for g in gradient], self.deadline)
 
     def search(self, p: _Point, d: list[float], gradient: list[float], reference: float) -> Optional[_Point]:
-        """Backtrack along the path clamp(y + t d) until the merit falls enough below ``reference``."""
+        """Backtrack along the path clamp(x + t d) until the merit falls enough below ``reference``."""
         t = 1.0
         while t > 1e-10:
-            y = self.clamp([v + t * s for v, s in zip(p.y, d)])
-            slope = sum(g * (new - old) for g, new, old in zip(gradient, y, p.y))
-            if y == p.y:
+            x = self.move(p.x, d, t)
+            slope = sum(g * (new - old) / c for g, new, old, c in zip(gradient, x, p.x, self.col_scale))
+            if x == p.x:
                 return None
             if slope < 0.0:
-                trial = self.at(y)
+                trial = self.at(x)
                 if trial is not None and trial.merit <= reference + 1e-4 * slope:
                     return trial
             t *= 0.5
@@ -305,27 +305,28 @@ class _Newton:
 
     def polish(self, p: _Point) -> Optional[list[float]]:
         """Newton steps on the rows that are not decided by a bound; a certified solution or None."""
-        y, solution, last = p.y, None, math.inf
+        x, solution, last = p.x, None, math.inf
         for _ in range(12):
-            q = self.at(y)
+            q = self.at(x)
             if q is None:
                 return solution
             rows, rhs, worst = [], [], 0.0
             at_bound: dict[int, float] = {}
             for k, f in enumerate(q.f):
-                goal = min(max(y[k] - f, self.low[k]), self.up[k])
-                worst = max(worst, abs(goal - y[k]))
+                goal = min(max(x[k] - f * self.col_scale[k], self.low[k]), self.up[k])
+                step = (goal - x[k]) / self.col_scale[k]
+                worst = max(worst, abs(step))
                 if goal in (self.low[k], self.up[k]):
                     rows.append({k: 1.0})
-                    rhs.append(goal - y[k])
+                    rhs.append(step)
                     at_bound[k] = goal
                 else:
                     rows.append(q.jac[k])
                     rhs.append(-f)
             if solution is not None and worst >= last:
                 return solution
-            if is_solution(self.problem, self.full(y)):
-                solution, last = self.full(y), worst
+            if is_solution(self.problem, self.full(x)):
+                solution, last = self.full(x), worst
                 if worst == 0.0:
                     return solution
             elif solution is not None or not worst < 1e3:
@@ -345,14 +346,14 @@ class _Newton:
                 d = self._damped(rows, gradient, 1e-10)
                 if d is None:
                     return solution
-            y = self.clamp([v + s for v, s in zip(y, d)])
+            x = self.move(x, d)
             for k, bound in at_bound.items():  # without the rounding of the step
-                y[k] = bound
+                x[k] = bound
         return solution
 
-    def descend(self, y: list[float], steps: int = _STEPS) -> tuple[Optional[list[float]], Optional[_Point]]:
-        """Reduce the merit from y: a certified solution or None, and the last point."""
-        p = self.at(self.clamp(y))
+    def descend(self, x: list[float], steps: int = _STEPS) -> tuple[Optional[list[float]], Optional[_Point]]:
+        """Reduce the merit from x: a certified solution or None, and the last point."""
+        p = self.at(x)
         if p is None:
             return None, None
         history = [p.merit]
@@ -360,7 +361,7 @@ class _Newton:
         for _ in range(steps):
             if not self.weight:
                 if p.merit < self.best[0]:
-                    self.best = (p.merit, self.full(p.y))
+                    self.best = (p.merit, self.full(p.x))
                 if p.merit < min(1e-2 * self.n, 1e-2 * polished):
                     polished = p.merit
                     if solution := self.polish(p):
@@ -388,34 +389,34 @@ class _Newton:
             if len(history) > 30 and min(history[-30:]) > 0.99 * min(history[:-30]):
                 break
         if not self.weight and p.merit < self.best[0]:
-            self.best = (p.merit, self.full(p.y))
+            self.best = (p.merit, self.full(p.x))
         return None, p
 
-    def proximal(self, y: list[float]) -> Optional[list[float]]:
-        """Follow the solutions of better behaved problems, F + weight * (y - center), as the weight vanishes."""
+    def proximal(self, x: list[float]) -> Optional[list[float]]:
+        """Follow the solutions of better behaved problems, F + weight * (x - center), as the weight vanishes."""
         for power in range(1, 9):
-            self.weight, self.center = 10.0 ** (1 - power), self.clamp(y)
+            self.weight, self.center = 10.0 ** (1 - power), x
             try:
                 p = self.descend(self.center, 50)[1]
             finally:
                 self.weight = 0.0
             if p is None or p.merit > 1e-8:
                 return None
-            y = p.y
-        return self.descend(y)[0]
+            x = p.x
+        return self.descend(x)[0]
 
     def starts(self) -> list[tuple[list[float], bool]]:
         """Starting points and how to scale there: the levels of the model first, then points around them."""
         rng = random.Random(0)
-        out = [(self.x, False), (self.x, True)]
+        start = [self.start[col] for col in self.cols]
+        out = [(start, False), (start, True)]
         for size in (0.1, 1.0, 1.0, 10.0):
-            x = list(self.x)
-            for col in self.cols:
-                v = self.problem.variables[col]
-                step = size * max(1.0, abs(x[col])) * rng.uniform(-1.0, 1.0)
-                if v.lower > -math.inf or v.upper < math.inf:  # move off the bound
-                    step = abs(step) if v.lower > -math.inf else -abs(step)
-                x[col] = min(max(x[col] + step, v.lower), v.upper)
+            x = list(start)
+            for k, (lo, up) in enumerate(zip(self.low, self.up)):
+                step = size * max(1.0, abs(x[k])) * rng.uniform(-1.0, 1.0)
+                if lo > -math.inf or up < math.inf:  # move off the bound
+                    step = abs(step) if lo > -math.inf else -abs(step)
+                x[k] = min(max(x[k] + step, lo), up)
             out.append((x, size == 1.0))
         return out
 
@@ -425,10 +426,9 @@ class _Newton:
         for x, balance in self.starts():
             if not self.scale(x, balance):
                 continue
-            y = [x[col] / s for col, s in zip(self.cols, self.col_scale)]
-            solution, _ = self.descend(y)
+            solution, _ = self.descend(x)
             if solution is None:
-                solution = self.proximal(y)
+                solution = self.proximal(x)
             if solution is not None:
                 return solution
         return None

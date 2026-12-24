@@ -29,6 +29,7 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    constant_tolerance,
     match_pairs,
     row_violations,
     validate_problem,
@@ -177,6 +178,11 @@ class Match:
 
     variables: tuple[str, ...]
     flipped: bool = False
+
+    def text(self, equation: str) -> str:
+        """As written in a model list."""
+        names = f".{self.variables[0]}" if len(self.variables) == 1 else f":({'|'.join(self.variables)})"
+        return f"{'-' * self.flipped}{equation}{names}"
 
 
 @dataclass
@@ -1190,16 +1196,14 @@ class GAMSRuntime:
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-")
                 matches: Mapping[str, Match] = {}
-                if n in item.pairs:
+                if n in item.pairs:  # "-eq.var" never removes an equation: it matches the flipped one
                     match = self._model_match(name, item.pairs[n], remove, item.line)
-                    if remove and pairs.get(name) != Match(match.variables):
-                        if name in equations or ("all" in equations and name not in excluded):
-                            raise EvaluationError(
-                                f"'-{name}.{'|'.join(match.variables)}' in model {item.name!r}: {name} is already in the "
-                                f"model, but not matched with that variable. Use '-{name}' to remove it", item.line)
-                        remove = False
-                    if not remove:
-                        matches = {name: match}
+                    if remove and (name in equations or ("all" in equations and name not in excluded)):
+                        raise EvaluationError(
+                            f"Model {item.name!r}: '{match.text(name)}' adds the flipped equation, but {name!r} is already "
+                            f"in the model. '-{name}' removes it, and '-{name}, {match.text(name)}' flips it", item.line)
+                    remove = False
+                    matches = {name: match}
                 elif name in self.ctx.models and name not in self.ctx.eqs:
                     matches = self.ctx.models[name].pairs
                 if name == "all":  # brings back what was removed before it
@@ -1213,8 +1217,8 @@ class GAMSRuntime:
                 for en, match in matches.items():
                     if not remove and pairs.setdefault(en, match) != match:
                         raise EvaluationError(
-                            f"Model {item.name!r} matches equation {en!r} with {'|'.join(match.variables)!r} and "
-                            f"{'|'.join(pairs[en].variables)!r}. Use '-{en}' first to change the match", item.line)
+                            f"Model {item.name!r} has both {pairs[en].text(en)!r} and {match.text(en)!r}. "
+                            f"Use '-{en}' first to change the match", item.line)
             model = self.ctx.models.setdefault(item.name, ModelSymbol(name=item.name, equations=["all"]))
             model.description = model.description or item.description
             if not item.has_data:
@@ -1908,7 +1912,8 @@ class GAMSRuntime:
                     row.rhs = 0.0 if diff.const == 0.0 else -diff.const
                     if hold_fixed and not diff.coeffs and match is None:
                         gap = {EqSense.EQ: abs(row.rhs), EqSense.LE: -row.rhs, EqSense.GE: row.rhs}.get(sense, 0.0)
-                        if gap > 1e-6 * max(1.0, abs(float(rhs)) if isinstance(rhs, float) else 1.0):
+                        constants = (side if isinstance(side, float) else side.const for side in (lhs, rhs))
+                        if gap > constant_tolerance(max(map(abs, constants))):
                             raise EvaluationError(
                                 f"Equation {row.full_name} has only fixed variables and is infeasible by {gap:g}")
                         continue

@@ -129,11 +129,12 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 
 - A row is *redefined* if the solution satisfies the complementarity but not the equation as written; `m.numredef` counts these rows.
 - `supply.. 10 =l= price;` with a nonnegative `price` needs the flipped equation, `Model m / -supply.price /`.
+- `- eq` removes an equation, matched or not. `-eq.var` never does: it adds the flipped equation, and is an error if the list already contains `eq`. Write `/ m1 - eq, -eq.var /` to flip an equation of `m1`.
 - `e.x` matches `e(k)` with `x(k)`. Several equations may share a variable (`e.x, f.x`) if no column gets two rows. A matched row whose column does not exist is an error, also if the variable appears in no equation of the model.
 - Fixing a variable obviates its row. With `m.holdfixed = 1` both leave the model.
 - What is not matched must be `=e=` rows and as many free variables. Bounded variables must be matched or fixed.
 - After the solve, `x.m` is `F` of the row of `x`, and `e.m` the level of the variable of `e`. The model status is `1 Optimal`; without a solution it is `5 Locally Infeasible` (not a proof) or, after a limit, `6 Intermediate Infeasible`.
-- In a list that already contains the match `e.x`, as in `/ m1 - e.x /`, the term `- e.x` removes the equation. The GAMS documentation describes `-e.x` only as the flipped equation, so prefer `- e`.
+- A solution is certified on the unscaled model. Variables are within their bounds exactly. A row counts as zero below 1e-6, and only if a move of 1e-6 (or 1/1000 of the interval, if that is less) in a variable that can move makes up for it. Linear rows are evaluated exactly, so large constants excuse nothing but the last digit of the variables.
 - Not supported: `(e1,e2):(x1,x2)`; `mcprholdfx` prints no list.
 
 ---

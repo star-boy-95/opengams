@@ -79,8 +79,8 @@ class ModelStatementTests(unittest.TestCase):
             ("Model m / -e.x, f.y /;", "ef", {"e": "-x", "f": "y"}),  # GAMS: the flipped equation
             ("Model m / e:(x|y), (f | g):u /;", "efg", {"e": "x|y", "f": "u", "g": "u"}),
             ("Model m1 / e.x, f.y /, m / m1, g, h /;", "efgh", {"e": "x", "f": "y"}),
-            ("Model m1 / e.x, f.y /, m / m1 - f.y + g.u /;", "eg", {"e": "x", "g": "u"}),
-            ("Model m1 / e.x, f.y /, m / m1 - f.y + f.u /;", "ef", {"e": "x", "f": "u"}),
+            ("Model m1 / e.x, f.y /, m / m1 - f + g.u /;", "eg", {"e": "x", "g": "u"}),
+            ("Model m1 / e.x, f.y /, m / m1 - f + f.u /;", "ef", {"e": "x", "f": "u"}),
             ("Model m1 / e.x, f.y /, m / m1 -e +e /;", "fe", {"f": "y"}),  # removes the match
             ("Model m1 / e.x, f.y /, m2 / f.y /, m / m1 - m2 /;", "e", {"e": "x"}),
             ("Model m1 / e, f.y /, m / m1, e.x /;", "ef", {"e": "x", "f": "y"}),
@@ -88,15 +88,43 @@ class ModelStatementTests(unittest.TestCase):
         ):
             with self.subTest(text):
                 self.assertEqual(self.matches(text), (list(equations), pairs))
+        # "-eq" removes, matched or not, and "-eq.var" always adds the flipped equation, whatever separates them
+        for text, equations, pairs in (
+            ("m1 - e", "f", {"f": "y"}),
+            ("m1, -e", "f", {"f": "y"}),
+            ("m1 - g", "ef", {"e": "x", "f": "y"}),
+            ("m1 - e, -e.x", "fe", {"f": "y", "e": "-x"}),
+            ("m1 -e -e.x", "fe", {"f": "y", "e": "-x"}),
+            ("m1 - e + (-e.x)", "fe", {"f": "y", "e": "-x"}),
+            ("m1 - e + -e.x", "fe", {"f": "y", "e": "-x"}),
+            ("m1 - e, ( - e : x )", "fe", {"f": "y", "e": "-x"}),
+            ("m1 - e - e:(x|u)", "fe", {"f": "y", "e": "-x|u"}),
+            ("m1 - g.u", "efg", {"e": "x", "f": "y", "g": "-u"}),
+            ("(-e.x), f.y", "ef", {"e": "-x", "f": "y"}),
+            ("-(e|f):x", "ef", {"e": "-x", "f": "-x"}),
+            ("m2 - e + e.x", "fe", {"f": "y", "e": "x"}),
+            ("m2, m2", "ef", {"e": "-x", "f": "y"}),
+        ):
+            with self.subTest(text):
+                self.assertEqual(self.matches(f"Model m1 / e.x, f.y /, m2 / -e.x, f.y /, m / {text} /;"),
+                                 (list(equations), pairs))
+        equations, pairs = self.matches("Model m / all - e - e.x, f.y /;")
+        self.assertEqual((equations, pairs), (["all", "e", "f"], {"e": "-x", "f": "y"}))
         equations, pairs = self.matches("Model m / all, e.x, f.y /;")
         self.assertEqual((equations, pairs), (["all", "e", "f"], {"e": "x", "f": "y"}))
 
     def test_errors(self):
         for text, message in (
-            ("Model m / e.x, e.y /;", "matches equation 'e' with 'y' and 'x'"),
-            ("Model m1 / e.x /, m2 / e.y /, m / m1, m2 /;", "matches equation 'e' with 'y' and 'x'"),
-            ("Model m1 / e.x /, m / m1 - e.y /;", "already in the model, but not matched"),
-            ("Model m / all - e.x /;", "already in the model, but not matched"),
+            ("Model m / e.x, e.y /;", "has both 'e.x' and 'e.y'"),
+            ("Model m1 / e.x /, m2 / e.y /, m / m1, m2 /;", "has both 'e.x' and 'e.y'"),
+            ("Model m1 / e.x /, m2 / -e.x /, m / m1, m2 /;", "has both 'e.x' and '-e.x'"),
+            ("Model m / -e.x, e.x /;", "has both '-e.x' and 'e.x'"),
+            ("Model m / e.x, -e.x /;", "'-e.x' adds the flipped equation, but 'e' is already in the model"),
+            ("Model m / e, -e.x /;", "'e' is already in the model"),
+            ("Model m / -e.x, -e.x /;", "'e' is already in the model"),
+            ("Model m1 / e.x /, m / m1 - e.x /;", "'-e' removes it, and '-e, -e.x' flips it"),
+            ("Model m1 / e.x /, m / m1 - e.y /;", "'e' is already in the model"),
+            ("Model m / all - e.x /;", "'e' is already in the model"),
             ("Model m / e.zz /;", "'zz', which is not a variable"),
             ("Model m / zz.x /;", "not a declared equation"),
             ("Model m1 / e.x /, m / m1.x /;", "not a declared equation"),
@@ -104,7 +132,7 @@ class ModelStatementTests(unittest.TestCase):
         ):
             with self.subTest(text), self.assertRaisesRegex(EvaluationError, re.escape(message)):
                 run(LISTS + "e.m = 0; x.m = 0;" + text)
-        for text in ("all.x", "e:(x,y)", "(e|f)", "(e,f):(x,y)", "e.", "- f"):
+        for text in ("all.x", "e:(x,y)", "(e|f)", "(e,f):(x,y)", "e.", "- f", "e.x - -f.y", "e.x + -f", "(-e.x", "(-e)", "-(-e.x)"):
             with self.subTest(text), self.assertRaises(ParseError):
                 run(LISTS + f"Model m / {text} /;")
 
@@ -402,6 +430,17 @@ class SolutionTests(unittest.TestCase):
             with self.subTest(body):
                 self.check(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;", x=x)
 
+    def test_intervals_narrower_than_the_tolerance_of_a_residual(self):
+        for body, width, start, x in (
+            ("x =n= 1e-8", 1e-8, 0, 1e-8), ("x =n= 4e-9", 1e-8, 0, 4e-9), ("x =n= 4e-9", 1e-8, 1e-8, 4e-9),
+            ("x =n= -1e-9", 1e-8, 1e-8, 0), ("1e3*x =n= 4e-6", 1e-8, 0, 4e-9), ("x + 1 =n= 1 + 5e-5", 1e-4, 0, 5e-5),
+            ("sqr(x + 1) =n= sqr(1 + 5e-7)", 1e-6, 0, 5e-7),
+        ):
+            for hold in (0, 1):
+                for ctx in self.solve(f"Variable x; Equation e; e.. {body}; x.lo = 0; x.up = {width}; x.l = {start};"
+                                      f"Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;"):
+                    self.assertAlmostEqual(ctx.vars["x"].level[()], x, delta=2e-3 * width, msg=body)
+
     def test_large_coefficients_of_other_variables_do_not_hide_an_error(self):
         # c cannot move and y stays at 0, so x alone has to make up for the residual of 5e-9
         self.check("Positive Variables x, y; Equations e, f; e.. 1e-9*x + y =g= 5e-9; f.. y + 1 =g= 0;"
@@ -510,6 +549,95 @@ class RefusalTests(unittest.TestCase):
                 with self.subTest(body=body, point=point):
                     self.assertEqual(registry.solve(problem, "liar").is_optimal, point == good)
         self.assertIsNone(complementarity_failures(problem, [1.0, 2.0]))
+
+
+class OffsetTests(unittest.TestCase):
+    """Large constants excuse no error that a variable could repair, or that none can."""
+
+    def solve(self, source):
+        for solver, hold in itertools.product((*SOLVERS, None), (0, 1)):
+            with self.subTest(source=source, solver=solver, holdfixed=hold):
+                ctx = run(source + f"Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;", solver)
+                yield solver, ctx.vars["x"].level[()], outcome(ctx)
+
+    def test_an_offset_in_a_fixed_variable(self):
+        for body, y in (("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"),
+                        ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"), ("sqr(y) - x =n= 1e14 + 0.75", "1e7")):
+            for _, _, result in self.solve(f"Positive Variable x; Variable y; y.fx = {y}; Equation e; e.. {body};"):
+                self.assertFalse(result.is_optimal or result.has_feasible_solution, result.message)  # x cannot be negative
+        for _, x, result in self.solve("Positive Variable x; Variable y; y.fx = 1e14; Equation e; e.. x - y =n= 0.75 - 1e14;"):
+            self.assertEqual((result.model_status, x), (ModelStatus.OPTIMAL, 0.75))
+
+    def test_an_offset_in_the_bounds(self):
+        for body, solution in (("x =n= 1e14 + 0.75", 1e14 + 0.75), ("1e9*x =n= 1e9*1e14 + 5e8", 1e14 + 0.5),
+                               ("x =n= 1e14 + 0.02", 1e14 + 0.02)):
+            source = f"Variable x; x.lo = 1e14; x.up = 1e14 + 1; Equation e; e.. {body};"
+            for solver, x, result in self.solve(source):
+                if solver != "ipopt":  # which may give up at the last digits, but not call the bound a solution
+                    self.assertTrue(result.is_optimal, result.message)
+                if result.is_optimal:
+                    self.assertLessEqual(abs(x - solution), math.ulp(1e14))
+
+    def test_certificate(self):
+        def failures(body, bounds, *points):
+            problem = generate(f"Variables x, y; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;")
+            for point in points:
+                x = [{"x": point, "y": 1e14}[v.symbol] for v in problem.variables]
+                yield point, complementarity_failures(problem, x)
+
+        for body, bounds, solutions, wrong in (
+            # outside the bounds, however little, and although |F| or the distance is small
+            ("1e10*x =n= -20", "x.lo = 0;", (0,), (-1e-9, -2e-9)),
+            ("x =n= 1", "x.up = 0;", (0,), (1e-12,)),
+            ("x =n= 1e-8", "x.lo = 0; x.up = 1e-8;", (1e-8,), (0, 5e-9, 0.99e-8, 1.01e-8)),
+            ("x =n= -1e-7", "x.lo = 0; x.up = 1e-8;", (0,), (1e-8, 5e-9)),
+            ("x =n= 5e-5", "x.lo = 0; x.up = 1e-4;", (5e-5,), (5e-5 + 5e-7, 0, 1e-4)),
+            ("x =n= 1e14 + 0.75", "x.lo = 1e14; x.up = 1e14 + 1;", (1e14 + 0.75,), (1e14, 1e14 + 0.5, 1e14 + 1)),
+            ("1e9*x =n= 1e9*1e14 + 5e8", "x.lo = 1e14; x.up = 1e14 + 1;", (1e14 + 0.5,), (1e14, 1e14 + 0.25, 1e14 + 1)),
+            ("8e9*x =n= 8e9*1001 - 3e-4", "x.lo = 1; x.up = 1001;", (1001,), (1, 1001 - 1e-6)),  # the root is no number
+            ("-8e9*x =n= -8e9*1e9 - 100", "x.lo = 1e9; x.up = 2e9;", (1e9,), (1e9 + 1,)),
+            ("x - y =n= 3 - 1e14", "x.lo = 0; y.fx = 1e14;", (3,), (0, 2.99, 3.01)),
+            ("1e-16*sqr(x) =n= 4e-16", "x.lo = -5; x.up = 5;", (2, -2), (0, 1, 3)),
+        ):
+            for point, found in itertools.chain(failures(body, bounds, *solutions), failures(body, bounds, *wrong)):
+                with self.subTest(body=body, point=point):
+                    self.assertEqual(found == [], point in solutions, found)
+
+
+class ConstantRowTests(unittest.TestCase):
+    """An equation that contains only fixed variables is tested before it leaves the model, or by the solver."""
+
+    GOALS = {"MCP": "", "CNS": "", "LP": "minimizing z", "NLP": "minimizing z", "MIP": "minimizing z"}
+
+    def source(self, kind, body, hold, x="1e14"):
+        return (f"Variables x, z; Equations e, g; x.fx = {x}; e.. {body}; g.. z =e= 1; Model m / e, g /;"
+                f"m.holdfixed = {hold}; Solve m using {kind} {self.GOALS[kind]};")
+
+    def test_violated_rows(self):
+        for kind, (body, x) in itertools.product(self.GOALS, (
+            ("x =e= 1e14 + 123", "1e14"), ("x =e= 1e14 + 0.1", "1e14"), ("x =l= 1e14 - 1", "1e14"), ("x =g= 1e14 + 1", "1e14"),
+            ("0 =e= x - 1e9 - 1e-4", "1e9"), ("sqr(x) =e= 1e14 + 1", "1e7"), ("x =e= 1.00001", "1"),
+        )):
+            if kind == "LP" and "sqr" in body:
+                continue
+            with self.subTest(kind=kind, body=body), self.assertRaisesRegex(EvaluationError, "only fixed variables and is infeasible"):
+                run(self.source(kind, body, 1, x))
+
+    def test_without_holdfixed(self):
+        for kind, body, x in (("LP", "x =e= 1e14 + 123", "1e14"), ("NLP", "x =e= 1e14 + 123", "1e14"), ("MIP", "x =e= 1e14 + 123", "1e14"),
+                              ("LP", "x =l= 1e14 - 1", "1e14"), ("NLP", "sqr(x) =e= 1e14 + 1", "1e7")):
+            with self.subTest(kind=kind, body=body):
+                result = outcome(run(self.source(kind, body, 0, x)))
+                self.assertFalse(result.is_optimal or result.has_feasible_solution, (kind, body, result.message))
+        for kind in ("MCP", "CNS"):
+            with self.assertRaisesRegex(ModelError, "not square"):
+                run(self.source(kind, "x =e= 1e14 + 123", 0))
+
+    def test_rows_that_hold_up_to_rounding(self):
+        for body, x in (("x =e= 1e14", "1e14"), ("3*x =e= 1e14", "1e14/3"), ("x =e= 0.3", "0.1*3"), ("x*x =e= 2", "sqrt(2)")):
+            for hold in (0, 1):
+                self.assertTrue(outcome(run(self.source("NLP", body, hold, x))).is_optimal, body)
+            self.assertTrue(outcome(run(self.source("MCP", body, 1, x))).is_optimal, body)
 
 
 class RoutingTests(unittest.TestCase):

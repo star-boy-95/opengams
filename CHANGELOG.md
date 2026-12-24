@@ -9,13 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **`MCP` models (mixed complementarity problems)**: `Solve m using MCP;` with matches in the model list: `eq.var`, `-eq.var` (the flipped equation), `eq:(var1|var2)` and `(eq1|eq2):var`. Models built from models keep their matches; `- eq + eq.var` changes one, and `- eq.var` removes an equation that the list matches with that variable. Rows, columns, bounds and senses follow the GAMS rules: `F = lhs - rhs` for every sense, the bounds of the variable decide which sign `F` may have, and an `=l=` row matched with a variable that has only a lower bound (or `=g=` and only an upper one) is an error. So are two rows for one column, a matched row without column, unmatched inequalities or bounded variables, and systems that are not square. `m.numredef` counts redefined rows.
-- **Built-in solver `mcp`** (`opengams/solvers/mcp.py`): a semismooth Newton method in pure Python with sparse elimination, for small and medium MCPs. With `cyipopt`, IPOPT solves MCPs with more than 500 rows and those the built-in solver cannot. A solution is reported as optimal only if the original, unscaled equations and bounds confirm it, with tolerances that neither tiny nor huge coefficients can loosen.
+- **`MCP` models (mixed complementarity problems)**: `Solve m using MCP;` with matches in the model list: `eq.var`, `-eq.var` (the flipped equation), `eq:(var1|var2)` and `(eq1|eq2):var`. Models built from models keep their matches; `- eq` removes an equation with its match, and `- eq + eq.var` changes the match. `-eq.var` always means the flipped equation, and is an error if the list already contains `eq`. Rows, columns, bounds and senses follow the GAMS rules: `F = lhs - rhs` for every sense, the bounds of the variable decide which sign `F` may have, and an `=l=` row matched with a variable that has only a lower bound (or `=g=` and only an upper one) is an error. So are two rows for one column, a matched row without column, unmatched inequalities or bounded variables, and systems that are not square. `m.numredef` counts redefined rows.
+- **Built-in solver `mcp`** (`opengams/solvers/mcp.py`): a semismooth Newton method in pure Python with sparse elimination, for small and medium MCPs. With `cyipopt`, IPOPT solves MCPs with more than 500 rows and those the built-in solver cannot. A solution is reported as optimal only if the original, unscaled equations and bounds confirm it. Tiny or huge coefficients, large constants and narrow intervals do not loosen the tolerances: linear equations are evaluated without rounding.
 - `option mcp = path`, `miles` or `nlpec` uses these solvers instead, with a logged warning.
 - MCP models in the Python API: `Model(c, "m", problem="MCP", matches={eq: x})`.
 
 ### Fixed
 
+- An equation that contains only fixed variables may be off by 1e-6 and rounding, whatever the size of its terms. The tolerance was relative: with `x.fx = 1e14`, `x =e= 1e14 + 123` was dropped by `holdfixed`, or solved without it, and the model reported as optimal. This applies to all model types.
 - The character `|` in a model list no longer stops the lexer. MANAGE-WB uses it for endogenous technical change (`e_einn:(einn | frontBGP)`).
 - Exporting a linear `CNS` model to `.lp` or `.mps` is an error. The last variable was written as its objective.
 

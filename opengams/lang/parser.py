@@ -1904,7 +1904,8 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[int, tu
     Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), exclusions (`all - c2`,
     `all -c2 -c3`) and the MCP matches `eq.var`, `eq:(var1|var2)` and `(eq1|eq2):var`, returned as
     {position in the list: variables}. The names keep their order, since a name may be removed and
-    added again; "-" marks those to remove (or, with a match, perhaps to flip).
+    added again. "-" marks those to remove, or with a match the equation to flip: `-eq.var`, which may
+    also follow "+" or stand in parentheses.
     """
     eqs: list[str] = []
     pairs: dict[int, tuple[str, ...]] = {}
@@ -1915,6 +1916,12 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[int, tu
             pos += 1
         if pos >= n:
             break
+
+        if flipped := _FLIPPED.match(raw, pos):
+            pairs[len(eqs)] = _alternatives(flipped[3] or flipped[4], line)
+            eqs.append(f"-{flipped[2].lower()}")
+            pos = flipped.end()
+            continue
 
         sign = "+"
         if raw[pos] in ("+", "-"):
@@ -1969,6 +1976,8 @@ def _alternatives(text: str, line: int) -> tuple[str, ...]:
     return names
 
 
+_FLIPPED = re.compile(  # -eq.var, + -eq.var or (-eq.var)
+    r"(?:\+\s*)?(\()?\s*-\s*([A-Za-z_]\w*)\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))(?(1)\s*\))")
 _PAIR = re.compile(r"\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))")
 _EQUATION_LIST = re.compile(r"\(([^()]*)\)\s*:\s*([A-Za-z_]\w*)")
 _TABLE_TOKEN_RE = re.compile(r"(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
