@@ -92,7 +92,7 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
         ctx.vars[name] = VarSymbol(name, domain, VarType(symbol.subtype), symbol.text)
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
-    declared = ctx.params.get(name) or ctx.vars.get(name)
+    declared = ctx.params.get(name) or ctx.vars.get(name) or ctx.eqs.get(name)
     if declared is not None and domain:
         declared.domain_inferred = True
 

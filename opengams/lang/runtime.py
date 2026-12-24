@@ -35,7 +35,7 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
-    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
+    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, KeyPlan, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
 )
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
@@ -825,15 +825,28 @@ class GAMSRuntime:
                     return matches[0]
         return parts
 
-    def _supply_domain(self, symbol: Union[ParamSymbol, VarSymbol], domain: list[str], line: int) -> None:
-        """A declared domain replaces one inferred from use or data; the dimension and the records must fit."""
+    def _supply_domain(self, symbol: Union[ParamSymbol, VarSymbol, EqSymbol], domain: list[str], line: int) -> None:
+        """A declared domain replaces one inferred from use or data; the dimension and the records must fit.
+
+        For an equation the definition must fit too, and a declared domain cannot change to other sets.
+        """
         if not domain:
             return
-        if symbol.domain and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
+        definition = symbol.definition if isinstance(symbol, EqSymbol) else None
+        if (symbol.domain or definition) and self.ctx.dimension(domain) != self.ctx.dimension(symbol.domain):
             raise EvaluationError(f"Redeclaration of {symbol.name!r} changes its dimension", line)
         if symbol.domain and not symbol.domain_inferred:
+            if isinstance(symbol, EqSymbol) and [*map(self.ctx.resolve_set_name, domain)] != [
+                *map(self.ctx.resolve_set_name, symbol.domain)
+            ]:
+                raise EvaluationError(
+                    f"Redeclaration of {symbol.name!r} changes its domain from ({','.join(symbol.domain)}) "
+                    f"to ({','.join(domain)})", line)
             return
-        if isinstance(symbol, VarSymbol):
+        if definition:
+            plan = self._check_equation_head(definition, domain, line)
+            self.ev.check(symbol.name, domain, plan, line)  # labels in the head
+        if not isinstance(symbol, ParamSymbol):
             symbol.expand(lambda name: self.ev.find_set(name).elements)  # which knows the universe
             records: Iterable[Key] = {key for values in symbol.fields() for key in values}
         else:
@@ -1009,29 +1022,38 @@ class GAMSRuntime:
         for item in stmt.items:
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
-            self.ctx.eqs[item.name] = EqSymbol(
-                name=item.name,
-                domain=item.domain,
-                description=item.description,
-            )
+            existing = self.ctx.eqs.get(item.name)
+            if existing is not None:  # keeps its definition, attributes and type
+                self._supply_domain(existing, item.domain, item.line)
+                existing.description = existing.description or item.description
+            else:
+                self.ctx.eqs[item.name] = EqSymbol(
+                    name=item.name,
+                    domain=item.domain,
+                    description=item.description,
+                )
             self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
-        eq = self.ctx.eqs.get(stmt.name)
-        if eq is None:
-            # Auto-declare if omitted (convenient extension)
-            eq = EqSymbol(name=stmt.name, domain=[])
-            self.ctx.eqs[stmt.name] = eq
+        # Auto-declare if omitted (convenient extension)
+        eq = self.ctx.eqs.get(stmt.name) or EqSymbol(name=stmt.name, domain=[])
+        if eq.definition is not None and self._mode("multi", stmt.line) != "r":
+            raise EvaluationError(f"Equation {stmt.name!r} is already defined (use $onMultiR to replace it)", stmt.line)
         if stmt.indices and not eq.domain:  # the definition supplies the domain
-            eq.domain = [
+            domain = [
                 arg.expr.name if isinstance(arg.expr, ast.SymbolRef) and not arg.expr.indices else "*"
                 for arg in stmt.indices
             ]
             if any(isinstance(arg.expr, ast.SymbolRef) and arg.expr.indices for arg in stmt.indices):
                 scope = self._equation_scope(stmt)
-                eq.domain = ["*"] * len(self.ev.key(stmt.indices, scope, filters=True).parts)
-            self._validate_domain_sets(eq.domain, stmt.line)
-        self._check_equation_head(eq, stmt)
+                domain = ["*"] * len(self.ev.key(stmt.indices, scope, filters=True).parts)
+            self._validate_domain_sets(domain, stmt.line)
+            self._check_equation_head(stmt, domain, stmt.line)
+            self._supply_domain(eq, domain, stmt.line)
+            eq.domain_inferred = True
+        else:
+            self._check_equation_head(stmt, eq.domain, stmt.line)
+        self.ctx.eqs[stmt.name] = eq
         eq.definition = stmt
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
@@ -1052,18 +1074,20 @@ class GAMSRuntime:
         self.ev._control(stmt.indices, scope, stmt.line, strict=False)
         return scope
 
-    def _check_equation_head(self, eq: EqSymbol, stmt: ast.EqDef) -> None:
+    def _check_equation_head(self, stmt: ast.EqDef, domain: list[str], line: int) -> KeyPlan:
         """Validate number and domains of the indices in an equation definition."""
-        parts = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True).parts
-        expected = self._domain_expanded_dim(eq.domain, stmt.line)
+        plan = self.ev.key(stmt.indices, self._equation_scope(stmt), filters=True)
+        parts = plan.parts
+        expected = self._domain_expanded_dim(domain, line)
         if len(parts) != expected:
             raise EvaluationError(
-                f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", stmt.line)
-        for pos, (part, declared) in enumerate(zip(parts, self._expand_domain_atomic(eq.domain, stmt.line))):
+                f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", line)
+        for pos, (part, declared) in enumerate(zip(parts, self._expand_domain_atomic(domain, line))):
             if part.index and part.set is not None and not self._is_set_compatible_with_domain(part.set.name, declared):
                 raise EvaluationError(
                     f"Domain mismatch in equation {stmt.name!r} at position {pos + 1}: index set "
-                    f"{part.index!r} is not compatible with declared domain {declared!r}", stmt.line)
+                    f"{part.index!r} is not compatible with declared domain {declared!r}", line)
+        return plan
 
     def _exec_model_decl(self, stmt: ast.ModelDecl) -> None:
         items = stmt.items if stmt.items else [

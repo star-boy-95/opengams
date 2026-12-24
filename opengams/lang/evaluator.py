@@ -393,8 +393,8 @@ class Evaluator:
             if symbol.has_initial_data or symbol.always_scalar or symbol.values:
                 return
             symbol.is_scalar = False
-        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.level:
-            return
+        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.level or getattr(symbol, "definition", None):
+            return  # an equation defined without index is a scalar
         symbol.domain = ["*"] * dim
         symbol.domain_inferred = True
         self.epoch += 1
