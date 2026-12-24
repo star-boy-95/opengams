@@ -41,7 +41,7 @@ Common types:
 ## Versioning & Releases
 
 OpenGAMS follows [Semantic Versioning 2.0.0](https://semver.org/):
-- Update `version` in `pyproject.toml` and `opengams/__init__.py`.
+- Update `__version__` in `opengams/_version.py`; `pyproject.toml` reads it from there.
 - Document user-facing changes under `[Unreleased]` in `CHANGELOG.md` and promote them to a dated section on release.
 - Tag releases as annotated tags `vX.Y.Z` on `main` and publish GitHub Release notes.
 
