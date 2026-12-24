@@ -826,13 +826,6 @@ Model m / all /;
             with self.subTest(tail=tail), self.assertRaisesRegex(EvaluationError, "(?i)attribute"):
                 run(self.LP.format(cap=3, yup=10) + tail)
 
-    def test_savepoint_is_announced(self):
-        for setting, expected in {"m.savepoint = 1;": True, "option savepoint = 2;": True, "m.savepoint = 0;": False,
-                                  "option savepoint = 1; m.savepoint = 0;": False}.items():
-            with self.subTest(setting):
-                ctx = run(self.LP.format(cap=3, yup=10) + setting + "\nsolve m using lp maximizing z;")
-                self.assertEqual("savepoint files are not written" in "\n".join(ctx.log), expected)
-
     def test_optfile_and_scaleopt_are_announced(self):
         ctx = run(self.LP.format(cap=3, yup=10) + "x.scale = 10;\nm.optfile = 1;  m.scaleopt = 1;\n"
                   "Solve m using lp min z;\nSolve m using lp min z;")

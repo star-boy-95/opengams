@@ -556,5 +556,6 @@ class BranchAndBoundMIPSolver(SolverBackend):
             nodes=nodes_explored,
             solve_time=elapsed,
             mip_gap=mip_gap,
+            best_bound=sense_sign * true_bound,
             message=msg,
         )

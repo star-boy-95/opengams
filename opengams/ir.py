@@ -210,7 +210,7 @@ class OptimizationProblem:
 
     @property
     def num_nonzeros(self) -> int:
-        return sum(len(eq.linear_coeffs) for eq in self.equations)
+        return sum(len(eq.linear_coeffs if eq.nl_node is None else eq.nl_node.referenced_vars()) for eq in self.equations)
 
     @property
     def is_linear(self) -> bool:
@@ -247,6 +247,7 @@ class SolveResult:
     nodes: int = 0
     solve_time: float = 0.0
     mip_gap: Optional[float] = None
+    best_bound: Optional[float] = None  # on the objective value, from a search over discrete variables
     message: str = ""
 
     @property

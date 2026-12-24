@@ -414,7 +414,7 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
-        if merge != MergeType.MERGE:  # a second gams.set replaces the first
+        if (self._session.default_merge if merge == MergeType.DEFAULT else merge) != MergeType.MERGE:
             self._session._written.pop(info.name.lower(), None)
         self._session.write(
             info.name, replace(info, records=records),

@@ -12,8 +12,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx import ogdx as ogdx_mod
-from opengams.gdx.ogdx import save_ogdx
+from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
 from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
@@ -93,77 +92,6 @@ def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) 
         )
 
 
-def _clean_ogdx_num(val: float) -> Any:
-    if math.isnan(val):
-        return None
-    if math.isinf(val):
-        return "+INF" if val > 0 else "-INF"
-    return val
-
-
-def _context_to_ogdx(ctx: ExecutionContext) -> dict[str, Any]:
-    if hasattr(ogdx_mod, "context_to_ogdx_dict"):
-        return ogdx_mod.context_to_ogdx_dict(ctx)
-
-    payload: dict[str, Any] = {
-        "format": "ogdx",
-        "version": "1.0",
-        "title": ctx.title,
-        "sets": {},
-        "parameters": {},
-        "variables": {},
-        "equations": {},
-    }
-    for name, sym in ctx.sets.items():
-        payload["sets"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "elements": [list(e) for e in sym.elements],
-        }
-    for name, sym in ctx.params.items():
-        payload["parameters"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "is_scalar": sym.is_scalar,
-            "values": [
-                {"key": list(k), "value": _clean_ogdx_num(v)}
-                for k, v in sym.values.items()
-            ],
-        }
-    for name, sym in ctx.vars.items():
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
-        payload["variables"][name] = {
-            "domain": sym.domain,
-            "type": sym.var_type.value,
-            "description": sym.description,
-            "records": [
-                {
-                    "key": list(k),
-                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
-                    "lower": _clean_ogdx_num(sym.effective_bounds(k)[0]),
-                    "upper": _clean_ogdx_num(sym.effective_bounds(k)[1]),
-                }
-                for k in keys
-            ],
-        }
-    for name, sym in ctx.eqs.items():
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
-        payload["equations"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "records": [
-                {
-                    "key": list(k),
-                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
-                }
-                for k in keys
-            ],
-        }
-    return payload
-
-
 def _cmd_run(args: argparse.Namespace) -> int:
     path = Path(args.file)
     if not path.exists():
@@ -240,7 +168,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     _validate_param_overrides(overrides, ctx)
 
     if fmt == "json":
-        out_text = json.dumps(_context_to_ogdx(ctx), indent=2)
+        out_text = json.dumps(context_to_ogdx_dict(ctx), indent=2)
     else:
         if not ctx.solves:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)

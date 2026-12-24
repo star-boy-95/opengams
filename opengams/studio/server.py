@@ -17,10 +17,10 @@ from typing import Any, Iterable, Optional
 from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx import ogdx as ogdx_mod
+from opengams.gdx.ogdx import context_to_ogdx_dict
 from opengams.lang import ast_nodes as ast
 from opengams.lang.parser import parse_gams
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
+from opengams.lang.runtime import GAMSRuntime
 from opengams.models import get_library_model_source, list_library_models
 from opengams.reporting.listing import context_to_dict
 from opengams.solvers.external import export_cplex_lp, export_mps
@@ -155,78 +155,6 @@ def _needs_full_execution_for_export(
     return _program_needs_full_execution(program)
 
 
-def _clean_ogdx_num(val: float) -> Any:
-    if math.isnan(val):
-        return None
-    if math.isinf(val):
-        return "+INF" if val > 0 else "-INF"
-    return val
-
-
-def _context_to_ogdx(ctx: ExecutionContext) -> dict[str, Any]:
-    """Serialize ExecutionContext to an OGDX-compatible dict."""
-    if hasattr(ogdx_mod, "context_to_ogdx_dict"):
-        return ogdx_mod.context_to_ogdx_dict(ctx)
-
-    payload: dict[str, Any] = {
-        "format": "ogdx",
-        "version": "1.0",
-        "title": ctx.title,
-        "sets": {},
-        "parameters": {},
-        "variables": {},
-        "equations": {},
-    }
-    for name, sym in ctx.sets.items():
-        payload["sets"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "elements": [list(e) for e in sym.elements],
-        }
-    for name, sym in ctx.params.items():
-        payload["parameters"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "is_scalar": sym.is_scalar,
-            "values": [
-                {"key": list(k), "value": _clean_ogdx_num(v)}
-                for k, v in sym.values.items()
-            ],
-        }
-    for name, sym in ctx.vars.items():
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
-        payload["variables"][name] = {
-            "domain": sym.domain,
-            "type": sym.var_type.value,
-            "description": sym.description,
-            "records": [
-                {
-                    "key": list(k),
-                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
-                    "lower": _clean_ogdx_num(sym.effective_bounds(k)[0]),
-                    "upper": _clean_ogdx_num(sym.effective_bounds(k)[1]),
-                }
-                for k in keys
-            ],
-        }
-    for name, sym in ctx.eqs.items():
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
-        payload["equations"][name] = {
-            "domain": sym.domain,
-            "description": sym.description,
-            "records": [
-                {
-                    "key": list(k),
-                    "level": _clean_ogdx_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_ogdx_num(sym.marginal.get(k, 0.0)),
-                }
-                for k in keys
-            ],
-        }
-    return payload
-
-
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
@@ -331,7 +259,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
                 allow_exec=False,
             )
             ctx = rt.run_source(source)
-            content = json.dumps(_context_to_ogdx(ctx), indent=2)
+            content = json.dumps(context_to_ogdx_dict(ctx), indent=2)
             ext = "ogdx.json"
         else:
             check_only = not _needs_full_execution_for_export(

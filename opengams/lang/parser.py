@@ -36,7 +36,7 @@ DECL_KEYWORDS = {
     "while",
     "for",
     "abort",
-    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute",
+    "execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle", "execute",
     "singleton", "acronym", "acronyms", "file", "files", "repeat", "break", "continue",
     "put", "puttl", "puttitle", "puthd", "putheader", "putclose", "putpage", "put_utility", "put_utilities",
 }
@@ -279,7 +279,7 @@ class GAMSParser:
             return self.parse_abort_stmt()
         if kw in ("function", "functions") and self.peek(2 if self.peek(1).kind == "NEWLINE" else 1).kind == "IDENT":
             return self.parse_function_decl()
-        if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint"):
+        if kw in ("execute_unload", "execute_load", "execute_loaddc", "execute_loadpoint", "execute_loadhandle"):
             return self.parse_gdx_stmt()
         if kw == "execute":
             return self.parse_execute_stmt()
@@ -1017,11 +1017,15 @@ class GAMSParser:
 
     def parse_repeat_stmt(self) -> ast.RepeatStmt:
         kw = self.advance()
-        self.expect("PUNCT", "(")
+        self.skip_newlines()
+        enclosed = self.match("PUNCT", "(")  # GAMS documents its grid facility with "repeat ... until card(h) = 0;"
         body = self._parse_body(kw, ("until",))
         self.expect("IDENT", "until")
         cond = self.parse_expr()
-        self._close_body()
+        if enclosed:
+            self._close_body()
+        else:
+            self.consume_optional_semicolon()
         return ast.RepeatStmt(line=kw.line, body=body, cond=cond)
 
     def parse_jump_stmt(self) -> ast.Statement:
@@ -1687,6 +1691,7 @@ BUILTIN_FUNCTIONS = {
     "slexp", "sqexp", "gyear", "gmonth", "gday", "ghour", "gminute", "gsecond",
     "bool_and", "bool_or", "bool_not", "bool_xor", "bool_imp", "bool_eqv",
     "jobstatus", "jobkill", "jobterminate", "sleep",
+    "handlecollect", "handledelete", "handlestatus", "handlesubmit", "readycollect",
     "rel_eq", "rel_ne", "rel_gt", "rel_ge", "rel_lt", "rel_le",
 }
 # Functions without arguments, written with or without "()"

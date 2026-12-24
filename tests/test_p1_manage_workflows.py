@@ -883,7 +883,7 @@ for name in ('p', 'r'):
 endEmbeddedCode sum1 last again
 """)
         self.assertEqual(self.values(ctx, "sum1"), {("a",): 1.0, ("b",): 2.0})
-        self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("b",): 2.0}))
+        self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("a",): 1.0, ("b",): 2.0}))
 
     def test_replaced_records_stay_replaced(self):
         head = "Set i / a, b, c /, one(i) / a /; Parameter p(i) / a 1 /, r(i) / b 2 /, q(i) / c 3 /, v(one);\n"

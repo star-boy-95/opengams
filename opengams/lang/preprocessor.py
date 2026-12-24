@@ -90,9 +90,12 @@ _CONSTANTS = {
         "normalcompletion iterationinterrupt resourceinterrupt terminatedbysolver evaluationinterrupt "
         "capabilityproblems licensingproblems userinterrupt setupfailure solverfailure internalsolverfailure "
         "solveprocessingskipped systemfailure"),
-    "solprint": _numbered("summary report quiet", 0),
+    "handlestatus": _numbered("unknown running ready failure", 0),
+    "solprint": _numbered("off on silent", 0) | _numbered("summary report quiet", 0),
+    "solveopt": _numbered("replace merge clear", 0),
+    # "threads" is an extension: GAMS only documents asyncThreads
     "solvelink": _numbered("chainscript callscript callmodule asyncgrid asyncsimulate loadlibrary "
-                           "asyncthreads threadssimulate", 0),
+                           "asyncthreads threadssimulate", 0) | {"threads": 6},
 }
 # Conditions of $if that $ifE understands, too
 _PREDICATES = frozenset(
@@ -1577,7 +1580,7 @@ class Preprocessor:
                 raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
-                                     default_merge="replace" if self.modes.get("multi") == "r" else None)
+                                     default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
             changed = session.run(action.body, self.env, args=args.strip())
             staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
 

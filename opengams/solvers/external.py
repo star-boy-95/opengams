@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -593,6 +594,13 @@ class HiGHSSolver(SolverBackend):
                 h.setOptionValue("mip_abs_gap", float(opts["optca"]))
             if "iterlim" in opts and opts["iterlim"] is not None:
                 h.setOptionValue("simplex_iteration_limit", int(opts["iterlim"]))
+            if opts.get("nodlim"):
+                h.setOptionValue("mip_max_nodes", int(opts["nodlim"]))
+            if threads := int(opts.get("threads") or 0):  # -n leaves n processors free
+                cpus = os.cpu_count() or 1
+                # HiGHS keeps the workers of the last solve in this thread, and refuses another number of them
+                getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
+                h.setOptionValue("threads", min(threads, cpus) if threads > 0 else max(1, cpus + threads))
 
             def _check_status(st: Any, op_name: str) -> None:
                 if k_error is not None and st == k_error:
@@ -700,6 +708,7 @@ def _interpret_highs_result(
     k_unbnd_inf = ms_enum.kUnboundedOrInfeasible
     k_time = getattr(ms_enum, "kTimeLimit", None)
     k_iter = getattr(ms_enum, "kIterationLimit", None)
+    k_nodes = getattr(ms_enum, "kSolutionLimit", None)  # also what a node limit ends with
 
     col_values = list(getattr(sol, "col_value", ()))
     col_duals = list(getattr(sol, "col_dual", ()))
@@ -738,6 +747,9 @@ def _interpret_highs_result(
             mstat = ModelStatus.INTEGER_SOLUTION if is_mip else ModelStatus.INTERMEDIATE_NONOPTIMAL
         else:
             mstat = ModelStatus.NO_SOLUTION
+    elif k_nodes is not None and status == k_nodes:
+        solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        mstat = ModelStatus.INTEGER_SOLUTION if has_primal else ModelStatus.NO_SOLUTION
     elif k_iter is not None and status == k_iter:
         solve_status = SolveStatus.ITERATION_INTERRUPT
         if has_primal:
@@ -776,6 +788,7 @@ def _interpret_highs_result(
         obj_val = primal[problem.objective_col]
     elif mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and hasattr(info, "objective_function_value"):
         obj_val = float(info.objective_function_value) + obj_shift
+    bound = float(getattr(info, "mip_dual_bound", math.nan)) + obj_shift if is_mip else math.nan
 
     return SolveResult(
         solver_name=solver_name,
@@ -790,6 +803,7 @@ def _interpret_highs_result(
         nodes=int(getattr(info, "mip_node_count", 0)),
         solve_time=elapsed,
         mip_gap=mip_gap,
+        best_bound=bound if math.isfinite(bound) else None,
         message=str(status),
     )
 
@@ -878,6 +892,9 @@ def _interpret_scipy_mip_result(
     if primal and obj_shift != 0.0:
         primal[problem.objective_col] += obj_shift
     eq_levels = [_eval_eq_level(eq, primal) for eq in problem.equations] if primal else []
+    dual_bound = getattr(res, "mip_dual_bound", None)
+    bound = math.nan if dual_bound is None else (  # SciPy minimizes
+        (1.0 if problem.sense == ObjSense.MIN else -1.0) * float(dual_bound) + obj_shift)
 
     return SolveResult(
         solver_name=solver_name,
@@ -886,8 +903,10 @@ def _interpret_scipy_mip_result(
         objective_value=primal[problem.objective_col] if primal else None,
         primal=primal,
         equation_levels=eq_levels,
+        nodes=int(getattr(res, "mip_node_count", None) or 0),
         solve_time=elapsed,
         mip_gap=mip_gap,
+        best_bound=bound if math.isfinite(bound) else None,
         message=str(getattr(res, "message", "")),
     )
 
@@ -1025,6 +1044,8 @@ class SciPySolver(SolverBackend):
                 mip_options["time_limit"] = float(opts["reslim"])
             if "optcr" in opts and opts["optcr"] is not None:
                 mip_options["mip_rel_gap"] = float(opts["optcr"])
+            if opts.get("nodlim"):
+                mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
             res = milp(

@@ -629,6 +629,7 @@ class _Search:
         result.objective_value, result.primal = best.x[self.goal], best.x
         result.equation_levels = [_equation_level(eq, best.x) for eq in self.problem.equations]
         result.mip_gap = relative if math.isfinite(relative) else None
+        result.best_bound = self.sign * floor if math.isfinite(floor) else None
         if best.result is not None:
             result.duals, result.reduced_costs = best.result.duals, best.result.reduced_costs
         return result

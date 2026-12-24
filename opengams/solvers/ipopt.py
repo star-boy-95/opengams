@@ -6,6 +6,7 @@ import ctypes
 import importlib.util
 import math
 import os
+import threading
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
@@ -57,6 +58,10 @@ _SMALL = 500
 
 
 _OPENMP = ("libgomp.so.1", "libomp.so", "libiomp5.so", "libomp.dylib")
+
+
+# MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: cyipopt keeps Python's own lock.
+_LOCK = threading.RLock()
 
 
 @contextmanager
@@ -381,9 +386,10 @@ class IPOPTSolver(SolverBackend):
         return all(importlib.util.find_spec(mod) is not None for mod in ("cyipopt", "numpy"))
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
-        if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
-            return self._solve(problem)
-        return without_large_offsets(problem, self._solve)
+        with _LOCK:
+            if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
+                return self._solve(problem)
+            return without_large_offsets(problem, self._solve)
 
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         import numpy as np
