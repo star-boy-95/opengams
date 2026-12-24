@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EQU_TYPES
+from opengams.gdx.model import EQU_TYPES, domain_dimension
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -74,11 +74,16 @@ def context_to_ogdx_dict(
         "equations": {},
     }
 
+    def flat(domain: list[str]) -> list[str]:
+        """One entry per position: the file may lack the multi-dimensional sets of the domain."""
+        dim = ctx.dimension(domain)
+        return domain if dim == len(domain) else ["*"] * dim
+
     for name, sym in ctx.sets.items():
         if want is not None and name not in want:
             continue
         payload["sets"][name] = {
-            "domain": sym.domain,
+            "domain": flat(sym.domain),
             "description": sym.description,
             "elements": [list(e) for e in sym.elements],
         }
@@ -100,7 +105,7 @@ def context_to_ogdx_dict(
             else:
                 entries.append({"key": list(k), "value": _clean_num(sym.values[k])})
         payload["parameters"][name] = {
-            "domain": sym.domain,
+            "domain": flat(sym.domain),
             "description": sym.description,
             "is_scalar": sym.is_scalar,
             "values": entries,
@@ -111,7 +116,7 @@ def context_to_ogdx_dict(
             continue
         keys = _var_record_keys(sym)
         payload["variables"][name] = {
-            "domain": sym.domain,
+            "domain": flat(sym.domain),
             "type": sym.var_type.value,
             "description": sym.description,
             "records": [
@@ -131,7 +136,7 @@ def context_to_ogdx_dict(
             continue
         keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
         payload["equations"][name] = {
-            "domain": sym.domain,
+            "domain": flat(sym.domain),
             "type": sym.type_letter,
             "description": sym.description,
             "records": [
@@ -158,34 +163,6 @@ def save_ogdx(
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return target
-
-
-def _validate_param_key_domain(
-    ctx: ExecutionContext,
-    param_name: str,
-    domain: list[str],
-    key: tuple[str, ...],
-) -> None:
-    """Validate parameter key against declared domain sets in ctx (skipping '*')."""
-    if not domain:
-        if key != ():
-            raise OpenGAMSError(
-                f"Scalar parameter {param_name!r} cannot load indexed key {key!r}"
-            )
-        return
-    if len(key) != len(domain):
-        raise OpenGAMSError(
-            f"Parameter {param_name!r} expects {len(domain)} index(es) for domain {domain}, got {key!r}"
-        )
-    for pos, dom_name in enumerate(domain):
-        if dom_name == "*":
-            continue
-        dset = ctx.resolve_set(dom_name)
-        if dset is not None and (key[pos],) not in dset.element_set:
-            raise OpenGAMSError(
-                f"Domain violation loading parameter {param_name!r}: "
-                f"element {key[pos]!r} is not in set {dom_name!r}"
-            )
 
 
 def load_ogdx(
@@ -258,6 +235,22 @@ def load_ogdx(
     staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
     # Build a temporary set lookup including staged sets for domain validation
     staged_set_elems = {low: set(elems) for low, _, _, elems in staged_sets}
+    staged_domains = {low: ctx.sets[low].domain if low in ctx.sets else dom for low, dom, _, _ in staged_sets}
+
+    def _size_and_domain(name: str) -> Optional[tuple[int, list[str]]]:
+        name = ctx.resolve_set_name(name)
+        if name in staged_set_elems:
+            return len(next(iter(staged_set_elems[name]), ())), staged_domains[name]
+        found = ctx.sets.get(name)
+        return (len(found.elements[0]) if found.elements else 0, found.domain) if found else None
+
+    sizes: dict[str, int] = {}
+
+    def _size(name: str) -> int:
+        if name not in sizes:
+            sizes[name] = domain_dimension([name], _size_and_domain)
+        return sizes[name]
+
     def _validate_staged_key(
         kind: str,
         sym_name: str,
@@ -271,27 +264,31 @@ def load_ogdx(
                     f"Scalar {kind} {sym_name!r} cannot load indexed key {key!r}"
                 )
             return
-        if len(key) != len(eff_domain):
+        dim = sum(map(_size, eff_domain))
+        if len(key) != dim:
             raise OpenGAMSError(
-                f"{kind.capitalize()} {sym_name!r} expects {len(eff_domain)} index(es) "
+                f"{kind.capitalize()} {sym_name!r} expects {dim} index(es) "
                 f"for domain {eff_domain}, got {key!r}"
             )
-        for pos, dom_name in enumerate(eff_domain):
+        end = 0
+        for dom_name in eff_domain:
+            start, end = end, end + _size(dom_name)
+            element = key[start:end]
             if dom_name == "*":
                 continue
             canon_dom = ctx.resolve_set_name(dom_name)
             if canon_dom in staged_set_elems:
-                if (key[pos],) not in staged_set_elems[canon_dom]:
+                if element not in staged_set_elems[canon_dom]:
                     raise OpenGAMSError(
                         f"Domain violation loading {kind} {sym_name!r}: "
-                        f"element {key[pos]!r} is not in set {dom_name!r}"
+                        f"element {'.'.join(element)!r} is not in set {dom_name!r}"
                     )
             elif check_ctx_domain:
                 dset = ctx.resolve_set(dom_name)
-                if dset is not None and (key[pos],) not in dset.element_set:
+                if dset is not None and element not in dset.element_set:
                     raise OpenGAMSError(
                         f"Domain violation loading {kind} {sym_name!r}: "
-                        f"element {key[pos]!r} is not in set {dom_name!r}"
+                        f"element {'.'.join(element)!r} is not in set {dom_name!r}"
                     )
 
     for low, pdata_raw in params_map.items():
@@ -397,8 +394,9 @@ def load_ogdx(
             sym.elements.clear()
             sym.element_set.clear()
             sym.element_descs.clear()
-            if not sym.domain and len(dom) > 1:
-                sym.domain = ["*"] * len(dom)
+            dim = domain_dimension(dom, _size_and_domain)
+            if not sym.domain and dim > 1:
+                sym.domain = ["*"] * dim
         for elem in elems:
             sym.add(elem)
         ctx.sets[low] = sym

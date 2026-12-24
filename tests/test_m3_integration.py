@@ -7,6 +7,7 @@ OPENGAMS_MANAGE_WB_DIR is set.
 from __future__ import annotations
 
 import importlib.util
+import json
 import math
 import os
 import shutil
@@ -385,6 +386,84 @@ class LoadConsistencyTests(DataCase):
                             self.assertEqual([gdx.load(s).subtype for s in "ef"], [letter] * 2, name)
                             if name != "again.gdx":  # OGDX keeps level and marginal of an equation only
                                 self.assertEqual(gdx.load("e").records, {("a",): (1.0, 2.0, 3.0, 4.0, 5.0)})
+
+    def test_replacing_load_updates_the_equation_type(self):
+        for letter in "gl":
+            write_gdx(self.path(f"{letter}.gdx"), [GdxSymbol("e", "equ", 1, "", ["*"], letter, {
+                (letter,): (1.0, 0.0, 0.0, 0.0, 1.0)})])
+        for second, expected in (("$loadr e", "l"), ("$loaddcr e", "l"), ("$onmultir\n$load e", "l"),
+                                 ("$loadm e", "g"), ("$onmulti\n$load e", "g")):
+            for definition, wanted in (("", expected), ("e(k).. x =n= 1;\n", "n")):
+                for before in (True, False)[:1 + bool(definition)]:
+                    with self.subTest(second=second, definition=definition, before=before):
+                        self.run_gams(
+                            f"Set k / g, l /; Variable x; Equation e(k);\n{definition if before else ''}$gdxin g.gdx\n$load e\n"
+                            f"$gdxin l.gdx\n{second}\n$gdxin\n{'' if before else definition}"
+                            "$gdxout c.gdx\n$unload e\n$gdxout\nexecute_unload 'r.gdx', e;")
+                        for name in ("c.gdx", "r.gdx"):
+                            with GdxFile(self.path(name)) as gdx:
+                                self.assertEqual(gdx.symbols["e"].subtype, wanted, name)
+        self.run_gams("Equation e(*);\nexecute_load 'g.gdx', e; execute_load 'l.gdx', e; execute_unload 'r.gdx', e;")
+        with GdxFile(self.path("r.gdx")) as gdx:
+            self.assertEqual(gdx.symbols["e"].subtype, "l")
+
+    NESTED = ("Set i / a, b /{f}; Set ij(i,i){f0}; Set sub(ij){f1}; Set deep(sub,i){f2};\n"
+              "Parameter p(sub), q(deep,*); Positive Variable x(deep); Equation e(sub);\n")
+
+    def test_nested_domains_round_trip(self):
+        empty = self.NESTED.format(f="", f0="", f1="", f2="")
+        full = self.NESTED.format(f="", f0=" / a.b /", f1=" / a.b /", f2=" / a.b.a /")
+        data = ("p('a','b') = 2; q('a','b','a','z') = 3; x.l('a','b','a') = 4; x.up('a','b','a') = 5;\n"
+                "Equation e; e(sub).. 0 =e= 0;\n")
+        dims = {"i": 1, "ij": 2, "sub": 2, "deep": 3, "p": 2, "q": 4, "x": 3, "e": 2}
+        names = ", ".join(dims)
+        for populated, source in ((False, empty), (True, full + data.partition("\n")[0])):
+            for fmt in self.FORMATS:
+                self.run_gams(f"{source}\nexecute_unload 'x.{fmt}'; execute_unload 'only.{fmt}', p, q, x, e;")
+                loads = [f"execute_load 'x.{fmt}';", f"execute_loaddc 'x.{fmt}', {names};",
+                         f"execute_loaddc 'x.{fmt}', e, x, q, p, deep, sub, ij, i;", f"execute_load 'only.{fmt}', p, q, x, e;",
+                         f"\n$gdxin x.{fmt}\n$loaddcr e x q p deep sub ij i\n$gdxin\n"]
+                programs = [source + "\n" + load for load in loads]
+                programs += [empty.replace(" / a, b /", "") + load for load in loads[:3] + loads[4:]]
+                programs += [f"execute_load 'x.{fmt}';", f"execute_load 'only.{fmt}';"]
+                for program in programs:
+                    with self.subTest(populated=populated, fmt=fmt, program=program):
+                        ctx = self.run_gams(program + "\nexecute_unload 'o.gdx';")
+                        with GdxFile(self.path("o.gdx")) as gdx:
+                            symbols = gdx.load_all()
+                        self.assertEqual({n: s.dim for n, s in symbols.items()}, {n: dims[n] for n in symbols})
+                        self.assertEqual(len(symbols), 4 if program.startswith("execute_load 'only") else 8)
+                        self.assertEqual(ctx.log, [])
+                        if populated:
+                            self.assertEqual(symbols["p"].records, {("a", "b"): 2.0})
+                            self.assertEqual(symbols["q"].records, {("a", "b", "a", "z"): 3.0})
+                            self.assertEqual(symbols["x"].records[("a", "b", "a")][:4], (4.0, 0.0, 0.0, 5.0))
+
+    def test_audited_nested_program(self):
+        for fmt in self.FORMATS:
+            with self.subTest(fmt=fmt):
+                ctx = self.run_gams("Set i / a /, ij(i,i), sub(ij);\nParameter p(sub);\n"
+                                    f"execute_unload 'x.{fmt}';\nexecute_load 'x.{fmt}', p;\n")
+                self.assertEqual(ctx.params["p"].values, {})
+
+    def test_nested_domain_of_a_set_sized_by_the_same_load(self):
+        self.run_gams("Set ij(*,*); Parameter p(*,*); execute_unload 'x.gdx', ij, p;")
+        self.run_gams("Set ij, sub(ij); Parameter p(sub); execute_load 'x.gdx', p, ij; execute_unload 'o.gdx';")
+        with GdxFile(self.path("o.gdx")) as gdx:
+            self.assertEqual([gdx.symbols[n].dim for n in ("ij", "sub", "p")], [2, 2, 2])
+
+    def test_long_chain_and_hostile_domains(self):
+        chain = "Set s0(*,*)" + "".join(f", s{n}(s{n - 1})" for n in range(1, 1500)) + "; Parameter p(s1499);"
+        for fmt in self.FORMATS:
+            self.run_gams(f"{chain}\nexecute_unload 'x.{fmt}'; execute_load 'x.{fmt}', p;\nexecute_load 'x.{fmt}';")
+        sets = {"a": ["b"], "b": ["a"]}
+        bomb = {"t0": ["*"], **{f"t{n}": [f"t{n - 1}"] * 2 for n in range(1, 60)}}
+        for domains, top in ((sets, "a"), (bomb, "t59")):
+            Path(self.path("h.ogdx.json")).write_text(json.dumps({
+                "sets": {name: {"domain": domain, "elements": []} for name, domain in domains.items()},
+                "parameters": {"p": {"domain": [top], "values": [{"key": ["x"], "value": 1}]}}}))
+            with self.subTest(top=top):
+                self.assertIn("circular or too deeply nested", self.runtime("execute_load 'h.ogdx.json';")[1])
 
     def test_definition_decides_the_equation_type(self):
         write_gdx(self.path("e.gdx"), [GdxSymbol("e", "equ", subtype="g")])

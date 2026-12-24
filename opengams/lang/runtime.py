@@ -15,7 +15,7 @@ from opengams.errors import EvaluationError, ModelError, NotSupportedError, Open
 from opengams.gdx.exchange import (
     LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import GdxSymbol, Key
+from opengams.gdx.model import GdxSymbol, Key, domain_dimension
 from opengams.ir import (
     INF,
     EqSense,
@@ -173,14 +173,6 @@ class SetSymbol:
         if key in self.element_set:
             self.element_set.remove(key)
             self.elements = [e for e in self.elements if e != key]
-
-    @property
-    def dim(self) -> int:
-        if self.elements:
-            return len(self.elements[0])
-        if self.domain:
-            return len(self.domain)
-        return 1
 
     def members_1d(self) -> list[str]:
         return [e[0] for e in self.elements]
@@ -340,6 +332,22 @@ class ExecutionContext:
         while low in self.aliases:
             low = self.aliases[low]
         return self.sets.get(low)
+
+    def dimension(self, domain: Sequence[str], changed: Mapping[str, tuple[int, Any]] = {}) -> int:
+        """Index positions of a domain; ``changed`` gives the dimension of sets about to change."""
+
+        def find(name: str) -> Optional[tuple[int, Sequence[str]]]:
+            found = self.resolve_set(name)
+            if found is None:
+                return None
+            if found.name in changed:
+                return changed[found.name][0], ()
+            return len(found.elements[0]) if found.elements else 0, found.domain
+
+        return domain_dimension(domain, find)
+
+    def set_dimension(self, symbol: SetSymbol) -> int:
+        return len(symbol.elements[0]) if symbol.elements else self.dimension(symbol.domain) or 1
 
     def resolve_set_name(self, name: str) -> str:
         low = name.lower()
@@ -1098,7 +1106,10 @@ class GAMSRuntime:
         members: list[Optional[tuple[int, set[Key]]]] = []
         for domain in self._get_symbol_domain(name):
             elements = self.ctx.resolve_set(domain) if domain != "*" else None
-            members.append(sets.get(elements.name, (elements.dim, elements.element_set)) if elements else None)
+            if elements is None:
+                members.append(None)
+            else:
+                members.append(sets.get(elements.name) or (self.ctx.dimension([domain], sets), elements.element_set))
         return in_domain(symbol, name, members, strict)
 
     def _kind_of(self, name: str) -> Optional[str]:
@@ -1110,9 +1121,9 @@ class GAMSRuntime:
         """Dimension of a declared symbol; None for a set declared without domain and still empty."""
         domain = self._get_symbol_domain(name)
         if domain or name not in self.ctx.sets:
-            changed = [sets.get(self.ctx.resolve_set_name(d)) for d in domain]
-            return sum(c[0] if c else self._domain_expanded_dim([d]) for c, d in zip(changed, domain))
-        return self.ctx.sets[name].dim if self.ctx.sets[name].elements else None
+            return self.ctx.dimension(domain, sets)
+        elements = self.ctx.sets[name].elements
+        return len(elements[0]) if elements else None
 
     # ------------------------------------------------------------------
     # Files and external code
@@ -1399,7 +1410,7 @@ class GAMSRuntime:
 
         if name in self.ctx.sets:
             s = self.ctx.sets[name]
-            return DisplayRecord(line, label, [e for e in s.elements], dim=s.dim)
+            return DisplayRecord(line, label, [e for e in s.elements], dim=self.ctx.set_dimension(s))
 
         raise EvaluationError(f"Unknown symbol {name!r} in display statement", line)
 
@@ -1721,7 +1732,7 @@ class GAMSRuntime:
                 ssym = self.ctx.resolve_set(d)
                 if ssym is None:
                     raise EvaluationError(f"Unknown domain set {d!r}", line)
-                total += ssym.dim
+                total += self.ctx.set_dimension(ssym)
         return total
 
     def _expand_domain_atomic(self, domain: list[str], line: int = 0) -> list[str]:
@@ -1734,12 +1745,13 @@ class GAMSRuntime:
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
                 raise EvaluationError(f"Unknown domain set {d!r}", line)
-            if ssym.dim <= 1:
+            dim = self.ctx.set_dimension(ssym)
+            if dim <= 1:
                 out.append(ssym.name)
             elif ssym.domain:
                 out.extend(self._expand_domain_atomic(ssym.domain, line))
             else:
-                out.extend([ssym.name] * ssym.dim)
+                out.extend([ssym.name] * dim)
         return out
 
     def _is_set_compatible_with_domain(self, idx_set_name: str, declared_dom_name: str) -> bool:
@@ -1825,7 +1837,7 @@ class GAMSRuntime:
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
                 raise EvaluationError(f"Unknown domain set {d!r} for {symbol_name!r}", line)
-            kdim = ssym.dim
+            kdim = self.ctx.set_dimension(ssym)
             sub = key[offset : offset + kdim]
             if sub not in ssym.element_set:
                 raise EvaluationError(
@@ -1888,7 +1900,7 @@ class GAMSRuntime:
             rel_set = self.ctx.resolve_set(dom.set_ref)
             if rel_set is None:
                 raise EvaluationError(f"Unknown relation set {dom.set_ref!r}", dom.line)
-            rel_arity = self._domain_expanded_dim(rel_set.domain, dom.line) if rel_set.domain else rel_set.dim
+            rel_arity = self.ctx.set_dimension(rel_set)
             if rel_arity != len(dom.indices):
                 raise EvaluationError(
                     f"Relation set {dom.set_ref!r} has arity {rel_arity}, got {len(dom.indices)}",
@@ -2354,7 +2366,7 @@ class GAMSRuntime:
             if ssym.domain:
                 self._validate_key(name, ssym.domain, key, ref.line)
             else:
-                expected = ssym.dim
+                expected = self.ctx.set_dimension(ssym)
                 if len(key) != expected:
                     raise EvaluationError(
                         f"Index arity mismatch for set {name!r}: expected {expected}, got {len(key)}",

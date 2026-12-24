@@ -1333,8 +1333,8 @@ class Preprocessor:
         table.store(name, records, replace=mode == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
-        if symbol.kind == "equ":
-            table.types.setdefault(name, symbol.subtype)
+        if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
+            table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
         self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
 

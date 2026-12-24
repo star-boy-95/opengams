@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Sequence
+
+from opengams.errors import OpenGAMSError
 
 Key = tuple[str, ...]
 
@@ -43,6 +45,30 @@ def is_eps(value: float) -> bool:
 
 def is_na(value: float) -> bool:
     return value != value and struct.pack("<d", value) == _NA_BITS
+
+
+def domain_dimension(
+    domain: Sequence[str], find: Callable[[str], Optional[tuple[int, Sequence[str]]]]
+) -> int:
+    """Number of index positions of ``domain``, whose sets may be multi-dimensional or nested.
+
+    ``find`` gives the length of a set's elements (0 when it is empty) and the set's own domain,
+    which decides for an empty set; None for an unknown set, which counts as one position.
+    """
+    total = 0
+    names = list(domain)
+    for _ in range(100_000):  # files are not trusted: domains may be circular or grow exponentially
+        if not names:
+            return total
+        name = names.pop()
+        size, parents = (find(name) if name != "*" else None) or (1, ())
+        if size or not parents:
+            total += size or 1
+        else:
+            names.extend(parents)
+        if len(names) > 100_000:
+            break
+    raise OpenGAMSError(f"The domain ({', '.join(domain)}) is circular or too deeply nested")
 
 
 @dataclass

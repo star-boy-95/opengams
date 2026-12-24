@@ -60,7 +60,7 @@ def store(
         for key, value in data:
             target.set(key, value, is_eps=is_eps(value))
     else:
-        if isinstance(target, EqSymbol):
+        if isinstance(target, EqSymbol) and (replace or not target.loaded_type):
             target.loaded_type = symbol.subtype
         fields = (target.level, target.marginal, target.lower, target.upper, target.scale)
         if replace:
@@ -109,23 +109,23 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
 
     if name in ctx.sets:
         elements = ctx.sets[name]
-        dim = _set_dimension(ctx, elements)
-        out = GdxSymbol(name, "set", dim, elements.description, _domain(ctx, elements.domain, dim))
+        dim = ctx.set_dimension(elements)
+        out = GdxSymbol(name, "set", dim, elements.description, _domain(elements.domain, dim))
         if records:
             texts = elements.element_descs
             out.records = {spell(key): texts.get(key, "") for key in elements.elements}
     elif name in ctx.params:
         parameter = ctx.params[name]
-        dim = len(next(iter(parameter.values or parameter.eps_keys), ())) or _dimension(ctx, parameter.domain)
-        out = GdxSymbol(name, "par", dim, parameter.description, _domain(ctx, parameter.domain, dim))
+        dim = len(next(iter(parameter.values or parameter.eps_keys), ())) or ctx.dimension(parameter.domain)
+        out = GdxSymbol(name, "par", dim, parameter.description, _domain(parameter.domain, dim))
         if records:
             eps = parameter.eps_keys
             out.records = {spell(key): EPS if key in eps else value for key, value in parameter.values.items()}
             out.records.update((spell(key), EPS) for key in eps if key not in parameter.values)
     elif name in ctx.vars or name in ctx.eqs:
         variable = ctx.vars.get(name) or ctx.eqs[name]
-        dim = _dimension(ctx, variable.domain)
-        out = GdxSymbol(name, "equ", dim, variable.description, _domain(ctx, variable.domain, dim))
+        dim = ctx.dimension(variable.domain)
+        out = GdxSymbol(name, "equ", dim, variable.description, _domain(variable.domain, dim))
         if isinstance(variable, VarSymbol):
             out.kind, out.subtype = "var", variable.var_type.value
             low, up = variable.default_bounds()
@@ -145,18 +145,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
     return out
 
 
-def _dimension(ctx: ExecutionContext, domain: list[str]) -> int:
-    sets = (ctx.resolve_set(name) for name in domain)
-    return sum(_set_dimension(ctx, s) if s is not None else 1 for s in sets)
-
-
-def _set_dimension(ctx: ExecutionContext, elements: SetSymbol) -> int:
-    if elements.elements or not elements.domain:
-        return elements.dim
-    return _dimension(ctx, elements.domain)
-
-
-def _domain(ctx: ExecutionContext, domain: list[str], dim: int) -> list[str]:
+def _domain(domain: list[str], dim: int) -> list[str]:
     return list(domain) if len(domain) == dim else ["*"] * dim
 
 

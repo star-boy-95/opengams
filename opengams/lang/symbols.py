@@ -11,7 +11,7 @@ import re
 from typing import Any, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, is_eps
+from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
 
 _TOKEN = re.compile(
     r"""'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
@@ -51,7 +51,8 @@ class SymbolScanner:
         self.data: dict[str, Optional[Records]] = {}
         self.spelled: dict[str, str] = {}  # declared names as spelled
         self.texts: dict[str, str] = {}
-        self.types: dict[str, str] = {}  # variable and equation types
+        self.types: dict[str, str] = {}  # declared variable types, types of equation definitions
+        self.loaded_types: dict[str, str] = {}  # of equations without definition
         self.domains: dict[str, list[str]] = {}
         self.scalars: set[str] = set()
         self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
@@ -141,10 +142,15 @@ class SymbolScanner:
         """Number of index positions, or None for a symbol declared without domain or data."""
         name = self.resolve(name)
         if domain := self.domains.get(name):
-            return sum((self.dimension(d) or 1) if d != "*" else 1 for d in domain)
+            return domain_dimension(domain, self._size_and_domain)
         if content := self.data.get(name):
             return len(next(iter(content)))
         return 0 if name in self.scalars else None
+
+    def _size_and_domain(self, name: str) -> tuple[int, list[str]]:
+        name = self.resolve(name)
+        content = self.data.get(name)
+        return len(next(iter(content))) if content else 0, self.domains.get(name, [])
 
     def symbol(self, name: str, records: bool = True) -> Optional[GdxSymbol]:
         """A set, parameter, variable or equation with its compile-time content; None if not declared."""
@@ -161,7 +167,7 @@ class SymbolScanner:
             dim = 1 if kind == "set" else 0
         domain = self.domains.get(low, [])
         out = GdxSymbol(name, kind, dim, self.texts.get(low, ""), list(domain) if len(domain) == dim else ["*"] * dim)
-        out.subtype = self.types.get(low, {"var": "free", "equ": "e"}.get(kind, ""))
+        out.subtype = self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, "")
         if records:
             content = self.data.get(low, {})
             if content is None:

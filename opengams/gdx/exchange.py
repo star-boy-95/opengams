@@ -76,16 +76,16 @@ def domains_first(
     for item in items:
         waiting.setdefault(root(item.target), []).append(item)
     ordered: list[LoadItem] = []
-
-    def take(name: str) -> None:
-        if name in waiting:
-            found = waiting.pop(name)
-            for parent in domain(name):
-                take(root(parent))
-            ordered.extend(found)
-
-    for name in list(waiting):
-        take(name)
+    seen: set[str] = set()
+    todo = [(name, False) for name in reversed(waiting)]
+    while todo:
+        name, domain_done = todo.pop()
+        if domain_done:
+            ordered.extend(waiting.get(name, ()))
+        elif name not in seen:
+            seen.add(name)
+            todo.append((name, True))
+            todo.extend((root(parent), False) for parent in reversed(domain(name)))
     return ordered
 
 
