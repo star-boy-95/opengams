@@ -1,6 +1,7 @@
 """In-process replacement for the Windows tool GDXXRW (GDX <-> Excel), with optional openpyxl.
 
-openpyxl reads workbooks. Writing edits the sheet XML directly, because saving through openpyxl
+openpyxl reads workbooks. Formulas that other tools saved without a result are computed here if they
+use the few functions _Formulas knows, and read as blank with a warning otherwise. Writing edits the sheet XML directly, because saving through openpyxl
 drops the cached results of every formula, and drawings and comments with them.
 https://www.gams.com/latest/docs/T_GDXXRW.html
 """
@@ -337,6 +338,309 @@ class _Sheet:
         return self._filled
 
 
+# ---------------------------------------------------------------------------------- formulas without a result
+
+_FORMULA = re.compile(
+    r"""\s*(?:
+      (?P<num>(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?)(?![\w.])
+    | "(?P<str>(?:[^"]|"")*)"
+    | (?:(?:'(?P<quoted>(?:[^']|'')+)'|(?P<plain>[^\W\d][\w.]*))!)?
+      (?P<ref>\$?[A-Za-z]{1,3}\$?[0-9]{1,7}(?::\$?[A-Za-z]{1,3}\$?[0-9]{1,7})?)(?![\w.(!])
+    | (?P<func>[A-Za-z][A-Za-z0-9.]*)\(
+    | (?P<bool>TRUE|FALSE)\b
+    | (?P<op><=|>=|<>|[-+*/&=<>(),])
+    )""", re.X | re.I)
+_LEVELS = (("=", "<>", "<", ">", "<=", ">="), ("&",), ("+", "-"), ("*", "/"))  # loosest binding first
+
+
+class _Unknown(Exception):
+    """A formula beyond the supported subset. The cell stays without a result."""
+
+
+class _Failed(Exception):
+    """The formula yields an Excel error value."""
+
+
+class _Missing(Exception):
+    """The formula reads cells whose own formulas must be computed first."""
+
+
+class _Formulas:
+    """Computes formulas that were saved without a result, as openpyxl and GAMS Connect do.
+
+    Knows + - * / & and comparisons, references within the workbook, IF, HLOOKUP (exact match), MAX,
+    SUBSTITUTE, ADDRESS and COLUMN. Anything else raises _Unknown rather than guess.
+    """
+
+    def __init__(self, sheets: dict[str, tuple[dict, dict]]) -> None:
+        self.sheets = sheets  # lower-case sheet name -> values, formulas without a result
+        self.done: dict[tuple, Any] = {}  # (sheet, row, column) -> value, or _Unknown
+
+    def compute(self, sheet: str, cell: tuple[int, int]) -> Any:
+        """The value of one cell, or _Unknown. Works through long chains of cells without recursion."""
+        stack = [(sheet, *cell)]
+        trees: dict[tuple, Any] = {}  # formulas under way
+        while stack:
+            here = stack[-1]
+            if here in self.done:
+                stack.pop()
+                continue
+            try:
+                if here not in trees:
+                    trees[here] = self._parse(self.sheets[here[0]][1].get(here[1:]))
+                value = self._scalar(trees[here], here)
+                self.done[here] = 0 if value is None else value  # =A1 of a blank cell is 0
+            except _Missing as need:
+                if any(cell in trees for cell in need.args[0]):
+                    self.done[here] = _Unknown  # circular
+                else:
+                    stack.extend(need.args[0])
+            except _Failed as error:
+                self.done[here] = str(error)
+            except (_Unknown, OpenGAMSError, OverflowError, RecursionError):  # also malformed references
+                self.done[here] = _Unknown
+        return self.done[sheet, cell[0], cell[1]]
+
+    # Trees: ("value", v), ("range", sheet, r1, c1, r2, c2), ("call", name, [tree or None]),
+    # ("negate", tree), ("chain", tree, [(operator, tree)])
+
+    def _parse(self, text: Any) -> Any:
+        if not isinstance(text, str) or not text.startswith("="):
+            raise _Unknown  # array formulas and data tables are objects
+        tokens, pos, text = [], 1, text.rstrip()
+        while pos < len(text):
+            match = _FORMULA.match(text, pos)
+            if not match:
+                raise _Unknown(text[pos:])
+            tokens.append(match)
+            pos = match.end()
+        tokens.reverse()  # consumed from the end
+
+        def symbol() -> str:
+            return tokens[-1]["op"] or "" if tokens else ""
+
+        def expect(op: str) -> None:
+            if symbol() != op:
+                raise _Unknown
+            tokens.pop()
+
+        def operators(level: int = 0) -> Any:
+            if level == len(_LEVELS):
+                return operand()
+            first, rest = operators(level + 1), []
+            while symbol() in _LEVELS[level]:
+                op = tokens.pop()["op"]
+                rest.append((op, operators(level + 1)))
+            return ("chain", first, rest) if rest else first
+
+        def operand() -> Any:
+            minus = 0
+            while symbol() in ("+", "-"):
+                minus += tokens.pop()["op"] == "-"
+            if symbol() == "(":
+                tokens.pop()
+                tree = operators()
+                expect(")")
+            elif not tokens or symbol():
+                raise _Unknown
+            else:
+                tree = atom(tokens.pop())
+            for _ in range(2 - minus % 2 if minus else 0):  # --x is x as a number
+                tree = ("negate", tree)
+            return tree
+
+        def atom(token: Any) -> Any:
+            if token["num"]:
+                if not math.isfinite(float(token["num"])):
+                    raise _Unknown
+                return "value", float(token["num"])
+            if token["str"] is not None:
+                return "value", token["str"].replace('""', '"')
+            if token["bool"]:
+                return "value", token["bool"].upper() == "TRUE"
+            if token["ref"]:
+                sheet = (token["quoted"] or "").replace("''", "'") or token["plain"]
+                corners = [_cell(part) for part in token["ref"].split(":")]
+                (r1, c1), (r2, c2) = corners[0], corners[-1]
+                return "range", sheet and sheet.lower(), min(r1, r2), min(c1, c2), max(r1, r2), max(c1, c2)
+            args: list[Any] = []
+            if symbol() == ")":
+                tokens.pop()
+                return "call", token["func"].upper(), args
+            while True:
+                args.append(None if symbol() in (",", ")") else operators())  # an argument may be left out
+                if symbol() == ")":
+                    tokens.pop()
+                    return "call", token["func"].upper(), args
+                expect(",")
+
+        tree = operators()
+        if tokens:
+            raise _Unknown
+        return tree
+
+    def _cells(self, tree: Any, here: tuple) -> dict[tuple[int, int], Any]:
+        """The filled cells of a reference."""
+        _, sheet, r1, c1, r2, c2 = tree
+        sheet = sheet or here[0]
+        if sheet not in self.sheets:
+            raise _Failed("#REF!")
+        values, formulas = self.sheets[sheet]
+
+        def inside(cells: dict) -> list:
+            if (r2 - r1 + 1) * (c2 - c1 + 1) <= len(cells):
+                return [k for r in range(r1, r2 + 1) for c in range(c1, c2 + 1) if (k := (r, c)) in cells]
+            return [k for k in cells if r1 <= k[0] <= r2 and c1 <= k[1] <= c2]
+
+        found = {k: values[k] for k in inside(values)}
+        stale = inside(formulas)
+        missing = [(sheet, *k) for k in stale if (sheet, *k) not in self.done]
+        if missing:
+            raise _Missing(missing)
+        for k in stale:
+            found[k] = self.done[(sheet, *k)]
+            if found[k] is _Unknown:
+                raise _Unknown
+        return found
+
+    def _scalar(self, tree: Any, here: tuple) -> Any:
+        kind = tree[0]
+        if kind == "value":
+            return tree[1]
+        if kind == "range":
+            if tree[2:4] != tree[4:6]:
+                raise _Unknown
+            value = self._cells(tree, here).get(tree[2:4])
+            if isinstance(value, str) and value in _ERRORS:
+                raise _Failed(value)
+            if value is not None and not isinstance(value, (bool, int, float, str)):
+                raise _Unknown  # dates
+            return value
+        if kind == "negate":
+            return -self._number(self._scalar(tree[1], here))
+        if kind == "call":
+            function = getattr(self, "_do_" + tree[1].lower(), None)
+            if function is None:
+                raise _Unknown(tree[1])
+            return function(tree[2], here)
+        value = self._scalar(tree[1], here)
+        for op, right in tree[2]:
+            value = self._apply(op, value, self._scalar(right, here))
+        return value
+
+    def _apply(self, op: str, a: Any, b: Any) -> Any:
+        if op == "&":
+            return self._text(a) + self._text(b)
+        if op in _LEVELS[0]:
+            blank = "" if isinstance(a if b is None else b, str) else 0
+            a, b = (blank if v is None else v.lower() if isinstance(v, str) else v for v in (a, b))
+            if not all(isinstance(v, (bool, int, float, str)) for v in (a, b)) and not isinstance(b, str):
+                raise _Unknown  # dates
+            if isinstance(a, str) != isinstance(b, str) or isinstance(a, bool) != isinstance(b, bool):
+                if op not in ("=", "<>"):
+                    raise _Unknown
+                return op == "<>"  # values of different types are never equal
+            if isinstance(a, str) and op not in ("=", "<>"):
+                raise _Unknown  # Excel sorts text by locale
+            return {"=": a == b, "<>": a != b, "<": a < b, ">": a > b, "<=": a <= b, ">=": a >= b}[op]
+        x, y = self._number(a), self._number(b)
+        if op == "/" and y == 0.0:
+            raise _Failed("#DIV/0!")
+        value = x + y if op == "+" else x - y if op == "-" else x * y if op == "*" else x / y
+        if not math.isfinite(value):
+            raise _Failed("#NUM!")
+        return value
+
+    @staticmethod
+    def _number(value: Any) -> float:
+        if value is None:
+            return 0.0
+        if isinstance(value, str):
+            if re.fullmatch(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*", value):
+                return float(value)
+            raise _Unknown  # #VALUE!, or a date, percentage or currency that Excel would convert
+        return float(value)
+
+    @staticmethod
+    def _text(value: Any) -> str:
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and value and not 1e-4 <= abs(value) < 1e15:
+            raise _Unknown  # Excel may switch to its own exponent format
+        return value if isinstance(value, str) else _label(value)
+
+    def _args(self, args: list, here: tuple, least: int, most: int) -> list:
+        """Evaluated arguments, None for those left out."""
+        if not least <= len(args) <= most:
+            raise _Unknown
+        return [None if arg is None else self._scalar(arg, here) for arg in args] + [None] * (most - len(args))
+
+    def _do_if(self, args: list, here: tuple) -> Any:
+        if not 2 <= len(args) <= 3 or args[0] is None:
+            raise _Unknown
+        if self._number(self._scalar(args[0], here)):
+            chosen = args[1]
+        elif len(args) == 2:
+            return False
+        else:
+            chosen = args[2]
+        return 0 if chosen is None else self._scalar(chosen, here)
+
+    def _do_max(self, args: list, here: tuple) -> Any:
+        numbers = []
+        for arg in args:
+            if arg is not None and arg[0] == "range":  # text, truth values and blanks in cells do not count
+                for value in self._cells(arg, here).values():
+                    if isinstance(value, str) and value in _ERRORS:
+                        raise _Failed(value)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        numbers.append(float(value))
+                    elif not isinstance(value, (bool, str)):
+                        raise _Unknown  # dates
+            else:
+                numbers.append(0.0 if arg is None else self._number(self._scalar(arg, here)))
+        return max(numbers, default=0.0)
+
+    def _do_hlookup(self, args: list, here: tuple) -> Any:
+        if len(args) != 4 or None in args[:3] or args[1][0] != "range":
+            raise _Unknown
+        wanted, row = self._scalar(args[0], here), self._number(self._scalar(args[2], here))
+        if args[3] is not None and self._number(self._scalar(args[3], here)):
+            raise _Unknown  # approximate match
+        if wanted is None or isinstance(wanted, str) and re.search(r"[*?~]", wanted):
+            raise _Unknown  # wildcards
+        _, sheet, r1, c1, r2, c2 = args[1]
+        target = r1 + int(row) - 1
+        if row < 1:
+            raise _Failed("#VALUE!")
+        if target > r2:
+            raise _Failed("#REF!")
+        heads = self._cells(("range", sheet, r1, c1, r1, c2), here)
+        for r, c in sorted(heads):
+            if self._apply("=", heads[r, c], wanted):
+                return self._scalar(("range", sheet, target, c, target, c), here)
+        raise _Failed("#N/A")
+
+    def _do_substitute(self, args: list, here: tuple) -> str:
+        text, old, new = map(self._text, self._args(args, here, 3, 3))
+        return text.replace(old, new) if old else text
+
+    def _do_address(self, args: list, here: tuple) -> str:
+        row, col, form = self._args(args, here, 2, 3)
+        r, c = int(self._number(row)), int(self._number(col))
+        kind = 1 if len(args) == 2 or form is None else int(self._number(form))
+        if not (1 <= r <= _MAX_ROW and 1 <= c <= _MAX_COL and 1 <= kind <= 4):
+            raise _Failed("#VALUE!")
+        name = _a1(r, c)
+        letters = name.rstrip("0123456789")
+        return ("$" if kind in (1, 3) else "") + letters + ("$" if kind in (1, 2) else "") + str(r)
+
+    def _do_column(self, args: list, here: tuple) -> float:
+        if not args:
+            return float(here[2])
+        if len(args) > 1 or args[0] is None or args[0][0] != "range":
+            raise _Unknown
+        return float(args[0][3])
+
+
 class _Book:
     def __init__(self, path: str) -> None:
         openpyxl = _openpyxl()
@@ -347,6 +651,7 @@ class _Book:
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
         self._names = _sheet_parts(self._parts)[1]
         self._sheets: dict[str, _Sheet] = {}
+        self._formulas: Optional[_Formulas] = None
         self.first = self._book.worksheets[0].title
 
     def has(self, sheet: str) -> bool:
@@ -359,12 +664,39 @@ class _Book:
             ws = next((w for w in self._book.worksheets if w.title.lower() == key), None)
             if ws is None:
                 raise OpenGAMSError(f"gdxxrw: {self.path}: no sheet named {name!r}")
-            # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
-            values = {k: c.value for k, c in ws._cells.items()
-                      if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
+            values = self._values(ws)
+            uncached = self._uncached(self._names[ws.title])
+            if uncached:
+                formulas = self._stale()
+                for cell in sorted(uncached):
+                    value = formulas.compute(key, cell)
+                    if value is not _Unknown:
+                        uncached.discard(cell)
+                        if value != "":
+                            values[cell] = value
             merged = [m.bounds for m in ws.merged_cells.ranges]
-            self._sheets[key] = _Sheet(ws.title, values, merged, self._uncached(self._names[ws.title]))
+            self._sheets[key] = _Sheet(ws.title, values, merged, uncached)
         return self._sheets[key]
+
+    @staticmethod
+    def _values(ws: Any) -> dict:
+        # _cells holds only cells present in the file, iter_rows() would walk max_row x max_column
+        return {k: c.value for k, c in ws._cells.items()
+                if c.value is not None and not (isinstance(c.value, str) and not c.value.strip())}
+
+    def _stale(self) -> _Formulas:
+        """The formulas without a result in the whole workbook, because formulas refer to other sheets."""
+        if self._formulas is None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                source = _openpyxl().load_workbook(self.path, keep_links=False)
+            sheets = {}
+            for ws in self._book.worksheets:
+                cells = source[ws.title]._cells
+                stale = self._uncached(self._names[ws.title])
+                sheets[ws.title.lower()] = (self._values(ws), {k: cells[k].value for k in stale if k in cells})
+            self._formulas = _Formulas(sheets)
+        return self._formulas
 
     def _uncached(self, part: str) -> set:
         found = set()
@@ -522,8 +854,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes) -> tuple[int, l
         if row <= r <= end_row and col <= c <= end_col and ((r, c) in seen or r not in rows or c not in columns)
     )
     if missing:
-        notes.warn(f"{entry.name}: {len(missing)} formula cell(s) without a stored result read as blank "
-                   f"(open and save the workbook in Excel), first {sheet.name}!{_a1(*missing[0])}")
+        notes.warn(f"{entry.name}: {len(missing)} formula cell(s) without a stored result that OpenGAMS cannot "
+                   f"compute, read as blank (open and save the workbook in Excel), first {sheet.name}!{_a1(*missing[0])}")
     if bad:
         notes.warn(f"{entry.name}: {len(bad)} row(s)/column(s) with an Excel error as label skipped, "
                    f"first at {sheet.name}!{bad[0]}")
