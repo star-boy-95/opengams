@@ -9,6 +9,7 @@ The graph has to be the expression as written. Once ``1e16 + 1`` is folded to a 
 from __future__ import annotations
 
 import math
+from collections import Counter
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
 from typing import Callable, Mapping, Optional, Sequence, Union
 
@@ -124,6 +125,7 @@ class _Rules:
         """The last node as a linear form of all variables. Other nodes may be unknown as long as they cancel."""
         values: dict[int, _Range] = {}
         forms: dict[int, _Form] = {}
+        uses = Counter(id(child) for node in order for child in node.children())
         for node in order:
             key, children = id(node), node.children()
             if isinstance(node, NLVar) and node.col not in fixed:
@@ -132,7 +134,7 @@ class _Rules:
             if any(id(child) in forms for child in children):
                 form = None
                 if all(id(child) in forms or id(child) in values for child in children):
-                    form = self.linear(node, values, forms)
+                    form = self.linear(node, values, forms, reuse=uses[id(children[0])] == 1)
                     if form is None and isinstance(node, NLBinOp) and node.op == "**" and id(node.right) in values:
                         power = values[id(node.right)]
                         if power[0] == power[1] and power[0] in (_ZERO, _ONE):
@@ -202,8 +204,13 @@ class _Rules:
             values[id(node)] = value
         return values[id(order[-1])]
 
-    def linear(self, node: NLNode, values: dict[int, _Range], forms: dict[int, _Form]) -> Optional[_Form]:
-        """The node as a linear form of the variables that are ranges, so that ``x - x`` is 0; None if it is not."""
+    def linear(
+        self, node: NLNode, values: dict[int, _Range], forms: dict[int, _Form], reuse: bool = False
+    ) -> Optional[_Form]:
+        """The node as a linear form of the variables that are ranges, so that ``x - x`` is 0; None if it is not.
+
+        ``reuse`` lets a sum grow the form of its first operand in place, which keeps long sums from being copied.
+        """
         parts = [forms.get(id(child)) for child in node.children()]
         if parts.count(None) == len(parts):
             return None
@@ -217,10 +224,15 @@ class _Rules:
             a, b = parts[0] or (left, {}), parts[1] or (right, {})
             if node.op == "-":
                 b = _each(b, minus, self.mul)
-            factors = dict(a[1])
+            factors = a[1] if reuse else dict(a[1])
             for col, factor in b[1].items():
-                factors[col] = self.add(factors[col], factor) if col in factors else factor
-            return self.add(a[0], b[0]), {col: factor for col, factor in factors.items() if factor[0] or factor[1]}
+                if col in factors:
+                    factor = self.add(factors[col], factor)
+                if factor[0] or factor[1]:
+                    factors[col] = factor
+                else:
+                    factors.pop(col, None)
+            return self.add(a[0], b[0]), factors
         if node.op == "*" and None in parts:
             return _each(parts[0], right, self.mul) if parts[1] is None else _each(parts[1], left, self.mul)
         if node.op == "/" and parts[1] is None:
@@ -323,15 +335,24 @@ class _Rules:
         def point(v: Decimal) -> _Range:
             if v < -2 * _EXP_MAX:
                 return _ZERO, _TINY
-            return self.wider(self.down.exp(self.down.plus(v)), self.up.exp(self.up.plus(v)))
+            return self.rounded(Context.exp, v)
 
+        spread = self.up.subtract(a[1], a[0])
+        if 0 < spread < _HALF:  # exp(low + spread) <= exp(low) * (1 + 2*spread), which saves the second exp
+            low, high = point(a[0])
+            return low, self.up.multiply(high, self.up.add(_ONE, self.up.multiply(_TWO, spread)))
         return self.monotone(point, a)
+
+    def rounded(self, f: Callable[[Context, Decimal], Decimal], v: Decimal) -> _Range:
+        """An increasing function of decimal. A number with no more digits than the context has needs it once."""
+        low, high = self.down.plus(v), self.up.plus(v)
+        value = f(self.down, low)
+        return self.wider(value, value if low == high else f(self.up, high))
 
     def log(self, a: _Range) -> _Range:
         if a[0] <= 0:
             raise _Undecided("log of a number that may not be positive")
-        return self.monotone(
-            lambda v: self.wider(self.down.ln(self.down.plus(v)), self.up.ln(self.up.plus(v))), a)
+        return self.monotone(lambda v: self.rounded(Context.ln, v), a)
 
     def sqrt(self, a: _Range) -> _Range:
         if a[0] < 0:

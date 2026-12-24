@@ -294,7 +294,9 @@ class SolverRegistry:
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
                 return self.solve(problem, solver_name=fallback_name)
-        if result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION:
+        if (
+            result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
+        ) and problem.problem_type not in backend.certifies:
             is_feas, max_viol, feas_msg = verify_primal_feasibility(
                 problem,
                 result.primal,

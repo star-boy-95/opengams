@@ -11,6 +11,8 @@ class SolverBackend(ABC):
     name: str = "base"
     description: str = ""
     supported_types: tuple[ProblemType, ...] = ()
+    # Types whose solutions this backend already accepts by ``complementarity_failures`` alone
+    certifies: tuple[ProblemType, ...] = ()
     is_builtin: bool = True
 
     def is_available(self) -> bool:

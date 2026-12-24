@@ -1440,10 +1440,14 @@ class Evaluator:
             """
             acc: SymExpr = 1.0
             for op, combine, factor in fixed:
-                acc = combine(acc, factor(f))
+                part = factor(f)
+                # In a graph of the operations as written, 1*part would be one more
+                acc = part if type(acc) is float and op == "*" and isinstance(part, NLNode) else combine(acc, part)
             if isinstance(acc, AffineExpr):
                 acc = acc.const
-            if isinstance(acc, NLNode) and varying and precise_interval(acc, ()) == (0.0, 0.0):
+            if isinstance(acc, NLNode) and varying and (
+                acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
+            ):
                 return 0.0
             if not acc:
                 for check, safe, params in checks:

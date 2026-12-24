@@ -484,7 +484,7 @@ class _Newton:
 class SemismoothMCPSolver(SolverBackend):
     name = "mcp"
     description = "Built-in semismooth Newton solver for complementarity problems and square systems (small and medium)"
-    supported_types = (ProblemType.MCP, ProblemType.CNS)
+    supported_types = certifies = (ProblemType.MCP, ProblemType.CNS)
 
     def _solve_cns(self, problem: OptimizationProblem) -> SolveResult:
         """The equations alone are an MCP in free variables. Bounds and inequalities only judge its solution."""
