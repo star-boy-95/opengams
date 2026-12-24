@@ -886,22 +886,30 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                         imp_tol = max(1e-6, 64.0 * obj_ulp)
                         local_tol = max(1e-9, 16.0 * obj_ulp)
                         try:
-                            # Backtrack the probe step if an equation constraint blocks a full 50% step
-                            # (e.g., x.l=1e10 with c.. x =l= 1.4e10 or 1.1e10).
+                            # Adaptively backtrack the probe step when an equation constraint blocks a
+                            # full 50% step (e.g., x.l=1e10 with c.. x =l= 1.0004e10).
                             g_cur_j = final_obj_grad[j]
-                            feas_vraw_lim = max(1e-6, base_vraw + 1e-9)
-                            feas_vscl_lim = max(1e-6, base_vscl + 1e-9)
-                            for step_frac in (0.5, 0.25, 0.1, 0.05, 0.01, 0.002, 0.0005):
-                                big_delta = step_frac * max_step
+                            feas_vraw_lim = max(1e-9, base_vraw + 1e-9)
+                            feas_vscl_lim = max(1e-9, base_vscl + 1e-9)
+                            min_step = max(
+                                1e-12 * max(1.0, abs(x[j])),
+                                1e-6 / max(abs(g_cur_j), 1e-18) if math.isfinite(g_cur_j) and g_cur_j != 0.0 else 0.0,
+                            )
+                            big_delta = 0.5 * max_step
+                            for _ in range(48):
+                                if big_delta < min_step or time.perf_counter() >= deadline:
+                                    break
                                 xp_big = list(x)
                                 xp_big[j] = x[j] + big_delta * d_sign
                                 bv1, bv2 = compute_violations(xp_big)
                                 if bv1 > feas_vraw_lim or bv2 > feas_vscl_lim:
+                                    big_delta *= 0.5
                                     continue
                                 xp_small = list(x)
                                 xp_small[j] = x[j] + 0.1 * big_delta * d_sign
                                 sv1, sv2 = compute_violations(xp_small)
                                 if sv1 > feas_vraw_lim or sv2 > feas_vscl_lim:
+                                    big_delta *= 0.5
                                     continue
                                 po_small, g_small_vec = eval_objective_raw(xp_small)
                                 val_small_ok = math.isfinite(po_small) and po_small < cur_min_obj - local_tol

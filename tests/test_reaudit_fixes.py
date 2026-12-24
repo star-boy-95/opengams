@@ -1148,8 +1148,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(c_fsum_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
         self.assertAlmostEqual(c_fsum_mip.solves[0].result.objective_value, 1.0, places=6)
 
-        # Astra #2: constrained NLP flat-tail with closer equation caps (1e12, 1.4e10, 1.1e10)
-        for cap_val in (1e12, 1.4e10, 1.1e10):
+        # Astra #2: constrained NLP flat-tail with closer equation caps (1e12, 1.4e10, 1.1e10, 1.0004e10)
+        for cap_val in (1e12, 1.4e10, 1.1e10, 1.0004e10):
             for c_src, c_target in (
                 (
                     f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
@@ -1163,6 +1163,12 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                     f"Model m /all/; Solve m using NLP maximizing z;",
                     math.log(cap_val),
                 ),
+                (
+                    f"Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+                    f"f.. z =e= 1000*log(x); c.. x =l= {cap_val}; "
+                    f"Model m /all/; Solve m using NLP maximizing z;",
+                    1000.0 * math.log(cap_val),
+                ),
             ):
                 c_cnlp = run_gams(c_src)
                 r_cnlp = c_cnlp.solves[0].result
@@ -1170,6 +1176,14 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
                     self.assertAlmostEqual(r_cnlp.objective_value, c_target, delta=1e-1)
                 else:
                     self.assertEqual(r_cnlp.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        # True active constrained optimum at x=1e10 must still certify LOCALLY_OPTIMAL
+        c_act = run_gams(
+            "Positive Variable x; x.l = 1e10; Variable z; Equations f, c; "
+            "f.. z =e= 1e14 + log(x); c.. x =l= 1e10; "
+            "Model m /all/; Solve m using NLP maximizing z;"
+        )
+        self.assertEqual(c_act.solves[0].result.model_status, ModelStatus.LOCALLY_OPTIMAL)
 
 
 if __name__ == "__main__":
