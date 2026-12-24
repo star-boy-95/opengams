@@ -424,6 +424,35 @@ class TestIPOPTCertification(unittest.TestCase):
             run_, _, _ = session.confirm_minimum(session.solve(start))
             self.assertEqual(run_.x.tolist(), [offset - 1.0, 1.0])
 
+    def test_improvement_within_rounding_is_not_certified_away(self):
+        # (offset, true drop, is the drop visible in the rounded objective)
+        for offset, drop, visible in ((1e9, 5.007e-6, True), (1e14, 1.0, True), (1e17, 1.0, False)):
+            for sense, sign in (("min", 1.0), ("max", -1.0)):
+                with self.subTest(offset=offset, sense=sense):
+                    source = (
+                        f"Variables z, x; Equation e; e.. z =e= {sign * offset!r} - ({sign!r})*sqr(x); "
+                        f"x.lo = -{drop ** 0.5!r}; x.up = {drop ** 0.5!r}; Model m /all/; Solve m using NLP {sense} z;"
+                    )
+                    away = [sign * (offset - drop), drop ** 0.5]
+                    self.assertEqual(away[0] != sign * offset, visible)
+                    session, start = self.session(
+                        source, lambda _, x0: ([sign * offset, 0.0] if x0[1] == 0.0 else away, [-sign])
+                    )
+                    run_, ok, why = session.confirm_minimum(session.solve(start))
+                    if visible:
+                        self.assertEqual((run_.x.tolist(), ok), (away, True), why)
+                    else:
+                        self.assertFalse(ok)
+
+    def test_return_to_same_point_is_certified_despite_rounding_noise(self):
+        # A genuine minimum at x = 1 of a nonconvex function; reported objectives differ by rounding only
+        source = """Variables z, x; Equation e; e.. z =e= 1e9 + sqr(sqr(x) - 1);
+            Model m /all/; Solve m using NLP min z;"""
+        noise = iter((0.0, 6e-6, -6e-6))
+        session, start = self.session(source, lambda _, x0: ([1e9 - next(noise), 1.0 + 1e-9 * x0[1]], [-1.0]))
+        _, ok, why = session.confirm_minimum(session.solve(start))
+        self.assertTrue(ok, why)
+
     def test_strict_retry_is_checked_again(self):
         source = """Variables z, x; Equations e, c; e.. z =e= 1e9*x + sqr(x); c.. 1e-5*x =g= 0;
             Model m /all/; Solve m using NLP min z;"""
@@ -585,6 +614,13 @@ class TestIPOPT(unittest.TestCase):
                 result = self.solve_one(f"Variables z, x, y; Equation e; e.. z =e= {body};")
                 self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_genuine_minimum_with_large_offset_stays_certified(self):
+        self.goal = "using NLP minimizing z;"
+        for offset in (1e7, 1e9):
+            result = self.solve_one(f"Variables z, x; Equation e; e.. z =e= {offset!r} + sqr(sqr(x) - 1); x.l = 2;")
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+            self.assertAlmostEqual(abs(result.primal[1]), 1.0, places=4)
 
     def test_large_saddle_is_escaped(self):
         self.goal = "using NLP minimizing z;"

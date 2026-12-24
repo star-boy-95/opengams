@@ -51,9 +51,8 @@ def _equation_level(eq: EquationIR, x: list[float]) -> float:
         return math.nan  # only reachable for =n= rows, which may be undefined at the solution
 
 
-def _objective_tolerance(objective: float) -> float:
-    """Smallest objective change treated as real; a constant offset only matters through rounding."""
-    return max(1e-6, 64.0 * math.ulp(max(1.0, abs(objective))))
+# Smallest objective change that matters, whatever constant the objective contains
+_OBJ_TOL = 1e-6
 
 
 @dataclass
@@ -159,9 +158,12 @@ class _Session:
             if run.status != _SOLVED:
                 break
             run.leak = self._objective_leak(run)
-            if run.leak <= _objective_tolerance(self.system.objective(run.x)):
+            if not self._leaks(run):
                 break
         return run
+
+    def _leaks(self, run: _Run) -> bool:
+        return run.leak > max(_OBJ_TOL, math.ulp(self.system.objective(run.x)))
 
     def _objective_leak(self, run: _Run) -> float:
         """First-order estimate of the objective gained by exceeding bounds and inequality rows."""
@@ -197,26 +199,36 @@ class _Session:
 
         Returns the best run found, whether it is confirmed as a local minimum, and the reason if not.
         """
+        import numpy as np
+
         system = self.system
         for _ in range(5):
-            objective = system.objective(run.x)
-            tolerance = _objective_tolerance(objective)
-            if run.leak > tolerance:
+            if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
             if system.is_convex_quadratic(run.x, run.info["mult_g"]):
                 return run, True, ""
             if run.has_curvature_evidence and system.n > _SMALL:
                 return run, True, ""
+            objective = system.objective(run.x)
+            rounding = 64.0 * math.ulp(objective)
             better: Optional[_Run] = None
             returned = 0
+            unresolved = False
             for start in self._perturbed_starts(run.x):
                 trial = self.solve(start, local=True)
-                if system.objective(trial.x) + trial.leak < objective - tolerance:
+                moved = bool(np.any(np.abs(trial.x - run.x) > 1e-6 * np.maximum(1.0, np.abs(run.x))))
+                drop = objective - (system.objective(trial.x) + trial.leak)
+                # Rounding excuses a difference only at the same point. Elsewhere it hides improvements instead.
+                if drop > _OBJ_TOL + (0.0 if moved else rounding):
                     if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
                         better = trial
                         break
+                elif moved and drop + rounding > _OBJ_TOL:
+                    unresolved = True
                 elif trial.status == _SOLVED:
                     returned += 1
+            if better is None and unresolved:
+                return run, False, "a different point is equally good within the rounding error of the objective"
             if better is None:
                 if run.has_curvature_evidence or returned == 2:
                     return run, True, ""
