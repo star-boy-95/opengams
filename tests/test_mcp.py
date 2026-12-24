@@ -435,12 +435,16 @@ class SolutionTests(unittest.TestCase):
             ("x =n= 1e-8", 1e-8, 0, 1e-8), ("x =n= 4e-9", 1e-8, 0, 4e-9), ("x =n= 4e-9", 1e-8, 1e-8, 4e-9),
             ("x =n= -1e-9", 1e-8, 1e-8, 0), ("1e3*x =n= 4e-6", 1e-8, 0, 4e-9), ("x + 1 =n= 1 + 5e-5", 1e-4, 0, 5e-5),
             ("sqr(x + 1) =n= sqr(1 + 5e-7)", 1e-6, 0, 5e-7),
-            ("-0.1*sqr(x) =n= -1.06e-5", 1e-2, 1e-2, 0),  # F is positive, but smallest at the start
         ):
             for hold in (0, 1):
                 for ctx in self.solve(f"Variable x; Equation e; e.. {body}; x.lo = 0; x.up = {width}; x.l = {start};"
                                       f"Model m / e.x /; m.holdfixed = {hold}; Solve m using MCP;"):
                     self.assertAlmostEqual(ctx.vars["x"].level[()], x, delta=2e-3 * width, msg=body)
+
+    def test_restarts_at_the_other_bound(self):  # F is positive everywhere, but smallest at the start
+        for solver in ("mcp", None):
+            ctx = one("-0.1*sqr(x) =n= -1.06e-5", "x.lo = 0; x.up = 1e-2; x.l = 1e-2;", solver)
+            self.assertEqual((outcome(ctx).model_status, ctx.vars["x"].level[()]), (ModelStatus.OPTIMAL, 0.0))
 
     def test_large_coefficients_of_other_variables_do_not_hide_an_error(self):
         # c cannot move and y stays at 0, so x alone has to make up for the residual of 5e-9
