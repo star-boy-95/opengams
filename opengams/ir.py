@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import itertools
 import math
-import random
+from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
@@ -473,65 +472,45 @@ def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
     return residual_interval(eq, x) != (-INF, INF)  # floats may miss a point that the equation as written allows
 
 
-def misjudged_rows(problem: OptimizationProblem, x: Sequence[float]) -> list[str]:
+def misjudged_rows(problem: OptimizationProblem, x: Sequence[float], rounding: bool = True) -> list[str]:
     """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
 
     (1e16 + 1) - 1e16 is 0 in floats. Linear rows are compared by their constant and coefficients. In the others,
     the constants and coefficients inside are compared, and their value at the start and at x, if a solver found it.
-    What counts is a difference above the tolerance for a violation.
+    What counts is a difference above the tolerance for a violation. ``rounding`` includes coefficients that are only
+    rounded, such as 1/3, where terms of a nonlinear row may cancel. That matters for a verdict on all points, but not
+    if the equations as written confirm a solution.
     """
     solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
+    rows = Counter(col for eq in problem.equations
+                   for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
+    results = {v.col for v in problem.variables if rows[v.col] == 1 and v.lower < v.upper
+               and not any(1e9 < abs(end) < INF for end in (v.lower, v.upper))}
     for eq in problem.equations:
         if eq.sense == EqSense.FREE:
             continue
         if eq.nl_node is None and eq.nl_eval is None:
             if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
                 found.append(eq.full_name)
-        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start]):
+        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding):
             found.append(eq.full_name)
     return found
 
 
-def _nonlinear_row_differs(eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]]) -> bool:
+def _nonlinear_row_differs(
+    eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]],
+    results: Container[int] = (), rounding: bool = True,
+) -> bool:
     slacks = [_slack_unless_different(eq, point) for point in points]
     if None in slacks:
         return True
     node = eq.exact() if eq.exact is not None else None
-    if node is None:
-        return False
-    found = loses_constants(node, lambda col: (variables[col].lower, variables[col].upper),
-                            1e-3 * min(STRICT_TOLERANCE, *slacks), min(STRICT_TOLERANCE, max(slacks)))  # type: ignore[type-var]
-    if found is not None:
-        return found
-    # Rounding matters far out if large terms cancel there, as in (1 + 1e-16)*sqr(y) - (sqr(y + 1) - 2*y - 1)
-    rng = random.Random(0)
-    point = list(points[0])
-    columns = sorted(col for col in node.referenced_vars() if col >= 0)
-    for size, bound in itertools.product((1e2, 1e6, 1e12), (0, 1, None)):  # the others at a bound, or anywhere
-        for col in columns:
-            ends = variables[col].lower, variables[col].upper
-            low, high = max(ends[0], min(ends[1], 0.0) - size), min(ends[1], max(ends[0], 0.0) + size)
-            if (low, high) == ends:
-                point[col] = rng.uniform(low, high) if bound is None else ends[bound]
-            else:
-                point[col] = rng.choice([v for v, end in zip((low, high), ends) if v != end]) * rng.uniform(0.5, 1.0)
-        if _cancels(eq, point) and _slack_unless_different(eq, point) is None:
-            return True
-    return False
-
-
-def _cancels(eq: EquationIR, point: Sequence[float]) -> bool:
-    """Whether lhs - rhs is so much smaller than a number in it that rounding may decide its sign."""
-    if eq.nl_node is None:
-        return True
-    try:
-        values = eq.nl_node.node_values(point)
-    except (OpenGAMSError, ArithmeticError, ValueError):
-        return False  # undefined there
-    return abs(values[-1]) <= 1e-6 * max(map(abs, values))
+    return node is not None and loses_constants(
+        node, lambda col: (variables[col].lower, variables[col].upper), 1e-3 * min(STRICT_TOLERANCE, *slacks),  # type: ignore[type-var]
+        min(STRICT_TOLERANCE, max(slacks)) if rounding else INF, results)  # type: ignore[type-var]
 
 
 def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[float]:

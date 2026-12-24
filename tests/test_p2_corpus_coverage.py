@@ -955,21 +955,24 @@ class CertificationTests(Case):
         """For random numbers and bounds, no point may differ by more than what counts as nothing lost."""
         rng = random.Random(7)
         x, y = NLVar(0), NLVar(1)
+        rounded = NLBinOp("+", NLConst(1.0), NLConst(1e-16))
         lost = NLBinOp("-", NLBinOp("+", NLConst(10.0), NLConst(1e-16)), NLConst(10.0))
         shapes = [lambda t: NLUnaryOp(rng.choice(("sqr", "sqrt", "exp", "log", "abs", "sin", "tanh", "sinh", "entropy")), t),
                   lambda t: NLBinOp("*", t, y), lambda t: NLBinOp("/", t, y), lambda t: NLBinOp("/", y, t), lambda t: NLBinOp("+", t, x),
                   lambda t: NLBinOp("**", y, t), lambda t: NLBinOp("**", t, NLConst(rng.choice((-2.0, -0.5, 0.5, 1.5, 3.0)))),
-                  lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("*", NLConst(rng.choice((1e-3, 7.0, 1e8))), t)]
-        cleared = 0
-        rounded = NLBinOp("+", NLConst(1.0), NLConst(1e-16))
+                  lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("-", t, NLBinOp("*", rounded, x)),
+                  lambda t: NLBinOp("+", t, NLBinOp("*", x, NLUnaryOp("log", NLBinOp("*", rounded, x)))), lambda t: NLBinOp("*", NLConst(rng.choice((1e-3, 7.0, 1e8))), t)]
+        cleared = unbounded = 0
         for number in 750 * [lost, rounded]:
             node = NLBinOp(rng.choice("*+"), number, rng.choice((x, y, NLUnaryOp("exp", x))))
             for _ in range(rng.randint(1, 4)):
                 node = rng.choice(shapes)(node)
-            boxes = [(low, low * rng.choice((1.0, 3.0, 1e3))) for low in (10.0 ** rng.uniform(-3, 2) for _ in range(2))]
-            if loses_constants(node, boxes.__getitem__, 1e-9, 1e-9) is not False:
+            boxes = [(low, low * rng.choice((1.0, 3.0, 1e3, math.inf))) for low in (10.0 ** rng.uniform(-3, 2) for _ in range(2))]
+            if loses_constants(node, boxes.__getitem__, 1e-9, 1e-9):
                 continue
             cleared += 1
+            unbounded += math.inf in (boxes[0][1], boxes[1][1])
+            boxes = [(low, min(high, 10.0 ** rng.uniform(3, 14))) for low, high in boxes]
             for _ in range(3):
                 point = [rng.choice((*box, rng.uniform(*box))) for box in boxes]
                 exact = precise_value(node, point)
@@ -979,7 +982,7 @@ class CertificationTests(Case):
                     continue  # exp(448)**-2 underflows, and is a divisor
                 if exact is not None:
                     self.assertAlmostEqual(value, exact, delta=2.2e-9 + 1e-12 * abs(exact))
-        self.assertGreater(cleared, 200)
+        self.assertGreater(min(cleared, unbounded), 200)
 
     def test_rounded_coefficients_of_terms_that_cancel(self):
         # (1 + 1e-16)*sqr(y) is only rounded, but the other terms cancel sqr(y): 1e-16*1e18 = 100 decides at y = 1e9
@@ -990,18 +993,33 @@ class CertificationTests(Case):
             for bound, upper, kind in itertools.product(("1e9", "inf"), (1, 4), ("nlp", "qcp")):
                 self.refused(f"Positive Variables x, y, w; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= {row}; "
                              f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
-        self.refused("Positive Variables x, y, z; x.up = 1; y.up = 1e9; z.up = 1; Equation e; "
-                     f"e.. sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other}); Model m /all/; Solve m using nlp min x;",
+        # Nor may other terms, bounds or equations hide it
+        for bounds, row, more in (("", f"sqr(x) =g= 2 - ({base}) + sqr(z)", ""), ("z.up = 1;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
+                                  ("z.up = 1; y.up = 1e9;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
+                                  ("", f"sqr(x) =g= 2 - (z - {other})", "Equation f; f.. z =e= (1 + 1e-16)*sqr(y);")):
+            for upper, kind in itertools.product((4,) if more else (1, 4), ("nlp", "qcp")):  # the solver is slow on the other
+                self.refused(f"Positive Variables x, y, z; x.up = {upper}; {bounds} Equation e; e.. {row}; {more} Model m /all/; "
+                             f"Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+        self.refused(f"Variable o; Positive Variables x, y; Equation e; e.. o =e= sqr(x) + 2 - ({base}); Model m /all/; Solve m using nlp min o;",
                      self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+
+    def test_rounding_does_not_matter_for_a_verified_solution(self):
+        # Prices and quantities on both sides, without bounds; a solution of a square system is checked itself
+        source = ("Scalar t / 0.15 /; Positive Variables x, p, q; p.l = 1; q.l = 1; x.l = 1; Equations e, f, g; "
+                  "e.. (1 + t)*p*q =e= p*x*0.7*1.1; f.. p*q =e= 1/3*x*x; g.. p + q/3 =e= 2; Model m / {} /; Solve m using {};")
+        ratio = 0.7 * 1.1 / 1.15  # q = ratio*x and p = x/(3*ratio)
+        for models, kind in (("e, f, g", "cns"), ("e.x, f.p, g.q", "mcp")):
+            self.accepted(source.format(models, kind), 2 / (1 / (3 * ratio) + ratio / 3))
 
     def test_rounded_coefficients_of_ordinary_rows(self):
         # Far more than rounding can do to them is needed to change what these rows say
         for row in ("x + y/3 + sqr(max(0, x - 5))", "x + 1/3*y + sqr(y)/7", "sqr(x) + sqr(y/3)", "x + sqr(y/3 + 0.1)",
-                    "x*(0.3*p**(1/3) + (1 - 0.3)*q**(1/3))**3/(1 + t)", "x*(1 + t) + p*q*(1 + t)"):
+                    "x*(0.3*p**(1/3) + (1 - 0.3)*q**(1/3))**3/(1 + t)", "x*(1 + t) + p*q*(1 + t)", "x + p/q/3",
+                    "x*1.1 + p*log(p*0.7*1.1)/3", "x + sum(i, 0.3**ord(i)*log(p + 1/3))"):
             for bound in ("100", "1e6", "inf"):
                 with self.subTest(row, bound=bound):
                     problem = GAMSRuntime(check_only=True).run_source(
-                        "Scalar t / 0.15 /; Positive Variables x, y, p, q; x.lo = 0.1; x.up = 9; y.l = 1; p.l = 1; q.l = 1; "
+                        "Set i / 1*3 /; Scalar t / 0.15 /; Positive Variables x, y, p, q; x.lo = 0.1; x.up = 9; y.l = 1; p.l = 1; q.l = 1; "
                         f"y.up = {bound}; p.up = {bound}; q.up = {bound}; Equation e; e.. {row} =g= 1; Model m /all/; "
                         "Solve m using nlp min x;").solves[-1].problem
                     self.assertEqual(misjudged_rows(problem, []), [])

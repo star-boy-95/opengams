@@ -201,7 +201,7 @@ class _Newton:
         self.best: tuple[float, list[float]] = (math.inf, self.start)
         self.polished = self.start
         # Whether the rows lost constants when they were generated, and only the equations as written are right
-        self.exact = self._loses_constants() or bool(misjudged_rows(problem, self.start))
+        self.exact = self._loses_constants() or bool(misjudged_rows(problem, self.start, rounding=False))
         self.slopes = self._exact_slopes() if self.exact else {}
         # Proximal term: weight * (x - center) / col_scale is added to the matched rows
         self.weight = 0.0

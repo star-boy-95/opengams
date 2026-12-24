@@ -66,10 +66,6 @@ class NLNode:
         """The value alone, which may exist where the gradient does not."""
         return self._sweep(x)[1][id(self)]
 
-    def node_values(self, x: list[float]) -> list[float]:
-        """The value of everything in the graph; that of the graph itself comes last."""
-        return list(self._sweep(x)[1].values())
-
     def _sweep(self, x: list[float]) -> tuple[list[NLNode], dict[int, float]]:
         """All nodes below this one, children first, and their values."""
         # Iterative post-order topological sort (avoids Python RecursionError on large sums)
