@@ -199,22 +199,19 @@ class Oracle:
             return self.key(x[2], env) in self.sets[x[1]]
         if kind == "not":
             return not self.truth(x[1], env)
-        if kind in ("and", "or", "dollar"):
-            kind, sides = "or" if kind == "or" else "and", []
-            for side in (x[2], x[1]) if x[0] == "dollar" else (x[1], x[2]):
-                if x[0] == "dollar" and sides == [False]:
-                    return False
-                try:
-                    sides.append(self.truth(side, env))
-                except ERRORS as exc:
-                    sides.append(exc)
-            a, b = sides
-            if kind == "and" and any(s is False for s in sides) and any(isinstance(s, Exception) for s in sides):
-                raise EvaluationError("order-dependent", 0)  # see FEATURE_SUPPORT.md
-            for side in sides:
-                if isinstance(side, Exception):
-                    raise side
-            return (a and b) if kind == "and" else (a or b)
+        if kind == "dollar":
+            return self.truth(x[2], env) and self.truth(x[1], env)
+        if kind == "and":
+            if self.truth(x[1], env):
+                return self.truth(x[2], env)
+            try:
+                self.truth(x[2], env)
+            except ERRORS:  # an error after a false condition may go unnoticed, see FEATURE_SUPPORT.md
+                raise EvaluationError("order-dependent", 0) from None
+            return False
+        if kind == "or":
+            a, b = self.truth(x[1], env), self.truth(x[2], env)
+            return a or b
         if kind == "sameas":
             return self.label(x[1], env) == self.label(x[2], env)
         if kind == "cmp":

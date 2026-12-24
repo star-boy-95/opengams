@@ -35,8 +35,8 @@ from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_sub
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
-    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Scope, Unit, conjuncts, has_varying_lag,
-    unwind_left
+    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
+    has_varying_lag, special, unwind_left
 )
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
@@ -1399,15 +1399,24 @@ class GAMSRuntime:
     def _exec_loop(self, stmt: ast.LoopStmt, env: IndexEnv) -> None:
         """Visit the domain in the order of the labels; conditions are tested as the loop proceeds.
 
-        Sets in the condition choose the tuples in advance. A tuple they left out can only be due after
-        such a set, or a singleton set used as its index, has grown; then all later tuples are visited.
+        Sets in the condition choose the tuples in advance, up to the first part that may fail. A tuple
+        they left out can only be due after such a set, or a singleton set used as its index, has grown,
+        or after an earlier part has met a special value; then all later tuples are visited.
         """
         conds = conjuncts(stmt.domain.cond)
-        sets = [c for c in conds if isinstance(c, ast.SymbolRef) and c.attr is None
-                and c.name not in self.ctx.params and not has_varying_lag(c)]
-        watched = [found for c in sets if (found := self.ev.find_set(c.name)) is not None]
 
         def compiled(scope: Scope) -> Callable[[Frame], tuple[list[tuple[str, str, type]], Iterator[list[Key]]]]:
+            sets: list[ast.Expr] = []
+            params: list[Records] = []
+            finite: list[Records] = []  # what the parts before the last of the sets rely on
+            for cond in conds:
+                if isinstance(cond, ast.SymbolRef) and cond.attr is None and cond.name not in self.ctx.params \
+                        and not has_varying_lag(cond):
+                    sets.append(cond)
+                    finite = list(params)
+                if not self.ev.is_safe_condition(cond, params):
+                    break
+            watched = [found for c in sets if (found := self.ev.find_set(c.name)) is not None]
             domain = self.ev.domain(stmt.domain.items, sets, scope, stmt.line)
             walk, scan = domain.walk(), domain.scan()
             binds = [*domain.free, *domain.implied.items()]
@@ -1420,21 +1429,23 @@ class GAMSRuntime:
                 return [self.rank(key) for key in keys]
 
             def tuples(f: Frame) -> Iterator[list[Key]]:
-                found = [[tuple([f[slot] for slot in bind.slots]) for _, bind in binds] for _ in walk(f)]
-                found.sort(key=place)
+                last: Optional[list[list[int]]] = None
                 symbols = [*watched, *(bind.set for bind in scope.unit.singles.values() if bind.set is not None)]
                 before = [symbol.grown for symbol in symbols]
-                for keys in found:
-                    yield keys
-                    if [symbol.grown for symbol in symbols] != before:
-                        break
-                else:
-                    return
-                last = place(keys)
+                if not special(finite):
+                    found = [[tuple([f[slot] for slot in bind.slots]) for _, bind in binds] for _ in walk(f)]
+                    found.sort(key=place)
+                    for keys in found:
+                        yield keys
+                        if special(finite) or [symbol.grown for symbol in symbols] != before:
+                            last = place(keys)
+                            break
+                    else:
+                        return
                 scope.unit.read_singles(f)
                 for _ in scan(f):
                     keys = [tuple([f[slot] for slot in bind.slots]) for _, bind in binds]
-                    if place(keys) > last:
+                    if last is None or place(keys) > last:
                         yield keys
                         scope.unit.read_singles(f)
 

@@ -816,9 +816,9 @@ class Evaluator:
         if len(steps) == 1 and self.is_safe_condition(spine[0].right, params):
             op, right = steps[0]
             if op == "and":
-                return lambda f: start(f) & right(f) if _special(params) else start(f) and right(f)
+                return lambda f: start(f) & right(f) if special(params) else start(f) and right(f)
             if op == "or":
-                return lambda f: start(f) | right(f) if _special(params) else start(f) or right(f)
+                return lambda f: start(f) | right(f) if special(params) else start(f) or right(f)
 
         def run(f: Frame) -> bool:
             acc = start(f)
@@ -979,15 +979,26 @@ class Evaluator:
             atoms.append(Atom(symbol, plan.parts))
             if not sc.controls(ref.name):
                 sc.implied[ref.name] = implied[ref.name] = Bind(symbol, plan.slots)
-        rest: list[Test] = []
+        out = Domain(free, atoms, self.rt.rank, implied)
+        filters_only, safe = len(atoms), True
+        params: list[Records] = []
         for cond in conds:
             test, atom = self.cond(cond, sc), self._atom(cond, sc)
-            if atom is None:
-                rest.append(test)
-                atom = self._atom(_implied(cond), sc)
-            if atom is not None:
-                atoms.append(atom)
-        return Domain(free, atoms, rest, self.rt.rank, implied)
+            exact = atom is not None  # the atom says all that the condition says
+            atom = atom or self._atom(_implied(cond), sc)
+            if atom is not None and safe:
+                if params:
+                    out.later.append(atom)
+                    out.finite = list(params)
+                else:
+                    atoms.append(atom)
+            if not (exact and safe):
+                out.rest.append(test)
+            if not (exact and safe and not params):
+                out.tests.append(test)
+            safe = safe and self.is_safe_condition(cond, params)
+        out.filters = atoms[:filters_only]
+        return out
 
     def _factors(self, body: ast.Expr, conds: Sequence[ast.Expr] = ()) -> tuple[list[ast.Expr], list[Records]]:
         """Factors of a product that may be used as drivers, and what must hold no special value.
@@ -1018,22 +1029,12 @@ class Evaluator:
         drivers: list[ast.Expr] = []
         params: list[Records] = []
         if expr.func == "sum":
-            term, own = body, []  # the conditions of the body
-            while isinstance(term, ast.DollarCond):
-                own += conjuncts(term.cond)
-                term = term.expr
-            # They may only keep the ones of the domain from being evaluated where those cannot fail
-            safe = all([self.is_safe_condition(c, params) for c in conds])
-            if safe and not params:
-                body, conds = term, conds + own
-            factors, finite = self._factors(body, conds)
-            if factors:
-                drivers, params = factors, finite
-            elif safe and params:
-                drivers = own
+            while isinstance(body, ast.DollarCond):  # the outermost condition comes first
+                conds += conjuncts(body.cond)
+                body = body.expr
+            drivers, params = self._factors(body, conds)
         domain = self.domain(expr.domain.items, conds, inner, expr.line)
-        atoms = [atom for ref in drivers
-                 if (atom := self._atom(ref, inner) or self._atom(_implied(ref), inner)) is not None]
+        atoms = [atom for ref in drivers if (atom := self._atom(ref, inner)) is not None]
         return domain.walk(atoms, params, ordered), inner, body
 
     def _aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Number:
@@ -1316,7 +1317,7 @@ class Evaluator:
                 acc = acc.const
             if not acc:
                 for check, safe, params in checks:
-                    if not safe or _special(params):
+                    if not safe or special(params):
                         check(f)
                 return 0.0
             for op, combine, factor in varying:
@@ -1491,13 +1492,22 @@ class _Total:
 
 @dataclass
 class Domain:
-    """Indices under control, the records that restrict them, and the remaining conditions."""
+    """Indices under control, the records that restrict them, and the remaining conditions.
+
+    Conditions apply in order: one that may fail is evaluated wherever the ones before it hold, so
+    no atom of a later condition may rule out a tuple first. ``later`` are the atoms that may as
+    long as nothing in ``finite`` holds a special value.
+    """
 
     free: list[tuple[str, Bind]]
     atoms: list[Atom]
-    rest: list[Test]
     rank: Callable[[Key], Any]
     implied: dict[str, Bind]
+    filters: list[Atom] = field(default_factory=list)  # the atoms that are set filters, not conditions
+    later: list[Atom] = field(default_factory=list)
+    finite: list[Records] = field(default_factory=list)
+    rest: list[Test] = field(default_factory=list)  # conditions to test besides atoms and later
+    tests: list[Test] = field(default_factory=list)  # conditions to test besides atoms alone
 
     def walk(self, drivers: Sequence[Atom] = (), finite: Sequence[Records] = (), ordered: bool = False) -> Step:
         """Compile an iterator that fills the slots of the indices, tuple by tuple.
@@ -1506,21 +1516,25 @@ class Domain:
         in ``finite`` holds a special value. With ``ordered`` the tuples come in the order
         of the Cartesian product.
         """
-        plan = _Plan(self.free, [*self.atoms, *drivers], self.rank)
-        walk = plan.compile()
-        walk = _filtered(_sorted(walk, self.free) if ordered and not plan.in_order else walk, self.rest)
-        if not drivers or not finite:
-            return walk
-        sparse, dense = walk, self.walk(ordered=ordered)
+        def join(atoms: Sequence[Atom], tests: list[Test]) -> Step:
+            plan = _Plan(self.free, [*self.atoms, *atoms], self.rank)
+            walk = plan.compile()
+            return _filtered(_sorted(walk, self.free) if ordered and not plan.in_order else walk, tests)
+
+        sparse = join([*self.later, *drivers], self.rest)
+        params = [*self.finite, *(finite if drivers else ())]
+        if not params:
+            return sparse
+        dense = join([], self.tests)
 
         def choose(f: Frame) -> Iterator[None]:
-            return dense(f) if _special(finite) else sparse(f)
+            return dense(f) if special(params) else sparse(f)
 
         return choose
 
     def scan(self) -> Step:
-        """Every tuple of the indices in label order, one at a time; the records are tested as they are by then."""
-        return _filtered(_nest([_scan(bind) for _, bind in self.free], []), [*map(_test, self.atoms), *self.rest])
+        """Every tuple of the indices in label order, one at a time, without the conditions."""
+        return _filtered(_nest([_scan(bind) for _, bind in self.free], []), [_test(atom) for atom in self.filters])
 
 
 class _Plan:
@@ -1764,7 +1778,7 @@ def _implied(cond: ast.Expr) -> Optional[ast.Expr]:
     return None
 
 
-def _special(params: Sequence[Records]) -> bool:
+def special(params: Sequence[Records]) -> bool:
     """Whether any of them may hold a value for which 0 * x is not 0."""
     for records in params:
         if records.special:

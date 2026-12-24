@@ -266,6 +266,47 @@ class SpecialValueTables(Case):
             with self.subTest(text), self.assertRaisesRegex(EvaluationError, message):
                 run(self.SPARSE + text)
 
+    def test_conditions_apply_in_order(self):
+        """An inner or later filter does not hide an outer or earlier condition that fails; the other way round it does."""
+        solve = " Model m /all/; solve m using nlp minimizing o;"
+        failing = {"1/t(i)": "Division by zero", "i.val": "Cannot convert set label",
+                   "p(i)*c(i) >= 0": "zero and infinity", "p(i+(1/t(i)))": "Division by zero"}
+        cases = [  # with the failing condition first; with the filter first
+            ("z = sum(i, (5$p(i))$({0}));", "z = sum(i, (5$({0}))$p(i));"),
+            ("z = sum(i, ((5$p(i))$t(i))$({0}));", "z = sum(i, ((5$({0}))$t(i))$p(i));"),
+            ("z = sum(i$({0}), 5$p(i));", "z = sum(i$p(i), 5$({0}));"),
+            ("z = sum(i$(p(i)$({0})), 5);", "z = sum(i$(({0})$p(i)), 5);"),
+            ("z = sum(i$(({0}) and p(i)), 5);", "z = sum(i$(p(i) and ({0})), 5);"),
+            ("z = sum(i$(({0}) and p(i) > 0), 5);", "z = sum(i$(p(i) > 0 and ({0})), 5);"),
+            ("z = smax(i$(({0}) and d(i)), 5);", "z = smax(i$(d(i) and ({0})), 5);"),
+            ("r(i) = (5$p(i))$({0}); z = sum(i, r(i));", "r(i) = (5$({0}))$p(i); z = sum(i, r(i));"),
+            ("r(i)$(p(i)$({0})) = 5; z = sum(i, r(i));", "r(i)$(({0})$p(i)) = 5; z = sum(i, r(i));"),
+            ("r(i)$({0}) = 5$p(i); z = sum(i, r(i));", "r(i)$p(i) = 5$({0}); z = sum(i, r(i));"),
+            ("none(i)$(({0}) and p(i)) = 0; z = 5;", "none(i)$(p(i) and ({0})) = 0; z = 5;"),
+            ("d(i)$(({0}) and p(i)) = no; z = 5;", "d(i)$(p(i) and ({0})) = no; z = 5;"),
+            ("loop(i$(({0}) and d(i)), z = 5;);", "loop(i$(d(i)$t(i)), z = 5$({0}););"),
+            ("loop(i$(d(i)$({0})), z = 5;);", "loop(d(i)$({0}), z = 5;);"),
+            ("z = 5; e.. o =e= sum(i, (x(i)$p(i))$({0}));" + solve, "z = 5; e.. o =e= sum(i, (x(i)$({0}))$p(i));" + solve),
+            ("z = 5; e.. o =e= 1; g(i)$(({0}) and p(i)).. x(i) =e= 1;" + solve,
+             "z = 5; e.. o =e= 1; g(i)$(p(i) and ({0})).. x(i) =e= 1;" + solve),
+        ]
+        head = self.SPARSE + "Set d(i) /1/; Equation g(i);\n"
+        for condition, message in failing.items():
+            for first, second in cases:
+                with self.subTest(first.format(condition)), self.assertRaisesRegex(EvaluationError, message):
+                    run(head + first.format(condition), check_only=" solve" in first)
+                if condition == "p(i+(1/t(i)))":  # false for the only tuple
+                    continue
+                with self.subTest(second.format(condition)):
+                    self.expect(run(head + second.format(condition), check_only=" solve" in second), z=5.0)
+
+    def test_loop_meets_infinity_on_the_way(self):
+        """The filter d chooses the tuples until the condition before it can fail."""
+        ctx = run(self.SPARSE + "Set d(i) /1/; c('b') = 3; loop(i$(p(i)*c(i) >= 0 and d(i)), z = z + 1; d('b') = yes;);")
+        self.expect(ctx, z=2.0)
+        with self.assertRaisesRegex(EvaluationError, "zero and infinity"):
+            run(self.SPARSE + "Set d(i) /1/; c('b') = 3; loop(i$(p(i)*c(i) >= 0 and d(i)), c('b') = inf;);")
+
     def test_zero_coefficient_does_not_hide_a_failing_constant(self):
         lag, label = "Division by zero", "Cannot convert set label"
         cases = {
