@@ -219,42 +219,74 @@ def load_ogdx(
                 raise OpenGAMSError(f"Symbol {name!r} not found in OGDX file")
             want.add(low)
 
-    for low, sdata in sets_map.items():
-        if want is not None and low not in want:
-            continue
-        sym = ctx.sets.get(low)
-        if sym is None:
-            sym = SetSymbol(
-                name=low,
-                domain=sdata.get("domain", []),
-                description=sdata.get("description", ""),
-            )
-        else:
-            sym.elements.clear()
-            sym.element_set.clear()
-            sym.element_descs.clear()
-        for elem in sdata.get("elements", []):
-            sym.add(tuple(str(x).lower() for x in elem))
-        ctx.sets[low] = sym
+    def _require_dict(val: Any, ctx_msg: str) -> dict[str, Any]:
+        if not isinstance(val, dict):
+            raise OpenGAMSError(f"Malformed OGDX file {target}: {ctx_msg} must be an object")
+        return val
 
-    for low, pdata in params_map.items():
+    def _require_list(val: Any, ctx_msg: str) -> list[Any]:
+        if not isinstance(val, list):
+            raise OpenGAMSError(f"Malformed OGDX file {target}: {ctx_msg} must be a list")
+        return val
+
+    def _parse_domain(val: Any, ctx_msg: str) -> list[str]:
+        raw_dom = _require_list(val, ctx_msg)
+        return [str(x).lower() for x in raw_dom]
+
+    def _parse_key(val: Any, ctx_msg: str) -> tuple[str, ...]:
+        raw_k = _require_list(val, ctx_msg)
+        return tuple(str(x).lower() for x in raw_k)
+
+    # Stage all validated symbol payloads BEFORE mutating ctx (fully transactional load)
+    staged_sets: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
+    for low, sdata_raw in sets_map.items():
         if want is not None and low not in want:
             continue
+        sdata = _require_dict(sdata_raw, f"set {low!r}")
+        dom = _parse_domain(sdata.get("domain", []), f"set {low!r}.domain")
+        desc = str(sdata.get("description", ""))
+        elems_raw = _require_list(sdata.get("elements", []), f"set {low!r}.elements")
+        elems = [_parse_key(el, f"set {low!r}.elements[{i}]") for i, el in enumerate(elems_raw)]
+        staged_sets.append((low, dom, desc, elems))
+
+    staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
+    # Build a temporary set lookup including staged sets for domain validation
+    staged_set_elems = {low: set(elems) for low, _, _, elems in staged_sets}
+    for low, pdata_raw in params_map.items():
+        if want is not None and low not in want:
+            continue
+        pdata = _require_dict(pdata_raw, f"parameter {low!r}")
+        dom = _parse_domain(pdata.get("domain", []), f"parameter {low!r}.domain")
+        desc = str(pdata.get("description", ""))
+        is_scalar = bool(pdata.get("is_scalar", False))
         existing_sym = ctx.params.get(low)
-        sym = existing_sym
-        if sym is None:
-            sym = ParamSymbol(
-                name=low,
-                domain=pdata.get("domain", []),
-                description=pdata.get("description", ""),
-                is_scalar=bool(pdata.get("is_scalar", False)),
-            )
-        # Validate all entries against declared domain of existing ctx parameter before mutating state
+        eff_domain = existing_sym.domain if existing_sym is not None else dom
+        vals_raw = _require_list(pdata.get("values", []), f"parameter {low!r}.values")
         parsed_entries: list[tuple[tuple[str, ...], bool, Optional[float]]] = []
-        for rec in pdata.get("values", []):
-            key = tuple(str(x).lower() for x in rec.get("key", []))
-            if existing_sym is not None and sym.domain:
-                _validate_param_key_domain(ctx, low, sym.domain, key)
+        for idx_r, rec_raw in enumerate(vals_raw):
+            rec = _require_dict(rec_raw, f"parameter {low!r}.values[{idx_r}]")
+            key = _parse_key(rec.get("key", []), f"parameter {low!r}.values[{idx_r}].key")
+            if existing_sym is not None and eff_domain:
+                if len(key) != len(eff_domain):
+                    raise OpenGAMSError(
+                        f"Parameter {low!r} expects {len(eff_domain)} index(es) for domain {eff_domain}, got {key!r}"
+                    )
+                for pos, dom_name in enumerate(eff_domain):
+                    if dom_name == "*":
+                        continue
+                    if dom_name in staged_set_elems:
+                        if (key[pos],) not in staged_set_elems[dom_name]:
+                            raise OpenGAMSError(
+                                f"Domain violation loading parameter {low!r}: "
+                                f"element {key[pos]!r} is not in set {dom_name!r}"
+                            )
+                    else:
+                        dset = ctx.resolve_set(dom_name)
+                        if dset is not None and (key[pos],) not in dset.element_set:
+                            raise OpenGAMSError(
+                                f"Domain violation loading parameter {low!r}: "
+                                f"element {key[pos]!r} is not in set {dom_name!r}"
+                            )
             raw_val = rec.get("value")
             is_eps = bool(rec.get("eps")) or (
                 isinstance(raw_val, str) and raw_val.strip().upper() == "EPS"
@@ -264,7 +296,78 @@ def load_ogdx(
             else:
                 val = _parse_num(raw_val)
                 parsed_entries.append((key, False, val))
+        staged_params.append((low, dom, desc, is_scalar, parsed_entries))
 
+    staged_vars: list[
+        tuple[
+            str,
+            list[str],
+            VarType,
+            str,
+            list[tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]],
+        ]
+    ] = []
+    for low, vdata_raw in vars_map.items():
+        if want is not None and low not in want:
+            continue
+        vdata = _require_dict(vdata_raw, f"variable {low!r}")
+        dom = _parse_domain(vdata.get("domain", []), f"variable {low!r}.domain")
+        desc = str(vdata.get("description", ""))
+        vtype_str = str(vdata.get("type", "free")).lower()
+        try:
+            vtype = VarType(vtype_str)
+        except ValueError:
+            vtype = VarType.FREE
+        recs_raw = _require_list(vdata.get("records", []), f"variable {low!r}.records")
+        parsed_vrecs: list[
+            tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]
+        ] = []
+        for idx_r, rec_raw in enumerate(recs_raw):
+            rec = _require_dict(rec_raw, f"variable {low!r}.records[{idx_r}]")
+            key = _parse_key(rec.get("key", []), f"variable {low!r}.records[{idx_r}].key")
+            lvl = _parse_num(rec.get("level"))
+            mrg = _parse_num(rec.get("marginal"))
+            lo = _parse_num(rec.get("lower"))
+            up = _parse_num(rec.get("upper"))
+            parsed_vrecs.append((key, lvl, mrg, lo, up))
+        staged_vars.append((low, dom, vtype, desc, parsed_vrecs))
+
+    staged_eqs: list[
+        tuple[str, list[str], str, list[tuple[tuple[str, ...], Optional[float], Optional[float]]]]
+    ] = []
+    for low, edata_raw in eqs_map.items():
+        if want is not None and low not in want:
+            continue
+        edata = _require_dict(edata_raw, f"equation {low!r}")
+        dom = _parse_domain(edata.get("domain", []), f"equation {low!r}.domain")
+        desc = str(edata.get("description", ""))
+        recs_raw = _require_list(edata.get("records", []), f"equation {low!r}.records")
+        parsed_erecs: list[tuple[tuple[str, ...], Optional[float], Optional[float]]] = []
+        for idx_r, rec_raw in enumerate(recs_raw):
+            rec = _require_dict(rec_raw, f"equation {low!r}.records[{idx_r}]")
+            key = _parse_key(rec.get("key", []), f"equation {low!r}.records[{idx_r}].key")
+            lvl = _parse_num(rec.get("level"))
+            mrg = _parse_num(rec.get("marginal"))
+            parsed_erecs.append((key, lvl, mrg))
+        staged_eqs.append((low, dom, desc, parsed_erecs))
+
+    # Commit staged symbols atomically now that all validation succeeded
+    for low, dom, desc, elems in staged_sets:
+        sym = ctx.sets.get(low)
+        if sym is None:
+            sym = SetSymbol(name=low, domain=dom, description=desc)
+        else:
+            sym.elements.clear()
+            sym.element_set.clear()
+            sym.element_descs.clear()
+        for elem in elems:
+            sym.add(elem)
+        ctx.sets[low] = sym
+
+    for low, dom, desc, is_scalar, parsed_entries in staged_params:
+        sym = ctx.params.get(low)
+        if sym is None:
+            sym = ParamSymbol(name=low, domain=dom, description=desc, is_scalar=is_scalar)
         sym.values.clear()
         if hasattr(sym, "eps_keys"):
             sym.eps_keys.clear()
@@ -276,22 +379,10 @@ def load_ogdx(
                 sym.set(key, val)
         ctx.params[low] = sym
 
-    for low, vdata in vars_map.items():
-        if want is not None and low not in want:
-            continue
-        vtype_str = str(vdata.get("type", "free")).lower()
-        try:
-            vtype = VarType(vtype_str)
-        except ValueError:
-            vtype = VarType.FREE
+    for low, dom, vtype, desc, parsed_vrecs in staged_vars:
         sym = ctx.vars.get(low)
         if sym is None:
-            sym = VarSymbol(
-                name=low,
-                domain=vdata.get("domain", []),
-                var_type=vtype,
-                description=vdata.get("description", ""),
-            )
+            sym = VarSymbol(name=low, domain=dom, var_type=vtype, description=desc)
         else:
             sym.level.clear()
             sym.marginal.clear()
@@ -300,12 +391,7 @@ def load_ogdx(
             if hasattr(sym, "fixed"):
                 sym.fixed.clear()
         dlo, dup = sym.default_bounds()
-        for rec in vdata.get("records", []):
-            key = tuple(str(x).lower() for x in rec.get("key", []))
-            lvl = _parse_num(rec.get("level"))
-            mrg = _parse_num(rec.get("marginal"))
-            lo = _parse_num(rec.get("lower"))
-            up = _parse_num(rec.get("upper"))
+        for key, lvl, mrg, lo, up in parsed_vrecs:
             if lvl is not None:
                 sym.level[key] = lvl
             if mrg is not None:
@@ -328,23 +414,14 @@ def load_ogdx(
                     sym.upper[key] = up
         ctx.vars[low] = sym
 
-    for low, edata in eqs_map.items():
-        if want is not None and low not in want:
-            continue
+    for low, dom, desc, parsed_erecs in staged_eqs:
         sym = ctx.eqs.get(low)
         if sym is None:
-            sym = EqSymbol(
-                name=low,
-                domain=edata.get("domain", []),
-                description=edata.get("description", ""),
-            )
+            sym = EqSymbol(name=low, domain=dom, description=desc)
         else:
             sym.level.clear()
             sym.marginal.clear()
-        for rec in edata.get("records", []):
-            key = tuple(str(x).lower() for x in rec.get("key", []))
-            lvl = _parse_num(rec.get("level"))
-            mrg = _parse_num(rec.get("marginal"))
+        for key, lvl, mrg in parsed_erecs:
             if lvl is not None:
                 sym.level[key] = lvl
             if mrg is not None:

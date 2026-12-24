@@ -401,11 +401,11 @@ class NLBinOp(NLNode):
             adjoints[rid] = adjoints.get(rid, 0.0) - (adj * (a / b)) / b
         elif op == "**":
             if isinstance(self.right, NLConst):
-                if abs(b) < 1e-15:
+                if b == 0.0:
                     da = 0.0
-                elif abs(b - 1.0) < 1e-15:
+                elif b == 1.0:
                     da = 1.0
-                elif abs(b - 2.0) < 1e-15:
+                elif b == 2.0:
                     da = 2.0 * a
                 elif a == 0.0:
                     if b < 1.0:

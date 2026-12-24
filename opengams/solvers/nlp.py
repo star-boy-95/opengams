@@ -220,18 +220,32 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             return val, grad
 
         def compute_violations(xv: list[float]) -> tuple[float, float]:
-            """Return (max_unscaled_violation, max_scaled_violation)."""
+            """Return (max_unscaled_or_rownorm_violation, max_scaled_violation).
+
+            Includes row-norm division when row_norm < 1.0 to match verify_primal_feasibility,
+            preventing premature outer-loop exit on rows like `0.6*x <= 2.5`.
+            """
             mv_raw = 0.0
             mv_scaled = 0.0
             for idx, eq in enumerate(eq_constraints):
-                c, _ = eq.eval_residual(xv)
+                c, cg = eq.eval_residual(xv)
                 ac = abs(c)
-                mv_raw = max(mv_raw, ac)
+                if eq.is_linear and eq.linear_coeffs:
+                    rn = max((abs(v) for v in eq.linear_coeffs.values()), default=1.0)
+                else:
+                    rn = max((abs(v) for v in cg.values()), default=1.0)
+                eff_v = max(ac, ac / rn) if (0.0 < rn < 1.0) else ac
+                mv_raw = max(mv_raw, eff_v)
                 mv_scaled = max(mv_scaled, ac / eq_scales[idx])
             for idx, (eq, sgn) in enumerate(ineq_constraints):
-                r, _ = eq.eval_residual(xv)
+                r, rg = eq.eval_residual(xv)
                 gv = max(0.0, sgn * r)
-                mv_raw = max(mv_raw, gv)
+                if eq.is_linear and eq.linear_coeffs:
+                    rn = max((abs(v) for v in eq.linear_coeffs.values()), default=1.0)
+                else:
+                    rn = max((abs(v) for v in rg.values()), default=1.0)
+                eff_v = max(gv, gv / rn) if (0.0 < rn < 1.0) else gv
+                mv_raw = max(mv_raw, eff_v)
                 mv_scaled = max(mv_scaled, gv / ineq_scales[idx])
             return mv_raw, mv_scaled
 
@@ -867,11 +881,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if abs(x[j]) > 10.0 or abs(grad_l) < 1e-3:
                         large_checks_done += 1
                         max_step = min(max(1.0, abs(x[j])), dist_to_bnd)
-                        imp_tol = max(1e-6, 1e-12 * abs(cur_min_obj))
-                        local_tol = max(1e-9, 1e-13 * abs(cur_min_obj))
+                        obj_ulp = math.ulp(max(1.0, abs(cur_min_obj)))
+                        imp_tol = max(1e-6, 64.0 * obj_ulp)
+                        local_tol = max(1e-9, 16.0 * obj_ulp)
                         try:
                             xp_small = list(x)
-                            xp_small[j] = x[j] + 0.01 * max_step * d_sign
+                            xp_small[j] = x[j] + 0.05 * max_step * d_sign
                             sv1, sv2 = compute_violations(xp_small)
                             if sv1 <= max(1e-6, base_vraw + 1e-9) and sv2 <= max(1e-6, base_vscl + 1e-9):
                                 po_small, _ = eval_objective_raw(xp_small)
@@ -998,7 +1013,7 @@ def _find_eliminable_obj_eq(
     containing: list[EquationIR] = []
     for eq in problem.equations:
         if eq.is_linear:
-            if abs(eq.linear_coeffs.get(obj_col, 0.0)) > 1e-15:
+            if eq.linear_coeffs.get(obj_col, 0.0) != 0.0:
                 containing.append(eq)
         else:
             if eq.nl_node is None:

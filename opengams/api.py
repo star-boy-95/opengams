@@ -695,7 +695,7 @@ class Model:
         for eq, key, spec, diff in raw_eqs:
             row = len(eq_irs)
             if isinstance(diff, AffineExpr):
-                rhs_val = 0.0 if abs(diff.const) < 1e-15 else -diff.const
+                rhs_val = 0.0 if diff.const == 0.0 else -diff.const
                 remapped_coeffs = {col_map[c]: val for c, val in diff.coeffs.items()}
                 eq_irs.append(
                     EquationIR(
@@ -714,7 +714,7 @@ class Model:
                 remapped_node = _remap_nl_node(diff, col_map)
                 rhs_const = 0.0
                 if isinstance(spec.rhs.inner, AffineExpr) and spec.rhs.inner.is_constant():
-                    rhs_const = 0.0 if abs(spec.rhs.inner.const) < 1e-15 else float(spec.rhs.inner.const)
+                    rhs_const = 0.0 if spec.rhs.inner.const == 0.0 else float(spec.rhs.inner.const)
                 eq_irs.append(
                     EquationIR(
                         row=row,

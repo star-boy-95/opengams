@@ -1366,7 +1366,7 @@ class GAMSParser:
 BUILTIN_FUNCTIONS = {
     "exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "power",
     "sin", "cos", "tan", "arcsin", "arccos", "arctan",
-    "min", "max", "round", "floor", "ceil", "mod", "sign",
+    "min", "max", "round", "floor", "ceil", "trunc", "mod", "sign",
     "ord", "card", "sameas", "diag", "ifthen",
 }
 
