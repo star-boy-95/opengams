@@ -65,6 +65,10 @@ class Form:
     def is_constant(self) -> bool:
         return self.is_affine and not self.lin
 
+    def columns(self) -> set[int]:
+        found = set(self.lin) | {col for pair in self.quad for col in pair}
+        return found.union(*(arg.columns() for atom in self.atoms for arg in atom.args))
+
     def add(self, other: Form, factor: Fraction) -> Form:
         self.const += factor * other.const
         terms: list[tuple[dict[Any, Fraction], dict[Any, Fraction]]] = [
@@ -265,7 +269,7 @@ def _curvature(atom: Atom, u: Range) -> int:
         return 1
     if op in _LOGS or op in ("sqrt", "entropy"):
         return -1
-    if op != "pow":
+    if op != "pow" or abs(p - 1.0) < 1e-9:  # there a curve is hardly distinguishable from a rounded tangent
         return 0
     if p > 0.0 and p % 2.0 == 0.0:
         return 1
@@ -594,25 +598,23 @@ def _is_psd(quad: dict[tuple[int, int], Fraction], free: frozenset[int], sign: i
             exact[b][a] += sign * c / 2
     if any(exact[k][k] < 0 or not exact[k][k] and any(exact[k]) for k in range(n)):
         return False
-    # In floats first, for a unit diagonal. What is clearly definite or indefinite needs no exact numbers
+    # In floats first, for a unit diagonal. If the matrix stays definite after it is reduced by far more than the
+    # rounding errors of the elimination, it is definite. The size of the pivots alone would not show that
     size = [math.sqrt(exact[k][k]) or 1.0 for k in range(n)]
-    verdict = _eliminate([[float(value) / size[i] / size[j] for j, value in enumerate(row)] for i, row in enumerate(exact)],
-                         1e-14 * n * n)
-    if verdict is not None:
-        return verdict
-    return n <= _EXACT_PSD and bool(_eliminate(exact, 0))
+    margin = 1e-14 * n * n
+    scaled = [[float(value) / size[i] / size[j] - (margin if i == j else 0.0) for j, value in enumerate(row)]
+              for i, row in enumerate(exact)]
+    return _eliminate(scaled) or n <= _EXACT_PSD and _eliminate(exact)
 
 
-def _eliminate(m: list[list], margin: float) -> Optional[bool]:
-    """Whether a symmetric matrix is positive semidefinite; None if a pivot is within ``margin`` of 0."""
+def _eliminate(m: list[list]) -> bool:
+    """Whether a symmetric matrix is positive semidefinite. Overwrites it."""
     n = len(m)
     for k in range(n):
         pivot = m[k][k]
-        if pivot < -margin:
+        if pivot < 0:
             return False
-        if pivot <= margin:
-            if margin:
-                return None
+        if not pivot:
             if any(m[k][k + 1:]):
                 return False
             continue

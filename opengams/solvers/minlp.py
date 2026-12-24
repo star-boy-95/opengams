@@ -14,7 +14,7 @@ import math
 import time
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Iterable, Optional, Sequence
+from typing import Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
 from opengams.ir import (
@@ -52,12 +52,43 @@ from opengams.solvers.simplex import SimplexLPSolver
 FEAS_TOL = 1e-6
 INT_TOL = 1e-6
 PROOF_TOL = 1e-6  # accuracy of a nonlinear optimum, relative to the size of the objective without its constant
+CORRECTIONS = 20  # of multipliers, each of which may bring up another column, or a cut that does not fit
+MAX_LEVEL = 100  # shortcut: no bound if more unbounded columns need a correction; sparse elimination would allow more
+MAX_DIRECTIONS = 20
 CUT_ROUNDS = 30  # as long as they help
 NLP_ITERATIONS = 1000  # auglag needs a few hundred, or stalls
 
 _INTERRUPTS = (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
 _ERRORS = (ArithmeticError, ValueError, RecursionError)
 _Cut = tuple[EqSense, Line]
+
+
+def _has_valid_sign(sense: EqSense, weight: Union[float, Fraction]) -> bool:
+    """Whether weight*cut is not positive where the cut holds."""
+    return sense == EqSense.EQ or (weight > 0) == (sense == EqSense.LE)
+
+
+def _solve_exactly(rows: list[tuple[list[Fraction], Fraction]]) -> Optional[list[Fraction]]:
+    """A solution of linear equations, given as coefficients and right side, that uses the first columns it can."""
+    size = len(rows[0][0])
+    solved: list[tuple[int, list[Fraction], Fraction]] = []
+    for coefficients, value in rows:
+        row = list(coefficients)
+        for pivot, other, right in solved:
+            if factor := row[pivot]:
+                row = [a - factor * b if b else a for a, b in zip(row, other)]
+                value -= factor * right
+        found = next((k for k, a in enumerate(row) if a), None)
+        if found is None:
+            if value:
+                return None
+            continue
+        scale = row[found]
+        solved.append((found, [a / scale if a else a for a in row], value / scale))
+    solution = [Fraction(0)] * size
+    for pivot, row, value in reversed(solved):
+        solution[pivot] = value - sum(a * b for a, b in zip(row, solution) if a and b)
+    return solution
 
 
 @dataclass
@@ -409,6 +440,7 @@ class _Search:
         cuts: list[_Cut] = []
         primal: Optional[list[float]] = None
         infeasible = estimate == INF
+        around = False
         for n in range(rounds):
             # What single equations say about the box includes their tolerance, so an LP confirms it
             enough = target if n else self.best.value if self.best is not None else INF
@@ -421,13 +453,19 @@ class _Search:
                     raise Infeasible("no point of the linear relaxation is feasible")
                 if primal is None:
                     break
+                if primal[-1] > ROW_TOLERANCE and not around:
+                    around = self.add_cuts_around(cuts, box, point)
             else:
                 found, primal = self.lp_bound(cuts, box)
                 if primal is None:
                     infeasible = found == INF
                     if not infeasible:
-                        break
+                        if around or not self.add_cuts_around(cuts, box, point):
+                            break
+                        around = True
                     continue
+                if found == -INF and not around:  # the LP solver takes a tiny slope for 0
+                    around = self.add_cuts_around(cuts, box, point)
                 if n > 3 and found - bound < 0.05 * (target - bound):
                     break
                 bound = max(bound, found)
@@ -445,11 +483,24 @@ class _Search:
             except _ERRORS:
                 continue
 
+    def add_cuts_around(self, cuts: list[_Cut], box: Box, point: Sequence[float]) -> bool:
+        """Cuts on both sides of the point in each unbounded direction, without which the LP may be unbounded."""
+        endless = [col for row in self.rows if not row.form.is_affine for col in row.form.columns()
+                   if math.isinf(box.low[col]) or math.isinf(box.high[col])]
+        directions = list(dict.fromkeys(endless))[:MAX_DIRECTIONS]
+        for col in directions:
+            for step in (1.0, -1.0):
+                moved = list(point)
+                moved[col] = min(max(point[col] + step * max(1.0, abs(point[col])), box.low[col]), box.high[col])
+                self.add_cuts(cuts, Relaxation(box.low, box.high, moved))
+        return bool(directions)
+
     def lp_bound(self, cuts: list[_Cut], box: Box, elastic: bool = False) -> tuple[float, Optional[list[float]]]:
         """The least objective that the cuts allow, or with ``elastic`` the least violation, and a point that has it.
 
         The LP solver only proposes multipliers. The bound they prove is evaluated in rational numbers. Without a
-        point, infinity means that the LP seems to be infeasible.
+        point, infinity means that the LP seems to be infeasible, which is no proof. An elastic LP always has a
+        solution, so there it only means that the LP solver failed.
         """
         low, high, goal, sign = box.low, box.high, self.goal, self.sign
         if elastic:
@@ -473,7 +524,7 @@ class _Search:
             if result.model_status == ModelStatus.OPTIMAL and len(result.duals) == len(cuts):
                 return self.dual_bound(cuts, result.duals, low, high, goal, sign), result.primal
             seems_infeasible |= result.model_status == ModelStatus.INFEASIBLE
-        return INF if seems_infeasible else -INF, None
+        return INF if seems_infeasible and not elastic else -INF, None
 
     @staticmethod
     def linear_problem(
@@ -490,30 +541,49 @@ class _Search:
 
     @staticmethod
     def dual_bound(
-        cuts: Iterable[_Cut], duals: Sequence[float], low: Sequence[float], high: Sequence[float], goal: int, sign: float
+        cuts: Sequence[_Cut], duals: Sequence[float], low: Sequence[float], high: Sequence[float], goal: int, sign: float
     ) -> float:
-        """The least value of sign*x[goal] + sum(multiplier*cut) in the box. No feasible point can be below it."""
-        const, slopes, sizes = Fraction(0), {goal: Fraction(sign)}, {goal: Fraction(1)}
-        for (sense, (offset, line)), dual in zip(cuts, duals):
+        """The least value of sign*x[goal] + sum(multiplier*cut) in the box. No feasible point can be below it.
+
+        A slope towards an infinite bound has no least value, however small it is. The multipliers of the LP solver
+        are rounded, so they are corrected first, in rational numbers, such that these slopes vanish if they can.
+        """
+        weights: dict[int, Fraction] = {}
+        for n, ((sense, _), dual) in enumerate(zip(cuts, duals)):
             factor = -sign * dual
-            if not math.isfinite(factor) or not factor or factor < 0.0 and sense == EqSense.LE or factor > 0.0 and sense == EqSense.GE:
-                continue
-            weight = Fraction(factor)
-            const += weight * offset
-            for col, c in line.items():
-                slopes[col] = slopes.get(col, Fraction(0)) + weight * c
-                sizes[col] = sizes.get(col, Fraction(0)) + abs(weight * c)
-        for col, slope in slopes.items():
-            end = low[col] if slope > 0 else high[col]
-            if math.isfinite(end):
-                const += slope * Fraction(end)
-            elif abs(slope) > Fraction(1e-9) * sizes[col]:  # shortcut: LP accuracy for unbounded columns; bounds make it exact
+            if math.isfinite(factor) and factor and _has_valid_sign(sense, factor):
+                weights[n] = Fraction(factor)
+        usable = set(range(len(cuts)))
+        level: set[int] = set()  # columns whose slope has to be 0
+        for _ in range(CORRECTIONS):
+            const, slopes = Fraction(0), {goal: Fraction(sign)}
+            for n, weight in weights.items():
+                offset, line = cuts[n][1]
+                const += weight * offset
+                for col, c in line.items():
+                    slopes[col] = slopes.get(col, Fraction(0)) + weight * c
+            endless = {col for col, slope in slopes.items() if slope and math.isinf(low[col] if slope > 0 else high[col])}
+            if not endless:
+                const += sum(slope * Fraction(low[col] if slope > 0 else high[col]) for col, slope in slopes.items() if slope)
+                try:
+                    bound = float(const)
+                except OverflowError:
+                    return -INF
+                return bound if Fraction(bound) <= const else math.nextafter(bound, -INF)
+            level |= endless
+            # Equations first, whose multipliers may have any sign, then the largest multipliers
+            order = sorted(usable, key=lambda n: (cuts[n][0] != EqSense.EQ, -abs(weights.get(n, 0)), n))
+            change = _solve_exactly([([cuts[n][1][1].get(col, Fraction(0)) for n in order], -slopes.get(col, Fraction(0)))
+                                     for col in sorted(level)]) if len(level) <= MAX_LEVEL else None
+            if change is None:
                 return -INF
-        try:
-            bound = float(const)
-            return bound if Fraction(bound) <= const else math.nextafter(bound, -INF)
-        except OverflowError:
-            return -INF
+            for n, step in zip(order, change):
+                weight = weights.pop(n, Fraction(0)) + step
+                if weight and _has_valid_sign(cuts[n][0], weight):
+                    weights[n] = weight
+                elif weight:
+                    usable.discard(n)
+        return -INF
 
     # -- results ------------------------------------------------------------------
 

@@ -30,6 +30,7 @@ from opengams.ir import (
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
+from opengams.solvers.minlp import _Search
 from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, form_of, tighten
 
 HAS_IPOPT = all(importlib.util.find_spec(name) is not None for name in ("numpy", "cyipopt"))
@@ -353,6 +354,69 @@ class HugeConstantTests(Case):
         row = EquationIR(0, "e", (), EqSense.EQ, {1: 1.0, 0: -1.0}, 1e16 + 8)
         problem = OptimizationProblem("m", ProblemType.NLP, ObjSense.MIN, "x", 0, variables, [row])
         self.assertFalse(verify_primal_feasibility(problem, [0.0, 1e16 + 8], 1e-6)[0])
+
+
+class UnboundedColumnTests(Case):
+    """A slope towards infinity counts, however small it is, but the rounding of the LP solver's multipliers does not."""
+
+    FREE = "Variables x, y, z; Binary Variable b; "
+    ZERO_GAP = END + "m.optCa = 0; m.optCr = 0; "
+    TINY = "1000*x - 1000.0000000001*y"
+
+    def both(self, source):
+        return [solve(source + self.ZERO_GAP + f"Solve m using {kind} minimizing z;") for kind in ("MINLP", "MIQCP")]
+
+    def test_unbounded_is_not_optimal(self):
+        """x = y to infinity improves the objective by 1e-10 for each unit."""
+        for declare in (self.FREE, "Positive Variables x, y; Variable z; Binary Variable b; "):
+            for square in ("sqr(b)", "-sqr(b)"):
+                for result in self.both(declare + f"Equations obj, e; obj.. z =e= {square} + {self.TINY}; e.. x =e= y;"):
+                    self.assertIn(result.model_status, (INTEGER, ModelStatus.UNBOUNDED), result.message)
+
+    def test_feasible_far_out_is_not_infeasible(self):
+        """x = y = 2e10 is a solution."""
+        for declare, objective in (("Variables x, y, z; ", "sqr(x - y)"), (self.FREE, "sqr(b)")):
+            source = declare + f"Equations obj, e, f; obj.. z =e= {objective}; e.. x =e= y; f.. {self.TINY} =l= -1;"
+            for result in self.both(source):
+                self.assertNotIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+
+    def test_failure_of_the_lp_solver_is_no_proof(self):
+        """Unbounded by 1.2e-4 for each unit. Near 1e12 the simplex method calls an LP infeasible that never is."""
+        for result in self.both(self.FREE + "Equations o, e; e.. x + 2*y =e= 3;"
+                                "o.. z =e= sqr(b - 0.25) + sqr(222*x + 444*y - 2) + 153.00006103515625*x + 306*y;"):
+            self.assertIn(result.model_status, (INTEGER, ModelStatus.UNBOUNDED), result.message)
+
+    def test_exact_zero_slope_is_still_proven(self):
+        for rows, expected in (
+            ("o.. z =e= sqr(b - 0.3) + sqr(x - 1) + 10*x - 10*y; e.. x =e= y;", 0.09),
+            ("o.. z =e= sqr(b) + sqr(x - 0.5) + 0.25*x + 0.75*y; e.. 0.5*x + 0.25*y =e= 0.75;", 1.234375),  # x = 1.125
+            ("o.. z =e= sqr(b) + sqr(x + y - 2) + 8*x + 8*y; e.. 3*x + 3*y =g= 1.5;", 6.25),
+        ):
+            for result in self.both(self.FREE + "Equations o, e; " + rows):
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, expected, places=4)
+        for result in self.both(self.FREE + "Equations o, e, f; o.. z =e= sqr(x - y) + b; e.. 3*x - y =e= 7; f.. 9*x - 3*y =l= 20;"):
+            self.assertEqual(result.model_status, ModelStatus.INTEGER_INFEASIBLE, result.message)
+
+    def test_bound_from_rounded_multipliers(self):
+        """min z with z >= 3*x - y + 1 and 3*x = y, all free."""
+        free = [-math.inf] * 3, [math.inf] * 3
+
+        def bound(slope, duals):
+            cuts = [(EqSense.LE, (Fraction(1), {0: Fraction(-1), 1: Fraction(3), 2: slope})),
+                    (EqSense.EQ, (Fraction(0), {1: Fraction(3), 2: Fraction(-1)}))]
+            return _Search.dual_bound(cuts, duals, *free, 0, 1.0)
+
+        self.assertEqual(bound(Fraction(-1), [-1.0, 1.0]), 1.0)
+        self.assertEqual(bound(Fraction(-1), [-1.0 + 1e-13, 1.0 + 1e-12]), 1.0)
+        self.assertEqual(bound(Fraction(-1) - Fraction(1, 10**30), [-1.0, 1.0]), -math.inf)
+
+    def test_nearly_convex_form(self):
+        x, y = NLVar(0), NLVar(1)
+        for factor, convex in ((2.0, True), (2.0000000000000004, False)):  # x*x + y*y - factor*x*y
+            node = NLBinOp("-", NLBinOp("+", NLBinOp("*", x, x), NLBinOp("*", y, y)), NLBinOp("*", NLBinOp("*", NLConst(factor), x), y))
+            line = Relaxation([-math.inf] * 2, [math.inf] * 2, [1.0, 2.0]).line(form_of(node, {}), 1)
+            self.assertEqual(line is not None, convex)
 
 
 class LimitTests(Case):
