@@ -417,9 +417,8 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         self.assertAlmostEqual(ctx_par.params["p"].get(("b",)), 1.0)
         self.assertAlmostEqual(ctx_par.params["p"].get(("c",)), 2.0)
 
-        # H9/H4: Unsupported $ifthen raises LexError; indented $(0) is preserved
-        with self.assertRaises(LexError):
-            run_gams("$ifthen 1==2\nScalar a / 1 /;\n$endif\n")
+        # H9/H4: a false $ifthen block is skipped (supported since M2); indented $(0) is preserved
+        self.assertNotIn("a", run_gams("$ifthen 1==2\nScalar a / 1 /;\n$endif\n").params)
         ctx_ind = run_gams("""
         Scalar a / 5 /;
         a

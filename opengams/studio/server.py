@@ -287,6 +287,7 @@ def handle_run_request(payload: Any) -> tuple[int, dict[str, Any]]:
             param_overrides=param_overrides,
             check_only=check_only,
             allow_file_io=False,
+            allow_exec=False,
         )
         ctx = rt.run_source(source)
         data = context_to_dict(ctx)
@@ -319,6 +320,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
                 param_overrides=param_overrides,
                 check_only=False,
                 allow_file_io=False,
+                allow_exec=False,
             )
             ctx = rt.run_source(source)
             content = json.dumps(_context_to_ogdx(ctx), indent=2)
@@ -332,6 +334,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
                 param_overrides=param_overrides,
                 check_only=check_only,
                 allow_file_io=False,
+                allow_exec=False,
             )
             ctx = rt.run_source(source)
             if not ctx.solves:

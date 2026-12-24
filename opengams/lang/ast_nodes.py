@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
+
+if TYPE_CHECKING:
+    from opengams.lang.preprocessor import ModeLog, SourceMap
 
 
 @dataclass
@@ -303,3 +306,5 @@ class Program(Node):
     title: str = ""
     statements: list[Statement] = field(default_factory=list)
     source: str = ""
+    source_map: Optional[SourceMap] = None
+    modes: Optional[ModeLog] = None

@@ -1,0 +1,1408 @@
+"""GAMS compile-time preprocessor.
+
+Expands includes, compile-time variables, macros and conditionals into plain GAMS source, and
+records what it cannot carry out itself (GDX loads, embedded code) as ``CompileAction`` entries.
+Semantics follow the public GAMS documentation, chapter "Dollar Control Options":
+
+- a directive is ``$name`` in column 1 or ``$$name`` anywhere. As an extension, an indented
+  ``$name`` also counts when ``name`` is a known directive that is not followed by ``(``, so
+  continuation lines such as ``   $sum(i, x(i))`` or ``   $ flag(i)`` stay GAMS code;
+- ``%name%`` is substituted once per line (no re-substitution) before the line is interpreted,
+  looking up local, then scoped, then global variables; an undefined name is left as is;
+- branches that are not taken are skipped without substitution.
+"""
+
+from __future__ import annotations
+
+import atexit
+import copy
+import functools
+import logging
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import tempfile
+from dataclasses import dataclass, field
+from typing import Any, Mapping, NoReturn, Optional, Union
+
+from opengams.errors import LexError, SourceOrigin
+from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
+from opengams.lang.symbols import SymbolScanner
+
+logger = logging.getLogger(__name__)
+
+GAMS_RELEASE = "55.2"  # language level reported by %system.gamsrelease%
+MAX_LINE = 80_000  # GAMS maximum input line length
+MAX_INCLUDE_DEPTH = 40
+MAX_JUMPS = 100_000  # $goto jumps, same limit as the runtime's while loops
+MAX_MACRO_EDITS = 1_000  # per line, catches recursive macros
+
+# $on<name>/$off<name> switches that are recorded in PreprocessedSource.modes.
+MODES = frozenset(
+    "checkerrorlevel delim digit dollar dotl dotscale ecimplicitload embedded empty end eolcom eps "
+    "epstozero externalinput externaloutput filtered global idcprotect implicitassign include inline "
+    "listing local log macro multi multir order recurse strictsingleton suffixalgebravars suffixdlvars "
+    "symlist symxref troll uellist uelxref undf uni upper verbatim warning".split()
+)
+_DEFAULT_ON = frozenset(
+    "digit ecimplicitload empty filtered idcprotect include listing local log macro order "
+    "strictsingleton suffixalgebravars symlist".split()
+)
+_LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
+# Documented directives without support: named so that their indented form is reported, too.
+_UNSUPPORTED = frozenset(
+    "calltool clear clearerror clearerrors comment compress decompress dollar double echo echon eject "
+    "encrypt error escape expose funclibin gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
+    "kill lines loadfiltered loadfilteredm loadfilteredr loadidx maxcol maxgoto mincol offexpand "
+    "offmargin offnestcom offput onexpand onmargin onnestcom onput onputs onputv phantom prefixpath "
+    "protect purge remark save scratchfilename setargs setcomps setddlist setnames shift show showfiles "
+    "showmacros showvariables single slice splitoption stars stop sysinclude terminate use205 use225 "
+    "use999 version xsave".split()
+)
+# GAMS call options that are empty unless given; any other unset %gams.x% is an error.
+_EMPTY_GAMS_OPTIONS = frozenset(
+    "docfile gdx restart save user1 user2 user3 user4 user5 lp mip rmip nlp dnlp cns mcp qcp miqcp "
+    "rmiqcp minlp rminlp mpec rmpec emp".split()
+)
+
+_DIRECTIVE = re.compile(r"([ \t]*)(\$\$?)([ \t]*)([A-Za-z]\w*)((?:\.\w+)*)")
+_VARIABLE = re.compile(r"%(?:([0-9]+)|(\*)|([A-Za-z_]\w*(?:\.\w+)?)%)")
+_UNRESOLVED_ENV = re.compile(r"%sysenv\.(\w+)%", re.IGNORECASE)
+_CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTALL)
+_BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
+_QUOTED_PARAM = re.compile(r"(&&?)([A-Za-z_]\w*)")
+_CODE_BLOCK = re.compile(r"\b(?:continue)?embeddedcode([sv]?)(?:\.\w+)?\b[^;'\"]*:", re.IGNORECASE)
+_CODE_BLOCK_END = re.compile(r"\s*(?:end|pause)embeddedcode\b", re.IGNORECASE)
+_BLOCK_START = re.compile(r"on(text|echo|embeddedcode)[sv]?\Z")
+_BRANCH = re.compile(r"(?:elseif[ie]?|else|endif)\Z")
+_LOAD_ITEM = re.compile(
+    r"([A-Za-z_]\w*)(?:\.(\w+))?(?:\s*(<=|<|=)\s*(\*|[A-Za-z_]\w*)(?:\.(\w+))?)?(?=[\s,]|\Z)"
+)
+
+
+# ---------------------------------------------------------------------------
+# Results
+# ---------------------------------------------------------------------------
+
+
+class SourceMap:
+    """Maps 1-based lines of the preprocessed text to where they came from."""
+
+    def __init__(self) -> None:
+        self.origins: list[SourceOrigin] = []
+
+    def origin(self, line: int) -> Optional[SourceOrigin]:
+        if line < 1 or not self.origins:
+            return None
+        return self.origins[min(line, len(self.origins)) - 1]
+
+
+class ModeLog:
+    """State of the $on/$off switches at every preprocessed line (True, False, or 'r' for $onMultiR)."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[int, str, Union[bool, str]]] = []
+
+    def at(self, name: str, line: int) -> Union[bool, str]:
+        value: Union[bool, str] = name in _DEFAULT_ON
+        for event_line, event_name, event_value in self.events:
+            if event_line > line:
+                break
+            if event_name == name:
+                value = event_value
+        return value
+
+
+@dataclass(frozen=True)
+class LoadItem:
+    """One entry of ``$load a, b=c, d<e.dim2``: target, optional operator, source and suffix."""
+
+    target: str
+    source: str
+    op: str = "="
+    suffix: str = ""
+
+
+@dataclass
+class CompileAction:
+    """A compile-time side effect, in source order; ``line`` is the preprocessed line it precedes."""
+
+    kind: str  # gdxin, gdxout, load*, unload, call, embeddedcode
+    text: str
+    line: int
+    origin: SourceOrigin
+    items: list[LoadItem] = field(default_factory=list)
+    body: Optional[str] = None  # embedded code
+    done: bool = False  # carried out here ($call); False means still pending
+    returncode: Optional[int] = None
+
+
+@dataclass
+class PreprocessedSource:
+    text: str
+    title: str
+    eolcom: Optional[str]
+    lines: list[str]
+    source_map: SourceMap = field(default_factory=SourceMap)
+    modes: ModeLog = field(default_factory=ModeLog)
+    actions: list[CompileAction] = field(default_factory=list)
+    # Decisions that depend on pending actions and were made without their result.
+    assumptions: list[tuple[SourceOrigin, str]] = field(default_factory=list)
+    log: list[str] = field(default_factory=list)
+    env: dict[str, Optional[str]] = field(default_factory=dict)
+    global_vars: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def pending(self) -> list[CompileAction]:
+        return [a for a in self.actions if not a.done]
+
+
+# ---------------------------------------------------------------------------
+# State
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class _Macro:
+    params: Optional[list[str]]
+    body: str
+
+
+@dataclass
+class _If:
+    tag: str
+    line: int
+    active: bool  # current branch is processed
+    taken: bool  # a branch was already processed, or the whole block is skipped
+    has_else: bool = False
+
+
+@dataclass
+class _Frame:
+    """One open source file with its own variables and conditional blocks."""
+
+    path: Optional[str]
+    name: Optional[str]
+    lines: list[str]
+    chain: tuple[tuple[Optional[str], int], ...] = ()
+    args: Optional[list[str]] = None  # None for the main file, where %1 is left alone
+    pos: int = 0  # 0-based index of the next line
+    line: int = 0  # 1-based line being processed
+    local: dict[str, str] = field(default_factory=dict)
+    scoped: dict[str, str] = field(default_factory=dict)
+    ifs: list[_If] = field(default_factory=list)
+    skip_next: bool = False
+    labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
+
+
+@functools.lru_cache(maxsize=None)
+def _scratch_dir() -> str:
+    """One scratch directory per process, like the GAMS process directory."""
+    path = tempfile.mkdtemp(prefix="opengams-")
+    atexit.register(shutil.rmtree, path, ignore_errors=True)
+    return path
+
+
+def _unquote(text: str) -> str:
+    text = text.strip()
+    if len(text) >= 2 and text[0] in "'\"" and text[-1] == text[0]:
+        return text[1:-1]
+    return text
+
+
+def _take_word(text: str) -> tuple[str, str]:
+    """Split off the first word, which may be quoted; quotes are removed."""
+    text = text.lstrip()
+    if text[:1] in ("'", '"'):
+        end = text.find(text[0], 1)
+        if end > 0:
+            return text[1:end], text[end + 1:]
+    parts = text.split(None, 1)
+    return (parts[0], parts[1] if len(parts) > 1 else "") if parts else ("", "")
+
+
+# ---------------------------------------------------------------------------
+# Preprocessor
+# ---------------------------------------------------------------------------
+
+
+class Preprocessor:
+    def __init__(
+        self,
+        base_dir: Optional[str] = None,
+        allow_file_io: bool = True,
+        allow_exec: bool = False,
+        dry_run: bool = False,
+        gams_args: Optional[Mapping[str, str]] = None,
+        env: Optional[Mapping[str, str]] = None,
+    ) -> None:
+        self.work_dir = os.path.abspath(base_dir or os.getcwd())
+        self.allow_file_io = allow_file_io
+        self.allow_exec = allow_exec
+        self.dry_run = dry_run
+        self.env: dict[str, Optional[str]] = dict(env or {})  # None marks a dropped variable
+        self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
+        self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
+
+        self.global_vars: dict[str, str] = {}
+        self.macros: dict[str, _Macro] = {}
+        self._scanner = SymbolScanner()
+        self._unscanned: list[str] = []
+        self.modes: dict[str, Any] = {}
+        self.eolcom: Optional[str] = None  # active marker
+        self.eolcom_marker = "!!"
+        self.inline_markers = ("/*", "*/")
+        self.inline_open: Optional[int] = None  # line where an unclosed inline comment started
+        self.frames: list[_Frame] = []
+        self.out: list[str] = []
+        self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
+        self.virtual_files: dict[str, str] = {}
+        self.gdx_open = {"gdxin": False, "gdxout": False}
+        self.errorlevel = 0
+        self.jumps = 0
+
+    def run(self, source: str, filename: Optional[str] = None) -> PreprocessedSource:
+        path = os.path.abspath(os.path.join(self.work_dir, filename)) if filename else None
+        self.frames.append(_Frame(path, filename, self._split(source), scoped=dict(self.double_dash)))
+        try:
+            self._run_frame()
+        except RecursionError:
+            self._fail("Input is too deeply nested")
+        self.frames.pop()
+        self.result.text = "\n".join(self.out)
+        self.result.eolcom = self.eolcom
+        return self.result
+
+    # ------------------------------------------------------------------
+    # Files and lines
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _split(source: str) -> list[str]:
+        return source.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    @property
+    def frame(self) -> _Frame:
+        return self.frames[-1]
+
+    def _origin(self, line: Optional[int] = None) -> SourceOrigin:
+        frame = self.frame
+        return SourceOrigin(frame.name, frame.line if line is None else line, frame.chain)
+
+    def _fail(self, message: str, line: Optional[int] = None, col: int = 1) -> NoReturn:
+        raise LexError(message, 1, col).locate(self._origin(line))
+
+    def _run_frame(self) -> None:
+        frame = self.frame
+        if any("\0" in line for line in frame.lines):
+            self._fail("Source contains NUL characters", 1)
+        while frame.pos < len(frame.lines):
+            text = self._next_line()
+            if frame.skip_next:
+                frame.skip_next = False
+                self._emit("")
+            elif frame.ifs and not frame.ifs[-1].active:
+                self._skip_line(text)
+            else:
+                self._line(text)
+        if self.inline_open is not None:
+            self._fail(f"Unclosed inline comment {self.inline_markers[0]!r}", self.inline_open)
+        if frame.ifs:
+            tag = f".{frame.ifs[-1].tag}" if frame.ifs[-1].tag else ""
+            self._fail(f"$ifthen{tag} without matching $endif{tag}", frame.ifs[-1].line)
+
+    def _next_line(self) -> str:
+        frame = self.frame
+        text = frame.lines[frame.pos]
+        frame.pos += 1
+        frame.line = frame.pos
+        return text
+
+    def _emit(self, text: str, is_gams: bool = True) -> None:
+        self.out.append(text)
+        self.result.source_map.origins.append(self._origin())
+        if text and is_gams:
+            self._unscanned.append(text)
+
+    @property
+    def symbols(self) -> SymbolScanner:
+        """What the code emitted so far declares; scanned only when something asks."""
+        for text in self._unscanned:
+            self._scanner.feed(text)
+        self._unscanned.clear()
+        return self._scanner
+
+    def _read_block(self, end: str, tag: str, what: str) -> tuple[list[str], str]:
+        """Collect raw lines up to ``$end[.tag]``; return them and the rest of the closing line."""
+        frame = self.frame
+        start = frame.line
+        wanted = f".{tag}" if tag else ""
+        lines: list[str] = []
+        while frame.pos < len(frame.lines):
+            text = self._next_line()
+            self._emit("")
+            match = _DIRECTIVE.match(text)
+            if match and match[4].lower() == end and match[5].lower() == wanted:
+                return lines, text[match.end():]
+            lines.append(text)
+        self._fail(f"{what} without matching ${end}{wanted}", start)
+
+    def _skip_line(self, text: str) -> None:
+        """Look only for the directives that can end the skipped branch."""
+        self._emit("")
+        match = None if text.startswith("*") else _DIRECTIVE.match(text)
+        if not match:
+            return
+        name, tag = match[4].lower(), match[5][1:].lower()
+        if name == "ontext":
+            self._read_block("offtext", "", "$ontext")
+        elif re.fullmatch(r"ifthen[ie]?", name):
+            self.frame.ifs.append(_If(tag, self.frame.line, active=False, taken=True))
+        elif _BRANCH.match(name):
+            self._branch(name, tag, text, match.end(), raw=True)
+
+    def _line(self, text: str) -> None:
+        """Process one line of an active branch."""
+        if self.inline_open is None and text.startswith("*"):
+            self._emit("")
+            return
+        match = _DIRECTIVE.match(text) if self.inline_open is None else None
+        if match and match[4].lower() == "ontext":
+            self._emit("")
+            self._read_block("offtext", "", "$ontext")
+        elif match and _BRANCH.match(match[4].lower()):
+            self._emit("")
+            self._branch(match[4].lower(), match[5][1:].lower(), text, match.end(), raw=True)
+        else:
+            self._statement(self._substitute(self._strip_comments(text)))
+
+    def _statement(self, text: str, governed: bool = False) -> None:
+        """Run the directive in ``text`` or emit it as GAMS code.
+
+        ``governed`` text follows a condition or directive on the same line: GAMS treats its
+        first non-blank character as column 1. Code keeps its original column.
+        """
+        start = len(text) - len(text.lstrip()) if governed else 0
+        if governed and text[start:start + 1] == "*":
+            self._emit("")
+            return
+        match = self._directive(text, start, at_start=governed or not text[:1].isspace())
+        if match is None:
+            block = _CODE_BLOCK.search(text)
+            if block:
+                self._pass_code(text, verbatim=block[1].lower() == "v")
+            else:
+                self._emit(self._expand_macros(text))
+            return
+        name, tag, end = match
+        handler = getattr(self, f"_do_{name}", None)
+        if handler is not None:
+            handler(name, tag, text, end)
+        elif name in _LOADS:
+            self._load(name, tag, text, end)
+        elif _BRANCH.match(name):  # reached through %variable% substitution or after "$if ..."
+            self._emit("")
+            self._branch(name, tag, text, end, raw=False)
+        else:
+            self._mode(name, tag, text, end)
+
+    def _pass_code(self, text: str, verbatim: bool) -> None:
+        """Pass an execution-time embeddedCode block through: its lines are not GAMS."""
+        frame = self.frame
+        start = frame.line
+        self._emit(text, is_gams=False)
+        while frame.pos < len(frame.lines):
+            text = self._next_line()
+            if _CODE_BLOCK_END.match(text):
+                self._emit(self._substitute(text), is_gams=False)
+                return
+            self._emit(text if verbatim else self._substitute(text), is_gams=False)
+        self._fail("embeddedCode without matching endEmbeddedCode", start)
+
+    def _govern(self, text: str, start: int) -> None:
+        """Process ``text[start:]`` as an input line of its own, keeping its column."""
+        if text[start:].strip():
+            self._statement(" " * start + text[start:], governed=True)
+
+    def _directive(self, text: str, start: int, at_start: bool) -> Optional[tuple[str, str, int]]:
+        match = _DIRECTIVE.match(text, start)
+        if not match:
+            return None
+        indent, dollars, gap, name, tag = match.groups()
+        name = name.lower()
+        known = self._is_known(name)
+        if dollars == "$" and not at_start:
+            if not known or gap or text[match.end():match.end() + 1] == "(":
+                return None
+        if not known or name in _UNSUPPORTED:
+            self._fail(f"Unsupported GAMS directive '${name}{tag.lower()}'", col=start + len(indent) + 1)
+        return name, tag[1:].lower(), match.end()
+
+    def _is_known(self, name: str) -> bool:
+        return (
+            hasattr(self, f"_do_{name}")
+            or name in _LOADS
+            or name in _UNSUPPORTED
+            or _BRANCH.match(name) is not None
+            or (name.startswith("on") and name[2:] in MODES)
+            or (name.startswith("off") and name[3:] in MODES)
+        )
+
+    def _finish(self, text: str, end: int) -> None:
+        """Handle what follows a complete directive: nothing, or further directives."""
+        rest = text[end:].strip()
+        if not rest or rest == ";":
+            self._emit("")
+        elif rest.startswith("$"):
+            self._govern(text, end)
+        elif self._is_known(re.split(r"\W", rest, maxsplit=1)[0].lower()):  # "$onsymxref onsymlist"
+            self._statement("$" + rest)
+        else:
+            self._fail(f"Unexpected text after directive: {rest!r}")
+
+    def _no_tag(self, name: str, tag: str) -> None:
+        if tag:
+            self._fail(f"Unsupported GAMS directive '${name}.{tag}'")
+
+    def _strip_comments(self, text: str) -> str:
+        """Blank out inline comments and cut end-of-line comments, outside quoted text."""
+        opener, closer = self.inline_markers
+        inline = bool(self.modes.get("inline"))
+        eol = self.eolcom
+        if self.inline_open is None and not (inline and opener in text) and not (eol and eol in text):
+            return text
+        out: list[str] = []
+        quote: Optional[str] = None
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            if self.inline_open is not None:
+                end = text.find(closer, i)
+                stop = len(text) if end < 0 else end + len(closer)
+                out.append(" " * (stop - i))
+                i = stop
+                if end >= 0:
+                    self.inline_open = None
+                continue
+            if quote:
+                quote = None if ch == quote else quote
+            elif ch in "'\"":
+                quote = ch
+            elif eol and text.startswith(eol, i):
+                break
+            elif inline and text.startswith(opener, i):
+                self.inline_open = self.frame.line
+                out.append(" " * len(opener))
+                i += len(opener)
+                continue
+            out.append(ch)
+            i += 1
+        return "".join(out)
+
+    # ------------------------------------------------------------------
+    # Compile-time variables
+    # ------------------------------------------------------------------
+
+    def _substitute(self, text: str) -> str:
+        if "%" not in text:
+            return text
+        size = len(text)
+
+        def replace(match: re.Match[str]) -> str:
+            nonlocal size
+            value = self._variable(match)
+            if value is None:
+                return match[0]
+            if "\n" in value or "\r" in value:
+                self._fail(f"The value of {match[0]} contains a line break")
+            size += len(value) - len(match[0])
+            if size > MAX_LINE:
+                self._fail(f"Line exceeds {MAX_LINE} characters after %variable% substitution")
+            return value
+
+        return _VARIABLE.sub(replace, text)
+
+    def _variable(self, match: re.Match[str]) -> Optional[str]:
+        index, star, name = match.groups()
+        if name is None:
+            args = self.frame.args
+            if args is None:
+                return None
+            if star:
+                return " ".join(args)
+            if index == "0":
+                return self.frame.path or ""
+            return args[int(index) - 1] if len(index) < 6 and int(index) <= len(args) else ""
+        name = name.lower()
+        family, dot, key = name.partition(".")
+        if dot:
+            if family == "system":
+                return self._system_variable(key)
+            if family == "gams":
+                return self._gams_option(key)
+            return self._environment(match[3].partition(".")[2]) if family == "sysenv" else None
+        if name in self.frame.local:
+            return self.frame.local[name]
+        scope = self._scope_of(name)
+        return scope[name] if scope is not None else self.global_vars.get(name)
+
+    def _scope_of(self, name: str) -> Optional[dict[str, str]]:
+        """The innermost file whose scoped ($set) variables contain ``name``."""
+        return next((f.scoped for f in reversed(self.frames) if name in f.scoped), None)
+
+    def _system_variable(self, key: str) -> str:
+        if key == "incline":
+            return str(self.frame.line)
+        if key == "line":
+            return str(len(self.out) + 1)
+        if key == "dirsep":
+            return os.sep
+        if key == "filesys":
+            return "MSNT" if os.name == "nt" else "UNIX"
+        if key == "gamsrelease":
+            return GAMS_RELEASE
+        if key in ("fn", "fp", "fe", "ifile", "incname"):
+            frame = self.frame if key == "incname" else self.frames[0]
+            path = frame.path or ""
+            self._require_file_io(f"%system.{key}%")
+            head, tail = os.path.split(path)
+            root, ext = os.path.splitext(tail)
+            return {"fn": root, "fe": ext, "fp": os.path.join(head, "") if head else ""}.get(key, path)
+        self._fail(f"Unsupported system variable %system.{key}%")
+
+    def _gams_option(self, key: str) -> str:
+        key = "wdir" if key == "workdir" else key
+        if key in self.gams_args:
+            value = self.gams_args[key]
+            is_dir = key in ("scrdir", "wdir", "optdir")
+            return os.path.join(self.work_dir, value, "") if is_dir else value
+        if key in _EMPTY_GAMS_OPTIONS:
+            return ""
+        if key in ("scrdir", "wdir", "optdir"):
+            self._require_file_io(f"%gams.{key}%")
+            return os.path.join(_scratch_dir() if key == "scrdir" else self.work_dir, "")
+        self._fail(f"GAMS option %gams.{key}% is not set (pass it with --gams-arg {key}=value)")
+
+    def _environment(self, name: str) -> Optional[str]:
+        if name in self.env:
+            return self.env[name]
+        self._require_file_io(f"%sysenv.{name}%")  # the process environment may hold secrets
+        value = os.environ.get(name)
+        if value is None and self._mentioned(name):
+            self._assume(f"%sysenv.{name}% is set by code that has not been run")
+        return value
+
+    def _set(self, target: dict[str, str], text: str, end: int) -> None:
+        match = re.compile(r"\s*([A-Za-z_]\w*)(?:\s+|\Z)").match(text, end)
+        if not match:
+            self._fail("Directive needs a variable name")
+        rest = text[match.end():].strip()
+        name = match[1].lower()
+        if rest[:1] in ("'", '"'):
+            word, tail = _take_word(rest)
+            tail = tail.strip()
+            if not tail or tail.startswith("$"):  # quoted text, maybe followed by directives
+                target[name] = word
+                self._finish(tail, 0)
+                return
+        target[name] = rest
+        self._emit("")
+
+    def _do_set(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self._set(self.frame.scoped, text, end)
+
+    def _do_setlocal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self._set(self.frame.local, text, end)
+
+    def _do_setglobal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self._set(self.global_vars, text, end)
+
+    def _do_setenv(self, name: str, tag: str, text: str, end: int) -> None:
+        """Set a variable for %sysenv.x% and child processes; the parent environment is left alone."""
+        self._no_tag(name, tag)
+        key, value = _take_word(text[end:])
+        if not key:
+            self._fail("$setenv needs a variable name")
+        self.env[key] = _unquote(value)
+        self._emit("")
+
+    def _drop(self, target: Optional[dict[str, Any]], text: str, end: int) -> None:
+        word, rest = _take_word(text[end:])
+        if not word:
+            self._fail("Directive needs a variable name")
+        if target is not None:
+            target.pop(word.lower(), None)
+        self._finish(rest, 0)
+
+    def _do_drop(self, name: str, tag: str, text: str, end: int) -> None:
+        self._drop(self._scope_of(_take_word(text[end:])[0].lower()), text, end)
+
+    def _do_droplocal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._drop(self.frame.local, text, end)
+
+    def _do_dropglobal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._drop(self.global_vars, text, end)
+
+    def _do_dropenv(self, name: str, tag: str, text: str, end: int) -> None:
+        self.env[_take_word(text[end:])[0]] = None
+        self._drop(None, text, end)
+
+    def _evaluate(self, target: dict[str, str], name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        variable, expression = _take_word(text[end:])
+        if not re.fullmatch(r"[A-Za-z_]\w*", variable) or not expression.strip():
+            self._fail(f"${name} needs a variable name and an expression")
+        expression = expression.rstrip()
+        unknown: list[str] = []
+        value, pos = self._run_expr(expression, unknown)
+        rest = expression[pos:].strip()
+        if unknown:
+            self._assume(f"${name} {variable}: {'; '.join(unknown)}")
+            target[variable.lower()] = f"({expression[:pos].strip()})"
+        else:
+            target[variable.lower()] = format_number(value)
+        self._finish(rest, 0)
+
+    def _do_eval(self, name: str, tag: str, text: str, end: int) -> None:
+        self._evaluate(self.frame.scoped, name, tag, text, end)
+
+    def _do_evallocal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._evaluate(self.frame.local, name, tag, text, end)
+
+    def _do_evalglobal(self, name: str, tag: str, text: str, end: int) -> None:
+        self._evaluate(self.global_vars, name, tag, text, end)
+
+    def _run_expr(self, text: str, unknown: list[str], embedded: bool = False) -> tuple[float, int]:
+        """Evaluate the expression ``text`` starts with; return its value and where it ends.
+
+        Values that only a pending action can provide count as 0 and are named in ``unknown``.
+        """
+        pending = [m for m in _UNRESOLVED_ENV.finditer(text) if self._mentioned(m[1])]
+        masked = _UNRESOLVED_ENV.sub(lambda m: "0" * len(m[0]) if self._mentioned(m[1]) else m[0], text)
+        parser = CTExpr(masked, self._lookup_into(unknown), embedded)
+        try:
+            value = parser.evaluate()
+        except CTExprError as exc:
+            self._fail(f"Invalid compile-time expression {text.strip()!r}: {exc}")
+        unknown.extend(f"{m[0]} is not known" for m in pending if m.start() < parser.pos)
+        return value, parser.pos
+
+    def _lookup_into(self, unknown: list[str]) -> Any:
+        """Expression lookup that reports values only a pending action could provide."""
+
+        def lookup(name: str, arg: Optional[str]) -> Optional[float]:
+            if name == "errorlevel":
+                return float(self.errorlevel)
+            if name == "card" and arg is not None:
+                if self.symbols.resolve(arg) not in self.symbols.kinds:
+                    raise CTExprError(f"card({arg}): {arg!r} is not declared")
+                count = self.symbols.card(arg)
+                if count is not None:
+                    return float(count)
+                unknown.append(f"card({arg}) is not known at compile time")
+                return 0.0
+            value = self.symbols.scalar(name)
+            if value is None and name in self.symbols.kinds:
+                unknown.append(f"the value of {name} is not known at compile time")
+                return 0.0
+            return value
+
+        return lookup
+
+    # ------------------------------------------------------------------
+    # Pending work
+    # ------------------------------------------------------------------
+
+    def _mentioned(self, word: str) -> bool:
+        """Whether a pending $call or embedded code block refers to ``word``."""
+        low = word.lower()
+        return any(
+            low in (action.body or action.text).lower()
+            for action in self.result.actions
+            if not action.done and action.kind in ("call", "embeddedcode")
+        )
+
+    def _assume(self, message: str) -> None:
+        """Note a decision that depends on a pending action; without one it is an error."""
+        if not self.result.pending:
+            self._fail(message)
+        self.result.assumptions.append((self._origin(), message))
+
+    def _inert(self) -> bool:
+        """No external effects in a dry run, or once this source already needs unsupported steps."""
+        return self.dry_run or bool(self.result.pending)
+
+    def _record(self, kind: str, text: str, **extra: Any) -> CompileAction:
+        action = CompileAction(kind, text, len(self.out) + 1, self._origin(), **extra)
+        self.result.actions.append(action)
+        return action
+
+    # ------------------------------------------------------------------
+    # Conditionals
+    # ------------------------------------------------------------------
+
+    def _condition(self, text: str, variant: str) -> tuple[bool, str]:
+        """Evaluate ``[not] condition`` at the start of ``text``; return (result, rest of line).
+
+        A condition whose value depends on pending work counts as false, also under ``not``.
+        """
+        match = re.match(r"\s*not(?=[\s(\"'%])\s*", text, re.IGNORECASE)
+        body = text[match.end():] if match else text.lstrip()
+        unknown: list[str] = []
+        if variant == "e":
+            value, pos = self._run_expr(body, unknown, embedded=True)
+            result, rest = value != 0.0, body[pos:]
+        else:
+            word = re.match(r"([A-Za-z]+)(?=\s|\Z)(?!\s*(?:==?|<>|!=))", body)
+            if word:
+                result, rest = self._predicate(word[1].lower(), body[word.end():], unknown)
+            else:
+                result, rest = self._compare(body, variant, unknown)
+        if unknown:
+            self._assume(f"condition treated as false: {'; '.join(unknown)}")
+            return False, rest
+        return result != bool(match), rest
+
+    def _compare(self, text: str, variant: str, unknown: list[str]) -> tuple[bool, str]:
+        """``a == b`` with quoted or unquoted strings; a lone string is true when it is empty."""
+
+        def operand(at: int) -> tuple[str, int]:
+            if text[at:at + 1] in ("'", '"'):
+                end = text.find(text[at], at + 1)
+                if end < 0:
+                    self._fail(f"Unterminated string in condition: {text[at:]!r}")
+                return text[at + 1:end], end + 1
+            match = re.compile(r"(?:(?!==|<>|!=|=)\S)*").match(text, at)
+            assert match is not None
+            return match[0], match.end()
+
+        left, pos = operand(0)
+        match = re.compile(r"\s*(==|=|<>|!=)\s*").match(text, pos)
+        if match:
+            tail = _DIRECTIVE.match(text, match.end())
+            if tail and self._is_known(tail[4].lower()):  # "$if %x%== $set ..." with an empty %x%
+                right, pos = "", match.end()
+            else:
+                right, pos = operand(match.end())
+            operands = left + right
+            if variant == "i":
+                left, right = left.lower(), right.lower()
+            result = (left == right) == (match[1] in ("=", "=="))
+        elif pos == 0 or (left and text[0] not in "'\""):
+            self._fail(f"Invalid condition: {text.strip()!r}")
+        else:
+            operands, result = left, left == ""
+        unknown.extend(
+            f"{env[0]} is not known" for env in _UNRESOLVED_ENV.finditer(operands) if self._mentioned(env[1])
+        )
+        return result, text[pos:]
+
+    def _predicate(self, name: str, text: str, unknown: list[str]) -> tuple[bool, str]:
+        if name == "errorfree":  # the first error stops the preprocessor
+            return True, text
+        arg, rest = _take_word(text)
+        if not arg:
+            self._fail(f"Condition {name!r} needs an argument")
+        low = arg.lower()
+        types = {"settype": "set", "partype": "par", "vartype": "var", "equtype": "equ", "modtype": "mod"}
+        if name == "set":
+            found = low in self.frame.local or self._scope_of(low) is not None or low in self.global_vars
+        elif name == "setlocal":
+            found = low in self.frame.local
+        elif name == "setglobal":
+            found = low in self.global_vars
+        elif name == "setenv":
+            found = self._environment(arg) is not None
+        elif name == "defined":
+            found = self.symbols.is_defined(arg)
+        elif name == "declared":
+            found = low in self.symbols.kinds or low in self.macros
+        elif name in types:
+            found = self.symbols.kinds.get(low) == types[name]
+        elif name == "mactype":
+            found = low in self.macros
+        elif name in ("exist", "dexist"):
+            self._require_file_io(f"$if {name}")
+            found = self._exists(arg, name)
+        elif name == "errorlevel":
+            if not re.fullmatch(r"[0-9]{1,9}", arg):
+                self._fail(f"errorlevel needs a number, got {arg!r}")
+            found = self.errorlevel >= int(arg)
+        elif name == "uelexist":
+            has_label = self.symbols.has_label(arg)
+            if has_label is None:
+                unknown.append(f"uelexist {arg} is not known at compile time")
+            found = bool(has_label)
+        else:
+            self._fail(f"Unsupported condition {name!r}")
+        return found, rest
+
+    def _exists(self, name: str, kind: str) -> bool:
+        path = self._find_file(name, os.path.isdir if kind == "dexist" else os.path.isfile)
+        if path is not None:
+            return True
+        if self._file_pending(name):
+            self._assume(f"{name!r} is taken to exist: code that has not been run refers to it")
+            return True
+        return False
+
+    def _file_pending(self, name: str) -> bool:
+        base = os.path.basename(name.replace("\\", "/").rstrip("/"))
+        return bool(base) and self._mentioned(base)
+
+    def _if(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        result, rest = self._condition(text[end:], name[2:])
+        if not rest.strip():  # the condition governs the next line
+            self.frame.skip_next = not result
+        if result and rest.strip():
+            self._govern(text, len(text) - len(rest))
+        else:
+            self._emit("")
+
+    _do_if = _do_ifi = _do_ife = _if
+
+    def _ifthen(self, name: str, tag: str, text: str, end: int) -> None:
+        result, rest = self._condition(text[end:], name[len("ifthen"):])
+        self.frame.ifs.append(_If(tag, self.frame.line, active=result, taken=result))
+        self._emit("")
+        if result:
+            self._govern(text, len(text) - len(rest))
+
+    _do_ifthen = _do_iftheni = _do_ifthene = _ifthen
+
+    def _branch(self, name: str, tag: str, text: str, end: int, raw: bool) -> None:
+        """$elseif*/$else/$endif: close the current branch and maybe start the next one.
+
+        ``raw`` text has not been stripped of comments and substituted yet, because GAMS
+        does not substitute while it skips a branch.
+        """
+        ifs = self.frame.ifs
+        shown = f"${name}{'.' + tag if tag else ''}"
+        if not ifs:
+            self._fail(f"{shown} without matching $ifthen")
+        block = ifs[-1]
+        if block.tag != tag:
+            opened = f"$ifthen{'.' + block.tag if block.tag else ''}"
+            self._fail(f"{shown} does not match {opened} opened in line {block.line}")
+        if name == "endif":
+            ifs.pop()
+            if ifs and not ifs[-1].active:
+                return
+        else:
+            if block.has_else:  # GAMS accepts this; the first $else has already decided the block
+                logger.warning("%s, line %d: %s after $else is never used", self.frame.name, self.frame.line, shown)
+            block.has_else = block.has_else or name == "else"
+            block.active = False
+            if block.taken:
+                return
+        rest = text[end:]
+        if raw:
+            rest = self._substitute(self._strip_comments(rest))
+        if name.startswith("elseif"):
+            result, rest = self._condition(rest, name[len("elseif"):])
+            block.active = block.taken = result
+            if not result:
+                return
+        elif name == "else":
+            block.active = block.taken = True
+        self._govern(" " * end + rest, end)
+
+    # ------------------------------------------------------------------
+    # Includes and flow control
+    # ------------------------------------------------------------------
+
+    def _require_file_io(self, what: str) -> None:
+        if not self.allow_file_io:
+            self._fail(f"{what} is disabled in restricted/Studio mode")
+
+    def _candidates(self, name: str, lib_dir: Optional[str] = None) -> list[str]:
+        """Places to look for ``name``: working directory, then the including file's directory."""
+        names = [name]
+        if os.sep == "/" and "\\" in name:
+            names.append(name.replace("\\", "/"))
+        frame_dir = os.path.dirname(self.frame.path) if self.frame.path else self.work_dir
+        roots = [lib_dir] if lib_dir else [self.work_dir, frame_dir]
+        paths = [os.path.abspath(os.path.join(root, n)) for root in roots for n in names]
+        return list(dict.fromkeys(p + ext for p in paths for ext in ("", ".gms")))
+
+    def _find_file(self, name: str, test: Any = os.path.isfile, lib_dir: Optional[str] = None) -> Optional[str]:
+        for path in self._candidates(name, lib_dir) if name else ():
+            if path in self.virtual_files or test(path):
+                return path
+        return None
+
+    def _include(self, name: str, args: Optional[list[str]], directive: str, lib_dir: Optional[str] = None) -> None:
+        self._require_file_io(f"${directive}")
+        if not name:
+            self._fail(f"${directive} directive missing filename")
+        path = self._find_file(name, lib_dir=lib_dir)
+        if path is None:
+            if self._file_pending(name):
+                self._assume(f"{name!r} is taken to be empty: it is written by code that has not been run")
+                self._emit("")
+                return
+            self._fail(f"${directive} file not found: {name}")
+        if not self.modes.get("recurse") and any(f.path == path for f in self.frames):
+            self._fail(f"Circular ${directive} detected: {name}")
+        if len(self.frames) >= MAX_INCLUDE_DEPTH:
+            self._fail(f"${directive} nested deeper than {MAX_INCLUDE_DEPTH} files")
+        if path in self.virtual_files:
+            source = self.virtual_files[path]
+        else:
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    source = handle.read()
+            except (OSError, UnicodeDecodeError) as exc:
+                self._fail(f"Cannot read {name}: {exc}")
+        shown = os.path.relpath(path, self.work_dir)
+        if shown.startswith(".."):
+            shown = path
+        chain = self.frame.chain + ((self.frame.name, self.frame.line),)
+        saved = (dict(self.modes), self.eolcom, self.eolcom_marker, self.inline_markers)
+        self.frames.append(_Frame(path, shown, self._split(source), chain, args or []))
+        self._run_frame()
+        self.frames.pop()
+        if not self.modes.get("global"):
+            self._restore_modes(*saved)
+
+    def _do_include(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        file, rest = _take_word(text[end:])
+        if file.endswith(";") and self._find_file(file) is None:
+            file = file[:-1]
+        self._include(file, None, name)
+        if rest.strip() not in ("", ";"):
+            self._finish(rest, 0)
+
+    def _batinclude(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        file, rest = _take_word(text[end:])
+        args: list[str] = []
+        while rest.strip():
+            word, rest = _take_word(rest)
+            args.append(word)
+        lib_dir = None
+        if name == "libinclude":
+            lib_dir = os.path.join(self.work_dir, self.gams_args.get("libincdir", "inclib"))
+        self._include(file, args, name, lib_dir)
+
+    _do_batinclude = _do_libinclude = _batinclude
+
+    def _do_exit(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self.frame.pos = len(self.frame.lines)
+        self.frame.ifs.clear()
+        self._emit("")
+
+    def _do_abort(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self._fail(f"$abort: {_unquote(text[end:]) or 'compilation aborted'}")
+
+    def _do_label(self, name: str, tag: str, text: str, end: int) -> None:
+        self._finish(_take_word(text[end:])[1], 0)
+
+    def _labels(self) -> list[tuple[int, str, list[int]]]:
+        """The file's ``$label`` lines outside comments and echo blocks: index, text, open $ifthen lines."""
+        frame = self.frame
+        if frame.labels is None:
+            frame.labels = []
+            opened: list[int] = []
+            block = ""
+            for index, line in enumerate(frame.lines):
+                match = _DIRECTIVE.match(line)
+                name = match[4].lower() if match else ""
+                if block:
+                    block = "" if name == block else block
+                elif match and name == "label":
+                    frame.labels.append((index, line[match.end():], list(opened)))
+                elif start := _BLOCK_START.match(name):
+                    block = f"off{start[1]}"
+                elif re.fullmatch(r"ifthen[ie]?", name):
+                    opened.append(index + 1)
+                elif name == "endif" and opened:
+                    opened.pop()
+        return frame.labels
+
+    def _do_goto(self, name: str, tag: str, text: str, end: int) -> None:
+        frame = self.frame
+        target = _take_word(text[end:])[0].lower()
+        for index, label, opened in self._labels():
+            if _take_word(self._substitute(label))[0].lower() == target:
+                break
+        else:
+            self._fail(f"$goto label {target!r} not found in this file")
+        self.jumps += 1
+        if self.jumps > MAX_JUMPS:
+            self._fail(f"More than {MAX_JUMPS} $goto jumps")
+        kept = frame.ifs[:len(opened)]
+        if [block.line for block in kept] != opened:
+            self._fail(f"$goto {target} jumps into a $ifthen block")
+        self._emit("")
+        frame.ifs = kept
+        frame.pos = index
+
+    def _do_offtext(self, name: str, tag: str, text: str, end: int) -> None:
+        self._fail("$offtext without matching $ontext")
+
+    def _do_ontext(self, name: str, tag: str, text: str, end: int) -> None:
+        self._emit("")
+        self._read_block("offtext", "", "$ontext")
+
+    # ------------------------------------------------------------------
+    # Listing, comments and mode switches
+    # ------------------------------------------------------------------
+
+    def _do_title(self, name: str, tag: str, text: str, end: int) -> None:
+        self.result.title = self.result.title or text[end:].strip()
+        self._emit("")
+
+    def _do_stitle(self, name: str, tag: str, text: str, end: int) -> None:
+        self._emit("")
+
+    _do_hidden = _do_stitle
+
+    def _do_log(self, name: str, tag: str, text: str, end: int) -> None:
+        message = _unquote(text[end:])
+        self.result.log.append(message)
+        logger.info("%s", message)
+        self._emit("")
+
+    def _do_eolcom(self, name: str, tag: str, text: str, end: int) -> None:
+        marker, rest = _take_word(text[end:])
+        if not marker:
+            self._fail("$eolcom needs a comment marker")
+        self.eolcom = self.eolcom_marker = marker
+        self._switch("eolcom", True)
+        self._finish(rest, 0)
+
+    def _do_inlinecom(self, name: str, tag: str, text: str, end: int) -> None:
+        opener, rest = _take_word(text[end:])
+        closer, rest = _take_word(rest)
+        if not closer:
+            self._fail("$inlinecom needs an opening and a closing marker")
+        self.inline_markers = (opener, closer)
+        self._switch("inline", True)
+        self._finish(rest, 0)
+
+    def _switch(self, name: str, value: Union[bool, str]) -> None:
+        if self.modes.get(name, name in _DEFAULT_ON) != value:
+            self.result.modes.events.append((len(self.out) + 1, name, value))
+        self.modes[name] = value
+
+    def _mode(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        value: Union[bool, str] = name.startswith("on")
+        name = name[2:] if value else name[3:]
+        if name == "multir":
+            name, value = "multi", "r" if value else False
+        if name == "eolcom":
+            self.eolcom = self.eolcom_marker if value else None
+        self._switch(name, value)
+        self._finish(text, end)
+
+    def _restore_modes(self, modes: dict[str, Any], eolcom: Optional[str], marker: str, inline: tuple[str, str]) -> None:
+        """Undo an include file's switches ($offglobal, the default)."""
+        for name in list(self.modes):
+            self._switch(name, modes.get(name, name in _DEFAULT_ON))
+        self.eolcom, self.eolcom_marker, self.inline_markers = eolcom, marker, inline
+
+    # ------------------------------------------------------------------
+    # Files, GDX, external code
+    # ------------------------------------------------------------------
+
+    def _echo(self, name: str, tag: str, text: str, end: int) -> None:
+        self._require_file_io(f"${name}")
+        match = re.match(r"\s*(>>?)\s*", text[end:])
+        file = _take_word(text[end + match.end():])[0] if match else ""
+        if not match or not file:
+            self._fail(f"${name} needs '> file' or '>> file'")
+        path = self._writable_path(file, name)
+        self._emit("")
+        lines, _ = self._read_block("offecho", tag, f"${name}")
+        if name != "onechov":
+            lines = [self._substitute(line) for line in lines]
+        content = "".join(line + "\n" for line in lines)
+        append = match[1] == ">>"
+        if self._inert():
+            self.virtual_files[path] = (self._current_text(path) if append else "") + content
+            return
+        try:
+            with open(path, "a" if append else "w", encoding="utf-8") as handle:
+                handle.write(content)
+        except OSError as exc:
+            self._fail(f"Cannot write {file}: {exc}")
+
+    _do_onecho = _do_onechos = _do_onechov = _echo
+
+    def _current_text(self, path: str) -> str:
+        if path in self.virtual_files or not os.path.isfile(path):
+            return self.virtual_files.get(path, "")
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            return handle.read()
+
+    def _writable_path(self, file: str, directive: str) -> str:
+        """Resolve an output file; it must lie in the working or the scratch directory."""
+        if os.sep == "/":
+            file = file.replace("\\", "/")
+        path = os.path.abspath(os.path.join(self.work_dir, file))
+        real = os.path.realpath(path)
+        for root in (self.work_dir, self._gams_option("scrdir")):
+            if real.startswith(os.path.join(os.path.realpath(root), "")):
+                return path
+        self._fail(f"${directive} may only write below the working or scratch directory, not {file}")
+
+    def _do_offecho(self, name: str, tag: str, text: str, end: int) -> None:
+        self._fail("$offecho without matching $onecho")
+
+    def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        self._require_file_io(f"${name}")
+        file, rest = _take_word(text[end:])
+        self._record(name, file)
+        self.gdx_open[name] = bool(file)
+        self._finish(rest, 0)
+
+    _do_gdxin = _do_gdxout = _gdx
+
+    def _load(self, name: str, tag: str, text: str, end: int) -> None:
+        """$load family and $unload: record the symbols for the GDX layer."""
+        self._no_tag(name, tag)
+        self._require_file_io(f"${name}")
+        opener = "gdxout" if name == "unload" else "gdxin"
+        if not self.gdx_open[opener]:
+            self._fail(f"${name} without an open GDX file (use ${opener} first)")
+        action = self._record(name, text[end:].strip())
+        action.items = self._load_items(action.text, name)
+        if name != "unload":
+            for item in action.items:
+                self.symbols.mark_loaded(item.target)
+        self._emit("")
+
+    _do_unload = _load
+
+    def _load_items(self, text: str, directive: str) -> list[LoadItem]:
+        items: list[LoadItem] = []
+        text = text.rstrip(" \t;")
+        pos = 0
+        while pos < len(text):
+            match = _LOAD_ITEM.match(text, pos)
+            if not match:
+                self._fail(f"Invalid symbol list for ${directive}: {text[pos:]!r}")
+            target, attribute, op, source, suffix = match.groups()
+            if attribute and op:
+                self._fail(f"Invalid symbol list for ${directive}: {match[0]!r}")
+            items.append(LoadItem(target, source or target, op or "=", (suffix or attribute or "").lower()))
+            pos = re.compile(r"[\s,]*").match(text, match.end()).end()  # type: ignore[union-attr]
+        return items
+
+    def _require_exec(self, what: str) -> None:
+        if not self.allow_exec:
+            self._fail(
+                f"{what} runs external code and is disabled by default: "
+                "pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio"
+            )
+
+    def _do_call(self, name: str, tag: str, text: str, end: int) -> None:
+        if tag not in ("", "checkerrorlevel"):
+            self._no_tag(name, tag)
+        self._require_exec("$call")
+        command, rest = text[end:].strip(), ""
+        if command[:1] in ("'", '"'):
+            quoted, tail = _take_word(command)
+            if not tail.strip() or tail.lstrip().startswith("$"):
+                command, rest = quoted, tail
+        if not command.lstrip("= "):
+            self._fail("$call needs a command")
+        inert = self._inert()
+        action = self._record("call", command)
+        if not inert:
+            self._run_command(action)
+            if self.errorlevel and (tag or self.modes.get("checkerrorlevel")):
+                self._fail(f"$call failed with return code {self.errorlevel}: {command}")
+        self._finish(rest, 0)
+
+    def _run_command(self, action: CompileAction) -> None:
+        """Run a $call in the working directory; its output goes to the log, not to stdout."""
+        env = {**os.environ, **{k: v for k, v in self.env.items() if v is not None}}
+        for name in (k for k, v in self.env.items() if v is None):
+            env.pop(name, None)
+        direct = action.text.startswith("=")  # "=cmd" bypasses the shell
+        try:
+            done = subprocess.run(
+                shlex.split(action.text[1:]) if direct else action.text,
+                shell=not direct,
+                cwd=self.work_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+        except (OSError, ValueError) as exc:
+            self._fail(f"$call could not run {action.text!r}: {exc}")
+        output = done.stdout.decode(errors="replace").strip()
+        action.done, action.returncode = True, done.returncode
+        self.errorlevel = done.returncode
+        if output:
+            self.result.log.append(output)
+        if done.returncode:
+            logger.warning("$call returned %d: %s\n%s", done.returncode, action.text, output)
+
+    def _embedded(self, name: str, tag: str, text: str, end: int) -> None:
+        self._require_exec("$onembeddedcode")
+        action = self._record("embeddedcode", text[end:].strip(), body="")
+        self._emit("")
+        lines, outputs = self._read_block("offembeddedcode", tag, f"${name}")
+        if name != "onembeddedcodev":
+            lines = [self._substitute(line) for line in lines]
+            outputs = self._substitute(outputs)
+        action.body = "\n".join(lines)
+        action.items = self._load_items(outputs.strip(), "offembeddedcode")
+        for item in action.items:
+            self.symbols.mark_loaded(item.target)
+
+    _do_onembeddedcode = _do_onembeddedcodes = _do_onembeddedcodev = _embedded
+
+    def _do_offembeddedcode(self, name: str, tag: str, text: str, end: int) -> None:
+        self._fail("$offembeddedcode without matching $onembeddedcode")
+
+    # ------------------------------------------------------------------
+    # Macros
+    # ------------------------------------------------------------------
+
+    def _do_macro(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        match = re.compile(r"\s*([A-Za-z_]\w*)(?:\(([^()]*)\))?(?=\s|\Z)").match(text, end)
+        if not match:
+            self._fail(f"Invalid $macro definition: {text[end:].strip()!r}")
+        params = None if match[2] is None else [p.strip().lower() for p in match[2].split(",") if p.strip()]
+        if params and not all(re.fullmatch(r"[a-z_]\w*", p) for p in params):
+            self._fail(f"Invalid $macro parameter list ({match[2]})")
+        start = self._origin()
+        body = text[match.end():].strip()
+        extra = 0
+        while body.endswith("\\"):
+            if self.frame.pos >= len(self.frame.lines):
+                self._fail("$macro continuation at end of file", start.line)
+            line = self._substitute(self._strip_comments(self._next_line()))
+            body = body[:-1] + line.strip()
+            extra += 1
+        macro = _Macro(params, body)
+        key = match[1].lower()
+        if key in self.symbols.kinds:
+            self._fail(f"Macro name {match[1]!r} is already used by a symbol", start.line)
+        if self.macros.get(key, macro) != macro and self.modes.get("multi") != "r":
+            self._fail(f"Macro {match[1]!r} is already defined (use $onmultir to redefine it)", start.line)
+        self.macros[key] = macro
+        for _ in range(extra + 1):
+            self._emit("")
+
+    def _expand_macros(self, text: str) -> str:
+        """Expand macro calls, rescanning each replacement so that macros can use macros."""
+        if not self.macros or not self.modes.get("macro", True):
+            return text
+        edits = 0
+        pos = 0
+        previous = ""
+        while match := _CODE_TOKEN.match(text, pos):
+            token = match[0]
+            macro = self.macros.get(token.lower()) if previous != "." else None
+            if macro is None or (macro.params is None and self._is_label(text[:pos])):
+                previous = token
+                pos = match.end()
+                continue
+            args, end = self._macro_args(token, macro, text, match.end())
+            if args is None:  # a parametric macro's name without arguments
+                previous = token
+                pos = match.end()
+                continue
+            replacement = self._macro_body(macro, args)
+            edits += 1
+            text = text[:pos] + replacement + text[end:]
+            if edits > MAX_MACRO_EDITS or len(text) > MAX_LINE:
+                self._fail(f"Too many macro expansions in one line; is macro {token!r} recursive?")
+        return text
+
+    def _is_label(self, prefix: str) -> bool:
+        """Whether the text after ``prefix`` is inside a data statement, where names are labels."""
+        scanner = copy.deepcopy(self.symbols)
+        scanner.feed(prefix, partial=True)
+        return scanner.in_data
+
+    def _macro_args(self, name: str, macro: _Macro, text: str, pos: int) -> tuple[Optional[list[str]], int]:
+        if macro.params is None:
+            return [], pos
+        match = re.compile(r"\s*\(").match(text, pos)
+        if not match:
+            return None, pos
+        args: list[str] = []
+        depth = 1
+        begin = pos = match.end()
+        while depth:
+            token = _CODE_TOKEN.match(text, pos)
+            if token is None:
+                self._fail(f"Call of macro {name!r} must end on the line it starts")
+            if token[0] in "([{":
+                depth += 1
+            elif token[0] in ")]}":
+                depth -= 1
+            if depth == 0 or (depth == 1 and token[0] == ","):
+                args.append(text[begin:pos].strip())
+                begin = token.end()
+            pos = token.end()
+        if not macro.params and args == [""]:
+            args = []
+        if len(args) != len(macro.params):
+            self._fail(f"Macro {name!r} expects {len(macro.params)} argument(s), got {len(args)}")
+        return args, pos
+
+    @staticmethod
+    def _macro_body(macro: _Macro, args: list[str]) -> str:
+        """Replace all parameters at once. ``&`` separates tokens, ``&&x`` also drops x's quotes."""
+        values = dict(zip(macro.params or [], args))
+
+        def value(ampersands: str, name: str) -> str:
+            text = values[name.lower()]
+            return _unquote(text) if ampersands == "&&" else text
+
+        def replace(match: re.Match[str]) -> str:
+            token = match[0]
+            if match[2]:
+                return value(match[1] or "", match[2]) if match[2].lower() in values else match[2]
+            if token in ("&", "&&"):
+                return ""
+            if token[0] in "'\"" and len(token) > 1:  # quoted text: only &x is replaced
+                return _QUOTED_PARAM.sub(
+                    lambda m: value(m[1], m[2]) if m[2].lower() in values else m[0], token
+                )
+            return token
+
+        return _BODY_TOKEN.sub(replace, macro.body)
+
+
+def preprocess_gams(
+    source: str,
+    base_dir: Optional[str] = None,
+    allow_file_io: bool = True,
+    *,
+    filename: Optional[str] = None,
+    allow_exec: bool = False,
+    dry_run: bool = False,
+    gams_args: Optional[Mapping[str, str]] = None,
+    env: Optional[Mapping[str, str]] = None,
+) -> PreprocessedSource:
+    """Preprocess GAMS source text.
+
+    ``base_dir`` is the working directory. ``gams_args`` holds GAMS call options
+    (``{"optdir": "opt"}`` for %gams.optdir%) and double-dash parameters (``{"--n": "5"}``
+    for a scoped %n%). ``env`` overrides the process environment for %sysenv.x%.
+    ``dry_run`` records $call without running it and keeps $onecho output in memory;
+    it still needs ``allow_exec`` for sources that contain $call or embedded code.
+    """
+    preprocessor = Preprocessor(base_dir, allow_file_io, allow_exec, dry_run, gams_args, env)
+    return preprocessor.run(source, filename)

@@ -45,6 +45,9 @@ def run_gams(
     param_overrides: dict | None = None,
     check_only: bool = False,
     allow_file_io: bool = True,
+    allow_exec: bool = False,
+    gams_args: dict[str, str] | None = None,
+    filename: str | None = None,
 ) -> ExecutionContext:
     """Convenience helper to parse and execute GAMS (.gms) source code."""
     rt = GAMSRuntime(
@@ -53,5 +56,8 @@ def run_gams(
         param_overrides=param_overrides,
         check_only=check_only,
         allow_file_io=allow_file_io,
+        allow_exec=allow_exec,
+        gams_args=gams_args,
+        filename=filename,
     )
     return rt.run_source(source)
