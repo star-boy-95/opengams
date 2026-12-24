@@ -15,6 +15,7 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     validate_problem,
+    violated_constant_row,
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
@@ -167,6 +168,9 @@ class SolverRegistry:
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         validate_problem(problem)
+        if broken := violated_constant_row(problem):
+            return SolveResult(
+                solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         if (
             solver_name
             and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()

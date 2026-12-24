@@ -7,6 +7,7 @@ independence, and direct export to .gms GAMS source code.
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
@@ -34,6 +35,7 @@ from opengams.lang.ad import (
     NLUnaryOp,
     NLVar,
     SymExpr,
+    _to_nl,
     format_affine_equation,
     sym_add,
     sym_const,
@@ -76,9 +78,10 @@ def _default_var_bounds(var_type: VarType) -> tuple[float, float]:
 class PyExpr:
     """Operator-overloaded symbolic expression for OpenGAMSPy."""
 
-    def __init__(self, inner: SymExpr, gams_text: str = "") -> None:
+    def __init__(self, inner: SymExpr, gams_text: str = "", exact: Optional[NLNode] = None) -> None:
         self.inner = inner
         self.gams_text = gams_text
+        self.exact = exact or _to_nl(inner)  # all operations as written, where ``inner`` folds constants
 
     @staticmethod
     def wrap(val: Any) -> PyExpr:
@@ -94,42 +97,47 @@ class PyExpr:
         raise TypeError(f"Unsupported operand type in OpenGAMSPy expression: {type(val).__name__}")
 
     def __neg__(self) -> PyExpr:
-        return PyExpr(sym_neg(self.inner), f"-({self.gams_text})")
+        return PyExpr(sym_neg(self.inner), f"-({self.gams_text})", NLUnaryOp("-", self.exact))
 
     def __pos__(self) -> PyExpr:
         return self
 
     def __add__(self, other: Any) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(sym_add(self.inner, o.inner), f"({self.gams_text} + {o.gams_text})")
+        return PyExpr(
+            sym_add(self.inner, o.inner), f"({self.gams_text} + {o.gams_text})", NLBinOp("+", self.exact, o.exact))
 
     def __radd__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__add__(self)
 
     def __sub__(self, other: Any) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(sym_sub(self.inner, o.inner), f"({self.gams_text} - {o.gams_text})")
+        return PyExpr(
+            sym_sub(self.inner, o.inner), f"({self.gams_text} - {o.gams_text})", NLBinOp("-", self.exact, o.exact))
 
     def __rsub__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__sub__(self)
 
     def __mul__(self, other: Any) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(sym_mul(self.inner, o.inner), f"({self.gams_text} * {o.gams_text})")
+        return PyExpr(
+            sym_mul(self.inner, o.inner), f"({self.gams_text} * {o.gams_text})", NLBinOp("*", self.exact, o.exact))
 
     def __rmul__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__mul__(self)
 
     def __truediv__(self, other: Any) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(sym_div(self.inner, o.inner), f"({self.gams_text} / {o.gams_text})")
+        return PyExpr(
+            sym_div(self.inner, o.inner), f"({self.gams_text} / {o.gams_text})", NLBinOp("/", self.exact, o.exact))
 
     def __rtruediv__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__truediv__(self)
 
     def __pow__(self, other: Any) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(sym_pow(self.inner, o.inner), f"({self.gams_text} ** {o.gams_text})")
+        return PyExpr(
+            sym_pow(self.inner, o.inner), f"({self.gams_text} ** {o.gams_text})", NLBinOp("**", self.exact, o.exact))
 
     def __rpow__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__pow__(self)
@@ -167,22 +175,22 @@ def Sum(iterable: Iterable[Any]) -> PyExpr:
 
 def exp(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("exp", p.inner), f"exp({p.gams_text})")
+    return PyExpr(sym_unary_func("exp", p.inner), f"exp({p.gams_text})", NLUnaryOp("exp", p.exact))
 
 
 def log(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("log", p.inner), f"log({p.gams_text})")
+    return PyExpr(sym_unary_func("log", p.inner), f"log({p.gams_text})", NLUnaryOp("log", p.exact))
 
 
 def sqrt(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("sqrt", p.inner), f"sqrt({p.gams_text})")
+    return PyExpr(sym_unary_func("sqrt", p.inner), f"sqrt({p.gams_text})", NLUnaryOp("sqrt", p.exact))
 
 
 def sqr(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("sqr", p.inner), f"sqr({p.gams_text})")
+    return PyExpr(sym_unary_func("sqr", p.inner), f"sqr({p.gams_text})", NLUnaryOp("sqr", p.exact))
 
 
 # ---------------------------------------------------------------------------
@@ -710,6 +718,11 @@ class Model:
             col_to_orig_var.append((vsym, orig_vir.indices))
         self._col_to_orig_var = col_to_orig_var
 
+        def original(spec: ConstraintSpec) -> NLNode:
+            node = NLBinOp("-", spec.lhs.exact, spec.rhs.exact)
+            absent = node.referenced_vars() - col_map.keys()  # variables whose coefficients cancelled
+            return _remap_nl_node(node, {**col_map, **{col: len(col_map) + n for n, col in enumerate(absent)}})
+
         eq_irs: list[EquationIR] = []
         for eq, key, spec, diff in raw_eqs:
             row = len(eq_irs)
@@ -726,6 +739,7 @@ class Model:
                         rhs=rhs_val,
                         is_linear=True,
                         description=eq.description,
+                        exact=functools.partial(original, spec),
                     )
                 )
             else:
@@ -746,6 +760,7 @@ class Model:
                         nl_eval=lambda xv, n=remapped_node: n.eval_and_grad(xv),
                         description=eq.description,
                         expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
+                        exact=functools.partial(original, spec),
                     )
                 )
 

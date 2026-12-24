@@ -27,6 +27,8 @@ from opengams.ir import (
     SolveStatus,
     accurate_residual,
     complementarity_failures,
+    exact_residual,
+    solves_mcp,
 )
 from opengams.solvers.base import SolverBackend
 
@@ -48,10 +50,6 @@ def start_point(problem: OptimizationProblem) -> list[float]:
     return [min(max(v.initial, v.lower), v.upper) for v in problem.variables]
 
 
-def is_solution(problem: OptimizationProblem, x: list[float]) -> bool:
-    return complementarity_failures(problem, x) == []
-
-
 def mcp_result(
     problem: OptimizationProblem, solver: str, x: list[float], failure: SolveStatus, iterations: int, message: str,
     started: float,
@@ -71,12 +69,20 @@ def mcp_result(
             else ModelStatus.INTERMEDIATE_INFEASIBLE)
         if failures:
             result.message += f"; {len(failures)} condition(s) fail, the worst: {max(failures)[1]}"
+            if solves_mcp(problem, x, last_digit=True):  # as good as floats can tell
+                result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                result.message += (
+                    "; this is a matter of the last digit of the variables: their values are too large to meet the "
+                    "tolerance of 1e-6, so scale the model")
     matched = {eq.pair_col for eq in problem.equations}
     rest = iter([v.col for v in problem.variables if v.col not in matched and v.lower != v.upper])
     result.reduced_costs = [0.0] * problem.num_vars
     for eq in problem.equations:
         try:
-            value = accurate_residual(eq, x)[0]
+            value = exact_residual(eq, x)
+            if value is None:
+                value = eq.eval_residual(x)[0]
         except _EVALUATION_ERRORS:
             value = math.nan
         col = eq.pair_col if eq.pair_col >= 0 else next(rest)
@@ -187,9 +193,22 @@ class _Newton:
         self.low = [problem.variables[col].lower for col in self.cols]
         self.up = [problem.variables[col].upper for col in self.cols]
         self.best: tuple[float, list[float]] = (math.inf, self.start)
+        self.polished = self.start
+        # Whether the rows lost constants when they were generated, and only the equations as written are right
+        self.exact = self._loses_constants()
         # Proximal term: weight * (x - center) / col_scale is added to the matched rows
         self.weight = 0.0
         self.center = [0.0] * self.n
+
+    def _loses_constants(self) -> bool:
+        for eq in self.rows:
+            try:
+                value, exact = accurate_residual(eq, self.start)[0], exact_residual(eq, self.start)
+            except _EVALUATION_ERRORS:
+                continue
+            if exact is not None and abs(value - exact) > 1e-9:
+                return True
+        return False
 
     def full(self, x: list[float]) -> list[float]:
         """The point with the fixed variables."""
@@ -205,6 +224,9 @@ class _Newton:
         try:
             for eq in self.rows:
                 value, grad = accurate_residual(eq, x)
+                if self.exact:
+                    exact = exact_residual(eq, x)
+                    value = value if exact is None else exact
                 if not (math.isfinite(value) and all(map(math.isfinite, grad.values()))):
                     return None
                 values.append(value)
@@ -325,7 +347,8 @@ class _Newton:
                     rhs.append(-f)
             if solution is not None and worst >= last:
                 return solution
-            if is_solution(self.problem, self.full(x)):
+            self.polished = self.full(x)
+            if solves_mcp(self.problem, self.full(x)):
                 solution, last = self.full(x), worst
                 if worst == 0.0:
                     return solution
@@ -366,6 +389,9 @@ class _Newton:
                     polished = p.merit
                     if solution := self.polish(p):
                         return solution, p
+                    if solves_mcp(self.problem, self.polished, last_digit=True):
+                        self.best = (0.0, self.polished)
+                        raise Interrupted(SolveStatus.TERMINATED_BY_SOLVER)
             if p.merit < 1e-28:
                 break
             self.count()
@@ -449,7 +475,7 @@ class SemismoothMCPSolver(SolverBackend):
                 return SolveResult(
                     self.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE,
                     message=f"Conflicting variable bounds on {v.full_name}: [{v.lower}, {v.upper}]")
-        if is_solution(problem, x):
+        if solves_mcp(problem, x):
             return mcp_result(problem, self.name, x, SolveStatus.NORMAL_COMPLETION, 0, "The start is a solution", started)
         newton = _Newton(
             problem, started + float(problem.options.get("reslim", 60.0)),  # type: ignore[arg-type]

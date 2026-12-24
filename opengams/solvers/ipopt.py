@@ -24,12 +24,13 @@ from opengams.ir import (
     VariableIR,
     accurate_residual,
     complementarity_failures,
+    solves_mcp,
     verify_primal_feasibility,
     zero_tolerance,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.solvers.base import SolverBackend
-from opengams.solvers.mcp import is_solution, mcp_result, start_point
+from opengams.solvers.mcp import mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 
 # Ipopt ApplicationReturnStatus values
@@ -308,7 +309,7 @@ def _gap_problem(problem: OptimizationProblem, x: list[float]) -> tuple[Optimiza
                 below = slack(-value)
                 signs[below] = 1.0
                 products.append(NLBinOp("*", NLBinOp("-", NLConst(var.upper), NLVar(var.col)), NLVar(below)))
-        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1)
+        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1, exact=None)
         if row.nl_node is None:
             row.linear_coeffs = {**eq.linear_coeffs, **signs}
         for col, sign in signs.items() if row.nl_node is not None else ():
@@ -342,7 +343,7 @@ def _reduced_problem(
             continue
         try:
             value, grad = accurate_residual(eq, x)
-            allowed = zero_tolerance(eq, value, grad, x, problem.variables)
+            allowed = zero_tolerance(eq, grad, x, problem.variables)
         except (OpenGAMSError, ArithmeticError, ValueError):
             return None, frozenset()
         if var is not None:
@@ -353,7 +354,7 @@ def _reduced_problem(
                 at_bound.add((var.col, bound))
                 variables[var.col] = replace(var, lower=bound, upper=bound)
                 continue
-        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1)
+        row = replace(eq, row=len(rows), sense=EqSense.EQ, nl_eval=None, pair_col=-1, exact=None)
         # IPOPT stops at an absolute residual, so give each row the scale at which that is accurate enough
         factor = min(1e-6 / allowed, 1e12) if allowed > 0.0 else 1e12
         if factor > 1.0:
@@ -453,7 +454,7 @@ class IPOPTSolver(SolverBackend):
         import numpy as np
 
         x = start_point(problem)
-        if is_solution(problem, x):
+        if solves_mcp(problem, x):
             return mcp_result(problem, self.name, x, SolveStatus.NORMAL_COMPLETION, 0, "The start is a solution", t0)
         deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         iterations, points, tried = 0, [x], set()
@@ -477,7 +478,7 @@ class IPOPTSolver(SolverBackend):
                 break
             points.append([v.lower if v.lower == v.upper else value
                            for value, v in zip(points[-1], subproblem.variables)])
-            if (is_solution(problem, points[-1]) or not subproblem.equations or at_bound in tried or len(tried) == 5
+            if (solves_mcp(problem, points[-1]) or not subproblem.equations or at_bound in tried or len(tried) == 5
                     or iterations >= session.iterlim or time.perf_counter() > deadline):
                 break
             tried.add(at_bound)

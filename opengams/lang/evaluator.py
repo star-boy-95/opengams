@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Union
@@ -38,6 +39,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
+from opengams.lang.precise import precise_value
 from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -59,6 +61,7 @@ LOGICAL_OPS = frozenset({"and", "or", "xor", "imp", "eqv"})
 ADDITIVE_OPS = frozenset({"+", "-"})
 VALUE_OPS = frozenset({*ARITHMETIC, *COMPARISONS})
 FOLD = {"*": sym_mul, "/": sym_div}
+REWRITTEN = ("ifthen", "centropy", "edist", "div")  # by _sym_call
 # Functions of variables: fewest and most arguments
 SYMBOLIC_ARGS = {
     **dict.fromkeys(("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos",
@@ -203,6 +206,7 @@ class Evaluator:
         self.ctx = runtime.ctx
         self.epoch = 0  # changes with every declaration, which makes compiled code stale
         self._units: dict[tuple[int, str], tuple[Any, int, Any, Any]] = {}
+        self._unfolded: Optional[Callable[[VarSymbol, Key], NLNode]] = None  # set while ``unfolded`` is active
         self.new_column: Callable[[VarSymbol, Key], int] = lambda symbol, key: -1
 
     # -- entry points ---------------------------------------------------
@@ -1267,6 +1271,34 @@ class Evaluator:
             return any(self.has_variable(a) for a in expr.args)
         return False
 
+    @contextmanager
+    def unfolded(self, variable: Callable[[VarSymbol, Key], NLNode]) -> Iterator[None]:
+        """Let ``sym`` compile equations to graphs of all operations as written, without folding any constants."""
+        self._unfolded = variable
+        try:
+            yield
+        finally:
+            self._unfolded = None
+
+    def _unfolded_constant(self, expr: ast.Expr, sc: Scope, value: Number) -> Callable[[Frame], SymExpr]:
+        if not (
+            isinstance(expr, ast.BinaryOp) and (expr.op in ADDITIVE_OPS or expr.op in FOLD or expr.op == "**")
+            or isinstance(expr, ast.UnaryOp) and expr.op in ADDITIVE_OPS
+            or isinstance(expr, ast.AggregateExpr) and expr.func in ("sum", "prod", "smin", "smax")
+            or isinstance(expr, ast.FuncCall) and (expr.name in SYMBOLIC_ARGS or expr.name in REWRITTEN)
+            or isinstance(expr, ast.DollarCond)
+        ):
+            return lambda f: NLConst(value(f))
+        parts = self._sym_parts(expr, sc)
+
+        def constant(f: Frame) -> SymExpr:
+            try:
+                return parts(f)
+            except EvaluationError:  # an infinite part, say, in an expression that is finite
+                return NLConst(value(f))
+
+        return constant
+
     def sym(self, expr: ast.Expr, sc: Scope) -> Callable[[Frame], SymExpr]:
         """Compile an equation expression: closures return a float, AffineExpr or NLNode."""
         if not self.has_variable(expr):
@@ -1278,11 +1310,16 @@ class Evaluator:
                     raise EvaluationError(f"Non-finite numeric value ({v}) in equation expression", line)
                 return v or 0.0
 
-            return constant
+            return constant if self._unfolded is None else self._unfolded_constant(expr, sc, constant)
+        return self._sym_parts(expr, sc)
+
+    def _sym_parts(self, expr: ast.Expr, sc: Scope) -> Callable[[Frame], SymExpr]:
         if isinstance(expr, ast.SymbolRef):
             symbol = self.ctx.vars[expr.name]
             build = self.record_key(expr, symbol, sc)
             columns = symbol.columns
+            if (unfolded := self._unfolded) is not None:
+                return lambda f: 0.0 if None in (key := build(f)) else unfolded(symbol, key)
 
             def variable(f: Frame) -> SymExpr:
                 key = build(f)
@@ -1354,6 +1391,8 @@ class Evaluator:
                 acc = combine(acc, factor(f))
             if isinstance(acc, AffineExpr):
                 acc = acc.const
+            if isinstance(acc, NLNode) and varying and precise_value(acc, ()) == 0.0:
+                return 0.0
             if not acc:
                 for check, safe, params in checks:
                     if not safe or special(params):
@@ -1450,6 +1489,10 @@ class Evaluator:
         if not low <= len(args) <= high:
             raise EvaluationError(f"{fn}() expects {low if low == high else f'{low} to {high}'} argument(s)", line)
         parts = [self.sym(a, sc) for a in args]
+        if fn in SMOOTH_MIN_FUNCS and len(args) > 2:  # mu has to be a number
+            unfolded, self._unfolded = self._unfolded, None
+            parts[2] = self.sym(args[2], sc)
+            self._unfolded = unfolded
         if fn in ("min", "max"):
             return lambda f: sym_minmax(fn, [part(f) for part in parts])
         if fn in SMOOTH_MIN_FUNCS:

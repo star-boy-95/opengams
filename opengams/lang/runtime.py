@@ -19,6 +19,7 @@ from opengams.gdx.exchange import (
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
+    STRICT_TOLERANCE,
     EqSense,
     EquationIR,
     ModelStatus,
@@ -29,13 +30,15 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
-    constant_tolerance,
     match_pairs,
     row_violations,
+    sense_violation,
     validate_problem,
 )
 from opengams.lang import ast_nodes as ast
-from opengams.lang.ad import AffineExpr, NLNode, NLVar, SymExpr, format_affine_equation, sym_neg, sym_sub
+from opengams.lang.ad import (
+    AffineExpr, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg, sym_sub,
+)
 from opengams.lang.arith import INF, SystemState, acronym_number
 from opengams.lang.evaluator import (
     LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
@@ -44,6 +47,7 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command
+from opengams.lang.precise import precise_value
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
 from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
@@ -183,6 +187,30 @@ class Match:
         """As written in a model list."""
         names = f".{self.variables[0]}" if len(self.variables) == 1 else f":({'|'.join(self.variables)})"
         return f"{'-' * self.flipped}{equation}{names}"
+
+
+class Originals:
+    """The equations of a generated model as written, with every operation, built only if someone asks.
+
+    That reads the parameters again, so it has to happen before the program changes them: see ``close``.
+    """
+
+    def __init__(self, runtime: GAMSRuntime, pairs: Mapping[str, Match]) -> None:
+        self.runtime: Optional[GAMSRuntime] = runtime
+        self.pairs = pairs
+        self.columns: dict[tuple[str, Key], int] = {}
+        self.rows: dict[str, dict[Key, NLNode]] = {}
+
+    def get(self, equation: str, key: Key) -> Optional[NLNode]:
+        """lhs - rhs, where columns above those of the model are variables whose coefficients cancelled."""
+        if equation not in self.rows:
+            if self.runtime is None:
+                return None
+            self.rows[equation] = self.runtime.original_rows(equation, self.columns, self.pairs.get(equation))
+        return self.rows[equation].get(key)
+
+    def close(self) -> None:
+        self.runtime = None
 
 
 @dataclass
@@ -1815,8 +1843,9 @@ class GAMSRuntime:
         # Expand every equation over its index domain with endogenous-var numeric guard active
         equations_ir: list[EquationIR] = []
         self.ev.new_column = add_column
+        originals = self._originals = Originals(self, pairs)
         for en in eq_names:
-            self._generate_rows(self.ctx.eqs[en], equations_ir, hold_fixed, pairs.get(en))
+            self._generate_rows(self.ctx.eqs[en], equations_ir, hold_fixed, originals, pairs.get(en))
         obj_col, var_list = _drop_unused(var_list, equations_ir, obj_col)
         if pairs:
             def is_fixed(name: str, key: Key) -> bool:
@@ -1825,6 +1854,7 @@ class GAMSRuntime:
 
             equations_ir = match_pairs(
                 m.name, var_list, equations_ir, {en: match.variables for en, match in pairs.items()}, is_fixed)
+        originals.columns.update({(v.symbol, v.indices): v.col for v in var_list})
 
         # Populate human-readable equation text (skip expensive rendering for huge nonlinear DAGs)
         var_names = [v.full_name for v in var_list]
@@ -1868,7 +1898,8 @@ class GAMSRuntime:
         return problem
 
     def _generate_rows(
-        self, esym: EqSymbol, rows: list[EquationIR], hold_fixed: bool, match: Optional[Match] = None
+        self, esym: EqSymbol, rows: list[EquationIR], hold_fixed: bool, originals: Originals,
+        match: Optional[Match] = None,
     ) -> None:
         """Expand one equation over its sparse domain.
 
@@ -1882,6 +1913,53 @@ class GAMSRuntime:
         if flipped:
             sense = {EqSense.LE: EqSense.GE, EqSense.GE: EqSense.LE}.get(sense, sense)
 
+        constant: list[tuple[EquationIR, float]] = []  # rows without variables, and their lhs - rhs
+        chance = self.system.random.getstate()
+        try:
+            for key, lhs, rhs in self.ev.unit(edef, "equation", {}, self._equation_rows(esym), in_equation=True)({}):
+                if flipped:
+                    lhs, rhs = (-side if isinstance(side, float) else sym_neg(side) for side in (lhs, rhs))
+                diff = sym_sub(lhs, rhs)
+                row = EquationIR(
+                    row=len(rows), symbol=esym.name, indices=key, sense=sense, description=esym.description,
+                    scale=esym.scale[key], exact=functools.partial(originals.get, esym.name, key),
+                )
+                if isinstance(diff, (float, AffineExpr)):
+                    diff = AffineExpr(diff) if isinstance(diff, float) else diff.prune()
+                    row.linear_coeffs = diff.coeffs
+                    row.rhs = 0.0 if diff.const == 0.0 else -diff.const
+                    if hold_fixed and not diff.coeffs and match is None:
+                        constant.append((row, diff.const))
+                        continue
+                else:
+                    assert isinstance(diff, NLNode)
+                    row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
+                    # Preserve pure constant RHS for accurate GAMS listing & activity levels
+                    row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
+                    row.expr_text = "<nonlinear expression>"
+                rows.append(row)
+            if chance != self.system.random.getstate():
+                originals.rows[esym.name] = {}  # random numbers would come out differently the next time
+            elif constant and sense != EqSense.FREE:
+                exact = self.original_rows(esym.name, {}, match, {row.indices for row, _ in constant})
+                constant = [(row, precise_value(exact[row.indices], ())) for row, _ in constant]
+            for row, value in constant:
+                gap = sense_violation(sense, value)
+                if gap > STRICT_TOLERANCE:
+                    raise EvaluationError(
+                        f"Equation {row.full_name} has only fixed variables and is infeasible by {gap:g}"
+                        if gap < INF else f"Equation {row.full_name} has only fixed variables, but these are too large "
+                        "to tell whether it holds")
+        except EvaluationError as exc:
+            raise EvaluationError(exc.message, exc.line or edef.line) from exc
+
+    def _equation_rows(
+        self, esym: EqSymbol, keys: Optional[set[Key]] = None
+    ) -> Callable[[Scope], Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]]:
+        """Compiles the labels, left and right side of all rows of an equation, or of those in ``keys``."""
+        edef = esym.definition
+        assert edef is not None
+
         def compiled(scope: Scope) -> Callable[[Frame], Iterator[tuple[Key, SymExpr, SymExpr]]]:
             domain = self.ev.domain(edef.indices, conjuncts(edef.cond), scope, edef.line, strict=False)
             walk = domain.walk(ordered=True)
@@ -1893,39 +1971,36 @@ class GAMSRuntime:
 
             def generate(f: Frame) -> Iterator[tuple[Key, SymExpr, SymExpr]]:
                 for _ in walk(f):
-                    yield build(f), left(f), right(f)
+                    key = build(f)
+                    if keys is None or key in keys:
+                        yield key, left(f), right(f)
 
             return generate
 
-        try:
-            for key, lhs, rhs in self.ev.unit(edef, "equation", {}, compiled, in_equation=True)({}):
-                if flipped:
-                    lhs, rhs = (-side if isinstance(side, float) else sym_neg(side) for side in (lhs, rhs))
-                diff = sym_sub(lhs, rhs)
-                row = EquationIR(
-                    row=len(rows), symbol=esym.name, indices=key, sense=sense, description=esym.description,
-                    scale=esym.scale[key],
-                )
-                if isinstance(diff, (float, AffineExpr)):
-                    diff = AffineExpr(diff) if isinstance(diff, float) else diff.prune()
-                    row.linear_coeffs = diff.coeffs
-                    row.rhs = 0.0 if diff.const == 0.0 else -diff.const
-                    if hold_fixed and not diff.coeffs and match is None:
-                        gap = {EqSense.EQ: abs(row.rhs), EqSense.LE: -row.rhs, EqSense.GE: row.rhs}.get(sense, 0.0)
-                        constants = (side if isinstance(side, float) else side.const for side in (lhs, rhs))
-                        if gap > constant_tolerance(max(map(abs, constants))):
-                            raise EvaluationError(
-                                f"Equation {row.full_name} has only fixed variables and is infeasible by {gap:g}")
-                        continue
-                else:
-                    assert isinstance(diff, NLNode)
-                    row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
-                    # Preserve pure constant RHS for accurate GAMS listing & activity levels
-                    row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.expr_text = "<nonlinear expression>"
-                rows.append(row)
-        except EvaluationError as exc:
-            raise EvaluationError(exc.message, exc.line or edef.line) from exc
+        return compiled
+
+    def original_rows(
+        self, equation: str, columns: Mapping[tuple[str, Key], int], match: Optional[Match],
+        keys: Optional[set[Key]] = None,
+    ) -> dict[Key, NLNode]:
+        """lhs - rhs of the rows of an equation as written: no constants folded, and fixed variables as constants."""
+        absent: dict[tuple[str, Key], int] = {}
+
+        def variable(symbol: VarSymbol, key: Key) -> NLNode:
+            low, up = symbol.effective_bounds(key)
+            if low == up:
+                return NLConst(low)
+            col = columns.get((symbol.name, key))
+            return NLVar(absent.setdefault((symbol.name, key), len(columns) + len(absent)) if col is None else col)
+
+        scope = Scope(Unit(), {}, {}, in_equation=True)
+        with self.ev.unfolded(variable):
+            generate = self._equation_rows(self.ctx.eqs[equation], keys)(scope)
+        rows: dict[Key, NLNode] = {}
+        for key, lhs, rhs in generate(scope.unit.start({})):
+            node: NLNode = NLBinOp("-", _to_nl(lhs), _to_nl(rhs))
+            rows[key] = NLUnaryOp("-", node) if match is not None and match.flipped else node
+        return rows
 
     def _exec_solve(self, stmt: ast.SolveStmt) -> None:
         started = time.perf_counter()
@@ -1971,6 +2046,7 @@ class GAMSRuntime:
 
         msym.last_result = result
         msym.results = self._solve_results(problem, result, generated)
+        self._originals.close()  # from here on the program can change the data
         self.ctx.solves.append(SolveRecord(stmt.line, stmt.model_name, problem, result))
 
         # Write the solver's final point back into the symbol tables (.l, .m), feasible or not, as GAMS

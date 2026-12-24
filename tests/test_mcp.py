@@ -29,6 +29,8 @@ from opengams.ir import (
     VariableIR,
     complementarity_failures,
 )
+from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.precise import precise_value
 from opengams.lang.runtime import GAMSRuntime, Match
 from opengams.reporting.listing import generate_listing
 from opengams.solvers.base import SolverBackend
@@ -574,16 +576,48 @@ class OffsetTests(unittest.TestCase):
             if result.is_optimal:
                 self.assertLessEqual(abs(x - solution), accuracy)
 
+    def refuse(self, source, *statuses):
+        for _, _, result in self.solve(source):
+            self.assertFalse(result.is_optimal or result.has_feasible_solution, result.message)
+            self.assertIn(result.model_status, statuses or (
+                ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.INTERMEDIATE_NONOPTIMAL))
+
     def test_an_offset_in_a_fixed_variable(self):
-        for body, y in (("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"),
-                        ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"), ("sqr(y) - x =n= 1e14 + 0.75", "1e7")):
-            for _, _, result in self.solve(f"Positive Variable x; Variable y; y.fx = {y}; Equation e; e.. {body};"):
-                self.assertFalse(result.is_optimal or result.has_feasible_solution, result.message)  # x cannot be negative
-        self.check("Positive Variable x; Variable y; y.fx = 1e14; Equation e; e.. x - y =n= 0.75 - 1e14;", 0.75, 1e-6)
+        for body, y in (
+            ("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"), ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"),
+            ("sqr(y) - x =n= 1e14 + 0.75", "1e7"),
+            # nonlinear, where a float cannot tell the residual from 0
+            ("y - x - sqr(x) =n= 1e16 + 16", "1e16"), ("y - x - sqr(x) =g= 1e16 + 2", "1e16"),
+            ("sqr(y) - x - sqr(x) =n= 1e16 + 1", "1e8"), ("y*(1 - exp(-x)) - x*y =n= 1e-3", "1e16"),
+            # constants that cancel, or would be rounded away, in the equation
+            ("y - x - 1e16 =n= 1", "1e16"), ("y - x - 1e16 - 1 =n= 0", "1e16"), ("y - 1e16 =n= x + 1", "1e16"),
+            ("y - x =n= 1e16 + 1", "1e16"), ("(y - (1e16 + 1)) - x =n= 0", "1e16"), ("-1 - x + y =n= 1e16", "1e16"),
+            ("1e16 - x - 1 - 1e16 =n= 0", "0"), ("3*(1e16 - 1e16 - 1/3) - x =n= 0", "0"),
+            ("y - x - sum(i, c(i)) =n= 0", "0"), ("y - x - sum(i, c(i)) - sqr(x) =n= 0", "0"),
+            ("(1e16*x + x - 1e16*x)*0 - x =n= 1", "0"), ("y - x - 1e60 =n= 1", "1e60"), ("y/3 - x =n= 1e16/3 + 1e-3", "1e16"),
+        ):
+            self.refuse("Set i / 1*3 /; Parameter c(i) / 1 1e16, 2 1, 3 -1e16 /;"
+                        f"Positive Variable x; Variable y; y.fx = {y}; Equation e; e.. {body};")
+        for body, y, x in (
+            ("x - y =n= 0.75 - 1e14", "1e14", 0.75), ("y - x - sqr(x) =n= 1e16", "1e16", 0), ("y - x =n= 1e16", "1e16", 0),
+            ("x + sqr(x) - y =n= 6 - 1e16", "1e16", 2), ("x - y + 1e16 =n= 1", "1e16", 1), ("x - y =n= 2 - 1e16", "1e16", 2),
+            ("1e16 + x =n= y + 1", "1e16", 1), ("y + exp(x) - 1e16 =n= 1", "1e16", 0),
+        ):
+            self.check(f"Positive Variable x; Variable y; y.fx = {y}; Equation e; e.. {body};", x, 1e-6)
+
+    def test_what_cannot_be_checked_is_refused(self):
+        self.refuse("Positive Variable x; Variable y; y.fx = 1e10; Equation e; e.. y*sin(y) - x =n= 1e10*sin(1e10) + 1e-5;")
+        self.assertTrue(one("sin(x) + x =n= 0.5", "x.lo = 0;").solves[0].result.is_optimal)  # small enough for floats
+
+    def test_a_solution_between_two_numbers(self):
+        """3*x = 1e14 + 1 holds for no float x within 1e-6. That is said, and not called a solution."""
+        for _, _, result in self.solve("Positive Variable x; Equation e; e.. 3*x =n= 1e14 + 1; x.l = 1e13;"):
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+            self.assertIn("scale the model", result.message)
 
     def test_an_offset_in_the_bounds(self):
         for body, solution in (("x =n= 1e14 + 0.75", 1e14 + 0.75), ("1e9*x =n= 1e9*1e14 + 5e8", 1e14 + 0.5),
-                               ("x =n= 1e14 + 0.02", 1e14 + 0.02)):
+                               ("x =n= 1e14 + 1/64", 1e14 + 1 / 64)):
             self.check(f"Variable x; x.lo = 1e14; x.up = 1e14 + 1; Equation e; e.. {body};", solution, math.ulp(1e14))
 
     def test_certificate(self):
@@ -602,8 +636,8 @@ class OffsetTests(unittest.TestCase):
             ("x =n= 5e-5", "x.lo = 0; x.up = 1e-4;", (5e-5,), (5e-5 + 5e-7, 0, 1e-4)),
             ("x =n= 1e14 + 0.75", "x.lo = 1e14; x.up = 1e14 + 1;", (1e14 + 0.75,), (1e14, 1e14 + 0.5, 1e14 + 1)),
             ("1e9*x =n= 1e9*1e14 + 5e8", "x.lo = 1e14; x.up = 1e14 + 1;", (1e14 + 0.5,), (1e14, 1e14 + 0.25, 1e14 + 1)),
-            ("8e9*x =n= 8e9*1001 - 3e-4", "x.lo = 1; x.up = 1001;", (1001,), (1, 1001 - 1e-6)),  # the root is no number
-            ("-8e9*x =n= -8e9*1e9 - 100", "x.lo = 1e9; x.up = 2e9;", (1e9,), (1e9 + 1,)),
+            ("8e9*x =n= 8e9*1001 - 3e-4", "x.lo = 1; x.up = 1001;", (), (1, 1001, 1001 - 1e-6)),  # the root is no number
+            ("x + sqr(x) =n= 1e16 + 1e8 + 1", "x.lo = 0;", (), (1e8,)),
             ("x - y =n= 3 - 1e14", "x.lo = 0; y.fx = 1e14;", (3,), (0, 2.99, 3.01)),
             ("1e-16*sqr(x) =n= 4e-16", "x.lo = -5; x.up = 5;", (2, -2), (0, 1, 3)),
         ):
@@ -625,6 +659,8 @@ class ConstantRowTests(unittest.TestCase):
         for kind, (body, x) in itertools.product(self.GOALS, (
             ("x =e= 1e14 + 123", "1e14"), ("x =e= 1e14 + 0.1", "1e14"), ("x =l= 1e14 - 1", "1e14"), ("x =g= 1e14 + 1", "1e14"),
             ("0 =e= x - 1e9 - 1e-4", "1e9"), ("sqr(x) =e= 1e14 + 1", "1e7"), ("x =e= 1.00001", "1"),
+            ("x =e= 1e16 + 8", "1e16"), ("x =l= 1e16 - 8", "1e16"), ("x =g= 1e16 + 8", "1e16"),
+            ("x =e= 1e16 + 1", "1e16"), ("x - 1e16 =e= 1", "1e16"), ("x - 1 =e= 1e16", "1e16"), ("3*x =e= 1e14", "1e14/3"),
         )):
             if kind == "LP" and "sqr" in body:
                 continue
@@ -632,20 +668,26 @@ class ConstantRowTests(unittest.TestCase):
                 run(self.source(kind, body, 1, x))
 
     def test_without_holdfixed(self):
-        for kind, body, x in (("LP", "x =e= 1e14 + 123", "1e14"), ("NLP", "x =e= 1e14 + 123", "1e14"), ("MIP", "x =e= 1e14 + 123", "1e14"),
-                              ("LP", "x =l= 1e14 - 1", "1e14"), ("NLP", "sqr(x) =e= 1e14 + 1", "1e7")):
+        rows = [(kind, body, x) for kind in ("LP", "NLP", "MIP") for body, x in (
+            ("x =e= 1e14 + 123", "1e14"), ("x =l= 1e14 - 1", "1e14"), ("x =e= 1e16 + 8", "1e16"), ("x =l= 1e16 - 8", "1e16"),
+            ("x =g= 1e16 + 8", "1e16"), ("x =e= 1e16 + 1", "1e16"), ("x - 1e16 =e= 1", "1e16"))]
+        for kind, body, x in (*rows, ("NLP", "sqr(x) =e= 1e14 + 1", "1e7"), ("NLP", "sqr(x) =l= 1e16 - 1", "1e8")):
             with self.subTest(kind=kind, body=body):
                 result = outcome(run(self.source(kind, body, 0, x)))
-                self.assertFalse(result.is_optimal or result.has_feasible_solution, (kind, body, result.message))
+                self.assertEqual(result.model_status, ModelStatus.INFEASIBLE, (kind, body, result.message))
+                self.assertIn("only fixed variables", result.message)
         for kind in ("MCP", "CNS"):
             with self.assertRaisesRegex(ModelError, "not square"):
                 run(self.source(kind, "x =e= 1e14 + 123", 0))
 
     def test_rows_that_hold_up_to_rounding(self):
-        for body, x in (("x =e= 1e14", "1e14"), ("3*x =e= 1e14", "1e14/3"), ("x =e= 0.3", "0.1*3"), ("x*x =e= 2", "sqrt(2)")):
+        for body, x in (("x =e= 1e14", "1e14"), ("x =e= 1e16", "1e16"), ("x =l= 1e16", "1e16"), ("x - 1e16 =g= 0", "1e16"),
+                        ("3*x =e= 1e8", "1e8/3"), ("x =e= 0.3", "0.1*3"), ("x*x =e= 2", "sqrt(2)"),
+                        ("x + 1 =e= min(inf, 4)", "3"), ("x =e= sin(1)", "sin(1)"), ("x + z - z =e= 1", "1")):
             for hold in (0, 1):
                 self.assertTrue(outcome(run(self.source("NLP", body, hold, x))).is_optimal, body)
-            self.assertTrue(outcome(run(self.source("MCP", body, 1, x))).is_optimal, body)
+            if "z" not in body:
+                self.assertTrue(outcome(run(self.source("MCP", body, 1, x))).is_optimal, body)
 
 
 class RoutingTests(unittest.TestCase):
@@ -744,6 +786,60 @@ class PythonAPITests(unittest.TestCase):
         x.fix((), 1.0)
         self.assertTrue(Model(c, "m", problem="MCP", matches={e: (x, y)}).solve().is_optimal)
         self.assertAlmostEqual(y.l[()], 2.0)
+
+
+    def test_constants_are_not_lost(self):
+        for level, bound, solved in ((1e16, 0.0, False), (1e16, -5.0, True)):
+            c = Container()
+            x, y = Variable(c, "x"), Variable(c, "y")
+            e = Equation(c, "e")
+            y.fix((), level)
+            x.set_lower((), bound)
+            e.define(y - x - 1e16 >= 1)  # x = -1
+            result = Model(c, "m", problem="MCP", matches={e: x}).solve()
+            self.assertEqual(result.is_optimal, solved, result.message)
+        self.assertEqual(x.l[()], -1.0)
+        for problem in ("LP", "NLP", "MIP"):
+            c = Container()
+            x, z = Variable(c, "x"), Variable(c, "z")
+            x.fix((), 1e16)
+            Equation(c, "e").define(x - 1e16 == 1)
+            Equation(c, "g").define(z + x - x == 1)
+            result = Model(c, "m", problem=problem, objective=z).solve()
+            self.assertEqual(result.model_status, ModelStatus.INFEASIBLE)
+
+
+class PreciseValueTests(unittest.TestCase):
+    def test_operations_agree_with_floats(self):
+        rng = random.Random(2)
+        for op in ("+", "-", "*", "/", "**", "min", "max", "ncpvupow", "ncpvusin"):
+            for _ in range(20):
+                a, b = rng.uniform(0.1, 3), rng.uniform(-3, 3)
+                node = (NLSmoothMin(op, NLVar(0), NLVar(1), 0.5) if op.startswith("ncp") else NLBinOp(op, NLVar(0), NLVar(1)))
+                self.assertAlmostEqual(precise_value(node, [a, b]), node.eval_and_grad([a, b])[0], places=12, msg=op)
+        for op in ("+", "-", "sqr", "abs", "sqrt", "exp", "log", "log10", "log2", "sigmoid", "sin", "cos", "tan", "arctan", "arcsin", "arccos"):
+            node = NLUnaryOp(op, NLVar(0))
+            self.assertAlmostEqual(precise_value(node, [0.7]), node.eval_and_grad([0.7])[0], places=14, msg=op)
+        for a, b in ((-2.0, 3.0), (-2.0, -1.0), (0.0, 2.0), (5.0, 0.0)):
+            node = NLBinOp("**", NLVar(0), NLConst(b))
+            self.assertEqual(precise_value(node, [a]), node._forward([a], {id(node.left): a, id(node.right): b}))
+
+    def test_cancellation(self):
+        def total(*values):
+            node = NLConst(values[0])
+            for value in values[1:]:
+                node = NLBinOp("+", node, NLConst(value))
+            return node
+
+        self.assertEqual(precise_value(total(1e16, 1.0, -1e16), ()), 1.0)
+        self.assertEqual(precise_value(total(1e300, 1e-7, -1e300), ()), 1e-7)
+        self.assertEqual(precise_value(NLBinOp("*", NLConst(1e200), total(1e90, 1.0, -1e90)), ()), 1e200)
+        # sin is only known as a float
+        self.assertIsNone(precise_value(NLBinOp("*", NLConst(1e10), NLUnaryOp("sin", NLConst(1.0))), ()))
+        self.assertIsNone(precise_value(NLUnaryOp("log", NLConst(-1.0)), ()))
+        # a column that the model does not have must not matter
+        self.assertEqual(precise_value(NLBinOp("-", NLVar(0), NLVar(0)), ()), 0.0)
+        self.assertIsNone(precise_value(NLVar(0), ()))
 
 
 class LinearAlgebraTests(unittest.TestCase):

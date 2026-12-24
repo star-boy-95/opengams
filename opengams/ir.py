@@ -6,9 +6,10 @@ import math
 from dataclasses import dataclass, field
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 from opengams.errors import ModelError, OpenGAMSError
+from opengams.lang.precise import precise_value
 
 
 INF = float("inf")
@@ -142,6 +143,8 @@ class EquationIR:
     expr_text: str = ""
     scale: float = 1.0
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
+    # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
+    exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
 
     @property
     def full_name(self) -> str:
@@ -405,108 +408,162 @@ def _validate_mcp(problem: OptimizationProblem) -> None:
             + (f"; variables: {_some([v.full_name for v in columns])}" if columns else ""))
 
 
-def _is_constant(eq: EquationIR, grad: Mapping[int, float], variables: Sequence[VariableIR]) -> bool:
+# How far an equation may be off that no variable can repair, and in an MCP any equation
+STRICT_TOLERANCE = 1e-6
+
+
+def _is_constant(eq: EquationIR, variables: Sequence[VariableIR]) -> bool:
     """Whether all variables of a row are fixed."""
-    def fixed(cols: Iterable[int]) -> bool:
-        return all(variables[col].lower == variables[col].upper for col in cols)
+    if eq.nl_node is None:
+        return eq.nl_eval is None and all(variables[col].lower == variables[col].upper for col in eq.linear_coeffs)
+    seen: set[int] = set()
+    todo = [eq.nl_node]
+    while todo:
+        node = todo.pop()
+        if id(node) not in seen:
+            seen.add(id(node))
+            if hasattr(node, "col") and variables[node.col].lower != variables[node.col].upper:
+                return False
+            todo.extend(node.children())
+    return True
 
-    # the gradient tells it quickly, but leaves out variables whose derivative is 0 at this point
-    return fixed(grad) and (eq.nl_node is None or fixed(eq.nl_node.referenced_vars()))
 
-
-def constant_tolerance(scale: float) -> float:
-    """How far a row without unfixed variables may be off: 1e-6, and a few units in the last place of its terms."""
-    return 1e-6 + 4.0 * math.ulp(scale)
+def exact_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
+    """lhs - rhs of the equation as written, evaluated without cancellation; None if it cannot be determined."""
+    node = eq.exact() if eq.exact is not None else None
+    if node is None and eq.nl_node is None:
+        if eq.nl_eval is not None:
+            return eq.nl_eval(x)[0]  # type: ignore[arg-type]
+        return float(sum((Fraction(c) * Fraction(x[col]) for col, c in eq.linear_coeffs.items()), -Fraction(eq.rhs)))
+    return precise_value(node or eq.nl_node, x)
 
 
 def accurate_residual(eq: EquationIR, x: Sequence[float]) -> tuple[float, dict[int, float]]:
-    """``eq.eval_residual``, without rounding if the terms of a linear row are so large that it would matter."""
+    """``eq.eval_residual``, but with the exact value if its terms are so large that floats cancel."""
     value, grad = eq.eval_residual(x)  # type: ignore[arg-type]
-    if eq.nl_node is None and eq.nl_eval is None and grad and math.isfinite(value):
-        scale = max(abs(eq.rhs), max(abs(g * x[col]) for col, g in grad.items()))
-        if len(grad) * math.ulp(scale) > 1e-12 * min(map(abs, grad.values())):
-            value = float(sum((Fraction(g) * Fraction(x[col]) for col, g in grad.items()), -Fraction(eq.rhs)))
+    if grad and math.isfinite(value):
+        rounding = len(grad) * math.ulp(max(abs(eq.rhs), max(abs(g * x[col]) for col, g in grad.items())))
+        if rounding > (1e-9 if eq.nl_node is not None else 1e-12 * min(map(abs, grad.values()))):
+            exact = exact_residual(eq, x)
+            if exact is not None:
+                return exact, grad
     return value, grad
 
 
+def violated_constant_row(problem: OptimizationProblem) -> Optional[str]:
+    """An equation with only fixed variables that does not hold, which makes the model infeasible."""
+    x = [v.lower if v.lower == v.upper else 0.0 for v in problem.variables]
+    for eq in problem.equations:
+        if eq.sense != EqSense.FREE and eq.pair_col < 0 and _is_constant(eq, problem.variables):
+            try:
+                violation = sense_violation(eq.sense, exact_residual(eq, x))
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                continue  # the solver reports what cannot be evaluated
+            if violation > STRICT_TOLERANCE:
+                return f"Equation {eq.full_name} has only fixed variables and is infeasible by {violation:g}"
+    return None
+
+
+def sense_violation(sense: EqSense, residual: Optional[float]) -> float:
+    """By how much lhs - rhs violates an equation; infinite if it is unknown."""
+    if sense == EqSense.FREE:
+        return 0.0
+    if residual is None:
+        return INF
+    return abs(residual) if sense == EqSense.EQ else residual if sense == EqSense.LE else -residual
+
+
 def zero_tolerance(
-    eq: EquationIR, value: float, grad: Mapping[int, float], x: Sequence[float], variables: Sequence[VariableIR],
-    tol: float = 1e-6,
+    eq: EquationIR, grad: Mapping[int, float], x: Sequence[float], variables: Sequence[VariableIR],
+    tol: float = STRICT_TOLERANCE,
 ) -> float:
-    """The largest |lhs - rhs| at x that counts as zero in an MCP, where lhs - rhs is ``value``.
+    """The largest |lhs - rhs| at x that counts as zero in an MCP.
 
     It is at most ``tol``, and small enough that a tiny move of a variable that can move makes up for it: by ``tol``,
     or a thousandth of the narrowest interval involved. So neither tiny coefficients nor large ones of variables at
-    a bound hide an error. Beyond that only rounding counts. Linear rows are evaluated exactly, so there it is the
-    last digit of the variables between their bounds, and half of it if the solution is that close to a bound. For
-    nonlinear rows it is the rounding of the evaluation.
+    a bound hide an error. Rounding is no excuse: the residual has to be exact.
     """
     def step(var: VariableIR) -> float:
         return min(tol, 1e-3 * (var.upper - var.lower))
 
-    scale = max(abs(eq.rhs), max((abs(g * x[col]) for col, g in grad.items() if x[col]), default=0.0))
     own = variables[eq.pair_col] if eq.pair_col >= 0 else None
     if own is not None and own.lower == own.upper:
         own = None
+    if own is None and _is_constant(eq, variables):
+        return tol
     unfixed = [(abs(g), variables[col]) for col, g in grad.items() if variables[col].lower < variables[col].upper]
-    if own is None and _is_constant(eq, grad, variables):
-        return constant_tolerance(scale)
-    inside = [(g, v) for g, v in unfixed if v.lower < x[v.col] < v.upper]
     limit = step(own) if own is not None else tol
-    move = max((g * min(step(v), limit) for g, v in inside), default=0.0)
+    move = max((g * min(step(v), limit) for g, v in unfixed if v.lower < x[v.col] < v.upper), default=0.0)
     if own is not None:
         move = max(move, abs(grad.get(own.col, 0.0)) * limit)
     if move == 0.0:
         move = max((g * min(step(v), limit) for g, v in unfixed), default=0.0)
-    if eq.nl_node is not None or eq.nl_eval is not None:
-        return min(tol, move) + 8.0 * math.ulp(scale)
-    rounding = sum(g * math.ulp(x[v.col]) for g, v in inside)
-    for _, v in unfixed:
-        inward = {v.lower: -1.0, v.upper: 1.0}.get(x[v.col])  # sign of value * gradient if a move inward helps
-        if inward is not None and inward * value * grad[v.col] > 0.0:
-            rounding += 0.5 * abs(grad[v.col]) * math.ulp(x[v.col])
-    return min(tol, move) + rounding
+    return min(tol, move)
 
 
 def complementarity_failures(
-    problem: OptimizationProblem, x: Sequence[float], tol: float = 1e-6
+    problem: OptimizationProblem, x: Sequence[float], tol: float = STRICT_TOLERANCE
 ) -> Optional[list[tuple[float, str]]]:
     """Where x fails to solve an MCP, as (amount, message); None if the equations cannot be evaluated at x.
 
     Every variable has to be within its bounds, exactly: solvers can always move it there. With F = lhs - rhs,
-    a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound.
+    a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound. Only
+    ``exact_residual`` counts, so that floats that cancel cannot make a wrong point look right.
     """
-    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+    try:
+        return list(_failures(problem, x, tol))
+    except (OpenGAMSError, ArithmeticError, ValueError):
         return None
-    failures: list[tuple[float, str]] = []
+
+
+def solves_mcp(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> bool:
+    """Whether ``complementarity_failures`` finds nothing.
+
+    ``last_digit`` also accepts what a change of the variables in their last digit explains. That is no solution,
+    but tells whether floats can represent a better one.
+    """
+    try:
+        return next(_failures(problem, x, STRICT_TOLERANCE, last_digit), None) is None
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return False
+
+
+def _failures(
+    problem: OptimizationProblem, x: Sequence[float], tol: float, last_digit: bool = False
+) -> Iterator[tuple[float, str]]:
+    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+        raise ValueError("not a point")
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > 0.0:
-            failures.append((outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"))
+            yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
     for eq in problem.equations:
-        try:
-            value, grad = accurate_residual(eq, x)
-            allowed = zero_tolerance(eq, value, grad, x, problem.variables, tol)
-        except (OpenGAMSError, ArithmeticError, ValueError):
-            return None
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        value = exact_residual(eq, x)
+        if value is None:
+            yield INF, f"{eq.full_name} cannot be evaluated accurately enough to check it"
+            continue
+        allowed = zero_tolerance(eq, grad, x, problem.variables, tol)
+        if last_digit:
+            allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
+                           if problem.variables[col].lower < problem.variables[col].upper)
         if not (math.isfinite(value) and math.isfinite(allowed)):
-            return None
+            raise OverflowError(eq.full_name)
         size = abs(value)
         if size <= allowed:
             continue
         if eq.pair_col < 0:
-            failures.append((size, f"Equation {eq.full_name} is violated by {size:.3e}"))
+            yield size, f"Equation {eq.full_name} is violated by {size:.3e}"
             continue
         var = problem.variables[eq.pair_col]
         if var.lower == var.upper:
             continue
         gap = x[var.col] - var.lower if value > 0.0 else var.upper - x[var.col]
         if gap > min(tol, 1e-3 * (var.upper - var.lower)) or gap * size > tol:
-            failures.append((
+            yield (
                 min(gap, size) if gap > 0.0 else size,
                 f"{eq.full_name} = {value:.3e} is not complementary to {var.full_name} = {x[var.col]:.6g} "
-                f"in [{var.lower:g}, {var.upper:g}]"))
-    return failures
+                f"in [{var.lower:g}, {var.upper:g}]")
 
 
 def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:
@@ -524,7 +581,7 @@ def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e
             residual = eq.eval_residual(x)[0]
         except OpenGAMSError:
             return None
-        amounts.append(abs(residual) if eq.sense == EqSense.EQ else residual if eq.sense == EqSense.LE else -residual)
+        amounts.append(sense_violation(eq.sense, residual))
     return [amount for amount in amounts if amount > tol]
 
 
@@ -617,9 +674,9 @@ def verify_primal_feasibility(
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
         norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
-        if _is_constant(eq, grad, problem.variables):
+        if viol > STRICT_TOLERANCE and _is_constant(eq, problem.variables):
             # No solver can repair such a row, so a tolerance relative to its terms would only hide that it is wrong
-            is_violated = viol > max(feas_tol, constant_tolerance(max(abs(eq.rhs), row_max_ax)))
+            is_violated = sense_violation(eq.sense, exact_residual(eq, x)) > STRICT_TOLERANCE
 
         if is_violated:
             eff_viol = max(viol, norm_viol if row_norm < 1.0 else viol)
