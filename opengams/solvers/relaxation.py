@@ -793,6 +793,7 @@ def _require_atom(atom: Atom, need: Range, box: Box, depth: int) -> bool:
     low, high = need
     pad = 1e-14 * max((abs(end) for end in need if math.isfinite(end)), default=0.0)
     inner = _inverse(atom, (low - pad, high + pad), u) if atom.op not in ("entropy", "cosh") else ANY
+    inner = _reachable(inner[0] - 1e-300, inner[1] + 1e-300)  # the inverse may underflow or overflow, too
     inner = max(inner[0], u[0]) if u[0] == 0.0 else inner[0], inner[1]
     return inner != ANY and _require(arg, inner, box, depth + 1)
 
