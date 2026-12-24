@@ -14,7 +14,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.exchange import (
-    LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    KIND_NAMES, LoadItem, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
@@ -541,6 +541,7 @@ class GAMSRuntime:
                     stmt.line,
                 )
         else:
+            self._check_free(vname, "parameter", stmt.line)
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
             self.ev.epoch += 1
@@ -1175,6 +1176,8 @@ class GAMSRuntime:
             equations: dict[str, None] = {}
             excluded: dict[str, None] = {}
             for name in item.equations:
+                if name == "all":  # brings back what was removed before it
+                    excluded.clear()
                 target, other = (excluded, equations) if name.startswith("-") else (equations, excluded)
                 for en in self._model_equations(name.lstrip("-")):
                     target[en] = None
@@ -1223,6 +1226,8 @@ class GAMSRuntime:
             items, new = stmt.items, []
             if not items:
                 known = [s for s in file.symbols.values() if s.kind != "alias"]
+                for symbol in known:
+                    self._check_free(symbol.name.lower(), KIND_NAMES[symbol.kind], stmt.line)
                 items = [LoadItem(s.name, s.name) for s in known]
                 new = [s for s in known if self._kind_of(s.name) is None]
             self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, True),

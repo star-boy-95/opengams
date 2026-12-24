@@ -191,9 +191,26 @@ class ModelTests(Case):
         """MANAGE-WB removes an equation and adds it again to change the variable it is paired with."""
         for names, objective in (("every - f", 2.0), ("every - f + f", 5.0), ("every - f  f", 5.0), ("every - f + f.y", 5.0), ("every + f - f", 2.0),
                                  ("every - both + obj + e - f", 2.0), ("every - both + both", 5.0), ("all - f", 2.0), ("all - f + f", 5.0),
-                                 ("all - e - f + e", 2.0), ("obj, e, f, - e, - f", 0.0)):
+                                 ("all - e - f + e", 2.0), ("obj, e, f, - e, - f", 0.0),
+                                 ("every - f + all", 5.0), ("all - f + all", 5.0), ("all - f  all", 5.0), ("all - f + all - f", 2.0),
+                                 ("every - f + all - f", 2.0), ("all - every + obj, e", 2.0)):
             with self.subTest(names=names):
                 self.assertAlmostEqual(self.objective(f"Model q / {names} /;"), objective)
+
+    def test_all_through_another_model(self):
+        for names, objective in (("less", 2.0), ("less + all", 5.0), ("less + f", 5.0), ("less + all - f", 2.0), ("all - f + less", 2.0),
+                                 ("less - e + all", 5.0), ("all - less + obj", 5.0), ("whole - f", 2.0), ("all - f + whole", 5.0), ("less - e + less", 2.0)):
+            with self.subTest(names=names):
+                self.assertAlmostEqual(self.objective(f"Models less / all - f /, whole / all /, q / {names} /;"), objective)
+        with self.assertRaisesRegex(OpenGAMSError, "Cannot exclude 'all'"):
+            self.run_lines(self.ROWS, "Model q / every - all + obj /;")
+
+    def test_all_reported_in_the_audit(self):
+        for names in ("m - e + all", "all - e + all"):
+            with self.subTest(names=names):
+                ctx = GAMSRuntime().run_source("Positive Variable y; Variable z; Equations e, o; e.. y =g= 5; o.. z =e= y;\n"
+                                               f"Models m / e, o /, q / {names} /; Solve q using lp minimizing z;")
+                self.assertAlmostEqual(ctx.vars["z"].level[()], 5.0)
 
 
 class HeadLabelTests(Case):
@@ -546,6 +563,45 @@ class DataFileTests(Case):
                         symbol = file.load("e")
                     self.assertEqual((symbol.subtype, symbol.domain), ("g", ["i"]))
                     self.assertEqual({key: record[:2] for key, record in symbol.records.items()}, {("u",): (5, 2), ("v",): (5, 0)})
+
+    def test_load_of_a_whole_file_respects_other_symbols(self):
+        """Without a list, execute_load declares what the file holds; one name that is taken stops all of it."""
+        bodies = {"parameter": "Scalar k / 7 /;", "set": "Set k / u /;", "variable": "Variable k; k.l = 7;", "equation": "Equation k; k.l = 7;"}
+        others = {**{kind: f"{kind} k;" for kind in bodies}, "model": "Model k;", "file": "File k;", "acronym": "Acronym k;",
+                  "alias": "Set old / x /; Alias (old,k);"}
+        for kind, body in bodies.items():
+            GAMSRuntime(base_dir=str(self.dir)).run_source(
+                f"Scalar before / 1 /; {body} Scalar fresh / 2 /; execute_unload 'k.gdx'; execute_unload 'k.json';")
+            for other, declaration in others.items():
+                for load in ("execute_load 'k.gdx';", "execute_loaddc 'k.gdx';", "execute_load 'k.json';"):
+                    with self.subTest(kind=kind, other=other, load=load):
+                        runtime = self.runtime = GAMSRuntime(base_dir=str(self.dir))
+                        ctx, source = runtime.ctx, f"Scalar before / 5 /; {declaration} {load}"
+                        if other == kind:
+                            runtime.run_source(source)
+                            self.assertEqual((ctx.params["before"].get(()), ctx.params["fresh"].get(())), (1.0, 2.0))
+                            continue
+                        with self.assertRaisesRegex(OpenGAMSError, f"'k' is already declared as {other}, so it cannot be declared as {kind}"):
+                            runtime.run_source(source)
+                        tables = {"set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs, "model": ctx.models,
+                                  "file": runtime.put.files, "acronym": ctx.acronyms, "alias": ctx.aliases}
+                        self.assertEqual([name for name, table in tables.items() if "k" in table], [other])
+                        self.assertEqual((ctx.params["before"].get(()), "fresh" in ctx.params), (5.0, False))
+                        if other == "alias":
+                            self.assertEqual(ctx.sets["old"].elements, [("x",)])
+
+    def test_aliases_in_the_file_are_no_obstacle(self):
+        source = "Set s / u /; Alias (s,a); Scalar k / 7 /; {}"
+        for name in ("s.gdx", "s.json"):
+            with self.subTest(name=name):
+                GAMSRuntime(base_dir=str(self.dir)).run_source(source.format(f"execute_unload '{name}';"))
+                ctx = GAMSRuntime(base_dir=str(self.dir)).run_source(f"Set s; Alias (s,a); execute_load '{name}';")
+                self.assertEqual((ctx.sets["s"].elements, ctx.params["k"].get(())), ([("u",)], 7.0))
+
+    def test_loop_variable_respects_other_symbols(self):
+        for other in ("Model k;", "File k;", "Acronym k;", "Alias (i,k);"):
+            with self.subTest(other=other), self.assertRaisesRegex(OpenGAMSError, "'k' is already declared as"):
+                self.run_lines(other, "Scalar n; for(k = 1 to 2, n = n + k);")
 
     def test_defined_before_and_after_the_load(self):
         for load in self.LOADS:

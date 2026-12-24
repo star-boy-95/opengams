@@ -12,7 +12,7 @@ from opengams.gdx.binary import GdxFile, is_gdx
 from opengams.gdx.model import GdxSymbol, Key, SymbolTable, is_eps
 
 _SUFFIXES = {"l": 0, "m": 1, "lo": 2, "up": 3, "scale": 4}
-_KIND_NAMES = {"set": "set", "par": "parameter", "var": "variable", "equ": "equation"}
+KIND_NAMES = {"set": "set", "par": "parameter", "var": "variable", "equ": "equation"}
 
 # For each domain position its size and its elements in lower case; None accepts everything.
 Members = Sequence[Optional[tuple[int, Collection[Key]]]]
@@ -129,8 +129,8 @@ def stored(value: float) -> bool:
 def _checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) -> GdxSymbol:
     if symbol.kind != kind:
         raise OpenGAMSError(
-            f"{item.target!r} is a {_KIND_NAMES.get(kind, kind)}, "
-            f"but {item.source!r} in the file is a {_KIND_NAMES[symbol.kind]}"
+            f"{item.target!r} is a {KIND_NAMES.get(kind, kind)}, "
+            f"but {item.source!r} in the file is a {KIND_NAMES[symbol.kind]}"
         )
     if dim is not None and symbol.dim != dim:
         raise OpenGAMSError(f"{item.target!r} has {dim} dimension(s), but {item.source!r} in the file has {symbol.dim}")
