@@ -135,11 +135,62 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 | 2030 | `82.207562` | `94.779602` |
 | 2050 | `215.655728` | `349.958066` |
 
+### M5 results (December 2026)
+
+`run.gms` runs for Ghana from 2015 to 2050 without GAMS and meets every M5 target, with the tolerances above. `tests/test_m5_baseline.py` checks it; it needs the private kit and starts from `reference/BaseBridge_GHA_GTAP_9.xlsx`, the bridge file of the GAMS run.
+
+| Worst relative error | Years | Limit | Result |
+|---|---|---:|---:|
+| `rgdpmp` | 2014–2050 | 1e-4 | 6e-16 |
+| `gdpmp` | 2014–2050 | 1e-4 | 6.6e-5 (2050) |
+| `er` | 2014–2050 | 1e-4 | 0 |
+| `xp`, 1,887 values above 1e-6 | 2014–2050 | 1e-3 | 4.8e-4 (`a-ele`, 2050) |
+
+| Year | `rgdpmp` | `gdpmp` | Error of `gdpmp` |
+|---|---:|---:|---:|
+| 2014 | 39.543756 | 39.543756 | 6e-16 |
+| 2015 | 40.405102 | 40.864056 | 6e-8 |
+| 2020 | 51.362446 | 54.338421 | 3.5e-6 |
+| 2030 | 82.207562 | 94.781153 | 1.6e-5 |
+| 2050 | 215.655728 | 349.981328 | 6.6e-5 |
+
+- **Solves:** all 36 years solve at the first attempt with 9,452 equations and variables. The largest unscaled residual is 9e-10.
+- **`m_ghgInv`:** infeasible, and the model carries on. One row has a single variable, whose upper bound gives only a seventh of what the row needs. OpenGAMS reports an iteration limit (solver status 2, model status 13), because it has no proof of infeasibility.
+- **`m_balanceXfmSup`:** ends with model status 13, as IPOPT makes no more progress. Its objective, a sum of squares, is 4e-17 at a feasible point, so the result is right. The program does not test this status.
+
+**Time of `run.gms`** on the M4 laptop, against the 10 minutes of M6: 149 s in a quiet moment, 178 s beside other work.
+
+| Phase | Seconds (149 s run) |
+|---|---:|
+| Preprocessing and parsing | 4.0 |
+| Data and calibration, up to the first CNS | 22.7 |
+| Generating equations | 1.08 per year, 38.9 in all |
+| IPOPT, with certification | 1.00 per year, 35.9 in all |
+| After the last solve, with reports and GDX | 31.6 |
+| The rest: statements between the solves | 16 |
+
+All GDX statements together take 10.6 s and are part of these phases. `gtapSamV6.gms` adds 15 s before.
+
+#### Why M5 starts from the bridge file of the reference
+
+Started from the SAM that OpenGAMS balances itself, `gdpmp` was 3.7e-4 off in 2015 and 1.1e-3 in 2050. The cause is not in `run.gms` but in the QCP `hpd` of `gtapSamV6.gms`, which M4 tests separately:
+
+- `hpd` minimizes squared relative changes under linear constraints, so it is strictly convex in the SAM cells and has one optimum. Its constraints are homogeneous up to terms of 1e-6: scaling the whole SAM by 1+e keeps it feasible and costs only about e² in the objective. In this flat valley, points that differ visibly are equally good for a solver.
+- The reference stopped at an objective of 0.0033987966, OpenGAMS at 0.0033987941, and the converged value is 0.0033987930. The iterates of IPOPT pass the point of the reference shortly before they converge. With the objective row substituted and the documented GAMS defaults for IPOPT, it stops next to that point; with a tighter tolerance it goes on to the optimum.
+- The difference matters for electronics (`a-ele`). Exports take almost all of the output, and what is left for the domestic market is 11% larger in the reference. That moves the output of `a-ele` in 2015 by 46%.
+- Starting `run.gms` from the bridge file of the reference removes the difference: real GDP then agrees to the last digit in every year.
+
+Looser IPOPT tolerances would come closer to the reference in `gdpmp`, but not reach it in `xp`, and would make every other solution less accurate. They stay as they are.
+
+#### Where the remaining 6.6e-5 come from
+
+The reference run read its bridge file with a stand-in for GDXXRW (the kit's `gdxxrw.py`), which leaves out labels that are blank in one header level. That drops 72 records, `actPar(a,"depr","")` and `actPar(a,"physProd","")`: the depreciation rates and the physical output of the sectors. GDXXRW is documented to read such a cell as an empty label, and OpenGAMS does so. As an experiment, the same 72 records were left out in OpenGAMS too. Then `gdpmp` agrees within 4e-9 and `xp` within 6e-8 in all years. Everything else read from the workbook agrees with the GDX file of the GAMS run: 46 symbols, with values within 5e-15.
+
 ---
 
 ## 5. Known Traps, Security & Data-Handling Rules
 
-1. **No GTAP / kit data in git**: `fixtures/qcp.gms`, `fixtures/cns.gms`, `reference/*.csv`, and MANAGE-WB `dat/*.gdx` are **never committed** to this repository. Integration tests read `OPENGAMS_MANAGE_KIT_DIR` and `OPENGAMS_MANAGE_WB_DIR` and skip cleanly when unset; CI tests use synthetic models.
+1. **No GTAP / kit data in git**: `fixtures/qcp.gms`, `fixtures/cns.gms`, `reference/*` (CSV, XLSX and GDX files), and MANAGE-WB `dat/*.gdx` are **never committed** to this repository. Integration tests read `OPENGAMS_MANAGE_KIT_DIR` and `OPENGAMS_MANAGE_WB_DIR` and skip cleanly when unset; CI tests use synthetic models.
 2. **Independent clean-room implementation**: Use public GAMS documentation, open-source `GAMS-dev/gdx`, and the supplied kit only. Never use the project owner's GAMS licence or copy/decompile GAMS files.
 3. **Never tune tolerances or reference values to force a pass**: If a target appears inconsistent, stop, report evidence, and consult the owner.
 4. **Known MANAGE-WB behavioral invariants**:

@@ -414,11 +414,106 @@ class WriteTests(_Excel):
         self.assertEqual(self.cells("out.xlsx", "Other")["B4"], 8)
 
     def test_formula_without_result_is_reported(self) -> None:  # trap 5
-        self.book(S=[["a", "=1+1"], ["b", 2], ["=1&2", 3]])
+        self.book(S=[["a", "=NOW()"], ["b", 2], ["=RAND()", 3]])
         out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
         self.assertIn("first S!B1", out)
         self.assertIn("S!B1", self.logs)
         self.assertEqual(self.gdx("in.gdx")["p"], {("b",): 2})
+
+    def computed(self, formula: str, **sheets: list) -> object:
+        """What a parameter or, for text, a set element reads from ``formula`` in S!B1; None if left out."""
+        self.book(S=[["a", formula]], **sheets)
+        out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1 dset=d rng=S!B1 rdim=1")
+        got = self.gdx("in.gdx")
+        value = got["p"].get(("a",))
+        if value is not None and not math.isnan(value):
+            return value
+        self.assertEqual("cannot compute" in out, not got["d"], out)
+        return next(iter(got["d"]), (None,))[0]
+
+    def test_formulas_without_result_are_computed(self) -> None:
+        data = {"T": [["x", "Y", 7, None], ["one", "two", "three", None], [5, "=A3-2.5", "=B3*2", "text"]]}
+        for formula, expected in {
+            "=1+1": 2, "=-2-3": -5, "=2-3-4": -5, "=8/4/2": 1, "=2+3*4": 14, "=(2+3)*-4": -20, "=1.5E1+.5": 15.5,
+            "=1&2": "12", "=1+2&3": "33", '="a"&"b ""c"""': 'ab "c"', '=T!A1&1/4': "x0.25", '=" "&T!A2&TRUE': "oneTRUE",
+            "=T!C3": 5, "='t'!$B$3+1": 3.5, "=T!D1+3": 3, "=+T!B1": "Y", '="3"+4': 7, '=--"3"': 3, "=---2": -2,
+            '=IF(T!A1="X",1,1/0)': 1, "=IF(T!A3>=6,1,2)": 2, '=IF(1<>1,5)': "FALSE", "=IF(T!D1=0,4,)": 4,
+            "=MAX(T!A3:D3,4)": 5, "=MAX(T!A1:B1,-3)": -3, "=MAX(1-2,0.0000000001)": 1e-10,
+            '=HLOOKUP("y",T!$A$1:$C$3,2,)': "two", "=HLOOKUP(7,T!A1:C3,3,FALSE)": 5,
+            '=SUBSTITUTE(ADDRESS(1,COLUMN(),4),"1","")': "B", "=SUBSTITUTE(ADDRESS(1,COLUMN(T!AB3),4),1,)": "AB",
+            "=ADDRESS(2,3)": "$C$2", "=ADDRESS(2,3,2)": "C$2", "=ADDRESS(2,3,3)": "$C2",
+        }.items():
+            with self.subTest(formula):
+                self.assertEqual(self.computed(formula, **data), expected)
+
+    def test_formulas_beyond_the_subset_stay_blank(self) -> None:
+        for formula in (
+            "=SUM(1,2)", "=2^3", "=50%", "=T!A1 T!A2", "=T!A:A", "=T!A1:A2", "={1,2}", "=name", "=[1]T!A1", "=1+", "=(1",
+            '=HLOOKUP("x",T!A1:C2,2)', '=HLOOKUP("x*",T!A1:C2,2,0)', '=IF("a"<"b",1,2)', '="1e3 USD"+1', "=1E20&1",
+            "=B1", "=T!C1", "=1+T!B2", "=ZZZ1", "=" + "(" * 4000 + "1" + ")" * 4000, "=1E999",
+        ):
+            with self.subTest(formula[:40]):
+                got = self.computed(formula, T=[["x", "y", "=S!B1"], [1, "=NOW()", 3]])
+                self.assertIsNone(got)
+
+    def test_formulas_see_whitespace_in_cells(self) -> None:
+        data = {"T": [[" ", "", " x "], [None, "=A1", "=A1&C1"]]}
+        for formula, expected in {
+            '=IF(T!A1=" ",11,22)': 11, '=IF(T!A1="",11,22)': 22, '=IF(T!A2="",11,22)': 11, '=IF(T!B2=" ",11,22)': 11,
+            '="a"&T!A1&"b"': "a b", '=IF(T!C2="  x ",11,22)': 11, '=HLOOKUP(" ",T!A1:C2,1,0)&"y"': "y",
+        }.items():
+            with self.subTest(formula):
+                self.assertEqual(self.computed(formula, **data), expected)
+        self.book(S=[["a", 1], ["=T!A1", 2], ["=T!C1", 3]], **data)  # labels are trimmed, and blank ones skipped
+        self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 1, ("x",): 3})
+
+    def test_formulas_never_yield_infinity(self) -> None:
+        for formula in ('=--"1e999"', '="-1e999"+0', '=MAX("1e999",1)', '=IF("1e999">1,1,2)'):
+            with self.subTest(formula):
+                self.assertIsNone(self.computed(formula))
+        for formula in ("=1e308*10", "=-1e308-1e308", "=1e308/1e-10", "=1e308*10-1e308*10", "=MAX(1e308*10,1)"):
+            with self.subTest(formula):
+                self.book(S=[["a", formula], ["b", 1]])
+                out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
+                got = self.gdx("in.gdx")["p"]
+                self.assertIn("#NUM!", out)  # a warning, and Undf as for errors Excel has stored
+                self.assertTrue(math.isnan(got["a",]) and not is_na(got["a",]))
+                self.assertEqual(got["b",], 1)
+
+    def test_errors_of_computed_formulas(self) -> None:
+        self.book(S=[["a", 1], ['=HLOOKUP("q",S!A1:B1,1,0)', 2], ["c", "=1/0"], ["d", "=B3+1"], ["e", "=Nowhere!A1"]])
+        out = self.run_("gdxxrw in.xlsx par=p rng=S! rdim=1")
+        self.assertIn("Excel error as label skipped", out)
+        got = self.gdx("in.gdx")["p"]
+        self.assertEqual([k[0] for k in got], ["a", "c", "d", "e"])
+        self.assertTrue(all(math.isnan(got[k,]) for k in "cde"))  # as with stored errors
+        self.assertIn("#DIV/0!", out)
+        self.assertIn("#REF!", out)
+
+    def test_index_and_headings_from_formulas(self) -> None:
+        # the layout of MANAGE-WB's bridge file: the index looks up the columns, which describe themselves
+        letter = '=SUBSTITUTE(ADDRESS(1,COLUMN(),4),"1","")'
+        find = '=IF(B{0}="dset","Sets!"&HLOOKUP(C{0},sets!$A$1:$J$2,2,)&4,IF(B{0}="par","Data!"&HLOOKUP(C{0},maps!A1:J2,2,)&1))'
+        years = ["=" + chr(65 + i) + "1+1" for i in range(1, 25)]
+        self.book(
+            Layout=[[None, None, None, None], [None, "type", "symbol", "range", "rdim", "cdim"],
+                    [None, "dset", "i", find.format(3), 1, None], [None, "par", "p", find.format(4), 1, 1]],
+            sets=[["=A3", None, "=C3"], [letter, letter, letter], ["j", None, "i"], ["no", None, "a"], [None, None, "b"]],
+            maps=[["=A3", "p"], ["Z", "=SUBSTITUTE(ADDRESS(1,COLUMN(A1),4),1,)"], ["q", None]],
+            Data=[[None, 2014, *years], ["a", 0.05, *("=MAX(" + chr(65 + i) + "2-0.02,0.001)" for i in range(1, 25))]],
+        )
+        self.run_("gdxxrw i=in.xlsx o=in.gdx index=Layout!B2")
+        got = self.gdx("in.gdx")
+        self.assertEqual(list(got["i"]), [("a",), ("b",)])
+        self.assertEqual(list(got["p"]), [("a", str(year)) for year in range(2014, 2039)])
+        self.assertEqual(list(got["p"].values())[:5], [0.05, 0.05 - 0.02, 0.05 - 0.02 - 0.02, 0.001, 0.001])
+        self.assertNotIn("cannot compute", self.logs)
+
+    def test_long_formula_chains(self) -> None:
+        self.book(S=[["a", *["=" + excel._a1(1, c + 1) + "+1" for c in range(2, 3000)], 1]])
+        self.run_("gdxxrw in.xlsx par=p rng=S!A1:B1 rdim=1")
+        self.assertEqual(self.gdx("in.gdx")["p"], {("a",): 2999})
 
     def test_failures_leave_the_file_alone(self) -> None:
         self.book("out.xlsx", S=[["old"]])
