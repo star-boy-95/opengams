@@ -19,6 +19,7 @@ from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLS
 
 Interval = tuple[float, float]
 _Range = tuple[Decimal, Decimal]
+_Term = Union[int, tuple]
 _Form = tuple[_Range, dict[int, _Range]]  # constant and coefficients of variables that are only known as ranges
 
 UNKNOWN: Interval = (-math.inf, math.inf)
@@ -27,6 +28,7 @@ _SHARP = Decimal("1e-20")  # an interval this narrow needs no more digits
 _KNOWN = 1e-9  # and one this narrow stands for a number
 
 _ZERO, _HALF, _ONE, _TWO = Decimal(0), Decimal("0.5"), Decimal(1), Decimal(2)
+_ANY = Decimal("-inf"), Decimal("inf")
 _EXP_MAX = 711  # exp, sinh and cosh of more overflow a float
 _TINY = Decimal("1e-400")  # bounds what underflows a float by far
 _PI = (Decimal("3.14159265358979323846264338327950288419716939937510"), Decimal("3.14159265358979323846264338327950288419716939937511"))
@@ -81,15 +83,15 @@ def absent_bounds(root: NLNode) -> dict[int, Interval]:
     return {node.col: (node.lower, node.upper) for node in _post_order(root) if isinstance(node, NLAbsent)}
 
 
-def loses_constants(root: NLNode, reach: float) -> bool:
-    """Whether floats may lose constants or coefficients inside a nonlinear expression.
+def loses_constants(root: NLNode, bounds: Callable[[int], Interval], limit: float) -> bool:
+    """Whether constants or coefficients that floats lose may change the value of the graph by more than ``limit``.
 
-    No point is sampled, since a lost factor does not show where its partner vanishes. ``reach`` is the size of the
-    largest finite bound of a variable; an error may be multiplied by it, or by a constant.
+    No point is sampled, since a lost factor does not show where its partner vanishes. The largest effect within the
+    bounds of the variables is followed through every operation instead; where there is no bound for it, the answer is yes.
     """
     order = _post_order(root)
-    reach = max([reach, *(abs(node.value) for node in order if isinstance(node, NLConst) and math.isfinite(node.value))])
-    return all(_Rules(digits).loses(order, reach) for digits in PRECISIONS)
+    # Most graphs lose nothing at all, and then the ranges are not needed
+    return all(rules.loses(order) and rules.loses(order, bounds, limit) for rules in map(_Rules, PRECISIONS))
 
 
 def middle(interval: Interval) -> Optional[float]:
@@ -140,31 +142,64 @@ def _gap(value: float, exact: _Range) -> float:
     return max(abs(_outward(end, math.inf if end > value else -math.inf) - value) for end in exact)
 
 
+def _times(a: float, b: float) -> float:
+    return a * b if a and b else 0.0  # no error stays none, whatever multiplies it
+
+
+def _amplified(op: str, ranges: Sequence[_Range], errors: Sequence[float]) -> float:
+    """How far the result of an operation may be off if its operands in these ranges are; infinity if that is not known."""
+    if not any(errors):
+        return 0.0
+    ends = [(_outward(low, -math.inf) - error, _outward(high, math.inf) + error) for (low, high), error in zip(ranges, errors)]
+    sizes = [max(map(abs, end)) for end in ends]
+    (low, high), size, error = ends[0], sizes[0], errors[0]
+    least = 0.0 if low <= 0.0 <= high else min(abs(low), abs(high))
+    if op == "*":
+        return _times(size, errors[1]) + _times(sizes[1], error)
+    if op in ("min", "max", *SMOOTH_MIN_FUNCS):
+        return max(errors[:2])
+    if op in ("abs", "sin", "cos", "arctan", "sigmoid", "tanh", "errorf"):  # none is steeper than 1
+        return error
+    try:
+        if op == "/":
+            divisor = 0.0 if ends[1][0] <= 0.0 <= ends[1][1] else min(map(abs, ends[1]))
+            return (error + _times(size, errors[1]) / divisor) / divisor
+        if op == "exp":
+            return _times(math.exp(high), error)
+        if op in ("sinh", "cosh"):
+            return _times(math.cosh(size), error)
+        if op == "sqrt":
+            return min(math.sqrt(error), error / math.sqrt(low) if low > 0.0 else math.inf)
+        if op in ("log", "log2", "log10"):
+            return 1.5 * error / low if low > 0.0 else math.inf
+        if op == "entropy":
+            return _times(1.0 + max(abs(math.log(low)), abs(math.log(high))), error) if low > 0.0 else math.inf
+        if op in ("**", "signpower"):
+            first, last = ends[1]
+            if not errors[1] and first == last and (op == "signpower" or first == round(first)) and not 0.0 < first < 1.0:
+                if not first:
+                    return 0.0 if op == "**" else math.inf  # signpower(x, 0) is the sign
+                return _times(abs(first) * (size if first >= 1.0 else least) ** (first - 1.0), error)
+            if low > 0.0:
+                logs = math.log(low), math.log(high)
+                top = math.exp(max(_times(power, log) for power in ends[1] for log in logs))
+                return _times(top, _times(max(map(abs, logs)), errors[1]) + _times(sizes[1], error) / low)
+    except (ArithmeticError, ValueError):
+        pass
+    return math.inf
+
+
 @dataclass
 class _Part:
-    """constant + factors*variables + something nonlinear, each number as floats compute it and as an interval."""
+    """constant + factors*terms, each number as floats compute it and as an interval.
+
+    The terms are variables, by their columns, and nonlinear operations, by tuples.
+    """
 
     value: float
     exact: _Range
-    factors: dict[int, tuple[float, _Range]] = field(default_factory=dict)
-    other: bool = False
-    worst: float = 0.0  # largest error of any number in it, before a small factor may have hidden it
+    factors: dict[_Term, tuple[float, _Range]] = field(default_factory=dict)
     peak: float = 0.0  # largest constant on the way, beside which floats lose the digits of what is added
-
-    @property
-    def is_constant(self) -> bool:
-        return not self.factors and not self.other
-
-    def differs(self, reach: float) -> bool:
-        for value, exact in ((self.value, self.exact), *self.factors.values()):
-            gap = _gap(value, exact)
-            # Not the noise of 1 - sum of shares, unless something large multiplies it
-            if not gap <= 1e-12 * float(max(map(abs, exact))) and not (
-                gap <= 1e-15 and max(self.worst, 1e-3 * gap * reach) <= _KNOWN
-            ):
-                return True
-        # sqr(x) + 1e16 - 1e16 has no wrong constant, but sqr(x) is gone
-        return self.other and self.peak * 2.0**-52 > _KNOWN and not abs(self.value) >= 1e-6 * self.peak
 
 
 class _Rules:
@@ -174,6 +209,7 @@ class _Rules:
         traps = [DivisionByZero, InvalidOperation, Overflow]
         self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
         self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
+        self.terms: dict[_Term, tuple[_Range, float]] = {}  # range and error of the terms of ``loses``
 
     def affine(self, order: list[NLNode], fixed: Mapping[int, float]) -> Optional[_Form]:
         """The last node as a linear form of all variables. Other nodes may be unknown as long as they cancel."""
@@ -213,54 +249,132 @@ class _Rules:
         last = id(order[-1])
         return forms.get(last) or ((values[last], {}) if last in values else None)
 
-    def loses(self, order: list[NLNode], reach: float) -> bool:
-        """Follow the affine part of every node in floats and in intervals; compare them where it is used otherwise."""
+    def loses(self, order: list[NLNode], bounds: Optional[Callable[[int], Interval]] = None, limit: float = 0.0) -> bool:
+        """Follow constants and coefficients in floats and in intervals; without bounds, any difference counts."""
         parts: dict[int, _Part] = {}
-        for node in order:
-            children = [parts[id(child)] for child in node.children()]
-            part: Optional[_Part] = None
-            if isinstance(node, NLVar):
-                part = _Part(0.0, (_ZERO, _ZERO), {node.col: (1.0, (_ONE, _ONE))})
-            elif all(child.is_constant for child in children):
-                try:
-                    exact = self.constant(node, {id(c): p.exact for c, p in zip(node.children(), children)}, {})
+        keys: dict[int, _Term] = {}  # equal for equal expressions
+        names: dict[tuple, _Term] = {}
+        uses = Counter(id(child) for node in order for child in node.children())
+        plus, minus = _Part(1.0, (_ONE, _ONE)), _Part(-1.0, (-_ONE, -_ONE))
+        try:
+            for node in order:
+                nodes = node.children()
+                children = [parts[id(child)] for child in nodes]
+                op = node.name if isinstance(node, NLFunction) else getattr(node, "op", "")
+                if isinstance(node, NLVar):
+                    keys[id(node)] = node.col
+                    if bounds is not None:
+                        low, high = (node.lower, node.upper) if isinstance(node, NLAbsent) else bounds(node.col)
+                        self.terms[node.col] = (Decimal(low), Decimal(high)), 0.0
+                    parts[id(node)] = _Part(0.0, (_ZERO, _ZERO), {node.col: (1.0, (_ONE, _ONE))})
+                    continue
+                name = (op, getattr(node, "mu", None), node.value if isinstance(node, NLConst) else None,
+                        *(keys[id(child)] for child in nodes))
+                keys[id(node)] = names.setdefault(name, ("", len(names)))
+                if not any(child.factors for child in children):
+                    exact = self.constant(node, {id(c): p.exact for c, p in zip(nodes, children)}, {})
                     value = node.value if isinstance(node, (NLConst, NLFunction)) else node._forward(
-                        [], {id(c): p.value for c, p in zip(node.children(), children)})
-                except (_Undecided, OpenGAMSError, ArithmeticError, ValueError):
-                    return True
-                part = _Part(value, exact, worst=max([_gap(value, exact), *(child.worst for child in children)]))
-            elif isinstance(node, NLUnaryOp) and node.op in ("+", "-"):
-                part = children[0] if node.op == "+" else self.scaled(children[0], _Part(-1.0, (-_ONE, -_ONE)), "*")
-            elif isinstance(node, NLBinOp) and node.op in ("+", "-"):
-                a, b = children
-                part = self.summed(a, b if node.op == "+" else self.scaled(b, _Part(-1.0, (-_ONE, -_ONE)), "*"))
-            elif isinstance(node, NLBinOp) and (node.op == "/" and children[1].is_constant or node.op == "*" and (
-                children[0].is_constant or children[1].is_constant
-            )):
-                a, b = children if children[1].is_constant else reversed(children)
-                if a.other and b.differs(reach):  # the factor of something nonlinear
-                    return True
-                try:
-                    part = self.scaled(a, b, node.op)
-                except (_Undecided, ArithmeticError):
-                    return True
-            if part is None:
-                if any(child.differs(reach) for child in children):
-                    return True
-                part = _Part(0.0, (_ZERO, _ZERO), other=True)
-            parts[id(node)] = part
-        return parts[id(order[-1])].differs(reach)
+                        [], {id(c): p.value for c, p in zip(nodes, children)})
+                    part = _Part(value, exact)
+                elif op in ("+", "-"):
+                    if op == "-" or len(children) == 1:  # also a copy, as a sum may grow its first operand in place
+                        children[-1] = self.scaled(children[-1], minus if op == "-" else plus, "*")
+                    part = self.summed(*children, reuse=uses[id(nodes[0])] == 1) if len(children) > 1 else children[0]
+                elif op in ("*", "/") and not children[1].factors:
+                    part = self.scaled(*children, op)
+                elif op == "*" and not children[0].factors:
+                    part = self.scaled(children[1], children[0], op)
+                else:
+                    part = self.term(node, op, children, [keys[id(child)] for child in nodes], names, bounds is not None)
+                parts[id(node)] = part
+            return not self.effect(parts[id(order[-1])]) <= limit
+        except (_Undecided, OpenGAMSError, ArithmeticError, ValueError):
+            return True
 
-    def summed(self, a: _Part, b: _Part) -> _Part:
-        factors, worst = dict(a.factors), max(a.worst, b.worst)
-        for col, (value, exact) in b.factors.items():
-            if col in factors:
-                value, exact = factors[col][0] + value, self.add(factors[col][1], exact)
-                worst = max(worst, _gap(value, exact))
-            factors[col] = value, exact
-        value, constant = a.value + b.value, self.add(a.exact, b.exact)
-        return _Part(value, constant, factors, a.other or b.other, max(worst, _gap(value, constant)),
-                     max(a.peak, b.peak, abs(value)))
+    def term(
+        self, node: NLNode, op: str, children: list[_Part], keys: list[_Term], names: dict[tuple, _Term], ranges: bool
+    ) -> _Part:
+        """A nonlinear operation as a new term. Factors of products are kept apart, so that they can cancel later."""
+        nodes: Sequence[NLNode] = node.children()
+        square = op == "sqr" or op == "**" and not children[1].factors and children[1].value == 2 and children[1].exact == (_TWO, _TWO)
+        if square:
+            op, children, keys, nodes = "*", [children[0]] * 2, [keys[0]] * 2, [nodes[0]] * 2
+        factors: list[Optional[_Part]] = []
+        operands: list[tuple[_Range, float]] = []
+        for i, child in enumerate(children):
+            factor: Optional[_Part] = None
+            operand = (_ONE, _ONE), 0.0
+            if op in ("*", "/") and len(child.factors) == 1 and not (child.value or any(child.exact) or child.peak):
+                ((keys[i], number),) = child.factors.items()
+                factor = _Part(*number)
+                operand = self.terms.get(keys[i], operand)
+            elif op == "/" and not child.factors:
+                keys[i], factor = ("1",), child
+            else:
+                error = self.effect(child)
+                if not math.isfinite(error) or error and not ranges:
+                    raise _Undecided("a constant or coefficient is lost")
+                if ranges:
+                    operand = self.span(child), error
+            factors.append(factor)
+            operands.append(operand)
+        if op == "*":
+            keys.sort(key=repr)
+        term = names.setdefault(("term", op, getattr(node, "mu", None), *keys), ("", len(names)))
+        if ranges and term not in self.terms:
+            (a, *rest), errors = zip(*operands)
+            try:
+                if op == "*":
+                    span = self.sqr(a) if keys[0] == keys[1] else self.mul(a, rest[0])
+                elif op == "/":
+                    span = self.div(a, rest[0])
+                else:
+                    span = self.constant(node, {id(c): r for c, r in zip(nodes, (a, *rest))}, {})
+            except (_Undecided, ArithmeticError, ValueError):
+                span = _ANY
+            self.terms[term] = span, _amplified(op, (a, *rest), errors)
+        part = _Part(0.0, (_ZERO, _ZERO), {term: (1.0, (_ONE, _ONE))})
+        for i, factor in enumerate(factors):
+            if factor is not None:
+                part = self.scaled(part, factor, op if i else "*")
+        return part
+
+    def span(self, part: _Part) -> _Range:
+        try:
+            total = part.exact
+            for term, (_, exact) in part.factors.items():
+                total = self.add(total, self.mul(exact, self.terms[term][0]))
+            return total
+        except ArithmeticError:
+            return _ANY
+
+    def effect(self, part: _Part) -> float:
+        """How far the part may be off because of numbers that floats lose; infinity if there is no bound for it."""
+        total = 0.0
+        for term, (value, exact) in ((None, (part.value, part.exact)), *part.factors.items()):
+            gap, size = _gap(value, exact), float(max(map(abs, exact)))
+            span, error = self.terms.get(term, (_ANY, 0.0)) if term is not None else ((_ONE, _ONE), 0.0)
+            total += _times(size, error)
+            # Not ordinary rounding, or the last of 128 digits, as in x/3 - x/3
+            if gap and not gap <= 1e-12 * size and not (gap <= 1e-60 and exact[0] <= Decimal(value) <= exact[1]):
+                total += _times(gap, float(max(map(abs, span)))) if gap <= 1e-15 else math.inf
+        # sqr(x) + 1e16 - 1e16 has no wrong constant, but sqr(x) is gone
+        if part.peak and not abs(part.value) >= 1e-6 * part.peak and any(isinstance(term, tuple) for term in part.factors):
+            rounding = part.peak * 2.0**-52
+            total += rounding if rounding <= _KNOWN else math.inf
+        return total
+
+    def summed(self, a: _Part, b: _Part, reuse: bool = False) -> _Part:
+        factors = a.factors if reuse else dict(a.factors)
+        for term, (value, exact) in b.factors.items():
+            if term in factors:
+                value, exact = factors[term][0] + value, self.add(factors[term][1], exact)
+            if value or any(exact):
+                factors[term] = value, exact
+            else:
+                factors.pop(term, None)
+        value = a.value + b.value
+        return _Part(value, self.add(a.exact, b.exact), factors, max(a.peak, b.peak, abs(a.value), abs(b.value)))
 
     def scaled(self, a: _Part, by: _Part, op: str) -> _Part:
         def scale(value: float, exact: _Range) -> tuple[float, _Range]:
@@ -269,9 +383,8 @@ class _Rules:
             return value / by.value, self.div(exact, by.exact)
 
         value, exact = scale(a.value, a.exact)
-        factors = {col: scale(*factor) for col, factor in a.factors.items()}
         size = abs(by.value) if op == "*" else 1.0 / abs(by.value)
-        return _Part(value, exact, factors, a.other, max(a.worst, by.worst), a.peak * size)
+        return _Part(value, exact, {term: scale(*factor) for term, factor in a.factors.items()}, a.peak * size)
 
     def constant(self, node: NLNode, values: dict[int, _Range], fixed: Mapping[int, float]) -> _Range:
         """The value of a node whose operands are known."""

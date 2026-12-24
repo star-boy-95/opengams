@@ -12,6 +12,7 @@ import math
 import random
 import tempfile
 import unittest
+from decimal import Decimal
 from pathlib import Path
 
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
@@ -19,7 +20,7 @@ from opengams.gdx.model import is_eps
 from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR
 from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
-from opengams.lang.precise import affine_intervals, precise_interval
+from opengams.lang.precise import _amplified, affine_intervals, loses_constants, precise_interval, precise_value
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.base import SolverBackend
@@ -939,11 +940,70 @@ class CertificationTests(Case):
             self.refused(f"Variables x, y; x.up = 4; Equation e; e.. x + sqr(max(0, x - 5)) =g= 3 - {factor}; Model m /all/; "
                          "Solve m using nlp min x;", (None,), UNDECIDED)
 
+    def test_tiny_losses_that_a_nonlinear_operation_amplifies(self):
+        tiny = "(10 + 1e-16 - 10)"  # 1e-16, but 0 in floats
+        # At the largest y, or at x = 0, each of these is far above 2, so that x = 0 is feasible
+        for bound, lost in (("1e9", f"{tiny}*sqr(y)"), ("1e9", f"{tiny}*sqr(1e9*max(0, 0.5 - x))"), ("1e6", f"{tiny}*power(y, 3)"),
+                            ("1e6", f"{tiny}*y*y*y"), ("50", f"{tiny}*exp(y)"), ("1e17", f"(exp({tiny}*y) - 1)*2"), ("1e9", f"{tiny}*y**2.5"),
+                            ("1e9", f"sqr({tiny}*sqr(y))"), ("1e9", f"{tiny}*y*(y + 1)"), ("inf", f"{tiny}*sqr(y)"),
+                            ("1", f"{tiny}/(1e-17 + y)"), ("1e9", "((1 + 1e-16)*sqr(y) - sqr(y))"), ("1e9", "(sqr((1 + 1e-16)*y) - y*y)")):
+            for upper, kind in itertools.product((1, 4), ("nlp", "qcp")):
+                self.refused(f"Positive Variables x, y; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= 2 - {lost}; "
+                             f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+
+    def test_the_effect_of_a_lost_number_is_bounded(self):
+        """For random numbers and bounds, no point may differ by more than what counts as nothing lost."""
+        rng = random.Random(7)
+        x, y = NLVar(0), NLVar(1)
+        lost = NLBinOp("-", NLBinOp("+", NLConst(10.0), NLConst(1e-16)), NLConst(10.0))
+        shapes = [lambda t: NLUnaryOp(rng.choice(("sqr", "sqrt", "exp", "log", "abs", "sin", "tanh", "sinh", "entropy")), t),
+                  lambda t: NLBinOp("*", t, y), lambda t: NLBinOp("/", t, y), lambda t: NLBinOp("/", y, t), lambda t: NLBinOp("+", t, x),
+                  lambda t: NLBinOp("**", y, t), lambda t: NLBinOp("**", t, NLConst(rng.choice((-2.0, -0.5, 0.5, 1.5, 3.0)))),
+                  lambda t: NLBinOp("max", t, x), lambda t: NLBinOp("*", NLConst(rng.choice((1e-3, 7.0, 1e8))), t)]
+        cleared = 0
+        for _ in range(1500):
+            node = NLBinOp(rng.choice("*+"), lost, rng.choice((x, y, NLUnaryOp("exp", x))))
+            for _ in range(rng.randint(1, 4)):
+                node = rng.choice(shapes)(node)
+            boxes = [(low, low * rng.choice((1.0, 3.0, 1e3))) for low in (10.0 ** rng.uniform(-3, 2) for _ in range(2))]
+            if loses_constants(node, boxes.__getitem__, 1e-9):
+                continue
+            cleared += 1
+            for _ in range(3):
+                point = [rng.choice((*box, rng.uniform(*box))) for box in boxes]
+                exact = precise_value(node, point)
+                if exact is not None:
+                    self.assertAlmostEqual(node.value_at(point), exact, delta=1.1e-9 + 1e-12 * abs(exact))
+        self.assertGreater(cleared, 200)
+
+    def test_the_error_of_every_operation_is_bounded(self):
+        rng = random.Random(3)
+        unary = ("abs", "sin", "cos", "arctan", "sigmoid", "tanh", "errorf", "exp", "sinh", "cosh", "sqrt", "log", "log2", "log10", "entropy")
+        for op, _ in itertools.product((*unary, "*", "/", "min", "max", "**", "signpower"), range(400)):
+            count = 1 if op in unary else 2
+            lows = [rng.choice((0.0, rng.uniform(-3, 3), rng.uniform(0.01, 3))) for _ in range(count)]
+            ranges = [(Decimal(low), Decimal(low + rng.choice((0.0, 0.5, 5.0)))) for low in lows]
+            errors = [rng.choice((0.0, 1e-3, 0.3)) for _ in range(count)]
+            if op in ("**", "signpower"):
+                errors[1] = 0.0 if op == "signpower" else errors[1]
+                ranges[1] = (Decimal(rng.choice((-2.0, -0.5, 0.0, 0.5, 1.0, 2.0, 2.5, 3.0))),) * 2
+            bound = _amplified(op, ranges, errors)
+            for _ in range(8):
+                points = [rng.choice((float(low), float(high), rng.uniform(float(low), float(high)))) for low, high in ranges]
+                moved = [point + rng.choice((-1.0, 1.0, rng.uniform(-1, 1))) * error for point, error in zip(points, errors)]
+                nodes = [[NLConst(v) for v in at] for at in (points, moved)]
+                try:
+                    a, b = ((NLUnaryOp(op, *at) if count == 1 else NLBinOp(op, *at)).value_at([]) for at in nodes)
+                except (OpenGAMSError, ArithmeticError, ValueError):
+                    continue  # undefined at one of them
+                self.assertLessEqual(abs(a - b), bound * (1 + 1e-9) + 1e-12 * (1 + abs(a)), (op, points, moved, ranges, errors))
+
     def test_ordinary_rounding_changes_no_verdict(self):
-        head = ("Set i / 1*4 /; Parameter a(i) / 1 0.1, 2 0.2, 3 0.3, 4 0.4 /; Variable y; Positive Variable x; x.lo = 0.1; "
-                "x.up = 9; Equation e; e.. ")
+        head = ("Set i / 1*4 /; Parameter a(i) / 1 0.1, 2 0.2, 3 0.3, 4 0.4 /; Variable y; Positive Variables x, w; "
+                "x.lo = 0.1; x.up = 9; w.lo = 0.1; w.up = 100; w.l = 1; Equation e; e.. ")
         for row, kind in (("x + 0.1*y - 0.1*y =g= 1", "lp"), ("x + y/3 - y/3 =g= 1", "lp"), ("x*exp(1 - sum(i, a(i))) =g= 1", "nlp"),
                           ("x*2**(1 - a('1') - a('2') - a('3') - a('4')) =g= 1", "nlp"),
+                          ("x**(1 - sum(i, a(i)))*x =g= 1", "nlp"), ("x*w**(1 - sum(i, a(i))) =g= 1", "nlp"),
                           ("x + sqr(max(0, x - 5)) + y/3 - y/3 =g= 1", "nlp"), ("sqr(x)*(1 - 0.1 - 0.2 - 0.3 - 0.4) + x =g= 1", "nlp")):
             self.accepted(f"{head}{row}; Model m /all/; Solve m using {kind} min x;", 1.0, (None,), 5)
 

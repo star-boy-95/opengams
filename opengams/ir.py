@@ -494,20 +494,20 @@ def misjudged_rows(problem: OptimizationProblem, x: Sequence[float]) -> list[str
 
 
 def _nonlinear_row_differs(eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]]) -> bool:
+    slack = STRICT_TOLERANCE
     for point in points:
         try:
             value, grad = eq.eval_residual(point)  # type: ignore[arg-type]
             exact = exact_residual(eq, point)
         except (OpenGAMSError, ArithmeticError, ValueError):
             continue
+        allowed = _float_slack(eq, grad, point)
         # Away from a solution lhs - rhs may be large itself, and then its last digits are only rounded
-        if exact is not None and abs(value - exact) > max(_float_slack(eq, grad, point), 1e-15 * abs(value)):
+        if exact is not None and abs(value - exact) > max(allowed, 1e-15 * abs(value)):
             return True
+        slack = min(slack, allowed)
     node = eq.exact() if eq.exact is not None else None
-    if node is None:
-        return False
-    bounds = [*absent_bounds(node).values(), *((variables[c].lower, variables[c].upper) for c in node.referenced_vars() if c >= 0)]
-    return loses_constants(node, max((abs(end) for ends in bounds for end in ends if math.isfinite(end)), default=0.0))
+    return node is not None and loses_constants(node, lambda col: (variables[col].lower, variables[col].upper), 1e-3 * slack)
 
 
 def exact_row(eq: EquationIR, fixed: Mapping[int, float]) -> Optional[tuple[Interval, dict[int, Interval]]]:
@@ -526,8 +526,8 @@ def _linear_row_differs(
     if eq.exact is None:
         return False
     exact = exact_row(eq, fixed)
-    if exact is None:
-        return True
+    if exact is None:  # not linear as written, such as x**(1 - sum of shares), where the exponent is 0 in floats
+        return _nonlinear_row_differs(eq, variables, [x])
     constant = float(sum((Fraction(c) * Fraction(fixed[col]) for col, c in eq.linear_coeffs.items() if col in fixed),
                          -Fraction(eq.rhs)))
     slack = _float_slack(eq, eq.linear_coeffs, x)
