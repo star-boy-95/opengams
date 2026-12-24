@@ -51,6 +51,11 @@ def _equation_level(eq: EquationIR, x: list[float]) -> float:
         return math.nan  # only reachable for =n= rows, which may be undefined at the solution
 
 
+def _objective_tolerance(objective: float) -> float:
+    """Smallest objective change treated as real; a constant offset only matters through rounding."""
+    return max(1e-6, 64.0 * math.ulp(max(1.0, abs(objective))))
+
+
 @dataclass
 class _Run:
     """Outcome of one IPOPT call."""
@@ -59,6 +64,7 @@ class _Run:
     info: dict[str, Any]
     iterations: int
     regularization: float  # inertia correction IPOPT needed in its last step
+    leak: float = 0.0  # objective gained by exceeding bounds or inequality rows within tolerance
 
     @property
     def status(self) -> int:
@@ -148,12 +154,16 @@ class _Session:
 
     def solve(self, x0: Any, local: bool = False) -> _Run:
         """Solve with GAMS/IPOPT's bound relaxation (1e-10), or strictly if that visibly moves the objective."""
-        run = self._run(x0, 1e-10, local)
-        if run.status == _SOLVED and self._relaxation_gain(run) > 1e-6 * max(1.0, abs(self.system.objective(run.x))):
-            run = self._run(x0, 0.0, local)
+        for bound_relax in (1e-10, 0.0):
+            run = self._run(x0, bound_relax, local)
+            if run.status != _SOLVED:
+                break
+            run.leak = self._objective_leak(run)
+            if run.leak <= _objective_tolerance(self.system.objective(run.x)):
+                break
         return run
 
-    def _relaxation_gain(self, run: _Run) -> float:
+    def _objective_leak(self, run: _Run) -> float:
         """First-order estimate of the objective gained by exceeding bounds and inequality rows."""
         import numpy as np
 
@@ -189,16 +199,19 @@ class _Session:
         """
         system = self.system
         for _ in range(5):
+            objective = system.objective(run.x)
+            tolerance = _objective_tolerance(objective)
+            if run.leak > tolerance:
+                return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
             if system.is_convex_quadratic(run.x, run.info["mult_g"]):
                 return run, True, ""
             if run.has_curvature_evidence and system.n > _SMALL:
                 return run, True, ""
-            objective = system.objective(run.x)
             better: Optional[_Run] = None
             returned = 0
             for start in self._perturbed_starts(run.x):
                 trial = self.solve(start, local=True)
-                if system.objective(trial.x) < objective - 1e-6 * max(1.0, abs(objective)):
+                if system.objective(trial.x) + trial.leak < objective - tolerance:
                     if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
                         better = trial
                         break

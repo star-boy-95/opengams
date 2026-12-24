@@ -390,6 +390,71 @@ class TestCompiledDerivatives(unittest.TestCase):
         self.assertFalse(np.isfinite(CompiledNLSystem(prob).constraints([0.0, -1.0])[0]))
 
 
+@unittest.skipUnless(HAS_NUMPY, "numpy not installed")
+class TestIPOPTCertification(unittest.TestCase):
+    """Certification logic with scripted IPOPT outcomes, independent of the installed IPOPT version."""
+
+    def session(self, source, outcomes):
+        """A session whose runs return outcomes(bound_relax, start) -> (x, mult_g) with status "solved"."""
+        import numpy as np
+
+        from opengams.solvers.ipopt import _Run, _Session
+
+        session = _Session(instantiate(source), time.perf_counter() + 60)
+        zeros = np.zeros(session.system.n)
+
+        def fake_run(x0, bound_relax, local):
+            x, mult_g = outcomes(bound_relax, x0)
+            info = {"status": 0, "mult_g": np.array(mult_g), "mult_x_L": zeros, "mult_x_U": zeros}
+            return _Run(np.array(x), info, 0, 0.0)
+
+        session._run = fake_run
+        return session, zeros
+
+    def test_large_offset_does_not_hide_a_better_point(self):
+        for offset in (0.0, 1e7, -1e7, 1e9):
+            source = (
+                f"Variables z, x; Equation e; e.. z =e= {offset!r} - sqr(x); x.lo = -1; x.up = 1; "
+                "Model m /all/; Solve m using NLP min z;"
+            )
+            # IPOPT stops at the maximum x = 0 unless it starts away from it
+            session, start = self.session(
+                source, lambda _, x0: ([offset, 0.0] if x0[1] == 0.0 else [offset - 1.0, 1.0], [-1.0])
+            )
+            run_, _, _ = session.confirm_minimum(session.solve(start))
+            self.assertEqual(run_.x.tolist(), [offset - 1.0, 1.0])
+
+    def test_strict_retry_is_checked_again(self):
+        source = """Variables z, x; Equations e, c; e.. z =e= 1e9*x + sqr(x); c.. 1e-5*x =g= 0;
+            Model m /all/; Solve m using NLP min z;"""
+        for strict_x, certified in ((-1.2383e-14, False), (1e-18, True)):
+            relaxations = []
+
+            def outcomes(bound_relax, x0):
+                relaxations.append(bound_relax)
+                x = strict_x if bound_relax == 0.0 else -1e-5
+                return [1e9 * x + x * x, x], [-1.0, -1e14]
+
+            session, start = self.session(source, outcomes)
+            _, ok, why = session.confirm_minimum(session.solve(start))
+            self.assertEqual(ok, certified, why)
+            self.assertEqual(relaxations[:2], [1e-10, 0.0])
+
+    def test_large_offset_does_not_hide_relaxation(self):
+        source = """Variables z, x; Equation e; e.. z =e= 1e9 + 1e9*x + sqr(x); x.lo = 0;
+            Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda relax, x0: ([1e9 - 1e9 * relax, -relax], [-1.0]))
+        solve_once = session._run
+
+        def with_bound_multiplier(*args):
+            result = solve_once(*args)
+            result.info["mult_x_L"] = [0.0, 1e9]
+            return result
+
+        session._run = with_bound_multiplier
+        self.assertEqual(session.solve(start).x.tolist(), [1e9, 0.0])
+
+
 @unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")
 class TestIPOPT(unittest.TestCase):
     def test_cns(self):
@@ -475,6 +540,14 @@ class TestIPOPT(unittest.TestCase):
                     self.assertAlmostEqual(result.objective_value, 0.0, places=6)
                     self.assertGreaterEqual(result.primal[1], 0.0)
 
+    def test_leak_remaining_after_strict_retry_is_not_certified(self):
+        self.goal = "using NLP minimizing z;"
+        result = self.solve_one("Variables z, x; Equations e, c; e.. z =e= 1e9*x + sqr(x); c.. 1e-5*x =g= 0;")
+        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(result.objective_value, 0.0, delta=1e-6)
+        else:
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
     def test_saddles_and_maxima_are_escaped(self):
         box = "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;"
         cases = (
@@ -484,6 +557,8 @@ class TestIPOPT(unittest.TestCase):
             ("e.. z =e= sqr(x - 1) - sqr(y); x.l = 3; y.lo = -2; y.up = 2;", "minimizing", -4.0),  # not at the start
             ("e.. z =e= sqr(x) + 2*sqr(y); c.. sqr(x) + sqr(y) =e= 1; y.l = 1;", "minimizing", 1.0),  # on a constraint
             ("e.. z =e= cos(x) + sqr(y);", "minimizing", -1.0),
+            ("e.. z =e= 1e7 - sqr(x) + sqr(y);" + box, "minimizing", 1e7 - 1),  # offset hides a relative change
+            ("e.. z =e= 1e7 + sqr(x) + 2*sqr(y); c.. sqr(x) + sqr(y) =e= 1; y.l = 1;", "minimizing", 1e7 + 1),
             ("e.. z =e= power(x, 3) + sqr(y); x.lo = -2;", "minimizing", -8.0),  # zero curvature
         )
         for body, sense, best in cases:
