@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from opengams._version import __version__
 from opengams.ir import EqSense, ModelStatus, SolveStatus
 from opengams.lang.runtime import DisplayRecord, ExecutionContext, SolveRecord
 
@@ -68,7 +69,7 @@ def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
     lines: list[str] = []
 
     lines.append("=" * 78)
-    lines.append("OpenGAMS 0.1.0   Open-Source General Algebraic Modeling System")
+    lines.append(f"OpenGAMS {__version__}   Open-Source General Algebraic Modeling System")
     if ctx.title:
         lines.append(f"Title: {ctx.title}")
     lines.append("=" * 78)

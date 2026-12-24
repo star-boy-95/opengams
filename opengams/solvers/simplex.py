@@ -204,6 +204,13 @@ class SimplexLPSolver(SolverBackend):
                 col_rows[sc].append((r_idx, val))
 
         if m_raw > 0:
+            # Prefer multi-variable rows over single-variable rows when computing column scales
+            # so redundant single-variable bounds (e.g. y <= 1e12) do not distort mixed-scale rows,
+            # and use infinity-norm (max) Ruiz equilibration so scaling never compounds across sweeps.
+            eq_col_rows = [
+                [(r, v) for r, v in ents if len(raw_eq_rows[r][0]) > 1] or ents
+                for ents in col_rows
+            ]
             for _ in range(4):
                 for r_idx, (rc, _, _, _, _) in enumerate(raw_eq_rows):
                     rs = row_scale[r_idx]
@@ -211,13 +218,11 @@ class SimplexLPSolver(SolverBackend):
                     if rmax > 0.0:
                         row_scale[r_idx] *= rmax
                 for sc in range(n_struct):
-                    entries = col_rows[sc]
+                    entries = eq_col_rows[sc]
                     if not entries:
                         continue
                     cs = col_scale[sc]
-                    vals = [abs(v) / (row_scale[r_idx] * cs) for r_idx, v in entries]
-                    # Geometric mean balances mixed-scale entries (e.g. 1e-11 in one row, 1.0 in another)
-                    cscale = math.sqrt(max(vals) * min(vals))
+                    cscale = max(abs(v) / (row_scale[r_idx] * cs) for r_idx, v in entries)
                     if cscale > 0.0:
                         col_scale[sc] *= cscale
             # Final row normalization so max structural |A_scaled[i, sc]| == 1.0 (matches +-1 slack)
@@ -745,7 +750,10 @@ def _run_simplex(
         if enter_col == -1:
             return "optimal", iters
 
-        # Minimum ratio test (relative tie-breaking so 0.0 strictly beats tiny positive ratios)
+        # Minimum ratio test (relative tie-breaking so 0.0 strictly beats tiny positive ratios).
+        # If no row exceeds PIVOT_TOL (1e-11), do a fallback pass down to 1e-13 * row_norm so
+        # genuine tiny constraints (e.g. x + 1e-11*y <= 1 alongside 1e-11*x + y >= 1) are never
+        # discarded as unbounded, while 1e-15 pivot cancellation noise is still rejected.
         leave_row = -1
         min_ratio = float("inf")
         for i in range(m):
@@ -763,6 +771,25 @@ def _run_simplex(
                     # Tie-breaking: Bland's rule (smallest basic variable index)
                     if leave_row == -1 or basis[i] < basis[leave_row]:
                         leave_row = i
+
+        if leave_row == -1:
+            for i in range(m):
+                a_ik = T[i][enter_col]
+                if a_ik > 1e-14:
+                    row_max_i = max((abs(v) for v in T[i][:n]), default=1.0)
+                    if a_ik <= 1e-14 * max(1.0, row_max_i):
+                        continue
+                    rhs_i = T[i][n]
+                    if rhs_i < 0.0 and rhs_i > -1e-11:
+                        rhs_i = 0.0
+                    ratio = rhs_i / a_ik
+                    tie_tol = 1e-12 * max(1e-15, min(ratio, min_ratio) if math.isfinite(min_ratio) else ratio)
+                    if ratio < min_ratio - tie_tol:
+                        min_ratio = ratio
+                        leave_row = i
+                    elif abs(ratio - min_ratio) <= tie_tol:
+                        if leave_row == -1 or basis[i] < basis[leave_row]:
+                            leave_row = i
 
         if leave_row == -1:
             return "unbounded", iters

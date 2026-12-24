@@ -7,14 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
 ### Fixed
 
-- Scaled NLP KKT stationarity tolerance by objective gradient norm (rather than `|obj_val|`), added inequality complementary slackness verification in both outer AL loop and final KKT certification, added escalating ray probes (up to `1e60`) and gradient-based saddle escape, and detected sublinear unbounded rays (`max log(x)`).
-- Restricted `verify_primal_feasibility` row tolerances strictly to variables appearing in each row (preventing unrelated large variables or zeroed Big-M columns from masking violations).
-- Upgraded Simplex Ruiz column equilibration to geometric-mean scaling and skipped redundant `y >= -c` rows; removed offset-scaled MIP proof slack when `optca = optcr = 0`; fixed HiGHS `small_matrix_value` lower bound (`1e-12`) and MIP high-precision routing; wrapped non-numeric OGDX values in `OpenGAMSError`.
-- Added 4-sweep Ruiz row and continuous-column equilibration to `SciPySolver` and `HiGHSSolver` so explicit `--solver scipy` and `--solver highs` runs solve extreme mixed-scale models accurately.
-- Enforced declared-domain key validation in `OpenGAMSPy` `Equation.__setitem__`.
-- Added live `glpsol` (GLPK) coverage alongside `highspy` and `scipy` in GitHub Actions CI.
+- **Simplex equilibration & ratio test (`opengams/solvers/simplex.py`)**: Replaced geometric-mean column scaling with non-compounding infinity-norm Ruiz equilibration preferring multi-variable rows, and added a fallback ratio test down to `1e-13 * row_norm` when no pivot exceeds `1e-11` so mixed-scale LPs (e.g., `1e4*x + 1e-4*y <= 1e4` and `x + 1e-11*y <= 1` alongside `1e-11*x + y >= 1`) never return false `OPTIMAL` or `UNBOUNDED`.
+- **NLP certification & symbolic unboundedness proof (`opengams/solvers/nlp.py`)**: Scaled KKT stationarity tolerance by objective gradient norm (rather than `|obj_val|`), added inequality complementary slackness checks in both the outer AL loop and final KKT gate, added an offset-invariant monotone multiplicative-step check to catch flat-tail premature stops (`max 1e6 + log(x)` s.t. `x <= 1e12`, `max sqrt(x) - 1e-6*x`) without demoting nonconvex local minima, and replaced numerical ray probing with an iterative symbolic asymptotic leading-term prover (`_asymptotic_leading_term`) so `UNBOUNDED` is certified only when a feasible infinite ray is mathematically proven (preventing false `UNBOUNDED` on bounded objectives like `x - exp(x/1e18)` or `power(log(2+x),5)/(1+power(log(2+x)/1000,5))`).
+- **MIP zero-gap certification (`opengams/solvers/mip.py`)**: Removed hardcoded `OPT_PROOF_TOL` in both incumbent pruning and rounding-verification branching when `optca = optcr = 0` so tiny-objective improving branches (`1e10 + 1e-5*y` and `1e-10*y` s.t. `y <= 1e7*x`) are never pruned prematurely.
+- **External solvers & Ruiz scaling (`opengams/solvers/external.py`, `opengams/solvers/registry.py`)**: Added 4-sweep continuous-column-first Ruiz equilibration and exact free-objective constant-offset shifting (`_compute_obj_shift`) to `HiGHSSolver` and `SciPySolver`, applied `_clean_zero` in scaled space before unscaling (preserving tiny valid primal values like `x = 1e-13`), aligned HiGHS `small_matrix_value` with its `1e-12` lower bound, and restored balanced auto-routing thresholds.
+- **Feasibility verification, API domains, OGDX & CI (`opengams/ir.py`, `opengams/api.py`, `opengams/gdx/ogdx.py`)**: Restricted `verify_primal_feasibility` row tolerances strictly to variables appearing in each row, enforced declared-domain key validation in `OpenGAMSPy` `Equation.__setitem__`, wrapped non-numeric OGDX values in `OpenGAMSError`, and added live `glpsol` (GLPK) coverage alongside `highspy` and `scipy` in CI.
 
 ## [0.1.0] - 2026-12-23
 
@@ -41,5 +42,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/star-boy-95/opengams/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/star-boy-95/opengams/releases/tag/v0.1.0

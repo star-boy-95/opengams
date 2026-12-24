@@ -7,6 +7,7 @@ Zero third-party dependencies.
 
 from __future__ import annotations
 
+from fractions import Fraction
 import math
 import time
 from typing import Callable, Optional
@@ -23,7 +24,7 @@ from opengams.ir import (
     SolveStatus,
     verify_primal_feasibility,
 )
-from opengams.lang.ad import NLNode, extract_linear_var_from_nl
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
 
 
@@ -244,6 +245,297 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         last_lbfgs_status = "max_iter"
         last_pgrad_norm = float("inf")
 
+        def _asymptotic_leading_term(
+            root: NLNode, base_x: list[float], ray_dir: list[float]
+        ) -> Optional[tuple[Fraction, Fraction, int, float, float]]:
+            """Return proven asymptotic leading term `(deg_lo, deg_hi, sign, log_lo, log_hi)` of
+            `root(base_x + t * ray_dir)` as `t -> +inf` using exact rational (`Fraction`)
+            interval arithmetic on degrees and outward-rounded interval arithmetic on log|coef|.
+
+            - Exact integers and small dyadics (`denominator <= 16`) have zero-width degree bands.
+            - General floating-point exponents carry conservative rational ULP bands.
+            - Coefficient log-magnitudes carry outward-rounded intervals `[log_lo, log_hi]` so
+              amplified float errors (e.g. `(0.5 * ((1+20*x)/(1+10*x))) ** 1e16`) widen the
+              interval instead of flipping the leading sign.
+            - Any overlapping non-identical degree intervals, overlapping opposing-sign coefficient
+              intervals, or moving transcendentals (`exp`, `log`, trig) conservatively return `None`.
+            """
+            F0 = Fraction(0)
+            F1 = Fraction(1)
+            F_HALF = Fraction(1, 2)
+            F_ULP_SCALE = Fraction(1, 10**14)
+
+            def _pad(lo_v: float, hi_v: float) -> Optional[tuple[float, float]]:
+                if not (math.isfinite(lo_v) and math.isfinite(hi_v)) or lo_v > hi_v:
+                    return None
+                u = max(1e-14, 1e-13 * max(abs(lo_v), abs(hi_v)))
+                out_lo = lo_v - u
+                out_hi = hi_v + u
+                if not (math.isfinite(out_lo) and math.isfinite(out_hi)):
+                    return None
+                return out_lo, out_hi
+
+            order: list[NLNode] = []
+            visited: set[int] = set()
+            stack: list[tuple[NLNode, bool]] = [(root, False)]
+            while stack:
+                node, expanded = stack.pop()
+                nid = id(node)
+                if expanded:
+                    order.append(node)
+                    continue
+                if nid in visited:
+                    continue
+                visited.add(nid)
+                stack.append((node, True))
+                for ch in reversed(node.children()):
+                    if id(ch) not in visited:
+                        stack.append((ch, False))
+
+            def _const_term(val: float) -> Optional[tuple[Fraction, Fraction, int, float, float]]:
+                if not math.isfinite(val):
+                    return None
+                if val == 0.0:
+                    return (F0, F0, 0, float("-inf"), float("-inf"))
+                av = abs(val)
+                lv = math.log(av)
+                padded = _pad(lv, lv)
+                if padded is None:
+                    return None
+                return (F0, F0, 1 if val > 0.0 else -1, padded[0], padded[1])
+
+            terms: dict[int, Optional[tuple[Fraction, Fraction, int, float, float]]] = {}
+            for node in order:
+                nid = id(node)
+                if isinstance(node, NLConst):
+                    terms[nid] = _const_term(float(node.value))
+                    continue
+                if isinstance(node, NLVar):
+                    d_k = ray_dir[node.col]
+                    if d_k != 0.0:
+                        lv = math.log(abs(d_k))
+                        padded = _pad(lv, lv)
+                        terms[nid] = (
+                            None
+                            if padded is None
+                            else (F1, F1, 1 if d_k > 0.0 else -1, padded[0], padded[1])
+                        )
+                    else:
+                        terms[nid] = _const_term(float(base_x[node.col]))
+                    continue
+
+                if isinstance(node, NLUnaryOp):
+                    ta = terms.get(id(node.arg))
+                    if ta is None:
+                        terms[nid] = None
+                        continue
+                    da_lo, da_hi, sa, la_lo, la_hi = ta
+                    op = node.op
+                    if op == "+":
+                        terms[nid] = ta
+                    elif op == "-":
+                        terms[nid] = (da_lo, da_hi, -sa, la_lo, la_hi)
+                    elif op == "sqr":
+                        if sa == 0:
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
+                        else:
+                            padded = _pad(2.0 * la_lo, 2.0 * la_hi)
+                            terms[nid] = None if padded is None else (2 * da_lo, 2 * da_hi, 1, padded[0], padded[1])
+                    elif op == "abs":
+                        terms[nid] = (da_lo, da_hi, 1 if sa != 0 else 0, la_lo, la_hi)
+                    elif op == "sqrt":
+                        if sa > 0:
+                            padded = _pad(0.5 * la_lo, 0.5 * la_hi)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (F_HALF * da_lo, F_HALF * da_hi, 1, padded[0], padded[1])
+                            )
+                        elif sa == 0:
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
+                        else:
+                            terms[nid] = None
+                    else:
+                        terms[nid] = None
+                    continue
+
+                if isinstance(node, NLBinOp):
+                    ta = terms.get(id(node.left))
+                    tb = terms.get(id(node.right))
+                    if ta is None or tb is None:
+                        terms[nid] = None
+                        continue
+                    da_lo, da_hi, sa, la_lo, la_hi = ta
+                    db_lo, db_hi, sb, lb_lo, lb_hi = tb
+                    op = node.op
+                    if op in ("+", "-"):
+                        if op == "-":
+                            sb = -sb
+                        if sa == 0:
+                            terms[nid] = (db_lo, db_hi, sb, lb_lo, lb_hi)
+                        elif sb == 0:
+                            terms[nid] = (da_lo, da_hi, sa, la_lo, la_hi)
+                        elif da_lo > db_hi:
+                            terms[nid] = (da_lo, da_hi, sa, la_lo, la_hi)
+                        elif db_lo > da_hi:
+                            terms[nid] = (db_lo, db_hi, sb, lb_lo, lb_hi)
+                        elif da_lo == da_hi == db_lo == db_hi:
+                            if sa == sb:
+                                hi_lo, lo_lo = (la_lo, lb_lo) if la_lo >= lb_lo else (lb_lo, la_lo)
+                                hi_hi, lo_hi = (la_hi, lb_hi) if la_hi >= lb_hi else (lb_hi, la_hi)
+                                new_lo = hi_lo + math.log1p(math.exp(lo_lo - hi_lo))
+                                new_hi = hi_hi + math.log1p(math.exp(lo_hi - hi_hi))
+                                padded = _pad(new_lo, new_hi)
+                                terms[nid] = None if padded is None else (da_lo, da_hi, sa, padded[0], padded[1])
+                            else:
+                                # Strict non-overlapping intervals required when opposing signs meet
+                                if la_lo > lb_hi + 1e-11:
+                                    new_lo = la_lo + math.log1p(-math.exp(lb_hi - la_lo))
+                                    new_hi = la_hi + math.log1p(-math.exp(lb_lo - la_hi))
+                                    padded = _pad(new_lo, new_hi)
+                                    terms[nid] = None if padded is None else (da_lo, da_hi, sa, padded[0], padded[1])
+                                elif lb_lo > la_hi + 1e-11:
+                                    new_lo = lb_lo + math.log1p(-math.exp(la_hi - lb_lo))
+                                    new_hi = lb_hi + math.log1p(-math.exp(la_lo - lb_hi))
+                                    padded = _pad(new_lo, new_hi)
+                                    terms[nid] = None if padded is None else (db_lo, db_hi, sb, padded[0], padded[1])
+                                else:
+                                    terms[nid] = None
+                        else:
+                            terms[nid] = None
+                    elif op == "*":
+                        if sa == 0 or sb == 0:
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
+                        else:
+                            padded = _pad(la_lo + lb_lo, la_hi + lb_hi)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (da_lo + db_lo, da_hi + db_hi, sa * sb, padded[0], padded[1])
+                            )
+                    elif op == "/":
+                        if sb == 0:
+                            terms[nid] = None
+                        elif sa == 0:
+                            terms[nid] = (F0, F0, 0, float("-inf"), float("-inf"))
+                        else:
+                            padded = _pad(la_lo - lb_hi, la_hi - lb_lo)
+                            terms[nid] = (
+                                None
+                                if padded is None
+                                else (da_lo - db_hi, da_hi - db_lo, sa * sb, padded[0], padded[1])
+                            )
+                    elif op == "**":
+                        if isinstance(node.right, NLConst):
+                            p = float(node.right.value)
+                            if not math.isfinite(p):
+                                terms[nid] = None
+                            elif p == 0.0:
+                                terms[nid] = (F0, F0, 1, 0.0, 0.0)
+                            elif sa == 0:
+                                terms[nid] = (F0, F0, 0, float("-inf"), float("-inf")) if p > 0.0 else None
+                            else:
+                                fp = Fraction(p)
+                                eps = F0 if fp.denominator <= 16 else max(abs(fp) * F_ULP_SCALE, F_ULP_SCALE)
+                                p_lo, p_hi = fp - eps, fp + eps
+                                prods = (da_lo * p_lo, da_lo * p_hi, da_hi * p_lo, da_hi * p_hi)
+                                new_lo, new_hi = min(prods), max(prods)
+                                p_lo_f, p_hi_f = float(p_lo), float(p_hi)
+                                l_prods = (
+                                    la_lo * p_lo_f,
+                                    la_lo * p_hi_f,
+                                    la_hi * p_lo_f,
+                                    la_hi * p_hi_f,
+                                )
+                                padded = _pad(min(l_prods), max(l_prods))
+                                if padded is None:
+                                    terms[nid] = None
+                                elif sa > 0:
+                                    terms[nid] = (new_lo, new_hi, 1, padded[0], padded[1])
+                                elif fp.denominator == 1:
+                                    ip = fp.numerator
+                                    terms[nid] = (new_lo, new_hi, -1 if (ip % 2 != 0) else 1, padded[0], padded[1])
+                                else:
+                                    terms[nid] = None
+                        else:
+                            terms[nid] = None
+                    else:
+                        terms[nid] = None
+                    continue
+
+                terms[nid] = None
+
+            return terms.get(id(root))
+
+        def _verify_divergent_ray(
+            base_x: list[float], ray_dir: list[float], base_obj: float
+        ) -> bool:
+            """Symbolically prove that `base_x + t * ray_dir` is feasible for ALL `t >= 0`
+            and that `sense_sign * obj(base_x + t * ray_dir) -> -inf` as `t -> +inf`.
+
+            Never guesses from finite numerical probes or intermediate overflows, so bounded
+            functions such as `x - exp(x/1e18)`, `10*(1-(1+x)^(-0.0001))`, and
+            `power(log(2+x),5)/(1+power(log(2+x)/1000,5))` can NEVER be falsely certified
+            as UNBOUNDED.
+            """
+            if not any(d != 0.0 for d in ray_dir):
+                return False
+            for k in range(n):
+                dk = ray_dir[k]
+                if dk == 0.0:
+                    continue
+                if not free_mask[k]:
+                    return False
+                if dk > 0.0 and math.isfinite(up[k]):
+                    return False
+                if dk < 0.0 and math.isfinite(lo[k]):
+                    return False
+            try:
+                bv1, bv2 = compute_violations(base_x)
+            except (EvaluationError, OverflowError, ValueError):
+                return False
+            if bv1 > 1e-6 or bv2 > 1e-6:
+                return False
+            for eq in eq_constraints:
+                if eq.is_linear:
+                    slope = sum(float(c) * ray_dir[col] for col, c in eq.linear_coeffs.items())
+                    if slope != 0.0:
+                        return False
+                else:
+                    if eq.nl_node is None or any(ray_dir[col] != 0.0 for col in eq.nl_node.referenced_vars()):
+                        return False
+            for eq, sgn in ineq_constraints:
+                if eq.is_linear:
+                    slope = sum(float(c) * ray_dir[col] for col, c in eq.linear_coeffs.items())
+                    if sgn * slope > 0.0:
+                        return False
+                else:
+                    if eq.nl_node is None or any(ray_dir[col] != 0.0 for col in eq.nl_node.referenced_vars()):
+                        return False
+            if obj_eq_idx is None:
+                return (sense_sign * ray_dir[obj_col]) < 0.0
+            obj_eq = problem.equations[obj_eq_idx]
+            scale = -sense_sign / obj_eq_coef
+            if obj_eq.is_linear:
+                terms_l = [
+                    float(a) * ray_dir[col]
+                    for col, a in obj_eq.linear_coeffs.items()
+                    if col != obj_col and ray_dir[col] != 0.0
+                ]
+                if not terms_l:
+                    return False
+                slope = scale * sum(terms_l)
+                max_term = max(abs(scale * v) for v in terms_l)
+                return slope < -1e-12 * max_term
+            if obj_rest_node is None:
+                return False
+            lead = _asymptotic_leading_term(obj_rest_node, base_x, ray_dir)
+            if lead is None:
+                return False
+            deg_lo, _, sign, _, _ = lead
+            final_sign = sign * (1 if scale > 0.0 else -1)
+            return deg_lo > Fraction(0) and final_sign < 0
+
         for outer in range(max_outer):
             if time.perf_counter() >= deadline:
                 hit_reslim = True
@@ -324,8 +616,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     continue
 
             # Detect unboundedness ONLY when feasible, an active coordinate is unbounded in its
-            # descent direction, AND stepping further along that ray stays feasible across ALL
-            # constraint rows while strictly improving the objective (fixes constraint-capped rays!).
+            # descent direction, AND symbolic asymptotic analysis proves feasible divergence.
             if viol_raw < 1e-3 and viol_scaled < 1e-3:
                 has_unbounded_blowup = False
                 ray_dir = [0.0] * n
@@ -353,38 +644,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             ray_dir[j] = -1.0
                             has_unbounded_blowup = True
 
-                if has_unbounded_blowup:
-                    # Escalating ray-feasibility probes (up to 1e60) so finite large constraint caps
-                    # like x <= 1e14 are NEVER falsely certified as UNBOUNDED!
-                    base_x_mag = max((abs(v) for v in x), default=1.0)
-                    ray_steps = (
-                        max(1e6, 100.0 * base_x_mag),
-                        max(1e15, 1e6 * base_x_mag),
-                        max(1e30, 1e12 * base_x_mag),
-                        1e60,
-                    )
-                    all_probes_unbounded = True
-                    prev_p_obj = cur_obj_min
-                    for rstep in ray_steps:
-                        x_probe = _project([x[j] + rstep * ray_dir[j] for j in range(n)], lo, up, free_mask)
-                        try:
-                            p_obj, _ = eval_objective_raw(x_probe)
-                            p_vraw, p_vscl = compute_violations(x_probe)
-                            if not (
-                                math.isfinite(p_obj)
-                                and p_vraw < 1e-4
-                                and p_vscl < 1e-4
-                                and p_obj < prev_p_obj - 1e-12 * max(1.0, abs(prev_p_obj))
-                            ):
-                                all_probes_unbounded = False
-                                break
-                            prev_p_obj = p_obj
-                        except (EvaluationError, OverflowError, ValueError):
-                            all_probes_unbounded = False
-                            break
-                    if all_probes_unbounded:
-                        unbounded_detected = True
-                        break
+                if has_unbounded_blowup and _verify_divergent_ray(x, ray_dir, cur_obj_min):
+                    unbounded_detected = True
+                    break
 
             # Escape degenerate infeasible stationary point (e.g., x=y=0 on 1e-5*x*y >= 5e-5)
             if max(viol_raw, viol_scaled) > 1e-4 and inner_iters <= 1 and pgrad_norm < 1e-4 and infeas_escapes < 4:
@@ -554,6 +816,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_inf = 0.0
         sublinear_unbounded = False
+        has_feasible_large_descent = False
+        cur_min_obj = sense_sign * obj_val
+        base_vraw, base_vscl = compute_violations(x)
+        ray_checks_done = 0
+        large_checks_done = 0
+
         for j in range(n):
             if math.isfinite(lo[j]) and math.isfinite(up[j]) and lo[j] >= up[j]:
                 continue
@@ -575,28 +843,61 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 viol_j = 0.0
             if viol_j > kkt_inf:
                 kkt_inf = viol_j
-            # Detect sublinear unbounded rays like max log(x) where grad = -1/x shrinks but x * grad = -1 stays O(1)!
-            if (x[j] > 1e5 and not math.isfinite(up[j]) and grad_l < 0.0 and x[j] * grad_l < -0.1) or (
-                x[j] < -1e5 and not math.isfinite(lo[j]) and grad_l > 0.0 and x[j] * grad_l < -0.1
+
+            # Check for flat-tail premature stops (e.g., max 0.01*log(x), max log(x) s.t. x<=1e12,
+            # max sqrt(x)-1e-6*x) where |grad_l| < 1e-5 ONLY because |x[j]| is large, yet a feasible
+            # multiplicative step along -grad_l strictly improves the objective.
+            if (
+                is_feas
+                and not hit_reslim
+                and not hit_iterlim
+                and grad_l != 0.0
+                and time.perf_counter() < deadline
             ):
-                ray_d = 1.0 if grad_l < 0.0 else -1.0
-                ray_ok = True
-                prev_o = sense_sign * obj_val
-                for rs in (1e15, 1e30, 1e60):
-                    xp = list(x)
-                    xp[j] = x[j] + rs * ray_d
-                    try:
-                        po, _ = eval_objective_raw(xp)
-                        pv1, pv2 = compute_violations(xp)
-                        if not (math.isfinite(po) and pv1 < 1e-4 and pv2 < 1e-4 and po < prev_o - 1e-9):
-                            ray_ok = False
-                            break
-                        prev_o = po
-                    except (EvaluationError, OverflowError, ValueError):
-                        ray_ok = False
-                        break
-                if ray_ok:
-                    sublinear_unbounded = True
+                d_sign = -1.0 if grad_l > 0.0 else 1.0
+                dist_to_bnd = (
+                    (up[j] - x[j]) if d_sign > 0.0 else (x[j] - lo[j])
+                )
+                if dist_to_bnd > 1e-3 and large_checks_done < 32:
+                    # Only probe multiplicative steps when |grad_l| is small or |x[j]| is large.
+                    # Require monotone descent at BOTH a small local step (0.01 * max_step) and a
+                    # larger step (0.5 * max_step), with an offset-invariant threshold (1e-6 vs float
+                    # cancellation floor), so flat tails (1e6 + log(x), sqrt(x) - 1e-6*x) are caught
+                    # without demoting genuine nonconvex local minima by jumping over an uphill barrier.
+                    if abs(x[j]) > 10.0 or abs(grad_l) < 1e-3:
+                        large_checks_done += 1
+                        max_step = min(max(1.0, abs(x[j])), dist_to_bnd)
+                        imp_tol = max(1e-6, 1e-12 * abs(cur_min_obj))
+                        local_tol = max(1e-9, 1e-13 * abs(cur_min_obj))
+                        try:
+                            xp_small = list(x)
+                            xp_small[j] = x[j] + 0.01 * max_step * d_sign
+                            sv1, sv2 = compute_violations(xp_small)
+                            if sv1 <= max(1e-6, base_vraw + 1e-9) and sv2 <= max(1e-6, base_vscl + 1e-9):
+                                po_small, _ = eval_objective_raw(xp_small)
+                                if math.isfinite(po_small) and po_small < cur_min_obj - local_tol:
+                                    xp_big = list(x)
+                                    xp_big[j] = x[j] + 0.5 * max_step * d_sign
+                                    bv1, bv2 = compute_violations(xp_big)
+                                    if bv1 <= max(1e-6, base_vraw + 1e-9) and bv2 <= max(1e-6, base_vscl + 1e-9):
+                                        po_big, _ = eval_objective_raw(xp_big)
+                                        if math.isfinite(po_big) and po_big < min(cur_min_obj - imp_tol, po_small):
+                                            has_feasible_large_descent = True
+                        except (EvaluationError, OverflowError, ValueError):
+                            pass
+
+                # Symbolic unboundedness check along unbounded descent coordinate
+                if (
+                    not sublinear_unbounded
+                    and not math.isfinite(dist_to_bnd)
+                    and ray_checks_done < 16
+                    and (has_feasible_large_descent or abs(x[j]) > 1e4)
+                ):
+                    ray_checks_done += 1
+                    coord_ray = [0.0] * n
+                    coord_ray[j] = d_sign
+                    if _verify_divergent_ray(x, coord_ray, cur_min_obj):
+                        sublinear_unbounded = True
 
         # Complementary slackness check on inequality constraints: |lam_k * g_k(x)| must be small!
         comp_viol = 0.0
@@ -614,7 +915,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
         comp_tol = 1e-4 * max(1.0, obj_grad_norm)
-        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol)
+        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
         inner_converged = (
             converged
             or last_lbfgs_status == "converged"
