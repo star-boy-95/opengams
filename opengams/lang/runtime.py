@@ -851,8 +851,9 @@ class GAMSRuntime:
         existing = self.ctx.params.get(item.name)
         multi = self._mode("multi", item.line)
         domain = getattr(item, "domain", [])
-        if existing is not None and (domain or has_data) and (
-            existing.domain or existing.values or existing.has_initial_data
+        scalar = isinstance(item, ast.ScalarDeclItem)
+        if existing is not None and (domain or has_data or scalar) and (  # "Parameter p;" leaves the dimension open
+            existing.domain or existing.values or existing.has_initial_data or existing.always_scalar
         ):
             if self.ctx.dimension(domain) != self.ctx.dimension(existing.domain):
                 raise EvaluationError(f"Redeclaration of {item.name!r} changes its dimension", item.line)
@@ -868,6 +869,7 @@ class GAMSRuntime:
             return None
         existing.description = existing.description or item.description
         existing.has_initial_data = existing.has_initial_data or has_data
+        existing.always_scalar = existing.always_scalar or scalar
         return existing
 
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:

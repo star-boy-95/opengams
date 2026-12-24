@@ -243,7 +243,10 @@ class LateDomainTests(WorkDir):
                               ("Parameter p(i);", "Parameter p(m) / u.v 1 /;"), ("Parameter p(i,i);", "Parameter p(i);"),
                               ("Parameter p(i); p('v') = 7;", "Table p(i,i)\n   u\nu  1;"), ("Parameter p(i);", "Scalar p / 3 /;"),
                               ("Parameter p(i);", "Parameter p / 3 /;"), ("Scalar p / 3 /;", "Parameter p(i) / u 1 /;"),
-                              ("Scalar p / 0 /;", "Parameter p(i);")):
+                              ("Scalar p / 0 /;", "Parameter p(i);"), ("Scalar p;", "Parameter p(i) / u 1 /;"),
+                              ("Scalar p;", "Parameter p(i);"), ("Scalar p;", "Table p(i,i)\n   u\nu  1;"),
+                              ("Parameter p(i);", "Scalar p;"), ("Parameter p(i); p('v') = 7;", "Scalar p;"),
+                              ("Parameter p; Scalar p;", "Parameter p(i);")):
             for mode in ("", "$onmulti", "$onmultir"):
                 with self.subTest(first=first, second=second, mode=mode):
                     runtime = GAMSRuntime(base_dir=str(self.dir))
@@ -254,6 +257,8 @@ class LateDomainTests(WorkDir):
         for lines, values in (("Parameter p(m); Parameter p(i,i); p('u','v') = 2;", {("u", "v"): 2.0}),
                               ("Parameter p(i,i); Parameter p(m) / u.v 2 /;", {("u", "v"): 2.0}),
                               ("Parameter p; Parameter p(i) / u 1 /;", {("u",): 1.0}),
+                              ("Scalar p; Scalar p; Parameter p; p = 3;", {(): 3.0}),
+                              ("Parameter p; Scalar p; Parameter p / 3 /;", {(): 3.0}),
                               ("Parameter p(i) / u 1 /; Parameter p;", {("u",): 1.0})):
             with self.subTest(lines=lines):
                 ctx = self.run_gams("Set i / u, v /, m(i,i) / u.v /;\n" + lines)
