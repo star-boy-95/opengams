@@ -1494,7 +1494,8 @@ class Evaluator:
     def _sym_aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Callable[[Frame], SymExpr]:
         if self._unfolded is not None:
             expr = _conditions_inside(expr)
-        walk, inner, body_expr = self.terms(expr, sc, ordered=False)
+        # As written, a constant sum has to add in the order in which ``_aggregate`` does
+        walk, inner, body_expr = self.terms(expr, sc, ordered=self._unfolded is not None and not self.has_variable(expr))
         body = self.sym(body_expr, inner)
         if expr.func == "sum":
             def total(f: Frame) -> SymExpr:

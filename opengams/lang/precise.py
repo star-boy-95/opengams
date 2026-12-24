@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from dataclasses import dataclass, field
 from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero, Inexact, InvalidOperation, Overflow
 from typing import Callable, Mapping, Optional, Sequence, Union
 
+from opengams.errors import OpenGAMSError
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar, SMOOTH_MIN_FUNCS
 
 Interval = tuple[float, float]
@@ -63,12 +65,31 @@ def affine_intervals(root: NLNode, fixed: Mapping[int, float]) -> Optional[tuple
             found = _Rules(digits).affine(_post_order(root), fixed) or found
         except (_Undecided, ArithmeticError, ValueError):
             continue
-        if found is not None and all(high - low <= _SHARP for low, high in (found[0], *found[1].values())):
+        # A coefficient around 0 may be none, as in 0.1*x - 0.1*x, or a small one: more digits tell
+        if found is not None and all(high - low <= _SHARP for low, high in (found[0], *found[1].values())) and not any(
+            low < 0 < high for low, high in found[1].values()
+        ):
             break
     if found is None:
         return None
     constant, *factors = ((_outward(low, -math.inf), _outward(high, math.inf)) for low, high in (found[0], *found[1].values()))
     return constant, dict(zip(found[1], factors))
+
+
+def absent_bounds(root: NLNode) -> dict[int, Interval]:
+    """Bounds of the variables that are written in the equation, but not part of the model, by their negative columns."""
+    return {node.col: (node.lower, node.upper) for node in _post_order(root) if isinstance(node, NLAbsent)}
+
+
+def loses_constants(root: NLNode, reach: float) -> bool:
+    """Whether floats may lose constants or coefficients inside a nonlinear expression.
+
+    No point is sampled, since a lost factor does not show where its partner vanishes. ``reach`` is the size of the
+    largest finite bound of a variable; an error may be multiplied by it, or by a constant.
+    """
+    order = _post_order(root)
+    reach = max([reach, *(abs(node.value) for node in order if isinstance(node, NLConst) and math.isfinite(node.value))])
+    return all(_Rules(digits).loses(order, reach) for digits in PRECISIONS)
 
 
 def middle(interval: Interval) -> Optional[float]:
@@ -111,6 +132,39 @@ def _outward(value: Decimal, direction: float) -> float:
     nearest = float(value)
     wrong = Decimal(nearest) > value if direction < 0.0 else Decimal(nearest) < value
     return math.nextafter(nearest, direction) if wrong else nearest
+
+
+def _gap(value: float, exact: _Range) -> float:
+    if exact[0] == exact[1] == value:  # also where both are infinite
+        return 0.0
+    return max(abs(_outward(end, math.inf if end > value else -math.inf) - value) for end in exact)
+
+
+@dataclass
+class _Part:
+    """constant + factors*variables + something nonlinear, each number as floats compute it and as an interval."""
+
+    value: float
+    exact: _Range
+    factors: dict[int, tuple[float, _Range]] = field(default_factory=dict)
+    other: bool = False
+    worst: float = 0.0  # largest error of any number in it, before a small factor may have hidden it
+    peak: float = 0.0  # largest constant on the way, beside which floats lose the digits of what is added
+
+    @property
+    def is_constant(self) -> bool:
+        return not self.factors and not self.other
+
+    def differs(self, reach: float) -> bool:
+        for value, exact in ((self.value, self.exact), *self.factors.values()):
+            gap = _gap(value, exact)
+            # Not the noise of 1 - sum of shares, unless something large multiplies it
+            if not gap <= 1e-12 * float(max(map(abs, exact))) and not (
+                gap <= 1e-15 and max(self.worst, 1e-3 * gap * reach) <= _KNOWN
+            ):
+                return True
+        # sqr(x) + 1e16 - 1e16 has no wrong constant, but sqr(x) is gone
+        return self.other and self.peak * 2.0**-52 > _KNOWN and not abs(self.value) >= 1e-6 * self.peak
 
 
 class _Rules:
@@ -158,6 +212,66 @@ class _Rules:
                 values[key] = _ZERO, _ZERO
         last = id(order[-1])
         return forms.get(last) or ((values[last], {}) if last in values else None)
+
+    def loses(self, order: list[NLNode], reach: float) -> bool:
+        """Follow the affine part of every node in floats and in intervals; compare them where it is used otherwise."""
+        parts: dict[int, _Part] = {}
+        for node in order:
+            children = [parts[id(child)] for child in node.children()]
+            part: Optional[_Part] = None
+            if isinstance(node, NLVar):
+                part = _Part(0.0, (_ZERO, _ZERO), {node.col: (1.0, (_ONE, _ONE))})
+            elif all(child.is_constant for child in children):
+                try:
+                    exact = self.constant(node, {id(c): p.exact for c, p in zip(node.children(), children)}, {})
+                    value = node.value if isinstance(node, (NLConst, NLFunction)) else node._forward(
+                        [], {id(c): p.value for c, p in zip(node.children(), children)})
+                except (_Undecided, OpenGAMSError, ArithmeticError, ValueError):
+                    return True
+                part = _Part(value, exact, worst=max([_gap(value, exact), *(child.worst for child in children)]))
+            elif isinstance(node, NLUnaryOp) and node.op in ("+", "-"):
+                part = children[0] if node.op == "+" else self.scaled(children[0], _Part(-1.0, (-_ONE, -_ONE)), "*")
+            elif isinstance(node, NLBinOp) and node.op in ("+", "-"):
+                a, b = children
+                part = self.summed(a, b if node.op == "+" else self.scaled(b, _Part(-1.0, (-_ONE, -_ONE)), "*"))
+            elif isinstance(node, NLBinOp) and (node.op == "/" and children[1].is_constant or node.op == "*" and (
+                children[0].is_constant or children[1].is_constant
+            )):
+                a, b = children if children[1].is_constant else reversed(children)
+                if a.other and b.differs(reach):  # the factor of something nonlinear
+                    return True
+                try:
+                    part = self.scaled(a, b, node.op)
+                except (_Undecided, ArithmeticError):
+                    return True
+            if part is None:
+                if any(child.differs(reach) for child in children):
+                    return True
+                part = _Part(0.0, (_ZERO, _ZERO), other=True)
+            parts[id(node)] = part
+        return parts[id(order[-1])].differs(reach)
+
+    def summed(self, a: _Part, b: _Part) -> _Part:
+        factors, worst = dict(a.factors), max(a.worst, b.worst)
+        for col, (value, exact) in b.factors.items():
+            if col in factors:
+                value, exact = factors[col][0] + value, self.add(factors[col][1], exact)
+                worst = max(worst, _gap(value, exact))
+            factors[col] = value, exact
+        value, constant = a.value + b.value, self.add(a.exact, b.exact)
+        return _Part(value, constant, factors, a.other or b.other, max(worst, _gap(value, constant)),
+                     max(a.peak, b.peak, abs(value)))
+
+    def scaled(self, a: _Part, by: _Part, op: str) -> _Part:
+        def scale(value: float, exact: _Range) -> tuple[float, _Range]:
+            if op == "*":
+                return value * by.value, self.mul(exact, by.exact)
+            return value / by.value, self.div(exact, by.exact)
+
+        value, exact = scale(a.value, a.exact)
+        factors = {col: scale(*factor) for col, factor in a.factors.items()}
+        size = abs(by.value) if op == "*" else 1.0 / abs(by.value)
+        return _Part(value, exact, factors, a.other, max(a.worst, by.worst), a.peak * size)
 
     def constant(self, node: NLNode, values: dict[int, _Range], fixed: Mapping[int, float]) -> _Range:
         """The value of a node whose operands are known."""

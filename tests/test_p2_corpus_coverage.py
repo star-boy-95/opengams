@@ -29,6 +29,7 @@ HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 HAS_IPOPT = HAS_NUMPY and importlib.util.find_spec("cyipopt") is not None
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 SQUARE_SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
+UNDECIDED = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)
 GOOD = (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED)
 
 
@@ -910,6 +911,39 @@ class CertificationTests(Case):
         for ctx in self.verdicts(source, solvers):
             self.assertIn(ctx.solves[-1].result.model_status, GOOD, ctx.solves[-1].result.message)
             self.assertAlmostEqual(level(ctx, "x"), value, places=places)
+
+    # -- a lost number matters as much as the variables can make of it --------
+
+    NL_SOLVERS = (None, "ipopt") if HAS_IPOPT else (None,)
+
+    def test_lost_coefficients_of_variables_with_huge_bounds(self):
+        # Once y is in the model with its coefficient of 1e-13, the optimum is x = -7 or there is none
+        for bounds, sign in (("y.up = 1e14;", "-"), ("", "-"), ("y.lo = 0;", "-"), ("y.lo = -1e14; y.up = 0;", "+")):
+            for upper, kind in itertools.product((1, 4), ("lp", "mip", "nlp")):
+                self.refused(f"Variables x, y; x.up = {upper}; {bounds} Equation e; e.. x =g= 3 {sign} 1e-13*{self.LOST}*y; "
+                             f"Model m /all/; Solve m using {kind} min x;", (None,), UNDECIDED)
+
+    def test_lost_factors_of_what_vanishes_at_the_solution(self):
+        head = "Set i / 1*3 /; Parameter p(i) / 1 1e16, 2 1, 3 -1e16 /; Positive Variable x; x.up = 1; Equation e; "
+        gone = "sqr(max(0, 0.5 - x))"
+        for lost in (f"10*{self.LOST}*{gone}", f"{gone}*{self.LOST}*10", f"10*(x + 1 + 1e16 - 1e16 - x)*{gone}",
+                     f"10*(sqr(x) + 1 + 1e16 - 1e16)*{gone}", f"10*signpower({self.LOST}, 2)*{gone}", f"10*sum(i, p(i))*{gone}",
+                     f"1e-20*{self.LOST}*1e21*{gone}", f"(1000 + 1e-14 - 1000)*(1e15*{gone})", f"10*round({self.LOST})*{gone}"):
+            for kind in ("nlp", "qcp"):
+                self.refused(f"{head}e.. sqr(x) =g= 2 - {lost}; Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, UNDECIDED)
+
+    def test_lost_coefficients_in_nonlinear_rows(self):
+        for factor in (f"1e-13*{self.LOST}*y", "1e-13*(y*1e16 + y - y*1e16)", "1e-17*(y*1e16 + y - y*1e16)"):
+            self.refused(f"Variables x, y; x.up = 4; Equation e; e.. x + sqr(max(0, x - 5)) =g= 3 - {factor}; Model m /all/; "
+                         "Solve m using nlp min x;", (None,), UNDECIDED)
+
+    def test_ordinary_rounding_changes_no_verdict(self):
+        head = ("Set i / 1*4 /; Parameter a(i) / 1 0.1, 2 0.2, 3 0.3, 4 0.4 /; Variable y; Positive Variable x; x.lo = 0.1; "
+                "x.up = 9; Equation e; e.. ")
+        for row, kind in (("x + 0.1*y - 0.1*y =g= 1", "lp"), ("x + y/3 - y/3 =g= 1", "lp"), ("x*exp(1 - sum(i, a(i))) =g= 1", "nlp"),
+                          ("x*2**(1 - a('1') - a('2') - a('3') - a('4')) =g= 1", "nlp"),
+                          ("x + sqr(max(0, x - 5)) + y/3 - y/3 =g= 1", "nlp"), ("sqr(x)*(1 - 0.1 - 0.2 - 0.3 - 0.4) + x =g= 1", "nlp")):
+            self.accepted(f"{head}{row}; Model m /all/; Solve m using {kind} min x;", 1.0, (None,), 5)
 
     # -- 1: bounds and inequalities of a CNS ---------------------------------
 
