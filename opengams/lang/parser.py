@@ -705,7 +705,7 @@ class GAMSParser:
             if nxt.kind == "IDENT" and nxt.value.lower() in ("variable", "variables"):
                 self.advance()
                 if var_type in ("sos1", "sos2", "semicont", "semiint"):
-                    raise NotSupportedError(f"{first.value} variables are not supported (#21)", first.line)
+                    raise NotSupportedError(f"{first.value} variables are not supported", first.line)
             else:
                 raise ParseError(
                     f"Expected 'Variable(s)' after {first.value!r}",
@@ -893,7 +893,7 @@ class GAMSParser:
             value = self.expect("IDENT").value.lower()
             if part == "using":
                 if value in KNOWN_PROBLEM_TYPES:
-                    raise NotSupportedError(f"Models of type {value.upper()} are not supported (#21)", nxt.line)
+                    raise NotSupportedError(f"Models of type {value.upper()} are not supported", nxt.line)
                 if value not in PROBLEM_TYPES:
                     raise ParseError(f"Unknown problem type {value!r}", nxt.line, nxt.col)
                 problem_type = value

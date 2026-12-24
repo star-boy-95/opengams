@@ -61,13 +61,17 @@ class SolveGrid:
         job.future = self._pool.submit(job.run)
         self.jobs[job.handle] = job
 
-    def close(self) -> list[SolveJob]:
-        """End all workers and return the jobs whose solution was never collected."""
+    def close(self) -> list[str]:
+        """End all workers and describe the jobs whose solution was never collected."""
         if self._pool is not None:
             # shortcut: a running solve cannot be interrupted, so this waits up to its resLim; solvers would have to poll a flag
             self._pool.shutdown(cancel_futures=True)
             self._pool = None
-        left = [job for job in self.jobs.values() if not (job.collected or job.reported)]
+        left = []
+        for job in self.jobs.values():
+            if not (job.collected or job.reported) and job.future is not None:
+                error = None if job.future.cancelled() else job.future.exception()
+                left.append(f"{job.model} (handle {job.handle:g}{f': {error}' if error else ''})")
         self.jobs.clear()
         return left
 

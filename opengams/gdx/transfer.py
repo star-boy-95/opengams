@@ -9,7 +9,8 @@ from __future__ import annotations
 import importlib.util
 import numbers
 import os
-from typing import Any, Iterator, Optional, Union
+from dataclasses import replace
+from typing import Any, Iterator, Optional, Sequence, Union
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx.binary import GdxFile, write_gdx
@@ -64,6 +65,14 @@ def _parse(name: str, records: Any, dim: int, is_set: bool) -> dict[Key, Any]:
     return out
 
 
+def column_names(domain: Sequence[str]) -> list[str]:
+    """The names GAMS Transfer gives the index columns of a symbol."""
+    names = ["uni" if name == "*" else name for name in domain]
+    if len(set(names)) < len(names) or "uni" in names and len(names) > 1:
+        names = [f"{name}_{i}" for i, name in enumerate(names)]
+    return names
+
+
 class _Symbol:
     kind = ""
 
@@ -81,6 +90,7 @@ class _Symbol:
                 if container._resolve(item, name).dimension != 1:
                     raise OpenGAMSError(f"{name}: domain set {item.name} is not one-dimensional")
         self._records: dict[Key, Any] = {}
+        self._view: Any = None
         if records is not None:
             self.setRecords(records)
         container._add(self)
@@ -95,35 +105,49 @@ class _Symbol:
 
     @property
     def number_records(self) -> int:
+        self._update()
         return len(self._records)
 
     @property
     def records(self) -> Any:
-        """A DataFrame with the documented columns, or a list of tuples without pandas; None if empty."""
+        """A DataFrame with the documented columns, or a list of tuples without pandas; None if empty.
+
+        It is the same object each time: as in GAMS, changes made in it change the symbol.
+        """
+        if self._view is not None:
+            return self._view
         rows = [(*key, value) for key, value in self._records.items()]
         if not rows or importlib.util.find_spec("pandas") is None:
-            return rows or None
+            self._view = rows or None
+            return self._view
         import pandas
 
-        names = ["uni" if name == "*" else name for name in self.domain_names]
-        if len(set(names)) < len(names) or "uni" in names and len(names) > 1:
-            names = [f"{name}_{i}" for i, name in enumerate(names)]
-        return pandas.DataFrame(rows, columns=[*names, "element_text" if self.kind == "set" else "value"])
+        self._view = pandas.DataFrame(
+            rows, columns=[*column_names(self.domain_names), "element_text" if self.kind == "set" else "value"])
+        return self._view
+
+    def _update(self) -> None:
+        """Take over what was changed in the object that ``records`` returned."""
+        if self._view is not None:
+            self._records = _parse(self.name, self._view, self.dimension, self.kind == "set")
 
     @records.setter
     def records(self, records: Any) -> None:
         self.setRecords(records)
 
     def setRecords(self, records: Any) -> None:  # noqa: N802 (name of the API)
+        self._view = None
         self._records = {} if records is None else _parse(self.name, records, self.dimension, self.kind == "set")
 
     def _check_domain(self) -> None:
+        self._update()
         for at, item in enumerate(self.domain):
             if isinstance(item, str):
                 continue
             source = self.container._resolve(item, self.name)
             if source.dimension != 1:
                 raise OpenGAMSError(f"{self.name}: domain set {item.name} is not one-dimensional")
+            source._update()
             members = {key[0].rstrip().lower() for key in source._records}
             for key in self._records:
                 if key[at].rstrip().lower() not in members:
@@ -234,10 +258,37 @@ class Container:
         return list(self.data)
 
     def addSet(self, name: str, *args: Any, **options: Any) -> Set:  # noqa: N802
-        return Set(self, name, *args, **options)
+        return self._again(Set, name, *args, **options) or Set(self, name, *args, **options)
 
     def addParameter(self, name: str, *args: Any, **options: Any) -> Parameter:  # noqa: N802
-        return Parameter(self, name, *args, **options)
+        return self._again(Parameter, name, *args, **options) or Parameter(self, name, *args, **options)
+
+    def _again(self, kind: type, name: str, domain: Any = None, *args: Any, records: Any = None, description: str = "",
+               **options: Any) -> Any:
+        """The symbol, with new records, if the container already has one of this kind and domain."""
+        found = self._find(name)
+        if not isinstance(found, kind) or args or options:
+            return None
+        default = ("*",) if kind is Set else ()
+        wanted = default if domain is None else [domain] if isinstance(domain, (str, Set, Alias)) else domain
+        if [d if isinstance(d, str) else d.name for d in wanted] != found.domain_names:
+            return None
+        if records is not None:
+            found.setRecords(records)
+        found.description = description or found.description
+        return found
+
+    def take(self, symbol: GdxSymbol) -> None:
+        """Add a set or parameter of a Connect database; its domains are only names."""
+        domain, text = list(symbol.domain) or ["*"] * symbol.dim, symbol.text
+        added = Set(self, symbol.name, domain, symbol.subtype == "singleton", description=text) if symbol.kind == "set" else (
+            Parameter(self, symbol.name, domain, description=text))
+        added._records = dict(symbol.records)
+
+    def symbols(self) -> list[GdxSymbol]:
+        """All symbols with their records, an alias as a set of its own."""
+        return [replace(self._resolve(s, s.name)._export(False), name=s.name) if isinstance(s, Alias) else s._export(False)
+                for s in self.data.values()]
 
     def addAlias(self, name: str, alias_with: Union[Set, Alias]) -> Alias:  # noqa: N802
         return Alias(self, name, alias_with)

@@ -2,7 +2,7 @@
 
 > **Master Tracking Issue:** [#22](https://github.com/star-boy-95/opengams/issues/22)
 > **Live Feature Coverage Matrix:** [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md)
-> **Status:** M1–M6 are complete and ship in `v0.2.0`. P1 after MANAGE-WB ([#19](https://github.com/star-boy-95/opengams/issues/19)) and P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) are complete on `main`. Next: P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)).
+> **Status:** M1–M6 are complete and ship in `v0.2.0`. P1 after MANAGE-WB ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete, not released yet.
 > **Starting point:** `v0.1.1` (`51610a9`)
 
 ## 1. Goal & Non-Goals
@@ -126,7 +126,7 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 | **M6. Scenarios & Speed** | Complete (`v0.2.0`) | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
 | **Post-MANAGE-WB P1** | Completed, not released | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
 | **Post-MANAGE-WB P2** | Completed, not released | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features; see the [results](CORPUS_SWEEP.md). |
-| **Post-MANAGE-WB P3** | In progress | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP` (done), `solvelink` & parallel solves, the other GAMS Connect agents, and wider option coverage. |
+| **Post-MANAGE-WB P3** | Completed, not released | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP`, asynchronous solves with `solveLink` and handles, GAMS Connect agents for CSV, GDX, raw Excel cells and transformations, and checked options and model attributes. |
 
 Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
 

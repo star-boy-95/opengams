@@ -408,7 +408,7 @@ class GAMSRuntime:
             left = self.grid.close()
         if left:
             self._print(f"{len(left)} asynchronous solve(s) ended without handleCollect: "
-                        + ", ".join(f"{job.model} (handle {job.handle:g})" for job in left[:5]))
+                        + ", ".join(left[:5]) + (", ..." if len(left) > 5 else ""))
         with self._errors(0):
             self.put.close_all()
             self._check_execerror()
@@ -1644,7 +1644,8 @@ class GAMSRuntime:
         with self._errors(stmt.line):
             store = ContextStore(self.ctx, self._labels)
             if block.language.lower() == "connect":
-                writes = run_block(block.body, store.symbol, os.path.abspath(self.base_dir), self._find_file)
+                writes = run_block(
+                    block.body, store, os.path.abspath(self.base_dir), self._find_file, self._print, self._env)
                 names = {self.ctx.resolve_set_name(write[0]) for write in writes}
                 for item in block.outputs:
                     if self.ctx.resolve_set_name(item.target) not in names:
@@ -1658,7 +1659,7 @@ class GAMSRuntime:
                 return
             if block.language:
                 if block.language.lower() != "python":
-                    raise NotSupportedError(f"Embedded code for {block.language} is not supported (#21)")
+                    raise NotSupportedError(f"Embedded code for {block.language} is not supported")
                 self._session = EmbeddedPython(
                     store, os.path.abspath(self.base_dir), scratch_dir(),
                     log=self._print, find_file=self._find_file, default_merge="merge",
@@ -1711,7 +1712,8 @@ class GAMSRuntime:
 
     def _set_model_attr(self, model: ModelSymbol, attr: str, value: float, line: int) -> None:
         if attr in MODEL_RESULT_ATTRS:
-            model.results[attr] = value
+            model.results[attr] = value if attr != "number" else float(
+                check_number(attr, value, _COUNT, f"Model attribute {model.name}.number", line))
             return
         what = f"Model attribute {model.name}.{attr}"
         if attr == "solveopt" and value != 1:

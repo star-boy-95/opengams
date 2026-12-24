@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Asynchronous solves** ([#21](https://github.com/star-boy-95/opengams/issues/21)): with `solveLink` 3 or 6 a solve statement submits the generated model to a thread and goes on; `handleCollect`, `readyCollect`, `handleStatus`, `handleDelete`, `handleSubmit` and `execute_loadhandle` work with the return codes of the GAMS documentation. A model keeps the data it was generated with, and nothing in the program changes before the solution is collected. `solveLink` 4 and 7 do the same and wait. `option threadsAsync` limits how many run at once. HiGHS, SciPy and GLPK gain speed, the solvers in pure Python and IPOPT do not. See [Asynchronous solves](docs/FEATURE_SUPPORT.md#asynchronous-solves).
+- **GAMS Connect agents** ([#21](https://github.com/star-boy-95/opengams/issues/21), `opengams/gdx/etl.py`): `CSVReader`, `CSVWriter`, `GDXReader`, `GDXWriter`, `Projection`, `Filter`, `LabelManipulator`, `PythonCode` and `RawExcelReader`, without pandas, in embedded code and through `ConnectDatabase`. `GAMSReader` reads all symbols by default, and instructions may contain literal blocks (`|`). Extensions that GAMS does not have: `RawExcelWriter`, `asParameter` of `Projection`, `prefix` and `suffix` of `LabelManipulator`.
+- **`savePoint`** writes the solution of a model to `m_p.gdx`, or that of every solve to `m_p1.gdx`, `m_p2.gdx` and so on. It was only announced in the log.
+- **More options and model attributes** ([#21](https://github.com/star-boy-95/opengams/issues/21)), all [listed](docs/FEATURE_SUPPORT.md#options-and-model-attributes): `threadsAsync`, `holdFixedAsync`, `checkErrorLevel`, `integer1`–`5`, `real1`–`5` and others; `m.objEst`, `absGap`, `relGap`, `numDVar`, `numNOpt`, `etSolve`, `linkUsed`, `procUsed`, `number`, `handle` and others. `threads` reaches HiGHS, `nodLim` HiGHS and SciPy, and `forLim` sets the limit of loops.
+- `repeat … until …;` without parentheses, `%handleStatus.ready%`, `%solveOpt.merge%`, `%solPrint.silent%` and related constants.
 - **`MINLP` and `MIQCP` models** ([#21](https://github.com/star-boy-95/opengams/issues/21)) in GAMS programs and the Python API, with a built-in branch and bound (`minlp`, `opengams/solvers/minlp.py`) that needs no dependencies and uses IPOPT for the relaxations if it is installed. The local solver only finds points. "Optimal" and "infeasible" need a proof by linear bounds of the equations as written (`opengams/solvers/relaxation.py`), combined in rational arithmetic. Nonconvex models without one return an integer solution (model status 8) and its gap; see [MINLP results](docs/FEATURE_SUPPORT.md#minlp-results). Linear models are solved as `MIP`.
 - `RMINLP` and `RMIQCP` are model types of their own, also in the Python API: `Model(c, "m", problem="RMINLP", ...)`.
 - `option minlp`, `miqcp`, `rminlp` and `rmiqcp`. `dicopt`, `sbb`, `baron`, `scip`, `knitro` and other solvers that are not available are replaced by the default, with a logged notice. An optional adapter runs a `bonmin` executable on the `PATH` and verifies its solutions; it was only tested with a stand-in for the executable.
@@ -32,8 +37,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `opengams run --lst` writes the error message into the listing file if the run fails, and `--gams-arg curdir=…` sets the working directory.
 - MCP models in the Python API: `Model(c, "m", problem="MCP", matches={eq: x})`.
 
+### Changed
+
+- **Data are merged at run time** ([#37](https://github.com/star-boy-95/opengams/issues/37)): `gams.set` and a `GAMSWriter` in Python without `mergeType` replaced the records of a symbol; now they are merged, as GAMS documents it. `mergeType='replace'` gives the old result. At compile time `$onMulti[R]` still decides.
+- Option values outside the documented range are errors, such as `iterLim = 1.5`, which was rounded, `solveLink = 8` or `decimals = 9`.
+
 ### Fixed
 
+- `m.objEst` was always 0. It is the bound on the objective, or `NA` if the solver gives none.
+- `m.numNZ` and the listing count the entries of nonlinear equations, too.
+- `m.nodLim = 0` stopped the search at once. It means that no limit is set.
+- Changes made in the `records` of a `gams.transfer` symbol were lost.
+- The unreachable copies of the JSON export in the command line and in Studio are gone ([#37](https://github.com/star-boy-95/opengams/issues/37)).
 - **Violations hidden by huge constants** ([#34](https://github.com/star-boy-95/opengams/issues/34)): with `y.fx = 1e16; x >= 0`, a solver could call `x = 0` a solution of `y - x =e= 1e16 + 8`. The tolerance of 1e-9 of the largest term now only counts as far as variables can still move within their bounds to make up for the violation, and rows with terms above 1e7 are evaluated exactly, as written. This holds for all model types with an objective, with built-in and external solvers. NLP solvers now get large fixed variables of linear rows as part of an exact constant, so they find `x = 1` for `y - x =e= 1e16 - 1`.
 - A point at which a function has a value but no derivative, such as `sqrt(0)`, can be a solution.
 - The built-in NLP solver is about twice as fast, as it no longer sorts the expression graph for each evaluation.

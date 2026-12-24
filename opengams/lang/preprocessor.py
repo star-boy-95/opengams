@@ -1565,8 +1565,8 @@ class Preprocessor:
                         {"merge": True, "replace": "r"}.get(merge or "", self.modes.get("multi", False)))
 
             if language.lower() == "connect":
-                writes = run_block(action.body, self.symbols.symbol, self.work_dir,
-                                   functools.partial(self._find_file, extension=""))
+                writes = run_block(action.body, self.symbols, self.work_dir,
+                                   functools.partial(self._find_file, extension=""), self._print, self.env)
                 self._require_outputs(action.items, [write[0] for write in writes])
 
                 def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
@@ -1577,7 +1577,7 @@ class Preprocessor:
                 action.done = True
                 return
             if language.lower() != "python":
-                raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
+                raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
                                      default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
