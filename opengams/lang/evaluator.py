@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Union
@@ -23,6 +24,7 @@ from opengams.lang.ad import (
     AffineExpr,
     NLBinOp,
     NLConst,
+    NLFunction,
     NLNode,
     SymExpr,
     _to_nl,
@@ -38,6 +40,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
+from opengams.lang.precise import precise_interval
 from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -59,6 +62,8 @@ LOGICAL_OPS = frozenset({"and", "or", "xor", "imp", "eqv"})
 ADDITIVE_OPS = frozenset({"+", "-"})
 VALUE_OPS = frozenset({*ARITHMETIC, *COMPARISONS})
 FOLD = {"*": sym_mul, "/": sym_div}
+RELATIONS = {"eq": "=", "ne": "<>", "gt": ">", "ge": ">=", "lt": "<", "le": "<="}
+REWRITTEN = ("ifthen", "centropy", "edist", "div")  # by _sym_call
 # Functions of variables: fewest and most arguments
 SYMBOLIC_ARGS = {
     **dict.fromkeys(("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos",
@@ -203,6 +208,7 @@ class Evaluator:
         self.ctx = runtime.ctx
         self.epoch = 0  # changes with every declaration, which makes compiled code stale
         self._units: dict[tuple[int, str], tuple[Any, int, Any, Any]] = {}
+        self._unfolded: Optional[Callable[[VarSymbol, Key], NLNode]] = None  # set while ``unfolded`` is active
         self.new_column: Callable[[VarSymbol, Key], int] = lambda symbol, key: -1
 
     # -- entry points ---------------------------------------------------
@@ -796,8 +802,7 @@ class Evaluator:
                 return lambda f: one(f) == two(f)
             kind, _, name = expr.name.partition("_")
             if kind == "rel" and len(expr.args) == 2:
-                op = {"eq": "=", "ne": "<>", "gt": ">", "ge": ">=", "lt": "<", "le": "<="}[name]
-                return self._comparison(op, expr.args[0], expr.args[1], expr.line, sc)
+                return self._comparison(RELATIONS[name], expr.args[0], expr.args[1], expr.line, sc)
             if kind == "bool" and len(expr.args) == (1 if name == "not" else 2):
                 if name == "not":
                     return self.cond(ast.UnaryOp(expr.line, "not", expr.args[0]), sc)
@@ -1267,8 +1272,84 @@ class Evaluator:
             return any(self.has_variable(a) for a in expr.args)
         return False
 
+    @contextmanager
+    def unfolded(self, variable: Callable[[VarSymbol, Key], NLNode]) -> Iterator[None]:
+        """Let ``sym`` compile equations to graphs of all operations as written, without folding any constants."""
+        self._unfolded = variable
+        try:
+            yield
+        finally:
+            self._unfolded = None
+
+    def _unfolded_constant(self, expr: ast.Expr, sc: Scope, value: Number) -> Callable[[Frame], SymExpr]:
+        expr = _operator(expr)
+        if isinstance(expr, ast.SymbolRef) and expr.attr == "range":
+            return self.sym(ast.BinaryOp(expr.line, "-", replace(expr, attr="up"), replace(expr, attr="lo")), sc)
+        if isinstance(expr, ast.BinaryOp) and (expr.op in COMPARISONS or expr.op in LOGICAL_OPS) or (
+            isinstance(expr, ast.UnaryOp) and expr.op == "not"
+        ):
+            truth = self._truth(expr, sc)
+            return lambda f: UNDECIDED if (found := truth(f)) is None else NLConst(1.0 if found else 0.0)
+        if isinstance(expr, ast.FuncCall) and expr.name in FUNCTIONS and not (
+            expr.name in SYMBOLIC_ARGS or expr.name in REWRITTEN
+        ):
+            name, args = expr.name, [self.sym(arg, sc) for arg in expr.args]
+            return lambda f: NLFunction(name, tuple(_to_nl(arg(f)) for arg in args), value(f))
+        if not (
+            isinstance(expr, ast.BinaryOp) and (expr.op in ADDITIVE_OPS or expr.op in FOLD or expr.op == "**")
+            or isinstance(expr, ast.UnaryOp) and expr.op in ADDITIVE_OPS
+            or isinstance(expr, ast.AggregateExpr) and expr.func in ("sum", "prod", "smin", "smax")
+            or isinstance(expr, ast.FuncCall) and (expr.name in SYMBOLIC_ARGS or expr.name in REWRITTEN)
+            or isinstance(expr, ast.DollarCond)
+        ):
+            return lambda f: _constant_node(value(f))
+        parts = self._sym_parts(expr, sc)
+
+        def constant(f: Frame) -> SymExpr:
+            try:
+                return parts(f)
+            except EvaluationError:  # such as smin over nothing, which is infinite and may be part of something finite
+                return _constant_node(v) if math.isinf(v := value(f)) else UNDECIDED
+
+        return constant
+
+    def _truth(self, cond: ast.Expr, sc: Scope) -> Callable[[Frame], Optional[bool]]:
+        """A condition inside an equation as written; None if floats, which built the model, do not settle it."""
+        test = self.cond(cond, sc)
+        if self._unfolded is None:
+            return test
+        cond = _operator(cond)
+        if isinstance(cond, ast.UnaryOp) and cond.op == "not":
+            inner = self._truth(cond.operand, sc)
+            return lambda f: None if (found := inner(f)) is None else not found
+        if isinstance(cond, ast.BinaryOp) and cond.op in LOGICAL_OPS:
+            left, right = self._truth(cond.left, sc), self._truth(cond.right, sc)
+            return lambda f: None if left(f) is None or right(f) is None else test(f)
+        compare = isinstance(cond, ast.BinaryOp) and cond.op in COMPARISONS
+        if not compare and not _computes(cond) or compare and not (_computes(cond.left) or _computes(cond.right)):
+            return test
+        sides = [cond.left, cond.right] if compare else [cond, ast.NumberLit(cond.line, 0.0)]
+        left, right = (self.sym(side, sc) for side in sides)
+        holds = COMPARISONS[cond.op if compare else "<>"]
+
+        def truth(f: Frame) -> Optional[bool]:
+            a, b = _to_nl(left(f)), _to_nl(right(f))
+            low, high = precise_interval(NLBinOp("-", a, b), ())
+            if low <= 0.0 <= high and low < high:  # undecided, unless both sides are infinite
+                ends = {*precise_interval(a, ()), *precise_interval(b, ())}
+                if len(ends) > 1 or math.isfinite(low := ends.pop()):
+                    return None
+                low = 0.0
+            found = test(f)
+            return found if holds(low, 0.0) == found else None
+
+        return truth
+
     def sym(self, expr: ast.Expr, sc: Scope) -> Callable[[Frame], SymExpr]:
         """Compile an equation expression: closures return a float, AffineExpr or NLNode."""
+        if self._unfolded is not None:  # no float may get into the functions that fold them
+            part = self._sym_parts(expr, sc) if self.has_variable(expr) else self._unfolded_constant(expr, sc, self.num(expr, sc))
+            return lambda f: _to_nl(part(f))
         if not self.has_variable(expr):
             number, line = self.num(expr, sc), expr.line
 
@@ -1279,10 +1360,15 @@ class Evaluator:
                 return v or 0.0
 
             return constant
+        return self._sym_parts(expr, sc)
+
+    def _sym_parts(self, expr: ast.Expr, sc: Scope) -> Callable[[Frame], SymExpr]:
         if isinstance(expr, ast.SymbolRef):
             symbol = self.ctx.vars[expr.name]
             build = self.record_key(expr, symbol, sc)
             columns = symbol.columns
+            if (unfolded := self._unfolded) is not None:
+                return lambda f: 0.0 if None in (key := build(f)) else unfolded(symbol, key)
 
             def variable(f: Frame) -> SymExpr:
                 key = build(f)
@@ -1306,8 +1392,8 @@ class Evaluator:
         if isinstance(expr, ast.BinaryOp):
             return self._sym_binary(expr, sc)
         if isinstance(expr, ast.DollarCond):
-            test, term = self.cond(expr.cond, sc), self.sym(expr.expr, sc)
-            return lambda f: term(f) if test(f) else 0.0
+            test, term = self._truth(expr.cond, sc), self.sym(expr.expr, sc)
+            return lambda f: term(f) if (found := test(f)) else UNDECIDED if found is None else 0.0
         if isinstance(expr, ast.AggregateExpr):
             return self._sym_aggregate(expr, sc)
         if isinstance(expr, ast.FuncCall):
@@ -1354,6 +1440,8 @@ class Evaluator:
                 acc = combine(acc, factor(f))
             if isinstance(acc, AffineExpr):
                 acc = acc.const
+            if isinstance(acc, NLNode) and varying and precise_interval(acc, ()) == (0.0, 0.0):
+                return 0.0
             if not acc:
                 for check, safe, params in checks:
                     if not safe or special(params):
@@ -1397,6 +1485,8 @@ class Evaluator:
         return [replace(expr, attr="scale")] if any(a.lag or a.lag_expr is not None for a in expr.indices) else []
 
     def _sym_aggregate(self, expr: ast.AggregateExpr, sc: Scope) -> Callable[[Frame], SymExpr]:
+        if self._unfolded is not None:
+            expr = _conditions_inside(expr)
         walk, inner, body_expr = self.terms(expr, sc, ordered=False)
         body = self.sym(body_expr, inner)
         if expr.func == "sum":
@@ -1430,8 +1520,8 @@ class Evaluator:
         if fn == "ifthen":
             if len(args) != 3:
                 raise EvaluationError("ifthen(cond, a, b) expects 3 arguments", line)
-            test, yes, no = self.cond(args[0], sc), self.sym(args[1], sc), self.sym(args[2], sc)
-            return lambda f: yes(f) if test(f) else no(f)
+            test, yes, no = self._truth(args[0], sc), self.sym(args[1], sc), self.sym(args[2], sc)
+            return lambda f: yes(f) if (found := test(f)) else UNDECIDED if found is None else no(f)
         if fn == "centropy" and len(args) in (2, 3):  # x * log((x + z) / (y + z))
             x, y, z = args[0], args[1], args[2] if len(args) == 3 else ast.NumberLit(line, 1e-20)
             return self.sym(ast.BinaryOp(line, "*", x, ast.FuncCall(line, "log", [ast.BinaryOp(
@@ -1450,6 +1540,8 @@ class Evaluator:
         if not low <= len(args) <= high:
             raise EvaluationError(f"{fn}() expects {low if low == high else f'{low} to {high}'} argument(s)", line)
         parts = [self.sym(a, sc) for a in args]
+        if fn in SMOOTH_MIN_FUNCS and self._unfolded is not None:
+            return lambda f: NLFunction(fn, tuple(_to_nl(part(f)) for part in parts), 0.0)
         if fn in ("min", "max"):
             return lambda f: sym_minmax(fn, [part(f) for part in parts])
         if fn in SMOOTH_MIN_FUNCS:
@@ -1459,6 +1551,69 @@ class Evaluator:
             return lambda f: sym_pow(parts[0](f), parts[1](f))
         only = parts[0]
         return lambda f: sym_unary_func(fn, only(f))
+
+
+# Stands for a part of an equation about which nothing can be said
+UNDECIDED = NLFunction("undecided", (), 0.0)
+
+
+def _constant_node(value: float) -> NLNode:
+    return NLConst(value or 0.0) if math.isfinite(value) else NLFunction("infinite", (), value)  # or NA, UNDF: undecided
+
+
+def _operator(expr: ast.Expr) -> ast.Expr:
+    """rel_gt(a, b), bool_not(a) and the like, as the operators they stand for."""
+    if isinstance(expr, ast.FuncCall):
+        kind, _, name = expr.name.partition("_")
+        if kind == "rel":
+            return ast.BinaryOp(expr.line, RELATIONS[name], *expr.args)
+        if kind == "bool":
+            return ast.UnaryOp(expr.line, "not", *expr.args) if name == "not" else ast.BinaryOp(expr.line, name, *expr.args)
+    return expr
+
+
+def _conditions_inside(expr: ast.AggregateExpr) -> ast.AggregateExpr:
+    """Move conditions that floats may get wrong from the domain into the terms, where ``_truth`` decides them."""
+    conds, body = conjuncts(expr.domain.cond), expr.body
+    while expr.func == "sum" and isinstance(body, ast.DollarCond):
+        conds, body = [*conds, *conjuncts(body.cond)], body.expr
+    keep = [cond for cond in conds if not _computes(cond)]
+    if len(keep) == len(conds):
+        return expr
+    nothing = ast.NumberLit(expr.line, {"sum": 0.0, "prod": 1.0, "smin": math.inf, "smax": -math.inf}[expr.func])
+    for cond in reversed(conds):
+        if _computes(cond):
+            body = ast.FuncCall(expr.line, "ifthen", [cond, body, nothing])
+    cond = None
+    for part in keep:
+        cond = part if cond is None else ast.BinaryOp(expr.line, "and", cond, part)
+    return replace(expr, domain=replace(expr.domain, cond=cond), body=body)
+
+
+def _counts(expr: ast.Expr) -> bool:
+    """Whether the expression only adds small whole numbers, which floats do exactly."""
+    if isinstance(expr, ast.BinaryOp):
+        return expr.op in ADDITIVE_OPS and _counts(expr.left) and _counts(expr.right)
+    if isinstance(expr, ast.NumberLit):
+        return expr.value == expr.value // 1 and abs(expr.value) < 1e9
+    return isinstance(expr, ast.FuncCall) and expr.name in ("ord", "card")
+
+
+def _computes(expr: ast.Expr) -> bool:
+    """Whether arithmetic is done in the expression, so that floats may round."""
+    expr = _operator(expr)
+    if _counts(expr):
+        return False
+    if isinstance(expr, ast.SymbolRef):
+        return expr.attr == "range"
+    if isinstance(expr, ast.BinaryOp):
+        return expr.op in ARITHMETIC or _computes(expr.left) or _computes(expr.right)
+    if isinstance(expr, ast.UnaryOp):
+        return _computes(expr.operand)
+    if isinstance(expr, ast.DollarCond):
+        return _computes(expr.expr) or _computes(expr.cond)
+    return isinstance(expr, ast.AggregateExpr) or isinstance(expr, ast.FuncCall) and (
+        expr.name in FUNCTIONS or expr.name in REWRITTEN)
 
 
 def _without(term: SymExpr, constant: float) -> Optional[NLNode]:

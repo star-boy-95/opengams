@@ -217,6 +217,20 @@ class NLVar(NLNode):
         grad[self.col] = grad.get(self.col, 0.0) + adj
 
 
+class NLAbsent(NLVar):
+    """A variable of an equation as written that the model does not have, because its coefficients cancelled.
+
+    So it may take any value within its bounds. ``col`` only tells such variables apart, and is negative.
+    """
+
+    __slots__ = ("lower", "upper")
+
+    def __init__(self, col: int, lower: float, upper: float) -> None:
+        super().__init__(col)
+        self.lower = lower
+        self.upper = upper
+
+
 def sigmoid(v: float) -> float:
     """1 / (1 + exp(-v)) without overflow for large negative v."""
     if v >= 0.0:
@@ -494,6 +508,20 @@ class NLSmoothMin(NLBinOp):
         dr = smooth_min(self.op, values[lid], values[rid], self.mu)[1]
         adjoints[lid] = adjoints.get(lid, 0.0) + adj * dr
         adjoints[rid] = adjoints.get(rid, 0.0) + adj * (1.0 - dr)
+
+
+class NLFunction(NLNode):
+    """A function that no solver sees, kept for checking an equation as written; ``value`` is what floats make of it."""
+
+    __slots__ = ("name", "args", "value")
+
+    def __init__(self, name: str, args: tuple[NLNode, ...], value: float) -> None:
+        self.name = name
+        self.args = args
+        self.value = value
+
+    def children(self) -> tuple[NLNode, ...]:
+        return self.args
 
 
 # ---------------------------------------------------------------------------

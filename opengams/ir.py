@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
-from typing import Any, Callable, Optional
+from fractions import Fraction
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
+from opengams.lang.precise import Interval, middle, precise_interval
 
 
 INF = float("inf")
@@ -52,8 +54,12 @@ SUPPORTED_PROBLEM_TYPES = {
     ProblemType.NLP,
     ProblemType.QCP,
     ProblemType.DNLP,
+    ProblemType.MCP,
     ProblemType.CNS,
 }
+
+# Square systems: "Solve m using MCP;" names no objective
+NO_OBJECTIVE_TYPES = (ProblemType.CNS, ProblemType.MCP)
 
 
 class SolveStatus(int, Enum):
@@ -136,6 +142,9 @@ class EquationIR:
     description: str = ""
     expr_text: str = ""
     scale: float = 1.0
+    pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
+    # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
+    exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
 
     @property
     def full_name(self) -> str:
@@ -165,7 +174,7 @@ class EquationIR:
 class OptimizationProblem:
     """Complete solver-independent instantiated optimization problem.
 
-    CNS problems have no objective: objective_var is "" and objective_col is -1.
+    CNS and MCP problems have no objective: objective_var is "" and objective_col is -1.
     """
 
     model_name: str
@@ -176,6 +185,8 @@ class OptimizationProblem:
     variables: list[VariableIR] = field(default_factory=list)
     equations: list[EquationIR] = field(default_factory=list)
     options: dict[str, object] = field(default_factory=dict)
+    # Equations left out because all their variables are fixed, although it is not clear whether they hold
+    undecided: list[str] = field(default_factory=list)
 
     @property
     def num_vars(self) -> int:
@@ -257,12 +268,14 @@ def validate_problem(problem: OptimizationProblem) -> None:
     if ptype not in SUPPORTED_PROBLEM_TYPES:
         raise ModelError(
             f"Model type {ptype.value.upper()} is not supported by OpenGAMS "
-            f"(supported: LP, MIP, RMIP, NLP, QCP, DNLP, CNS)."
+            f"(supported: LP, MIP, RMIP, NLP, QCP, DNLP, MCP, CNS)."
         )
 
-    if ptype == ProblemType.CNS:
-        if problem.objective_col != -1:
-            raise ModelError(f"CNS model {problem.model_name!r} cannot have an objective variable")
+    if ptype in NO_OBJECTIVE_TYPES and problem.objective_col != -1:
+        raise ModelError(f"{ptype.value.upper()} model {problem.model_name!r} cannot have an objective variable")
+    if ptype == ProblemType.MCP:
+        _validate_mcp(problem)
+    elif ptype == ProblemType.CNS:
         # Inequality rows only restrict the domain (GAMS converts them to equations with a slack each),
         # so squareness compares equality rows with variables that are free to move.
         n_eq = sum(1 for eq in problem.equations if eq.sense == EqSense.EQ)
@@ -286,13 +299,13 @@ def validate_problem(problem: OptimizationProblem) -> None:
             )
 
     # Reject discrete variables in continuous problem classes (require MIP or explicit RMIP)
-    if ptype in (ProblemType.LP, ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.CNS):
+    if ptype in (ProblemType.LP, ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, *NO_OBJECTIVE_TYPES):
         if problem.has_discrete_vars:
             disc_names = [
                 v.full_name for v in problem.variables
                 if v.var_type in (VarType.BINARY, VarType.INTEGER)
             ]
-            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP/CNS (MINLP is unsupported)"
+            hint = "Use 'using MIP' or 'using RMIP'" if ptype == ProblemType.LP else "Discrete variables are not supported in continuous NLP/QCP/DNLP/MCP/CNS (MINLP is unsupported)"
             raise ModelError(
                 f"Model {problem.model_name!r} solved as {ptype.value.upper()} contains discrete variable(s): "
                 + ", ".join(disc_names[:5])
@@ -319,8 +332,289 @@ def validate_problem(problem: OptimizationProblem) -> None:
                 raise ModelError(f"Equation {eq.full_name} has non-finite coefficient ({coef}) on {vname}")
 
 
+def match_pairs(
+    model: str,
+    variables: list[VariableIR],
+    equations: list[EquationIR],
+    pairs: Mapping[str, Sequence[str]],
+    is_fixed: Callable[[str, tuple[str, ...]], bool],
+) -> list[EquationIR]:
+    """Match the rows of an MCP with columns by the pairs {equation: variables} of the model statement.
+
+    Row e(k) belongs to x(k). Of several variables (`e:(x|y)`) only one may be unfixed for each row. A row
+    whose variables were all removed as fixed (holdfixed) is dropped, as fixing a variable obviates its row.
+    """
+    columns = {(v.symbol, v.indices): v for v in variables}
+    kept: list[EquationIR] = []
+    unmatched: list[str] = []
+    for eq in equations:
+        names = pairs.get(eq.symbol, ())
+        found = [columns[name, eq.indices] for name in names if (name, eq.indices) in columns]
+        unfixed = [v for v in found if v.lower != v.upper]
+        if len(unfixed) > 1:
+            raise ModelError(
+                f"MCP model {model!r}: equation {eq.full_name} is matched with more than one unfixed variable: "
+                + ", ".join(v.full_name for v in unfixed))
+        if found:
+            eq.pair_col = (unfixed or found)[0].col
+        elif any(is_fixed(name, eq.indices) for name in names):
+            continue
+        elif names:
+            unmatched.append(f"{eq.full_name} with {' | '.join(names)}")
+        eq.row = len(kept)
+        kept.append(eq)
+    if unmatched:
+        raise ModelError(
+            f"MCP model {model!r} matches {len(unmatched)} equation(s) with variables that do not exist or do not "
+            f"appear in the model: {_some(unmatched)}")
+    return kept
+
+
+def _some(names: list[str]) -> str:
+    return ", ".join(names[:5]) + (", ..." if len(names) > 5 else "")
+
+
+def _validate_mcp(problem: OptimizationProblem) -> None:
+    """The matching rules of GAMS: one row per column, senses that agree with the bounds, and a square rest."""
+    what = f"MCP model {problem.model_name!r}"
+    owner: dict[int, EquationIR] = {}
+    for eq in problem.equations:
+        if eq.pair_col < 0:
+            continue
+        if not eq.pair_col < problem.num_vars:
+            raise ModelError(f"{what}: equation {eq.full_name} is matched with invalid column {eq.pair_col}")
+        var = problem.variables[eq.pair_col]
+        other = owner.setdefault(eq.pair_col, eq)
+        if other is not eq:
+            raise ModelError(
+                f"{what}: variable {var.full_name} is matched with two equations, {other.full_name} and {eq.full_name}")
+        # The bounds decide which sign lhs - rhs may have. An inequality that says the opposite is an error
+        only_lower = var.lower > -INF and var.upper == INF
+        only_upper = var.lower == -INF and var.upper < INF
+        if (eq.sense == EqSense.LE and only_lower) or (eq.sense == EqSense.GE and only_upper):
+            side, fits = ("lower", "=g=") if only_lower else ("upper", "=l=")
+            raise ModelError(
+                f"{what}: {eq.sense.value} equation {eq.full_name} cannot be matched with {var.full_name}, which has "
+                f"only {'an' if only_upper else 'a'} {side} bound. Use {fits} or =n=, or -{eq.symbol}.{var.symbol} "
+                "to match the flipped equation")
+    rows = [eq for eq in problem.equations if eq.pair_col < 0]
+    columns = [v for v in problem.variables if v.col not in owner and v.lower != v.upper]
+    if bad := [f"{eq.full_name} ({eq.sense.value})" for eq in rows if eq.sense != EqSense.EQ]:
+        raise ModelError(f"{what}: only =e= equations may be left unmatched, not {_some(bad)}")
+    if bad := [v.full_name for v in columns if v.lower > -INF or v.upper < INF]:
+        raise ModelError(f"{what}: variables with bounds must be matched with an equation or fixed: {_some(bad)}")
+    if len(rows) != len(columns):
+        raise ModelError(
+            f"{what} is not square: {len(rows)} unmatched equation(s) but {len(columns)} unmatched free variable(s)"
+            + (f"; equations: {_some([eq.full_name for eq in rows])}" if rows else "")
+            + (f"; variables: {_some([v.full_name for v in columns])}" if columns else ""))
+
+
+# How far an equation may be off that no variable can repair, and in an MCP any equation
+STRICT_TOLERANCE = 1e-6
+
+
+def _is_constant(eq: EquationIR, variables: Sequence[VariableIR]) -> bool:
+    """Whether all variables of a row are fixed."""
+    if eq.nl_node is None:
+        return eq.nl_eval is None and all(variables[col].lower == variables[col].upper for col in eq.linear_coeffs)
+    seen: set[int] = set()
+    todo = [eq.nl_node]
+    while todo:
+        node = todo.pop()
+        if id(node) not in seen:
+            seen.add(id(node))
+            if hasattr(node, "col") and variables[node.col].lower != variables[node.col].upper:
+                return False
+            todo.extend(node.children())
+    return True
+
+
+def residual_interval(eq: EquationIR, x: Sequence[Union[float, Interval]]) -> Interval:
+    """An interval that contains lhs - rhs of the equation as written; infinite where nothing can be said."""
+    node = eq.exact() if eq.exact is not None else None
+    if node is None and eq.nl_node is None:
+        if eq.nl_eval is not None:
+            return (eq.nl_eval(x)[0],) * 2  # type: ignore[arg-type]
+        value = float(sum((Fraction(c) * Fraction(x[col]) for col, c in eq.linear_coeffs.items()), -Fraction(eq.rhs)))
+        return value, value
+    return precise_interval(node or eq.nl_node, x)
+
+
+def exact_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
+    """lhs - rhs of the equation as written, if ``residual_interval`` is narrow enough to name a number."""
+    return middle(residual_interval(eq, x))
+
+
+def accurate_residual(eq: EquationIR, x: Sequence[float]) -> tuple[float, dict[int, float]]:
+    """``eq.eval_residual``, but with the exact value if its terms are so large that floats cancel."""
+    value, grad = eq.eval_residual(x)  # type: ignore[arg-type]
+    if grad and math.isfinite(value):
+        rounding = len(grad) * math.ulp(max(abs(eq.rhs), max(abs(g * x[col]) for col, g in grad.items())))
+        if rounding > (1e-9 if eq.nl_node is not None else 1e-12 * min(map(abs, grad.values()))):
+            exact = exact_residual(eq, x)
+            if exact is not None:
+                return exact, grad
+    return value, grad
+
+
+def holds(sense: EqSense, residual: Interval) -> Optional[bool]:
+    """Whether an equation that no variable can repair is satisfied. None if the interval does not settle it."""
+    allowed = (
+        -INF if sense in (EqSense.LE, EqSense.FREE) else -STRICT_TOLERANCE,
+        INF if sense in (EqSense.GE, EqSense.FREE) else STRICT_TOLERANCE)
+    return _settle(residual, allowed)
+
+
+def _settle(residual: Interval, allowed: Interval) -> Optional[bool]:
+    if allowed[0] <= residual[0] and residual[1] <= allowed[1]:
+        return True
+    return False if residual[1] < allowed[0] or residual[0] > allowed[1] else None
+
+
+def _float_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
+    try:
+        return eq.eval_residual(x)[0]  # type: ignore[arg-type]
+    except (OpenGAMSError, ArithmeticError, ValueError):  # such as a derivative that is infinite
+        return None
+
+
+def check_constant_rows(problem: OptimizationProblem) -> tuple[Optional[str], list[str], OptimizationProblem]:
+    """Settle the equations in which only fixed variables are left, exactly.
+
+    A variable that is written in such an equation, but cancelled, may have any value within its bounds.
+    Returns an error if one does not hold, the names of those that cannot be settled, and the problem to solve.
+    There a row that the solver, which only knows floats, might judge differently is turned into =n=.
+    """
+    x = [v.lower if v.lower == v.upper else 0.0 for v in problem.variables]
+    ranges = [v.lower if v.lower == v.upper else (v.lower, v.upper) for v in problem.variables]
+    undecided = list(problem.undecided)
+    equations = list(problem.equations)
+    for n, eq in enumerate(problem.equations):
+        if eq.sense == EqSense.FREE or eq.pair_col >= 0 or not _is_constant(eq, problem.variables):
+            continue
+        low, high = residual_interval(eq, ranges)
+        verdict = holds(eq.sense, (low, high))
+        if verdict is False:
+            gap = max(low, -high)
+            return f"Equation {eq.full_name} has only fixed variables or terms that cancel and is infeasible by {gap:g}", [], problem
+        if verdict is None:
+            undecided.append(eq.full_name)
+        elif low == high and _float_residual(eq, x) == low:
+            continue
+        if problem.problem_type not in NO_OBJECTIVE_TYPES:  # these count their rows
+            equations[n] = replace(eq, sense=EqSense.FREE)
+    changed = any(new is not old for new, old in zip(equations, problem.equations))
+    return None, undecided, replace(problem, equations=equations) if changed else problem
+
+
+def zero_tolerance(
+    eq: EquationIR, grad: Mapping[int, float], x: Sequence[float], variables: Sequence[VariableIR],
+    tol: float = STRICT_TOLERANCE,
+) -> float:
+    """The largest |lhs - rhs| at x that counts as zero in an MCP.
+
+    It is at most ``tol``, and small enough that a tiny move of a variable that can move makes up for it: by ``tol``,
+    or a thousandth of the narrowest interval involved. So neither tiny coefficients nor large ones of variables at
+    a bound hide an error. Rounding is no excuse: the residual has to be exact.
+    """
+    def step(var: VariableIR) -> float:
+        return min(tol, 1e-3 * (var.upper - var.lower))
+
+    own = variables[eq.pair_col] if eq.pair_col >= 0 else None
+    if own is not None and own.lower == own.upper:
+        own = None
+    if own is None and _is_constant(eq, variables):
+        return tol
+    unfixed = [(abs(g), variables[col]) for col, g in grad.items() if variables[col].lower < variables[col].upper]
+    limit = step(own) if own is not None else tol
+    move = max((g * min(step(v), limit) for g, v in unfixed if v.lower < x[v.col] < v.upper), default=0.0)
+    if own is not None:
+        move = max(move, abs(grad.get(own.col, 0.0)) * limit)
+    if move == 0.0:
+        move = max((g * min(step(v), limit) for g, v in unfixed), default=0.0)
+    return min(tol, move)
+
+
+def complementarity_failures(
+    problem: OptimizationProblem, x: Sequence[float], tol: float = STRICT_TOLERANCE
+) -> Optional[list[tuple[float, str]]]:
+    """Where x fails to solve an MCP, as (amount, message); None if the equations cannot be evaluated at x.
+
+    Every variable has to be within its bounds, exactly: solvers can always move it there. With F = lhs - rhs,
+    a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound. F is known as
+    ``residual_interval``, all of which has to agree. A row that this does not settle fails with the amount 0.
+    """
+    try:
+        return list(_failures(problem, x, tol))
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return None
+
+
+def is_undecided(problem: OptimizationProblem, x: Sequence[float]) -> bool:
+    """Whether x may solve an MCP, or be as close to it as floats come, but this cannot be shown."""
+    failures = complementarity_failures(problem, x)
+    return bool(failures) and (max(failures)[0] == 0.0 or solves_mcp(problem, x, last_digit=True))
+
+
+def solves_mcp(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> bool:
+    """Whether ``complementarity_failures`` finds nothing.
+
+    ``last_digit`` also accepts what a change of the variables in their last digit explains. That is no solution,
+    but tells whether floats can represent a better one.
+    """
+    try:
+        return next(_failures(problem, x, STRICT_TOLERANCE, last_digit), None) is None
+    except (OpenGAMSError, ArithmeticError, ValueError):
+        return False
+
+
+def _failures(
+    problem: OptimizationProblem, x: Sequence[float], tol: float, last_digit: bool = False
+) -> Iterator[tuple[float, str]]:
+    if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
+        raise ValueError("not a point")
+    for v in problem.variables:
+        outside = max(v.lower - x[v.col], x[v.col] - v.upper)
+        if outside > 0.0:
+            yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    for eq in problem.equations:
+        grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
+        low, high = residual_interval(eq, x)
+        allowed = zero_tolerance(eq, grad, x, problem.variables, tol)
+        if last_digit:
+            allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
+                           if problem.variables[col].lower < problem.variables[col].upper)
+        accepted = -allowed, allowed
+        var = problem.variables[eq.pair_col] if eq.pair_col >= 0 else None
+        if var is not None:
+            if var.lower == var.upper:
+                continue
+            # At a bound F may have the sign that holds the variable there, as long as F times the distance is small
+            near = min(tol, 1e-3 * (var.upper - var.lower))
+            below, above = x[var.col] - var.lower, var.upper - x[var.col]
+            accepted = (
+                -max(allowed, tol / above if above > 0.0 else INF) if above <= near else -allowed,
+                max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
+        verdict = _settle((low, high), accepted)
+        if verdict:
+            continue
+        if verdict is None:
+            yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
+        elif var is None:
+            yield max(low, -high), f"Equation {eq.full_name} is violated by {max(low, -high):.3e}"
+        else:
+            yield (
+                min(max(low, -high), below if low > 0.0 else above),
+                f"{eq.full_name} = {low if low > 0.0 else high:.3e} is not complementary to {var.full_name} = "
+                f"{x[var.col]:.6g} in [{var.lower:g}, {var.upper:g}]")
+
+
 def row_violations(problem: OptimizationProblem, x: list[float], tol: float = 1e-6) -> Optional[list[float]]:
     """Amounts above ``tol`` by which equations and bounds are violated at x; None if x cannot be evaluated."""
+    if problem.problem_type == ProblemType.MCP:
+        failures = complementarity_failures(problem, x, tol)
+        return None if failures is None else [amount for amount, _ in failures if amount > 0.0]
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         return None
     amounts = [max(v.lower - x[v.col], x[v.col] - v.upper) for v in problem.variables]
@@ -345,6 +639,11 @@ def verify_primal_feasibility(
     """Independently verify bounds, equation residuals, finiteness, and integrality for primal vector x."""
     if len(x) != problem.num_vars:
         return False, float("inf"), f"Primal vector length {len(x)} != {problem.num_vars}"
+    if problem.problem_type == ProblemType.MCP:
+        failures = complementarity_failures(problem, x, min(feas_tol, 1e-6))
+        if failures is None:
+            return False, float("inf"), "The equations cannot be evaluated at the point"
+        return not failures, *max(failures, default=(0.0, ""))
 
     max_viol = 0.0
     worst_msg = ""
@@ -419,6 +718,9 @@ def verify_primal_feasibility(
         norm_viol = (viol / row_norm) if row_norm > 0.0 else viol
         norm_tol = max(feas_tol, 1e-9 * max(1.0, row_max_x))
         is_violated = (viol > abs_tol) or (row_norm > 0.0 and row_norm < 1.0 and norm_viol > norm_tol)
+        if viol > STRICT_TOLERANCE and _is_constant(eq, problem.variables):
+            # No solver can repair such a row, so a tolerance relative to its terms would only hide that it is wrong
+            is_violated = holds(eq.sense, residual_interval(eq, x)) is False
 
         if is_violated:
             eff_viol = max(viol, norm_viol if row_norm < 1.0 else viol)

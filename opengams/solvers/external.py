@@ -127,6 +127,8 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
     """Export a linear/MIP OptimizationProblem to standard CPLEX .lp format."""
     if not problem.is_linear:
         raise SolverError("Cannot export nonlinear problem to CPLEX LP format")
+    if problem.objective_col < 0:
+        raise SolverError(f"Cannot export {problem.problem_type.value.upper()} problem to CPLEX LP format")
 
     include_integrality = problem.problem_type != ProblemType.RMIP
     lines: list[str] = []
@@ -196,6 +198,8 @@ def export_mps(problem: OptimizationProblem) -> str:
     """Export a linear/MIP OptimizationProblem to standard MPS format (with OBJSENSE)."""
     if not problem.is_linear:
         raise SolverError("Cannot export nonlinear problem to MPS format")
+    if problem.objective_col < 0:
+        raise SolverError(f"Cannot export {problem.problem_type.value.upper()} problem to MPS format")
 
     include_integrality = problem.problem_type != ProblemType.RMIP
     lines: list[str] = []

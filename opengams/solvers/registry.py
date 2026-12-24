@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import replace
 from typing import Optional
 
 from opengams.errors import SolverError
@@ -12,12 +14,14 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    check_constant_rows,
     validate_problem,
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 from opengams.solvers.simplex import SimplexLPSolver
@@ -28,6 +32,12 @@ NONLINEAR_TYPES = (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemTy
 
 # Commercial local NLP solvers that GAMS models commonly request; IPOPT stands in for them, with a notice
 IPOPT_STANDS_IN_FOR = {"conopt", "conopt3", "conopt4", "knitro", "minos", "snopt"}
+
+# The same for MCP solvers, which the automatic choice for MCP models replaces
+PROPRIETARY_MCP_SOLVERS = {"path", "pathc", "pathnlp", "miles", "nlpec"}
+
+# Above this many rows the pure Python MCP solver is slow
+LARGE_MCP = 500
 
 
 class SolverRegistry:
@@ -40,6 +50,7 @@ class SolverRegistry:
         self.register(SciPySolver())
         self.register(GLPKCliSolver())
         self.register(IPOPTSolver())
+        self.register(SemismoothMCPSolver())
 
     def register(self, backend: SolverBackend) -> None:
         self._solvers[backend.name.lower()] = backend
@@ -132,11 +143,45 @@ class SolverRegistry:
             if ipopt and ipopt.is_available():
                 return ipopt
             raise SolverError("CNS models require the optional IPOPT solver: pip install 'opengams[ipopt]'")
+        elif ptype == ProblemType.MCP:
+            return self._mcp_solvers(problem)[0]
 
         raise SolverError(f"No available solver supports problem type {ptype.value.upper()}")
 
+    def _mcp_solvers(self, problem: OptimizationProblem) -> list[SolverBackend]:
+        """Solvers to try in turn: IPOPT alone for large models, else the built-in one and then IPOPT."""
+        names = ("ipopt",) if problem.num_eqs > LARGE_MCP and self._solvers["ipopt"].is_available() else ("mcp", "ipopt")
+        return [self._solvers[name] for name in names if self._solvers[name].is_available()]
+
+    def _solve_mcp(self, problem: OptimizationProblem) -> SolveResult:
+        deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+        results: list[SolveResult] = []
+        for backend in self._mcp_solvers(problem):
+            left = max(0.0, deadline - time.perf_counter())
+            result = self.solve(replace(problem, options={**problem.options, "reslim": left}), backend.name)
+            interrupted = result.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
+            if result.is_optimal or interrupted:
+                return result
+            results.append(result)
+        results[0].message = "; ".join(f"{result.solver_name}: {result.message}" for result in results)
+        return results[0]
+
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
         validate_problem(problem)
+        broken, undecided, problem = check_constant_rows(problem)
+        if broken:
+            return SolveResult(
+                solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
+        result = self._solve(problem, solver_name)
+        if undecided and (result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION):
+            result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            result.message += (
+                f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
+                "large or cancel, or a function jumps: scale the model")
+        return result
+
+    def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
         if (
             solver_name
             and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()
@@ -152,7 +197,19 @@ class SolverRegistry:
             result = self.solve(problem, "ipopt")
             result.message = f"{notice}; {result.message}"
             return result
+        if (
+            solver_name
+            and problem.problem_type == ProblemType.MCP
+            and solver_name.lower() in PROPRIETARY_MCP_SOLVERS - self._solvers.keys()
+        ):
+            result = self._solve_mcp(problem)
+            notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
+            logger.warning("%s", notice)
+            result.message = f"{notice}; {result.message}"
+            return result
         is_auto = not solver_name or solver_name.lower() == "auto"
+        if is_auto and problem.problem_type == ProblemType.MCP:
+            return self._solve_mcp(problem)
         if not is_auto:
             backend = self.get(solver_name)  # type: ignore[arg-type]
             if not backend.supports(problem.problem_type):

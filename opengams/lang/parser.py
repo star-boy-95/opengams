@@ -780,7 +780,7 @@ class GAMSParser:
             name_tok = self._expect_name()
             desc = self._read_description_until_delim(stop_on_slash=True)
             eqs: list[str] = ["all"]
-            pairs: dict[str, str] = {}
+            pairs: dict[int, tuple[str, ...]] = {}
             has_data = self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/"
             if has_data:
                 raw = self._extract_slash_block()
@@ -837,9 +837,9 @@ class GAMSParser:
                 objective = value
 
         self.consume_optional_semicolon()
-        if problem_type == "cns":
+        if problem_type in ("mcp", "cns"):
             if objective:
-                raise ParseError("Solve ... using CNS takes no objective variable or direction", kw.line, kw.col)
+                raise ParseError(f"Solve ... using {problem_type.upper()} takes no objective variable or direction", kw.line, kw.col)
         elif not objective:
             raise ParseError("Solve statement missing objective variable (minimizing/maximizing <var>)", kw.line, kw.col)
 
@@ -1898,15 +1898,17 @@ def _parse_var_data(
     return entries
 
 
-def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, str]]:
+def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[int, tuple[str, ...]]]:
     """Parse contents inside `/ ... /` for a Model declaration.
 
     Supports equation lists (`eq1, eq2`), `all`, additions (`+ eq1`), exclusions (`all - c2`,
-    `all -c2 -c3`) and the MCP pairs `eq.var`, returned as {equation: variable}. The names keep
-    their order, since a name may be removed and added again; "-" marks those to remove.
+    `all -c2 -c3`) and the MCP matches `eq.var`, `eq:(var1|var2)` and `(eq1|eq2):var`, returned as
+    {position in the list: variables}. The names keep their order, since a name may be removed and
+    added again. "-" marks those to remove, or with a match the equation to flip: `-eq.var`, which may
+    also follow "+" or stand in parentheses.
     """
     eqs: list[str] = []
-    pairs: dict[str, str] = {}
+    pairs: dict[int, tuple[str, ...]] = {}
     n = len(raw)
     pos = 0
     while pos < n:
@@ -1914,6 +1916,12 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, st
             pos += 1
         if pos >= n:
             break
+
+        if flipped := _FLIPPED.match(raw, pos):
+            pairs[len(eqs)] = _alternatives(flipped[3] or flipped[4], line)
+            eqs.append(f"-{flipped[2].lower()}")
+            pos = flipped.end()
+            continue
 
         sign = "+"
         if raw[pos] in ("+", "-"):
@@ -1924,6 +1932,12 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, st
             if pos >= n:
                 raise ParseError(f"Expected equation name after {sign!r} in Model declaration", line)
 
+        if group := _EQUATION_LIST.match(raw, pos):
+            for name in _alternatives(group[1], line):
+                pairs[len(eqs)] = (group[2].lower(),)
+                eqs.append(name if sign == "+" else f"-{name}")
+            pos = group.end()
+            continue
         if not (raw[pos].isalpha() or raw[pos] == "_"):
             raise ParseError(f"Unexpected token {raw[pos]!r} in Model equation list", line)
 
@@ -1932,7 +1946,9 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, st
             pos += 1
         ident = raw[start:pos].lower()
         if pair := _PAIR.match(raw, pos):
-            pairs[ident] = pair[1].lower()
+            if ident == "all":
+                raise ParseError("Cannot match 'all' with a variable in Model declaration", line)
+            pairs[len(eqs)] = _alternatives(pair[1] or pair[2], line)
             pos = pair.end()
 
         if sign == "-":
@@ -1944,7 +1960,7 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, st
 
     if not eqs:
         eqs = ["all"]
-    elif all(ident.startswith("-") for ident in eqs):
+    elif all(ident.startswith("-") and n not in pairs for n, ident in enumerate(eqs)):
         raise ParseError(
             "Model declaration excludes equations without specifying base equations (e.g. 'all - eq')",
             line,
@@ -1952,7 +1968,18 @@ def _parse_model_equations(raw: str, line: int) -> tuple[list[str], dict[str, st
     return eqs, pairs
 
 
-_PAIR = re.compile(r"\.\s*([A-Za-z_]\w*)")
+def _alternatives(text: str, line: int) -> tuple[str, ...]:
+    names = tuple(name.strip().lower() for name in text.split("|"))
+    for name in names:
+        if not re.fullmatch(r"[a-z_]\w*", name):
+            raise ParseError(f"Expected names separated by '|' in the match of a Model declaration, got {text!r}", line)
+    return names
+
+
+_FLIPPED = re.compile(  # -eq.var, + -eq.var or (-eq.var)
+    r"(?:\+\s*)?(\()?\s*-\s*([A-Za-z_]\w*)\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))(?(1)\s*\))")
+_PAIR = re.compile(r"\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))")
+_EQUATION_LIST = re.compile(r"\(([^()]*)\)\s*:\s*([A-Za-z_]\w*)")
 _TABLE_TOKEN_RE = re.compile(r"(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
 
 

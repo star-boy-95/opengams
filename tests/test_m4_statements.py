@@ -249,7 +249,7 @@ class StatementTests(unittest.TestCase):
 
     def test_model_pairs(self):
         item = last("model m / e1.x, e2, f /;").items[0]
-        self.assertEqual((item.equations, item.pairs), (["e1", "e2", "f"], {"e1": "x"}))
+        self.assertEqual((item.equations, item.pairs), (["e1", "e2", "f"], {0: ("x",)}))
 
     def test_execute(self):
         stmt = last("execute_unload 'f' a, b=c1, c2;")

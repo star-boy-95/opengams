@@ -252,7 +252,8 @@ class ModelDeclItem(Node):
     name: str = ""
     description: str = ""
     equations: list[str] = field(default_factory=list)  # in order: 'all', an equation or a model, "-name" to remove
-    pairs: dict[str, str] = field(default_factory=dict)  # MCP pairing eq.var: {equation: variable}
+    # MCP matches eq.var and eq:(var|var): {position in equations: variables}
+    pairs: dict[int, tuple[str, ...]] = field(default_factory=dict)
     has_data: bool = True  # whether the equations come from a list
 
 
@@ -264,9 +265,9 @@ class ModelDecl(Statement):
 @dataclass
 class SolveStmt(Statement):
     model_name: str = ""
-    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp, cns
+    problem_type: str = "lp"  # lp, mip, rmip, nlp, qcp, dnlp, mcp, cns
     sense: str = "minimizing"  # minimizing, maximizing
-    objective: str = ""  # empty for cns
+    objective: str = ""  # empty for mcp and cns
 
 
 @dataclass
