@@ -314,19 +314,11 @@ class SimplexLPSolver(SolverBackend):
             primal = list(var_shift)
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs
-                term_max = abs(obj_eq.rhs)
-                for c, a in obj_eq.linear_coeffs.items():
-                    if c != obj_col:
-                        term = a * primal[c]
-                        rem -= term
-                        term_max = max(term_max, abs(term))
-                val_obj = rem / obj_eq_coef
-                primal[obj_col] = (
-                    0.0
-                    if (val_obj == 0.0 or (term_max > 0.0 and abs(rem) < 1e-14 * term_max))
-                    else val_obj
+                rem = obj_eq.rhs - sum(
+                    a * primal[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
                 )
+                val_obj = rem / obj_eq_coef
+                primal[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
             eq_levels = _compute_equation_levels(problem, primal)
             duals = [0.0] * m_orig
@@ -540,19 +532,11 @@ class SimplexLPSolver(SolverBackend):
 
             if obj_eq_idx is not None:
                 obj_eq = problem.equations[obj_eq_idx]
-                rem = obj_eq.rhs
-                term_max = abs(obj_eq.rhs)
-                for c, a in obj_eq.linear_coeffs.items():
-                    if c != obj_col:
-                        term = a * prim[c]
-                        rem -= term
-                        term_max = max(term_max, abs(term))
-                val_obj = rem / obj_eq_coef
-                prim[obj_col] = (
-                    0.0
-                    if (val_obj == 0.0 or (term_max > 0.0 and abs(rem) < 1e-14 * term_max))
-                    else val_obj
+                rem = obj_eq.rhs - sum(
+                    a * prim[c] for c, a in obj_eq.linear_coeffs.items() if c != obj_col
                 )
+                val_obj = rem / obj_eq_coef
+                prim[obj_col] = 0.0 if val_obj == 0.0 else val_obj
 
             # Exact duals directly from shadow objective row U2[m_p2]:
             # At optimality: c_p2 - pi_p2^T A = T2[m_p2] >= 0 with pi_p2 = -U2[m_p2],
@@ -743,7 +727,8 @@ def _check_dual_feasibility(
             if not math.isfinite(lo) and rc_min > tight_tol:
                 return False, f"Improving reduced cost on unbounded-below {v.full_name}: {rc_min:.3e}"
         elif not at_lo and not at_up:
-            if abs(rc_min) > tol:
+            interior_tol = max(1e-11, 1e-8 * col_dual_scale)
+            if abs(rc_min) > interior_tol:
                 return False, f"Nonzero reduced cost on interior {v.full_name}: {rc_min:.3e}"
     return True, ""
 

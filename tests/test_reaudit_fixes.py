@@ -1056,6 +1056,50 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         self.assertEqual(ctx_tr.params["a"].get(()), 3.0)
         self.assertEqual(ctx_tr.params["b"].get(()), -3.0)
 
+        # Follow-up regressions from v0.1.2 candidate audit:
+        # Astra #1: exact objective cancellation `1e15*x - 999999999999999` must return 1, NOT 0
+        c_canc_lp = run_gams(
+            "Positive Variable x; x.up = 1; Variable z; Equation f; "
+            "f.. z =e= 1e15*x - 999999999999999; Model m /all/; Solve m using LP maximizing z;",
+            solver="simplex",
+        )
+        self.assertEqual(c_canc_lp.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_canc_lp.solves[0].result.objective_value, 1.0, places=6)
+
+        c_canc_mip = run_gams(
+            "Option optca=0, optcr=0; Binary Variable x; Variable z; Equation f; "
+            "f.. z =e= 1e15*x - 999999999999999; Model m /all/; Solve m using MIP maximizing z;",
+            solver="bnb",
+        )
+        self.assertEqual(c_canc_mip.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_canc_mip.solves[0].result.objective_value, 1.0, places=6)
+
+        # Astra #3: max 1e14 + log(x), x.up=1e12 and max 1e16*(power(x, 1e-16) - 1), x.up=1e12
+        for huge_off_src, target_obj in (
+            ("Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e14 + log(x); Model m /all/; Solve m using NLP maximizing z;", 1e14 + math.log(1e12)),
+            ("Positive Variable x; x.up = 1e12; Variable z; Equation f; f.. z =e= 1e16*(power(x, 1e-16) - 1); Model m /all/; Solve m using NLP maximizing z;", math.log(1e12)),
+        ):
+            c_ho = run_gams(huge_off_src)
+            r_ho = c_ho.solves[0].result
+            if r_ho.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                self.assertAlmostEqual(r_ho.objective_value, target_obj, delta=1e-1)
+            else:
+                self.assertEqual(r_ho.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        # Astra #4 + Opus Note 3: OGDX rejects invalid variable type, scalar indexed record, and NaN
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx_fx2 = run_gams("Variable x; x.fx = 7;")
+            for bad_payload in (
+                {"variables": {"x": {"domain": [], "type": "bogus", "records": [{"key": [], "level": 1}]}}},
+                {"variables": {"x": {"domain": [], "type": "free", "records": [{"key": ["i1"], "level": 1}]}}},
+                {"parameters": {"p": {"domain": [], "is_scalar": True, "values": [{"key": [], "value": "NaN"}]}}},
+            ):
+                p_b = Path(tmp) / "bad_v012.ogdx.json"
+                p_b.write_text(json.dumps(bad_payload), encoding="utf-8")
+                with self.assertRaises(OpenGAMSError):
+                    load_ogdx(ctx_fx2, p_b)
+            self.assertEqual(ctx_fx2.vars["x"].effective_bounds(()), (7.0, 7.0))
+
 
 if __name__ == "__main__":
     unittest.main()

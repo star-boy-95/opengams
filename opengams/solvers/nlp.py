@@ -889,14 +889,33 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                             xp_small[j] = x[j] + 0.05 * max_step * d_sign
                             sv1, sv2 = compute_violations(xp_small)
                             if sv1 <= max(1e-6, base_vraw + 1e-9) and sv2 <= max(1e-6, base_vscl + 1e-9):
-                                po_small, _ = eval_objective_raw(xp_small)
-                                if math.isfinite(po_small) and po_small < cur_min_obj - local_tol:
+                                po_small, g_small_vec = eval_objective_raw(xp_small)
+                                val_small_ok = math.isfinite(po_small) and po_small < cur_min_obj - local_tol
+                                # Offset-invariant gradient check for huge-offset flat tails (e.g. 1e14 + log(x),
+                                # 1e16*(power(x, 1e-16) - 1)) where float64 ULP masks small log/power gains.
+                                grad_small_ok = (
+                                    is_unconstrained
+                                    and math.isfinite(g_small_vec[j])
+                                    and (g_small_vec[j] * d_sign) < 0.0
+                                )
+                                if val_small_ok or grad_small_ok:
                                     xp_big = list(x)
                                     xp_big[j] = x[j] + 0.5 * max_step * d_sign
                                     bv1, bv2 = compute_violations(xp_big)
                                     if bv1 <= max(1e-6, base_vraw + 1e-9) and bv2 <= max(1e-6, base_vscl + 1e-9):
-                                        po_big, _ = eval_objective_raw(xp_big)
-                                        if math.isfinite(po_big) and po_big < min(cur_min_obj - imp_tol, po_small):
+                                        po_big, g_big_vec = eval_objective_raw(xp_big)
+                                        val_big_ok = (
+                                            val_small_ok
+                                            and math.isfinite(po_big)
+                                            and po_big < min(cur_min_obj - imp_tol, po_small)
+                                        )
+                                        grad_big_ok = (
+                                            grad_small_ok
+                                            and math.isfinite(g_big_vec[j])
+                                            and (g_big_vec[j] * d_sign) < 0.0
+                                            and abs(0.5 * (grad_l + g_big_vec[j]) * (0.5 * max_step)) > 1e-5
+                                        )
+                                        if val_big_ok or grad_big_ok:
                                             has_feasible_large_descent = True
                         except (EvaluationError, OverflowError, ValueError):
                             pass

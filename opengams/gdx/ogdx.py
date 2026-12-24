@@ -33,12 +33,13 @@ def _parse_num(val: Any) -> Optional[float]:
             return float("inf")
         if up == "-INF":
             return float("-inf")
-        if up == "NA":
-            return float("nan")
     try:
-        return float(val)
+        out = float(val)
     except (TypeError, ValueError) as exc:
         raise OpenGAMSError(f"Invalid non-numeric OGDX value: {val!r}") from exc
+    if math.isnan(out):
+        raise OpenGAMSError(f"Invalid NaN OGDX value: {val!r}")
+    return out
 
 
 def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:
@@ -252,6 +253,43 @@ def load_ogdx(
     staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
     # Build a temporary set lookup including staged sets for domain validation
     staged_set_elems = {low: set(elems) for low, _, _, elems in staged_sets}
+    def _validate_staged_key(
+        kind: str,
+        sym_name: str,
+        eff_domain: list[str],
+        key: tuple[str, ...],
+        check_domain_membership: bool,
+    ) -> None:
+        if not eff_domain:
+            if key != ():
+                raise OpenGAMSError(
+                    f"Scalar {kind} {sym_name!r} cannot load indexed key {key!r}"
+                )
+            return
+        if len(key) != len(eff_domain):
+            raise OpenGAMSError(
+                f"{kind.capitalize()} {sym_name!r} expects {len(eff_domain)} index(es) "
+                f"for domain {eff_domain}, got {key!r}"
+            )
+        if not check_domain_membership:
+            return
+        for pos, dom_name in enumerate(eff_domain):
+            if dom_name == "*":
+                continue
+            if dom_name in staged_set_elems:
+                if (key[pos],) not in staged_set_elems[dom_name]:
+                    raise OpenGAMSError(
+                        f"Domain violation loading {kind} {sym_name!r}: "
+                        f"element {key[pos]!r} is not in set {dom_name!r}"
+                    )
+            else:
+                dset = ctx.resolve_set(dom_name)
+                if dset is not None and (key[pos],) not in dset.element_set:
+                    raise OpenGAMSError(
+                        f"Domain violation loading {kind} {sym_name!r}: "
+                        f"element {key[pos]!r} is not in set {dom_name!r}"
+                    )
+
     for low, pdata_raw in params_map.items():
         if want is not None and low not in want:
             continue
@@ -266,27 +304,13 @@ def load_ogdx(
         for idx_r, rec_raw in enumerate(vals_raw):
             rec = _require_dict(rec_raw, f"parameter {low!r}.values[{idx_r}]")
             key = _parse_key(rec.get("key", []), f"parameter {low!r}.values[{idx_r}].key")
-            if existing_sym is not None and eff_domain:
-                if len(key) != len(eff_domain):
-                    raise OpenGAMSError(
-                        f"Parameter {low!r} expects {len(eff_domain)} index(es) for domain {eff_domain}, got {key!r}"
-                    )
-                for pos, dom_name in enumerate(eff_domain):
-                    if dom_name == "*":
-                        continue
-                    if dom_name in staged_set_elems:
-                        if (key[pos],) not in staged_set_elems[dom_name]:
-                            raise OpenGAMSError(
-                                f"Domain violation loading parameter {low!r}: "
-                                f"element {key[pos]!r} is not in set {dom_name!r}"
-                            )
-                    else:
-                        dset = ctx.resolve_set(dom_name)
-                        if dset is not None and (key[pos],) not in dset.element_set:
-                            raise OpenGAMSError(
-                                f"Domain violation loading parameter {low!r}: "
-                                f"element {key[pos]!r} is not in set {dom_name!r}"
-                            )
+            _validate_staged_key(
+                "parameter",
+                low,
+                eff_domain,
+                key,
+                check_domain_membership=(existing_sym is not None),
+            )
             raw_val = rec.get("value")
             is_eps = bool(rec.get("eps")) or (
                 isinstance(raw_val, str) and raw_val.strip().upper() == "EPS"
@@ -313,11 +337,19 @@ def load_ogdx(
         vdata = _require_dict(vdata_raw, f"variable {low!r}")
         dom = _parse_domain(vdata.get("domain", []), f"variable {low!r}.domain")
         desc = str(vdata.get("description", ""))
-        vtype_str = str(vdata.get("type", "free")).lower()
+        raw_vtype = vdata.get("type", "free")
+        if not isinstance(raw_vtype, str):
+            raise OpenGAMSError(
+                f"Malformed OGDX file {target}: variable {low!r}.type must be a string"
+            )
         try:
-            vtype = VarType(vtype_str)
-        except ValueError:
-            vtype = VarType.FREE
+            vtype = VarType(raw_vtype.strip().lower())
+        except ValueError as exc:
+            raise OpenGAMSError(
+                f"Malformed OGDX file {target}: invalid variable type {raw_vtype!r} for {low!r}"
+            ) from exc
+        existing_var = ctx.vars.get(low)
+        eff_domain = existing_var.domain if existing_var is not None else dom
         recs_raw = _require_list(vdata.get("records", []), f"variable {low!r}.records")
         parsed_vrecs: list[
             tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]
@@ -325,6 +357,13 @@ def load_ogdx(
         for idx_r, rec_raw in enumerate(recs_raw):
             rec = _require_dict(rec_raw, f"variable {low!r}.records[{idx_r}]")
             key = _parse_key(rec.get("key", []), f"variable {low!r}.records[{idx_r}].key")
+            _validate_staged_key(
+                "variable",
+                low,
+                eff_domain,
+                key,
+                check_domain_membership=(existing_var is not None),
+            )
             lvl = _parse_num(rec.get("level"))
             mrg = _parse_num(rec.get("marginal"))
             lo = _parse_num(rec.get("lower"))
@@ -341,11 +380,20 @@ def load_ogdx(
         edata = _require_dict(edata_raw, f"equation {low!r}")
         dom = _parse_domain(edata.get("domain", []), f"equation {low!r}.domain")
         desc = str(edata.get("description", ""))
+        existing_eq = ctx.eqs.get(low)
+        eff_domain = existing_eq.domain if existing_eq is not None else dom
         recs_raw = _require_list(edata.get("records", []), f"equation {low!r}.records")
         parsed_erecs: list[tuple[tuple[str, ...], Optional[float], Optional[float]]] = []
         for idx_r, rec_raw in enumerate(recs_raw):
             rec = _require_dict(rec_raw, f"equation {low!r}.records[{idx_r}]")
             key = _parse_key(rec.get("key", []), f"equation {low!r}.records[{idx_r}].key")
+            _validate_staged_key(
+                "equation",
+                low,
+                eff_domain,
+                key,
+                check_domain_membership=(existing_eq is not None),
+            )
             lvl = _parse_num(rec.get("level"))
             mrg = _parse_num(rec.get("marginal"))
             parsed_erecs.append((key, lvl, mrg))

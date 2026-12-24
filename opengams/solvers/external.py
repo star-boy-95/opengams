@@ -952,13 +952,29 @@ class SciPySolver(SolverBackend):
         else:
             row_scales, col_scales = [1.0] * m, [1.0] * n
 
-        # Guard against SciPy/HiGHS default small_matrix_value=1e-9 dropping tiny scaled entries
-        for eq in problem.equations:
-            if eq.sense == EqSense.FREE:
-                continue
-            scale = row_scales[eq.row]
-            for col, coef in eq.linear_coeffs.items():
-                if coef != 0.0 and abs(float(coef) / (scale * col_scales[col])) <= 1e-9:
+        # Guard against SciPy/HiGHS default small_matrix_value=1e-9 dropping tiny scaled entries:
+        # if Ruiz scaling creates a <= 1e-9 coefficient, retry with row-only scaling, then unscaled,
+        # and return ERROR_UNKNOWN only if all three still have a <= 1e-9 nonzero entry.
+        def _has_tiny_scipy_coeff(rscales: list[float], cscales: list[float]) -> bool:
+            for eq in problem.equations:
+                if eq.sense == EqSense.FREE:
+                    continue
+                sc = rscales[eq.row]
+                for col, coef in eq.linear_coeffs.items():
+                    if coef != 0.0 and abs(float(coef) / (sc * cscales[col])) <= 1e-9:
+                        return True
+            return False
+
+        if _has_tiny_scipy_coeff(row_scales, col_scales):
+            ones_c = [1.0] * n
+            row_only = _compute_row_scales(problem)
+            if not _has_tiny_scipy_coeff(row_only, ones_c):
+                row_scales, col_scales = row_only, ones_c
+            else:
+                ones_r = [1.0] * m
+                if not _has_tiny_scipy_coeff(ones_r, ones_c):
+                    row_scales, col_scales = ones_r, ones_c
+                else:
                     return SolveResult(
                         solver_name=self.name,
                         solve_status=SolveStatus.TERMINATED_BY_SOLVER,
