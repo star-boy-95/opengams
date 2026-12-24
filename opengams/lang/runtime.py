@@ -13,12 +13,14 @@ from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
 from opengams.ir import (
+    DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
     EqSense,
     EquationIR,
@@ -48,6 +50,7 @@ from opengams.lang.evaluator import (
 from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command, start_command
+from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PutFiles
@@ -55,83 +58,72 @@ from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, r
 
 logger = logging.getLogger(__name__)
 
-MODEL_OPTION_ATTRS = {
-    "optcr",
-    "optca",
-    "reslim",
-    "iterlim",
-    "nodlim",
-    "holdfixed",
-    "solprint",
-    "limrow",
-    "limcol",
-    "scaleopt",
-    "prioropt",
-    "tolproj",
-    "tolinfeas",
-    "tolopt",
-    # Domain errors are always recovered by step reduction, so this limit is accepted but never binding.
-    "domlim",
-    # These only affect reports and memory of GAMS
-    "tolinfrep", "sysout", "workspace", "workfactor", "dictfile",
-    # Every solve runs to completion in this process, and results stay in memory
-    "solvelink",
-    "optfile",
-    "savepoint",
+_ANY = math.inf
+_COUNT, _INTEGER, _SWITCH = (True, 0, _ANY), (True, -_ANY, _ANY), (True, 0, 1)
+_AMOUNT, _REAL = (False, 0, _ANY), (False, -_ANY, _ANY)
+_CELLS = {f"{kind}{n}": limits for kind, limits in (("integer", _INTEGER), ("real", _REAL)) for n in range(1, 6)}
+
+# Numbers that options and model attributes of the same name take: whether whole, the least and the largest
+_SHARED: dict[str, tuple[bool, float, float]] = {
+    "bratio": _AMOUNT, "domlim": _COUNT, "fddelta": _AMOUNT, "fdopt": _COUNT, "holdfixed": _SWITCH, "iterlim": _COUNT,
+    "limcol": _COUNT, "limrow": _COUNT, "mcprholdfx": _SWITCH, "nodlim": _COUNT, "optca": _AMOUNT, "optcr": _AMOUNT,
+    "reform": _INTEGER, "requestmarginals": (True, -1, 2), "reslim": _AMOUNT, "savepoint": (True, 0, 4),
+    "solprint": (True, 0, 2), "solvelink": (True, 0, 7), "sysout": _SWITCH, "threads": _INTEGER, "workfactor": _AMOUNT,
+    "workspace": _AMOUNT, **_CELLS,
+}
+OPTION_NUMBERS = {
+    **_SHARED, "asyncsollst": _SWITCH, "checkerrorlevel": _SWITCH, "decimals": (True, 0, 8), "dispwidth": _COUNT,
+    "dualcheck": _SWITCH, "execseed": _COUNT, "forlim": _COUNT, "holdfixedasync": _SWITCH, "maxgenericfiles": _COUNT,
+    "profile": _COUNT, "profiletol": _AMOUNT, "seed": _COUNT, "solslack": _SWITCH, "sparserun": _SWITCH,
+    "strictsingleton": _SWITCH, "threadsasync": _INTEGER, "work": _COUNT,
+    **dict.fromkeys(("sys11", "sys15", "sys16", "sys17", "sys19"), _INTEGER),  # how GAMS stores and sorts records
+}
+MODEL_NUMBERS = {
+    **_SHARED, "cheat": _AMOUNT, "cutoff": _REAL, "defpoint": (True, 0, 2), "dictfile": _COUNT, "optfile": _COUNT,
+    "prioropt": _REAL, "scaleopt": _REAL, "tolinfeas": _AMOUNT, "tolinfrep": _AMOUNT, "tolopt": _AMOUNT, "tolproj": _AMOUNT,
+    "tryint": _REAL, "trylinear": _REAL,
+}
+# What a model attribute is if neither it nor the option has been set
+OPTION_DEFAULTS = {
+    "bratio": 0.25, "limcol": 3, "limrow": 3, "requestmarginals": -1, "solprint": 1, "solvelink": 2, "tolinfrep": 1e-13,
+    "workfactor": 1, "solveopt": 1,
+}
+OPTION_WORDS = {"solprint": {"off": 0, "on": 1, "silent": 2}, "sysout": {"off": 0, "on": 1}}
+
+# Set before a solve and meant for the solver, but without effect on those of OpenGAMS
+UNUSED_ATTRS = {
+    "cheat": "every solution counts, however small the improvement", "cutoff": "no part of the search is left out",
+    "defpoint": "solvers start from the current levels", "prioropt": "solvers choose the branching order themselves",
+    "tolinfeas": "rows without variables may be off by 1e-6", "tolproj": "levels are stored as the solver returns them",
+    "tryint": "solvers start from the current levels",
 }
 
 # Results of the last solve, which a program may overwrite (as MANAGE-WB does to steer its retries)
 MODEL_RESULT_ATTRS = {
-    "solvestat", "modelstat", "objval", "objest", "resusd", "resgen", "iterusd", "numvar", "numequ", "numnz",
-    "numinfes", "suminfes", "maxinfes", "nodusd", "numredef",
+    "solvestat", "modelstat", "objval", "objest", "absgap", "relgap", "resusd", "resgen", "iterusd", "numvar", "numdvar",
+    "numequ", "numnz", "numinfes", "suminfes", "maxinfes", "meaninfes", "numnopt", "nodusd", "numredef", "marginals", "line",
+    "procused", "linkused", "etsolve", "etsolver", "number", "handle",
 }
+# The values of m.procUsed
+MODEL_TYPE_NUMBERS = dict(zip(
+    "lp mip rmip nlp mcp mpec rmpec cns dnlp rminlp minlp qcp miqcp rmiqcp emp".split(), range(1, 16)))
 
-SUPPORTED_OPTIONS = {
-    "decimals",
-    "optcr",
-    "optca",
-    "iterlim",
-    "reslim",
-    "nodlim",
-    "lp",
-    "mip",
-    "rmip",
-    "nlp",
-    "qcp",
-    "dnlp",
-    "cns",
-    "mcp",
-    "minlp",
-    "miqcp",
-    "rminlp",
-    "rmiqcp",
-    "limrow",
-    "limcol",
-    "solprint",
-    "sysout",
-    "threads",
-    "clear",
-    "kill",
-    "seed",
-    "strictsingleton",
-    "solvelink",
-    "savepoint",
-    "forlim",
-    "domlim",
-    "mcprholdfx",
-    "profile",
-    "profiletol",
-    "solver",
-    "solveopt",
-    "intvarup",
-}
-# These only change reports, memory or numerical derivatives of GAMS, so nothing follows from them here
-IGNORED_OPTIONS = {
-    "asyncsollst", "bratio", "dispwidth", "dmpopt", "dmpsym", "dmpusersym", "dualcheck", "eject", "fddelta", "fdopt",
-    "maxgenericfiles", "measure", "memorystat", "reform", "solslack", "subsystems", "work", "workspace",
-}
+# These print something in GAMS, and take no value
+FLAG_OPTIONS = {"dmpopt", "dmpsym", "dmpusersym", "eject", "measure", "memorystat", "subsystems"}
 # Only these values mean what OpenGAMS does
 FIXED_OPTIONS = {"solveopt": ("merge", 1), "intvarup": (0,)}
+
+
+def check_number(name: str, value: Any, limits: tuple[bool, float, float], what: str, line: int) -> Union[int, float]:
+    """``value`` as an int or float, if the option or attribute can have it."""
+    whole, least, most = limits
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or whole and value != int(value):
+        raise EvaluationError(f"{what} requires a finite {'integer' if whole else 'numeric'} value, got {value!r}", line)
+    if not least <= value <= most:
+        allowed = "non-negative" if most == _ANY else f"between {least} and {most}"
+        raise EvaluationError(f"{what} must be {allowed}, got {value!r}", line)
+    return int(value) if whole else float(value)
+
 
 FIELD_OPTIONS = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 
@@ -282,7 +274,6 @@ class ExecutionContext:
         "optca": 1e-9,
         "iterlim": 100000,
         "reslim": 60.0,
-        "nodlim": 10000,
     })
     display_formats: dict[str, Any] = field(default_factory=dict)
     displays: list[DisplayRecord] = field(default_factory=list)
@@ -374,6 +365,7 @@ class GAMSRuntime:
         self.ctx = ExecutionContext(base_dir=base_dir)
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
+        self.grid = SolveGrid(self._load_solution, self._count_error)
         self.ev = Evaluator(self)
         self._all = SetSymbol("*", [])
         self._ranks: dict[str, int] = {}
@@ -412,6 +404,11 @@ class GAMSRuntime:
             with suppress(OpenGAMSError):  # what was put so far may explain the error
                 self.put.close_all()
             raise
+        finally:
+            left = self.grid.close()
+        if left:
+            self._print(f"{len(left)} asynchronous solve(s) ended without handleCollect: "
+                        + ", ".join(left[:5]) + (", ..." if len(left) > 5 else ""))
         with self._errors(0):
             self.put.close_all()
             self._check_execerror()
@@ -424,6 +421,11 @@ class GAMSRuntime:
         """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
         if self.system.execerror > 0:
             raise EvaluationError(f"{self.system.execerror} execution error(s) (see the log)", line)
+
+    def _count_error(self, message: str) -> None:
+        """An execution error in the sense of GAMS: the program goes on, but has to reset execError."""
+        self._print(f"*** {message}")
+        self.system.execerror += 1
 
     def _exec_top(self, stmt: ast.Statement, program: ast.Program) -> None:
         try:
@@ -568,8 +570,12 @@ class GAMSRuntime:
             return self._expr_uses_model_attr(expr.body) or self._expr_uses_model_attr(expr.domain.cond)
         return False
 
+    @property
+    def _loop_limit(self) -> int:
+        return self.ctx.options.get("forlim", 100_000)
+
     def _exec_while(self, stmt: ast.WhileStmt, env: IndexEnv) -> None:
-        max_iters = 100_000
+        max_iters = self._loop_limit
         iters = 0
         while self._eval_cond(stmt.cond, env):
             iters += 1
@@ -593,10 +599,10 @@ class GAMSRuntime:
         return True
 
     def _exec_repeat(self, stmt: ast.RepeatStmt, env: IndexEnv) -> None:
-        for _ in range(100_000):
+        for _ in range(self._loop_limit):
             if not self._run_body(stmt.body, env) or self._eval_cond(stmt.cond, env):
                 return
-        raise EvaluationError("repeat loop exceeded maximum iteration limit (100000)", stmt.line)
+        raise EvaluationError(f"repeat loop exceeded maximum iteration limit ({self._loop_limit})", stmt.line)
 
     def _exec_for(self, stmt: ast.ForStmt, env: IndexEnv) -> None:
         vname = stmt.var_name
@@ -628,7 +634,7 @@ class GAMSRuntime:
             raise EvaluationError(f"for(...) 'by' step must be positive, got {step_val}", stmt.line)
 
         cur = start_val
-        max_iters = 100_000
+        max_iters = self._loop_limit
         iters = 0
         tol = 1e-12
         while (cur >= end_val - tol) if stmt.downto else (cur <= end_val + tol):
@@ -658,15 +664,14 @@ class GAMSRuntime:
                     continue
                 raise EvaluationError(f"Unknown or unsupported option {key!r}", stmt.line)
 
-            if key in IGNORED_OPTIONS and kind != "format":
+            if key in FLAG_OPTIONS:
                 continue
-            if key not in SUPPORTED_OPTIONS:
-                raise EvaluationError(f"Unknown or unsupported option {key!r}", stmt.line)
-
-            if key in FIXED_OPTIONS and val not in FIXED_OPTIONS[key]:
-                raise EvaluationError(f"Option {key} = {val} is not supported, only {FIXED_OPTIONS[key][0]}", stmt.line)
-
-            if key in ("clear", "kill"):
+            if key in FIXED_OPTIONS:
+                if val not in FIXED_OPTIONS[key]:
+                    raise EvaluationError(
+                        f"Option {key} = {val} is not supported, only {FIXED_OPTIONS[key][0]}", stmt.line)
+                val = FIXED_OPTIONS[key][-1]
+            elif key in ("clear", "kill"):
                 if kind != "assign" or not isinstance(val, str):
                     raise EvaluationError(
                         f"Option {key!r} requires a symbol target (e.g. option {key} = sym)",
@@ -674,26 +679,22 @@ class GAMSRuntime:
                     )
                 self._clear_symbol(val.lower(), key, stmt.line)
                 continue
-
-            if key in ("decimals", "iterlim", "nodlim", "limrow", "limcol", "threads", "seed", "strictsingleton",
-                       "solvelink", "savepoint", "forlim", "domlim", "mcprholdfx", "profile"):
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-                    raise EvaluationError(f"Option {key!r} requires a finite integer value, got {val!r}", stmt.line)
-                ival = int(val)
-                if ival < 0 and key != "threads":  # -n: all but n cores
-                    raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
-                val = ival
-            elif key in ("optcr", "optca", "reslim", "profiletol"):
-                if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
-                    raise EvaluationError(f"Option {key!r} requires a finite numeric value, got {val!r}", stmt.line)
-                fval = float(val)
-                if fval < 0.0:
-                    raise EvaluationError(f"Option {key!r} must be non-negative, got {val!r}", stmt.line)
-                val = fval
+            elif key in MODEL_TYPE_NUMBERS or key == "solver":
+                if not isinstance(val, str):
+                    raise EvaluationError(f"Option {key!r} requires the name of a solver, got {val!r}", stmt.line)
+                if val.lower() == "default":
+                    self.ctx.options.pop(key, None)
+                    continue
+            elif key in OPTION_NUMBERS:
+                words = OPTION_WORDS.get(key, {})
+                val = words.get(val.lower(), val) if isinstance(val, str) else val
+                val = check_number(key, val, OPTION_NUMBERS[key], f"Option {key!r}", stmt.line)
+            else:
+                raise EvaluationError(f"Unknown or unsupported option {key!r}", stmt.line)
 
             if key == "profile" and val:
                 self.notice("option profile: execution profiles are not written")
-            if key == "seed":
+            if key in ("seed", "execseed"):
                 self.system.seed(val)
             self.ctx.options[key] = val
 
@@ -1328,7 +1329,27 @@ class GAMSRuntime:
             return [en for en in self.ctx.eqs if en not in model.excluded_equations]
         return model.equations
 
+    def _load_handle(self, stmt: ast.GdxStmt) -> None:
+        """``execute_loadhandle m;`` loads the solution of the solve that m.handle names."""
+        names = [item.target.lower() for item in stmt.items]
+        if stmt.filename or len(names) != 1 or names[0] not in self.ctx.models or stmt.items[0].source.lower() != names[0]:
+            raise EvaluationError("execute_loadhandle needs the name of one model", stmt.line)
+        if self.check_only:
+            return
+        handle = self.ctx.models[names[0]].results.get("handle", 0.0)
+        job, status = self.grid.jobs.get(handle), self.grid.status(handle)
+        if job is None or job.model != names[0] or status == 1.0:
+            why = "is unknown" if job is None else f"belongs to model {job.model}" if job.model != names[0] else (
+                "is not ready yet: wait with readyCollect")
+            raise EvaluationError(f"execute_loadhandle: {names[0]}.handle = {handle:g} {why}", stmt.line)
+        if not self.grid.collect(handle):
+            assert job.future is not None
+            raise EvaluationError(f"execute_loadhandle: the solve failed: {job.future.exception()}", stmt.line)
+
     def _exec_gdx(self, stmt: ast.GdxStmt) -> None:
+        if stmt.action == "loadhandle":
+            self._load_handle(stmt)
+            return
         if not self.allow_file_io:
             raise EvaluationError(
                 f"execute_{stmt.action} is disabled in restricted/Studio mode",
@@ -1353,8 +1374,7 @@ class GAMSRuntime:
         path = self._find_file(default_extension(filename))
         if path is None and not stmt.filename:
             # GAMS counts the error and goes on: after a batch of runs, a model asks execError which ones failed
-            self._print(f"*** execute_{stmt.action}: file not found: {filename}")
-            self.system.execerror += 1
+            self._count_error(f"execute_{stmt.action}: file not found: {filename}")
             return
         if path is None:
             raise OpenGAMSError(f"File not found: {filename}")
@@ -1611,7 +1631,7 @@ class GAMSRuntime:
             )
         if output:
             self._print(output)
-        if self.system.errorlevel and stmt.check:
+        if self.system.errorlevel and (stmt.check or self.ctx.options.get("checkerrorlevel")):
             raise EvaluationError(f"{what} failed with return code {self.system.errorlevel}: {stmt.command}", stmt.line)
 
     def _exec_embedded(self, stmt: ast.EmbeddedCodeStmt) -> None:
@@ -1625,7 +1645,8 @@ class GAMSRuntime:
         with self._errors(stmt.line):
             store = ContextStore(self.ctx, self._labels)
             if block.language.lower() == "connect":
-                writes = run_block(block.body, store.symbol, os.path.abspath(self.base_dir), self._find_file)
+                writes = run_block(
+                    block.body, store, os.path.abspath(self.base_dir), self._find_file, self._print, self._env)
                 names = {self.ctx.resolve_set_name(write[0]) for write in writes}
                 for item in block.outputs:
                     if self.ctx.resolve_set_name(item.target) not in names:
@@ -1639,10 +1660,10 @@ class GAMSRuntime:
                 return
             if block.language:
                 if block.language.lower() != "python":
-                    raise NotSupportedError(f"Embedded code for {block.language} is not supported (#21)")
+                    raise NotSupportedError(f"Embedded code for {block.language} is not supported")
                 self._session = EmbeddedPython(
                     store, os.path.abspath(self.base_dir), scratch_dir(),
-                    log=self._print, find_file=self._find_file,
+                    log=self._print, find_file=self._find_file, default_merge="merge",
                 )
             elif self._session is None:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
@@ -1652,7 +1673,7 @@ class GAMSRuntime:
 
             def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
                 _, symbol, merge, check = staged[int(item.source)]
-                return symbol, check == "checked", merge != "merge"
+                return symbol, check == "checked", merge == "replace"
 
             self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
             for key, value in changed.items():
@@ -1692,13 +1713,18 @@ class GAMSRuntime:
 
     def _set_model_attr(self, model: ModelSymbol, attr: str, value: float, line: int) -> None:
         if attr in MODEL_RESULT_ATTRS:
-            model.results[attr] = value
+            model.results[attr] = value if attr != "number" else float(
+                check_number(attr, value, _COUNT, f"Model attribute {model.name}.number", line))
             return
-        if attr not in MODEL_OPTION_ATTRS:
+        what = f"Model attribute {model.name}.{attr}"
+        if attr == "solveopt" and value != 1:
+            raise EvaluationError(f"{what} = {value:g} is not supported, only 1 (merge)", line)
+        if attr not in MODEL_NUMBERS and attr != "solveopt":
             raise EvaluationError(f"Unknown assignable model attribute '.{attr}' on {model.name!r}", line)
-        if not math.isfinite(value):
-            raise EvaluationError(f"Model attribute {model.name}.{attr} must be finite, got {value}", line)
-        model.options[attr] = value
+        if is_na(value):  # back to the option
+            model.options.pop(attr, None)
+            return
+        model.options[attr] = check_number(attr, value, MODEL_NUMBERS.get(attr, _SWITCH), what, line)
 
     def assign_set(self, symbol: SetSymbol, records: list[tuple[Key, bool]], line: int) -> None:
         """Store membership; an assignment to a singleton set empties it first."""
@@ -1903,7 +1929,10 @@ class GAMSRuntime:
 
         # Variable registry (allocated lazily as referenced by equations, plus objective var first)
         var_list: list[VariableIR] = []
-        hold_fixed = bool(m.options.get("holdfixed"))
+        hold_fixed = bool(self._model_option(m, "holdfixed"))
+        if hold_fixed and self._model_option(m, "solvelink") in ASYNC_LINKS and not self.ctx.options.get("holdfixedasync"):
+            self.notice(f"{m.name}.holdFixed is ignored by asynchronous solves (see option holdFixedAsync)")
+            hold_fixed = False
         for vsym in self.ctx.vars.values():
             vsym.columns.clear()
 
@@ -1979,6 +2008,8 @@ class GAMSRuntime:
         sense_enum = ObjSense.MIN if sense_str.lower().startswith("min") else ObjSense.MAX
         merged_options = dict(self.ctx.options)
         merged_options.update(m.options)
+        if not merged_options.get("nodlim"):  # 0 means "not set"
+            merged_options.pop("nodlim", None)
 
         problem = OptimizationProblem(
             model_name=model_name.lower(),
@@ -2129,17 +2160,19 @@ class GAMSRuntime:
             objective_var=stmt.objective,
         )
         msym = self.ctx.models[stmt.model_name]
-        msym.last_problem = problem
         generated = time.perf_counter() - started
         if msym.options.get("scaleopt") and any(v.scale != 1.0 for v in (*problem.variables, *problem.equations)):
             self.notice(f"{msym.name}.scaleOpt: the solvers of OpenGAMS scale the model themselves; .scale is not used")
         if msym.options.get("optfile"):
             number = msym.options["optfile"]
             self.notice(f"{msym.name}.optfile = {number:g}: solver option files are not read by OpenGAMS")
-        savepoint = msym.options.get("savepoint", self.ctx.options.get("savepoint"))
-        if savepoint:
-            self.notice(f"{msym.name}.savepoint = {savepoint:g}: savepoint files are not written by OpenGAMS")
+        for attr, instead in UNUSED_ATTRS.items():
+            if msym.options.get(attr):
+                self.notice(f"{msym.name}.{attr} has no effect: {instead}")
 
+        job = SolveJob(
+            stmt.model_name, stmt.line, problem, functools.partial(self._run_solver, problem, stmt.problem_type),
+            self._model_option(msym, "solvelink"), int(msym.results.get("number", 0)) + 1, generated)
         if self.check_only:
             self._had_skipped_solve = True
             result = SolveResult(
@@ -2148,29 +2181,50 @@ class GAMSRuntime:
                 model_status=ModelStatus.NO_SOLUTION,
                 message="Model checked (solve skipped)",
             )
-            msym.last_result = result
-            msym.results = self._solve_results(problem, result, generated)
+            msym.last_problem, msym.last_result = problem, result
+            msym.results = self._solve_results(job, result)
             self.ctx.solves.append(SolveRecord(stmt.line, stmt.model_name, problem, result))
             return
 
+        if job.link in ASYNC_LINKS:
+            for eq in problem.equations:  # the program may change the data before the solver asks for them
+                if eq.exact is not None:
+                    eq.exact()
+            self._originals.close()
+            workers = self.ctx.options.get("threadsasync", -1)
+            self.grid.submit(job, workers if workers > 0 else max(1, (os.cpu_count() or 1) + workers))
+        msym.results.update(number=float(job.number), handle=job.handle)
+        if job.future is None:
+            result = job.run()
+            self._originals.close()  # from here on the program can change the data
+            self._load_solution(job, result)
+        elif job.link in (GRID_TEST, THREADS_TEST):  # the program waits. GAMS then forgets the handle; here it stays valid
+            self._load_solution(job, job.future.result())
+
+    def _run_solver(self, problem: OptimizationProblem, model_type: str) -> SolveResult:
+        """Solve a generated model; asynchronous solves do so in a thread, so this only reads settings that stay."""
         # Pick solver override: CLI forced_solver > GAMS option <problem_type> > default registry
-        solver_pref = self.forced_solver or problem.options.get(stmt.problem_type)
+        solver_pref = self.forced_solver or problem.options.get(model_type)
         general = problem.options.get("solver")
         if general and not solver_pref:
             from opengams.solvers.registry import DEFAULT_REGISTRY
 
             solver_pref = general if DEFAULT_REGISTRY.applies(str(general), problem.problem_type) else None
         if self.solve_callback is not None:
-            result = self.solve_callback(problem, str(solver_pref) if solver_pref else None)
-        else:
-            from opengams.solvers.registry import solve_problem
+            return self.solve_callback(problem, str(solver_pref) if solver_pref else None)
+        from opengams.solvers.registry import solve_problem
 
-            result = solve_problem(problem, solver_name=str(solver_pref) if solver_pref else None)
+        return solve_problem(problem, solver_name=str(solver_pref) if solver_pref else None)
 
-        msym.last_result = result
-        msym.results = self._solve_results(problem, result, generated)
-        self._originals.close()  # from here on the program can change the data
-        self.ctx.solves.append(SolveRecord(stmt.line, stmt.model_name, problem, result))
+    def _load_solution(self, job: SolveJob, result: SolveResult) -> None:
+        """Store what a solve returned: levels, marginals and model attributes."""
+        problem, msym = job.problem, self.ctx.models[job.model]
+        msym.last_problem, msym.last_result = problem, result
+        # another solve may have been submitted meanwhile
+        msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
+        if not job.collected:
+            self.ctx.solves.append(SolveRecord(job.line, job.model, problem, result))
+        job.collected = True
 
         # Write the solver's final point back into the symbol tables (.l, .m), feasible or not, as GAMS
         # does; without a point, clear stale values
@@ -2217,9 +2271,36 @@ class GAMSRuntime:
                 esym.lower[eq.indices] = eq.rhs
                 esym.upper[eq.indices] = INF
 
+        savepoint = self._model_option(msym, "savepoint")
+        if savepoint:
+            self._save_point(job, int(savepoint))
+
+    def _save_point(self, job: SolveJob, mode: int) -> None:
+        """Write the solution to a GDX file. 1, 3: of the last solve, 2, 4: of every solve; 3, 4: in the scratch directory."""
+        name = f"{job.model}_p{job.number if mode in (2, 4) else ''}.gdx"
+        if not self.allow_file_io:
+            self.notice(f"savePoint: {name} is not written, because files are disabled in restricted/Studio mode")
+            return
+        points: dict[str, GdxSymbol] = {}
+        for item in (*job.problem.variables, *job.problem.equations):
+            is_var = isinstance(item, VariableIR)
+            symbol: Any = (self.ctx.vars if is_var else self.ctx.eqs)[item.symbol]
+            if item.symbol not in points:
+                points[item.symbol] = GdxSymbol(
+                    item.symbol, "var" if is_var else "equ", len(item.indices), symbol.description,
+                    ["*"] * len(item.indices), symbol.var_type.value if is_var else symbol.type_letter)
+            key = tuple([self._labels.get(label, label) for label in item.indices])
+            low, up = (item.lower, item.upper) if isinstance(item, VariableIR) else (
+                symbol.lower.get(item.indices, -INF), symbol.upper.get(item.indices, INF))
+            points[item.symbol].records[key] = (symbol.level[item.indices], symbol.marginal[item.indices], low, up, 1.0)
+        with self._errors(job.line):
+            write_gdx(os.path.join(scratch_dir(), name) if mode > 2 else self._path(name), points.values(),
+                      uels=self._labels.values(), compress=wants_compression(self._env))
+
     @staticmethod
-    def _solve_results(problem: OptimizationProblem, result: SolveResult, generated: float) -> dict[str, float]:
+    def _solve_results(job: SolveJob, result: SolveResult) -> dict[str, float]:
         """Model attributes after a solve. Infeasibilities are NA when the solver returned no point."""
+        problem = job.problem
         count, total, worst, redefined = 0.0, 0.0, 0.0, 0
         if problem.problem_type == ProblemType.MCP and result.has_feasible_solution:
             # rows that hold as complementarity, but not as the =e=, =g= or =l= they are written with
@@ -2232,13 +2313,27 @@ class GAMSRuntime:
             violations = row_violations(problem, result.primal) if result.primal else None
             if violations is not None:
                 count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
+        objective = result.objective_value if result.objective_value is not None else 0.0
+        bound = result.best_bound
+        if bound is None and problem.problem_type in DISCRETE_TYPES and result.model_status == ModelStatus.OPTIMAL:
+            bound = objective
+        gap = relative = NA
+        if bound is not None and result.primal:
+            gap = abs(objective - bound)
+            relative = gap / max(abs(objective), abs(bound)) if gap else 0.0
         return {
             "solvestat": float(result.solve_status.value), "modelstat": float(result.model_status.value),
-            "objval": result.objective_value if result.objective_value is not None else 0.0,
-            "resusd": result.solve_time, "resgen": generated, "iterusd": float(result.iterations),
+            "objval": objective, "objest": bound if bound is not None else NA,
+            "absgap": gap, "relgap": relative,
+            "resusd": result.solve_time, "resgen": job.generated, "etsolver": result.solve_time,
+            "etsolve": job.generated + result.solve_time, "iterusd": float(result.iterations),
             "nodusd": float(result.nodes), "numvar": float(problem.num_vars), "numequ": float(problem.num_eqs),
-            "numnz": float(problem.num_nonzeros), "numinfes": count, "suminfes": total, "maxinfes": worst,
-            "numredef": float(redefined),
+            "numdvar": float(problem.num_discrete_vars), "numnz": float(problem.num_nonzeros),
+            "numinfes": count, "suminfes": total, "maxinfes": worst, "meaninfes": total / count if count else 0.0,
+            "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(redefined),
+            "marginals": float(bool(result.duals or result.reduced_costs)), "line": float(job.line),
+            "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
+            "number": float(job.number), "handle": job.handle,
         }
 
     # ------------------------------------------------------------------
@@ -2377,8 +2472,10 @@ class GAMSRuntime:
     def _get_model_attr(self, m: ModelSymbol, attr: str, line: int) -> float:
         if attr in MODEL_RESULT_ATTRS:
             return m.results.get(attr, 0.0)
-        if attr in m.options:
-            return float(m.options[attr])
-        if attr in MODEL_OPTION_ATTRS:
-            return float(self.ctx.options.get(attr, 0.0))
+        if attr in MODEL_NUMBERS or attr == "solveopt":
+            return float(self._model_option(m, attr))
         raise EvaluationError(f"Unknown model attribute '.{attr}' on model {m.name!r}", line)
+
+    def _model_option(self, m: ModelSymbol, name: str) -> Any:
+        """The setting that counts for a model: its attribute, else the option, else the default."""
+        return m.options.get(name, self.ctx.options.get(name, OPTION_DEFAULTS.get(name, 0)))

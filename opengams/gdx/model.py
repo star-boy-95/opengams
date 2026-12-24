@@ -48,6 +48,13 @@ def is_na(value: float) -> bool:
     return value != value and struct.pack("<d", value) == _NA_BITS
 
 
+def special_name(value: float) -> str:
+    """How GAMS Connect writes a special value; empty for an ordinary number."""
+    if value != value:
+        return "NA" if is_na(value) else "UNDEF"
+    return "EPS" if is_eps(value) else "INF" if value == math.inf else "-INF" if value == -math.inf else ""
+
+
 def domain_dimension(
     domain: Sequence[str],
     find: Callable[[str], Optional[tuple[int, Sequence[str]]]],

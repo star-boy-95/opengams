@@ -376,7 +376,7 @@ class PutStmt(Statement):
 class GdxStmt(Statement):
     """execute_unload, execute_load and execute_loaddc for GDX and OGDX JSON files."""
 
-    action: str = "unload"  # 'unload', 'load', 'loaddc' or 'loadpoint'
+    action: str = "unload"  # 'unload', 'load', 'loaddc', 'loadpoint' or 'loadhandle'
     filename: str = ""  # empty: the file of put_utility 'gdxin' or 'gdxout'
     items: list[LoadItem] = field(default_factory=list)
     cond: Optional[Expr] = None

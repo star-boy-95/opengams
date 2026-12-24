@@ -414,7 +414,7 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
-        if merge != MergeType.MERGE:  # a second gams.set replaces the first
+        if (self._session.default_merge if merge == MergeType.DEFAULT else merge) != MergeType.MERGE:
             self._session._written.pop(info.name.lower(), None)
         self._session.write(
             info.name, replace(info, records=records),
@@ -478,7 +478,7 @@ def _is_gams(module: str) -> bool:
 
 def _refuse_import(name: str) -> None:
     raise NotSupportedError(f"import of '{name}': of the GAMS Python packages, only parts of gams.transfer and "
-                            "gams.connect are supported yet (see OpenGAMS issue #21)")
+                            "gams.connect are supported")
 
 
 class _GamsImportBlocker(importlib.abc.MetaPathFinder):
@@ -627,6 +627,13 @@ class EmbeddedPython:
 
     def declared(self, name: str) -> bool:
         return self._meta(name) is not None
+
+    def names(self) -> list[str]:
+        return self.store.names()
+
+    def run_python(self, code: str, names: dict[str, Any]) -> None:
+        """The code of a PythonCode agent, in a namespace of its own but with this ``gams``."""
+        exec(_compile(code, "<PythonCode>"), {**self._namespace, **names})
 
     def read(self, name: str) -> Optional[GdxSymbol]:
         """A symbol with its records, an alias as its set; None if there is no such symbol."""

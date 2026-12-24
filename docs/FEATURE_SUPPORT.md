@@ -2,7 +2,7 @@
 
 This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
 
-**Release status:** `v0.2.0` completes milestones M1–M6. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)) and P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) are complete and not released yet. Upcoming: P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)).
+**Release status:** `v0.2.0` completes milestones M1–M6. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete and not released yet.
 
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.
@@ -18,7 +18,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `$title`, `$stitle`, `$ontext`/`$offtext`, `$eolcom` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` | — |
 | `$set`, `$setlocal`, `$setglobal`, `$drop`, `$droplocal`, `$dropglobal`, `%name%` (local → scoped → global, single pass) | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
 | `$eval`, `$evallocal`, `$evalglobal`, `$setenv`, `$dropenv`, `$macro` (arguments, continuation, `&`/`&&`, nesting) | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
-| Compile-time variables: `%system.{fn,fp,fe,ifile,incname,incline,line,dirsep,filesys,gamsrelease,nullfile}%`, `%modelStat.x%`, `%solveStat.x%`, `%solPrint.x%`, `%solveLink.x%`, `%gams.{scrdir,wdir,optdir}%`, `%sysenv.NAME%`, `--gams-arg` options and double-dash parameters | Supported | `tests/test_m2_preprocessor.py` (other `%system.*%`/`%gams.*%` names raise an error) | [#9](https://github.com/star-boy-95/opengams/issues/9) |
+| Compile-time variables: `%system.{fn,fp,fe,ifile,incname,incline,line,dirsep,filesys,gamsrelease,nullfile}%`, `%modelStat.x%`, `%solveStat.x%`, `%solPrint.x%`, `%solveLink.x%`, `%solveOpt.x%`, `%handleStatus.x%`, `%gams.{scrdir,wdir,optdir}%`, `%sysenv.NAME%`, `--gams-arg` options and double-dash parameters | Supported | `tests/test_m2_preprocessor.py` (other `%system.*%`/`%gams.*%` names raise an error) | [#9](https://github.com/star-boy-95/opengams/issues/9) |
 | `$$` and indented `$` directives; original file, line and include chain in lexer, parser and runtime errors | Supported | `tests/test_m2_preprocessor.py` | [#9](https://github.com/star-boy-95/opengams/issues/9) |
 | `$if`, `$ifi`, `$ife`, `$ifthen*`, `$elseif*`, `$else`, `$endif` (+ `.tag`) | Supported | `tests/test_m2_preprocessor.py` | [#10](https://github.com/star-boy-95/opengams/issues/10) |
 | Conditions `not`, `exist`, `dexist`, `set`, `setlocal`, `setglobal`, `setenv`, `defined`, `declared`, `errorfree`, `errorlevel`, `uelexist`, `dimension`, `gamsversion`, `*type`, string and numeric comparison; `$ifE` takes the same conditions | Supported | `tests/test_m2_preprocessor.py` | [#10](https://github.com/star-boy-95/opengams/issues/10) |
@@ -31,7 +31,7 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py`, `tests/test_m4_semantics.py` (all recorded per line; `$onundf` and `$onstrictsingleton` take effect; `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `$call`, `$call.checkerrorlevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | `$onembeddedcode[S\|V]`/`$offembeddedcode` for Python (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py`, `tests/test_m3_embedded.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
-| `$onembeddedcode Connect:` (opt-in `--allow-exec`, never in Studio) | Partly Supported | `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
+| `$onembeddedcode Connect:` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_p1_manage_workflows.py`, `tests/test_p3_solvelink_connect_options.py`, see [GAMS Connect](#gams-connect) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `$funcLibIn` and `Function` declarations | Partly Supported | `tests/test_p1_manage_workflows.py` (`pdfNormal`, `cdfNormal` and `icdfNormal` of `stodclib`, not in equations; other libraries and functions raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$loadr`, `$loadm`, `$loaddcr`, `$loaddcm`, `$unload`: renaming (`a=b`), projection (`a<b.dim1`, `a<b`, `a<=b`), fields (`p=x.l`), all labels (`a=*`) | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 
@@ -63,14 +63,15 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `all` in a model list stands for the equations declared before the `Model` statement; one that is never defined is left out with a notice. A list set by a later `Model` under `$onMultiR` is read again | Supported | `tests/test_p2_corpus_coverage.py` | [#32](https://github.com/star-boy-95/opengams/issues/32) |
 | Lags and leads in the head of an equation (`kk(t+1)..`): a row for every element that exists. Rows such as `x =l= inf`, which always hold, are not binding | Supported | `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20) |
 | Redeclaring an equation keeps its definition, attributes and type; another dimension or other domain sets are an error, and so is a second definition without `$onMultiR`. The same holds for the list of a model; one name cannot be declared as two kinds of symbols | Supported | `tests/test_equation_redeclaration.py` | [#30](https://github.com/star-boy-95/opengams/issues/30) |
-| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until`, `Break [n]`, `Continue`, `Abort[$cond]` with text and symbols, `Display[$cond]` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `Loop`, `If`/`ElseIf`/`Else`, `While`, `For`, `Repeat`/`Until` (also without parentheses), `Break [n]`, `Continue`, `Abort[$cond]` with text and symbols, `Display[$cond]` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set filters as indices in targets, sums, loops and equation heads (`x(sub(i),t)`, `sum((map(i,j),k), ..)`, `e(ts(t)).. `), nested or with literals; `sameas` as a domain; brackets `[]` and `{}` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py`, `tests/test_m4_sparse.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Parameters, variables and equations declared without domain (the first use supplies it, also one in an equation not solved yet); models built from other models (`/ base - eq + eq2 /`) | Supported | `tests/test_m4_semantics.py`, `tests/test_m6_scenarios.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill` of symbols and of `x.lo` etc., `seed`, `strictSingleton`, solver selection by type or `solver`) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` (`conopt*`, `knitro`, `minos`, `snopt` → `ipopt`, and `cplex`, `gurobi`, `xpress`, `baron`, `dicopt` and the like → the default solver, with a notice), `tests/test_p2_corpus_coverage.py`, `tests/test_minlp.py`; options that only affect the listing, memory or numerical derivatives of GAMS are accepted without effect; others raise an error | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `Option`: limits and tolerances, solvers by model type or `solver`, `solveLink`, `threadsAsync`, `savePoint`, `seed`, `strictSingleton`, `forLim`, `clear`, `kill` and more; values outside the documented range and unknown names are errors | Partly Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_m4_semantics.py`, `tests/test_p2_corpus_coverage.py`; every option is listed in [Options and model attributes](#options-and-model-attributes) | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `Singleton Set` (used without control, cleared by assignment), `Acronyms`, `Alias(x,*)` | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `File`, `put`, `puttl`, `puthd`, `putpage`, `putclose` with cursor control, formats and file attributes; `put_utility` `log`, `msg`, `msglog`, `ren`, `inc`, `gdxin`, `gdxout`, and `exec`, `exec.async`, `shell` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m4_statements.py`, `tests/test_m4_semantics.py` (see the notes below) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `execute 'command'`, `execute.checkErrorLevel`, `execute.async`, `errorLevel` (opt-in `--allow-exec`, never in Studio); `jobHandle`, `jobStatus`, `jobKill`, `jobTerminate`, `sleep` | Supported | `tests/test_m3_integration.py`, `tests/test_p1_manage_workflows.py` | [#13](https://github.com/star-boy-95/opengams/issues/13), [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `execute_load`, `execute_loaddc`, `execute_unload` (renaming, projection, fields, `$` condition) for `.gdx` and `.ogdx.json` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| Asynchronous solves: `solveLink` 3, 4, 6 and 7, `handleCollect`, `handleStatus`, `handleDelete`, `handleSubmit`, `readyCollect`, `execute_loadhandle`, `m.handle`, `threadsAsync` | Supported | `tests/test_p3_solvelink_connect_options.py`, see [Asynchronous solves](#asynchronous-solves) | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `execute_loadpoint` (levels and marginals are merged, bounds stay), and `execute_load`, `execute_loadpoint`, `execute_unload` without a file after `put_utility` `gdxin`/`gdxout` | Supported | `tests/test_p1_manage_workflows.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `embeddedCode Python:` … `endEmbeddedCode`, `pauseEmbeddedCode`, `continueEmbeddedCode` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | Large scalar `.gms` models (>2,000 terms, ~10k equations) | Supported | `tests/test_m1_nonlinear.py` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
@@ -113,9 +114,64 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Variable/equation `.scale`, variable `.range` | Supported | `tests/test_m3_integration.py`, `tests/test_m4_semantics.py`. `.scale` can be read, assigned, killed and exchanged by GDX (not OGDX JSON). With `scaleOpt` set it is not passed to the solvers, which scale the model themselves; a notice says so | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set `.tl`, `.te`, `.val`, `.pos`, `.ord`, `.off`, `.len`, `.first`, `.last`, `.rev`; `x.ts` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
-| Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |
-| Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `resgen`, `iterusd`, `numinfes`, `suminfes` (results can be overwritten) | Supported | `tests/test_m1_nonlinear.py`, `tests/test_m4_semantics.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
-| Model attrs `optfile`, `solvelink`, `savepoint` | Partly Supported | `tests/test_m4_semantics.py`: stored and readable. Solver option files are not read and savepoint files are not written (both logged), and every solve runs in the same process | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| Model attributes, before and after a solve | Partly Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_m4_semantics.py`, `tests/test_m1_nonlinear.py`; listed below, any other raises an error | [#7](https://github.com/star-boy-95/opengams/issues/7), [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+
+### Options and model attributes
+
+An attribute `m.x` counts before the option `x`; assigning `NA` returns to the option. Numbers have to be finite and in the range that GAMS documents: `resLim = -1`, `iterLim = 1.5`, `solveLink = 8` and `decimals = 9` are errors. `threads` and `threadsAsync` may be negative: `-n` leaves `n` processors free.
+
+| Name | As | Effect |
+|---|---|---|
+| `optCr`, `optCa`, `resLim`, `iterLim` | both | Passed to the solvers. SciPy has no iteration limit for `MIP`, GLPK none at all and no `optCa`; SciPy has no `optCa` either |
+| `nodLim` | both | Limit of nodes for `bnb`, `minlp`, `highs` and `scipy`; 0 means none was set (10,000 for the built-in solvers). GLPK ignores it |
+| `threads` | both | Threads of `highs`. The other solvers use one, or choose themselves |
+| `solveLink`, `holdFixed` | both | See [Asynchronous solves](#asynchronous-solves). `holdFixed` as an option is an extension |
+| `threadsAsync`, `holdFixedAsync` | option | The same |
+| `savePoint` | both | 1: `m_p.gdx` with the last solution, 2: `m_p1.gdx`, `m_p2.gdx`, … with that of every solve, 3 and 4: the same in the scratch directory. Levels and marginals, for `execute_loadpoint`. Not in Studio |
+| `domLim` | both | Accepted. It is never reached, since no solver moves to a point at which an equation is undefined |
+| `lp`, `mip`, `rmip`, `nlp`, `dnlp`, `qcp`, `cns`, `mcp`, `minlp`, `miqcp`, `rminlp`, `rmiqcp`, `solver` | option | Choose the solver; `default` returns to the automatic choice. `emp`, `mpec` and `rmpec` are accepted, but those model types are not supported |
+| `seed`, `execSeed` | option | Start the random numbers. `execSeed` can be assigned and read, too |
+| `strictSingleton`, `decimals`, `clear`, `kill`, `name:d` | option | As in GAMS |
+| `forLim` | option | Limit of `while`, `for` and `repeat`; 100,000 unless set |
+| `checkErrorLevel` | option | `execute` with a return code other than 0 is an error |
+| `integer1`–`integer5`, `real1`–`real5` | both | Stored |
+| `solveOpt` | both | Only `merge` (1) |
+| `intVarUp` | option | Only 0 |
+| `limRow`, `limCol`, `solPrint`, `sysOut`, `mcpRHoldFx`, `bRatio`, `reform`, `fdDelta`, `fdOpt`, `requestMarginals`, `workSpace`, `workFactor` | both | Checked and stored, without effect: they concern the listing, memory, or how other solvers start and compute derivatives |
+| `asyncSolLst`, `profile`, `profileTol`, `dispWidth`, `dualCheck`, `solSlack`, `maxGenericFiles`, `sparseRun`, `work`, `sys11`, `sys15`–`sys17`, `sys19`, `eject`, `measure`, `memoryStat`, `dmpOpt`, `dmpSym`, `dmpUserSym`, `subSystems` | option | The same |
+| `optFile`, `scaleOpt`, `cheat`, `cutOff`, `defPoint`, `priorOpt`, `tolInfeas`, `tolProj`, `tryInt` | attribute | Stored; the log says that they have no effect |
+| `tolInfRep`, `tolOpt`, `tryLinear`, `dictFile` | attribute | Stored, without effect |
+
+After a solve (all can be overwritten): `modelStat`, `solveStat`, `objVal`, `objEst`, `absGap`, `relGap`, `resUsd`, `resGen`, `etSolve`, `etSolver`, `iterUsd`, `nodUsd`, `numEqu`, `numVar`, `numDVar`, `numNZ`, `numInfes`, `sumInfes`, `maxInfes`, `meanInfes`, `numNOpt`, `numRedef`, `marginals`, `line`, `linkUsed`, `procUsed`, `number` and `handle`. `objEst`, `absGap` and `relGap` are `NA` if the solver gives no bound, as for every model without discrete variables, and `numNOpt` is `NA` unless the solution is optimal.
+
+Not supported, with an error: `zeroToEps`, `epsToZero`, `gdxUels`, `ECImplicitLoad`, `sys10`, `sys12`, `sys18`, `shuffle` and the operations `option a < b`, `a > b` and `a(i:j)`; the attributes `domUsd`, `etAlg`, `numDepnd`, `numNLIns`, `numNLNZ`, `numVarProj`, `rObj`, `rng*`, `sysIdent` and `sysVer`.
+
+### Asynchronous solves
+
+Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/latest/docs/UG_GridComputing.html).
+
+| `solveLink` | Constant | The solve statement |
+|---|---|---|
+| 0, 1, 2 (default), 5 | `chainScript`, `callScript`, `callModule`, `loadLibrary` | solves in this process; `m.handle` is 0 |
+| 3, 6 | `asyncGrid`, `asyncThreads` (also `threads`) | generates the model, submits it to a thread and goes on; `m.handle` identifies it |
+| 4, 7 | `asyncSimulate`, `threadsSimulate` | does the same, but waits and stores the solution |
+
+| Function | Returns |
+|---|---|
+| `handleStatus(h)` | 0 unknown, 1 running, 2 ready, 3 failed |
+| `handleCollect(h)` | 1 if the solution was stored, 0 if there is none yet. It does not wait. GAMS returns the number of the thread for `solveLink = 6` |
+| `readyCollect(h[, seconds])` | **0 if a solve is ready**, 1 if none of the handles is known, 2 if there are no handles, 3 if one is no handle, 4 (`solveLink = 6`) or 5 when the time is up. `h` is a parameter, a scalar or `m.handle` |
+| `handleDelete(h)` | 0 deleted, 1 no handle (also an execution error), 2 unknown |
+| `handleSubmit(h)` | 0 started again, 1 no handle, 2 unknown, 3 still running (all but 0 are also execution errors) |
+
+- A submitted model keeps the data it was generated with. Until it is collected, no level, marginal or attribute changes, except `m.handle` and `m.number`. Collecting stores the levels and marginals of that model and its attributes, and leaves parameters, bounds and other symbols alone.
+- `m.handle = h; execute_loadhandle m;` does the same as `handleCollect(h)`, but a solve that is unknown, not ready or failed is an error.
+- If a solver raises an error, `handleCollect` logs it, counts one execution error and returns 0. Unless the program resets `execError`, it does not end well.
+- At most `threadsAsync` solves run at once; the default is one less than the number of processors, 0 means all of them.
+- The end of the program ends the threads. Solves that have not started are dropped, running ones are waited for, at most until their `resLim`. The log names solves that were never collected.
+- `holdFixed` is ignored for these solves, as in GAMS, unless `option holdFixedAsync = 1`.
+- After `solveLink` 4 and 7 the handle stays valid; GAMS forgets it.
+- **Speed**: threads share one Python interpreter. HiGHS, GLPK and Bonmin compute in parallel; whether SciPy does depends on its version. The built-in solvers and IPOPT (one at a time, since its linear solver MUMPS is not safe in several threads) gain nothing, and `resLim` counts the time they wait for each other.
 
 ---
 
@@ -186,8 +242,8 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 | Built-in `gdxxrw` for `.xlsx` in `$call` and `execute` (optional `openpyxl`, `pip install opengams[excel]`) | Supported | `tests/test_m3_excel.py`, `tests/test_m3_integration.py` (see the notes below) | [#13](https://github.com/star-boy-95/opengams/issues/13) |
 | Excel formulas saved without a result (as `openpyxl` and GAMS Connect write them): `+ - * / &`, comparisons, references across sheets, `IF`, `HLOOKUP` (exact match), `MAX`, `SUBSTITUTE`, `ADDRESS`, `COLUMN` | Partly Supported | `tests/test_m3_excel.py`. Computed when read. A formula outside this list, and any that depends on it, reads as blank with a warning; stored results are used as they are | [#17](https://github.com/star-boy-95/opengams/issues/17) |
 | Embedded Python API (`gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, `os.environ`) | Supported | `tests/test_m3_embedded.py` (label numbers, new control-API symbols and `gams*` imports other than the two below raise an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
-| `gams.transfer` in embedded Python: `Container` (`read`, `write`, `addSet`, `addParameter`, `addAlias`), `Set`, `Parameter`, `Alias`, `SpecialValues`. Records are lists, tuples, dicts or DataFrames; pandas is optional | Partly Supported | `tests/test_p1_manage_workflows.py` (variables, equations, domain forwarding and everything else raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
-| GAMS Connect: `PandasExcelReader`, `GAMSWriter`, `GAMSReader`, `ExcelWriter`, `PandasExcelWriter` | Partly Supported | `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) (other agents and options raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |
+| `gams.transfer` in embedded Python: `Container` (`read`, `write`, `addSet`, `addParameter`, `addAlias`), `Set`, `Parameter`, `Alias`, `SpecialValues`. Records are lists, tuples, dicts or DataFrames; pandas is optional. Changes made in `records` change the symbol | Partly Supported | `tests/test_p1_manage_workflows.py` (variables, equations, domain forwarding and everything else raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
+| GAMS Connect: agents for CSV, GDX, Excel and GAMS, `Projection`, `Filter`, `LabelManipulator`, `PythonCode` | Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) (other agents and options raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | Latin hypercube samples from input files of Sandia's LHS, in place of `lhs.exe` | Supported | `tests/test_p1_manage_workflows.py`, see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | Python Modeling API (`opengams.api`), CLI, Local Studio & MIRO | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
 
@@ -198,16 +254,31 @@ Embedded `Connect:` blocks at compile time and at execution time, and `ConnectDa
 | Agent | Options |
 |---|---|
 | `PandasExcelReader` | `file`, `symbols`: `name`, `range`, `rowDimension`, `columnDimension`, `type`, `valueSubstitutions`, `multiColumnBlankRow` |
-| `GAMSWriter` | `symbols`: `name`, `newName`; `writeAll`, `mergeType`, `domainCheckType` |
-| `GAMSReader` | `symbols`: `name`, `newName` |
+| `GAMSWriter` | `symbols`: `name`, `newName`; `writeAll`, `mergeType`, `domainCheckType`, `duplicateRecords` |
+| `GAMSReader` | `symbols` (all by default): `name`, `newName` |
+| `GDXReader`, `GDXWriter` | `file`, `symbols` (all by default): `name`, `newName`; `readAll`, `writeAll`, `duplicateRecords` |
+| `CSVReader` | `file`, `name`, `type`, `indexColumns`, `valueColumns`, `header` (also several rows), `names`, `autoRow`, `autoColumn`, `stack`, `skipRows`, `indexSubstitutions`, `valueSubstitutions`, `fieldSeparator`, `decimalSeparator`, `thousandsSeparator`, `quoting` (0, 1, 3) |
+| `CSVWriter` | `file`, `name`, `header`, `setHeader`, `unstack` (one dimension), `skipText`, `valueSubstitutions`, `fieldSeparator`, `decimalSeparator`, `quoting` |
+| `Projection` | `name`, `newName`, `aggregationMethod`, `asSet`, `text`; *`asParameter`* |
+| `Filter` | `name`, `newName`, `labelFilters`: `dimension`, `keep`, `reject`, `regex`; `valueFilters`: `attribute`, `rule`, `ruleIdentifier`, `rejectSpecialValues` |
+| `LabelManipulator` | `case`, `code`, `map` or `regex`, each with its options; *`prefix`*, *`suffix`*; `dimension`, `symbols` (all by default): `name`, `newName`, `dimension` |
+| `PythonCode` | `code`, with `connect.container`, `instructions` and `gams` |
+| `RawExcelReader` | `file`, `mergedCells`, the names (`sName`, …, `vfName`) and `sheetLabel`, `rowLabel`, `columnLabel` |
+| *`RawExcelWriter`* | the same without `mergedCells` |
 | `ExcelWriter` | `file`, `symbols`: `name`, `range`, `columnDimension` |
 | `PandasExcelWriter` | `file`, `symbols`: `name`, `range`, `rowDimension`, `toExcelArguments: {merge_cells: False}` |
 
-- The YAML subset has block and flow collections, quoted and plain text, numbers and comments. Anchors, tags, `|`, `>` and flow collections over several lines are errors.
-- All symbols of a block are stored, or none. `GAMSWriter` takes either `writeAll: True`, which skips symbols that the program does not declare, or a list of `symbols`, where an undeclared one is an error. Without `mergeType`, `$onMulti[R]` decides at compile time; at execution time records are merged.
+- The names in italics are extensions: GAMS has no such agent or option.
+- The YAML subset has block and flow collections, quoted and plain text, literal blocks (`|`), numbers and comments. Anchors, tags, `>` and flow collections over several lines are errors.
+- All symbols of a block are stored, or none, and an agent that fails leaves the Connect database as it was. A file is written completely or not at all, but files that earlier agents wrote stay. `GAMSWriter` takes either `writeAll: True`, which skips symbols that the program does not declare, or a list of `symbols`, where an undeclared one is an error. Without `mergeType`, `$onMulti[R]` decides at compile time; at execution time records are merged, as with `gams.set`.
 - With `columnDimension: 0` the range starts with a header row, which is skipped, and with `rowDimension: 0` with an index column. A blank row label repeats the one above. A record without a value is left out; `valueSubstitutions: {.nan: …}` keeps it, also in a column that has only a header.
 - Where pandas would guess, reading stops with an error that names the cell: text, truth values, dates, Excel errors and numbers that are not finite in place of a number, data below a blank column label, repeated records, and formulas that OpenGAMS cannot compute.
-- The writers change only the cells they fill, and only write parameters with labels in rows and columns.
+- The Excel writers change only the cells they fill. `ExcelWriter` and `PandasExcelWriter` only write parameters with labels in rows and columns.
+- Labels that differ only in case are the same record. An agent that would produce a record twice stops: GAMS keeps both until they are written. With `asSet`, a `Projection` of a list of scalars leaves out parameters that are 0. A `Projection` that drops an index of a parameter needs an `aggregationMethod`, and `duplicateRecords` has nothing to do. `NA` and `UNDEF` make a sum or mean `NA` or `UNDEF`; pandas leaves them out.
+- `CSVReader` treats the same texts as missing as pandas (`NA`, `null`, an empty field, …) and stops at any other text, and at numbers that are not finite, unless `valueSubstitutions` replaces it, as in `{EPS: EPS, INF: INF}`. The three separators must differ. With a `thousandsSeparator`, groups must have three digits: `1.25` is an error if `.` separates thousands, not 125.
+- The `rule` of a `Filter` may only compare and compute with numbers; it is not run as Python. That of `LabelManipulator: code` is.
+- `connect.container` holds the sets and parameters; variables and equations have to be projected first. `gams.set` and changes of the environment are errors in the `PythonCode` of a Connect block.
+- `RawExcelReader` stores dates as Julian dates, and stops at Excel errors, times without a date and formulas without a result. `RawExcelWriter` writes the texts of `vs` and the numbers of `vf` to the sheets that `ws` names, and does not use `vu`. Nothing is written if a sheet has two names or two records are the same cell, as `R1` and `R01` are.
 
 ### Programs that OpenGAMS replaces
 

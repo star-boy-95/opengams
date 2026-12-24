@@ -1,8 +1,9 @@
-"""The part of GAMS Connect that moves symbols between Excel workbooks and a GAMS program.
+"""GAMS Connect: its instructions, its database, and the agents for GAMS and tables in Excel workbooks.
 
-Written from the public documentation. Agents: PandasExcelReader, GAMSWriter, GAMSReader, ExcelWriter and
-PandasExcelWriter. Every other agent and option raises NotSupportedError. Workbooks are read and written with
-the code of ``excel.py`` (openpyxl, no pandas), and instructions are parsed by the YAML subset below.
+Written from the public documentation. This module has PandasExcelReader, GAMSWriter, ExcelWriter and
+PandasExcelWriter; the other agents are in ``etl.py``. Any other agent or option raises NotSupportedError. Workbooks
+are read and written with the code of ``excel.py`` (openpyxl, no pandas), and instructions are parsed by the YAML
+subset below.
 
 Where pandas would guess, the reader stops: text, truth values, dates and Excel errors in place of a number,
 data below a blank column label, and formulas whose result is unknown are errors that name the cell.
@@ -11,13 +12,13 @@ data below a blank column label, and formulas whose result is unknown are errors
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import logging
 import math
 import os
 import re
 import zipfile
-from dataclasses import replace
-from typing import Any, Callable, Optional, Protocol
+from typing import Any, Callable, Mapping, Optional, Protocol
 from xml.parsers.expat import ExpatError
 
 from opengams.errors import NotSupportedError, OpenGAMSError
@@ -32,6 +33,12 @@ _KEY = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?!-\s)[^\s'"\[\]{}].*?)
 _QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*\"""")
 _FLOAT = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?\Z")
 _ESCAPES = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "0": "\0", " ": " "}
+
+
+class Literal(str):
+    """The text of a ``|`` block, which remembers the line above it."""
+
+    line = 0
 
 
 class YamlError(OpenGAMSError):
@@ -55,11 +62,13 @@ def _strip_comment(text: str) -> str:
 
 
 class _Yaml:
-    """Block mappings and sequences, plain and quoted scalars, and flow collections on one line."""
+    """Block mappings and sequences, plain, quoted and literal (|) scalars, and flow collections on one line."""
 
     def __init__(self, text: str) -> None:
         self.lines: list[tuple[int, int, str]] = []  # line number, indentation, content
-        for number, raw in enumerate(text.splitlines(), 1):
+        self.literals: dict[int, Literal] = {}  # by the line of their "|"
+        source = iter(enumerate(raws := text.splitlines(), 1))
+        for number, raw in source:
             content = _strip_comment(raw).rstrip()
             if not content.strip():
                 continue
@@ -69,7 +78,31 @@ class _Yaml:
             if body in ("---", "...") or body.startswith("--- "):
                 raise YamlError("YAML document markers are not supported", number)
             self.lines.append((number, len(content) - len(body), body))
+            opened = re.match(r"((?:-\s+)*)(.*[^\s:]\s*:\s+|)(\|[-+]?)$", body)
+            if opened and (opened[1] or opened[2]):
+                parent = len(content) - len(body) + (len(opened[1]) if opened[2] else len(opened[1].rstrip()) - 1)
+                for _ in range(self._literal(raws, number, parent, opened[3][1:])):
+                    next(source)
         self.at = 0
+
+    def _literal(self, raws: list[str], number: int, parent: int, chomp: str) -> int:
+        """Read the lines indented deeper than ``parent`` below line ``number`` as they are; returns how many."""
+        lines: list[str] = []
+        for raw in raws[number:]:
+            if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= parent:
+                break
+            lines.append(raw)
+        while not chomp == "+" and lines and not lines[-1].strip():
+            lines.pop()
+        first = next((n for n, line in enumerate(lines) if line.strip()), 0)
+        indent = len(lines[first]) - len(lines[first].lstrip(" ")) if lines else 0
+        for n, line in enumerate(lines, number + 1):
+            if line[:indent].strip():
+                raise YamlError("a line of the text is indented less than its first line", n)
+        text = "\n".join(line[indent:] for line in lines)
+        self.literals[number] = Literal(text + ("\n" if lines and chomp != "-" else ""))
+        self.literals[number].line = number
+        return len(lines)
 
     def parse(self) -> Any:
         if not self.lines:
@@ -140,6 +173,8 @@ class _Yaml:
             raise YamlError("unexpected indentation", self.lines[self.at][0])
 
     def _scalar(self, text: str, number: int) -> Any:
+        if number in self.literals and text in ("|", "|-", "|+"):
+            return self.literals[number]
         value, end = self._flow(text, 0, number, inside=False)
         if text[end:].strip():
             raise YamlError(f"unexpected text {text[end:].strip()!r}", number)
@@ -233,6 +268,8 @@ def parse_yaml(text: str) -> Any:
 class GamsSymbols(Protocol):
     """The GAMS side: symbols by name, and what to do with those an agent writes."""
 
+    def names(self) -> list[str]: ...
+
     def declared(self, name: str) -> bool: ...
 
     def read(self, name: str) -> Optional[GdxSymbol]: ...
@@ -242,16 +279,19 @@ class GamsSymbols(Protocol):
 
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None: ...
 
+    def run_python(self, code: str, names: dict[str, Any]) -> None:
+        """Run the code of a PythonCode agent, which sees ``names`` besides ``gams``."""
+
 
 Write = tuple[str, GdxSymbol, Optional[str], Optional[str]]
 _SPECIAL = {"eps": EPS, "na": NA, "undef": UNDF, "inf": math.inf, "-inf": -math.inf}
 _REQUIRED = object()
 
 
-class _Options:
+class Options:
     """The options of an agent or symbol: each is checked, and an unknown one is refused."""
 
-    def __init__(self, where: str, given: Any, root: Optional[_Options] = None) -> None:
+    def __init__(self, where: str, given: Any, root: Optional[Options] = None) -> None:
         if not isinstance(given, dict):
             raise OpenGAMSError(f"Connect: {where} needs options, got {given!r}")
         self.where, self.given, self.root, self.known = where, given, root, set()
@@ -279,13 +319,13 @@ class _Options:
                 raise NotSupportedError(f"Connect: {self.where}: option {name} is not supported")
 
 
-def _symbols(options: _Options, required: bool = True) -> list[_Options]:
+def symbol_options(options: Options, required: bool = True) -> list[Options]:
     items = options.get("symbols", (list, str), _REQUIRED if required else "all")
     if isinstance(items, str):
         if required or items.lower() != "all":
             raise OpenGAMSError(f"Connect: {options.where}: symbols must be a list, not {items!r}")
         return []
-    return [_Options(f"{options.where}: symbol {item.get('name') if isinstance(item, dict) else item}", item, options)
+    return [Options(f"{options.where}: symbol {item.get('name') if isinstance(item, dict) else item}", item, options)
             for item in items]
 
 
@@ -301,58 +341,76 @@ class ConnectDatabase:
         self.container: dict[str, GdxSymbol] = {}  # by lower-case name
 
     def execute(self, instructions: Any) -> None:
+        from opengams.gdx.etl import AGENTS
+
         tasks = instructions if isinstance(instructions, list) else [instructions]
         for task in tasks:
             if not isinstance(task, dict) or len(task) != 1:
                 raise OpenGAMSError(f"Connect: each task must name one agent, got {task!r}")
             (agent, given), = task.items()
-            run = {"PandasExcelReader": self._read_excel, "GAMSWriter": self._write_gams, "GAMSReader": self._read_gams,
-                   "ExcelWriter": self._write_excel, "PandasExcelWriter": self._write_excel}.get(agent)
+            run = {"PandasExcelReader": self._read_excel, "GAMSWriter": self._write_gams, "ExcelWriter": self._write_excel,
+                   "PandasExcelWriter": self._write_excel}.get(agent) or (
+                functools.partial(AGENTS[agent], self) if agent in AGENTS else None)
             if run is None:
-                raise NotSupportedError(f"Connect agent {agent} is not supported (#21)")
-            options = _Options(agent, {} if given is None else given)
+                raise NotSupportedError(f"Connect agent {agent} is not supported")
+            options = Options(agent, {} if given is None else given)
             options.get("trace", int, 0)
+            before = dict(self.container)  # symbols are replaced, never changed
             try:
                 run(options)
-            except OpenGAMSError:
-                raise
-            except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError) as exc:
+            except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError, ArithmeticError,
+                    re.error, SyntaxError) as exc:
+                self.container = before
                 raise OpenGAMSError(f"Connect: {agent} failed: {type(exc).__name__}: {exc}") from exc
+            except BaseException:
+                self.container = before
+                raise
 
-    def _put(self, name: str, symbol: GdxSymbol) -> None:
-        if name.lower() in self.container:
+    def put(self, name: str, symbol: GdxSymbol, over: bool = False) -> None:
+        if not re.fullmatch(r"[A-Za-z]\w{0,62}", name, re.ASCII):
+            raise OpenGAMSError(f"Connect: {name!r} is not a name for a symbol")
+        if name.lower() in self.container and not over:
             raise OpenGAMSError(f"Connect: symbol {name} already exists in the Connect database")
         self.container[name.lower()] = symbol
 
-    def _path(self, name: str) -> str:
+    def path(self, name: str) -> str:
         return os.path.join(self.work_dir, name.replace("\\", "/") if os.sep == "/" else name)
+
+    def get(self, agent: str, name: str) -> GdxSymbol:
+        symbol = self.container.get(name.lower())
+        if symbol is None:
+            raise OpenGAMSError(f"Connect: {agent}: {name} is not in the Connect database")
+        return symbol
+
+    def input(self, agent: str, file: str) -> str:
+        """The path of a file that an agent reads."""
+        path = self.path(file)
+        if not os.path.isfile(path):
+            path = (self.find_file(file) if self.find_file else None) or path
+        if not os.path.isfile(path):
+            raise OpenGAMSError(f"Connect: {agent}: file not found: {file}")
+        return path
+
+    def workbook(self, agent: str, file: str) -> str:
+        path = self.input(agent, file)
+        if os.path.splitext(path)[1].lower() not in (".xlsx", ".xlsm"):
+            raise NotSupportedError(f"Connect: {agent}: {file}: only .xlsx and .xlsm files are supported")
+        return path
 
     # -- GAMS ----------------------------------------------------------------------------------
 
-    def _read_gams(self, options: _Options) -> None:
-        items = _symbols(options)
-        options.finish()
-        for item in items:
-            name = item.get("name", str)
-            new = item.get("newName", str, name)
-            item.finish()
-            symbol = self.gams.read(name)
-            if symbol is None:
-                raise OpenGAMSError(f"Connect: GAMSReader: {name} is not a symbol of the program")
-            self._put(new, replace(symbol, name=new))
-
-    def _write_gams(self, options: _Options) -> None:
-        def modes(item: _Options) -> tuple[Optional[str], Optional[str]]:
+    def _write_gams(self, options: Options) -> None:
+        def modes(item: Options) -> tuple[Optional[str], Optional[str]]:
             merge = item.get("mergeType", str, "default", ("default", "merge", "replace"))
             check = item.get("domainCheckType", str, "default", ("default", "checked", "filtered"))
-            item.get("duplicateRecords", str, "all", ("all",))  # the reader refuses duplicates
+            item.get("duplicateRecords", str, "all", ("all", "first", "last"))  # there are none in this database
             return None if merge == "default" else merge, None if check == "default" else check
 
         write_all = options.get("writeAll", (bool, str), "auto")
         if isinstance(write_all, str) and write_all.lower() != "auto":
             raise OpenGAMSError(f"Connect: GAMSWriter: writeAll must be True, False or auto, not {write_all!r}")
         default = modes(options)
-        items = _symbols(options, required=False)
+        items = symbol_options(options, required=False)
         options.finish()
         chosen = []
         for item in items:
@@ -366,11 +424,10 @@ class ConnectDatabase:
             raise OpenGAMSError("Connect: GAMSWriter: writeAll is False and symbols is missing")
         planned: list[Write] = []
         for name, new, merge, check in chosen:
-            if name.lower() not in self.container:
-                raise OpenGAMSError(f"Connect: GAMSWriter: {name} is not in the Connect database")
+            symbol = self.get("GAMSWriter", name)
             if not self.gams.declared(new):
                 raise OpenGAMSError(f"Connect: GAMSWriter: {new} is not declared in the program")
-            planned.append((new, self.container[name.lower()], merge, check))
+            planned.append((new, symbol, merge, check))
         if not listed:
             for symbol in self.container.values():
                 if self.gams.declared(symbol.name):
@@ -384,27 +441,20 @@ class ConnectDatabase:
 
     # -- Excel ---------------------------------------------------------------------------------
 
-    def _read_excel(self, options: _Options) -> None:
+    def _read_excel(self, options: Options) -> None:
         file = options.get("file", str)
-        items = _symbols(options)
+        items = symbol_options(options)
         _layout(options)  # defaults for the symbols, checked even if every symbol has its own
         options.finish()
-        path = self._path(file)
-        if not os.path.isfile(path):
-            path = (self.find_file(file) if self.find_file else None) or path
-        if not os.path.isfile(path):
-            raise OpenGAMSError(f"Connect: PandasExcelReader: file not found: {file}")
-        if os.path.splitext(path)[1].lower() not in (".xlsx", ".xlsm"):
-            raise NotSupportedError(f"Connect: PandasExcelReader: {file}: only .xlsx and .xlsm files are supported")
-        book = excel._Book(path)
+        book = excel._Book(self.workbook("PandasExcelReader", file))
         for item in items:
             name = item.get("name", str)
-            self._put(name, _read_symbol(book, name, item))
+            self.put(name, _read_symbol(book, name, item))
 
-    def _write_excel(self, options: _Options) -> None:
+    def _write_excel(self, options: Options) -> None:
         agent, pandas = options.where, options.where.startswith("Pandas")
         file = options.get("file", str)
-        items = _symbols(options)
+        items = symbol_options(options)
         if not pandas and options.get("clearSheet", bool, False):
             raise NotSupportedError("Connect: ExcelWriter: clearSheet is not supported")
         options.finish()
@@ -413,9 +463,7 @@ class ConnectDatabase:
         planned = []
         for item in items:
             name = item.get("name", str)
-            symbol = self.container.get(name.lower())
-            if symbol is None:
-                raise OpenGAMSError(f"Connect: {agent}: {name} is not in the Connect database")
+            symbol = self.get(agent, name)
             place = _range(item, name, f"{name}!A1")
             if pandas:
                 rows = item.get("rowDimension", int, symbol.dim - 1)
@@ -429,14 +477,17 @@ class ConnectDatabase:
             if symbol.kind != "par" or not 0 < rows < symbol.dim:
                 raise NotSupportedError(f"Connect: {item.where}: only parameters with labels in rows and columns can be written")
             planned.append((symbol, place, rows))
-        excel.overlay(self._path(file), planned)
+        excel.overlay(self.path(file), planned)
 
 
 class _Block:
     """The GAMS side of an embedded Connect block: nothing is stored before the whole block has succeeded."""
 
-    def __init__(self, find: Callable[[str, bool], Optional[GdxSymbol]]) -> None:
-        self.find = find
+    def __init__(self, store: Any, work_dir: str, find_file: Optional[Callable[[str], Optional[str]]],
+                 log: Callable[[str], None], env: Mapping[str, Optional[str]]) -> None:
+        self.store, self.work_dir, self.find_file, self.log, self.env = store, work_dir, find_file, log, env
+        self.find = store.symbol
+        self.names = store.names
         self.writes: list[Write] = []
 
     def declared(self, name: str) -> bool:
@@ -456,15 +507,26 @@ class _Block:
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
         self.writes.append((name, symbol, merge, check))
 
+    def run_python(self, code: str, names: dict[str, Any]) -> None:
+        from opengams.lang.embedded import EmbeddedPython
 
-def run_block(code: str, find: Callable[[str, bool], Optional[GdxSymbol]], work_dir: str,
-              find_file: Optional[Callable[[str], Optional[str]]] = None) -> list[Write]:
+        session = EmbeddedPython(self.store, self.work_dir, "", log=self.log, find_file=self.find_file)
+        session._namespace.update(names)
+        changed = session.run(code, self.env, "PythonCode")
+        if session._written or changed:  # both would be lost
+            raise NotSupportedError("Connect: PythonCode: " + (
+                "gams.set is not supported; add the symbol to connect.container and use a GAMSWriter" if session._written
+                else f"changes of environment variables ({', '.join(changed)}) are not kept"))
+
+
+def run_block(code: str, store: Any, work_dir: str, find_file: Optional[Callable[[str], Optional[str]]] = None,
+              log: Callable[[str], None] = print, env: Mapping[str, Optional[str]] = {}) -> list[Write]:
     """Carry out an embedded Connect block and return what its GAMSWriters write: (name, records, merge, check).
 
-    ``find`` gives a symbol of the program, with or without records.
+    ``store`` is a SymbolStore, the symbols of the program. ``log`` and ``env`` are for PythonCode.
     """
     instructions = parse_yaml(code)
-    block = _Block(find)
+    block = _Block(store, work_dir, find_file, log, env)
     if instructions is not None:
         if not isinstance(instructions, list):
             raise OpenGAMSError("Connect: the instructions must be a list of agents, each with '- '")
@@ -472,14 +534,14 @@ def run_block(code: str, find: Callable[[str, bool], Optional[GdxSymbol]], work_
     return block.writes
 
 
-def _range(options: _Options, name: str, default: Any = _REQUIRED) -> str:
+def _range(options: Options, name: str, default: Any = _REQUIRED) -> str:
     where = options.get("range", str, default)
     if "!" not in where:
         raise OpenGAMSError(f"Connect: {name}: range {where!r} needs a sheet, as in Sheet1!A1")
     return where
 
 
-def _layout(options: _Options) -> tuple[int, int, str, bool]:
+def _layout(options: Options) -> tuple[int, int, str, bool]:
     """rowDimension, columnDimension, kind, and whether a blank row follows the headers."""
     rows, columns = options.get("rowDimension", int, 1), options.get("columnDimension", int, 1)
     kind = options.get("type", str, "par", ("par", "parameter", "set"))
@@ -487,7 +549,7 @@ def _layout(options: _Options) -> tuple[int, int, str, bool]:
     return rows, columns, "set" if kind == "set" else "par", gap
 
 
-def _substitutions(name: str, given: dict[Any, Any], kind: str) -> list[tuple[Any, Any]]:
+def substitutions(name: str, given: dict[Any, Any], kind: str) -> list[tuple[Any, Any]]:
     """valueSubstitutions as (cell value, record value); NaN stands for a blank cell, None drops the record."""
     out: list[tuple[Any, Any]] = []
     for old, new in given.items():
@@ -506,11 +568,11 @@ def _substitutions(name: str, given: dict[Any, Any], kind: str) -> list[tuple[An
     return out
 
 
-def _read_symbol(book: Any, name: str, options: _Options) -> GdxSymbol:
+def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
     """One set or parameter of a PandasExcelReader."""
     where = _range(options, name)
     rows, columns, kind, gap = _layout(options)
-    substitutes = _substitutions(name, options.get("valueSubstitutions", dict, {}), kind)
+    substitutes = substitutions(name, options.get("valueSubstitutions", dict, {}), kind)
     options.finish()
     blanks = [new for old, new in substitutes if isinstance(old, float) and old != old]
     dense = bool(blanks) and blanks[0] is not None  # blank cells give records, too

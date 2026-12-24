@@ -353,7 +353,7 @@ class RunTests(Case):
         for code in ("import gams.magic", "from gams import magic", "from gams_connect.agents import x",
                      "from gams.transfer import Variable", "import gams\ngams.numpy", "import gamspy"):
             with self.subTest(code=code):
-                error = self.fails("x = 1\n" + code, "issue #21", NotSupportedError)
+                error = self.fails("x = 1\n" + code, "of the GAMS Python packages", NotSupportedError)
                 self.assertEqual(error.embedded_line, code.count("\n") + 2)
                 self.assertEqual(str(error).count("NotSupportedError"), 1)
                 self.assertIs(sys.modules["gams"], fake)

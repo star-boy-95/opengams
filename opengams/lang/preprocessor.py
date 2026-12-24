@@ -90,9 +90,12 @@ _CONSTANTS = {
         "normalcompletion iterationinterrupt resourceinterrupt terminatedbysolver evaluationinterrupt "
         "capabilityproblems licensingproblems userinterrupt setupfailure solverfailure internalsolverfailure "
         "solveprocessingskipped systemfailure"),
-    "solprint": _numbered("summary report quiet", 0),
+    "handlestatus": _numbered("unknown running ready failure", 0),
+    "solprint": _numbered("off on silent", 0) | _numbered("summary report quiet", 0),
+    "solveopt": _numbered("replace merge clear", 0),
+    # "threads" is an extension: GAMS only documents asyncThreads
     "solvelink": _numbered("chainscript callscript callmodule asyncgrid asyncsimulate loadlibrary "
-                           "asyncthreads threadssimulate", 0),
+                           "asyncthreads threadssimulate", 0) | {"threads": 6},
 }
 # Conditions of $if that $ifE understands, too
 _PREDICATES = frozenset(
@@ -1562,8 +1565,8 @@ class Preprocessor:
                         {"merge": True, "replace": "r"}.get(merge or "", self.modes.get("multi", False)))
 
             if language.lower() == "connect":
-                writes = run_block(action.body, self.symbols.symbol, self.work_dir,
-                                   functools.partial(self._find_file, extension=""))
+                writes = run_block(action.body, self.symbols, self.work_dir,
+                                   functools.partial(self._find_file, extension=""), self._print, self.env)
                 self._require_outputs(action.items, [write[0] for write in writes])
 
                 def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
@@ -1574,10 +1577,10 @@ class Preprocessor:
                 action.done = True
                 return
             if language.lower() != "python":
-                raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
+                raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
-                                     default_merge="replace" if self.modes.get("multi") == "r" else None)
+                                     default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
             changed = session.run(action.body, self.env, args=args.strip())
             staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
 

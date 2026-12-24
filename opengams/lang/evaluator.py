@@ -644,11 +644,13 @@ class Evaluator:
                 raise EvaluationError("mapval() expects 1 argument(s)", line)
             arg = self.num(args[0], sc)
             return lambda f: mapval(arg(f))
+        if fn == "readycollect":
+            return self._ready_collect(expr, sc)
         numbers = [self.num(a, sc) for a in args]
         if fn in FUNCTIONS:
             func = function(fn, len(numbers), line)
         else:
-            system = self.rt.system.function(fn)
+            system = self.rt.system.function(fn) or self.rt.grid.function(fn)
             if system is None:
                 raise EvaluationError(f"Unknown built-in function {fn!r}", line)
             func, count = system
@@ -660,6 +662,22 @@ class Evaluator:
             only = numbers[0]
             return lambda f: func(only(f))
         return lambda f: func(*[number(f) for number in numbers])
+
+    def _ready_collect(self, expr: ast.FuncCall, sc: Scope) -> Number:
+        """readyCollect(h) or readyCollect(m.handle), perhaps with the seconds to wait."""
+        ref = expr.args[0] if 1 <= len(expr.args) <= 2 else None
+        if not isinstance(ref, ast.SymbolRef) or ref.indices or not (
+            ref.name in self.ctx.params and ref.attr is None or ref.name in self.ctx.models and ref.attr == "handle"
+        ):
+            raise EvaluationError("readyCollect(handles, maxWait) needs a parameter without indices or model.handle", expr.line)
+        if sc.in_equation:
+            raise EvaluationError("readyCollect() cannot be used in an equation", expr.line)
+        limit = self.num(expr.args[1], sc) if len(expr.args) == 2 else lambda f: math.inf
+        if ref.attr is None:
+            values = self.ctx.params[ref.name].values
+            return lambda f: self.rt.grid.ready(list(values.values()), limit(f))
+        handle = self.num(ref, sc)
+        return lambda f: self.rt.grid.ready([handle(f)] if handle(f) else [], limit(f))
 
     def _three(self, expr: ast.FuncCall, sc: Scope) -> tuple[Test, Number, Number]:
         if len(expr.args) != 3:

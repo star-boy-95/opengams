@@ -1365,6 +1365,15 @@ def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
     book.save(path)
 
 
+def put_cells(path: str, cells: list[tuple[str, int, int, Any]]) -> None:
+    """Set single cells (sheet, row, column, text or number) of a workbook, new or old."""
+    path = os.path.realpath(path)
+    book = _Workbook(_parts(path) if os.path.exists(path) else _blank_workbook(cells[0][0]))
+    for sheet, row, column, value in cells:
+        book.sheet(sheet).put(row, column, value)
+    book.save(path)
+
+
 # ---------------------------------------------------------------------------------- entry point
 
 

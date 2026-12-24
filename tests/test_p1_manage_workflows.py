@@ -11,6 +11,7 @@ import math
 import os
 import random
 import tempfile
+import types
 import unittest
 import zipfile
 from pathlib import Path
@@ -782,7 +783,7 @@ class Yaml(unittest.TestCase):
                 self.assertEqual(parse_yaml(f"k: {text}")["k"], value)
 
     def test_refused(self):
-        for text, line in (("a: 1\na: 2", 2), ("a: &x 1", 1), ("a: *x", 1), ("a: !t 1", 1), ("a: |\n  x", 1), ("a: b: c", 1),
+        for text, line in (("a: 1\na: 2", 2), ("a: &x 1", 1), ("a: *x", 1), ("a: !t 1", 1), ("a: |2\n  x", 1), ("a: >\n  x", 1), ("a: b: c", 1),
                            ("\ta: 1", 1), ("a:\n  - 1\n   - 2", 3), ("a: 'x", 1), ("a: [1, 2", 1), ("a: {b}", 1), ("---\na: 1", 1),
                            ("a: {[a]: 2}", 1), ("a: {{b: 1}: 2}", 1), ("a: [1,,2]", 1), ("a: [,1]", 1), ("a: {b: 1,,c: 2}", 1),
                            ("a: 1\n  b: 2", 2), ("a: 1\nb", 2), ('a: "\\q"', 1), ("a: {b: 1, b: 2}", 1), ("a: x\n  y", 2)):
@@ -795,13 +796,13 @@ class ConnectWithoutExcel(WorkDir):
     def test_refused_agents_and_options(self):
         head = "Set i / a /; Parameter p(i);\n$onEmbeddedCode Connect:\n"
         for body, error, message in (
-            ("- CSVReader:\n    file: a.csv", NotSupportedError, "agent CSVReader"),
-            ("- PythonCode:\n    code: x", NotSupportedError, "agent PythonCode"),
+            ("- SQLReader:\n    file: a.csv", NotSupportedError, "agent SQLReader"),
+            ("- DomainWriter:\n    code: x", NotSupportedError, "agent DomainWriter"),
             ("- PandasExcelReader:\n    file: a.xlsx\n    symbols: []\n    sheets: 1", NotSupportedError, "option sheets"),
             ("- PandasExcelReader:\n    symbols: []", LexError, "option file is required"),
             ("- PandasExcelReader:\n    file: a.xlsx\n    symbols:\n      - name: p", LexError, "file not found: a.xlsx"),
             ("- GAMSWriter:\n    mergeType: add", LexError, "mergeType must be one of"),
-            ("- GAMSWriter:\n    duplicateRecords: first", LexError, "duplicateRecords"),
+            ("- GAMSWriter:\n    duplicateRecords: none", LexError, "duplicateRecords"),
             ("- GAMSWriter:\n    symbols:\n      - name: q", LexError, "q is not in the Connect database"),
             ("- GAMSReader:\n    symbols:\n      - name: q", LexError, "q is not a symbol"),
             ("- GAMSWriter: {writeAll: true, symbols: [{name: typo, unsupported: 42}]}", NotSupportedError, "option unsupported"),
@@ -846,7 +847,7 @@ endEmbeddedCode r
         with self.assertRaisesRegex(NotSupportedError, "written earlier"):
             symbol = GdxSymbol("p", "par", 0, records={(): 1.0})
             run_block("- GAMSReader: {symbols: [{name: p}]}\n- GAMSWriter:\n- GAMSReader: {symbols: [{name: p, newName: q}]}",
-                      lambda name, records: symbol, str(self.dir))
+                      types.SimpleNamespace(symbol=lambda name, records: symbol, names=list), str(self.dir))
 
     def test_writer_stores_all_or_nothing(self):
         read = "- GAMSReader: {symbols: [{name: p}]}\n"
@@ -883,7 +884,7 @@ for name in ('p', 'r'):
 endEmbeddedCode sum1 last again
 """)
         self.assertEqual(self.values(ctx, "sum1"), {("a",): 1.0, ("b",): 2.0})
-        self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("b",): 2.0}))
+        self.assertEqual((self.values(ctx, "last"), self.values(ctx, "again")), ({("b",): 2.0}, {("a",): 1.0, ("b",): 2.0}))
 
     def test_replaced_records_stay_replaced(self):
         head = "Set i / a, b, c /, one(i) / a /; Parameter p(i) / a 1 /, r(i) / b 2 /, q(i) / c 3 /, v(one);\n"
@@ -1298,7 +1299,7 @@ loop(blocks,
         ctx = self.gams("$setglobal book out\n" + self.SHEETS)
         self.assertEqual(self.values(ctx, "input")["sector shares", "gdp", "endo", "-", "-", "-", "output", "2022"], 2.5)
         for task, message in (("{'ExcelWriter': {'file': 'a.xlsx', 'symbols': [{'name': 'zz'}]}}", "not in the Connect database"),
-                              ("{'GDXWriter': {}}", "agent GDXWriter")):
+                              ("{'SQLWriter': {}}", "agent SQLWriter")):
             with self.subTest(task=task), self.assertRaisesRegex(OpenGAMSError, message):
                 self.gams("embeddedCode Python:\nfrom gams.connect import ConnectDatabase\n"
                           f"ConnectDatabase('', ecdb=gams).execute({task})\nendEmbeddedCode\n")
