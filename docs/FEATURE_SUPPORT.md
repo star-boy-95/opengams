@@ -26,18 +26,21 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Switches `$onglobal`, `$onmulti`, `$onmultir`, `$ondotl`, `$oninline`, `$oneolcom`, `$onmacro`, `$onrecurse`, `$oncheckerrorlevel` and their `$off` forms | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
 | Other documented `$on`/`$off` switches | Partly Supported | `tests/test_m2_preprocessor.py` (all recorded per line; `$onundf`, `$oneps`, `$ondelim`, `$onend`, `$onembedded`, `$onuni`, `$onwarning`, `$ondotscale`, `$onepstozero` are refused when the model is run; the rest, including `$offempty`, have no effect) | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `$call`, `$call.checkerrorlevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m2_preprocessor.py` | [#11](https://github.com/star-boy-95/opengams/issues/11) |
-| `$onembeddedcode`/`$offembeddedcode` (opt-in `--allow-exec`) | Partly Supported | `tests/test_m2_preprocessor.py` (preprocessed and recorded; running it raises an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
-| `$gdxin`, `$gdxout`, `$load*`, `$unload` (incl. `a<b.dim1`) | Partly Supported | `tests/test_m2_preprocessor.py` (preprocessed and recorded; running it raises an error) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| `$onembeddedcode[S\|V]`/`$offembeddedcode` for Python (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py`, `tests/test_m3_embedded.py` (`Connect:` raises an error, [#21](https://github.com/star-boy-95/opengams/issues/21)) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| `$gdxin`, `$gdxout`, `$load`, `$loaddc`, `$loadr`, `$loadm`, `$loaddcr`, `$loaddcm`, `$unload`: renaming (`a=b`), projection (`a<b.dim1`, `a<b`, `a<=b`), fields (`p=x.l`), all labels (`a=*`) | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 
 **Preprocessor notes.** Where the GAMS documentation leaves room, or OpenGAMS differs on purpose:
 - An indented single `$name` is a directive only when `name` is a known directive that is not followed by `(`. Anything else stays code, such as a line starting with `$ flag(i)`.
 - `defined` is true for symbols with a data statement, a `$load` or an assignment.
 - `%system.fn%`, `fp` and `fe` describe the main input file; `%system.incname%` and `incline` the current one. `%system.gamsrelease%` is `55.2`.
-- `%sysenv.NAME%` is case-sensitive outside Windows.
+- `%sysenv.NAME%` prefers the exact case. Without an exact match it ignores case, as Windows does; the variable set last wins.
+- On case-sensitive file systems, `$include`, `$if exist`, GDX and Excel file names and existing paths in `$call`/`execute` commands also match when only the case differs. An exact match wins, and several inexact matches count as none.
 - `$setenv` changes `%sysenv.NAME%` and the environment of `$call` commands, not the calling process.
 - The 255-character limit on compile-time variables is not enforced; a line may grow to 80,000 characters.
 - Data redefined without `$onmulti` is accepted, although GAMS reports an error. Under `$onmulti` or `$onmultir`, data for a symbol that a statement has already changed is refused, because GAMS would apply them first.
-- Conditions that depend on a GDX load or embedded code that has not run count as false and are listed in `PreprocessedSource.assumptions`. Such a source can be preprocessed but not run.
+- GDX loads and embedded code run while preprocessing, so later directives see their results. In a dry run they are only listed; conditions that depend on them count as false and are listed in `PreprocessedSource.assumptions`.
+- `$load` and embedded code leave out records outside the declared domain and log how many; `$loaddc` and `$offfiltered` make them an error. A symbol that already has data needs `$onmulti[r]`, `$loadm` or `$loadr`.
+- Execution statements see loaded data even when they come before the `$load`, as in GAMS.
 
 ---
 
@@ -52,8 +55,9 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | `Option` (`optcr`, `optca`, `reslim`, `iterlim`, `clear`, `kill`, solver selection) | Partly Supported | `tests/test_reaudit_fixes.py`, `tests/test_m1_nonlinear.py` (`conopt4` → `ipopt` notice); wider options planned | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `Singleton Set`, `Acronyms` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | `Put` files & `put_utility` (`shell` opt-in `--allow-exec`) | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `Execute` (opt-in `--allow-exec`, built-in `gdxxrw` hook) | Not Supported | Planned in M3/M4 | [#13](https://github.com/star-boy-95/opengams/issues/13), [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| `execute_load`, `execute_unload` | Partly Supported | OGDX JSON supported (`tests/test_opengams.py`); binary `.gdx` & `execute_loaddc` in M3 | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| `execute 'command'`, `execute.checkErrorLevel`, `errorLevel` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#13](https://github.com/star-boy-95/opengams/issues/13) |
+| `execute_load`, `execute_loaddc`, `execute_unload` (renaming, projection, fields, `$` condition) for `.gdx` and `.ogdx.json` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| `embeddedCode Python:` … `endEmbeddedCode`, `pauseEmbeddedCode`, `continueEmbeddedCode` (opt-in `--allow-exec`, never in Studio) | Supported | `tests/test_m3_integration.py` | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | Large scalar `.gms` models (>2,000 terms, ~10k equations) | Supported | `tests/test_m1_nonlinear.py` | [#6](https://github.com/star-boy-95/opengams/issues/6) |
 
 ---
@@ -75,9 +79,9 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | Variable/equation `.l`, `.lo`, `.up`, `.fx`, `.m` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| Variable/equation `.scale` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Variable/equation `.scale` | Not Supported | Kept when loading and unloading GDX; the attribute itself is planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set `.tl`, `.te`, `.val`, `.pos` | Not Supported | Planned in M4 | [#15](https://github.com/star-boy-95/opengams/issues/15) |
-| Load domain projections `.dim1`–`.dim7` | Not Supported | Planned in M3 | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model options `optcr`, `optca`, `reslim`, `iterlim`, `nodlim`, `holdfixed`, `solprint`, `limrow`, `limcol` | Supported | `tests/test_reaudit_fixes.py` | — |
 | Model attrs `solvestat`, `modelstat`, `numequ`, `numvar`, `domlim`, `resusd`, `iterusd` | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |
 | Model attrs `numinfes`, `suminfes`, `optfile`, `solvelink`, `savepoint`, `resgen` | Not Supported | Planned in M4 (`solvelink` modes in Post-P3) | [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
@@ -103,8 +107,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | OGDX (`.ogdx.json`), CSV, CPLEX `.lp`, `.mps`, `.lst` listing | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
-| Binary `.gdx` (`GAMS-dev/gdx`) read & write | Not Supported | Planned in M3 | [#12](https://github.com/star-boy-95/opengams/issues/12) |
-| Built-in `gdxxrw` Excel (`.xlsx` via `openpyxl`) | Not Supported | Planned in M3 | [#13](https://github.com/star-boy-95/opengams/issues/13) |
-| Embedded Python (`gams.get`, `gams.set`, `gams.db`, `gams.ws`, `gams.wdir`, `gams.printLog`) | Not Supported | Planned in M3 (opt-in `--allow-exec`) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
+| Binary `.gdx` version 7, read (compressed or not) & write, pure Python | Supported | `tests/test_m3_binary_gdx.py` (acronym values and other GDX versions raise an error) | [#12](https://github.com/star-boy-95/opengams/issues/12) |
+| Built-in `gdxxrw` for `.xlsx` in `$call` and `execute` (optional `openpyxl`, `pip install opengams[excel]`) | Supported | `tests/test_m3_excel.py`, `tests/test_m3_integration.py` (see the notes below) | [#13](https://github.com/star-boy-95/opengams/issues/13) |
+| Embedded Python API (`gams.get`, `gams.set`, `gams.db`, `gams.ws.add_database_from_gdx`, `gams.wdir`, `gams.printLog`, `os.environ`) | Supported | `tests/test_m3_embedded.py` (label numbers, new control-API symbols and any `gams*` import raise an error) | [#14](https://github.com/star-boy-95/opengams/issues/14) |
 | GAMS Connect ETL pipeline | Not Supported | Post-MANAGE-WB Phase 3 | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | Python Modeling API (`opengams.api`), CLI, Local Studio & MIRO | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |

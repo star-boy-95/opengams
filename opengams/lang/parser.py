@@ -6,6 +6,8 @@ import re
 from typing import Any, Mapping, Optional
 
 from opengams.errors import LexError, ParseError
+from opengams.gdx.exchange import LoadItem
+from opengams.gdx.model import NA, UNDF
 from opengams.lang import ast_nodes as ast
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
@@ -28,7 +30,7 @@ DECL_KEYWORDS = {
     "while",
     "for",
     "abort",
-    "execute_unload", "execute_load",
+    "execute_unload", "execute_load", "execute_loaddc", "execute",
 }
 
 VAR_TYPE_KEYWORDS = {"free", "positive", "nonnegative", "negative", "binary", "integer"}
@@ -68,15 +70,7 @@ def parse_gams(
 
 
 def _reject_unsupported(pre: PreprocessedSource) -> None:
-    """Refuse sources whose compile-time work or switches would otherwise be silently lost."""
-    for action in pre.pending:
-        if action.kind == "embeddedcode":
-            message = "Embedded code is not yet supported (M3 #14)"
-        elif action.kind == "call":
-            continue  # only skipped because of an earlier pending action
-        else:
-            message = f"${action.kind}: Binary GDX loading not yet supported (M3 #12)"
-        raise LexError(message, action.line, 1).locate(action.origin)
+    """Refuse sources whose switches would otherwise be silently lost."""
     for line, name, value in pre.modes.events:
         if value and name in _UNIMPLEMENTED_MODES:
             raise ParseError(f"$on{name} is not yet supported by the runtime", line, 1).locate(
@@ -168,11 +162,18 @@ class GAMSParser:
             source=self.pre.text,
             source_map=self.pre.source_map,
             modes=self.pre.modes,
+            loads=self.pre.loads,
+            env=self.pre.env,
+            labels=self.pre.labels,
         )
 
     def parse_statement(self) -> ast.Statement:
         self.skip_newlines()
         tok = self.peek()
+        if tok.kind == "CODE":
+            self.advance()
+            self.consume_optional_semicolon()
+            return ast.EmbeddedCodeStmt(line=tok.line, block=self.pre.code_blocks[tok.line])
         if tok.kind != "IDENT":
             raise ParseError(f"Unexpected token {tok.value!r} at start of statement", tok.line, tok.col)
 
@@ -210,8 +211,10 @@ class GAMSParser:
             return self.parse_for_stmt()
         if kw == "abort":
             return self.parse_abort_stmt()
-        if kw in ("execute_unload", "execute_load"):
+        if kw in ("execute_unload", "execute_load", "execute_loaddc"):
             return self.parse_gdx_stmt()
+        if kw == "execute":
+            return self.parse_execute_stmt()
 
         # Otherwise: either an Equation Definition (`name(i).. lhs =e= rhs;`)
         # or an Assignment (`name(i) = expr;` / `x.up(i,j) = expr;`).
@@ -983,13 +986,44 @@ class GAMSParser:
 
     def parse_gdx_stmt(self) -> ast.GdxStmt:
         kw = self.advance()
-        action = "unload" if kw.value.lower() == "execute_unload" else "load"
+        cond = self._parse_dollar_cond_expr() if self.match("OP", "$") else None
         fname = self.expect("STRING").value
-        symbols: list[str] = []
-        while self.match("PUNCT", ","):
-            symbols.append(self.expect("IDENT").value.lower())
+        items: list[LoadItem] = []
+        while True:  # commas between the symbols are optional
+            comma = self.match("PUNCT", ",")
+            self.skip_newlines()
+            tok = self.peek()
+            if tok.kind != "IDENT" or (not comma and tok.value.lower() in DECL_KEYWORDS):
+                break
+            items.append(self._parse_load_item())
+        if comma:
+            self.expect("IDENT")
         self.consume_optional_semicolon()
-        return ast.GdxStmt(line=kw.line, action=action, filename=fname, symbols=symbols)
+        return ast.GdxStmt(
+            line=kw.line, action=kw.value.lower().removeprefix("execute_"), filename=fname, items=items, cond=cond
+        )
+
+    def _parse_load_item(self) -> LoadItem:
+        """``a``, ``a=b``, ``a=b.l``, ``a<b.dim1``, ``a<=b`` or ``a=*``."""
+        target = self.expect("IDENT").value
+        op = next((op for op in ("=", "<=", "<") if self.match("OP", op)), "")
+        if not op:
+            return LoadItem(target, target)
+        source = "*" if self.match("OP", "*") else self.expect("IDENT").value
+        suffix = self.expect("IDENT").value.lower() if self.match("OP", ".", skip_nl=False) else ""
+        return LoadItem(target, source, op, suffix)
+
+    def parse_execute_stmt(self) -> ast.ExecuteStmt:
+        kw = self.advance()
+        check = False
+        if self.match("OP", ".", skip_nl=False):
+            tok = self.expect("IDENT", skip_nl=False)
+            check = tok.value.lower() == "checkerrorlevel"
+            if not check:
+                raise ParseError(f"Unsupported statement execute.{tok.value}", tok.line, tok.col)
+        command = self.expect("STRING").value
+        self.consume_optional_semicolon()
+        return ast.ExecuteStmt(line=kw.line, command=command, check=check)
 
     def parse_assign_stmt(self) -> ast.AssignStmt:
         target = self._parse_symbol_ref()
@@ -1182,6 +1216,9 @@ class GAMSParser:
             if low == "eps":
                 self.advance()
                 return ast.NumberLit(line=tok.line, value=0.0, is_eps=True)
+            if low == "na":
+                self.advance()
+                return ast.NumberLit(line=tok.line, value=NA)
             if low == "pi":
                 self.advance()
                 return ast.NumberLit(line=tok.line, value=3.141592653589793)
@@ -1434,7 +1471,7 @@ def _parse_gams_number(text: str, line: int) -> float:
     if s == "no":
         return 0.0
     if s in ("na", "undf"):
-        return float("nan")
+        return NA if s == "na" else UNDF
     try:
         return float(s)
     except ValueError as exc:
@@ -1478,8 +1515,10 @@ def _expand_range_label(token: str, line: int = 0) -> list[str]:
     return [token]
 
 
-def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str, ...]], int]:
-    """Consume a GAMS label/tuple expression starting at `pos`.
+def _consume_label_expr(
+    text: str, pos: int, line: int, fold: bool = True
+) -> tuple[list[tuple[str, ...]], int]:
+    """Consume a GAMS label/tuple expression starting at `pos`; ``fold`` makes labels lower case.
 
     Supports:
     - Quoted single labels preserving internal dots: 'v1.0' -> [('v1.0',)]
@@ -1513,7 +1552,8 @@ def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str,
                 idx += 1
             else:
                 raise ParseError("Unterminated quoted label in data block", line)
-            return [(("".join(buf)).lower(),)], idx
+            label = "".join(buf)
+            return [(label.lower() if fold else label,)], idx
 
         # Parenthesized tuple group: (b, c, d1*d3)
         if ch == "(":
@@ -1525,7 +1565,7 @@ def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str,
                 if idx < n and text[idx] == ")":
                     idx += 1
                     break
-                sub_tuples, idx = _consume_label_expr(text, idx, line)
+                sub_tuples, idx = _consume_label_expr(text, idx, line, fold)
                 group_tuples.extend(sub_tuples)
                 while idx < n and text[idx] in (" ", "\t", "\r", "\n"):
                     idx += 1
@@ -1548,7 +1588,7 @@ def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str,
             idx += 1
         if idx == start:
             raise ParseError(f"Unexpected character {text[idx]!r} in data label", line)
-        atom = text[start:idx].lower()
+        atom = text[start:idx].lower() if fold else text[start:idx]
         expanded = _expand_range_label(atom, line)
         return [(item,) for item in expanded], idx
 
@@ -1560,18 +1600,18 @@ def _consume_label_expr(text: str, pos: int, line: int) -> tuple[list[tuple[str,
     return tuples, pos
 
 
-def _split_label_tuple(raw_label: str, line: int = 0) -> list[tuple[str, ...]]:
+def _split_label_tuple(raw_label: str, line: int = 0, fold: bool = True) -> list[tuple[str, ...]]:
     """Split a GAMS label/tuple expression into a list of element tuples."""
     s = raw_label.strip()
     if not s:
         return []
-    tuples, end_pos = _consume_label_expr(s, 0, line)
+    tuples, end_pos = _consume_label_expr(s, 0, line, fold)
     if s[end_pos:].strip():
         raise ParseError(f"Unexpected trailing text {s[end_pos:]!r} in label {raw_label!r}", line)
     return tuples
 
 
-def _parse_set_data(raw: str, line: int) -> list[ast.SetEntry]:
+def _parse_set_data(raw: str, line: int, fold: bool = True) -> list[ast.SetEntry]:
     """Parse contents inside `/ ... /` for a Set declaration."""
     entries: list[ast.SetEntry] = []
     # Split by newlines first, then by commas outside quotes and parentheses
@@ -1584,7 +1624,7 @@ def _parse_set_data(raw: str, line: int) -> list[ast.SetEntry]:
             c = chunk.strip()
             if not c:
                 continue
-            tuples, next_pos = _consume_label_expr(c, 0, line)
+            tuples, next_pos = _consume_label_expr(c, 0, line, fold)
             desc = c[next_pos:].strip().strip("'\"")
             for tup in tuples:
                 entries.append(ast.SetEntry(line=line, key=tup, description=desc))
@@ -1595,6 +1635,7 @@ def _parse_param_data(
     raw: str,
     dim: int,
     line: int,
+    fold: bool = True,
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
     """Parse contents inside `/ ... /` for a Parameter declaration."""
     data: dict[tuple[str, ...], float] = {}
@@ -1619,7 +1660,7 @@ def _parse_param_data(
             break
 
         # Consume label/tuple expression
-        tuples, pos = _consume_label_expr(raw, pos, line)
+        tuples, pos = _consume_label_expr(raw, pos, line, fold)
 
         # Skip whitespace and optional '='
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
@@ -1767,6 +1808,7 @@ def _parse_table_body(
     raw: str,
     dim: int,
     line: int,
+    fold: bool = True,
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]]]:
     """Parse a column-aligned GAMS Table body into ({(row..., col...): value}, eps_keys)."""
     lines = [ln.expandtabs(8) for ln in raw.split("\n") if ln.strip()]
@@ -1777,7 +1819,7 @@ def _parse_table_body(
         matches = list(_TABLE_TOKEN_RE.finditer(hdr_line))
         headers: list[tuple[tuple[str, ...], int, int]] = []
         for m in matches:
-            tuples = _split_label_tuple(m.group(0), line)
+            tuples = _split_label_tuple(m.group(0), line, fold)
             if len(tuples) != 1:
                 raise ParseError(f"Invalid table column header {m.group(0)!r}", line)
             headers.append((tuples[0], m.start() + offset, m.end() + offset))
@@ -1804,7 +1846,7 @@ def _parse_table_body(
         if len(toks) < 2:
             continue
 
-        row_tuples = _split_label_tuple(toks[0].group(0), line)
+        row_tuples = _split_label_tuple(toks[0].group(0), line, fold)
         if len(row_tuples) != 1:
             raise ParseError(f"Invalid table row label {toks[0].group(0)!r}", line)
         row_tup = row_tuples[0]

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 if TYPE_CHECKING:
-    from opengams.lang.preprocessor import ModeLog, SourceMap
+    from opengams.gdx.exchange import LoadItem
+    from opengams.lang.preprocessor import CodeBlock, CompileLoad, ModeLog, SourceMap
 
 
 @dataclass
@@ -295,11 +296,27 @@ class AbortStmt(Statement):
 
 @dataclass
 class GdxStmt(Statement):
-    """execute_unload / execute_load for OGDX JSON/CSV files."""
+    """execute_unload, execute_load and execute_loaddc for GDX and OGDX JSON files."""
 
-    action: str = "unload"  # 'unload' or 'load'
+    action: str = "unload"  # 'unload', 'load' or 'loaddc'
     filename: str = ""
-    symbols: list[str] = field(default_factory=list)
+    items: list[LoadItem] = field(default_factory=list)
+    cond: Optional[Expr] = None
+
+
+@dataclass
+class ExecuteStmt(Statement):
+    """execute[.checkErrorLevel] 'command';"""
+
+    command: str = ""
+    check: bool = False
+
+
+@dataclass
+class EmbeddedCodeStmt(Statement):
+    """embeddedCode ... endEmbeddedCode; ``line`` is its first preprocessed line."""
+
+    block: Optional[CodeBlock] = None
 
 
 @dataclass
@@ -309,3 +326,7 @@ class Program(Node):
     source: str = ""
     source_map: Optional[SourceMap] = None
     modes: Optional[ModeLog] = None
+    # Results of the compile phase that execution starts from
+    loads: list[CompileLoad] = field(default_factory=list)
+    env: dict[str, Optional[str]] = field(default_factory=dict)
+    labels: Callable[[], dict[str, str]] = dict

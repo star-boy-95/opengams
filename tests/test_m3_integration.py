@@ -1,0 +1,556 @@
+"""M3 integration tests: GDX, Excel and embedded Python in preprocessor and runtime (#12, #13, #14).
+
+The last class runs MANAGE-WB's compile phase for real and is skipped unless
+OPENGAMS_MANAGE_WB_DIR is set.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+from opengams import run_gams
+from opengams.cli import main as cli_main
+from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
+from opengams.gdx.binary import GdxFile, write_gdx
+from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
+from opengams.lang.external import fix_case, ignore_case
+from opengams.lang.preprocessor import preprocess_gams
+from opengams.studio.server import handle_export_request, handle_run_request
+
+HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
+posix = unittest.skipIf(os.name == "nt", "POSIX shell commands")
+
+
+def one_dim(*labels):
+    return {(label,): "" for label in labels}
+
+
+class DataCase(unittest.TestCase):
+    """A working directory with ``data.gdx``."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = os.path.realpath(tmp.name)
+        write_gdx(self.path("data.gdx"), [
+            GdxSymbol("i", "set", 1, "places", ["*"], records={("Seattle",): "north west", ("Topeka",): "", ("Chicago",): ""}),
+            GdxSymbol("j", "alias", 1, alias_of="i"),
+            GdxSymbol("d", "par", 2, "distance", ["i", "t"], records={
+                ("Topeka", "2020"): 2.5, ("Seattle", "2021"): EPS, ("Chicago", "2019"): math.inf}),
+            GdxSymbol("s", "par", records={(): 7.0}),
+            GdxSymbol("x", "var", 1, "", ["i"], "positive", {("Seattle",): (1.0, EPS, 0.0, 9.0, 2.0),
+                                                              ("Topeka",): (0.0, 3.0, 0.0, math.inf, 1.0)}),
+            GdxSymbol("e", "equ", 1, "", ["*"], "g", {("Topeka",): (4.0, 5.0, 4.0, math.inf, 1.0)}),
+        ])
+
+    def path(self, *names):
+        return os.path.join(self.dir, *names)
+
+    def pp(self, src, **kw):
+        return preprocess_gams(src, base_dir=self.dir, **kw)
+
+    def run_gams(self, src, **kw):
+        return run_gams(src, base_dir=self.dir, **kw)
+
+    def code(self, src, **kw):
+        return [line.strip() for line in self.pp(src, **kw).lines if line.strip()]
+
+
+class CompileTimeLoadTests(DataCase):
+    def test_loaded_data_drive_directives_and_model(self):
+        ctx = self.run_gams(
+            "Set i; Parameter d(i,*); Scalar s, n / 0 /, found / 0 /;\n"
+            "$gdxin data.gdx\n$load i d s\n$gdxin\n"
+            "$if defined i $eval n card(i)\n$ife %n%=3 n = %n%;\n$if uelexist topeka found = 1;\n"
+            "$ife s=7 found = found + 1;\nScalar eps_seen / 0 /;\neps_seen$d('seattle','2021') = 1;\n"
+        )
+        self.assertEqual(ctx.sets["i"].members_1d(), ["seattle", "topeka", "chicago"])
+        self.assertEqual(ctx.sets["i"].element_descs, {("seattle",): "north west"})
+        self.assertEqual(ctx.params["d"].values[("chicago", "2019")], math.inf)
+        self.assertEqual(ctx.params["d"].eps_keys, {("seattle", "2021")})
+        self.assertEqual([ctx.params[p].get(()) for p in ("n", "found", "eps_seen", "s")], [3, 2, 1, 7])
+
+    def test_nothing_stays_pending(self):
+        pre = self.pp("Set i;\n$gdxin data\n$load i\n$gdxin\n$ife card(i)=3 x=1;\n")
+        self.assertEqual((pre.pending, pre.assumptions), ([], []))
+
+    def test_projection_rename_and_universe(self):
+        src = (
+            "Set a, t, back, u, k, one;\n$gdxin data.gdx\n"
+            "$load a=i t<d.dim2 back<d.dim1 u=* one<j\n$gdxin\n"
+        )
+        sets = self.run_gams(src).sets
+        self.assertEqual(sets["a"].members_1d(), ["seattle", "topeka", "chicago"])
+        self.assertEqual(sorted(sets["t"].members_1d()), ["2019", "2020", "2021"])
+        self.assertEqual(sorted(sets["back"].members_1d()), ["chicago", "seattle", "topeka"])
+        self.assertEqual(len(sets["u"].elements), 6)
+        self.assertEqual(sets["one"].element_descs, {("seattle",): "north west"})
+
+    def test_projection_by_domain_name(self):
+        write_gdx(self.path("p.gdx"), [GdxSymbol("c", "par", 3, "", ["i", "k", "i"], records={("a", "b", "z"): 1.0})])
+        for op, expected in (("<", ["z"]), ("<=", ["a"])):
+            with self.subTest(op=op):
+                ctx = self.run_gams(f"Set i;\n$gdxin p.gdx\n$load i{op}c\n")
+                self.assertEqual(ctx.sets["i"].members_1d(), expected)
+        with self.assertRaisesRegex(LexError, "give the position"):
+            self.pp("Set q;\n$gdxin p.gdx\n$load q<c\n")
+
+    def test_dimension_suffix_out_of_range(self):
+        for suffix in ("dim0", "dim3", "dimx", "foo"):
+            with self.subTest(suffix=suffix), self.assertRaises(LexError):
+                self.pp(f"Set q;\n$gdxin data.gdx\n$load q<d.{suffix}\n")
+
+    def test_domain_filter_and_check(self):
+        head = "Set r / Topeka /; Parameter d(r,*);\n$gdxin data.gdx\n"
+        self.assertEqual(self.run_gams(head + "$load d").params["d"].values, {("topeka", "2020"): 2.5})
+        self.assertIn("2 record(s) outside the domain", self.pp(head + "$load d").log[0])
+        for strict in ("$loaddc d", "$loaddcm d", "$loaddcr d", "$offfiltered\n$load d"):
+            with self.subTest(strict=strict), self.assertRaisesRegex(LexError, "Domain violation.*'d'") as ctx:
+                self.pp(head + strict)
+            self.assertEqual(ctx.exception.line, 3 + strict.count("\n"))
+
+    def test_existing_data_needs_multi(self):
+        head = "Set i / Boston /;\n$gdxin data.gdx\n"
+        with self.assertRaisesRegex(LexError, "already has data"):
+            self.pp(head + "$load i")
+        merged = ["boston", "seattle", "topeka", "chicago"]
+        for load, expected in (("$loadm i", merged), ("$onmulti\n$load i", merged),
+                               ("$loadr i", merged[1:]), ("$onmultir\n$load i", merged[1:])):
+            with self.subTest(load=load):
+                self.assertEqual(self.run_gams(head + load).sets["i"].members_1d(), expected)
+                self.assertEqual(self.pp(f"{head}{load}\n$eval n card(i)\n$log %n%").log, [str(len(expected))])
+
+    def test_errors(self):
+        for load, message in (
+            ("$load nope", "not a declared"), ("$load i=nope", "not in the file"), ("$load i=s", "is a parameter"),
+            ("$load p=d", "dimension"), ("$load p<d.dim1", "only a set"), ("$load i=x.l", "into a parameter"),
+        ):
+            with self.subTest(load=load), self.assertRaisesRegex(LexError, message) as ctx:
+                self.pp(f"Set i; Parameter p(i);\n$gdxin data.gdx\n{load}\n", filename="m.gms")
+            self.assertEqual((ctx.exception.file, ctx.exception.line), ("m.gms", 3))
+        Path(self.path("bad.gdx")).write_text("hello")
+        for name, message in (("missing.gdx", "not found"), ("bad.gdx", "neither a GDX nor")):
+            with self.subTest(name=name), self.assertRaisesRegex(LexError, message):
+                self.pp(f"$gdxin {name}\n")
+
+    def test_statements_before_the_load_see_the_data(self):
+        ctx = self.run_gams("Scalar s, a;\na = s;\ns = 1;\n$gdxin data.gdx\n$load s\n")
+        self.assertEqual([ctx.params[p].get(()) for p in ("a", "s")], [7, 1])
+
+    def test_domain_loaded_inside_a_declaration(self):
+        ctx = self.run_gams("Set i\n$gdxin data.gdx\n$load i\n  sub(i) / Topeka /;\n")
+        self.assertEqual(ctx.sets["sub"].members_1d(), ["topeka"])
+
+    def test_variables_equations_and_fields(self):
+        ctx = self.run_gams(
+            "Set i; Parameter lev(i); Positive Variable x(i); Equation e(i);\n$gdxin data.gdx\n$load i x e lev=x.l\n"
+        )
+        x = ctx.vars["x"]
+        self.assertEqual((x.level, x.upper, x.scale), ({("seattle",): 1.0}, {("seattle",): 9.0}, {("seattle",): 2.0}))
+        self.assertTrue(is_eps(x.marginal[("seattle",)]))
+        self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5.0})
+        self.assertEqual(ctx.params["lev"].values, {("seattle",): 1.0})
+
+    def test_parameter_override_wins_over_load(self):
+        ctx = self.run_gams("Scalar s;\n$gdxin data.gdx\n$load s\n", param_overrides={"s": 3})
+        self.assertEqual(ctx.params["s"].get(()), 3)
+
+    def test_list_contents(self):
+        log = self.pp("$gdxin data.gdx\n$load\n").log[0]
+        for part in ("i (set, 1)", "d (par, 2)", "x (var, 1)"):
+            self.assertIn(part, log)
+
+    def test_unload(self):
+        self.pp("Set i 'cities' / Aa 'text', Bb /, k(i) / bb /;\nParameter p(i) / aa 1, bb eps /;\n"
+                "Table t(i,*)\n     X1  x2\nAa   1\nBb       4\n;\n"
+                "$gdxout out\n$unload i k p=q t\n$gdxout\n")
+        with GdxFile(self.path("out.gdx")) as gdx:
+            symbols = gdx.load_all()
+        self.assertEqual([s.name for s in symbols.values()], ["i", "k", "q", "t"])
+        self.assertEqual((symbols["i"].text, symbols["i"].records), ("cities", {("Aa",): "text", ("Bb",): ""}))
+        self.assertEqual(symbols["k"].domain, ["i"])
+        self.assertTrue(is_eps(symbols["q"].records[("Bb",)]))
+        self.assertEqual(symbols["t"].records, {("Aa", "X1"): 1.0, ("Bb", "x2"): 4.0})
+
+    def test_unload_everything_and_containment(self):
+        self.pp("Set i / a /; Scalar s / 2 /;\n$gdxout all.gdx\n$unload\n")
+        with GdxFile(self.path("all.gdx")) as gdx:
+            self.assertEqual(list(gdx.symbols), ["i", "s"])
+        with self.assertRaisesRegex(LexError, "may only write below"):
+            self.pp("$gdxout ../escape.gdx\n")
+
+    def test_set_references_in_data_are_known(self):
+        log = self.pp(
+            "Set a / X, y /, none(*) / /, b / set.a, #a, z, set.none /, m(*,*) / l.set.a, (set.a).r /;\n"
+            "$eval n card(b)\n$eval m card(m)\n$log %n% %m%\n"
+        ).log
+        self.assertEqual(log, ["3 4"])
+
+
+class RuntimeLoadTests(DataCase):
+    def test_gdxcompress(self):
+        for value in ("0", "1"):
+            self.run_gams(f"$setenv GDXCOMPRESS {value}\nSet i / a /;\n$gdxout c.gdx\n$unload i\n$gdxout\n"
+                          "execute_unload 'r.gdx', i;")
+            for name in ("c.gdx", "r.gdx"):
+                with GdxFile(self.path(name)) as gdx:
+                    self.assertEqual((gdx.compressed, len(gdx.load("i").records)), (value == "1", 1))
+
+    def test_round_trip_keeps_values_text_and_spelling(self):
+        self.run_gams(
+            "Set i 'cities' / Seattle 'north west', Topeka /, t / 2020*2021 /;\nAlias (i, ip);\n"
+            "Parameter d(i,t) 'dist' / Seattle.2020 0.1, Topeka.2021 eps /, big / inf /, low / -inf /, miss / na /;\n"
+            "Positive Variable x(i); x.l(i) = 3; x.up('topeka') = 8;\n"
+            "Equation g(i); g(i).. x(i) =g= 1;\nexecute_unload 'out.gdx';\n"
+        )
+        with GdxFile(self.path("out.gdx")) as gdx:
+            s = gdx.load_all()
+        self.assertEqual(s["i"].records, {("Seattle",): "north west", ("Topeka",): ""})
+        self.assertEqual((s["ip"].kind, s["ip"].alias_of), ("alias", "i"))
+        self.assertEqual((s["d"].text, s["d"].domain), ("dist", ["i", "t"]))
+        self.assertEqual(s["d"].records[("Seattle", "2020")], 0.1)
+        self.assertTrue(is_eps(s["d"].records[("Topeka", "2021")]))
+        self.assertEqual((s["big"].records[()], s["low"].records[()]), (math.inf, -math.inf))
+        self.assertTrue(is_na(s["miss"].records[()]))
+        self.assertEqual((s["x"].subtype, s["x"].records[("Topeka",)]), ("positive", (3.0, 0.0, 0.0, 8.0, 1.0)))
+        self.assertEqual(s["g"].subtype, "g")
+        ctx = self.run_gams(
+            "Set i, t; Parameter d(i,t), big, low, miss; Positive Variable x(i);\n"
+            "execute_load 'out.gdx', i, t, d, big low miss, x;\nScalar isna / 0 /; isna$(miss = na) = 1;\n"
+        )
+        self.assertEqual(ctx.params["d"].values[("seattle", "2020")], 0.1)
+        self.assertEqual(ctx.params["d"].eps_keys, {("topeka", "2021")})
+        self.assertEqual((ctx.params["big"].get(()), ctx.params["isna"].get(())), (math.inf, 1.0))
+        self.assertEqual(ctx.vars["x"].upper, {("topeka",): 8.0})
+
+    def test_filter_check_rename_and_projection(self):
+        head = "Set r / Topeka /, t; Parameter q(r,*); Parameter lv(*);\n"
+        ctx = self.run_gams(head + "execute_load 'data', q=d t<d.dim2, lv=x.l;")
+        self.assertEqual(ctx.params["q"].values, {("topeka", "2020"): 2.5})
+        self.assertEqual(sorted(ctx.sets["t"].members_1d()), ["2019", "2020", "2021"])
+        self.assertEqual(ctx.params["lv"].values, {("seattle",): 1.0})
+        self.assertIn("2 record(s) outside", ctx.log[0])
+        with self.assertRaisesRegex(EvaluationError, "Domain violation.*Seattle|Domain violation.*Chicago") as err:
+            self.run_gams(head + "\nexecute_loaddc 'data.gdx', q=d;", filename="m.gms")
+        self.assertEqual((err.exception.file, err.exception.line), ("m.gms", 3))
+
+    def test_failed_load_changes_nothing(self):
+        src = "Set i / keep /; Parameter p(*) / a 1 /;\n%s\n"
+        from opengams.lang.runtime import GAMSRuntime
+
+        runtime = GAMSRuntime(base_dir=self.dir)
+        with self.assertRaises(EvaluationError):
+            runtime.run_source(src % "execute_load 'data.gdx', i, p=nope;")
+        self.assertEqual(runtime.ctx.sets["i"].members_1d(), ["keep"])
+
+    def test_set_and_its_dependents_in_one_statement(self):
+        ctx = self.run_gams("Set i / old /; Parameter d(i,*);\nexecute_loaddc 'data.gdx', i, d;")
+        self.assertEqual(len(ctx.params["d"].values) + len(ctx.params["d"].eps_keys - set(ctx.params["d"].values)), 3)
+
+    def test_statement_forms(self):
+        ctx = self.run_gams(
+            "Scalar s, a / 0 /;\nexecute_load$(a = 1) 'missing.gdx' s;\nexecute_load 'data.gdx' s\nScalar b;\n"
+            "b = s;\nexecute_unload$(s = 7) 'c.gdx' s=renamed b;\n"
+        )
+        self.assertEqual(ctx.params["b"].get(()), 7)
+        with GdxFile(self.path("c.gdx")) as gdx:
+            self.assertEqual(list(gdx.symbols), ["renamed", "b"])
+        with self.assertRaises(ParseError):
+            self.run_gams("Scalar s; execute_load 'data.gdx', s, ;")
+
+    def test_ogdx_by_name_and_content(self):
+        self.run_gams("Set i / A, b /; Parameter p(i) / a 1, b eps /; execute_unload 'x.ogdx.json', i, p;")
+        self.assertTrue(Path(self.path("x.ogdx.json")).read_text().startswith("{"))
+        os.rename(self.path("x.ogdx.json"), self.path("y.gdx"))
+        ctx = self.run_gams("Set i, k; Parameter p(i);\n$gdxin y.gdx\n$load i k<p.dim1\n$gdxin\nexecute_load 'y.gdx', p;")
+        self.assertEqual(ctx.params["p"].values.get(("a",)), 1.0)
+        self.assertEqual(ctx.params["p"].eps_keys, {("b",)})
+        self.assertEqual(ctx.sets["k"].members_1d(), ["a", "b"])
+
+    def test_load_everything_declares_what_is_missing(self):
+        ctx = self.run_gams("execute_load 'data.gdx';")
+        self.assertEqual(ctx.params["s"].get(()), 7)
+        self.assertEqual(ctx.sets["i"].members_1d(), ["seattle", "topeka", "chicago"])
+        self.assertEqual(ctx.vars["x"].upper, {("seattle",): 9.0})
+
+    def test_na_and_undf(self):
+        write_gdx(self.path("n.gdx"), [GdxSymbol("p", "par", 1, records={("a",): NA, ("b",): UNDF, ("c",): 1.0})])
+        head = "Parameter p(*); Scalar n / 0 /;\n$gdxin n.gdx\n$load p\n$gdxin\n"
+        ctx = self.run_gams(head + "n$p('a') = n + 1; n$p('b') = n + 1; n$(p('a') <> 1) = n + 1; p('c') = p('a') + 1;"
+                                   "execute_unload 'o.gdx', p;")
+        self.assertEqual(ctx.params["n"].get(()), 3)
+        with GdxFile(self.path("o.gdx")) as gdx:
+            records = gdx.load("p").records
+        self.assertTrue(is_na(records[("a",)]) and math.isnan(records[("b",)]) and not is_na(records[("b",)]))
+        with self.assertRaisesRegex(EvaluationError, "Cannot order NA"):
+            self.run_gams(head + "n$(p('a') > 1) = 1;")
+
+
+class ExecuteTests(DataCase):
+    def test_refused_by_default_and_in_studio(self):
+        marker = self.path("marker")
+        for src in (f"execute 'echo x > {marker}';", f"embeddedCode Python:\nopen(r'{marker}','w')\nendEmbeddedCode\n",
+                    "execute 'gdxxrw i=a.xlsx o=b.gdx';"):
+            with self.subTest(src=src):
+                with self.assertRaisesRegex(EvaluationError, "--allow-exec"):
+                    self.run_gams(src)
+                with self.assertRaisesRegex(OpenGAMSError, "--allow-exec|restricted"):
+                    self.run_gams(src, allow_exec=True, allow_file_io=False)
+                for handler in (handle_run_request, handle_export_request):
+                    status, _ = handler({"source": src, "format": "json", "allow_exec": True})
+                    self.assertGreaterEqual(status, 400)
+                self.assertFalse(os.path.exists(marker))
+
+    def test_studio_reads_and_writes_no_data_files(self):
+        for src in (f"$gdxin {self.path('data.gdx')}\n", f"$gdxout {self.path('o.gdx')}\n",
+                    f"Scalar s; execute_load '{self.path('data.gdx')}', s;",
+                    f"Scalar s / 1 /; execute_unload '{self.path('o.gdx')}', s;",
+                    "$onembeddedcode Python:\n$offembeddedcode\n", "$call gdxxrw i=a.xlsx\n"):
+            with self.subTest(src=src):
+                self.assertGreaterEqual(handle_run_request({"source": src})[0], 400)
+        self.assertFalse(os.path.exists(self.path("o.gdx")))
+
+    def test_check_only_runs_nothing(self):
+        from opengams.lang.runtime import GAMSRuntime
+
+        runtime = GAMSRuntime(base_dir=self.dir, allow_exec=True, check_only=True)
+        runtime.run_source("execute 'echo x > a';\nembeddedCode Python:\nopen('b','w')\nendEmbeddedCode\n"
+                           "Scalar s / 1 /; execute_unload 'c.gdx', s;")
+        self.assertEqual(os.listdir(self.dir), ["data.gdx"])
+
+    @posix
+    def test_lp_export_carries_out_what_the_model_needs(self):
+        model = "Free Variable z; Equation e; e.. z =e= s; Model m / all /; Solve m minimizing z using lp;\n"
+        for name, steps in (
+            ("execute", "execute 'cp seven.gdx s.gdx';\nexecute_load 's.gdx', s;\n"),
+            ("embedded", "embeddedCode Python:\ngams.set('s', 7)\nendEmbeddedCode s;\n"),
+            ("unload", "Scalar t / 7 /;\nexecute_unload 's.gdx', t=s;\nexecute_load 's.gdx', s;\n"),
+        ):
+            with self.subTest(name=name):
+                write_gdx(self.path("seven.gdx"), [GdxSymbol("s", "par", records={(): 7.0})])
+                write_gdx(self.path("s.gdx"), [GdxSymbol("s", "par", records={(): 1.0})])
+                Path(self.path("m.gms")).write_text(f"Scalar s / 0 /;\n{steps}{model}")
+                out = self.path("m.lp")
+                self.assertEqual(cli_main(["export", self.path("m.gms"), "--format", "lp", "--allow-exec", "-o", out]), 0)
+                self.assertRegex(Path(out).read_text(), r"= 7\b")
+
+    @posix
+    def test_execute_and_errorlevel(self):
+        ctx = self.run_gams(
+            "$setenv MODE on\nScalar a, b;\nexecute 'echo $MODE > made.txt';\na = errorlevel;\n"
+            "execute 'exit 3';\nb = errorlevel;\nexecute 'echo hello';\n", allow_exec=True)
+        self.assertEqual(Path(self.path("made.txt")).read_text(), "on\n")
+        self.assertEqual([ctx.params[p].get(()) for p in "ab"], [0, 3])
+        self.assertEqual(ctx.log, ["hello"])
+        with self.assertRaisesRegex(EvaluationError, "return code 3"):
+            self.run_gams("execute.checkErrorLevel 'exit 3';", allow_exec=True)
+
+    @unittest.skipUnless(HAS_OPENPYXL, "openpyxl is not installed")
+    def test_gdxxrw_in_call_and_execute(self):
+        ctx = self.run_gams(
+            "Set i / Aa, Bb /; Parameter p(i,*) / Aa.x 1.5, Bb.y 2 /;\nexecute_unload 'p.gdx', p;\n"
+            "$onecho > how.txt\npar=p rng=Data!B2 rdim=1 cdim=1\n$offecho\n"
+            "execute 'GDXXRW.EXE i=p.gdx o=p.xlsx @how.txt';\n", allow_exec=True)
+        self.assertIn("gdxxrw", " ".join(ctx.log).lower())
+        ctx = self.run_gams(
+            "Parameter p(*,*);\n$call 'gdxxrw.exe input=\"p.xlsx\" output=back.gdx par=p rng=Data!B2 rdim=1 cdim=1'\n"
+            "$gdxin back.gdx\n$loaddc p\n$gdxin\n$if errorlevel 1 $abort failed\n", allow_exec=True)
+        self.assertEqual(ctx.params["p"].values, {("aa", "x"): 1.5, ("bb", "y"): 2.0})
+
+    @unittest.skipIf(HAS_OPENPYXL, "openpyxl is installed")
+    def test_missing_openpyxl_is_named(self):
+        Path(self.path("p.xlsx")).write_bytes(b"")
+        with self.assertRaisesRegex(LexError, r"pip install opengams\[excel\]"):
+            self.pp("$call gdxxrw i=p.xlsx o=p.gdx par=p rng=A1\n", allow_exec=True)
+
+
+class EmbeddedCodeTests(DataCase):
+    def test_compile_time_reads_and_writes_symbols(self):
+        ctx = self.run_gams(
+            "Set i; Set tag(*), pair(*,i); Scalar big;\n$gdxin data.gdx\n$load i\n$gdxin\n"
+            "$onEmbeddedCode Python:\n  labels = gams.get('i')\n  gams.set('tag', ['c-' + s for s in labels])\n"
+            "  gams.set('pair', [('c-' + s, s) for s in labels])\n  gams.set('big', [len(list(labels))])\n"
+            "$offEmbeddedCode tag pair, big\n$eval n card(tag)\nScalar n / %n% /;\n", allow_exec=True)
+        self.assertEqual(ctx.sets["tag"].members_1d(), ["c-seattle", "c-topeka", "c-chicago"])
+        self.assertIn(("c-topeka", "topeka"), ctx.sets["pair"].element_set)
+        self.assertEqual([ctx.params[p].get(()) for p in ("big", "n")], [3, 3])
+
+    def test_labels_keep_their_spelling(self):
+        pre = self.pp("Set r / GHA, Usa /;\n$onEmbeddedCode Python:\ngams.printLog(','.join(gams.get('r')))\n"
+                      "$offEmbeddedCode\n", allow_exec=True)
+        self.assertEqual(pre.log, ["GHA,Usa"])
+        pre = self.pp("$onEmbeddedCode Python:\ngams.printLog(gams.wdir)\n$offEmbeddedCode\n$log %gams.wdir%\n",
+                      allow_exec=True)
+        self.assertEqual(pre.log[0], pre.log[1])
+
+    def test_environment_reaches_directives_but_not_the_process(self):
+        before = dict(os.environ)
+        src = (
+            "$onEmbeddedCode Python:\nimport os\nos.environ['OG_nutcont'] = 'on'\nos.environ['OG_Two'] = 'a'\n"
+            "$offEmbeddedCode\n$ifi '%sysenv.OG_nutCont%'=='on' x=1;\n$if setenv OG_two y=1;\n"
+        )
+        self.assertEqual(self.code(src, allow_exec=True), ["x=1;", "y=1;"])
+        self.assertEqual(dict(os.environ), before)
+
+    def test_exact_case_has_priority(self):
+        src = "$setenv Og_X lower\n$setenv OG_X upper\n$log %sysenv.Og_X% %sysenv.OG_X% %sysenv.og_x%\n"
+        self.assertEqual(self.pp(src).log, ["lower upper upper"])
+        self.assertEqual(self.pp("$setenv og_y 1\n$setenv OG_Y 2\n$dropenv OG_Y\n$if setenv OG_Y $log no\n").log, [])
+
+    def test_domains_and_multi_apply_to_outputs(self):
+        head = "Set i / a, b /, s(i);\n"
+        block = "$onEmbeddedCode Python:\ngams.set('s', ['a', 'zz'])\n$offEmbeddedCode s\n"
+        self.assertEqual(self.run_gams(head + block, allow_exec=True).sets["s"].members_1d(), ["a"])
+        with self.assertRaisesRegex(LexError, "Domain violation"):
+            self.pp(head + "$offfiltered\n" + block, allow_exec=True)
+        with self.assertRaisesRegex(LexError, "already has data"):
+            self.pp(head + block + block, allow_exec=True)
+
+    def test_error_lines(self):
+        src = "x\n\n$onEmbeddedCode Python:\na = 1\nb = 1 / 0\n$offEmbeddedCode\n"
+        with self.assertRaisesRegex(LexError, "ZeroDivisionError") as err:
+            self.pp(src, filename="m.gms", allow_exec=True)
+        self.assertEqual((err.exception.file, err.exception.line), ("m.gms", 5))
+        with self.assertRaisesRegex(EvaluationError, "ZeroDivisionError") as err:
+            self.run_gams("$onecho > z.txt\n$offecho\n\nembeddedCode Python:\na = 1\nb = 1 / 0\nendEmbeddedCode\n",
+                          filename="m.gms", allow_exec=True)
+        self.assertEqual((err.exception.file, err.exception.line), ("m.gms", 6))
+
+    def test_connect_and_other_languages(self):
+        for src in ("$onEmbeddedCode Connect:\n- CSVReader:\n$offEmbeddedCode\n",
+                    "embeddedCode Connect:\n- CSVReader:\nendEmbeddedCode\n",
+                    "$onEmbeddedCode Python:\nfrom gams.connect import ConnectDatabase\n$offEmbeddedCode\n"):
+            with self.subTest(src=src), self.assertRaisesRegex(NotSupportedError, "#21") as err:
+                self.run_gams(src, allow_exec=True, filename="m.gms")
+            self.assertEqual(err.exception.file, "m.gms")
+
+    def test_runtime_block(self):
+        ctx = self.run_gams(
+            "Set i / Aa, Bb /; Parameter p(i), q(i); Scalar n / 2 /, after;\np('aa') = 4; p('bb') = eps;\n"
+            "if(n = 2,\n  embeddedCode Python:\n    r = [(k, v * 2) for k, v in gams.get('p') if k == 'Aa']\n"
+            "    keep = 5\n    gams.set('q', r + [('zz', 1.0)])\n  pauseEmbeddedCode q\n);\nn = q('aa');\n"
+            "continueEmbeddedCode:\ngams.set('after', keep + list(gams.get('n'))[0])\nendEmbeddedCode after;\n",
+            allow_exec=True)
+        self.assertEqual(ctx.params["q"].values, {("aa",): 8.0})
+        self.assertEqual(ctx.params["after"].get(()), 13)
+        with self.assertRaisesRegex(EvaluationError, "without a preceding"):
+            self.run_gams("continueEmbeddedCode:\nx = 1\nendEmbeddedCode\n", allow_exec=True)
+
+    def test_runtime_environment_reaches_execute(self):
+        src = "embeddedCode Python:\nimport os\nos.environ['OG_M'] = 'v1'\nendEmbeddedCode\nexecute 'echo $OG_M > m.txt';\n"
+        if os.name != "nt":
+            self.run_gams(src, allow_exec=True)
+            self.assertEqual(Path(self.path("m.txt")).read_text(), "v1\n")
+        self.assertNotIn("OG_M", os.environ)
+
+    def test_database_view_at_compile_time(self):
+        src = (
+            "Set i 'cities' / a /; Alias (i, ii); Parameter p(i); Variable x(i); Equation e(i) 'bal';\nModel m / all /;\n"
+            "$onEmbeddedCode Python:\nkinds = {GamsSet: 'S', GamsParameter: 'P', GamsVariable: 'V', GamsEquation: 'E'}\n"
+            "for s in gams.db:\n    gams.printLog(s.name + kinds.get(type(s), '?') + s.text)\n$offEmbeddedCode\n"
+        )
+        log = self.pp(src, allow_exec=True).log
+        for expected in ("iScities", "pP", "xV", "eEbal"):
+            self.assertIn(expected, log)
+
+    def test_unknown_output(self):
+        with self.assertRaises(LexError):
+            self.pp("Set a;\n$onEmbeddedCode Python:\npass\n$offEmbeddedCode a\n", allow_exec=True)
+        with self.assertRaises(LexError):
+            self.pp("$onEmbeddedCode Python:\ngams.set('zz', ['a'])\n$offEmbeddedCode zz\n", allow_exec=True)
+
+
+class CaseFallbackTests(DataCase):
+    def test_names_differing_in_case(self):
+        os.makedirs(self.path("inc", "shockFiles"))
+        Path(self.path("inc", "shockFiles", "None.inc")).write_text("x=1;\n")
+        self.assertEqual(self.code("$include inc/shockfiles/none.inc\n"), ["x=1;"])
+        self.assertEqual(self.code("$include INC\\SHOCKFILES\\NONE.inc\n"), ["x=1;"])
+        self.assertEqual(self.code("$if exist Inc/shockfiles/none.INC y=1;\n$if dexist inc/ShockFiles z=1;\n"),
+                         ["y=1;", "z=1;"])
+        src = "Scalar s;\n$gdxin DATA.gdx\n$load s\n$gdxin\nexecute_load 'Data.GDX', s;"
+        self.assertEqual(self.run_gams(src).params["s"].get(()), 7)
+
+    def test_exact_name_wins_and_ambiguity_is_no_match(self):
+        folder = self.path("c")
+        os.makedirs(folder)
+        for name in ("ab", "AB"):
+            Path(folder, name).write_text(name)
+        if len(os.listdir(folder)) < 2:
+            self.skipTest("file system ignores case")
+        self.assertEqual(ignore_case(os.path.join(folder, "AB")), os.path.join(folder, "AB"))
+        with self.assertLogs("opengams.lang.external", "WARNING"):
+            self.assertIsNone(ignore_case(os.path.join(folder, "Ab")))
+
+    @posix
+    def test_shell_commands(self):
+        os.makedirs(self.path("dat"))
+        Path(self.path("dat", "BridgeFile.txt")).write_text("b")
+        for command in ('cp "dat/Bridgefile.txt" out1.txt', "cp Dat/bridgefile.txt out1.txt", "cp dat/bridge*.txt out1.txt"):
+            with self.subTest(command=command):
+                fixed = fix_case(command, self.dir)
+                self.assertEqual(fixed.lower(), command.lower())
+                if "*" not in command:
+                    self.pp(f"$call {command}\n$if errorlevel 1 $abort failed\n", allow_exec=True)
+                    self.assertEqual(Path(self.path("out1.txt")).read_text(), "b")
+        self.assertEqual(fix_case("cp nowhere/x new/y", self.dir), "cp nowhere/x new/y")
+
+
+MANAGE_WB = os.environ.get("OPENGAMS_MANAGE_WB_DIR")
+
+
+@unittest.skipUnless(MANAGE_WB and HAS_OPENPYXL, "needs OPENGAMS_MANAGE_WB_DIR and openpyxl")
+class ManageWBCompileGate(unittest.TestCase):
+    """The compile phase of both programs, with GDX, Excel, embedded Python and $call carried out."""
+
+    BASELINE = ["RegGtapName=GHA", "bridgeFile=BaseBridge_GHA_GTAP_9", "lastYear=2100", "lastSimYear=2050",
+                "shk_file=none", "nlpSolver=ipopt"]
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        source, cls.root = Path(MANAGE_WB), Path(tmp.name).resolve()
+        for folder in ("inc", "mac", "opt", "dat"):
+            shutil.copytree(source / folder, cls.root / folder)
+        for folder in ("gui", "reg", "sav", "res"):
+            (cls.root / folder).mkdir()
+        shutil.copy(source / "gui" / "manage.xml", cls.root / "gui")
+        for name in ("gtapSamV6.gms", "run.gms"):
+            shutil.copy(source / name, cls.root)
+
+    def compile(self, name, task, *settings):
+        subprocess.run([sys.executable, self.root / "mac" / "settings.py", task, *settings], check=True)
+        start = time.perf_counter()
+        pre = preprocess_gams((self.root / name).read_text(encoding="utf-8"), base_dir=str(self.root), filename=name,
+                              allow_exec=True, gams_args={"optdir": "opt"})
+        print(f"\n{name}: {time.perf_counter() - start:.2f} s, {len(pre.loads)} loads, "
+              f"{sum(len(load.symbol.records) for load in pre.loads)} records")
+        self.assertEqual((pre.pending, pre.assumptions), ([], []))
+        return pre, {load.name: load.symbol.records for load in pre.loads}
+
+    def test_compile_phase(self):
+        pre, loads = self.compile("gtapSamV6.gms", "Prepare GTAP SAM", "Version=gtapData9", "regName=GHA", "QCPSolver=IPOPT")
+        self.assertEqual((pre.env["GTAPPower"], pre.env["foundRegact"]), ("off", "true"))
+        self.assertEqual((len(loads["ag"]), len(loads["rg"]), len(loads["sac0"])), (57, 140, 216))
+        # run.gms reads the workbook that the first program has put into reg/GHA
+        pre, loads = self.compile("run.gms", "Baseline", *self.BASELINE)
+        self.assertEqual({k: pre.env[k] for k in ("baseYear", "GTAPVersion", "macc_found", "GTAP9", "skipGtapEmis")},
+                         {"baseYear": "2014", "GTAPVersion": "GTAPData9", "macc_found": "on", "GTAP9": "on",
+                          "skipGtapEmis": "off"})
+        self.assertGreater(len(loads["is"]), 200)
+        self.assertNotIn(" TOFP", {label for records in loads.values() for key in records for label in key})
+        self.assertRegex(pre.text, r"(?i)kill=e_\w+")  # written by embedded code from gams.db
+
+
+if __name__ == "__main__":
+    unittest.main()

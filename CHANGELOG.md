@@ -9,9 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Full GAMS preprocessor (`opengams/lang/preprocessor.py`)**: `$ifthen`/`$if` families with tags, scoped variables, `$eval`, `$macro`, `$batinclude`/`$libinclude`, `$onecho`, `$goto`, `$abort`/`$exit`, `$on`/`$off` switches and compile-time variables. `$gdxin`/`$load` and embedded code are recorded for M3 and refused at run time. MANAGE-WB's `gtapSamV6.gms` and `run.gms` preprocess completely.
+- **Full GAMS preprocessor (`opengams/lang/preprocessor.py`)**: `$ifthen`/`$if` families with tags, scoped variables, `$eval`, `$macro`, `$batinclude`/`$libinclude`, `$onecho`, `$goto`, `$abort`/`$exit`, `$on`/`$off` switches and compile-time variables. MANAGE-WB's `gtapSamV6.gms` and `run.gms` preprocess completely.
 - **Exact error locations**: lexer, parser and runtime errors name the original file, line and include chain.
-- **`--allow-exec`** (run, check, export; off by default, never in Studio) permits `$call`. **`--gams-arg`** sets GAMS options (`optdir=opt`) and double-dash parameters (`--gams-arg=--n=5`).
+- **`--allow-exec`** (run, check, export; off by default, never in Studio) permits `$call`, `execute` and embedded Python. **`--gams-arg`** sets GAMS options (`optdir=opt`) and double-dash parameters (`--gams-arg=--n=5`).
+- **Binary GDX (`opengams/gdx/binary.py`)**: reads and writes GDX version 7 in pure Python, with set texts, variables, equations, domains, aliases, `EPS`, infinities, `NA` and `UNDF`. `$gdxin`, `$gdxout`, the `$load` family, `$unload`, `execute_load`, `execute_loaddc` and `execute_unload` use it, with renaming and projection (`a<b.dim1`). OGDX JSON files still work everywhere.
+- **Built-in `gdxxrw` (`opengams/gdx/excel.py`)**: `$call gdxxrw ...` and `execute 'gdxxrw ...'` run inside OpenGAMS on `openpyxl` (`pip install opengams[excel]`), for reading and writing `.xlsx`.
+- **Embedded Python (`opengams/lang/embedded.py`)** at compile and execution time with `--allow-exec`: `gams.get`, `gams.set`, `gams.db`, `gams.ws` and `gams.printLog`. Environment variables it sets reach `%sysenv.x%`. GAMS Connect raises `NotSupportedError`.
+- **`execute 'command'`** and `errorLevel`, with `--allow-exec`; the literal `na` in expressions.
 - **`$onmulti`, `$onmultir` and `$ondotl`** semantics at run time.
 - **`CNS` models**: `Solve m using CNS;` (no objective), a squareness check (equality rows vs. unfixed variables), model status `16 Solved`, `option cns = ...`, and CNS models in the Python API.
 - **Functions `ncpvupow`, `ncpvusin`, `sigmoid`** in expressions and equations, with exact first and second derivatives.
@@ -21,10 +25,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `%name%` follows GAMS scoping: `$set` is visible in included files but no longer in the including file, and quotes around a value are removed.
+- `execute_load` leaves out records outside the declared domain, as GAMS does, and logs how many; use `execute_loaddc` to make them an error. `execute_unload` writes binary GDX unless the file name ends in `.json`.
+- `%sysenv.x%` and the names of included, GDX and Excel files match without case when there is no exact match.
 - `$include` looks in the working directory before the including file's directory, and tries the `.gms` extension.
 
 ### Fixed
 
+- Comparisons between two equal infinities, and `$` conditions on `NA`, gave the wrong result.
 - Redeclaring a scalar or parameter without data keeps its values instead of resetting them.
 - An unclosed `$ontext` raises an error instead of silently dropping the rest of the file.
 - `RecursionError` on equations, assignments and conditions with thousands of terms; long linear sums now build in linear time.

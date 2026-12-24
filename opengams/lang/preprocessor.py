@@ -1,7 +1,8 @@
 """GAMS compile-time preprocessor.
 
-Expands includes, compile-time variables, macros and conditionals into plain GAMS source, and
-records what it cannot carry out itself (GDX loads, embedded code) as ``CompileAction`` entries.
+Expands includes, compile-time variables, macros and conditionals into plain GAMS source. GDX
+loads and embedded code are carried out here, because later directives depend on them; their
+records reach the runtime as ``CompileLoad`` entries. A dry run only lists such steps.
 Semantics follow the public GAMS documentation, chapter "Dollar Control Options":
 
 - a directive is ``$name`` in column 1 or ``$$name`` anywhere. As an extension, an indented
@@ -15,20 +16,23 @@ Semantics follow the public GAMS documentation, chapter "Dollar Control Options"
 from __future__ import annotations
 
 import atexit
-import copy
 import functools
 import logging
 import os
 import re
-import shlex
 import shutil
-import subprocess
 import tempfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any, Mapping, NoReturn, Optional, Union
+from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
 
-from opengams.errors import LexError, SourceOrigin
+from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
+from opengams.gdx.binary import write_gdx
+from opengams.gdx.exchange import DataFile, LoadItem, default_extension, in_domain, open_data, select, wants_compression
+from opengams.gdx.model import GdxSymbol
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
+from opengams.lang.embedded import EmbeddedPython
+from opengams.lang.external import ignore_case, run_command
 from opengams.lang.symbols import SymbolScanner
 
 logger = logging.getLogger(__name__)
@@ -74,7 +78,7 @@ _CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTA
 _BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
 _QUOTED_PARAM = re.compile(r"(&&?)([A-Za-z_]\w*)")
 _CODE_BLOCK = re.compile(r"\b(?:continue)?embeddedcode([sv]?)(?:\.\w+)?\b[^;'\"]*:", re.IGNORECASE)
-_CODE_BLOCK_END = re.compile(r"\s*(?:end|pause)embeddedcode\b", re.IGNORECASE)
+_CODE_BLOCK_END = re.compile(r"\s*(end|pause)embeddedcode[sv]?(?:\.\w+)?(?=[\s;]|\Z)([^;]*)", re.IGNORECASE)
 _BLOCK_START = re.compile(r"on(text|echo|embeddedcode)[sv]?\Z")
 _BRANCH = re.compile(r"(?:elseif[ie]?|else|endif)\Z")
 _LOAD_ITEM = re.compile(
@@ -115,14 +119,26 @@ class ModeLog:
         return value
 
 
-@dataclass(frozen=True)
-class LoadItem:
-    """One entry of ``$load a, b=c, d<e.dim2``: target, optional operator, source and suffix."""
+@dataclass
+class CompileLoad:
+    """Records that a $load or embedded code gave the declared symbol ``name``."""
 
-    target: str
-    source: str
-    op: str = "="
-    suffix: str = ""
+    name: str
+    symbol: GdxSymbol
+    replace: bool
+
+
+@dataclass
+class CodeBlock:
+    """An execution-time embeddedCode ... endEmbeddedCode block in the preprocessed text."""
+
+    language: str  # empty for continueEmbeddedCode
+    args: str
+    body: str
+    last_line: int
+    end_col: int  # 0-based column in the last line where GAMS code goes on
+    pause: bool
+    outputs: list[LoadItem]
 
 
 @dataclass
@@ -135,7 +151,7 @@ class CompileAction:
     origin: SourceOrigin
     items: list[LoadItem] = field(default_factory=list)
     body: Optional[str] = None  # embedded code
-    done: bool = False  # carried out here ($call); False means still pending
+    done: bool = False  # False only in a dry run
     returncode: Optional[int] = None
 
 
@@ -153,6 +169,10 @@ class PreprocessedSource:
     log: list[str] = field(default_factory=list)
     env: dict[str, Optional[str]] = field(default_factory=dict)
     global_vars: dict[str, str] = field(default_factory=dict)
+    loads: list[CompileLoad] = field(default_factory=list)
+    code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
+    # Unique elements the source introduces, in order: lower case -> spelling
+    labels: Callable[[], dict[str, str]] = dict
 
     @property
     def pending(self) -> list[CompileAction]:
@@ -198,7 +218,7 @@ class _Frame:
 
 
 @functools.lru_cache(maxsize=None)
-def _scratch_dir() -> str:
+def scratch_dir() -> str:
     """One scratch directory per process, like the GAMS process directory."""
     path = tempfile.mkdtemp(prefix="opengams-")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
@@ -260,6 +280,8 @@ class Preprocessor:
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
         self.virtual_files: dict[str, str] = {}
         self.gdx_open = {"gdxin": False, "gdxout": False}
+        self.gdx_in: Optional[DataFile] = None
+        self.gdx_out: Optional[tuple[str, list[GdxSymbol]]] = None
         self.errorlevel = 0
         self.jumps = 0
 
@@ -268,9 +290,13 @@ class Preprocessor:
         self.frames.append(_Frame(path, filename, self._split(source), scoped=dict(self.double_dash)))
         try:
             self._run_frame()
+            self._close_gdx("gdxout")
         except RecursionError:
             self._fail("Input is too deeply nested")
+        finally:
+            self._close_gdx("gdxin")
         self.frames.pop()
+        self.result.labels = lambda: self.symbols.labels
         self.result.text = "\n".join(self.out)
         self.result.eolcom = self.eolcom
         return self.result
@@ -412,11 +438,25 @@ class Preprocessor:
         """Pass an execution-time embeddedCode block through: its lines are not GAMS."""
         frame = self.frame
         start = frame.line
-        self._emit(text, is_gams=False)
+        header = _CODE_BLOCK.search(text)
+        assert header is not None
+        language, _, args = header[0].partition(" ")[2].rstrip(": \t").strip().partition(" ")
+        self._emit(text)
+        first = len(self.out)
         while frame.pos < len(frame.lines):
             text = self._next_line()
             if _CODE_BLOCK_END.match(text):
-                self._emit(self._substitute(text), is_gams=False)
+                text = self._substitute(text)
+                end = _CODE_BLOCK_END.match(text)
+                assert end is not None
+                outputs = self._load_items(end[2].strip(), f"{end[1]}EmbeddedCode")
+                self.result.code_blocks[first] = CodeBlock(
+                    language, args, "\n".join(self.out[first:]), len(self.out) + 1, end.end(),
+                    end[1].lower() == "pause", outputs,
+                )
+                # What the symbol scanner should see: outputs count as assigned
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", False))
+                self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
         self._fail("embeddedCode without matching endEmbeddedCode", start)
@@ -582,7 +622,7 @@ class Preprocessor:
             return ""
         if key in ("scrdir", "wdir", "optdir"):
             self._require_file_io(f"%gams.{key}%")
-            return os.path.join(_scratch_dir() if key == "scrdir" else self.work_dir, "")
+            return os.path.join(scratch_dir() if key == "scrdir" else self.work_dir, "")
         self._fail(f"GAMS option %gams.{key}% is not set (pass it with --gams-arg {key}=value)")
 
     def _environment(self, name: str) -> Optional[str]:
@@ -590,6 +630,12 @@ class Preprocessor:
             return self.env[name]
         self._require_file_io(f"%sysenv.{name}%")  # the process environment may hold secrets
         value = os.environ.get(name)
+        if value is None:  # like Windows, where MANAGE-WB sets nutcont and reads nutCont
+            low = name.lower()
+            for variables in (self.env, os.environ):
+                found = [variables[key] for key in variables if key.lower() == low]
+                if found:
+                    return found[-1]  # the one set last
         if value is None and self._mentioned(name):
             self._assume(f"%sysenv.{name}% is set by code that has not been run")
         return value
@@ -921,7 +967,7 @@ class Preprocessor:
         if not self.allow_file_io:
             self._fail(f"{what} is disabled in restricted/Studio mode")
 
-    def _candidates(self, name: str, lib_dir: Optional[str] = None) -> list[str]:
+    def _candidates(self, name: str, lib_dir: Optional[str] = None, extension: str = ".gms") -> list[str]:
         """Places to look for ``name``: working directory, then the including file's directory."""
         names = [name]
         if os.sep == "/" and "\\" in name:
@@ -929,12 +975,19 @@ class Preprocessor:
         frame_dir = os.path.dirname(self.frame.path) if self.frame.path else self.work_dir
         roots = [lib_dir] if lib_dir else [self.work_dir, frame_dir]
         paths = [os.path.abspath(os.path.join(root, n)) for root in roots for n in names]
-        return list(dict.fromkeys(p + ext for p in paths for ext in ("", ".gms")))
+        return list(dict.fromkeys(p + ext for p in paths for ext in ("", extension)))
 
-    def _find_file(self, name: str, test: Any = os.path.isfile, lib_dir: Optional[str] = None) -> Optional[str]:
-        for path in self._candidates(name, lib_dir) if name else ():
+    def _find_file(
+        self, name: str, test: Any = os.path.isfile, lib_dir: Optional[str] = None, extension: str = ".gms"
+    ) -> Optional[str]:
+        candidates = self._candidates(name, lib_dir, extension) if name else []
+        for path in candidates:
             if path in self.virtual_files or test(path):
                 return path
+        for path in candidates:
+            found = ignore_case(path)
+            if found is not None and test(found):
+                return found
         return None
 
     def _include(self, name: str, args: Optional[list[str]], directive: str, lib_dir: Optional[str] = None) -> None:
@@ -1164,14 +1217,48 @@ class Preprocessor:
         self._no_tag(name, tag)
         self._require_file_io(f"${name}")
         file, rest = _take_word(text[end:])
-        self._record(name, file)
+        action = self._record(name, file)
         self.gdx_open[name] = bool(file)
+        if not self.dry_run:
+            self._close_gdx(name)
+            if file and name == "gdxout":
+                self.gdx_out = (self._writable_path(default_extension(file), name), [])
+            elif file:
+                path = self._find_file(file, extension=".gdx")
+                if path is None:
+                    self._fail(f"$gdxin file not found: {file}")
+                with self._errors():
+                    self.gdx_in = open_data(path)
+            action.done = True
         self._finish(rest, 0)
 
     _do_gdxin = _do_gdxout = _gdx
 
+    def _close_gdx(self, name: str) -> None:
+        if name == "gdxin" and self.gdx_in is not None:
+            self.gdx_in.close()
+            self.gdx_in = None
+        elif name == "gdxout" and self.gdx_out is not None:
+            path, symbols = self.gdx_out
+            self.gdx_out = None
+            with self._errors():
+                write_gdx(path, symbols, self.symbols.labels.values(), wants_compression(self.env))
+
+    @contextmanager
+    def _errors(self, line: Optional[int] = None) -> Iterator[None]:
+        """Give errors of the data layer and of embedded code their place in the source."""
+        try:
+            yield
+        except NotSupportedError as exc:
+            raise exc.locate(self._origin(line))
+        except LexError:
+            raise
+        except OpenGAMSError as exc:
+            embedded = getattr(exc, "embedded_line", None)
+            self._fail(str(exc), line if line is None or embedded is None else line + embedded)
+
     def _load(self, name: str, tag: str, text: str, end: int) -> None:
-        """$load family and $unload: record the symbols for the GDX layer."""
+        """$load family and $unload; without symbols, $load lists the file and $unload writes everything."""
         self._no_tag(name, tag)
         self._require_file_io(f"${name}")
         opener = "gdxout" if name == "unload" else "gdxin"
@@ -1179,12 +1266,67 @@ class Preprocessor:
             self._fail(f"${name} without an open GDX file (use ${opener} first)")
         action = self._record(name, text[end:].strip())
         action.items = self._load_items(action.text, name)
-        if name != "unload":
-            for item in action.items:
-                self.symbols.mark_loaded(item.target)
+        with self._errors():
+            if self.dry_run:
+                for item in action.items if name != "unload" else ():
+                    self.symbols.mark_loaded(item.target)
+            elif name == "unload":
+                self._unload(action.items)
+            else:
+                assert self.gdx_in is not None
+                strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
+                mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
+                for item in action.items:
+                    kind, dim = self._target(item.target)
+                    self._store(item.target, select(self.gdx_in, item, kind, dim), strict, mode, f"${name}")
+                if not action.items:
+                    self.result.log.append(f"{action.text or name}: " + ", ".join(
+                        f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))
+                action.done = True
         self._emit("")
 
     _do_unload = _load
+
+    def _unload(self, items: list[LoadItem]) -> None:
+        assert self.gdx_out is not None
+        names = items or [LoadItem(self.symbols.spelled[n], self.symbols.spelled[n]) for n in self.symbols.kinds
+                          if self.symbols.symbol(n, records=False) is not None]
+        for item in names:
+            symbol = self.symbols.symbol(self.symbols.resolve(item.target) if items else item.target)
+            if symbol is None:
+                self._fail(f"$unload: {item.target!r} is not declared")
+            symbol.name = item.source
+            self.gdx_out[1].append(symbol)
+
+    def _target(self, name: str) -> tuple[str, Optional[int]]:
+        """Kind and dimension of a symbol that is about to receive records."""
+        kind = self.symbols.kinds.get(self.symbols.resolve(name))
+        if kind not in ("set", "par", "var", "equ"):
+            self._fail(f"{name!r} is not a declared set, parameter, variable or equation")
+        return kind, self.symbols.dimension(name)
+
+    def _store(self, name: str, symbol: GdxSymbol, strict: bool, mode: Union[bool, str], what: str) -> None:
+        """Add loaded records to a symbol now, and hand them to the runtime."""
+        table = self.symbols
+        name = table.resolve(name)
+        if not mode and table.content(name) != {}:
+            self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
+        members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
+        for domain in table.domains.get(name, ()):
+            if domain == "*":
+                members.append(None)
+                continue
+            content = table.content(domain)
+            if content is None:
+                self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
+            members.append((table.dimension(domain) or 1, {tuple(map(str.lower, key)) for key in content}))
+        records, dropped = in_domain(symbol, name, members, strict)
+        if dropped:
+            self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
+            logger.info("%s", self.result.log[-1])
+        table.store(name, records, replace=mode == "r")
+        loaded = GdxSymbol(name, symbol.kind, symbol.dim, records=dict(records))
+        self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []
@@ -1229,32 +1371,18 @@ class Preprocessor:
 
     def _run_command(self, action: CompileAction) -> None:
         """Run a $call in the working directory; its output goes to the log, not to stdout."""
-        env = {**os.environ, **{k: v for k, v in self.env.items() if v is not None}}
-        for name in (k for k, v in self.env.items() if v is None):
-            env.pop(name, None)
-        direct = action.text.startswith("=")  # "=cmd" bypasses the shell
-        try:
-            done = subprocess.run(
-                shlex.split(action.text[1:]) if direct else action.text,
-                shell=not direct,
-                cwd=self.work_dir,
-                env=env,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
+        with self._errors():
+            self.errorlevel, output = run_command(
+                action.text, self.work_dir, self.env, functools.partial(self._find_file, extension="")
             )
-        except (OSError, ValueError) as exc:
-            self._fail(f"$call could not run {action.text!r}: {exc}")
-        output = done.stdout.decode(errors="replace").strip()
-        action.done, action.returncode = True, done.returncode
-        self.errorlevel = done.returncode
+        action.done, action.returncode = True, self.errorlevel
         if output:
             self.result.log.append(output)
-        if done.returncode:
-            logger.warning("$call returned %d: %s\n%s", done.returncode, action.text, output)
 
     def _embedded(self, name: str, tag: str, text: str, end: int) -> None:
         self._require_exec("$onembeddedcode")
+        self._require_file_io("$onembeddedcode")
+        start = self.frame.line
         action = self._record("embeddedcode", text[end:].strip(), body="")
         self._emit("")
         lines, outputs = self._read_block("offembeddedcode", tag, f"${name}")
@@ -1263,8 +1391,31 @@ class Preprocessor:
             outputs = self._substitute(outputs)
         action.body = "\n".join(lines)
         action.items = self._load_items(outputs.strip(), "offembeddedcode")
-        for item in action.items:
-            self.symbols.mark_loaded(item.target)
+        if self.dry_run:
+            for item in action.items:
+                self.symbols.mark_loaded(item.target)
+            return
+        language, _, args = action.text.partition(":")[0].strip().partition(" ")
+        with self._errors(start):
+            if language.lower() != "python":
+                raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported (#21)")
+            session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
+                                     find_file=functools.partial(self._find_file, extension=""))
+            for key, value in session.run(action.body, self.env, args=args.strip()).items():
+                self.env.pop(key, None)  # keeps the order in which variables were set
+                self.env[key] = value
+            for item in action.items:
+                merge, check = session.options(item.target)
+                mode: Union[bool, str] = {"merge": True, "replace": "r"}.get(
+                    merge or "", self.modes.get("multi", False))
+                strict = check == "checked" or (check is None and not self.modes.get("filtered", True))
+                self._target(item.target)
+                self._store(item.target, session.output(item.target), strict, mode, "$offEmbeddedCode")
+        action.done = True
+
+    def _print(self, message: str) -> None:
+        self.result.log.append(message)
+        logger.info("%s", message)
 
     _do_onembeddedcode = _do_onembeddedcodes = _do_onembeddedcodev = _embedded
 
@@ -1330,9 +1481,7 @@ class Preprocessor:
 
     def _is_label(self, prefix: str) -> bool:
         """Whether the text after ``prefix`` is inside a data statement, where names are labels."""
-        scanner = copy.deepcopy(self.symbols)
-        scanner.feed(prefix, partial=True)
-        return scanner.in_data
+        return self.symbols.would_be_in_data(prefix)
 
     def _macro_args(self, name: str, macro: _Macro, text: str, pos: int) -> tuple[Optional[list[str]], int]:
         if macro.params is None:
