@@ -56,7 +56,6 @@ Runs the wider World Bank workflows (SAM estimation, sensitivity analysis, Excel
 - **`optCa` and `optCr` below 1e-6 are respected** by the check of LP solutions; with both at 0, no solution that is worse by 1e-7 is optimal. If one of them is below its default (1e-9 and 1e-6), an external solver calls a `MIP` optimal and nothing confirms it, the model status is 8 (`INTEGER_SOLUTION`).
 - HiGHS and SciPy results of unknown status or with a solver error are model status 7, and the automatic choice then uses a built-in solver. GLPK reports models as infeasible or unbounded that its presolver finds to be so; they had model status 14.
 - If the presolver of GLPK aborts, which version 5.0 does for some bounds that are nearly equal, the model is solved without it. A crash is solver status 10 instead of an exception.
-- `bnb` reported a gap of 0 when a limit stopped it while no bound was known.
 - `Projection` in GAMS Connect refuses a `text` such as `'{j}'` that names no index, also if there is no record that would get it.
 - `m.objEst` was always 0. It is the bound on the objective, or `NA` if the solver gives none.
 - `m.numNZ` and the listing count the entries of nonlinear equations, too.
