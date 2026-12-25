@@ -947,7 +947,7 @@ def check_run_results(
                         scope=f"{mname} ({year}), step {rec.get('step')}",
                         title=f"Retried solve: {mname} ({year}) first ended {status}",
                         message=(
-                            f"An attempt to solve '{mname}' for {year} ended with model status {status} "
+                            f"An attempt to solve '{mname}' for {year} did not end cleanly "
                             f"({_evaluate_record(rec)[1]}). The model solved it again and that retry succeeded, "
                             f"so the failed attempt does not count against this run."
                         ),
