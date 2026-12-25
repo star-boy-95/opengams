@@ -1,6 +1,6 @@
 # OpenGAMS Architecture
 
-This document describes the architecture of **OpenGAMS (`v0.3.0`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
+This document describes the architecture of **OpenGAMS (`v0.4.0`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
 
 ## High-Level Pipeline
 
@@ -16,7 +16,7 @@ flowchart TD
     AD --> IR
     IR --> REG["Solver Registry (registry.py)"]
     REG --> BUILTIN["Built-in Solvers (simplex / mip / nlp / mcp / minlp)"]
-    REG --> EXT["External Adapters (external / ipopt / bonmin)"]
+    REG --> EXT["External Adapters (external / scip / clarabel / ipopt / bonmin)"]
     BUILTIN --> VER["Exact Verification (precise.py / duality.py / relaxation.py)"]
     EXT --> VER
     VER --> RES["SolveResult & Model Attributes"]
@@ -34,7 +34,7 @@ flowchart TD
 opengams/
 ├── __init__.py          # Public API exports and run_gams() helper
 ├── __main__.py          # Module entrypoint for python3 -m opengams
-├── _version.py          # Single source of truth for __version__ ("0.3.0")
+├── _version.py          # Single source of truth for __version__ ("0.4.0")
 ├── api.py               # OpenGAMSPy: Container, Set, Parameter, Variable, Equation, Model, Sum
 ├── cli.py               # CLI entrypoint (run, check, export, solvers, library, studio)
 ├── errors.py            # OpenGAMSError hierarchy
@@ -67,6 +67,8 @@ opengams/
 │   ├── mcp.py           # Pure-Python semismooth Newton solver (MCP, CNS)
 │   ├── nlsystem.py      # Compiled sparse Jacobian & Lagrangian Hessian tape (numpy)
 │   ├── ipopt.py         # Optional cyipopt adapter (NLP, QCP, DNLP, RMINLP, RMIQCP, MCP, CNS)
+│   ├── scip.py          # Optional PySCIPOpt adapter (LP, MIP, QCP, NLP, MIQCP, MINLP)
+│   ├── clarabel.py      # Optional Clarabel conic adapter (LP, RMIP, convex QCP + exact dual gate)
 │   ├── bonmin.py        # Optional Bonmin executable adapter (.nl / .sol)
 │   ├── external.py      # HiGHS, SciPy, GLPK adapters + CPLEX .lp / .mps exporters
 │   ├── duality.py       # Exact rational arithmetic verification for LP & MIP claims
@@ -111,7 +113,7 @@ opengams/
 ### 4. Solvers & Registry (`opengams/solvers/`)
 - **`registry.py`** validates problems (`validate_problem`), evaluates constant-only rows (`check_constant_rows`), routes commercial solver aliases with logged notices, selects the default backend based on problem type and size, handles auto-mode fallback on ambiguous external results, and enforces post-solve verification gates before returning status codes.
 - **Built-in backends** require zero external packages: `simplex`, `bnb` (`mip.py`), `auglag` (`nlp.py`), `minlp`, and `mcp`.
-- **Optional external backends**: `highs`, `scipy`, `glpk` (`external.py`), `ipopt`, and `bonmin`.
+- **Optional external backends**: `highs`, `scipy`, `glpk` (`external.py`), `scip`, `clarabel`, `ipopt`, and `bonmin`.
 
 ### 5. Exact Verification Pipeline
 OpenGAMS avoids trusting floating-point solver status codes blindly:

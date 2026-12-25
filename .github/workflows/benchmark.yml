@@ -57,6 +57,7 @@ jobs:
 
       - name: Run built-in 7-model solver comparison
         run: |
+          git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           mkdir -p "${BENCH_OUT_DIR}"
           python -I scripts/corpus_sweep.py \
             --compare-solvers \

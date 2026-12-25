@@ -1,6 +1,6 @@
 # Getting Started with OpenGAMS
 
-This guide walks through installing **OpenGAMS (`v0.3.0`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
+This guide walks through installing **OpenGAMS (`v0.4.0`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
 
 For exact compatibility notes on every directive, option, and model status code, see [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md).
 
@@ -202,7 +202,7 @@ opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
 
 `$call gdxxrw ...` and `execute 'gdxxrw ...'` run in-process on `openpyxl`:
 - Handles label trimming, blank/zero dropping for parameters, `rdim`/`cdim` defaults, and downward/rightward cell clearing on write.
-- Evaluates common Excel formulas that lack cached values (`+ - * / &`, comparisons, cross-sheet references, `IF`, `HLOOKUP` exact match, `MAX`, `SUBSTITUTE`, `ADDRESS`, `COLUMN`). Unsupported formulas read as blank with a warning.
+- Evaluates common Excel formulas that lack cached values (`+ - * / &`, comparisons, 1D/2D cross-sheet references, `IF`, `AND`, `OR`, `NOT`, `SUM`, `AVERAGE`, `MIN`, `MAX`, `SUMIF`, `SUMIFS`, `INDEX`, `MATCH`, `VLOOKUP`, `HLOOKUP`, `ABS`, `ROUND`, `SUBSTITUTE`, `ADDRESS`, `COLUMN`). Unsupported formulas, circular references, and approximate lookups fail safe with a warning rather than guessing.
 
 ### GAMS Connect (requires `--allow-exec`)
 

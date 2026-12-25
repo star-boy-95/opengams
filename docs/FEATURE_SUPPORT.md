@@ -2,7 +2,7 @@
 
 This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
 
-**Release status:** `v0.3.0`. Milestones M1–M6 were completed in `v0.2.0`. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are completed in `v0.3.0`.
+**Release status:** `v0.4.0`. Milestones M1–M6 were completed in `v0.2.0`; Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) shipped in `v0.3.0`; and the public-release ecosystem, language, solver, tutorial, accessibility, and benchmark features ([#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55)) ship in `v0.4.0`.
 
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.

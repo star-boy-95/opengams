@@ -2,7 +2,7 @@
 
 > **Master Tracking Issue:** [#22](https://github.com/star-boy-95/opengams/issues/22)
 > **Live Feature Coverage Matrix:** [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md)
-> **Status:** M1–M6 are complete and shipped in `v0.2.0`. P1 after MANAGE-WB ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete and ship in `v0.3.0`.
+> **Status:** M1–M6 are complete (`v0.2.0`), Post-MANAGE-WB P1–P3 ([#19](https://github.com/star-boy-95/opengams/issues/19)–[#21](https://github.com/star-boy-95/opengams/issues/21)) are complete (`v0.3.0`), and the public-release ecosystem & completeness wave ([#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55)) ships in `v0.4.0`.
 > **Starting point:** `v0.1.1` (`51610a9`)
 
 ## 1. Goal & Non-Goals
@@ -127,6 +127,7 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 | **Post-MANAGE-WB P1** | Complete (`v0.3.0`) | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
 | **Post-MANAGE-WB P2** | Complete (`v0.3.0`) | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features; see the [results](CORPUS_SWEEP.md). |
 | **Post-MANAGE-WB P3** | Complete (`v0.3.0`) | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP`, asynchronous solves with `solveLink` and handles, GAMS Connect agents for CSV, GDX, raw Excel cells and transformations, and checked options and model attributes. |
+| **Public Launch Wave** | Complete (`v0.4.0`) | — | [#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55) | Smooth math & special-function AD, `$onPut`/`$onEnd`/`i<`/`:`/`option a < b`, SCIP & Clarabel adapters with exact QCP dual-bound verification, expanded Excel formula evaluator, CLI `-V`/`-q`, Studio WAI-ARIA a11y, worked zero-dep tutorials, automated CGE multi-solver benchmarks, and PyPI Trusted Publishing readiness (`#52` pending public flip). |
 
 Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
 
