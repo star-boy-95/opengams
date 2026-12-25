@@ -30,6 +30,7 @@ from opengams.ir import (
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
+from opengams.solvers.duality import dual_bound
 from opengams.solvers.external import HiGHSSolver
 from opengams.solvers.minlp import _Search
 from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, _eliminate, _is_psd, form_of, tighten
@@ -429,7 +430,7 @@ class UnboundedColumnTests(Case):
         def bound(slope, duals):
             cuts = [(EqSense.LE, (Fraction(1), {0: Fraction(-1), 1: Fraction(3), 2: slope})),
                     (EqSense.EQ, (Fraction(0), {1: Fraction(3), 2: Fraction(-1)}))]
-            return _Search.dual_bound(cuts, duals, *free, 0, 1.0)
+            return dual_bound(cuts, duals, *free, 0, 1.0)
 
         self.assertEqual(bound(Fraction(-1), [-1.0, 1.0]), 1.0)
         self.assertEqual(bound(Fraction(-1), [-1.0 + 1e-13, 1.0 + 1e-12]), 1.0)

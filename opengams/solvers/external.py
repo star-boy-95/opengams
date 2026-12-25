@@ -24,7 +24,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.duality import LinearSolver
 
 
 def _fmt_float(val: float) -> str:
@@ -542,7 +542,7 @@ def _extract_mip_gap(
 # ---------------------------------------------------------------------------
 
 
-class HiGHSSolver(SolverBackend):
+class HiGHSSolver(LinearSolver):
     name = "highs"
     description = "HiGHS open-source LP/MIP solver (via highspy)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -551,7 +551,7 @@ class HiGHSSolver(SolverBackend):
     def is_available(self) -> bool:
         return importlib.util.find_spec("highspy") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
         import highspy  # type: ignore
@@ -911,7 +911,7 @@ def _interpret_scipy_mip_result(
     )
 
 
-class SciPySolver(SolverBackend):
+class SciPySolver(LinearSolver):
     name = "scipy"
     description = "SciPy HiGHS LP/MIP solver (via scipy.optimize)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -920,7 +920,7 @@ class SciPySolver(SolverBackend):
     def is_available(self) -> bool:
         return importlib.util.find_spec("scipy") is not None and importlib.util.find_spec("numpy") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("scipy/numpy is not installed (pip install scipy)")
         import numpy as np  # type: ignore
@@ -1186,7 +1186,7 @@ def _parse_glpk_names_from_output(out_text: str) -> tuple[Optional[list[int]], O
     return rows, cols
 
 
-class GLPKCliSolver(SolverBackend):
+class GLPKCliSolver(LinearSolver):
     name = "glpk"
     description = "GNU Linear Programming Kit (via glpsol CLI)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -1195,7 +1195,7 @@ class GLPKCliSolver(SolverBackend):
     def is_available(self) -> bool:
         return shutil.which("glpsol") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("glpsol executable not found in PATH")
         t0 = time.perf_counter()

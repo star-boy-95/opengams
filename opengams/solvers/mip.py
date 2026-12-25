@@ -21,6 +21,7 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.duality import is_unproven
 from opengams.solvers.simplex import SimplexLPSolver
 
 
@@ -335,7 +336,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     iterations=total_iters,
                     nodes=nodes_explored,
                     solve_time=elapsed,
-                    message="MIP is unbounded (unbounded LP relaxation with verified feasible integer point)",
+                    message=f"MIP is unbounded (unbounded LP relaxation with verified feasible integer point): {root_res.message}",
                 )
             return SolveResult(
                 solver_name=self.name,
@@ -350,7 +351,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             return SolveResult(
                 solver_name=self.name,
                 solve_status=root_res.solve_status,
-                model_status=ModelStatus.NO_SOLUTION,
+                model_status=root_res.model_status if is_unproven(root_res) else ModelStatus.NO_SOLUTION,
                 iterations=total_iters,
                 nodes=nodes_explored,
                 solve_time=time.perf_counter() - t0,

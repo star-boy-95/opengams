@@ -1,0 +1,300 @@
+"""LP and MIP solvers may only say "optimal" or "infeasible" if that can be proven in rational numbers (#40).
+
+``1000*x - 1000.0000000001*y`` with ``x = y`` falls by 1e-10 for each unit, which every solver takes for 0. Each class
+below runs the same models with one solver, if it is installed, so that skipped ones can be seen.
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+import unittest
+from fractions import Fraction
+from unittest import mock
+
+from opengams import run_gams
+from opengams.ir import (
+    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
+)
+from opengams.solvers.duality import _solve_exactly, is_unproven
+from opengams.solvers.registry import DEFAULT_REGISTRY
+from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
+
+INF = math.inf
+OPTIMAL, UNBOUNDED, UNDECIDED = ModelStatus.OPTIMAL, ModelStatus.UNBOUNDED, ModelStatus.INTERMEDIATE_NONOPTIMAL
+CLAIMS_INFEASIBLE = (ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE)
+
+TINY = "1000*x - 1000.0000000001*y"  # times -1 where x and y cannot be positive
+FREE, POSITIVE, NEGATIVE = "Variables x, y, z; ", "Positive Variables x, y; Variable z; ", "Negative Variables x, y; Variable z; "
+
+
+def is_available(name):
+    return DEFAULT_REGISTRY._solvers[name].is_available()
+
+
+def source(kind, declare, rows, sense="minimizing"):
+    """A model of the given type; those with integers get a binary that costs 1."""
+    if kind != "LP":
+        cost = "b" if sense == "minimizing" else "-b"
+        declare, rows = declare + "Binary Variable b; ", rows.replace("z =e= ", f"z =e= {cost} + ", 1)
+    names = ", ".join(row.split("..")[0].strip() for row in rows.split(";") if ".." in row)
+    return f"{declare}Equations {names}; {rows} Model m /all/; Solve m using {kind} {sense} z;"
+
+
+def unbounded_models():
+    for declare, improving in ((FREE, TINY), (FREE, "1000.0000000001*x - 1000*y"), (POSITIVE, TINY), (NEGATIVE, f"-({TINY})")):
+        yield declare, f"obj.. z =e= {improving}; e.. x =e= y;", "minimizing"
+        yield declare, f"obj.. z =e= -({improving}); e.. x =e= y;", "maximizing"
+    yield "Variables v, x, y, z; ", "obj.. z =e= x - v; e.. x =e= y; f.. v =e= 1.0000000000001*y;", "minimizing"
+
+
+def far_models():
+    """Feasible from x = y = 1e10 on, or -1e10."""
+    for declare, tiny in ((FREE, TINY), (POSITIVE, TINY), (NEGATIVE, f"-({TINY})")):
+        for row in (f"{tiny} =l= -1", f"-({tiny}) =g= 1", f"{tiny} =e= -1"):
+            for sense in ("minimizing", "maximizing"):
+                yield declare, f"obj.. z =e= 0; e.. x =e= y; f.. {row};", sense
+
+
+class LinearCase:
+    """The models for one solver. ``settles`` is whether it has to find the answer itself."""
+
+    lp = mip = ""
+    settles = False
+    TYPES = ("LP", "MIP")
+
+    def solves(self, models):
+        """The results, with the model in their messages."""
+        for declare, rows, sense in models:
+            for kind in self.TYPES:
+                text = source(kind, declare, rows, sense)
+                result = run_gams(text, solver=(self.lp if kind == "LP" else self.mip) or None).solves[-1].result
+                result.message = f"{text}\n{result.message}"
+                yield result
+
+    def test_unbounded_is_not_optimal(self):
+        for result in self.solves(unbounded_models()):
+            self.assertIn(result.model_status, (UNBOUNDED,) if self.settles else (UNBOUNDED, UNDECIDED), result.message)
+
+    def test_feasible_far_out_is_not_infeasible(self):
+        for result in self.solves(far_models()):
+            self.assertNotIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+            if self.settles:
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, 0.0)
+                self.assertGreater(min(abs(value) for value in result.primal if abs(value) > 1.0), 9e9)
+
+    def test_far_bounds_do_not_hide_it(self):
+        """Between -1e12 and 1e12 the optimum is about -100, not 0 and not 100."""
+        box = FREE + "x.lo = -1e12; x.up = 1e12; y.lo = -1e12; y.up = 1e12; "
+        for result in self.solves([(box, f"obj.. z =e= {TINY}; e.. x =e= y;", "minimizing")]):
+            if self.settles or result.model_status == OPTIMAL:
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertLess(result.objective_value, -99.0)
+            else:
+                self.assertTrue(is_unproven(result), result.message)
+
+    def test_exact_zero_slope_is_optimal(self):
+        for declare, rows, sense, expected in (
+            (FREE, "obj.. z =e= 1000*x - 1000*y; e.. x =e= y;", "minimizing", 0.0),
+            (FREE, "obj.. z =e= 5 - 1000*x + 1000*y; e.. x =e= y;", "maximizing", 5.0),
+            (POSITIVE, "obj.. z =e= 2*x + 3*y; e.. x + y =g= 1;", "minimizing", 2.0),
+            (NEGATIVE, "obj.. z =e= 2*x + 3*y; e.. x + y =l= -1;", "maximizing", -2.0),
+            (FREE, "obj.. z =e= 0.1*x + 0.3*y; e.. 0.1*x + 0.3*y =g= 0.7;", "minimizing", 0.7),
+            (FREE, "obj.. z =e= 0.7*x + 1.3*y; e.. 0.3*x + 0.9*y =e= 2.1; f.. 1.1*x - 0.7*y =g= 0.3;", "minimizing", 3.42),
+            (FREE, f"obj.. z =e= {TINY}; e.. x =e= y; f.. x =l= 0;", "minimizing", 0.0),  # falls, but not beyond x = 0
+            (POSITIVE, f"obj.. z =e= -({TINY}); e.. x =e= y;", "minimizing", 0.0),  # rises
+        ):
+            for result in self.solves([(declare, rows, sense)]):
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, expected, places=6)
+
+    def test_infeasible_is_still_proven(self):
+        for declare, rows in (
+            (FREE, "obj.. z =e= x; e.. 3*x - y =e= 7; f.. 9*x - 3*y =l= 20;"),
+            (FREE, "obj.. z =e= 0; e.. x =e= y; f.. 1000*x - 1000*y =l= -1;"),
+            (POSITIVE, "obj.. z =e= x; e.. x + y =l= 1; f.. x + 2*y =g= 3;"),
+            (POSITIVE, "obj.. z =e= x; e.. 0.1*x - 0.3*y =g= 1; f.. 0.2*x - 0.6*y =l= 1.9;"),
+        ):
+            for result in self.solves([(declare, rows, "minimizing")]):
+                self.assertIn(result.model_status, CLAIMS_INFEASIBLE, result.message)
+                self.assertFalse(any(result.duals))
+
+    def test_known_optimum(self):
+        """Degenerate models that were built around their solution, with numbers that floats represent exactly."""
+        for seed in range(60):
+            problem, optimum = random_lp(seed, 4 + seed % 9 if seed < 50 else 60)
+            with self.subTest(seed=seed):
+                result = DEFAULT_REGISTRY.solve(problem, self.lp or None)
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, optimum, delta=1e-6 * max(1.0, abs(optimum)))
+
+
+class BuiltInTests(LinearCase, unittest.TestCase):
+    lp, mip, settles = "simplex", "bnb", True
+
+
+class AutomaticChoiceTests(LinearCase, unittest.TestCase):
+    """Whatever is installed. Linear MINLP and MIQCP models are solved as MIP."""
+
+    settles = True
+    TYPES = ("LP", "MIP", "RMIP", "MINLP", "MIQCP")
+
+
+@unittest.skipUnless(is_available("highs"), "highspy not installed")
+class HighsTests(LinearCase, unittest.TestCase):
+    lp = mip = "highs"
+
+
+@unittest.skipUnless(is_available("scipy"), "scipy not installed")
+class ScipyTests(LinearCase, unittest.TestCase):
+    lp = mip = "scipy"
+
+
+@unittest.skipUnless(is_available("glpk"), "glpsol not installed")
+class GlpkTests(LinearCase, unittest.TestCase):
+    lp = mip = "glpk"
+
+
+def random_lp(seed, size):
+    """An LP with a feasible point x and multipliers y that satisfy the conditions of optimality without any rounding."""
+    rng = random.Random(seed)
+    variables, x = [VariableIR(0, "z", ())], [Fraction(0)]
+    for col in range(1, size + 1):
+        low, high = rng.choice([(-INF, INF)] * 2 + [(0.0, INF)] * 3 + [(-INF, 4.0), (-2.0, 8.0)])
+        ends = [end for end in (low, high) if math.isfinite(end)]
+        x.append(Fraction(rng.choice(ends) if ends and rng.random() < 0.6 else rng.randint(-2, 4) if low else rng.randint(0, 9)))
+        variables.append(VariableIR(col, f"x{col}", (), lower=low, upper=high))
+    equations, cost = [EquationIR(0, "obj", (), EqSense.EQ)], [Fraction(0)] * (size + 1)
+    for row in range(1, max(2, 2 * size // 3) + 1):
+        line = {col: rng.choice([-1, 1]) * rng.randint(1, 80) / 8 for col in rng.sample(range(1, size + 1), min(size, rng.randint(1, 4)))}
+        sense, tight = rng.choice([EqSense.EQ, EqSense.LE, EqSense.GE]), rng.random() < 0.7
+        level = sum(Fraction(c) * x[col] for col, c in line.items())
+        slack = 0 if tight or sense == EqSense.EQ else rng.randint(1, 9) * (1 if sense == EqSense.LE else -1)
+        equations.append(EquationIR(row, f"e{row}", (), sense, line, float(level + slack)))
+        if not slack and rng.random() < 0.8:
+            dual = Fraction(rng.randint(1, 40), 4) * (rng.choice([-1, 1]) if sense == EqSense.EQ else -1 if sense == EqSense.LE else 1)
+            for col, c in line.items():
+                cost[col] += dual * Fraction(c)
+    for v in variables[1:]:  # a reduced cost that keeps the variable at its bound; often there is none
+        if rng.random() < 0.6 and x[v.col] in (v.lower, v.upper):
+            cost[v.col] += rng.randint(1, 9) * (1 if x[v.col] == v.lower else -1)
+    sign = rng.choice([1, -1])
+    equations[0].linear_coeffs = {0: 1.0, **{col: float(-sign * c) for col, c in enumerate(cost) if c}}
+    problem = OptimizationProblem("m", ProblemType.LP, ObjSense.MIN if sign > 0 else ObjSense.MAX, "z", 0, variables, equations)
+    return problem, float(sign * sum(c * value for c, value in zip(cost, x)))
+
+
+class ProofTests(unittest.TestCase):
+    def test_rational_simplex(self):
+        """It is only used for disputed models, so here it solves the others, too."""
+        for seed in range(80):
+            problem, optimum = random_lp(seed, 3 + seed % 8)
+            with self.subTest(seed=seed):
+                result = _solve_in_rationals(problem, INF, False)
+                self.assertEqual(result.model_status, OPTIMAL)
+                self.assertAlmostEqual(result.objective_value, optimum, delta=1e-12 * max(1.0, abs(optimum)))
+                for v in problem.variables[1:]:  # GAMS marginals: they explain the objective
+                    better = result.reduced_costs[v.col] * (1.0 if problem.sense == ObjSense.MIN else -1.0)
+                    self.assertTrue(better > -1e-9 or result.primal[v.col] == v.upper, v)
+                    self.assertTrue(better < 1e-9 or result.primal[v.col] == v.lower, v)
+
+    def test_message_gives_the_slope(self):
+        for kind, solver in (("LP", "simplex"), ("MIP", "bnb")):
+            result = run_gams(source(kind, FREE, f"obj.. z =e= {TINY}; e.. x =e= y;"), solver=solver).solves[-1].result
+            self.assertIn("improves by 1e-10 for each unit", result.message)
+
+    def test_rational_simplex_stops_in_time(self):
+        self.assertIsNone(_solve_in_rationals(random_lp(1, 9)[0], time.perf_counter() - 1.0, False))
+
+    def test_tolerances_do_not_become_infeasible(self):
+        """0.1 + 0.2 is not 0.3 in floats. No solver minds, so rational numbers must not, either."""
+        ctx = run_gams("Variables x, y, z; Equations o, e, f; o.. z =e= x + y; e.. x + y =e= 0.3; f.. 3*x + 3*y =e= 3*(0.1 + 0.2);"
+                       "Model m /all/; Solve m using LP minimizing z;", solver="simplex")
+        result = ctx.solves[-1].result
+        self.assertEqual(result.model_status, OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, 0.3)
+
+    def test_exact_elimination(self):
+        third = Fraction(1, 3)
+        rows = [({0: Fraction(3), 1: Fraction(1)}, Fraction(1)), ({1: third, 2: Fraction(1)}, Fraction(2)), ({0: Fraction(6), 1: Fraction(2)}, Fraction(2))]
+        for first in (True, False):
+            solution = _solve_exactly(rows, first=first)
+            for row, value in rows:
+                self.assertEqual(sum(a * solution.get(k, 0) for k, a in row.items()), value)
+            self.assertIsNone(_solve_exactly([*rows[:2], (rows[2][0], Fraction(2) + Fraction(1, 10**30))], first=first))
+        self.assertEqual(rows[0], ({0: Fraction(3), 1: Fraction(1)}, Fraction(1)))
+
+    def test_automatic_choice_settles_what_an_external_solver_claims(self):
+        """An external solver that calls a feasible model infeasible, or any point optimal, does not have the last word."""
+        def lie(status):
+            def answer(self, problem):
+                point = [0.0] * problem.num_vars if status == OPTIMAL else []
+                return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, status, 0.0, point, duals=[0.0] * problem.num_eqs)
+            return answer
+
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+        for status in (OPTIMAL, ModelStatus.INFEASIBLE):
+            for rows, expected in (("obj.. z =e= x; e.. x + y =e= 0; f.. y =l= 5;", -5.0), ("obj.. z =e= x; e.. x =e= y;", None)):
+                with self.subTest(status=status, rows=rows), mock.patch.object(highs, "_solve", lie(status)), \
+                        mock.patch.object(highs, "is_available", lambda self: True):
+                    alone = run_gams(source("LP", FREE, rows), solver="highs").solves[-1].result
+                    result = run_gams(source("LP", FREE, rows)).solves[-1].result
+                self.assertTrue(is_unproven(alone), alone.message)
+                self.assertEqual(result.solver_name, "simplex")
+                self.assertEqual(result.model_status, UNBOUNDED if expected is None else OPTIMAL, result.message)
+                self.assertEqual(result.objective_value, expected)
+
+    def test_false_integer_infeasible(self):
+        """Within narrow bounds the search of an external solver is trusted, but not if a solution is easy to find."""
+        def lie(self, problem):
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, ModelStatus.INTEGER_INFEASIBLE)
+
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+        text = ("Integer Variables n, k; Variable z; n.up = 9; k.up = 9; Equations o, e; o.. z =e= n; e.. 2*n + 4*k =e= {}; "
+                "Model m /all/; Solve m using MIP minimizing z;")
+        with mock.patch.object(highs, "_solve", lie), mock.patch.object(highs, "is_available", lambda self: True):
+            self.assertTrue(is_unproven(run_gams(text.format(10), solver="highs").solves[-1].result))
+            self.assertEqual(run_gams(text.format(10)).solves[-1].result.objective_value, 1.0)
+            for solver in ("highs", None):
+                self.assertEqual(run_gams(text.format(9), solver=solver).solves[-1].result.model_status, ModelStatus.INTEGER_INFEASIBLE)
+
+    def test_too_large_to_settle(self):
+        """Then the built-in solvers say that they do not know."""
+        with mock.patch("opengams.solvers.simplex.EXACT_SIZE", 1):
+            for kind, solver in (("LP", "simplex"), ("MIP", "bnb"), ("MINLP", "minlp")):
+                for rows in (f"obj.. z =e= {TINY}; e.. x =e= y;", f"obj.. z =e= 0; e.. x =e= y; f.. {TINY} =l= -1;"):
+                    result = run_gams(source(kind, FREE, rows), solver=solver).solves[-1].result
+                    self.assertTrue(is_unproven(result), result.message)
+
+    def test_unproven_nodes(self):
+        """If a node of the search cannot be settled, its integers are neither optimal nor infeasible."""
+        rows = f"obj.. z =e= 0; e.. x =e= y; f.. {TINY} =l= -b; g.. b =g= 0.5;"
+        text = f"{FREE}Binary Variable b; Equations obj, e, f, g; {rows} Model m /all/; Solve m using MIP minimizing z;"
+        self.assertEqual(run_gams(text, solver="bnb").solves[-1].result.model_status, OPTIMAL)
+        with mock.patch("opengams.solvers.simplex.EXACT_SIZE", 1):
+            result = run_gams(text, solver="bnb").solves[-1].result
+        self.assertNotIn(result.model_status, (OPTIMAL, *CLAIMS_INFEASIBLE), result.message)
+
+    def test_large_model_is_fast(self):
+        """A thousand free variables that depend on each other over time, with decimal numbers."""
+        variables = [VariableIR(0, "z", ())]
+        equations = [EquationIR(0, "obj", (), EqSense.EQ, {0: 1.0})]
+        for t in range(40):
+            stock, use, extra = 3 * t + 1, 3 * t + 2, 3 * t + 3
+            variables += [VariableIR(stock, f"k{t}", ()), VariableIR(use, f"u{t}", ()), VariableIR(extra, f"i{t}", (), VarType.POSITIVE, 0.0)]
+            equations[0].linear_coeffs[extra] = -round(1.03 ** -t, 4)
+            line = {stock: 1.0, extra: -1.0, **({stock - 3: -0.95, use - 3: -0.07} if t else {})}
+            equations.append(EquationIR(len(equations), "k", (str(t),), EqSense.EQ, line, 0.1))
+            equations.append(EquationIR(len(equations), "u", (str(t),), EqSense.EQ, {use: 1.0, stock: -0.33}, 0.0))
+            equations.append(EquationIR(len(equations), "d", (str(t),), EqSense.GE, {use: 1.0, stock: 0.2}, 1.0 + 0.02 * t))
+        problem = OptimizationProblem("m", ProblemType.LP, ObjSense.MIN, "z", 0, variables, equations)
+        plain, proven = SimplexLPSolver(prove=False).solve(problem), SimplexLPSolver().solve(problem)
+        self.assertEqual((plain.model_status, proven.model_status), (OPTIMAL, OPTIMAL), proven.message)
+        self.assertEqual(plain.objective_value, proven.objective_value)
+        self.assertEqual(proven.message, plain.message)  # settled without the rational simplex method
+
+
+if __name__ == "__main__":
+    unittest.main()
