@@ -26,13 +26,17 @@ from opengams import run_gams
 from opengams.gdx.exchange import open_data
 from opengams.ir import ModelStatus, SolveStatus, row_violations
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.ipopt import IPOPTSolver
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 KIT = os.environ.get("OPENGAMS_MANAGE_KIT_DIR", "")
 REFERENCE = Path(KIT) / "reference"
 BRIDGE = "BaseBridge_GHA_GTAP_9.xlsx"
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
-MISSING = [name for name in ("cyipopt", "openpyxl") if importlib.util.find_spec(name) is None]
+MISSING = [
+    *(["ipopt"] if not IPOPTSolver().is_available() else []),
+    *(["openpyxl"] if not HAS_OPENPYXL else []),
+]
 YEARS = [str(year) for year in range(2015, 2051)]
 
 

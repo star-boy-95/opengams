@@ -83,9 +83,23 @@ def _loaded_dll_handles(posix_names: tuple[str, ...], win_names: tuple[str, ...]
     """Return ctypes handles for already-loaded runtime libraries without loading new ones."""
     loaded: list[Any] = []
     if hasattr(os, "RTLD_NOLOAD"):
-        for name in posix_names:
+        candidates: list[str] = list(posix_names)
+        with suppress(Exception):
+            import opengams_ipopt
+
+            libs_dir = opengams_ipopt.libs_dir()
+            for name in posix_names:
+                bundled = str(libs_dir / name)
+                if bundled not in candidates:
+                    candidates.append(bundled)
+        seen_handles: set[int] = set()
+        for name in candidates:
             with suppress(OSError, AttributeError, TypeError):
-                loaded.append(ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY))
+                dll = ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
+                handle_id = int(getattr(dll, "_handle", id(dll)))
+                if handle_id not in seen_handles:
+                    seen_handles.add(handle_id)
+                    loaded.append(dll)
     elif sys.platform == "win32" and hasattr(ctypes, "windll"):
         with suppress(OSError, AttributeError, TypeError):
             get_mod = ctypes.windll.kernel32.GetModuleHandleW

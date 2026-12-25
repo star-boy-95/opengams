@@ -34,12 +34,12 @@ from opengams.errors import SolverError
 Index = ctypes.c_int
 Int = ctypes.c_int
 Number = ctypes.c_double
-Bool = ctypes.c_int
+Bool = ctypes.c_bool
 UserDataPtr = ctypes.c_void_p
 IpoptProblem = ctypes.c_void_p
 
-TRUE = 1
-FALSE = 0
+TRUE = True
+FALSE = False
 
 Eval_F_CB = ctypes.CFUNCTYPE(
     Bool,
@@ -720,7 +720,7 @@ class IpoptCProblem:
         if callable(intermediate_fn):
             self._cb_intermediate = Intermediate_CB(self._intermediate)
             ok = self._lib.SetIntermediateCallback(self._handle, self._cb_intermediate)
-            if not ok:
+            if not bool(ok):
                 self.close()
                 raise IpoptLibraryError("SetIntermediateCallback returned FALSE")
 
@@ -750,12 +750,12 @@ class IpoptCProblem:
     # C-API callback trampolines (never allow Python exceptions across FFI)
     # ------------------------------------------------------------------
 
-    def _record_error(self, exc: BaseException) -> int:
+    def _record_error(self, exc: BaseException) -> bool:
         if self._last_callback_error is None:
             self._last_callback_error = exc
         return FALSE
 
-    def _eval_f(self, n: int, x_ptr: Any, new_x: int, obj_ptr: Any, user_data: Any) -> int:
+    def _eval_f(self, n: int, x_ptr: Any, new_x: bool, obj_ptr: Any, user_data: Any) -> bool:
         try:
             if not obj_ptr:
                 return FALSE
@@ -765,7 +765,7 @@ class IpoptCProblem:
         except BaseException as exc:
             return self._record_error(exc)
 
-    def _eval_grad_f(self, n: int, x_ptr: Any, new_x: int, grad_ptr: Any, user_data: Any) -> int:
+    def _eval_grad_f(self, n: int, x_ptr: Any, new_x: bool, grad_ptr: Any, user_data: Any) -> bool:
         try:
             if n == 0:
                 return TRUE
@@ -782,7 +782,7 @@ class IpoptCProblem:
         except BaseException as exc:
             return self._record_error(exc)
 
-    def _eval_g(self, n: int, x_ptr: Any, new_x: int, m: int, g_ptr: Any, user_data: Any) -> int:
+    def _eval_g(self, n: int, x_ptr: Any, new_x: bool, m: int, g_ptr: Any, user_data: Any) -> bool:
         try:
             if m == 0:
                 return TRUE
@@ -803,14 +803,14 @@ class IpoptCProblem:
         self,
         n: int,
         x_ptr: Any,
-        new_x: int,
+        new_x: bool,
         m: int,
         nele_jac: int,
         irow_ptr: Any,
         jcol_ptr: Any,
         values_ptr: Any,
         user_data: Any,
-    ) -> int:
+    ) -> bool:
         try:
             if nele_jac == 0:
                 return TRUE
@@ -837,17 +837,17 @@ class IpoptCProblem:
         self,
         n: int,
         x_ptr: Any,
-        new_x: int,
+        new_x: bool,
         obj_factor: float,
         m: int,
         lam_ptr: Any,
-        new_lam: int,
+        new_lam: bool,
         nele_hess: int,
         irow_ptr: Any,
         jcol_ptr: Any,
         values_ptr: Any,
         user_data: Any,
-    ) -> int:
+    ) -> bool:
         try:
             if not self._has_hessian:
                 return FALSE
@@ -887,7 +887,7 @@ class IpoptCProblem:
         alpha_pr: float,
         ls_trials: int,
         user_data: Any,
-    ) -> int:
+    ) -> bool:
         try:
             res = self._problem_obj.intermediate(
                 int(alg_mod),
@@ -936,7 +936,7 @@ class IpoptCProblem:
             raise TypeError(
                 f"Unsupported IPOPT option value type for {keyword!r}: {type(val).__name__}"
             )
-        if not ok:
+        if not bool(ok):
             raise IpoptOptionError(f"IPOPT rejected option {keyword!r}={val!r}")
 
     def solve(self, x0: Any) -> tuple[Any, dict[str, Any]]:

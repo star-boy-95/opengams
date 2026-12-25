@@ -17,9 +17,13 @@ from pathlib import Path
 
 from opengams.ir import ModelStatus, row_violations
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.ipopt import IPOPTSolver
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
-MISSING = [name for name in ("cyipopt", "openpyxl") if importlib.util.find_spec(name) is None]
+MISSING = [
+    *(["ipopt"] if not IPOPTSolver().is_available() else []),
+    *(["openpyxl"] if importlib.util.find_spec("openpyxl") is None else []),
+]
 
 
 @unittest.skipUnless(SOURCE, "OPENGAMS_MANAGE_WB_DIR is not set")

@@ -170,32 +170,32 @@ class FakeIpoptCDLL:
         state.freed = True
         self.freed_handles.append(int(handle))
 
-    def AddIpoptStrOption(self, handle: int, key: bytes, val: bytes) -> int:
+    def AddIpoptStrOption(self, handle: int, key: bytes, val: bytes) -> bool:
         k = key.decode("utf-8")
         if k in self.reject_options:
-            return 0
+            return False
         self.problems[int(handle)].str_options[k] = val.decode("utf-8")
-        return 1
+        return True
 
-    def AddIpoptIntOption(self, handle: int, key: bytes, val: int) -> int:
+    def AddIpoptIntOption(self, handle: int, key: bytes, val: int) -> bool:
         k = key.decode("utf-8")
         if k in self.reject_options:
-            return 0
+            return False
         self.problems[int(handle)].int_options[k] = int(val)
-        return 1
+        return True
 
-    def AddIpoptNumOption(self, handle: int, key: bytes, val: float) -> int:
+    def AddIpoptNumOption(self, handle: int, key: bytes, val: float) -> bool:
         k = key.decode("utf-8")
         if k in self.reject_options:
-            return 0
+            return False
         self.problems[int(handle)].num_options[k] = float(val)
-        return 1
+        return True
 
-    def SetIntermediateCallback(self, handle: int, cb: Any) -> int:
+    def SetIntermediateCallback(self, handle: int, cb: Any) -> bool:
         if self.fail_set_intermediate:
-            return 0
+            return False
         self.problems[int(handle)].intermediate_cb = cb
-        return 1
+        return True
 
     def _invoke_all_callbacks(
         self,
@@ -211,32 +211,32 @@ class FakeIpoptCDLL:
         lam_buf = (Number * max(m, 1))(*([0.0] if m == 0 else lam_vals))
 
         obj_out = Number(0.0)
-        ok_f = state.eval_f(n, x_buf, 1, ctypes.byref(obj_out), None)
+        ok_f = state.eval_f(n, x_buf, True, ctypes.byref(obj_out), None)
 
         grad_buf = (Number * max(n, 1))()
-        ok_grad = state.eval_grad_f(n, x_buf, 0, grad_buf, None)
+        ok_grad = state.eval_grad_f(n, x_buf, False, grad_buf, None)
 
         g_buf = (Number * max(m, 1))()
-        ok_g = state.eval_g(n, x_buf, 0, m, g_buf, None)
+        ok_g = state.eval_g(n, x_buf, False, m, g_buf, None)
 
         # Jacobian structure query (values=NULL, x=NULL) then values query
         j_rows_buf = (Index * max(state.nele_jac, 1))()
         j_cols_buf = (Index * max(state.nele_jac, 1))()
         null_num = ctypes.POINTER(Number)()
         null_idx = ctypes.POINTER(Index)()
-        ok_jac_s = state.eval_jac_g(n, null_num, 0, m, state.nele_jac, j_rows_buf, j_cols_buf, null_num, None)
+        ok_jac_s = state.eval_jac_g(n, null_num, False, m, state.nele_jac, j_rows_buf, j_cols_buf, null_num, None)
         j_vals_buf = (Number * max(state.nele_jac, 1))()
-        ok_jac_v = state.eval_jac_g(n, x_buf, 0, m, state.nele_jac, null_idx, null_idx, j_vals_buf, None)
+        ok_jac_v = state.eval_jac_g(n, x_buf, False, m, state.nele_jac, null_idx, null_idx, j_vals_buf, None)
 
         # Hessian structure query (values=NULL, x=NULL, lam=NULL) then values query
         h_rows_buf = (Index * max(state.nele_hess, 1))()
         h_cols_buf = (Index * max(state.nele_hess, 1))()
         ok_h_s = state.eval_h(
-            n, null_num, 0, Number(obj_factor), m, null_num, 0, state.nele_hess, h_rows_buf, h_cols_buf, null_num, None
+            n, null_num, False, Number(obj_factor), m, null_num, False, state.nele_hess, h_rows_buf, h_cols_buf, null_num, None
         )
         h_vals_buf = (Number * max(state.nele_hess, 1))()
         ok_h_v = state.eval_h(
-            n, x_buf, 0, Number(obj_factor), m, lam_buf, 0, state.nele_hess, null_idx, null_idx, h_vals_buf, None
+            n, x_buf, False, Number(obj_factor), m, lam_buf, False, state.nele_hess, null_idx, null_idx, h_vals_buf, None
         )
 
         return {
@@ -511,23 +511,25 @@ class TestIpoptCapiCore(_BaseIpoptTestCase):
         self.assertEqual(state.str_options, {"sb": "yes"})
 
         trace = fake.last_trace
-        self.assertEqual(trace["ok_f"], 1)
+        self.assertIs(capi.Bool, ctypes.c_bool)
+        self.assertIs(capi.Eval_F_CB._restype_, ctypes.c_bool)
+        self.assertIs(trace["ok_f"], True)
         self.assertTrue(math.isclose(trace["obj"], 1.0 + 2.0 + 8.0))
-        self.assertEqual(trace["ok_grad"], 1)
+        self.assertIs(trace["ok_grad"], True)
         self.assertSeqAlmostEqual(trace["grad"], [4.0, 9.0])
-        self.assertEqual(trace["ok_g"], 1)
+        self.assertIs(trace["ok_g"], True)
         self.assertSeqAlmostEqual(trace["g"], [3.0])
-        self.assertEqual(trace["ok_jac_s"], 1)
+        self.assertIs(trace["ok_jac_s"], True)
         self.assertEqual(trace["jac_rows"], [0, 0])
         self.assertEqual(trace["jac_cols"], [0, 1])
-        self.assertEqual(trace["ok_jac_v"], 1)
+        self.assertIs(trace["ok_jac_v"], True)
         self.assertSeqAlmostEqual(trace["jac_vals"], [1.0, 1.0])
-        self.assertEqual(trace["ok_h_s"], 1)
+        self.assertIs(trace["ok_h_s"], True)
         # Upper-triangle (0, 1) was canonicalized to lower-triangle (1, 0) so iRow >= jCol everywhere
         self.assertEqual(trace["hess_rows"], [0, 1, 1])
         self.assertEqual(trace["hess_cols"], [0, 0, 1])
         self.assertTrue(all(r >= c for r, c in zip(trace["hess_rows"], trace["hess_cols"])))
-        self.assertEqual(trace["ok_h_v"], 1)
+        self.assertIs(trace["ok_h_v"], True)
         self.assertEqual(seen_obj_factors, [2.5])
         self.assertSeqAlmostEqual(trace["hess_vals"], [5.0, 2.5, 10.0])
 
@@ -638,10 +640,10 @@ class TestIpoptCapiCore(_BaseIpoptTestCase):
             with self.assertRaisesRegex(ZeroDivisionError, "boom"):
                 nlp.solve([0.5])
 
-        self.assertEqual(fake.last_trace["ok_f"], 0)
-        self.assertEqual(fake.last_trace["ok_grad"], 0)
-        self.assertEqual(fake.last_trace["ok_jac_v"], 0)
-        self.assertEqual(fake.last_trace["ok_h_v"], 0)
+        self.assertIs(fake.last_trace["ok_f"], False)
+        self.assertIs(fake.last_trace["ok_grad"], False)
+        self.assertIs(fake.last_trace["ok_jac_v"], False)
+        self.assertIs(fake.last_trace["ok_h_v"], False)
         self.assertEqual(fake.freed_handles, fake.created_handles)
 
     def test_callback_transient_exception_allows_recovery_when_ipopt_converges(self) -> None:
@@ -941,6 +943,35 @@ class TestIpoptSolverIntegration(_BaseIpoptTestCase):
             self.assertEqual(os.environ.get("OPENBLAS_NUM_THREADS"), "4")
         self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "2")
         self.assertEqual(os.environ.get("OPENBLAS_NUM_THREADS"), "4")
+
+    def test_one_thread_checks_bundled_opengams_ipopt_libs_dir(self) -> None:
+        """On POSIX with RTLD_NOLOAD, _loaded_dll_handles also checks opengams_ipopt.libs_dir()."""
+        if not hasattr(os, "RTLD_NOLOAD"):
+            self.skipTest("RTLD_NOLOAD unavailable on this platform")
+        from opengams.solvers import ipopt as ipopt_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            libs_dir = Path(td)
+            bundled_gomp = str(libs_dir / "libgomp.1.dylib")
+            fake_mod = types.ModuleType("opengams_ipopt")
+            fake_mod.libs_dir = lambda: libs_dir  # type: ignore[attr-defined]
+
+            tried: list[str] = []
+            fake_handle = mock.MagicMock(_handle=4242)
+
+            def spy_cdll(name: str, mode: int = 0) -> Any:
+                tried.append(name)
+                if name == bundled_gomp:
+                    return fake_handle
+                raise OSError("not loaded")
+
+            with (
+                mock.patch.dict(sys.modules, {"opengams_ipopt": fake_mod}),
+                mock.patch.object(ctypes, "CDLL", side_effect=spy_cdll),
+            ):
+                handles = ipopt_mod._loaded_dll_handles(("libgomp.1.dylib",), ())
+            self.assertIn(bundled_gomp, tried)
+            self.assertEqual(handles, [fake_handle])
 
     def test_cdll_load_sets_single_thread_env_during_dlopen(self) -> None:
         observed: dict[str, Optional[str]] = {}

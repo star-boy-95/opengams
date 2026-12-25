@@ -344,7 +344,7 @@ def is_system_library(dep: str, os_family: str) -> bool:
 
 
 def parse_pe_imports(path: pathlib.Path) -> list[str]:
-    """Extract imported DLL names from a PE32 / PE32+ binary using pure Python."""
+    """Extract imported and export-forwarded DLL names from a PE32 / PE32+ binary."""
     data = path.read_bytes()
     if len(data) < 0x40 or data[:2] != b"MZ":
         return []
@@ -362,12 +362,6 @@ def parse_pe_imports(path: pathlib.Path) -> list[str]:
     elif magic == 0x20B:  # PE32+
         data_dir_offset = opt_offset + 112
     else:
-        return []
-    import_dir_entry = data_dir_offset + 8  # IMAGE_DIRECTORY_ENTRY_IMPORT (index 1)
-    if import_dir_entry + 8 > len(data):
-        return []
-    import_rva, import_size = struct.unpack_from("<II", data, import_dir_entry)
-    if import_rva == 0 or import_size == 0:
         return []
 
     sections: list[tuple[int, int, int, int]] = []
@@ -387,26 +381,68 @@ def parse_pe_imports(path: pathlib.Path) -> list[str]:
                     return raw_ptr + delta
         return None
 
-    desc_offset = rva_to_offset(import_rva)
-    if desc_offset is None:
-        return []
+    deps: list[str] = []
+    seen_lower: set[str] = set()
 
-    imports: list[str] = []
-    while desc_offset + 20 <= len(data):
-        orig_first, time_date, fwd_chain, name_rva, first_thunk = struct.unpack_from(
-            "<IIIII", data, desc_offset
-        )
-        if orig_first == 0 and time_date == 0 and fwd_chain == 0 and name_rva == 0 and first_thunk == 0:
-            break
-        name_off = rva_to_offset(name_rva)
-        if name_off is not None:
-            end = data.find(b"\x00", name_off)
-            if end != -1:
-                dll_name = data[name_off:end].decode("ascii", errors="ignore").strip()
-                if dll_name:
-                    imports.append(dll_name)
-        desc_offset += 20
-    return imports
+    def _add_dep(dll_name: str) -> None:
+        cleaned = dll_name.strip()
+        if cleaned and cleaned.lower() not in seen_lower:
+            seen_lower.add(cleaned.lower())
+            deps.append(cleaned)
+
+    # 1. Import Directory (IMAGE_DIRECTORY_ENTRY_IMPORT, index 1)
+    import_dir_entry = data_dir_offset + 8
+    if import_dir_entry + 8 <= opt_offset + opt_header_size and import_dir_entry + 8 <= len(data):
+        import_rva, import_size = struct.unpack_from("<II", data, import_dir_entry)
+        if import_rva != 0 and import_size != 0:
+            desc_offset = rva_to_offset(import_rva)
+            while desc_offset is not None and desc_offset + 20 <= len(data):
+                orig_first, time_date, fwd_chain, name_rva, first_thunk = struct.unpack_from(
+                    "<IIIII", data, desc_offset
+                )
+                if orig_first == 0 and time_date == 0 and fwd_chain == 0 and name_rva == 0 and first_thunk == 0:
+                    break
+                name_off = rva_to_offset(name_rva)
+                if name_off is not None:
+                    end = data.find(b"\x00", name_off)
+                    if end != -1:
+                        _add_dep(data[name_off:end].decode("ascii", errors="ignore"))
+                desc_offset += 20
+
+    # 2. Export Directory forwarders (IMAGE_DIRECTORY_ENTRY_EXPORT, index 0)
+    #    Windows wrapper DLLs such as conda-forge libblas.dll / liblapack.dll forward
+    #    exports to openblas.dll via RVA entries pointing inside [export_rva, export_rva + export_size).
+    export_dir_entry = data_dir_offset
+    if export_dir_entry + 8 <= opt_offset + opt_header_size and export_dir_entry + 8 <= len(data):
+        export_rva, export_size = struct.unpack_from("<II", data, export_dir_entry)
+        if export_rva != 0 and export_size != 0:
+            export_off = rva_to_offset(export_rva)
+            if export_off is not None and export_off + 40 <= len(data):
+                num_funcs = struct.unpack_from("<I", data, export_off + 20)[0]
+                funcs_rva = struct.unpack_from("<I", data, export_off + 28)[0]
+                funcs_off = rva_to_offset(funcs_rva)
+                if funcs_off is not None and num_funcs > 0:
+                    max_funcs = min(num_funcs, (len(data) - funcs_off) // 4)
+                    export_end = export_rva + export_size
+                    for idx in range(max_funcs):
+                        func_rva = struct.unpack_from("<I", data, funcs_off + idx * 4)[0]
+                        if export_rva <= func_rva < export_end:
+                            fwd_off = rva_to_offset(func_rva)
+                            if fwd_off is None:
+                                continue
+                            end = data.find(b"\x00", fwd_off)
+                            if end == -1:
+                                continue
+                            fwd_str = data[fwd_off:end].decode("ascii", errors="ignore").strip()
+                            dll_stem, sep, _sym = fwd_str.rpartition(".")
+                            if sep and dll_stem:
+                                dll_name = dll_stem if dll_stem.lower().endswith(".dll") else f"{dll_stem}.dll"
+                                _add_dep(dll_name)
+
+    return deps
+
+
+parse_pe_dependencies = parse_pe_imports
 
 
 def _run_cmd(cmd: Sequence[str], *, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -873,13 +909,63 @@ def _safe_license_dest_name(prefix_label: str, rel_path: pathlib.PurePath) -> st
     return cleaned
 
 
+_GCC_RUNTIME_LIB_MARKERS = ("gfortran", "libgcc", "quadmath", "stdc++", "libgomp")
+_GPL3_FULL_TEXT_RE = re.compile(
+    r"GNU GENERAL PUBLIC LICENSE.*Version\s+3,\s+29\s+June\s+2007.*TERMS\s+AND\s+CONDITIONS",
+    re.IGNORECASE | re.DOTALL,
+)
+_CANONICAL_GPL3_PATH = pathlib.Path(__file__).resolve().parent / "GPL-3.0-verbatim.txt"
+_CONDA_META_LICENSE_NAME_RE = re.compile(
+    r"(license|licence|copying|notice|runtime\.library\.exception)",
+    re.IGNORECASE,
+)
+_NON_LICENSE_SUFFIXES = {
+    ".py",
+    ".pyc",
+    ".pyo",
+    ".so",
+    ".dll",
+    ".dylib",
+    ".a",
+    ".lib",
+    ".h",
+    ".hpp",
+    ".c",
+    ".cc",
+    ".cpp",
+    ".f",
+    ".f90",
+    ".o",
+    ".obj",
+    ".pc",
+    ".cmake",
+    ".json",
+    ".xml",
+    ".png",
+    ".svg",
+}
+
+
+def _is_conda_meta_license_relpath(rel: str) -> bool:
+    norm = rel.replace("\\", "/").lstrip("/")
+    if not norm:
+        return False
+    pure = pathlib.PurePosixPath(norm)
+    if pure.suffix.lower() in _NON_LICENSE_SUFFIXES:
+        return False
+    lower = norm.lower()
+    if lower.startswith("share/licenses/") or "/share/licenses/" in lower:
+        return True
+    return bool(_CONDA_META_LICENSE_NAME_RE.search(pure.name))
+
+
 def _find_package_license_files(
     pkg: CondaPackageInfo,
     prefix: pathlib.Path,
     pkgs_dir: pathlib.Path | None,
     extra_licenses_dir: pathlib.Path | None,
 ) -> list[tuple[pathlib.Path, pathlib.PurePath]]:
-    """Locate verbatim license files for *pkg* across conda cache and share directories."""
+    """Locate verbatim license files for *pkg* across conda cache, share dirs, and conda-meta files."""
     candidate_roots: list[pathlib.Path] = []
     if pkg.extracted_package_dir is not None:
         candidate_roots.append(pkg.extracted_package_dir / "info" / "licenses")
@@ -893,19 +979,55 @@ def _find_package_license_files(
 
     found: list[tuple[pathlib.Path, pathlib.PurePath]] = []
     seen_real: set[pathlib.Path] = set()
+    seen_digests: set[str] = set()
+
+    def _record(item: pathlib.Path, rel_label: pathlib.PurePath) -> None:
+        real = item.resolve()
+        if real in seen_real:
+            return
+        try:
+            digest = hashlib.sha256(real.read_bytes()).hexdigest()
+        except OSError:
+            return
+        if digest in seen_digests:
+            seen_real.add(real)
+            return
+        seen_real.add(real)
+        seen_digests.add(digest)
+        found.append((item, rel_label))
+
     for root in candidate_roots:
         if not root.is_dir():
             continue
+        before = len(found)
         for item in sorted(root.rglob("*")):
             if not item.is_file():
                 continue
-            real = item.resolve()
-            if real in seen_real:
-                continue
-            seen_real.add(real)
-            found.append((item, pathlib.PurePosixPath(item.relative_to(root).as_posix())))
-        if found:
+            _record(item, pathlib.PurePosixPath(item.relative_to(root).as_posix()))
+        if len(found) > before:
             break
+
+    # Also read license paths directly from conda-meta/<pkg>.json "files" (e.g. conda-forge
+    # libgcc -> share/licenses/gcc-libs/RUNTIME.LIBRARY.EXCEPTION, libgfortran5 -> share/licenses/libgfortran/...).
+    prefix_resolved = prefix.resolve()
+    for rel in sorted(pkg.files):
+        if not _is_conda_meta_license_relpath(rel):
+            continue
+        norm = rel.replace("\\", "/").lstrip("/")
+        candidate = prefix / norm
+        if not candidate.is_file():
+            continue
+        try:
+            candidate.resolve().relative_to(prefix_resolved)
+        except ValueError:
+            continue
+        lower = norm.lower()
+        if lower.startswith("share/licenses/"):
+            rel_label = pathlib.PurePosixPath(norm[len("share/licenses/") :])
+        else:
+            rel_label = pathlib.PurePosixPath(norm)
+        _record(candidate, rel_label)
+
     return found
 
 
@@ -916,6 +1038,7 @@ def collect_licenses(
     *,
     pkgs_dir: pathlib.Path | None = None,
     extra_licenses_dir: pathlib.Path | None = None,
+    allow_gpl3_fallback: bool = True,
 ) -> LicenseCollectionResult:
     """Collect third-party license texts into *dest_licenses_dir* (flattened for PEP 639 ``licenses/*``)."""
     dest_licenses_dir.mkdir(parents=True, exist_ok=True)
@@ -981,6 +1104,44 @@ def collect_licenses(
             dest_path = dest_licenses_dir / dest_name
             if not dest_path.exists():
                 shutil.copy2(item, dest_path)
+                collected_files.append(dest_path)
+
+    # Conda-forge GCC runtime packages (libgcc/libgfortran5/libstdcxx) often ship only
+    # RUNTIME.LIBRARY.EXCEPTION without the full GPL-3.0 text. When GCC runtime libs are
+    # bundled and no collected file contains the genuine GPL-3.0 full text, source it from
+    # the prefix or fall back to the verbatim FSF GPL-3.0 text shipped with this bundler.
+    has_gcc_runtime = any(
+        k in lib.lower() for lib in staged_source_map.keys() for k in _GCC_RUNTIME_LIB_MARKERS
+    )
+    if has_gcc_runtime and allow_gpl3_fallback:
+        has_gpl3_full = any(
+            _GPL3_FULL_TEXT_RE.search(p.read_text(encoding="utf-8", errors="replace"))
+            for p in collected_files
+            if p.is_file()
+        )
+        if not has_gpl3_full:
+            gpl3_source: pathlib.Path | None = None
+            for search_sub in ("share/licenses", "share/doc"):
+                search_root = prefix / search_sub
+                if not search_root.is_dir():
+                    continue
+                for cand in sorted(search_root.rglob("*")):
+                    if not cand.is_file():
+                        continue
+                    try:
+                        body = cand.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
+                    if _GPL3_FULL_TEXT_RE.search(body):
+                        gpl3_source = cand
+                        break
+                if gpl3_source is not None:
+                    break
+            if gpl3_source is None and _CANONICAL_GPL3_PATH.is_file():
+                gpl3_source = _CANONICAL_GPL3_PATH
+            if gpl3_source is not None:
+                dest_path = dest_licenses_dir / "gcc-runtime--COPYING3-GPL-3.0.txt"
+                shutil.copy2(gpl3_source, dest_path)
                 collected_files.append(dest_path)
 
     # Write human-readable manifest of bundled libs and license attribution.
@@ -1077,11 +1238,11 @@ def _required_license_rules(
             re.compile(r"(scotch|cecill)", re.IGNORECASE),
             (re.compile(r"cecill-c", re.IGNORECASE),),
         )
-    if any(k in lib for lib in libs_lower for k in ("gfortran", "libgcc", "quadmath", "stdc++", "libgomp")):
+    if any(k in lib for lib in libs_lower for k in _GCC_RUNTIME_LIB_MARKERS):
         rules["gcc_runtime"] = (
             re.compile(r"(gcc|gfortran|stdcxx|libgomp|gpl|runtime|copying)", re.IGNORECASE),
             (
-                re.compile(r"gnu general public license", re.IGNORECASE),
+                _GPL3_FULL_TEXT_RE,
                 re.compile(r"gcc runtime library exception", re.IGNORECASE),
             ),
         )

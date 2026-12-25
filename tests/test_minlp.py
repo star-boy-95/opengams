@@ -6,7 +6,6 @@ or HiGHS is installed, the same tests run with them.
 
 from __future__ import annotations
 
-import importlib.util
 import itertools
 import math
 import os
@@ -32,10 +31,11 @@ from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
 from opengams.solvers.duality import dual_bound
 from opengams.solvers.external import HiGHSSolver
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, _eliminate, _is_psd, form_of, tighten
 from opengams.solvers.simplex import SimplexLPSolver
 
-HAS_IPOPT = all(importlib.util.find_spec(name) is not None for name in ("numpy", "cyipopt"))
+HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 OPTIMAL, LOCAL, INTEGER = ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION
 CLAIMS_POINT = (OPTIMAL, LOCAL, INTEGER, ModelStatus.INTERMEDIATE_NONOPTIMAL)

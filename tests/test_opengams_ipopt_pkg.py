@@ -67,35 +67,71 @@ APACHE_METIS_TEXT = (
 GPL3_TEXT = (
     "GNU GENERAL PUBLIC LICENSE\nVersion 3, 29 June 2007\n\n"
     "Copyright (C) 2007 Free Software Foundation, Inc. Everyone is permitted "
-    "to copy and distribute verbatim copies of this license document.\n"
+    "to copy and distribute verbatim copies of this license document.\n\n"
+    "TERMS AND CONDITIONS\n\n"
+    "0. Definitions.\n"
 )
 GCC_RUNTIME_EXCEPTION_TEXT = (
     "GCC RUNTIME LIBRARY EXCEPTION\nVersion 3.1, 31 March 2009\n\n"
+    "This GCC Runtime Library Exception (\"Exception\") is an additional "
+    "permission under section 7 of the GNU General Public License, version 3 (\"GPLv3\").\n"
     "When you use GCC to compile a program, GCC may combine portions of certain "
     "GCC header files and runtime libraries with the compiled program.\n"
 )
 
 
-def _make_minimal_pe32plus(dll_names: list[str]) -> bytes:
-    """Construct a minimal syntactically valid PE32+ binary importing *dll_names*."""
+def _make_minimal_pe32plus(
+    dll_names: list[str],
+    *,
+    export_forwarders: list[str] | None = None,
+) -> bytes:
+    """Construct a minimal syntactically valid PE32+ binary with imports and optional export forwarders."""
     e_lfanew = 0x80
     # Layout: DOS header (0x80), PE sig (4) + COFF (20) + OptHeader64 (240) + 1 section (40) = 0x1B8
-    # Section .idata at RVA 0x1000, file offset 0x200
+    # Single section .rdata at RVA 0x1000, file offset 0x200 containing optional import + export tables.
     sec_rva = 0x1000
     sec_raw = 0x200
-    num_descs = len(dll_names) + 1  # null terminator descriptor
-    desc_bytes_len = num_descs * 20
+    section_data = bytearray()
 
-    name_table = bytearray()
-    descs = bytearray()
-    for dll in dll_names:
-        name_rva = sec_rva + desc_bytes_len + len(name_table)
-        name_table.extend(dll.encode("ascii") + b"\x00")
-        descs.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, 0))
-    descs.extend(b"\x00" * 20)
-    idata = bytes(descs) + bytes(name_table)
+    import_rva = 0
+    import_size = 0
+    if dll_names:
+        import_rva = sec_rva + len(section_data)
+        num_descs = len(dll_names) + 1  # null terminator descriptor
+        desc_bytes_len = num_descs * 20
+        name_table = bytearray()
+        descs = bytearray()
+        for dll in dll_names:
+            name_rva = import_rva + desc_bytes_len + len(name_table)
+            name_table.extend(dll.encode("ascii") + b"\x00")
+            descs.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, 0))
+        descs.extend(b"\x00" * 20)
+        idata = bytes(descs) + bytes(name_table)
+        import_size = len(idata)
+        section_data.extend(idata)
 
-    buf = bytearray(sec_raw + len(idata))
+    export_rva = 0
+    export_size = 0
+    if export_forwarders:
+        while len(section_data) % 4 != 0:
+            section_data.append(0)
+        export_rva = sec_rva + len(section_data)
+        # IMAGE_EXPORT_DIRECTORY (40 bytes) + AddressOfFunctions table + forwarder ASCII strings
+        funcs_rva = export_rva + 40
+        strings_start_rva = funcs_rva + 4 * len(export_forwarders)
+        fwd_strings = bytearray()
+        func_rvas: list[int] = []
+        for fwd in export_forwarders:
+            func_rvas.append(strings_start_rva + len(fwd_strings))
+            fwd_strings.extend(fwd.encode("ascii") + b"\x00")
+        exp_dir = bytearray(40)
+        struct.pack_into("<I", exp_dir, 20, len(export_forwarders))  # NumberOfFunctions
+        struct.pack_into("<I", exp_dir, 28, funcs_rva)  # AddressOfFunctions
+        exp_blob = bytes(exp_dir) + b"".join(struct.pack("<I", rva) for rva in func_rvas) + bytes(fwd_strings)
+        export_size = len(exp_blob)
+        section_data.extend(exp_blob)
+
+    buf = bytearray(sec_raw + len(section_data))
     buf[0:2] = b"MZ"
     struct.pack_into("<I", buf, 0x3C, e_lfanew)
     buf[e_lfanew : e_lfanew + 4] = b"PE\x00\x00"
@@ -103,13 +139,16 @@ def _make_minimal_pe32plus(dll_names: list[str]) -> bytes:
     struct.pack_into("<HHIIIHH", buf, e_lfanew + 4, 0x8664, 1, 0, 0, 0, 240, 0x2022)
     opt_off = e_lfanew + 24
     struct.pack_into("<H", buf, opt_off, 0x20B)  # PE32+
+    struct.pack_into("<I", buf, opt_off + 108, 16)  # NumberOfRvaAndSizes
+    # DataDirectory[0] (Export Table) is at opt_off + 112
+    struct.pack_into("<II", buf, opt_off + 112, export_rva, export_size)
     # DataDirectory[1] (Import Table) is at opt_off + 112 + 8
-    struct.pack_into("<II", buf, opt_off + 120, sec_rva, len(idata))
+    struct.pack_into("<II", buf, opt_off + 120, import_rva, import_size)
     # Section header at opt_off + 240
     sec_off = opt_off + 240
-    buf[sec_off : sec_off + 8] = b".idata\x00\x00"
-    struct.pack_into("<IIII", buf, sec_off + 8, len(idata), sec_rva, len(idata), sec_raw)
-    buf[sec_raw : sec_raw + len(idata)] = idata
+    buf[sec_off : sec_off + 8] = b".rdata\x00\x00"
+    struct.pack_into("<IIII", buf, sec_off + 8, len(section_data), sec_rva, len(section_data), sec_raw)
+    buf[sec_raw : sec_raw + len(section_data)] = section_data
     return bytes(buf)
 
 
@@ -464,6 +503,38 @@ class TestWheelTagsAndBundler(unittest.TestCase):
                 ["KERNEL32.dll", "dmumps_seq.dll", "openblas.dll"],
             )
 
+    def test_parse_pe_export_forwarders_discovers_openblas_and_recurses(self) -> None:
+        """Windows libblas.dll / liblapack.dll forward exports to openblas.dll via Export Directory."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bin_dir = root / "prefix" / "Library" / "bin"
+            bin_dir.mkdir(parents=True)
+            # ipopt-3.dll imports libblas.dll; libblas.dll has NO imports, ONLY export forwarders to openblas.dll;
+            # openblas.dll imports libomp.dll.
+            (bin_dir / "ipopt-3.dll").write_bytes(_make_minimal_pe32plus(["KERNEL32.dll", "libblas.dll"]))
+            (bin_dir / "libblas.dll").write_bytes(
+                _make_minimal_pe32plus(
+                    [],
+                    export_forwarders=["openblas.dgemm_", "openblas.daxpy_", "KERNEL32.Sleep"],
+                )
+            )
+            (bin_dir / "openblas.dll").write_bytes(_make_minimal_pe32plus(["KERNEL32.dll", "libomp.dll"]))
+            (bin_dir / "libomp.dll").write_bytes(_make_minimal_pe32plus(["KERNEL32.dll"]))
+
+            self.assertEqual(
+                bundle_ipopt.parse_pe_imports(bin_dir / "libblas.dll"),
+                ["openblas.dll", "KERNEL32.dll"],
+            )
+
+            spec = bundle_ipopt.infer_platform_spec("win_amd64")
+            staged = bundle_ipopt.stage_libraries(root / "prefix", root / "out_libs", spec)
+            self.assertEqual(
+                sorted(staged.staged_files),
+                ["ipopt-3.dll", "libblas.dll", "libomp.dll", "openblas.dll"],
+            )
+            # Colocation verification also uses parse_pe_imports and succeeds when all forwarded DLLs are present.
+            bundle_ipopt.relocate_libraries(root / "out_libs", spec)
+
     def test_manylinux_glibc_ceiling_enforcement(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             libs = pathlib.Path(tmp) / "_libs"
@@ -611,6 +682,83 @@ class TestLicenseBundleValidator(unittest.TestCase):
             report2 = bundle_ipopt.validate_license_bundle(lic_dir, ["libipopt.so.3"], strict=False)
             self.assertFalse(report2.ok)
             self.assertIn("ipopt--LICENSE", report2.empty_files)
+
+    def test_gcc_runtime_exception_alone_without_full_gpl3_fails_strict(self) -> None:
+        """Supplying ONLY RUNTIME.LIBRARY.EXCEPTION (which mentions 'GNU General Public License') must FAIL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            lic_dir = pathlib.Path(tmp) / "licenses"
+            self._write_full_licenses(lic_dir)
+            (lic_dir / "libgfortran5--COPYING3").unlink()
+            # Ensure the exception file itself contains the phrase "GNU General Public License".
+            self.assertIn("GNU General Public License", GCC_RUNTIME_EXCEPTION_TEXT)
+            bundled = [
+                "libipopt.so.3",
+                "libdmumps_seq.so.5.7",
+                "libopenblas.so.0",
+                "libmetis.so",
+                "libgfortran.so.5",
+            ]
+            with self.assertRaises(bundle_ipopt.LicenseBundleError) as ctx:
+                bundle_ipopt.validate_license_bundle(lic_dir, bundled, strict=True)
+            self.assertIn("gcc_runtime", str(ctx.exception))
+
+    def test_conda_meta_files_license_discovery_and_gpl3_fallback(self) -> None:
+        """libgcc/libgfortran5/libstdcxx store licenses in conda-meta 'files' under share/licenses/<other>/."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prefix, pkgs_dir, dep_map = _create_synthetic_conda_prefix(
+                root,
+                platform_tag="manylinux_2_28_x86_64",
+                include_gfortran=False,
+            )
+            # Add libgcc + libgfortran5 with NO info/licenses dir, only share/licenses/<alt>/RUNTIME.LIBRARY.EXCEPTION
+            (prefix / "lib" / "libgcc_s.so.1").write_bytes(b"GCC-BINARY")
+            (prefix / "lib" / "libgfortran.so.5").write_bytes(b"GFORTRAN-BINARY")
+            gcc_exc = prefix / "share" / "licenses" / "gcc-libs" / "RUNTIME.LIBRARY.EXCEPTION"
+            gcc_exc.parent.mkdir(parents=True, exist_ok=True)
+            gcc_exc.write_text(GCC_RUNTIME_EXCEPTION_TEXT, encoding="utf-8")
+            gf_exc = prefix / "share" / "licenses" / "libgfortran" / "RUNTIME.LIBRARY.EXCEPTION"
+            gf_exc.parent.mkdir(parents=True, exist_ok=True)
+            gf_exc.write_text(GCC_RUNTIME_EXCEPTION_TEXT + "\n(libgfortran)\n", encoding="utf-8")
+
+            for pkg_name, lib_file, lic_rel in (
+                ("libgcc", "lib/libgcc_s.so.1", "share/licenses/gcc-libs/RUNTIME.LIBRARY.EXCEPTION"),
+                ("libgfortran5", "lib/libgfortran.so.5", "share/licenses/libgfortran/RUNTIME.LIBRARY.EXCEPTION"),
+            ):
+                meta = {
+                    "name": pkg_name,
+                    "version": "16.2.0",
+                    "build": "0",
+                    "license": "GPL-3.0-only WITH GCC-exception-3.1",
+                    "extracted_package_dir": str(pkgs_dir / f"{pkg_name}-16.2.0-0"),
+                    "files": [lib_file, lic_rel],
+                }
+                (prefix / "conda-meta" / f"{pkg_name}-16.2.0-0.json").write_text(
+                    json.dumps(meta, indent=2), encoding="utf-8"
+                )
+
+            staged_map = {
+                "libipopt.so.3": prefix / "lib" / "libipopt.so.3",
+                "libdmumps_seq.so.5.7": prefix / "lib" / "libdmumps_seq.so.5.7",
+                "libopenblas.so.0": prefix / "lib" / "libopenblas.so.0",
+                "libmetis.so": prefix / "lib" / "libmetis.so",
+                "libgcc_s.so.1": prefix / "lib" / "libgcc_s.so.1",
+                "libgfortran.so.5": prefix / "lib" / "libgfortran.so.5",
+            }
+            dest_lic = root / "collected_licenses"
+            collected = bundle_ipopt.collect_licenses(prefix, staged_map, dest_lic, pkgs_dir=pkgs_dir)
+            self.assertTrue(collected.package_license_map.get("libgcc"))
+            self.assertTrue(collected.package_license_map.get("libgfortran5"))
+            self.assertTrue(any("COPYING3-GPL-3.0" in p.name for p in collected.collected_files))
+            report = bundle_ipopt.validate_license_bundle(
+                dest_lic,
+                list(staged_map.keys()),
+                package_license_map=collected.package_license_map,
+                contributing_packages=collected.contributing_packages,
+                strict=True,
+            )
+            self.assertTrue(report.ok)
+            self.assertIn("gcc_runtime", report.matched_categories)
 
     def test_disallowed_pure_gpl_package_fails(self) -> None:
         self.assertTrue(bundle_ipopt.is_disallowed_copyleft_license("GPL-3.0-only"))
