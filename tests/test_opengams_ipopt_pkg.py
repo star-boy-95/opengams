@@ -916,16 +916,28 @@ class TestEndToEndWheelBuildAndVerification(unittest.TestCase):
 class TestBuildIpoptWheelsWorkflow(unittest.TestCase):
     """Static security and allowlist checks for .github/workflows/build-ipopt-wheels.yml."""
 
-    ALLOWED_ACTION_SHAS = {
-        "actions/checkout": "11d5960a326750d5838078e36cf38b85af677262",
-        "actions/setup-python": "a26af69be951a213d495a4c3e4e4022e16d87065",
-        "actions/upload-artifact": "ea165f8d65b6e75b540449e92b4886f43607fa02",
-        "actions/download-artifact": "d3f86a106a0bac45b974a628896c90dbdf5c8093",
-    }
+    ALLOWED_ACTIONS = frozenset(
+        {
+            "actions/checkout",
+            "actions/setup-python",
+            "actions/upload-artifact",
+            "actions/download-artifact",
+        }
+    )
 
     def test_workflow_actions_are_sha_pinned_and_allowlisted(self) -> None:
         self.assertTrue(WORKFLOW_PATH.is_file(), f"Missing {WORKFLOW_PATH}")
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
+
+        # Collect canonical SHAs from publish.yml (which uses all 4 GitHub-owned actions)
+        publish_text = (REPO_ROOT / ".github" / "workflows" / "publish.yml").read_text(encoding="utf-8")
+        canonical_shas: dict[str, str] = {}
+        for ref in re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", publish_text, re.MULTILINE):
+            if "@" in ref:
+                act, sha = ref.split("@", 1)
+                if act in self.ALLOWED_ACTIONS:
+                    canonical_shas[act] = sha
+        self.assertEqual(set(canonical_shas.keys()), set(self.ALLOWED_ACTIONS))
 
         uses_refs = re.findall(r"^\s*-?\s*uses:\s*([^\s#]+)", text, re.MULTILINE)
         self.assertGreaterEqual(len(uses_refs), 4)
@@ -933,8 +945,8 @@ class TestBuildIpoptWheelsWorkflow(unittest.TestCase):
             self.assertIn("@", ref, f"Action not pinned to SHA: {ref}")
             action, sha = ref.split("@", 1)
             self.assertRegex(sha, r"^[0-9a-f]{40}$", f"Action {action} not pinned to 40-char SHA: {sha}")
-            self.assertIn(action, self.ALLOWED_ACTION_SHAS, f"Disallowed third-party action: {action}")
-            self.assertEqual(sha, self.ALLOWED_ACTION_SHAS[action], f"SHA mismatch for {action}")
+            self.assertIn(action, self.ALLOWED_ACTIONS, f"Disallowed third-party action: {action}")
+            self.assertEqual(sha, canonical_shas[action], f"SHA mismatch vs publish.yml for {action}")
 
     def test_workflow_hardening_matrix_and_no_pypi_publish(self) -> None:
         text = WORKFLOW_PATH.read_text(encoding="utf-8")
