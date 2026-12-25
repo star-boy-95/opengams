@@ -11,6 +11,7 @@ import random
 import subprocess
 import time
 import unittest
+from dataclasses import replace
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,14 +133,30 @@ class LinearCase:
             self.assertNotIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
 
     def test_zero_gap_does_not_round_integers(self):
-        """Only b = 1 is feasible, and in the second model only b = 0."""
-        for objective, row, expected in (("b", "b =g= 1e-13", 1.0), ("-b", "b =l= 0.9999999999999", 0.0)):
-            text = (f"Binary Variable b; Variable z; Equations o, e; o.. z =e= {objective}; e.. {row}; Model m /all/;"
+        """b cannot be the integer that floats round to: 1 - 1e-17 is 1, and 1e9 - 1e-8 is 1e9."""
+        for declare, objective, row, expected in (
+            ("Binary Variable b;", "b", "b =g= 1e-13", 1.0), ("Binary Variable b;", "-b", "b =l= 0.9999999999999", 0.0),
+            ("Binary Variable b; Positive Variable y; y.lo = 1e-17;", "-b", "b + y =l= 1", 0.0),
+            ("Integer Variable b; b.up = 1e9; Positive Variable y; y.lo = 1e-8;", "-b", "b + y =l= 1e9", 1.0 - 1e9),
+            ("Integer Variables b, c; b.up = 1e9; c.up = 3; Positive Variable y; y.lo = 1e-8;", "-b - c", "b + y =l= 1e9", -2.0 - 1e9),
+            ("Integer Variable b; b.lo = 1e-10; b.up = 5;", "b", "b =l= 4", 1.0), ("Integer Variable b; b.up = 2.9999999999;", "-b", "b =g= 1", -2.0),
+        ):
+            text = (f"{declare} Variable z; Equations o, e; o.. z =e= {objective}; e.. {row}; Model m /all/;"
                     "m.optCa = 0; m.optCr = 0; Solve m using MIP minimizing z;")
             result = run_gams(text, solver=self.mip or None).solves[-1].result
             if result.model_status in (OPTIMAL, ModelStatus.INTEGER_SOLUTION):
                 self.assertEqual(result.objective_value, expected, result.message)
             self.assertFalse(self.settles and result.model_status not in (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+
+    def test_rows_that_exclude_a_rounded_integer(self):
+        """As above, with the small number in a row of its own."""
+        for declare, up, small in (("Binary Variable x;", "1", "1e-17"), ("Integer Variable x; x.up = 1e9;", "1e9", "1e-8")):
+            text = (f"{declare} Positive Variable y; Variable z; Equations o, e, f; o.. z =e= -x; e.. x + y =l= {up}; f.. y =g= {small};"
+                    "Model m /all/; m.optCa = 0; m.optCr = 0; Solve m using MIP minimizing z;")
+            result = run_gams(text, solver=self.mip or None).solves[-1].result
+            if self.settles or result.model_status in (OPTIMAL, ModelStatus.INTEGER_SOLUTION):
+                self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+                self.assertEqual(result.objective_value, 1.0 - float(up), result.message)
 
     def test_far_from_zero_a_gap_is_no_rounding(self):
         """1000 more is not much for 1e14, but improves the objective by 1e-7."""
@@ -410,7 +427,7 @@ class ProofTests(unittest.TestCase):
                 self.assertAlmostEqual(result.objective_value, -1e-10 * (low + 1000), delta=1e-12)
 
     def test_mip_objective_that_no_exact_point_has(self):
-        """With x = 1, z = 1e-8*x is not 0, whatever the solver reports. In the second model x = 1 has no exact point at all."""
+        """The solver reports z = 0 and that all others are 1. There is no such point, so that nothing seems to be better."""
         def answer(self, problem):
             if problem.problem_type != ProblemType.MIP:
                 return SimplexLPSolver(prove=False).solve(problem)
@@ -418,14 +435,51 @@ class ProofTests(unittest.TestCase):
             return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0, point)
 
         highs = type(DEFAULT_REGISTRY._solvers["highs"])
-        for bound in ("z.lo = 0;", "z.fx = 0;"):
-            text = (f"Binary Variable x; Variable z; {bound} Equation o; o.. z =e= 1e-8*x; Model m /all/; m.optCa = 0; m.optCr = 0;"
+        for bound, objective in (("z.lo = 0;", "1e-8*x"), ("z.fx = 0;", "1e-8*x"), ("", "1e-5*x")):
+            text = (f"Binary Variable x; Variable z; {bound} Equation o; o.. z =e= {objective}; Model m /all/; m.optCa = 0; m.optCr = 0;"
                     "Solve m using MIP minimizing z;")
-            with self.subTest(bound=bound), mock.patch.object(highs, "_solve", answer), \
+            with self.subTest(bound=bound, objective=objective), mock.patch.object(highs, "_solve", answer), \
                     mock.patch.object(highs, "is_available", lambda self: True):
                 self.assertTrue(is_unproven(run_gams(text, solver="highs").solves[-1].result))
                 result = run_gams(text).solves[-1].result
                 self.assertEqual((result.model_status, result.primal), (OPTIMAL, [0.0, 0.0]), result.message)
+
+    def test_mip_against_enumeration(self):
+        """Small numbers that floats lose next to integers up to 1e9. Every choice of the integers is solved without rounding."""
+        solvers = [name for name in ("bnb", "highs", "scipy", "glpk") if is_available(name)]
+        for seed in range(150):
+            rng = random.Random(seed)
+            big, sign = rng.choice([0, 0, 10**6, 10**9]), rng.choice([1, -1])
+            tiny = [0.0, 0.0, 1e-17, 1e-13, 1e-9, 1e-8, -1e-13, -1e-9]
+            variables = [VariableIR(0, "z", ()), VariableIR(1, "i", (), VarType.INTEGER, float(big), float(big + rng.randint(1, 3))),
+                         VariableIR(2, "j", (), VarType.INTEGER, float(big), float(big + rng.randint(1, 3))),
+                         VariableIR(3, "x", (), VarType.FREE, rng.choice([0.0, 1e-17, 1e-8]), rng.choice([INF, 5.0]))]
+            costs = {col: float(rng.choice([1, -1, 2, 1e-8, 1000])) for col in (1, 2, 3)}
+            equations = [EquationIR(0, "o", (), EqSense.EQ, {0: 1.0, **costs})]
+            for row in range(1, rng.randint(2, 4)):
+                line = {col: float(rng.choice([1, -1, 1, 2])) for col in rng.sample((1, 2, 3), rng.randint(1, 3))}
+                level = sum(c * (big + rng.randint(0, 2)) for col, c in line.items() if col < 3)
+                equations.append(EquationIR(row, f"e{row}", (), rng.choice([EqSense.LE, EqSense.GE, EqSense.EQ]), line, level + rng.choice(tiny)))
+            problem = OptimizationProblem("m", ProblemType.MIP, ObjSense.MIN if sign > 0 else ObjSense.MAX, "z", 0, variables, equations,
+                                          {"optca": 0.0, "optcr": 0.0, "reslim": 10.0})
+            exact = []
+            for i in range(big, int(variables[1].upper) + 1):
+                for j in range(big, int(variables[2].upper) + 1):
+                    fixed = [replace(v, var_type=VarType.FREE, lower=float(value), upper=float(value)) for v, value in zip(variables[1:3], (i, j))]
+                    exact.append(_solve_in_rationals(
+                        replace(problem, problem_type=ProblemType.LP, variables=[variables[0], *fixed, variables[3]]), INF, True))
+            found = {result.model_status for result in exact}
+            for name in (*solvers, None):
+                with self.subTest(seed=seed, solver=name):
+                    result = DEFAULT_REGISTRY.solve(problem, name)
+                    if result.model_status == OPTIMAL:
+                        self.assertEqual(found - {ModelStatus.INFEASIBLE}, {OPTIMAL}, result.message)
+                        best = min(sign * other.objective_value for other in exact if other.objective_value is not None)
+                        self.assertAlmostEqual(sign * result.objective_value, best, delta=4e-16 * max(1.0, abs(best)))
+                    elif result.model_status == UNBOUNDED:
+                        self.assertIn(UNBOUNDED, found, result.message)
+                    elif result.model_status in CLAIMS_INFEASIBLE:
+                        self.assertEqual(found, {ModelStatus.INFEASIBLE}, result.message)
 
     def test_solver_errors(self):
         """HiGHS may give up with an error, which says nothing about the model."""

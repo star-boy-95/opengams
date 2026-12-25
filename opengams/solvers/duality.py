@@ -400,7 +400,7 @@ class _Claim:
 
     def is_best(self) -> bool:
         """Whether nothing is better than ``self.x``."""
-        primal, duals = self.result.primal, self.result.duals
+        duals = self.result.duals
         tolerance = self.tolerance()
         weights = valid_weights(self.cuts, [duals[eq.row] for eq in self.used], self.sign)
         slopes = slopes_of(self.cuts, weights, self.goal, self.sign)
@@ -410,7 +410,7 @@ class _Claim:
         if self.can_correct(weights, box, self.low, self.high, tolerance):
             return True
         try:
-            box = self.narrowed(self.sign * (self.sign * primal[self.goal] + tolerance))
+            box = self.narrowed(self.sign * (self.sign * float(self.x[self.goal]) + tolerance))
         except Infeasible:
             self.left = tolerance  # nothing is better
             return True
@@ -469,16 +469,20 @@ class _Claim:
         primal = self.result.primal
         if len(primal) != len(self.low) or not all(map(math.isfinite, primal)):
             return ModelStatus.INTERMEDIATE_NONOPTIMAL
+        value = Fraction(self.sign * primal[self.goal])
+        if self.is_strict:
+            value, self.x, self.is_snapped = self.value_at(primal)
+            if not self.is_snapped:
+                return ModelStatus.INTERMEDIATE_NONOPTIMAL  # its objective is not one that an exact point has
         tolerance = self.tolerance()
         try:
-            box = self.narrowed(self.sign * (self.sign * primal[self.goal] + tolerance))
+            box = self.narrowed(self.sign * (float(value) + tolerance))
         except Infeasible:
             return ModelStatus.OPTIMAL  # nothing is better
-        if self.is_near(box) and not self.is_strict:
-            return ModelStatus.OPTIMAL
-        value, self.x, self.is_snapped = self.value_at(primal)
-        if self.is_strict and not self.is_snapped:
-            return ModelStatus.INTERMEDIATE_NONOPTIMAL  # its objective is not one that an exact point has
+        if not self.is_strict:
+            if self.is_near(box):
+                return ModelStatus.OPTIMAL
+            value, self.x, self.is_snapped = self.value_at(primal)
         bound = self.lp_bound({})
         if bound is not None and value - bound <= tolerance:
             return ModelStatus.OPTIMAL

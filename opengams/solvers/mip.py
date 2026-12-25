@@ -53,6 +53,8 @@ class BranchAndBoundMIPSolver(SolverBackend):
         optca = float(problem.options.get("optca", 1e-9))
         nodlim = int(problem.options.get("nodlim", 10000))
         reslim = float(problem.options.get("reslim", 60.0))
+        # For a gap below the defaults, nothing is integral or within its bounds only because of rounding
+        is_strict = optca < 1e-9 or optcr < 1e-6
 
         is_min = problem.sense == ObjSense.MIN
         sense_sign = 1.0 if is_min else -1.0
@@ -64,6 +66,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
         # Validate & tighten variable bounds upfront (especially discrete integer/binary domains)
         base_bounds: dict[int, tuple[float, float]] = {}
+        cut_off = False  # whether strict bounds exclude integers that are only off by rounding
         for v in problem.variables:
             lo, up = v.lower, v.upper
             if v.var_type in (VarType.BINARY, VarType.INTEGER):
@@ -72,11 +75,14 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     up = min(up, 1.0)
                 int_lo = float(math.ceil(lo - 1e-9)) if math.isfinite(lo) else lo
                 int_up = float(math.floor(up + 1e-9)) if math.isfinite(up) else up
+                if is_strict and (int_lo < lo or int_up > up):
+                    cut_off = True
+                    int_lo, int_up = float(math.ceil(lo)) if math.isfinite(lo) else lo, float(math.floor(up)) if math.isfinite(up) else up
                 if math.isfinite(int_lo) and math.isfinite(int_up) and int_lo > int_up:
                     return SolveResult(
                         solver_name=self.name,
-                        solve_status=SolveStatus.NORMAL_COMPLETION,
-                        model_status=ModelStatus.INTEGER_INFEASIBLE,
+                        solve_status=SolveStatus.TERMINATED_BY_SOLVER if cut_off else SolveStatus.NORMAL_COMPLETION,
+                        model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL if cut_off else ModelStatus.INTEGER_INFEASIBLE,
                         iterations=0,
                         nodes=0,
                         solve_time=time.perf_counter() - t0,
@@ -176,6 +182,16 @@ class BranchAndBoundMIPSolver(SolverBackend):
             if bound_val < min_unresolved_bound:
                 min_unresolved_bound = bound_val
 
+        if cut_off:
+            _record_interrupted(SolveStatus.TERMINATED_BY_SOLVER, -math.inf)
+
+        def _branch_anyway(primal: list[float], bounds: dict[int, tuple[float, float]]) -> Optional[tuple[int, float]]:
+            """The most fractional variable, or if all values only look integral, one that can still take others."""
+            branch = _most_fractional(primal, bounds, tol=BRANCH_EPS)
+            if branch is None and is_strict:
+                branch = next(((c, float(round(primal[c]))) for c in discrete_cols if bounds[c][0] < bounds[c][1]), None)
+            return branch
+
         def _fix_and_verify(
             node_bounds: dict[int, tuple[float, float]],
             lp_res: SolveResult,
@@ -207,9 +223,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 fixed_bounds[c] = (rv, rv)
                 snapped[c] = rv
 
-            # If already exact integer within STRICT_INT_TOL, check feasibility directly first. For a gap below the
-            # defaults rounding is no option: x >= 1e-13 leaves only 1 of a binary x
-            if max_frac <= (0.0 if optca < 1e-9 or optcr < 1e-6 else STRICT_INT_TOL):
+            # If already exact integer within STRICT_INT_TOL, check feasibility directly first. Not for a small gap:
+            # 1 - 1e-17 is 1 in floats, but the binary x of x + y <= 1 with y >= 1e-17 can only be 0
+            if max_frac <= STRICT_INT_TOL and not is_strict:
                 ok, _, _ = verify_primal_feasibility(
                     problem, snapped, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
                 )
@@ -227,7 +243,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 SolveStatus.RESOURCE_INTERRUPT,
             ):
                 _record_interrupted(fixed_res.solve_status, node_obj)
-                branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                branch = _branch_anyway(lp_res.primal, node_bounds)
                 return None, branch
 
             if fixed_res.is_optimal and fixed_res.objective_value is not None:
@@ -246,12 +262,12 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     round_proof_tol = _proof_tol(fixed_obj)
                     branch = None
                     if fixed_obj > node_obj + round_proof_tol:
-                        branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                        branch = _branch_anyway(lp_res.primal, node_bounds)
                     return fixed_res, branch
 
             # Fixing failed (infeasible or violated original constraints -> Big-M leakage!):
             # Branch on the discrete variable with the largest nonzero fractionality > BRANCH_EPS.
-            branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+            branch = _branch_anyway(lp_res.primal, node_bounds)
             if branch is None:
                 # Could not fix AND could not branch -> conservatively mark unresolved
                 _record_interrupted(SolveStatus.TERMINATED_BY_SOLVER, node_obj)
@@ -389,6 +405,12 @@ class BranchAndBoundMIPSolver(SolverBackend):
             lo, up = parent_bounds[branch_col]
             fl = float(math.floor(branch_val))
             cl = float(math.ceil(branch_val))
+            if fl == cl:  # it only looks integral: the value itself, and what is on both sides
+                for low, high in ((lo, fl - 1.0), (fl, fl), (fl + 1.0, up)):
+                    if low <= high and (low, high) != (lo, up):
+                        heapq.heappush(heap, _BBNode(parent_bound, next_node_id, {**parent_bounds, branch_col: (low, high)}))
+                        next_node_id += 1
+                return
             if fl >= lo - 1e-12 and fl < up - 1e-12:
                 b_left = dict(parent_bounds)
                 b_left[branch_col] = (lo, min(up, fl))
