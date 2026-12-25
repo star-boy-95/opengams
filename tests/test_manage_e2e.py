@@ -941,6 +941,69 @@ Solve cge using lp minimizing z;
             self.assertGreaterEqual(len(failed_state["steps"]["baseline"]["solves"]), 1)
             self.assertGreaterEqual(len(failed_prov["steps"]["baseline"]["solves"]), 1)
 
+    def test_manage_ui_real_doctor_preflight_and_cli_coexistence(self) -> None:
+        from opengams.doctor import CheckResult, DoctorReport
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            proj_dir = root / "proj"
+            _write_synthetic_cge_source(src_dir)
+            setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+
+            # Real opengams.doctor.preflight_check is imported and executed (not missing-module fallback)
+            app = ManageWebApp(proj_dir)
+            real_pf = app.get_preflight()
+            check_names = {c["name"] for c in real_pf["checks"]}
+            self.assertNotIn("doctor", check_names)
+            self.assertIn("python", check_names)
+
+            # When real opengams.doctor.preflight_check returns a ready DoctorReport, UI reports ready=True
+            ok_report = DoctorReport(
+                ok=True,
+                ready_for_manage=True,
+                checks=[
+                    CheckResult("python", "ok", "Python 3.12"),
+                    CheckResult("ipopt", "ok", "IPOPT available"),
+                    CheckResult("excel", "ok", "openpyxl available"),
+                ],
+                platform_info={"os": "test"},
+                elapsed_seconds=0.01,
+            )
+            with unittest.mock.patch("opengams.doctor.preflight_check", return_value=ok_report) as mock_pf:
+                pf_ok = app.get_preflight()
+                mock_pf.assert_called_once_with(
+                    require_ipopt=True,
+                    require_excel=True,
+                    target_dir=proj_dir.resolve(),
+                )
+            self.assertTrue(pf_ok["ready"])
+            self.assertTrue(pf_ok["ready_for_manage"])
+
+            # Verify `opengams doctor --manage --no-smoke --json` and `opengams manage --help` coexist cleanly
+            rc_doc, out_doc, _ = _run_cli(["doctor", "--manage", "--no-smoke", "--json"])
+            self.assertIn(rc_doc, (0, 1))
+            doc_json = json.loads(out_doc)
+            self.assertIn("checks", doc_json)
+            self.assertIn("ready_for_manage", doc_json)
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as cm:
+                    cli_main(["manage", "--help"])
+            self.assertEqual(cm.exception.code, 0)
+            self.assertIn("setup", buf.getvalue())
+            self.assertIn("ui", buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()
