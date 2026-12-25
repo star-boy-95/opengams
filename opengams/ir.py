@@ -83,6 +83,7 @@ class SolveStatus(int, Enum):
     TERMINATED_BY_SOLVER = 4
     EVALUATION_ERROR = 5
     CAPABILITY_PROBLEM = 6
+    INTERNAL_ERROR = 10
     SYSTEM_FAILURE = 13
 
 

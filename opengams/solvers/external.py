@@ -24,7 +24,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.duality import LinearSolver
 
 
 def _fmt_float(val: float) -> str:
@@ -542,7 +542,7 @@ def _extract_mip_gap(
 # ---------------------------------------------------------------------------
 
 
-class HiGHSSolver(SolverBackend):
+class HiGHSSolver(LinearSolver):
     name = "highs"
     description = "HiGHS open-source LP/MIP solver (via highspy)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -551,7 +551,7 @@ class HiGHSSolver(SolverBackend):
     def is_available(self) -> bool:
         return importlib.util.find_spec("highspy") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
         import highspy  # type: ignore
@@ -709,6 +709,7 @@ def _interpret_highs_result(
     k_time = getattr(ms_enum, "kTimeLimit", None)
     k_iter = getattr(ms_enum, "kIterationLimit", None)
     k_nodes = getattr(ms_enum, "kSolutionLimit", None)  # also what a node limit ends with
+    gave_up = [getattr(ms_enum, name, None) for name in ("kUnknown", "kSolveError", "kPresolveError", "kPostsolveError")]
 
     col_values = list(getattr(sol, "col_value", ()))
     col_duals = list(getattr(sol, "col_dual", ()))
@@ -741,6 +742,9 @@ def _interpret_highs_result(
         mstat = ModelStatus.UNBOUNDED
     elif status == k_unbnd_inf:
         mstat = ModelStatus.ERROR_UNKNOWN
+    elif status is not None and status in gave_up:  # perhaps at a point that is feasible
+        solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
     elif k_time is not None and status == k_time:
         solve_status = SolveStatus.RESOURCE_INTERRUPT
         if has_primal:
@@ -762,7 +766,7 @@ def _interpret_highs_result(
     cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     keep_primal = (
         mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.INTERMEDIATE_NONOPTIMAL)
-        and len(col_values) == problem.num_vars
+        and len(col_values) == problem.num_vars and (status not in gave_up or has_primal)
     )
     primal = [_clean_zero(float(v)) / cscales[j] for j, v in enumerate(col_values)] if keep_primal else []
     if primal and obj_shift != 0.0:
@@ -854,6 +858,11 @@ def _extract_scipy_lp_duals(
     return duals, reduced_costs
 
 
+def _highs_gave_up(res: Any) -> bool:
+    """Whether HiGHS, called by SciPy, ended in a status that says nothing about the model."""
+    return re.search(r"model_status is (Unknown|\w+ error)", str(getattr(res, "message", "")), re.IGNORECASE) is not None
+
+
 def _interpret_scipy_mip_result(
     problem: OptimizationProblem,
     res: Any,
@@ -886,6 +895,8 @@ def _interpret_scipy_mip_result(
     else:
         sstat = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.NO_SOLUTION if not has_x else ModelStatus.ERROR_UNKNOWN
+        if _highs_gave_up(res):
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
 
     keep_primal = mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and has_x
     primal = [_clean_zero(float(x)) / cscales[j] for j, x in enumerate(res.x)] if keep_primal else []
@@ -911,7 +922,7 @@ def _interpret_scipy_mip_result(
     )
 
 
-class SciPySolver(SolverBackend):
+class SciPySolver(LinearSolver):
     name = "scipy"
     description = "SciPy HiGHS LP/MIP solver (via scipy.optimize)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -920,7 +931,7 @@ class SciPySolver(SolverBackend):
     def is_available(self) -> bool:
         return importlib.util.find_spec("scipy") is not None and importlib.util.find_spec("numpy") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("scipy/numpy is not installed (pip install scipy)")
         import numpy as np  # type: ignore
@@ -1129,7 +1140,7 @@ class SciPySolver(SolverBackend):
             mstat = ModelStatus.UNBOUNDED
         else:
             sstat = SolveStatus.TERMINATED_BY_SOLVER
-            mstat = ModelStatus.ERROR_UNKNOWN
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if _highs_gave_up(res) else ModelStatus.ERROR_UNKNOWN
 
         primal = (
             [_clean_zero(float(x)) / col_scales[j] for j, x in enumerate(res.x)]
@@ -1186,7 +1197,7 @@ def _parse_glpk_names_from_output(out_text: str) -> tuple[Optional[list[int]], O
     return rows, cols
 
 
-class GLPKCliSolver(SolverBackend):
+class GLPKCliSolver(LinearSolver):
     name = "glpk"
     description = "GNU Linear Programming Kit (via glpsol CLI)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
@@ -1195,7 +1206,7 @@ class GLPKCliSolver(SolverBackend):
     def is_available(self) -> bool:
         return shutil.which("glpsol") is not None
 
-    def solve(self, problem: OptimizationProblem) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("glpsol executable not found in PATH")
         t0 = time.perf_counter()
@@ -1234,12 +1245,21 @@ class GLPKCliSolver(SolverBackend):
             if is_mip and "optcr" in opts and opts["optcr"] is not None:
                 cmd.extend(["--mipgap", repr(float(opts["optcr"]))])
 
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            # The presolver of GLPK 5.0 aborts for some bounds that are nearly equal
+            for without_presolver in ([], ["--nopresol", "--nointopt"] if is_mip else ["--nopresol"]):
+                proc = subprocess.run(cmd + without_presolver, capture_output=True, text=True, check=False)
+                printed = f"{proc.stdout}\n{proc.stderr}"
+                has_crashed = "Assertion failed" in printed or "Error detected in file" in printed
+                if not has_crashed:
+                    break
+            if has_crashed:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.INTERNAL_ERROR,
+                    model_status=ModelStatus.ERROR_UNKNOWN,
+                    solve_time=time.perf_counter() - t0,
+                    message=f"glpsol crashed, also without its presolver: {printed.strip()[-300:]}",
+                )
             if not sol_path.exists():
                 raise SolverError(f"glpsol failed: {proc.stderr or proc.stdout}")
 
@@ -1254,7 +1274,7 @@ class GLPKCliSolver(SolverBackend):
             row_order = parsed_rows if parsed_rows is not None else _lp_row_order(problem)
             timed_out = "TIME LIMIT EXCEEDED" in (proc.stdout + "\n" + proc.stderr).upper()
 
-            return _parse_glpk_solution(
+            result = _parse_glpk_solution(
                 problem=problem,
                 sol_text=sol_path.read_text(encoding="utf-8"),
                 elapsed=time.perf_counter() - t0,
@@ -1263,6 +1283,13 @@ class GLPKCliSolver(SolverBackend):
                 row_order=row_order,
                 timed_out=timed_out,
             )
+            # With its presolver, GLPK only prints that there is no solution; the solution file calls it undefined
+            if result.model_status == ModelStatus.NO_SOLUTION and not timed_out:
+                if re.search(r"HAS NO (PRIMAL |INTEGER )?FEASIBLE SOLUTION", proc.stdout):
+                    result.model_status = ModelStatus.INTEGER_INFEASIBLE if is_mip else ModelStatus.INFEASIBLE
+                elif re.search(r"HAS (NO DUAL FEASIBLE|UNBOUNDED( PRIMAL)?) SOLUTION", proc.stdout):
+                    result.model_status = ModelStatus.UNBOUNDED  # if it is feasible, which is checked
+            return result
 
 
 def _parse_glpk_solution(

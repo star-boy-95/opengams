@@ -21,6 +21,7 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.duality import _Claim, is_unproven
 from opengams.solvers.simplex import SimplexLPSolver
 
 
@@ -52,6 +53,8 @@ class BranchAndBoundMIPSolver(SolverBackend):
         optca = float(problem.options.get("optca", 1e-9))
         nodlim = int(problem.options.get("nodlim", 10000))
         reslim = float(problem.options.get("reslim", 60.0))
+        # For a gap below the defaults, nothing is integral or within its bounds only because of rounding
+        is_strict = optca < 1e-9 or optcr < 1e-6
 
         is_min = problem.sense == ObjSense.MIN
         sense_sign = 1.0 if is_min else -1.0
@@ -63,6 +66,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
         # Validate & tighten variable bounds upfront (especially discrete integer/binary domains)
         base_bounds: dict[int, tuple[float, float]] = {}
+        cut_off = False  # whether strict bounds exclude integers that are only off by rounding
         for v in problem.variables:
             lo, up = v.lower, v.upper
             if v.var_type in (VarType.BINARY, VarType.INTEGER):
@@ -71,11 +75,14 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     up = min(up, 1.0)
                 int_lo = float(math.ceil(lo - 1e-9)) if math.isfinite(lo) else lo
                 int_up = float(math.floor(up + 1e-9)) if math.isfinite(up) else up
+                if is_strict and (int_lo < lo or int_up > up):
+                    cut_off = True
+                    int_lo, int_up = float(math.ceil(lo)) if math.isfinite(lo) else lo, float(math.floor(up)) if math.isfinite(up) else up
                 if math.isfinite(int_lo) and math.isfinite(int_up) and int_lo > int_up:
                     return SolveResult(
                         solver_name=self.name,
-                        solve_status=SolveStatus.NORMAL_COMPLETION,
-                        model_status=ModelStatus.INTEGER_INFEASIBLE,
+                        solve_status=SolveStatus.TERMINATED_BY_SOLVER if cut_off else SolveStatus.NORMAL_COMPLETION,
+                        model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL if cut_off else ModelStatus.INTEGER_INFEASIBLE,
                         iterations=0,
                         nodes=0,
                         solve_time=time.perf_counter() - t0,
@@ -124,6 +131,10 @@ class BranchAndBoundMIPSolver(SolverBackend):
             )
             return self.lp_solver.solve(sub_prob)
 
+        def _proof_tol(value: float) -> float:
+            """The gap that still counts as none."""
+            return min(OPT_PROOF_TOL, max(optca, optcr * abs(value)))
+
         def _most_fractional(
             primal: list[float],
             bounds: dict[int, tuple[float, float]],
@@ -157,8 +168,10 @@ class BranchAndBoundMIPSolver(SolverBackend):
         nodes_explored = 0
         best_incumbent_obj = float("inf")  # in minimization space
         best_result: Optional[SolveResult] = None
-        had_interrupted_node = False
-        interrupted_solve_status: Optional[SolveStatus] = None
+        # Integers that are only off by rounding are not in the search. They violate a bound, so its bound holds, but
+        # the result does not count as proven
+        had_interrupted_node = cut_off
+        interrupted_solve_status: Optional[SolveStatus] = SolveStatus.TERMINATED_BY_SOLVER if cut_off else None
         min_unresolved_bound = float("inf")
         min_pruned_by_tol_bound = float("inf")
         pruned_by_tol = False
@@ -170,6 +183,13 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 interrupted_solve_status = sstat
             if bound_val < min_unresolved_bound:
                 min_unresolved_bound = bound_val
+
+        def _branch_anyway(primal: list[float], bounds: dict[int, tuple[float, float]]) -> Optional[tuple[int, float]]:
+            """The most fractional variable, or if all values only look integral, one that can still take others."""
+            branch = _most_fractional(primal, bounds, tol=BRANCH_EPS)
+            if branch is None and is_strict:
+                branch = next(((c, float(round(primal[c]))) for c in discrete_cols if bounds[c][0] < bounds[c][1]), None)
+            return branch
 
         def _fix_and_verify(
             node_bounds: dict[int, tuple[float, float]],
@@ -202,8 +222,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 fixed_bounds[c] = (rv, rv)
                 snapped[c] = rv
 
-            # If already exact integer within STRICT_INT_TOL, check feasibility directly first
-            if max_frac <= STRICT_INT_TOL:
+            # If already exact integer within STRICT_INT_TOL, check feasibility directly first. Not for a small gap:
+            # 1 - 1e-17 is 1 in floats, but the binary x of x + y <= 1 with y >= 1e-17 can only be 0
+            if max_frac <= STRICT_INT_TOL and not is_strict:
                 ok, _, _ = verify_primal_feasibility(
                     problem, snapped, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
                 )
@@ -221,7 +242,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 SolveStatus.RESOURCE_INTERRUPT,
             ):
                 _record_interrupted(fixed_res.solve_status, node_obj)
-                branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                branch = _branch_anyway(lp_res.primal, node_bounds)
                 return None, branch
 
             if fixed_res.is_optimal and fixed_res.objective_value is not None:
@@ -237,15 +258,15 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     # If rounding worsened the objective relative to node relaxation AND
                     # some discrete variable had tiny fractionality, we MUST still branch
                     # so we don't miss a strictly better integer solution (e.g. x=1 vs x=0)!
-                    round_proof_tol = 0.0 if (optca == 0.0 and optcr == 0.0) else OPT_PROOF_TOL
+                    round_proof_tol = _proof_tol(fixed_obj)
                     branch = None
                     if fixed_obj > node_obj + round_proof_tol:
-                        branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+                        branch = _branch_anyway(lp_res.primal, node_bounds)
                     return fixed_res, branch
 
             # Fixing failed (infeasible or violated original constraints -> Big-M leakage!):
             # Branch on the discrete variable with the largest nonzero fractionality > BRANCH_EPS.
-            branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
+            branch = _branch_anyway(lp_res.primal, node_bounds)
             if branch is None:
                 # Could not fix AND could not branch -> conservatively mark unresolved
                 _record_interrupted(SolveStatus.TERMINATED_BY_SOLVER, node_obj)
@@ -327,6 +348,16 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     solve_time=elapsed,
                     message="Root LP relaxation is unbounded, but no feasible integer solution exists",
                 )
+            if feas_res.has_feasible_solution and _Claim(problem, feas_res, self.lp_solver.solve).snapped(feas_res.primal[:-1]) is None:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                    model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="The LP relaxation is unbounded, but integer points are only feasible within tolerances",
+                )
             if feas_res.has_feasible_solution:
                 return SolveResult(
                     solver_name=self.name,
@@ -335,7 +366,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     iterations=total_iters,
                     nodes=nodes_explored,
                     solve_time=elapsed,
-                    message="MIP is unbounded (unbounded LP relaxation with verified feasible integer point)",
+                    message=f"MIP is unbounded (unbounded LP relaxation with verified feasible integer point): {root_res.message}",
                 )
             return SolveResult(
                 solver_name=self.name,
@@ -350,7 +381,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             return SolveResult(
                 solver_name=self.name,
                 solve_status=root_res.solve_status,
-                model_status=ModelStatus.NO_SOLUTION,
+                model_status=root_res.model_status if is_unproven(root_res) else ModelStatus.NO_SOLUTION,
                 iterations=total_iters,
                 nodes=nodes_explored,
                 solve_time=time.perf_counter() - t0,
@@ -373,6 +404,12 @@ class BranchAndBoundMIPSolver(SolverBackend):
             lo, up = parent_bounds[branch_col]
             fl = float(math.floor(branch_val))
             cl = float(math.ceil(branch_val))
+            if fl == cl:  # it only looks integral: the value itself, and what is on both sides
+                for low, high in ((lo, fl - 1.0), (fl, fl), (fl + 1.0, up)):
+                    if low <= high and (low, high) != (lo, up):
+                        heapq.heappush(heap, _BBNode(parent_bound, next_node_id, {**parent_bounds, branch_col: (low, high)}))
+                        next_node_id += 1
+                return
             if fl >= lo - 1e-12 and fl < up - 1e-12:
                 b_left = dict(parent_bounds)
                 b_left[branch_col] = (lo, min(up, fl))
@@ -395,8 +432,6 @@ class BranchAndBoundMIPSolver(SolverBackend):
         else:
             _enqueue_children(base_bounds, frac_root[0], frac_root[1], root_bound)
 
-        zero_gap_requested = (optca == 0.0 and optcr == 0.0)
-        proof_tol = 0.0 if zero_gap_requested else OPT_PROOF_TOL
 
         hit_limit = False
 
@@ -409,7 +444,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             # Bound pruning with optcr / optca
             if best_result is not None:
-                eff_proof = 0.0 if zero_gap_requested else proof_tol
+                eff_proof = _proof_tol(best_incumbent_obj)
                 if node.priority >= best_incumbent_obj - eff_proof:
                     # Strictly fathomed: all remaining nodes in min-heap have priority >= node.priority
                     heap.clear()
@@ -443,7 +478,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             node_obj = sense_sign * res.objective_value
             if best_result is not None:
-                eff_proof = 0.0 if zero_gap_requested else proof_tol
+                eff_proof = _proof_tol(best_incumbent_obj)
                 if node_obj >= best_incumbent_obj - eff_proof:
                     continue
                 gap_abs = best_incumbent_obj - node_obj
@@ -462,7 +497,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                         best_incumbent_obj = fixed_obj
                         best_result = verified_res
                     else:
-                        imp_tol = 0.0 if zero_gap_requested else 1e-12
+                        imp_tol = min(1e-12, _proof_tol(best_incumbent_obj))
                         if fixed_obj < best_incumbent_obj - imp_tol:
                             best_incumbent_obj = fixed_obj
                             best_result = verified_res
@@ -505,11 +540,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
         # Compute true global lower bound across ALL remaining, tol-pruned, and interrupted nodes
         open_bound = heap[0].priority if heap else float("inf")
-        min_other_bound = min(open_bound, min_pruned_by_tol_bound, min_unresolved_bound)
-        if math.isfinite(min_other_bound):
-            true_bound = min(best_incumbent_obj, min_other_bound)
-        else:
-            true_bound = best_incumbent_obj
+        true_bound = min(best_incumbent_obj, open_bound, min_pruned_by_tol_bound, min_unresolved_bound)
 
         gap_abs = max(0.0, best_incumbent_obj - true_bound)
         mip_gap = gap_abs / max(1.0, abs(best_incumbent_obj))
@@ -520,7 +551,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             not hit_limit
             and not had_interrupted_node
             and not heap
-            and gap_abs <= OPT_PROOF_TOL
+            and gap_abs <= _proof_tol(best_incumbent_obj)
         )
 
         if proven_optimal:
@@ -536,7 +567,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             elif had_interrupted_node:
                 sstat = interrupted_solve_status or SolveStatus.ITERATION_INTERRUPT
                 msg = f"Feasible integer solution found with interrupted node(s) (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
-            elif pruned_by_tol or gap_abs > OPT_PROOF_TOL:
+            elif pruned_by_tol or gap_abs > _proof_tol(best_incumbent_obj):
                 sstat = SolveStatus.NORMAL_COMPLETION
                 msg = f"Feasible integer solution within optcr/optca tolerance (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
             else:

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import time
+from fractions import Fraction
 from typing import Optional
 
 from opengams.ir import (
@@ -26,7 +27,7 @@ from opengams.ir import (
     SolveStatus,
     verify_primal_feasibility,
 )
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.duality import LinearSolver, as_written, confirm, is_unproven, written_row
 
 
 TOL = 1e-9
@@ -34,14 +35,34 @@ PHASE2_TOL = 1e-9
 PIVOT_TOL = 1e-11
 FEAS_TOL = 1e-7
 
+# shortcut: disputed LPs beyond this size or time stay undecided; pivots on a factorization would allow larger ones
+EXACT_SIZE = 250
+EXACT_SECONDS = 10.0
 
-class SimplexLPSolver(SolverBackend):
+
+class SimplexLPSolver(LinearSolver):
     name = "simplex"
     description = "Built-in pure-Python Two-Phase Simplex LP solver"
     supported_types = (ProblemType.LP, ProblemType.RMIP)
     is_builtin = True
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        started = time.perf_counter()
+        result = self._solve(problem)
+        if not self.prove:
+            return result
+        claimed_infeasible = result.model_status == ModelStatus.INFEASIBLE
+        result = confirm(problem, result, self._solve)
+        if is_unproven(result) and max(problem.num_vars, problem.num_eqs) <= EXACT_SIZE:
+            left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)
+            exact = _solve_in_rationals(problem, time.perf_counter() + min(left, EXACT_SECONDS), claimed_infeasible)
+            if exact is not None:
+                exact.iterations += result.iterations
+                exact.solve_time = time.perf_counter() - started
+                return exact
+        return result
+
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
         n_orig = problem.num_vars
         m_orig = problem.num_eqs
@@ -430,7 +451,15 @@ class SimplexLPSolver(SolverBackend):
             max_rhs_scaled = max((abs(r[1]) for r in std_rows), default=1.0)
             p1_tol = max(FEAS_TOL, 1e-13 * max_rhs_scaled)
             if p1_obj > p1_tol:
+                # The multipliers of the rows that contradict each other, from the columns of the first basis
+                proof = [0.0] * m_orig
+                art_of = iter(art_cols)
+                for _, _, orig_row, flipped, slack_col, rscale, _ in std_rows:
+                    pi_i = -T[m_std][slack_col] if slack_col is not None else 1.0 - T[m_std][next(art_of)]
+                    if orig_row is not None:
+                        proof[orig_row] = (-pi_i if flipped else pi_i) / rscale
                 return SolveResult(
+                    duals=proof if self.prove else [],
                     solver_name=self.name,
                     solve_status=SolveStatus.NORMAL_COMPLETION,
                     model_status=ModelStatus.INFEASIBLE,
@@ -666,6 +695,141 @@ class SimplexLPSolver(SolverBackend):
             solve_time=time.perf_counter() - t0,
             message="Optimal solution found",
         )
+
+
+def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_infeasible: bool) -> Optional[SolveResult]:
+    """Two-phase simplex method without any rounding, for the few LPs where tolerances do not settle the result.
+
+    None if the time is up, or if only tolerances make the problem feasible, so that rational numbers do not help.
+    """
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+    # x = shift + sum(factor*y) with y >= 0
+    shift: list[Fraction] = []
+    parts: list[list[tuple[int, int]]] = []
+    size = 0
+    rows: list[tuple[dict[int, Fraction], Fraction, EqSense, int]] = []  # with the row of the equation, or -1
+    for v in problem.variables:
+        if v.lower > v.upper:
+            return None
+        has_lower = math.isfinite(v.lower)
+        shift.append(as_written(v.lower if has_lower else v.upper if math.isfinite(v.upper) else 0))
+        if v.lower == v.upper:
+            parts.append([])
+            continue
+        parts.append([(size, 1 if has_lower or math.isinf(v.upper) else -1)])
+        if has_lower and math.isfinite(v.upper):
+            rows.append(({size: Fraction(1)}, as_written(v.upper) - as_written(v.lower), EqSense.LE, -1))
+        size += 1
+        if math.isinf(v.lower) and math.isinf(v.upper):
+            parts[-1].append((size, -1))
+            size += 1
+    for eq in problem.equations:
+        if eq.sense != EqSense.FREE:
+            const, coefficients = written_row(eq)
+            line = {k: factor * c for col, c in coefficients.items() for k, factor in parts[col]}
+            rows.append((line, -const - sum(c * shift[col] for col, c in coefficients.items()), eq.sense, eq.row))
+
+    # Each row gets a slack, and an artificial column where that cannot be basic. Column -1 is the right side
+    tableau: list[dict[int, Fraction]] = []
+    basis: list[int] = []
+    unit: list[tuple[int, int]] = []  # the column that was basic first in a row, and by which sign the row was multiplied
+    artificial: set[int] = set()
+    for line, right, sense, _ in rows:
+        flip = -1 if right < 0 or right == 0 and sense == EqSense.GE else 1
+        row = {k: flip * a for k, a in line.items()}
+        row[-1] = flip * right
+        if sense != EqSense.EQ:
+            row[size] = Fraction(flip if sense == EqSense.LE else -flip)
+            size += 1
+        if sense == EqSense.EQ or row[size - 1] < 0:
+            artificial.add(size)
+            row[size] = Fraction(1)
+            size += 1
+        basis.append(size - 1)
+        unit.append((size - 1, flip))
+        tableau.append(row)
+
+    def subtract(target: dict[int, Fraction], factor: Fraction, row: dict[int, Fraction]) -> None:
+        for k, a in row.items():
+            if total := target.get(k, 0) - factor * a:
+                target[k] = total
+            else:
+                target.pop(k, None)
+
+    def pivot(n: int, col: int, costs: dict[int, Fraction]) -> None:
+        scale = tableau[n][col]
+        row = tableau[n] = {k: a / scale for k, a in tableau[n].items()}
+        for target in (*tableau[:n], *tableau[n + 1:], costs):
+            if factor := target.get(col):
+                subtract(target, factor, row)
+        basis[n] = col
+
+    iterations = 0
+
+    def minimize(costs: dict[int, Fraction], banned: set[int]) -> Optional[int]:
+        """-1 at the minimum, else the column that improves the costs without end; None if the time is up."""
+        nonlocal iterations
+        stalled = 0
+        while True:
+            if time.perf_counter() >= deadline:
+                return None
+            improving = [k for k, c in costs.items() if c < 0 and k >= 0 and k not in banned]
+            if not improving:
+                return -1
+            # The steepest column, but the first one after steps without progress, which cannot cycle
+            col = min(improving, key=lambda k: costs[k]) if stalled < 10 else min(improving)
+            ratios = [(row.get(-1, Fraction(0)) / row[col], basis[n], n) for n, row in enumerate(tableau) if row.get(col, 0) > 0]
+            if not ratios:
+                return col
+            step, _, n = min(ratios)
+            stalled = 0 if step else stalled + 1
+            pivot(n, col, costs)
+            iterations += 1
+
+    if artificial:
+        costs = {k: Fraction(1) for k in artificial}
+        for n, col in enumerate(basis):
+            if col in artificial:
+                subtract(costs, Fraction(1), tableau[n])
+        if minimize(costs, set()) is None:
+            return None
+        if costs.get(-1):
+            return SolveResult(
+                SimplexLPSolver.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, iterations=iterations,
+                message="Model is infeasible (proven in rational arithmetic)") if claimed_infeasible else None
+        for n, col in enumerate(basis):
+            if col in artificial and (other := next((k for k in tableau[n] if k >= 0 and k not in artificial), None)) is not None:
+                pivot(n, other, costs)
+    costs = {k: Fraction(sign * factor) for k, factor in parts[problem.objective_col]}
+    for n, col in enumerate(basis):
+        if factor := costs.get(col):
+            subtract(costs, factor, tableau[n])
+    endless = minimize(costs, artificial)
+    if endless is None:
+        return None
+    if endless >= 0:
+        moves = {endless: Fraction(1), **{col: -row.get(endless, Fraction(0)) for col, row in zip(basis, tableau)}}
+        fastest = max(abs(sum(factor * moves.get(k, 0) for k, factor in pieces)) for pieces in parts)
+        rate = float(-costs[endless] / fastest)
+        return SolveResult(
+            SimplexLPSolver.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.UNBOUNDED, iterations=iterations,
+            message=f"Model is unbounded: the objective improves by {rate:.3g} for each unit of the variable that moves most, "
+                    "without end. If that is only rounding in the coefficients, give the variables bounds")
+    values = {col: row.get(-1, Fraction(0)) for col, row in zip(basis, tableau)}
+    try:
+        primal = [float(at + sum(factor * values.get(k, 0) for k, factor in pieces)) for at, pieces in zip(shift, parts)]
+        duals = [0.0] * problem.num_eqs
+        for (_, _, _, number), (col, flip) in zip(rows, unit):
+            if number >= 0:
+                duals[number] = float(-sign * flip * costs.get(col, Fraction(0)))
+    except OverflowError:
+        return None
+    if not verify_primal_feasibility(problem, primal, feas_tol=1e-5, check_integrality=False)[0]:
+        return None
+    return SolveResult(
+        SimplexLPSolver.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.OPTIMAL, objective_value=primal[problem.objective_col],
+        primal=primal, reduced_costs=_compute_reduced_costs(problem, duals), equation_levels=_compute_equation_levels(problem, primal),
+        duals=duals, iterations=iterations, message="Optimal solution found in rational arithmetic")
 
 
 def _check_dual_feasibility(

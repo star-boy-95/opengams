@@ -23,6 +23,7 @@ from opengams.ir import (
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
+from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
@@ -304,8 +305,7 @@ class SolverRegistry:
         can_fallback = (
             is_auto
             and not backend.is_builtin
-            and problem.num_vars <= 250
-            and (problem.num_eqs <= 250 or (problem.num_vars <= 50 and problem.num_eqs <= 1000))
+            and is_small(problem)
             and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
         )
         # In auto mode, fall back to built-in exact solver when an external backend returns an
@@ -322,6 +322,10 @@ class SolverRegistry:
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
                 return self.solve(problem, solver_name=fallback_name)
+        # Where the tolerances of an external solver prove nothing, the built-in one may settle it in rational numbers
+        if can_fallback and is_unproven(result) and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP):
+            settled = self.solve(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
+            return settled if settled.model_status in _DEFINITE else result
         if (
             result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
         ) and problem.problem_type not in backend.certifies:

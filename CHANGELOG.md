@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+Runs the wider World Bank workflows (SAM estimation, sensitivity analysis, Excel shock files) and most of what public GAMS models use: `MCP`, `MINLP` and `MIQCP` models, asynchronous solves and GAMS Connect (P1–P3 of the [roadmap](docs/ROADMAP.md)).
+
 ### Added
 
 - **Asynchronous solves** ([#21](https://github.com/star-boy-95/opengams/issues/21)): with `solveLink` 3 or 6 a solve statement submits the generated model to a thread and goes on; `handleCollect`, `readyCollect`, `handleStatus`, `handleDelete`, `handleSubmit` and `execute_loadhandle` work with the return codes of the GAMS documentation. A model keeps the data it was generated with, and nothing in the program changes before the solution is collected. `solveLink` 4 and 7 do the same and wait. `option threadsAsync` limits how many run at once. HiGHS and GLPK compute in parallel, the solvers in pure Python and IPOPT do not. See [Asynchronous solves](docs/FEATURE_SUPPORT.md#asynchronous-solves).
@@ -44,6 +48,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unbounded linear models called optimal** ([#40](https://github.com/star-boy-95/opengams/issues/40)): `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, by 1e-10 for each unit, but all `LP` and `MIP` solvers took that for 0 and reported an optimum. They also called models infeasible whose solutions are far out, such as `x = y = 1e10`, and `simplex` called some bounded models unbounded. See [LP and MIP results](docs/FEATURE_SUPPORT.md#lp-and-mip-results).
+  - **`LP`**, with every solver: "optimal", "infeasible" and "unbounded" are only reported if rational arithmetic confirms them (`opengams/solvers/duality.py`). Otherwise the model status is 7 (`INTERMEDIATE_NONOPTIMAL`). `bnb` solves its nodes that way, too.
+  - **`MIP` with `highs`, `scipy` or `glpk`**: the search of these solvers leaves no proof. Their results are checked against bounds, LP relaxations and, for small models, a short search by `bnb`, and trusted in the cases that the documentation lists.
+  - Disputed models with up to 250 rows and columns are settled by a simplex method without rounding in `simplex`, `bnb` and the automatic choice.
+  - Numbers count as written: `0.1*x + 0.2*x - 0.3*y` with `x =e= y` is 0, although floats leave 5.6e-17.
+- **`optCa` and `optCr` below 1e-6 are respected** by the check of LP solutions; with both at 0, no solution that is worse by 1e-7 is optimal. If one of them is below its default (1e-9 and 1e-6), an external solver calls a `MIP` optimal and nothing confirms it, the model status is 8 (`INTEGER_SOLUTION`).
+- HiGHS and SciPy results of unknown status or with a solver error are model status 7, and the automatic choice then uses a built-in solver. GLPK reports models as infeasible or unbounded that its presolver finds to be so; they had model status 14.
+- If the presolver of GLPK aborts, which version 5.0 does for some bounds that are nearly equal, the model is solved without it. A crash is solver status 10 instead of an exception.
+- `Projection` in GAMS Connect refuses a `text` such as `'{j}'` that names no index, also if there is no record that would get it.
 - `m.objEst` was always 0. It is the bound on the objective, or `NA` if the solver gives none.
 - `m.numNZ` and the listing count the entries of nonlinear equations, too.
 - `m.nodLim = 0` stopped the search at once. It means that no limit is set.
@@ -189,7 +202,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/star-boy-95/opengams/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/star-boy-95/opengams/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/star-boy-95/opengams/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/star-boy-95/opengams/compare/v0.1.0...v0.1.1
