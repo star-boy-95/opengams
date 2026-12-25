@@ -455,6 +455,63 @@ class TestManageUISecurity(unittest.TestCase):
             self.assertEqual(st, 403)
             self.assertEqual(len(run_calls), 0)
 
+    def test_worker_trust_callback_refuses_tampered_manifest_and_trust_model_false(self) -> None:
+        observed: dict[str, Any] = {}
+
+        def _probing_runner(
+            _project_dir: Path,
+            *,
+            trust_model: bool = True,
+            trust_callback: Any = None,
+            **_kwargs: Any,
+        ) -> dict[str, Any]:
+            observed["trust_model"] = trust_model
+            observed["cb_with_tampered_prompt"] = trust_callback(
+                {"pinned_commit": "4de012a", "manifest_sha256": "f" * 64}
+            )
+            observed["cb_with_empty"] = trust_callback({})
+            if not observed["cb_with_tampered_prompt"]:
+                raise OpenGAMSError("Refused tampered manifest")
+            return {"status": "completed"}
+
+        app = ManageWebApp(
+            self.project, preflight_fn=_ok_preflight, run_project_fn=_probing_runner
+        )
+        with _RunningServer(self.project, app=app) as srv:
+            _, _, tr = srv.json_request("GET", "/api/trust")
+            st, _, _ = srv.json_request(
+                "POST",
+                "/api/trust/grant",
+                body={
+                    "pinned_commit": tr["trust"]["pinned_commit"],
+                    "manifest_sha256": tr["trust"]["manifest_sha256"],
+                    "confirmed": True,
+                },
+            )
+            self.assertEqual(st, 200)
+
+            st, _, started = srv.json_request(
+                "POST",
+                "/api/run",
+                body={"country": "GHA", "to_year": 2030, "scenarios": ["none"]},
+            )
+            self.assertEqual(st, 202)
+            run_id = started["run_id"]
+            deadline = time.monotonic() + 5.0
+            final_run: dict[str, Any] = {}
+            while time.monotonic() < deadline:
+                _, _, polled = srv.json_request("GET", f"/api/runs/{run_id}/status")
+                final_run = polled["run"]
+                if final_run["status"] in ("completed", "failed"):
+                    break
+                time.sleep(0.05)
+
+            self.assertIs(observed["trust_model"], False)
+            self.assertIs(observed["cb_with_tampered_prompt"], False)
+            self.assertIs(observed["cb_with_empty"], False)
+            self.assertEqual(final_run["status"], "failed")
+            self.assertIn("tampered", str(final_run["error"]).lower())
+
     def test_path_traversal_and_symlink_blocking(self) -> None:
         outside_secret = self.root / "outside_secret.xlsx"
         outside_secret.write_bytes(b"PK\x03\x04secret-outside")
@@ -497,7 +554,19 @@ class TestManageUISecurity(unittest.TestCase):
                 "GET", "/api/runs/20261225-120000-GHA-run1/download/results_summary.xlsx"
             )
             self.assertEqual(st, 400)
-            self.assertIn("escape", data["error"].lower())
+            self.assertIn("symlink", data["error"].lower())
+
+            # In-run symlink pointing to a non-allowlisted file *inside* run_dir ALSO blocked (400)
+            in_run_secret = run_dir / "work" / "secret.txt"
+            in_run_secret.parent.mkdir(parents=True, exist_ok=True)
+            in_run_secret.write_text("internal-secret", encoding="utf-8")
+            in_run_symlink = run_dir / "summary.md"
+            os.symlink(in_run_secret, in_run_symlink)
+            st, _, in_run_data = srv.json_request(
+                "GET", "/api/runs/20261225-120000-GHA-run1/download/summary.md"
+            )
+            self.assertEqual(st, 400)
+            self.assertIn("symlink", in_run_data["error"].lower())
 
             # Static asset traversal returns 404
             st, _, _ = srv.json_request("GET", "/static/../../pyproject.toml")

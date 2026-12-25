@@ -1315,7 +1315,13 @@ class ManageWebApp:
 
             thread = threading.Thread(
                 target=self._execute_run_worker,
-                args=(run_id, runner_fn, params),
+                args=(
+                    run_id,
+                    runner_fn,
+                    params,
+                    str(proj["pinned_commit"]),
+                    str(proj["manifest_sha256"]),
+                ),
                 name=f"manage-run-{run_id}",
                 daemon=True,
             )
@@ -1415,15 +1421,36 @@ class ManageWebApp:
         run_id: str,
         runner_fn: Callable[..., Any],
         params: dict[str, Any],
+        approved_commit: str,
+        approved_manifest_sha256: str,
     ) -> None:
         def _progress(event: Any) -> None:
             self._handle_progress_event(run_id, event)
 
-        def _already_consented(*_a: Any, **_kw: Any) -> bool:
-            # Trust was already verified against the live manifest before spawning this worker.
-            return True
+        def _deny_untrusted_reprompt(*_a: Any, **_kw: Any) -> bool:
+            # Explicit consent was already persisted via /api/trust/grant for
+            # (approved_commit, approved_manifest_sha256). runner.py only invokes
+            # trust_callback when check_trust fails (e.g., TOCTOU file tampering or
+            # revocation), so this callback must NEVER auto-approve execution.
+            return False
 
         try:
+            # Re-verify pinned commit, live manifest hash, and trust right before
+            # invoking runner_fn to close TOCTOU races between start_run and start.
+            live_proj = self.get_project_info()
+            live_commit = str(live_proj["pinned_commit"])
+            live_hash = str(live_proj["manifest_sha256"])
+            live_trust = self.get_trust_status(live_proj)
+            if not (
+                live_trust.get("trusted")
+                and secrets.compare_digest(live_commit, approved_commit)
+                and secrets.compare_digest(live_hash, approved_manifest_sha256)
+            ):
+                raise OpenGAMSError(
+                    "Execution consent was invalidated before the run started "
+                    "(pinned commit or manifest hash changed or trust was revoked)."
+                )
+
             result = _call_with_accepted_kwargs(
                 runner_fn,
                 self.project_dir,
@@ -1433,7 +1460,8 @@ class ManageWebApp:
                 sam_path=params["sam_path"],
                 sam_sensitivity=params["sam_sensitivity"],
                 progress_callback=_progress,
-                trust_callback=_already_consented,
+                trust_model=False,
+                trust_callback=_deny_untrusted_reprompt,
                 skip_preflight=True,
             )
             res_data = _to_plain_data(result)
@@ -1829,10 +1857,21 @@ class ManageWebApp:
         if run_dir is None:
             return 404, None, f"Run not found: {run_id}"
 
+        direct = run_dir / filename
+        if direct.is_symlink():
+            return 400, None, "Symlinked artifacts are not permitted"
+
         try:
             target = _resolve_within(run_dir, filename)
         except ValueError as exc:
             return 400, None, str(exc)
+
+        if target.parent != run_dir.resolve():
+            return 400, None, "Artifact must reside directly inside the run directory"
+        if not (
+            target.name in _ALLOWED_DOWNLOAD_FILES or target.name.lower().endswith(".csv")
+        ):
+            return 403, None, f"Download of {target.name!r} is not permitted"
 
         if not target.is_file():
             return 404, None, f"Artifact not found: {filename}"
