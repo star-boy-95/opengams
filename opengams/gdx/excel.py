@@ -18,6 +18,7 @@ import shutil
 import warnings
 import zipfile
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any, Callable, Optional
 from xml.dom import minidom
 from xml.parsers.expat import ExpatError
@@ -365,41 +366,123 @@ class _Missing(Exception):
     """The formula reads cells whose own formulas must be computed first."""
 
 
+_NUM_TEXT = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*")
+
+
+def _parse_wildcard(pattern: str) -> list[tuple[str, str]]:
+    """Tokenize an Excel wildcard pattern (*, ?, and ~ escapes) into literal/wildcard ops."""
+    tokens: list[tuple[str, str]] = []
+    i, n = 0, len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "~":
+            if i + 1 < n:
+                tokens.append(("lit", pattern[i + 1]))
+                i += 2
+            else:
+                tokens.append(("lit", "~"))
+                i += 1
+        elif ch == "*":
+            if not tokens or tokens[-1][0] != "*":
+                tokens.append(("*", ""))
+            i += 1
+        elif ch == "?":
+            tokens.append(("?", ""))
+            i += 1
+        else:
+            tokens.append(("lit", ch))
+            i += 1
+    return tokens
+
+
+def _wildcard_match(pattern: str, text: str) -> bool:
+    """Case-insensitive Excel wildcard match (*, ?, ~*, ~?, ~~) without regex backtracking."""
+    tokens = _parse_wildcard(pattern.lower())
+    s = text.lower()
+    ti = si = 0
+    star_ti = -1
+    star_si = 0
+    nt, ns = len(tokens), len(s)
+    while si < ns:
+        if ti < nt and (tokens[ti][0] == "?" or (tokens[ti][0] == "lit" and tokens[ti][1] == s[si])):
+            ti += 1
+            si += 1
+        elif ti < nt and tokens[ti][0] == "*":
+            star_ti = ti
+            star_si = si
+            ti += 1
+        elif star_ti != -1:
+            ti = star_ti + 1
+            star_si += 1
+            si = star_si
+        else:
+            return False
+    while ti < nt and tokens[ti][0] == "*":
+        ti += 1
+    return ti == nt
+
+
 class _Formulas:
     """Computes formulas that were saved without a result, as openpyxl and GAMS Connect do.
 
-    Knows + - * / & and comparisons, references within the workbook, IF, HLOOKUP (exact match), MAX,
-    SUBSTITUTE, ADDRESS and COLUMN. Anything else raises _Unknown rather than guess.
+    Knows + - * / & and comparisons, references within the workbook, IF, AND, OR, NOT, SUM,
+    AVERAGE, MIN, MAX, SUMIF, SUMIFS, INDEX, MATCH (exact match), VLOOKUP (exact match),
+    HLOOKUP (exact match), ABS, ROUND, SUBSTITUTE, ADDRESS and COLUMN. Anything else raises
+    _Unknown rather than guess.
     """
 
     def __init__(self, sheets: dict[str, tuple[dict, dict]]) -> None:
-        self.sheets = sheets  # lower-case sheet name -> values, formulas without a result
+        self.sheets = {k.lower(): v for k, v in sheets.items()}  # lower-case sheet name -> values, formulas
         self.done: dict[tuple, Any] = {}  # (sheet, row, column) -> value, or _Unknown
 
     def compute(self, sheet: str, cell: tuple[int, int]) -> Any:
         """The value of one cell, or _Unknown. Works through long chains of cells without recursion."""
-        stack = [(sheet, *cell)]
-        trees: dict[tuple, Any] = {}  # formulas under way
+        start = (sheet.lower(), cell[0], cell[1])
+        stack = [start]
+        active: list[tuple[str, int, int]] = []
+        active_set: set[tuple[str, int, int]] = set()
+        trees: dict[tuple[str, int, int], Any] = {}
         while stack:
             here = stack[-1]
             if here in self.done:
                 stack.pop()
                 continue
+            if here not in active_set:
+                active.append(here)
+                active_set.add(here)
             try:
                 if here not in trees:
-                    trees[here] = self._parse(self.sheets[here[0]][1].get(here[1:]))
+                    trees[here] = self._parse(self.sheets.get(here[0], ({}, {}))[1].get(here[1:]))
                 value = self._scalar(trees[here], here)
+                if isinstance(value, float) and not math.isfinite(value):
+                    raise _Failed("#NUM!")
                 self.done[here] = 0 if value is None else value  # =A1 of a blank cell is 0
             except _Missing as need:
-                if any(cell in trees for cell in need.args[0]):
-                    self.done[here] = _Unknown  # circular
+                cycle = next((dep for dep in need.args[0] if dep in active_set), None)
+                if cycle is not None:
+                    _log.warning(
+                        "gdxxrw: circular reference in formula at %s!%s (references %s!%s); reading as blank",
+                        here[0], _a1(*here[1:]), cycle[0], _a1(*cycle[1:]),
+                    )
+                    self.done[here] = _Unknown
                 else:
                     stack.extend(need.args[0])
+                    continue
             except _Failed as error:
+                _log.warning("gdxxrw: formula at %s!%s evaluated to %s", here[0], _a1(*here[1:]), error)
                 self.done[here] = str(error)
-            except (_Unknown, OpenGAMSError, OverflowError, RecursionError):  # also malformed references
+            except _Unknown as exc:
+                detail = f" ({exc})" if str(exc) else ""
+                _log.warning("gdxxrw: cannot compute formula at %s!%s%s; reading as blank", here[0], _a1(*here[1:]), detail)
                 self.done[here] = _Unknown
-        return self.done[sheet, cell[0], cell[1]]
+            except (OpenGAMSError, OverflowError, RecursionError):  # also malformed references
+                _log.warning("gdxxrw: cannot compute formula at %s!%s; reading as blank", here[0], _a1(*here[1:]))
+                self.done[here] = _Unknown
+            active_set.discard(here)
+            if active and active[-1] == here:
+                active.pop()
+            stack.pop()
+        return self.done[start]
 
     # Trees: ("value", v), ("range", sheet, r1, c1, r2, c2), ("call", name, [tree or None]),
     # ("negate", tree), ("chain", tree, [(operator, tree)])
@@ -558,11 +641,186 @@ class _Formulas:
         if value is None:
             return 0.0
         if isinstance(value, str):
-            if re.fullmatch(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*", value):
-                if math.isfinite(float(value)):
-                    return float(value)
+            if _NUM_TEXT.fullmatch(value):
+                num = float(value)
+                if math.isfinite(num):
+                    return num
             raise _Unknown  # #VALUE!, or a date, percentage or currency that Excel would convert
-        return float(value)
+        if isinstance(value, (bool, int, float)):
+            num = float(value)
+            if not math.isfinite(num):
+                raise _Unknown
+            return num
+        raise _Unknown
+
+    @staticmethod
+    def _fsum(numbers: list[float]) -> float:
+        try:
+            total = math.fsum(numbers)
+        except OverflowError:
+            raise _Failed("#NUM!") from None
+        if not math.isfinite(total):
+            raise _Failed("#NUM!")
+        return total
+
+    def _numbers(self, args: list, here: tuple) -> list[float]:
+        """Collect finite numeric values from variadic range/scalar arguments."""
+        if not args:
+            raise _Unknown
+        numbers: list[float] = []
+        for arg in args:
+            if arg is not None and arg[0] == "range":  # text, truth values and blanks in cells do not count
+                for value in self._cells(arg, here).values():
+                    if isinstance(value, str) and value in _ERRORS:
+                        raise _Failed(value)
+                    if isinstance(value, (int, float)) and not isinstance(value, bool):
+                        num = float(value)
+                        if not math.isfinite(num):
+                            raise _Unknown
+                        numbers.append(num)
+                    elif not isinstance(value, (bool, str)):
+                        raise _Unknown  # dates
+            else:
+                numbers.append(0.0 if arg is None else self._number(self._scalar(arg, here)))
+        return numbers
+
+    @staticmethod
+    def _logical(value: Any) -> bool:
+        """Convert a direct scalar argument to an Excel boolean."""
+        if value is None:
+            return False
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            if not math.isfinite(float(value)):
+                raise _Unknown
+            return value != 0
+        if isinstance(value, str):
+            folded = value.strip().upper()
+            if folded == "TRUE":
+                return True
+            if folded == "FALSE":
+                return False
+            raise _Failed("#VALUE!")
+        raise _Unknown
+
+    def _logicals(self, args: list, here: tuple) -> list[bool]:
+        """Collect logical values for AND/OR, evaluating every argument so errors always propagate."""
+        if not args:
+            raise _Unknown
+        values: list[bool] = []
+        for arg in args:
+            if arg is not None and arg[0] == "range":
+                for value in self._cells(arg, here).values():
+                    if isinstance(value, str) and value in _ERRORS:
+                        raise _Failed(value)
+                    if isinstance(value, bool):
+                        values.append(value)
+                    elif isinstance(value, (int, float)):
+                        if not math.isfinite(float(value)):
+                            raise _Unknown
+                        values.append(value != 0)
+                    elif not isinstance(value, str):
+                        raise _Unknown  # dates
+            else:
+                values.append(False if arg is None else self._logical(self._scalar(arg, here)))
+        if not values:
+            raise _Failed("#VALUE!")
+        return values
+
+    @staticmethod
+    def _criteria_matcher(criteria: Any) -> Callable[[Any], bool]:
+        """Build a predicate implementing Excel SUMIF/SUMIFS criteria semantics."""
+        if criteria is None:
+            criteria = 0.0
+        if isinstance(criteria, bool):
+            return lambda v: isinstance(v, bool) and v is criteria
+        if isinstance(criteria, (int, float)):
+            num = float(criteria)
+            if not math.isfinite(num):
+                raise _Unknown
+            return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == num
+        if not isinstance(criteria, str):
+            raise _Unknown
+        op = "="
+        rhs = criteria
+        for candidate in (">=", "<=", "<>", ">", "<", "="):
+            if criteria.startswith(candidate):
+                op = candidate
+                rhs = criteria[len(candidate):]
+                break
+        if op in (">", ">=", "<", "<="):
+            if not _NUM_TEXT.fullmatch(rhs):
+                raise _Unknown(f"unsupported criteria {criteria!r}")
+            target = float(rhs)
+            if not math.isfinite(target):
+                raise _Unknown(f"non-finite criteria {criteria!r}")
+            ops = {
+                ">": lambda x: x > target,
+                ">=": lambda x: x >= target,
+                "<": lambda x: x < target,
+                "<=": lambda x: x <= target,
+            }
+            cmp_fn = ops[op]
+            return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and cmp_fn(v)
+
+        def match_eq(v: Any) -> bool:
+            if rhs == "":
+                return v is None or v == ""
+            if any(ch in rhs for ch in "*?~"):
+                return isinstance(v, str) and _wildcard_match(rhs, v)
+            if _NUM_TEXT.fullmatch(rhs):
+                target = float(rhs)
+                if math.isfinite(target):
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        return v == target
+                    return isinstance(v, str) and v.lower() == rhs.lower()
+            upper = rhs.upper()
+            if upper in ("TRUE", "FALSE"):
+                want_bool = upper == "TRUE"
+                if isinstance(v, bool):
+                    return v is want_bool
+                return isinstance(v, str) and v.lower() == rhs.lower()
+            return isinstance(v, str) and v.lower() == rhs.lower()
+
+        return (lambda v: not match_eq(v)) if op == "<>" else match_eq
+
+    def _sum_filtered(self, sum_range: tuple, pairs: list[tuple[tuple, Any]], here: tuple,
+                      mismatch_error: bool) -> float:
+        _, _, sr1, sc1, sr2, sc2 = sum_range
+        shape = (sr2 - sr1 + 1, sc2 - sc1 + 1)
+        for crit_range, _ in pairs:
+            _, _, cr1, cc1, cr2, cc2 = crit_range
+            if (cr2 - cr1 + 1, cc2 - cc1 + 1) != shape:
+                if mismatch_error:
+                    raise _Failed("#VALUE!")
+                raise _Unknown("SUMIF range and sum_range dimensions differ")
+        specs: list[tuple[dict, int, int, Callable[[Any], bool]]] = []
+        for crit_range, crit_tree in pairs:
+            _, _, cr1, cc1, _, _ = crit_range
+            matcher = self._criteria_matcher(self._scalar(crit_tree, here))
+            crit_cells = self._cells(crit_range, here)
+            for value in crit_cells.values():
+                if isinstance(value, str) and value in _ERRORS:
+                    raise _Failed(value)
+                if not isinstance(value, (bool, int, float, str)):
+                    raise _Unknown  # dates
+            specs.append((crit_cells, cr1, cc1, matcher))
+        sum_cells = self._cells(sum_range, here)
+        matched: list[float] = []
+        for (r, c), sval in sum_cells.items():
+            dr, dc = r - sr1, c - sc1
+            if all(matcher(crit_cells.get((cr1 + dr, cc1 + dc))) for crit_cells, cr1, cc1, matcher in specs):
+                if isinstance(sval, str) and sval in _ERRORS:
+                    raise _Failed(sval)
+                if isinstance(sval, (int, float)) and not isinstance(sval, bool):
+                    num = float(sval)
+                    if not math.isfinite(num):
+                        raise _Unknown
+                    matched.append(num)
+                elif not isinstance(sval, (bool, str)):
+                    raise _Unknown  # dates
+        return self._fsum(matched)
 
     @staticmethod
     def _text(value: Any) -> str:
@@ -587,20 +845,137 @@ class _Formulas:
             chosen = args[2]
         return 0 if chosen is None else self._scalar(chosen, here)
 
-    def _do_max(self, args: list, here: tuple) -> Any:
-        numbers = []
-        for arg in args:
-            if arg is not None and arg[0] == "range":  # text, truth values and blanks in cells do not count
-                for value in self._cells(arg, here).values():
-                    if isinstance(value, str) and value in _ERRORS:
-                        raise _Failed(value)
-                    if isinstance(value, (int, float)) and not isinstance(value, bool):
-                        numbers.append(float(value))
-                    elif not isinstance(value, (bool, str)):
-                        raise _Unknown  # dates
+    def _do_and(self, args: list, here: tuple) -> bool:
+        return all(self._logicals(args, here))
+
+    def _do_or(self, args: list, here: tuple) -> bool:
+        return any(self._logicals(args, here))
+
+    def _do_not(self, args: list, here: tuple) -> bool:
+        value, = self._args(args, here, 1, 1)
+        return not self._logical(value)
+
+    def _do_sum(self, args: list, here: tuple) -> float:
+        return self._fsum(self._numbers(args, here))
+
+    def _do_average(self, args: list, here: tuple) -> float:
+        numbers = self._numbers(args, here)
+        if not numbers:
+            raise _Failed("#DIV/0!")
+        result = self._fsum(numbers) / len(numbers)
+        if not math.isfinite(result):
+            raise _Failed("#NUM!")
+        return result
+
+    def _do_min(self, args: list, here: tuple) -> float:
+        return min(self._numbers(args, here), default=0.0)
+
+    def _do_max(self, args: list, here: tuple) -> float:
+        return max(self._numbers(args, here), default=0.0)
+
+    def _do_sumif(self, args: list, here: tuple) -> float:
+        if not 2 <= len(args) <= 3 or args[0] is None or args[1] is None or args[0][0] != "range":
+            raise _Unknown
+        sum_range = args[0] if len(args) == 2 or args[2] is None else args[2]
+        if sum_range[0] != "range":
+            raise _Unknown
+        return self._sum_filtered(sum_range, [(args[0], args[1])], here, mismatch_error=False)
+
+    def _do_sumifs(self, args: list, here: tuple) -> float:
+        if len(args) < 3 or (len(args) - 1) % 2 != 0 or args[0] is None or args[0][0] != "range":
+            raise _Unknown
+        pairs: list[tuple[tuple, Any]] = []
+        for i in range(1, len(args), 2):
+            crit_range, crit = args[i], args[i + 1]
+            if crit_range is None or crit is None or crit_range[0] != "range":
+                raise _Unknown
+            pairs.append((crit_range, crit))
+        return self._sum_filtered(args[0], pairs, here, mismatch_error=True)
+
+    def _do_index(self, args: list, here: tuple) -> Any:
+        if not 2 <= len(args) <= 3 or args[0] is None or args[0][0] != "range":
+            raise _Unknown
+        _, sheet, r1, c1, r2, c2 = args[0]
+        nrows, ncols = r2 - r1 + 1, c2 - c1 + 1
+        if len(args) == 2:
+            if args[1] is None:
+                raise _Unknown
+            pos = self._number(self._scalar(args[1], here))
+            if nrows == 1:
+                row_num, col_num = 1.0, pos
+            elif ncols == 1:
+                row_num, col_num = pos, 1.0
             else:
-                numbers.append(0.0 if arg is None else self._number(self._scalar(arg, here)))
-        return max(numbers, default=0.0)
+                raise _Unknown("INDEX with one index on a 2D range returns an array")
+        else:
+            if args[1] is None:
+                if nrows != 1:
+                    raise _Unknown("INDEX with omitted row_num on multi-row range returns an array")
+                row_num = 1.0
+            else:
+                row_num = self._number(self._scalar(args[1], here))
+            if args[2] is None:
+                if ncols != 1:
+                    raise _Unknown("INDEX with omitted col_num on multi-column range returns an array")
+                col_num = 1.0
+            else:
+                col_num = self._number(self._scalar(args[2], here))
+        if row_num < 1 or col_num < 1:
+            raise _Failed("#VALUE!")
+        row_idx, col_idx = int(row_num), int(col_num)
+        if row_idx > nrows or col_idx > ncols:
+            raise _Failed("#REF!")
+        target_r, target_c = r1 + row_idx - 1, c1 + col_idx - 1
+        return self._scalar(("range", sheet, target_r, target_c, target_r, target_c), here)
+
+    def _do_match(self, args: list, here: tuple) -> float:
+        if not 2 <= len(args) <= 3 or args[0] is None or args[1] is None or args[1][0] != "range":
+            raise _Unknown
+        if len(args) == 2:
+            raise _Unknown("MATCH default match_type=1 (approximate) is not supported")
+        if args[2] is not None and self._number(self._scalar(args[2], here)) != 0.0:
+            raise _Unknown("MATCH only supports exact match (match_type=0)")
+        wanted = self._scalar(args[0], here)
+        if wanted is None or (isinstance(wanted, str) and re.search(r"[*?~]", wanted)):
+            raise _Unknown("MATCH wildcards or blank lookup_value are not supported")
+        _, sheet, r1, c1, r2, c2 = args[1]
+        if r1 != r2 and c1 != c2:
+            raise _Failed("#N/A")
+        cells = self._cells(args[1], here)
+        for value in cells.values():
+            if isinstance(value, str) and value in _ERRORS:
+                raise _Failed(value)
+            if not isinstance(value, (bool, int, float, str)):
+                raise _Unknown  # dates
+        for r, c in sorted(cells):
+            if self._apply("=", cells[r, c], wanted):
+                return float((r - r1) + (c - c1) + 1)
+        raise _Failed("#N/A")
+
+    def _do_vlookup(self, args: list, here: tuple) -> Any:
+        if len(args) != 4 or None in args[:3] or args[1][0] != "range":
+            raise _Unknown("VLOOKUP requires exact match (range_lookup=FALSE or 0)")
+        wanted, col = self._scalar(args[0], here), self._number(self._scalar(args[2], here))
+        if args[3] is not None and self._number(self._scalar(args[3], here)):
+            raise _Unknown("VLOOKUP approximate match is not supported")
+        if wanted is None or (isinstance(wanted, str) and re.search(r"[*?~]", wanted)):
+            raise _Unknown("VLOOKUP wildcards or blank lookup_value are not supported")
+        _, sheet, r1, c1, r2, c2 = args[1]
+        if col < 1:
+            raise _Failed("#VALUE!")
+        target = c1 + int(col) - 1
+        if target > c2:
+            raise _Failed("#REF!")
+        keys = self._cells(("range", sheet, r1, c1, r2, c1), here)
+        for value in keys.values():
+            if isinstance(value, str) and value in _ERRORS:
+                raise _Failed(value)
+            if not isinstance(value, (bool, int, float, str)):
+                raise _Unknown  # dates
+        for r, c in sorted(keys):
+            if self._apply("=", keys[r, c], wanted):
+                return self._scalar(("range", sheet, r, target, r, target), here)
+        raise _Failed("#N/A")
 
     def _do_hlookup(self, args: list, here: tuple) -> Any:
         if len(args) != 4 or None in args[:3] or args[1][0] != "range":
@@ -617,10 +992,43 @@ class _Formulas:
         if target > r2:
             raise _Failed("#REF!")
         heads = self._cells(("range", sheet, r1, c1, r1, c2), here)
+        for value in heads.values():
+            if isinstance(value, str) and value in _ERRORS:
+                raise _Failed(value)
+            if not isinstance(value, (bool, int, float, str)):
+                raise _Unknown  # dates
         for r, c in sorted(heads):
             if self._apply("=", heads[r, c], wanted):
                 return self._scalar(("range", sheet, target, c, target, c), here)
         raise _Failed("#N/A")
+
+    def _do_abs(self, args: list, here: tuple) -> float:
+        value, = self._args(args, here, 1, 1)
+        result = abs(self._number(value))
+        if not math.isfinite(result):
+            raise _Failed("#NUM!")
+        return result
+
+    def _do_round(self, args: list, here: tuple) -> float:
+        raw_num, raw_digits = self._args(args, here, 2, 2)
+        num = self._number(raw_num)
+        digits_f = self._number(raw_digits)
+        if not math.isfinite(num) or not math.isfinite(digits_f):
+            raise _Failed("#NUM!")
+        if digits_f > 350:
+            return num + 0.0
+        if digits_f < -309:
+            return 0.0
+        digits = int(digits_f)
+        with localcontext() as ctx:
+            ctx.prec = 700
+            dec = Decimal(str(num))
+            quantum = Decimal(1).scaleb(-digits)
+            rounded = dec.quantize(quantum, rounding=ROUND_HALF_UP)
+        result = float(rounded) + 0.0
+        if not math.isfinite(result):
+            raise _Failed("#NUM!")
+        return result
 
     def _do_substitute(self, args: list, here: tuple) -> str:
         text, old, new = map(self._text, self._args(args, here, 3, 3))
