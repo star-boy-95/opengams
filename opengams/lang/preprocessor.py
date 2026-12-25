@@ -1508,7 +1508,15 @@ class Preprocessor:
             with table.all_or_nothing(touched):
                 for item in self._domains_first(items):
                     symbol, strict, mode = fetch(item, *self._target(item.target))
-                    self._store(item.target, symbol, strict, mode, what, implicit=item.implicit)
+                    self._store(
+                        item.target,
+                        symbol,
+                        strict,
+                        mode,
+                        what,
+                        implicit=item.implicit,
+                        inline_domain=item.domain,
+                    )
         except Exception:
             del self.result.loads[loads:]
             raise
@@ -1532,6 +1540,7 @@ class Preprocessor:
         mode: Union[bool, str],
         what: str,
         implicit: tuple[Optional[str], ...] = (),
+        inline_domain: tuple[str, ...] = (),
     ) -> None:
         """Add loaded records to a symbol now, and hand them to the runtime."""
         table = self.symbols
@@ -1542,20 +1551,30 @@ class Preprocessor:
         # Implicit domain extraction (either from declaration `p(i<)` or load item `$load p(i<)`).
         implicit_targets: list[tuple[int, str]] = []
         if implicit:
-            if len(implicit) != symbol.dim:
-                self._fail(f"{what} {name}: expected {symbol.dim} domain position(s), got {len(implicit)}")
-            implicit_targets = [(pos, d) for pos, d in enumerate(implicit) if d is not None]
+            dom_entries = inline_domain or tuple(d or "*" for d in implicit)
+            offset = 0
+            offsets: list[int] = []
+            for d, imp_d in zip(dom_entries, implicit):
+                offsets.append(offset)
+                if imp_d is not None or d == "*":
+                    offset += 1
+                else:
+                    offset += table.dimension(d) or 1
+            if offset != symbol.dim:
+                self._fail(f"{what} {name}: expected {symbol.dim} domain position(s), got {offset}")
+            implicit_targets = [(offsets[pos], d) for pos, d in enumerate(implicit) if d is not None]
         elif table.implicit_domains.get(name):
             doms = table.domains.get(name, ())
             offset = 0
-            offsets: list[int] = []
+            offsets = []
             for d in doms:
                 offsets.append(offset)
                 offset += 1 if d == "*" else (table.dimension(d) or 1)
             for pos in table.implicit_domains[name]:
                 if pos < len(doms):
                     implicit_targets.append((offsets[pos], doms[pos]))
-        by_target: dict[str, dict[tuple[str, ...], str]] = {}
+
+        validated_targets: list[tuple[int, str]] = []
         for coord, dname in implicit_targets:
             dlow = dname.lower()
             if dlow == "*":
@@ -1570,8 +1589,34 @@ class Preprocessor:
             ddim = table.dimension(dlow)
             if ddim is not None and ddim != 1:
                 self._fail(f"{what}: implicit domain set {dname!r} must be 1-dimensional, not {ddim}-dimensional")
+            validated_targets.append((coord, dlow))
+
+        source_records = symbol.records
+        if validated_targets and not self.modes.get("uni"):
+            implicit_coords = {coord for coord, _ in validated_targets}
+            pre_members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
+            coord_at = 0
+            for domain in table.domains.get(name, ()):
+                if domain == "*":
+                    pre_members.append(None)
+                    coord_at += 1
+                    continue
+                kdim = table.dimension(domain) or 1
+                if any(c in implicit_coords for c in range(coord_at, coord_at + kdim)):
+                    pre_members.extend([None] * kdim)
+                else:
+                    content = table.content(domain)
+                    if content is None:
+                        self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
+                    pre_members.append((kdim, {tuple(map(str.lower, key)) for key in content}))
+                coord_at += kdim
+            if any(pre_members):
+                source_records, _ = in_domain(symbol, name, pre_members, strict)
+
+        by_target: dict[str, dict[tuple[str, ...], str]] = {}
+        for coord, dlow in validated_targets:
             bucket = by_target.setdefault(dlow, {})
-            for key in symbol.records:
+            for key in source_records:
                 if coord < len(key):
                     bucket.setdefault((key[coord],), "")
         for dlow, extracted in by_target.items():
@@ -1638,9 +1683,11 @@ class Preprocessor:
             if attribute and op:
                 self._fail(f"Invalid symbol list for ${directive}: {match[0]!r}")
             implicit: tuple[Optional[str], ...] = ()
+            inline_domain: tuple[str, ...] = ()
             if dom_text is not None:
                 parts = [p.strip() for p in dom_text.split(",")]
                 parsed_dom: list[Optional[str]] = []
+                parsed_names: list[str] = []
                 for part in parts:
                     if not part:
                         self._fail(f"Invalid domain list in ${directive}: ({dom_text})")
@@ -1651,12 +1698,27 @@ class Preprocessor:
                         if not re.fullmatch(r"[A-Za-z_]\w*", dname):
                             self._fail(f"Invalid implicit domain {part!r} in ${directive}")
                         parsed_dom.append(dname.lower())
-                    elif part == "*" or re.fullmatch(r"[A-Za-z_]\w*", part):
+                        parsed_names.append(dname.lower())
+                    elif part == "*":
                         parsed_dom.append(None)
+                        parsed_names.append("*")
+                    elif re.fullmatch(r"[A-Za-z_]\w*", part):
+                        parsed_dom.append(None)
+                        parsed_names.append(part.lower())
                     else:
                         self._fail(f"Invalid domain entry {part!r} in ${directive}")
                 implicit = tuple(parsed_dom)
-            items.append(LoadItem(target, source or target, op or "=", (suffix or attribute or "").lower(), implicit))
+                inline_domain = tuple(parsed_names)
+            items.append(
+                LoadItem(
+                    target,
+                    source or target,
+                    op or "=",
+                    (suffix or attribute or "").lower(),
+                    implicit,
+                    inline_domain,
+                )
+            )
             pos = re.compile(r"[\s,]*").match(text, match.end()).end()  # type: ignore[union-attr]
         return items
 

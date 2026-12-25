@@ -233,13 +233,24 @@ class SymbolScanner:
     def _populate_implicit_domains(self, name: str, records: Records) -> None:
         """Populate sets referenced with '<' in ``name``'s domain from its compile-time records."""
         doms = self.domains.get(name, ())
+        offsets: list[int] = []
+        offset = 0
+        for d in doms:
+            offsets.append(offset)
+            offset += 1 if d == "*" else (self.dimension(d) or 1)
+        by_target: dict[str, dict[Key, str]] = {}
         for pos in self.implicit_domains.get(name, ()):
             if pos >= len(doms):
                 continue
             dname = doms[pos]
             if dname == "*" or dname in self._alias or self.kinds.get(dname) != "set":
                 continue
-            extracted = {(key[pos],): "" for key in records if pos < len(key)}
+            coord = offsets[pos]
+            bucket = by_target.setdefault(dname, {})
+            for key in records:
+                if coord < len(key):
+                    bucket.setdefault((key[coord],), "")
+        for dname, extracted in by_target.items():
             if extracted:
                 self.store(dname, extracted, replace=self._name_multi == "r")
 

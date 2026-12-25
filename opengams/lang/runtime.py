@@ -811,6 +811,16 @@ class GAMSRuntime:
             src_canon = [self.ctx.resolve_set_name(d) for d in src_dom]
             tgt_roots = [self._root_set_name(d) for d in tgt_canon]
             src_roots = [self._root_set_name(d) for d in src_canon]
+            tgt_wildcards = [d == "*" for d in tgt_canon]
+            if (
+                isinstance(target, SetSymbol)
+                and (not target.domain or target.domain == ["*"])
+                and self.ctx.set_dimension(target) == 1
+            ):
+                t_canon = self.ctx.resolve_set_name(target.name)
+                tgt_canon = [t_canon]
+                tgt_roots = [self._root_set_name(t_canon)]
+                tgt_wildcards = [True]
             avail = list(range(src_dim))
             for t_idx in range(tgt_dim):
                 candidates = avail if left_to_right else list(reversed(avail))
@@ -819,7 +829,10 @@ class GAMSRuntime:
                 if chosen is None:
                     chosen = next((s for s in candidates if tr != "*" and src_roots[s] == tr), None)
                 if chosen is None:
-                    chosen = next((s for s in candidates if tc == "*" or src_canon[s] == "*"), None)
+                    chosen = next(
+                        (s for s in candidates if tgt_wildcards[t_idx] or src_canon[s] == "*"),
+                        None,
+                    )
                 if chosen is None:
                     raise EvaluationError(
                         f"Option '{op}': cannot match domain {tgt_dom[t_idx]!r} of {target.name!r} "
@@ -956,8 +969,20 @@ class GAMSRuntime:
         items = getattr(stmt, "items", None) or (stmt,)
         names = [item.name for item in items if hasattr(item, "name")]
         for item in items:
-            dom = getattr(item, "domain", ())
-            for pos in getattr(item, "implicit_domains", ()):
+            item_name = getattr(item, "name", None)
+            existing = (
+                ctx.params.get(item_name)
+                or ctx.sets.get(item_name)
+                or ctx.vars.get(item_name)
+                or ctx.eqs.get(item_name)
+            ) if item_name is not None else None
+            dom = getattr(item, "domain", ()) or (
+                getattr(existing, "domain", ()) if existing is not None else ()
+            )
+            imp = getattr(item, "implicit_domains", ()) or (
+                getattr(existing, "implicit_domains", ()) if existing is not None else ()
+            )
+            for pos in imp:
                 if pos < len(dom) and dom[pos] not in names:
                     names.append(dom[pos])
         tables: tuple[dict[str, Any], ...] = (
@@ -1246,9 +1271,7 @@ class GAMSRuntime:
                 always_scalar=True,
             )
             val = item.value if item.value is not None else 0.0
-            is_eps_val = item.is_eps and not self._mode("epstozero", item.line)
-            if item.is_eps and not is_eps_val:
-                val = 0.0
+            is_eps_val = item.is_eps
             overridden = False
             if item.name in self.param_overrides:
                 ov = self.param_overrides[item.name]
@@ -1412,12 +1435,8 @@ class GAMSRuntime:
                     self._populate_implicit_domains(
                         item.domain, implicit, [k for k, _, _ in expanded_rows], item.line
                     )
-                eps_to_zero = bool(self._mode("epstozero", item.line))
                 for k, v, is_eps_val in expanded_rows:
                     self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
-                    if eps_to_zero and is_eps_val:
-                        is_eps_val = False
-                        v = 0.0
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
@@ -1490,12 +1509,8 @@ class GAMSRuntime:
             self._populate_implicit_domains(
                 stmt.domain, implicit, [k for k, _, _ in expanded_rows], stmt.line
             )
-        eps_to_zero = bool(self._mode("epstozero", stmt.line))
         for k, v, is_eps_val in expanded_rows:
             self._validate_key(stmt.name, stmt.domain, k, stmt.line)
-            if eps_to_zero and is_eps_val:
-                is_eps_val = False
-                v = 0.0
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name)
@@ -1545,10 +1560,7 @@ class GAMSRuntime:
                 self._populate_implicit_domains(
                     vsym.domain, implicit, [key for key, _, _ in item.initial_attrs], item.line
                 )
-            eps_to_zero = bool(self._mode("epstozero", item.line))
             for key, attr, val in item.initial_attrs:
-                if eps_to_zero and is_eps(val):
-                    val = 0.0
                 self.ev.infer_domain(vsym, len(key))
                 self._validate_key(
                     vsym.name,
@@ -1896,32 +1908,66 @@ class GAMSRuntime:
             )
             implicit_targets: list[tuple[int, str]] = []
             if item.implicit:
-                if len(item.implicit) != symbol.dim:
+                dom_entries = item.domain or tuple(d or "*" for d in item.implicit)
+                offset = 0
+                offsets: list[int] = []
+                for d, imp_d in zip(dom_entries, item.implicit):
+                    offsets.append(offset)
+                    if imp_d is not None or d == "*":
+                        offset += 1
+                    else:
+                        offset += self.ctx.dimension([d], sets)
+                if offset != symbol.dim:
                     raise OpenGAMSError(
-                        f"{what} {item.target}: expected {symbol.dim} domain position(s), got {len(item.implicit)}"
+                        f"{what} {item.target}: expected {symbol.dim} domain position(s), got {offset}"
                     )
-                implicit_targets = [(pos, d) for pos, d in enumerate(item.implicit) if d is not None]
+                implicit_targets = [(offsets[pos], d) for pos, d in enumerate(item.implicit) if d is not None]
             elif sym_obj is not None and getattr(sym_obj, "implicit_domains", ()):
                 doms = self._get_symbol_domain(name)
                 offset = 0
-                offsets: list[int] = []
+                offsets = []
                 for d in doms:
                     offsets.append(offset)
                     if d == "*":
                         offset += 1
                     else:
-                        dsym = self.ctx.resolve_set(d)
-                        offset += self.ctx.set_dimension(dsym) if dsym is not None else 1
+                        offset += self.ctx.dimension([d], sets)
                 for pos in sym_obj.implicit_domains:
                     if pos < len(doms):
                         implicit_targets.append((offsets[pos], doms[pos]))
             if implicit_targets:
                 dom_names = [d for _, d in implicit_targets]
                 self._validate_implicit_domains(dom_names, list(range(len(dom_names))), line)
+                source_records = symbol.records
+                if not uni:
+                    implicit_coords = {coord for coord, _ in implicit_targets}
+                    pre_members: list[Optional[tuple[int, set[Key]]]] = []
+                    coord_at = 0
+                    for domain in self._get_symbol_domain(name):
+                        if domain == "*":
+                            pre_members.append(None)
+                            coord_at += 1
+                            continue
+                        elements = self.ctx.resolve_set(domain)
+                        if elements is None:
+                            pre_members.append(None)
+                            coord_at += 1
+                            continue
+                        kdim, elem_set = sets.get(elements.name) or (
+                            self.ctx.dimension([domain], sets),
+                            elements.element_set,
+                        )
+                        if any(c in implicit_coords for c in range(coord_at, coord_at + kdim)):
+                            pre_members.extend([None] * kdim)
+                        else:
+                            pre_members.append((kdim, elem_set))
+                        coord_at += kdim
+                    if any(pre_members):
+                        source_records, _ = in_domain(symbol, name, pre_members, strict)
                 by_target: dict[str, dict[Key, str]] = {}
                 for coord, dname in implicit_targets:
                     bucket = by_target.setdefault(dname, {})
-                    for key in symbol.records:
+                    for key in source_records:
                         if coord < len(key):
                             bucket.setdefault((key[coord],), "")
                 for dname, extracted in by_target.items():

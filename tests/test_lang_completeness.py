@@ -134,6 +134,18 @@ putclose f;
         )
         self.assertIn("log=ok", ctx.log)
 
+    def test_onput_immediately_after_put_without_semicolon(self) -> None:
+        src = """
+File f / 'nosemi.txt' /;
+put f
+$onPut
+hello without semi
+$offPut
+putclose f;
+"""
+        self.run_gams(src)
+        self.assertEqual((self.dir / "nosemi.txt").read_text(encoding="utf-8"), "hello without semi\n")
+
 
 # ---------------------------------------------------------------------------
 # Issue #48: $onEnd / $offEnd
@@ -211,6 +223,27 @@ $offEnd
         self.assertEqual(ctx.params["c"].get(()), 12.0)  # 6 + 4 + 2
         self.assertEqual(ctx.params["acc"].get(()), 7.0)  # 1 + 2 + 4
         self.assertEqual(ctx.params["std"].get(()), 2.0)
+
+    def test_onend_nested_tuple_loop_domains(self) -> None:
+        src = """
+$onEnd
+Set i / a, b /, j / 1, 2 /, k / x, y /;
+Scalar n1 / 0 /, n2 / 0 /, n3 / 0 /;
+loop ((i, j), k) do
+    n1 = n1 + 1;
+endloop;
+loop ((i, j)$(ord(i) = 1), k)$(ord(k) = 2) do
+    n2 = n2 + 1;
+endloop;
+loop (k, (i, j)) do
+    n3 = n3 + 1;
+endloop;
+$offEnd
+"""
+        ctx = self.run_gams(src)
+        self.assertEqual(ctx.params["n1"].get(()), 8.0)
+        self.assertEqual(ctx.params["n2"].get(()), 2.0)
+        self.assertEqual(ctx.params["n3"].get(()), 8.0)
 
     def test_onend_offend_toggling_and_symbol_names(self) -> None:
         src = """
@@ -381,6 +414,62 @@ $offEpsToZero
         with GdxFile(str(gdx_path)) as gdx:
             rec = gdx.load("p").records
         self.assertEqual(rec, {("b",): 2.0})
+
+    def test_onepstozero_midblock_transitions_all_decl_kinds(self) -> None:
+        src = """
+Set i / a, b /;
+$onEpsToZero
+Scalar s_off /
+$offEpsToZero
+EPS
+/;
+Scalar s_on /
+$onEpsToZero
+EPS
+/;
+Parameter p0_off /
+$offEpsToZero
+EPS
+/;
+$onEpsToZero
+Parameter p(i) /
+a EPS
+$offEpsToZero
+b EPS
+/;
+$onEpsToZero
+Table t(i, i)
+     a    b
+a   EPS   1
+$offEpsToZero
+b   EPS   2;
+$onEpsToZero
+Variable v(i) /
+a.l EPS
+$offEpsToZero
+b.l EPS
+/;
+"""
+        ctx = self.run_gams(src)
+        # Scalar mid-block $offEpsToZero preserves EPS; mid-block $onEpsToZero converts to 0.0
+        self.assertTrue(is_eps(ctx.params["s_off"].get(())))
+        self.assertFalse(is_eps(ctx.params["s_on"].get(())))
+        self.assertEqual(ctx.params["s_on"].get(()), 0.0)
+        self.assertTrue(is_eps(ctx.params["p0_off"].get(())))
+        # Parameter mid-block $offEpsToZero: 'a' stripped to 0, 'b' preserved as EPS
+        self.assertNotIn(("a",), ctx.params["p"].values)
+        self.assertIn(("b",), ctx.params["p"].values)
+        self.assertTrue(is_eps(ctx.params["p"].values[("b",)]))
+        # Table mid-block $offEpsToZero: ('a','a') stripped, ('b','a') preserved as EPS
+        self.assertNotIn(("a", "a"), ctx.params["t"].values)
+        self.assertIn(("b", "a"), ctx.params["t"].values)
+        self.assertTrue(is_eps(ctx.params["t"].values[("b", "a")]))
+        self.assertEqual(ctx.params["t"].values[("a", "b")], 1.0)
+        self.assertEqual(ctx.params["t"].values[("b", "b")], 2.0)
+        # Variable data mid-block $offEpsToZero: a.l is 0.0 (not EPS), b.l is EPS
+        self.assertFalse(is_eps(ctx.vars["v"].level[("a",)]))
+        self.assertEqual(ctx.vars["v"].level[("a",)], 0.0)
+        self.assertTrue(is_eps(ctx.vars["v"].level[("b",)]))
 
     def test_onuni_relaxes_domain_checks_and_offuni_restores(self) -> None:
         src = """
@@ -577,6 +666,162 @@ execute_load '{gdx_path.name}', d, d2(i2<, j2<)=d;
         with self.assertRaisesRegex(EvaluationError, "Domain violation"):
             self.run_gams("Set sup / a, b /; Set sub(sup); Parameter p(sub<) / a 1, bad 2 /;\n")
 
+    def test_load_and_execute_load_do_not_leak_rejected_records_into_implicit_sets(self) -> None:
+        gdx_path = self.dir / "leak.gdx"
+        write_gdx(
+            str(gdx_path),
+            [
+                GdxSymbol(
+                    "p",
+                    "par",
+                    2,
+                    domain=["*", "*"],
+                    records={("a", "x"): 1.0, ("bad", "y"): 2.0},
+                )
+            ],
+            uels=["a", "bad", "x", "y"],
+        )
+
+        # Compile-time $load with declared p(i, j<)
+        ctx_ct_decl = self.run_gams(
+            f"""
+Set i / a /, j;
+Parameter p(i, j<);
+$gdxin '{gdx_path.name}'
+$load p
+$gdxin
+"""
+        )
+        self.assertEqual(ctx_ct_decl.sets["j"].elements, [("x",)])
+        self.assertEqual(ctx_ct_decl.params["p"].values, {("a", "x"): 1.0})
+
+        # Compile-time $load with inline p(i, j<)
+        ctx_ct_inline = self.run_gams(
+            f"""
+Set i / a /, j;
+Parameter p(i, j);
+$gdxin '{gdx_path.name}'
+$load p(i, j<)
+$gdxin
+"""
+        )
+        self.assertEqual(ctx_ct_inline.sets["j"].elements, [("x",)])
+        self.assertEqual(ctx_ct_inline.params["p"].values, {("a", "x"): 1.0})
+
+        # Runtime execute_load with declared p(i, j<) and inline p2(i, j2<)=p
+        ctx_rt = self.run_gams(
+            f"""
+Set i / a /, j, j2;
+Parameter p(i, j<), p2(i, j2);
+execute_load '{gdx_path.name}', p, p2(i, j2<)=p;
+"""
+        )
+        self.assertEqual(ctx_rt.sets["j"].elements, [("x",)])
+        self.assertEqual(ctx_rt.params["p"].values, {("a", "x"): 1.0})
+        self.assertEqual(ctx_rt.sets["j2"].elements, [("x",)])
+        self.assertEqual(ctx_rt.params["p2"].values, {("a", "x"): 1.0})
+
+        # Strict execute_loadDC rejects 'bad.y' without mutating j
+        rt = GAMSRuntime(base_dir=str(self.dir))
+        rt.run_source("Set i / a /, j; Parameter p(i, j<);")
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+            rt.run_source(
+                f"Set i / a /, j; Parameter p(i, j<); execute_loadDC '{gdx_path.name}', p;"
+            )
+        self.assertEqual(rt.ctx.sets["j"].elements, [])
+
+    def test_compile_time_implicit_set_after_multidim_domain(self) -> None:
+        from opengams.lang.preprocessor import Preprocessor
+
+        src = """
+Set a / a1, a2 /, b / b1, b2 /, ab(a, b) / a1.b1, a2.b2 /, c;
+Parameter p(ab, c<) / a1.b1.c1 1, a2.b2.c2 2 /;
+$eval nc card(c)
+Scalar ct_card / %nc% /;
+"""
+        pre = Preprocessor(base_dir=str(self.dir))
+        pre.run(src)
+        self.assertEqual(list(pre.symbols.content("c") or {}), [("c1",), ("c2",)])
+        ctx = self.run_gams(src)
+        self.assertEqual(ctx.sets["c"].elements, [("c1",), ("c2",)])
+        self.assertEqual(ctx.params["ct_card"].get(()), 2.0)
+
+    def test_inline_load_implicit_set_after_multidim_domain(self) -> None:
+        gdx_path = self.dir / "multidim_imp.gdx"
+        write_gdx(
+            str(gdx_path),
+            [
+                GdxSymbol(
+                    "p",
+                    "par",
+                    3,
+                    domain=["*", "*", "*"],
+                    records={
+                        ("a1", "b1", "c1"): 10.0,
+                        ("a2", "b2", "c2"): 20.0,
+                        ("a1", "bad", "c3"): 30.0,
+                    },
+                )
+            ],
+            uels=["a1", "a2", "b1", "b2", "bad", "c1", "c2", "c3"],
+        )
+
+        # Compile-time $load p(ab, c<)
+        ctx_ct = self.run_gams(
+            f"""
+Set a / a1, a2 /, b / b1, b2 /, ab(a, b) / a1.b1, a2.b2 /, c;
+Parameter p(ab, c);
+$gdxin '{gdx_path.name}'
+$load p(ab, c<)
+$gdxin
+"""
+        )
+        self.assertEqual(ctx_ct.sets["c"].elements, [("c1",), ("c2",)])
+        self.assertEqual(
+            ctx_ct.params["p"].values,
+            {("a1", "b1", "c1"): 10.0, ("a2", "b2", "c2"): 20.0},
+        )
+
+        # Runtime execute_load 'f.gdx', p(ab, c<)
+        ctx_rt = self.run_gams(
+            f"""
+Set a / a1, a2 /, b / b1, b2 /, ab(a, b) / a1.b1, a2.b2 /, c;
+Parameter p(ab, c);
+execute_load '{gdx_path.name}', p(ab, c<);
+"""
+        )
+        self.assertEqual(ctx_rt.sets["c"].elements, [("c1",), ("c2",)])
+        self.assertEqual(
+            ctx_rt.params["p"].values,
+            {("a1", "b1", "c1"): 10.0, ("a2", "b2", "c2"): 20.0},
+        )
+
+    def test_failed_deferred_data_rolls_back_implicit_set(self) -> None:
+        cases = [
+            (
+                "Set i / a /, j;\nParameter p(i, j<);\nParameter p / a.x 1, bad.y 2 /;\n",
+                "param",
+            ),
+            (
+                "Set i / a /, j;\nSet s(i, j<);\nSet s / a.x, bad.y /;\n",
+                "set",
+            ),
+            (
+                "Set i / a /, j;\nParameter p(i, j<);\nTable p\n      x  y\na     1\nbad      2;\n",
+                "table",
+            ),
+            (
+                "Set i / a /, j;\nVariable v(i, j<);\nVariable v / a.x.l 1, bad.y.l 2 /;\n",
+                "var",
+            ),
+        ]
+        for src, label in cases:
+            with self.subTest(kind=label):
+                rt = GAMSRuntime(base_dir=str(self.dir))
+                with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+                    rt.run_source(src)
+                self.assertEqual(rt.ctx.sets["j"].elements, [])
+
 
 # ---------------------------------------------------------------------------
 # Issue #49: Matching operator (:) in set / parameter / table data
@@ -717,6 +962,33 @@ option q < p;
 """
         ctx = self.run_gams(src)
         self.assertEqual(ctx.params["q"].values, {("2",): 5.0, ("4",): 4.0})
+
+    def test_option_1d_root_set_matching_and_wildcard_fallback(self) -> None:
+        src = """
+Set i / 1*3 /, j / a, b /, s(i, j) / 1.a, 2.b /;
+option i < s;
+option j <= s;
+
+Set i2 / 1*3 /, j2 / a, b /, s2(i2, j2) / 1.a, 2.b /;
+Alias(i2, ip);
+option ip < s2;
+
+Set t, u;
+option t < s2;
+option u <= s2;
+
+Set r / 1*3 /, sub(r) / 1, 2 /, k / a, b /, sr(sub, k) / 1.a, 2.b /;
+option r < sr;
+"""
+        ctx = self.run_gams(src)
+        self.assertEqual(ctx.sets["i"].elements, [("1",), ("2",)])
+        self.assertEqual(ctx.sets["j"].elements, [("a",), ("b",)])
+        self.assertEqual(ctx.sets["i2"].elements, [("1",), ("2",)])
+        # Unrelated 1D root sets still use wildcard fallback (< rightmost, <= leftmost)
+        self.assertEqual(ctx.sets["t"].elements, [("a",), ("b",)])
+        self.assertEqual(ctx.sets["u"].elements, [("1",), ("2",)])
+        # Root set matches a subset domain in the source
+        self.assertEqual(ctx.sets["r"].elements, [("1",), ("2",)])
 
     def test_option_index_matching(self) -> None:
         src = """

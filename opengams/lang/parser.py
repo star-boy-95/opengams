@@ -149,7 +149,7 @@ class GAMSParser:
 
     def _ends_statement(self) -> bool:
         tok = self.peek()
-        return tok.kind == "EOF" or (tok.kind == "PUNCT" and tok.value in (";", ")"))
+        return tok.kind in ("EOF", "PUTBLOCK", "CODE") or (tok.kind == "PUNCT" and tok.value in (";", ")"))
 
     def _on_end(self, line: int) -> bool:
         """Whether $onEnd alternative block syntax is active at ``line``."""
@@ -610,10 +610,12 @@ class GAMSParser:
             has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 data_line = self.peek_non_nl().line
-                raw = self._extract_slash_block().strip()
+                raw_block = self._extract_slash_block()
+                raw = raw_block.strip()
                 has_data = True
                 if raw:
-                    is_eps = raw.lower() == "eps" and not self.pre.modes.at("epstozero", data_line)
+                    val_line = data_line + raw_block.count("\n", 0, len(raw_block) - len(raw_block.lstrip()))
+                    is_eps = raw.lower() == "eps" and not self.pre.modes.at("epstozero", val_line)
                     val = 0.0 if (raw.lower() == "eps" and not is_eps) else _parse_gams_number(raw, name_tok.line, self.acronyms)
             items.append(
                 ast.ScalarDeclItem(
@@ -1173,15 +1175,7 @@ class GAMSParser:
         self.skip_newlines()
         if self._on_end(kw.line):
             if not self._at("(") or self._paren_followed_by_do():
-                if self._at("(") and self.peek(1).kind == "PUNCT" and self.peek(1).value == "(":
-                    self.advance()
-                    domain = self._parse_domain_spec()
-                    self.expect("PUNCT", ")")
-                    extra: list[ast.Expr] = [domain.cond] if domain.cond is not None else []
-                    self._parse_conditions(extra)
-                    domain.cond = _all_of(extra)
-                else:
-                    domain = self._parse_domain_spec()
+                domain = self._parse_domain_spec()
                 self.expect("IDENT", "do")
                 body = self._parse_end_body(kw, ("endloop",))
                 self.expect("IDENT", "endloop")
@@ -1501,16 +1495,18 @@ class GAMSParser:
         """``a``, ``a(i<,j<)``, ``a=b``, ``a=b.l``, ``a<b.dim1``, ``a<=b`` or ``a=*``."""
         target = self.expect("IDENT").value
         implicit: tuple[Optional[str], ...] = ()
+        inline_domain: tuple[str, ...] = ()
         if self._at("("):
             dom, imp = self._parse_optional_domain()
             imp_set = set(imp)
             implicit = tuple(d if idx in imp_set else None for idx, d in enumerate(dom))
+            inline_domain = tuple(dom)
         op = next((op for op in ("=", "<=", "<") if self.match("OP", op)), "")
         if not op:
-            return LoadItem(target, target, "=", "", implicit)
+            return LoadItem(target, target, "=", "", implicit, inline_domain)
         source = "*" if self.match("OP", "*") else self.expect("IDENT").value
         suffix = self.expect("IDENT").value.lower() if self.match("OP", ".", skip_nl=False) else ""
-        return LoadItem(target, source, op, suffix, implicit)
+        return LoadItem(target, source, op, suffix, implicit, inline_domain)
 
     def parse_execute_stmt(self) -> ast.ExecuteStmt:
         kw = self.advance()
@@ -1807,10 +1803,17 @@ class GAMSParser:
         if grouped:
             self.advance()
         while True:
-            item = self._parse_index_arg()
-            if item.is_literal or item.lag_expr is not None:
-                raise ParseError("Expected a set or index in the domain of a loop or aggregation", item.line)
-            items.append(item)
+            self.skip_newlines()
+            if grouped and self._at("("):
+                nested = self._parse_domain_spec()
+                items.extend(nested.items)
+                if nested.cond is not None:
+                    conds.append(nested.cond)
+            else:
+                item = self._parse_index_arg()
+                if item.is_literal or item.lag_expr is not None:
+                    raise ParseError("Expected a set or index in the domain of a loop or aggregation", item.line)
+                items.append(item)
             self._parse_conditions(conds)
             if not (grouped and self.match("PUNCT", ",")):
                 break
@@ -2344,8 +2347,9 @@ def _parse_param_data(
     if dim == 0:
         s = raw.strip()
         if s:
+            val_line = raw.count("\n", 0, len(raw) - len(raw.lstrip()))
             val = _parse_gams_number(s, line, acronyms)
-            is_eps_val = s.lower() == "eps" and 0 not in switches.epstozero
+            is_eps_val = s.lower() == "eps" and val_line not in switches.epstozero
             data[()] = 0.0 if (s.lower() == "eps" and not is_eps_val) else val
             if is_eps_val:  # $onEps leaves scalars alone
                 eps_keys.add(())

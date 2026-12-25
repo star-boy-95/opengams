@@ -26,6 +26,7 @@ class LoadItem(NamedTuple):
     op: str = "="
     suffix: str = ""
     implicit: tuple[Optional[str], ...] = ()
+    domain: tuple[str, ...] = ()
 
 
 class DataFile(Protocol):
