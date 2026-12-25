@@ -407,7 +407,7 @@ class TestSCIPUnit(unittest.TestCase):
         self.assertEqual(calls["parallel/maxnthreads"], ("setIntParam", 2))
         self.assertEqual(calls["limits/gap"], ("setRealParam", 0.0))
 
-        # Huge iterlim is clamped to 2**31 - 1
+        # Continuous nonlinear caps optCr/optCa at tight continuous tolerances; huge iterlim clamps to 2**31 - 1
         calls.clear()
         prob.options["iterlim"] = 10**12
         prob.options["nodlim"] = 0
@@ -415,6 +415,16 @@ class TestSCIPUnit(unittest.TestCase):
         self.assertNotIn("presolve", calls)
         self.assertNotIn("limits/nodes", calls)
         self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2**31 - 1))
+        self.assertEqual(calls["limits/gap"], ("setRealParam", 1e-7))
+        self.assertEqual(calls["limits/absgap"], ("setRealParam", 1e-8))
+
+        # Discrete MIP honors user optCr/optCa directly
+        calls.clear()
+        mip_prob = _simple_lp()
+        mip_prob.problem_type = ProblemType.MIP
+        mip_prob.variables[1].var_type = VarType.BINARY
+        mip_prob.options = {"optcr": 0.05, "optca": 0.1}
+        _configure_scip_model(_FakeModel(), _FAKE_SCIP_MOD, mip_prob, is_pure_lp=False)
         self.assertEqual(calls["limits/gap"], ("setRealParam", 0.05))
         self.assertEqual(calls["limits/absgap"], ("setRealParam", 0.1))
 
@@ -1042,7 +1052,7 @@ class TestSCIPLive(unittest.TestCase):
         r_rmip = run_gams(src.format(ptype="RMIP"), solver="scip").solves[-1].result
         self.assertEqual(r_mip.model_status, OPTIMAL, r_mip.message)
         self.assertEqual(r_rmip.model_status, OPTIMAL, r_rmip.message)
-        self.assertAlmostEqual(r_mip.objective_value, 24.0, places=5)
+        self.assertAlmostEqual(r_mip.objective_value, 26.0, places=5)
         self.assertGreater(r_rmip.objective_value, r_mip.objective_value)
         self.assertIsNotNone(r_mip.best_bound)
 

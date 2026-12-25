@@ -313,12 +313,25 @@ def _configure_scip_model(model: Any, pyscipopt_mod: Any, problem: OptimizationP
         _set_param_safe(model, "setRealParam", "limits/gap", 0.0)
         _set_param_safe(model, "setRealParam", "limits/absgap", 0.0)
     else:
+        is_discrete = problem.problem_type in DISCRETE_TYPES and problem.has_discrete_vars
         _set_param_safe(model, "setRealParam", "numerics/feastol", 1e-8)
         _set_param_safe(model, "setRealParam", "numerics/dualfeastol", 1e-8)
-        if "optcr" in opts and opts["optcr"] is not None:
-            _set_param_safe(model, "setRealParam", "limits/gap", max(0.0, float(opts["optcr"])))  # type: ignore[arg-type]
-        if "optca" in opts and opts["optca"] is not None:
-            _set_param_safe(model, "setRealParam", "limits/absgap", max(0.0, float(opts["optca"])))  # type: ignore[arg-type]
+        if is_discrete:
+            if "optcr" in opts and opts["optcr"] is not None:
+                _set_param_safe(model, "setRealParam", "limits/gap", max(0.0, float(opts["optcr"])))  # type: ignore[arg-type]
+            if "optca" in opts and opts["optca"] is not None:
+                _set_param_safe(model, "setRealParam", "limits/absgap", max(0.0, float(opts["optca"])))  # type: ignore[arg-type]
+        else:
+            # Continuous QCP/NLP/RMIQCP/RMINLP: never stop at the MIP default optCr (e.g. 0.1),
+            # while honoring tighter user tolerances when requested.
+            gap_lim = 1e-7
+            if "optcr" in opts and opts["optcr"] is not None:
+                gap_lim = min(gap_lim, max(0.0, float(opts["optcr"])))  # type: ignore[arg-type]
+            absgap_lim = 1e-8
+            if "optca" in opts and opts["optca"] is not None:
+                absgap_lim = min(absgap_lim, max(0.0, float(opts["optca"])))  # type: ignore[arg-type]
+            _set_param_safe(model, "setRealParam", "limits/gap", gap_lim)
+            _set_param_safe(model, "setRealParam", "limits/absgap", absgap_lim)
 
     if "reslim" in opts and opts["reslim"] is not None:
         _set_param_safe(model, "setRealParam", "limits/time", max(0.0, float(opts["reslim"])))  # type: ignore[arg-type]
@@ -490,6 +503,13 @@ def _interpret_scip_result(
     elif status == "gaplimit":
         if is_discrete and primal:
             mstat = ModelStatus.INTEGER_SOLUTION
+        elif not is_linear_type and primal:
+            gap_bad = _gap_exceeds_tolerances(obj_val, best_bound, mip_gap, opts, cap=1e-6)
+            if gap_bad:
+                solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            else:
+                mstat = ModelStatus.LOCALLY_OPTIMAL
         elif primal:
             solve_status = SolveStatus.TERMINATED_BY_SOLVER
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
@@ -560,25 +580,9 @@ def _interpret_scip_result(
                     break
             if duals_ok:
                 duals = extracted_duals
-        redcost_fn = getattr(model, "getVarRedcost", None) or getattr(model, "getRedcost", None)
-        if redcost_fn is not None:
-            extracted_rc: list[float] = []
-            rc_ok = True
-            for v in scip_vars:
-                try:
-                    raw_rc = float(redcost_fn(v))
-                    if not math.isfinite(raw_rc) or abs(raw_rc) >= _SCIP_INF:
-                        rc_ok = False
-                        break
-                    extracted_rc.append(_clean_zero(sign * raw_rc, 1e-10))
-                except Exception:
-                    rc_ok = False
-                    break
-            if rc_ok:
-                reduced_costs = extracted_rc
-        if not reduced_costs and duals:
-            # Derive exact LP reduced costs from verified duals via KKT stationarity (c - A^T y)
-            # when PySCIPOpt does not expose getVarRedcost after solve.
+        if duals:
+            # Derive exact LP reduced costs from verified duals via KKT stationarity (c - A^T y),
+            # which is guaranteed sign-consistent with GAMS equation marginals for both MIN and MAX.
             derived_rc = [0.0] * problem.num_vars
             derived_rc[problem.objective_col] = 1.0
             for eq in problem.equations:
@@ -591,6 +595,23 @@ def _interpret_scip_result(
                     derived_rc[col] -= y_i * float(coef)
             if all(math.isfinite(val) for val in derived_rc):
                 reduced_costs = [_clean_zero(val, 1e-10) for val in derived_rc]
+        if not reduced_costs:
+            redcost_fn = getattr(model, "getVarRedcost", None) or getattr(model, "getRedcost", None)
+            if redcost_fn is not None:
+                extracted_rc: list[float] = []
+                rc_ok = True
+                for v in scip_vars:
+                    try:
+                        raw_rc = float(redcost_fn(v))
+                        if not math.isfinite(raw_rc) or abs(raw_rc) >= _SCIP_INF:
+                            rc_ok = False
+                            break
+                        extracted_rc.append(_clean_zero(raw_rc, 1e-10))
+                    except Exception:
+                        rc_ok = False
+                        break
+                if rc_ok:
+                    reduced_costs = extracted_rc
 
     return SolveResult(
         solver_name=solver_name,
