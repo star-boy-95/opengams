@@ -15,7 +15,23 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Context, Decimal, DivisionByZero
 from typing import Callable, Container, Mapping, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLFunction, NLNode, NLSmoothMin, NLUnaryOp, NLVar, SMOOTH_MIN_FUNCS
+from opengams.lang.ad import (
+    SMOOTH_MIN_FUNCS,
+    SMOOTH_UNARY_DEFAULTS,
+    SMOOTH_UNARY_FUNCS,
+    NLAbsent,
+    NLBinOp,
+    NLConst,
+    NLFunction,
+    NLNode,
+    NLSmoothMin,
+    NLSmoothUnary,
+    NLUnaryOp,
+    NLVar,
+    digamma,
+    smooth_min,
+    smooth_unary_value,
+)
 
 Interval = tuple[float, float]
 _Range = tuple[Decimal, Decimal]
@@ -211,6 +227,59 @@ def _amplified(op: str, ranges: Sequence[_Range], errors: Sequence[float]) -> fl
             return 1.5 * error / low if low > 0.0 else math.inf
         if op == "entropy":
             return _times(1.0 + max(abs(math.log(low)), abs(math.log(high))), error) if low > 0.0 else math.inf
+        if op in SMOOTH_UNARY_FUNCS:
+            s_lo, s_hi = ends[1] if len(ends) > 1 else (SMOOTH_UNARY_DEFAULTS[op], SMOOTH_UNARY_DEFAULTS[op])
+            s_err = errors[1] if len(errors) > 1 else 0.0
+            if s_lo > 0.0 and math.isfinite(s_lo) and math.isfinite(s_hi):
+                ln10 = math.log(10.0)
+                gap = max(0.0, s_hi - low)
+                x_eff = max(low, s_lo)
+                if op == "sllog10":
+                    ds = _times(gap / (s_lo * s_lo * ln10), s_err) if s_err else 0.0
+                    return 1.000001 * (_times(1.0 / (x_eff * ln10), error) + ds)
+                if op == "sqlog10":
+                    df_dx = 1.0 / (low * ln10) if low >= s_hi else (1.0 + gap / s_lo) / (s_lo * ln10)
+                    ds = _times((gap / s_lo) ** 2 / (s_lo * ln10), s_err) if s_err else 0.0
+                    return 1.000001 * (_times(df_dx, error) + ds)
+                if op == "slrec":
+                    ds = _times(2.0 * gap / (s_lo * s_lo * s_lo), s_err) if s_err else 0.0
+                    return 1.000001 * (_times((1.0 / x_eff) / x_eff, error) + ds)
+                df_dx = (1.0 / low) / low if low >= s_hi else (1.0 + 2.0 * gap / s_lo) / (s_lo * s_lo)
+                ds = _times(3.0 * (gap / s_lo) ** 2 / (s_lo * s_lo), s_err) if s_err else 0.0
+                return 1.000001 * (_times(df_dx, error) + ds)
+            return math.inf
+        if op == "arctan2":
+            y_lo, y_hi = ends[0]
+            x_lo, x_hi = ends[1]
+            if not (y_lo <= 0.0 <= y_hi and x_lo <= 0.0):
+                min_y = 0.0 if y_lo <= 0.0 <= y_hi else min(abs(y_lo), abs(y_hi))
+                min_x = 0.0 if x_lo <= 0.0 <= x_hi else min(abs(x_lo), abs(x_hi))
+                r_min = math.hypot(min_y, min_x)
+                if r_min > 0.0:
+                    return 1.000001 * (errors[0] + errors[1]) / r_min
+            return math.inf
+        if op == "loggamma":
+            if 0.0 < low and high < 1e300:
+                return _times(1.000001 * max(abs(digamma(low)), abs(digamma(high))), error)
+            return math.inf
+        if op == "gamma":
+            if 0.0 < low and high <= 170.0:
+                return _times(
+                    1.000001 * max(math.gamma(low), math.gamma(high)) * max(abs(digamma(low)), abs(digamma(high))),
+                    error,
+                )
+            return math.inf
+        if op == "binomial":
+            n_lo, n_hi = ends[0]
+            k_lo, k_hi = ends[1]
+            d_lo, d_hi = n_lo - k_hi, n_hi - k_lo
+            if n_lo > -1.0 and k_lo > -1.0 and d_lo > -1.0 and n_hi <= 170.0:
+                b_max = math.exp(max(math.lgamma(n_lo + 1.0), math.lgamma(n_hi + 1.0)) + 0.25)
+                pn = max(abs(digamma(n_lo + 1.0)), abs(digamma(n_hi + 1.0)))
+                pk = max(abs(digamma(k_lo + 1.0)), abs(digamma(k_hi + 1.0)))
+                pd = max(abs(digamma(d_lo + 1.0)), abs(digamma(d_hi + 1.0)))
+                return 1.000001 * b_max * (_times(pn + pd, errors[0]) + _times(pd + pk, errors[1]))
+            return math.inf
         if op in ("**", "signpower"):
             first, last = ends[1]
             if not errors[1] and first == last and (op == "signpower" or first == round(first)) and not 0.0 < first < 1.0:
@@ -221,7 +290,7 @@ def _amplified(op: str, ranges: Sequence[_Range], errors: Sequence[float]) -> fl
                 logs = math.log(low), math.log(high)
                 top = math.exp(max(_times(power, log) for power in ends[1] for log in logs))
                 return _times(top, _times(max(map(abs, logs)), errors[1]) + _times(sizes[1], error) / low)
-    except (ArithmeticError, ValueError):
+    except (ArithmeticError, ValueError, OpenGAMSError):
         pass
     return math.inf
 
@@ -309,13 +378,29 @@ class _Rules:
                         self.terms[node.col] = (Decimal(low), Decimal(high)), _EXACTLY
                     parts[id(node)] = _Part(0.0, (_ZERO, _ZERO), {node.col: (1.0, (_ONE, _ONE))})
                     continue
-                name = (op, getattr(node, "mu", None), node.value if isinstance(node, NLConst) else None,
+                name = (op, getattr(node, "mu", None), getattr(node, "s", None),
+                        node.value if isinstance(node, NLConst) else None,
                         *(keys[id(child)] for child in nodes))
                 keys[id(node)] = names.setdefault(name, ("", len(names)))
                 if not any(child.factors for child in children):
                     exact = self.constant(node, {id(c): p.exact for c, p in zip(nodes, children)}, {})
-                    value = node.value if isinstance(node, (NLConst, NLFunction)) else node._forward(
-                        [], {id(c): p.value for c, p in zip(nodes, children)})
+                    if isinstance(node, NLConst):
+                        value = node.value
+                    elif isinstance(node, NLFunction):
+                        if op in SMOOTH_UNARY_FUNCS:
+                            s = children[1].value if len(children) > 1 else SMOOTH_UNARY_DEFAULTS[op]
+                            value = smooth_unary_value(op, children[0].value, s)
+                            if not math.isfinite(value):
+                                raise _Undecided(f"non-finite {op}")
+                        elif op in SMOOTH_MIN_FUNCS:
+                            mu = children[2].value if len(children) > 2 else 0.0
+                            value = smooth_min(op, children[0].value, children[1].value, mu)[0]
+                            if not math.isfinite(value):
+                                raise _Undecided(f"non-finite {op}")
+                        else:
+                            value = node.value
+                    else:
+                        value = node._forward([], {id(c): p.value for c, p in zip(nodes, children)})
                     part = _Part(value, exact)
                 elif op in ("+", "-"):
                     if op == "-" or len(children) == 1:  # also a copy, as a sum may grow its first operand in place
@@ -364,7 +449,7 @@ class _Rules:
             operands.append(operand)
         if op == "*":
             keys.sort(key=repr)
-        term = names.setdefault(("term", op, getattr(node, "mu", None), *keys), ("", len(names)))
+        term = names.setdefault(("term", op, getattr(node, "mu", None), getattr(node, "s", None), *keys), ("", len(names)))
         if ranges and term not in self.terms:
             (a, *rest), found = zip(*operands)
             try:
@@ -382,7 +467,9 @@ class _Rules:
             if op in _LARGEST_LOG:
                 self.logs[term] = children[0]
                 span = max(span[0], -_LARGEST_LOG[op]), min(span[1], _LARGEST_LOG[op])
-            errors = _all_errors(op, (a, *rest), found, op == "*" and keys[0] == keys[1])
+            err_ranges = (a, *rest, (Decimal(node.s),) * 2) if isinstance(node, NLSmoothUnary) else (a, *rest)
+            err_found = (*found, _EXACTLY) if isinstance(node, NLSmoothUnary) else found
+            errors = _all_errors(op, err_ranges, err_found, op == "*" and keys[0] == keys[1])
             if op == "*" and (known := self.times_own_log(keys)) is not None:
                 span, errors = (max(span[0], known[0]), span[1]), known[1]
             self.terms[term] = span, errors
@@ -481,6 +568,8 @@ class _Rules:
             return (Decimal(fixed[node.col]),) * 2
         if isinstance(node, NLConst):
             return (Decimal(node.value),) * 2
+        if isinstance(node, NLSmoothUnary):
+            return self.smooth_unary(node.op, values[id(node.arg)], (Decimal(node.s),) * 2)
         if isinstance(node, NLUnaryOp):
             return self.function(node.op, [values[id(node.arg)]])
         if isinstance(node, NLSmoothMin):
@@ -589,7 +678,7 @@ class _Rules:
             return max(a[0], b[0]), max(a[1], b[1])
         if op == "**":
             return self.power(a, b)
-        if op == "signpower":
+        if op in ("signpower", "arctan2", "binomial"):
             return self.function(op, [a, b])
         raise _Undecided(op)
 
@@ -804,6 +893,42 @@ class _Rules:
 
         return point(a[0], b[0], smoothing[1])[0], point(a[1], b[1], smoothing[0])[1]
 
+    def smooth_unary(self, op: str, a: _Range, smoothing: _Range) -> _Range:
+        """sllog10/sqlog10 increase in x and s; slrec/sqrec decrease in x and s."""
+        if smoothing[0] <= 0 or not (smoothing[0].is_finite() and smoothing[1].is_finite()):
+            raise _Undecided("a smoothing parameter that may not be positive and finite")
+        ln10 = self.log((Decimal(10),) * 2) if op in ("sllog10", "sqlog10") else (_ONE, _ONE)
+
+        def point(x: Decimal, s: Decimal) -> _Range:
+            if not x.is_finite():
+                if op in ("slrec", "sqrec") and x > 0:
+                    return _ZERO, _ZERO
+                raise _Undecided("unbounded argument in smooth function")
+            if x >= s:
+                if op in ("sllog10", "sqlog10"):
+                    return self.div(self.log((x, x)), ln10)
+                return self.div((_ONE, _ONE), (x, x))
+            t = self.div(self.sub((x, x), (s, s)), (s, s))
+            if op == "sllog10":
+                return self.div(self.add(self.log((s, s)), t), ln10)
+            if op == "sqlog10":
+                poly = self.sub(t, self.mul((_HALF, _HALF), self.sqr(t)))
+                return self.div(self.add(self.log((s, s)), poly), ln10)
+            if op == "slrec":
+                return self.div(self.sub((_ONE, _ONE), t), (s, s))
+            if op == "sqrec":
+                poly = self.add(self.sub((_ONE, _ONE), t), self.sqr(t))
+                return self.div(poly, (s, s))
+            raise _Undecided(op)
+
+        if op in ("sllog10", "sqlog10"):
+            if a[0] == a[1] and smoothing[0] == smoothing[1]:
+                return point(a[0], smoothing[0])
+            return point(a[0], smoothing[0])[0], point(a[1], smoothing[1])[1]
+        if a[0] == a[1] and smoothing[0] == smoothing[1]:
+            return point(a[0], smoothing[0])
+        return point(a[1], smoothing[1])[0], point(a[0], smoothing[0])[1]
+
     def step(self, f: Callable[[Decimal], Decimal], a: _Range) -> _Range:
         return f(a[0]), f(a[1])
 
@@ -844,6 +969,9 @@ class _Rules:
             return self.increasing(lambda v: 0.5 * math.erfc(-v / math.sqrt(2.0)), a)
         if name in SMOOTH_MIN_FUNCS:
             return self.smooth_min(name, a, b, args[2] if len(args) > 2 else (_ZERO, _ZERO))
+        if name in SMOOTH_UNARY_FUNCS:
+            default_s = Decimal(str(SMOOTH_UNARY_DEFAULTS[name]))
+            return self.smooth_unary(name, a, args[1] if len(args) > 1 else (default_s, default_s))
         if name == "round":
             return self.round(*args)
         if name in ("floor", "ceil", "trunc"):

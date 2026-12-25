@@ -16,7 +16,14 @@ from typing import Callable, Optional
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, NA, UNDF, is_eps, is_na
-from opengams.lang.ad import SMOOTH_MIN_FUNCS, sigmoid, smooth_min
+from opengams.lang.ad import (
+    SMOOTH_MIN_FUNCS,
+    SMOOTH_UNARY_DEFAULTS,
+    SMOOTH_UNARY_FUNCS,
+    sigmoid,
+    smooth_min,
+    smooth_unary_value,
+)
 
 INF = math.inf
 # Acronyms are stored as in GDX files, as numbers no computation reaches: ACRONYM * n for the n-th one
@@ -226,6 +233,17 @@ def _sqexp(x: float, s: float = 150.0) -> float:
     return math.exp(x) if x <= s else math.exp(s) * (1.0 + (x - s) + 0.5 * (x - s) ** 2)
 
 
+def _smooth_unary(name: str) -> Callable[..., float]:
+    default_s = SMOOTH_UNARY_DEFAULTS[name]
+    return lambda x, s=default_s: smooth_unary_value(name, x, s)
+
+
+def _arctan2(y: float, x: float) -> float:
+    if y == 0.0 and x == 0.0:
+        raise EvaluationError("Domain error in arctan2(0, 0)")
+    return math.atan2(y + 0.0, x + 0.0)  # EPS is -0.0, which has another angle
+
+
 def _poly(x: float, *coefficients: float) -> float:
     value = 0.0
     for a in reversed(coefficients):
@@ -267,9 +285,10 @@ FUNCTIONS: dict[str, tuple[Callable[..., float], int, int]] = {
     "edist": (lambda *xs: math.sqrt(math.fsum(x * x for x in xs)), 1, 99),
     "entropy": (lambda x: -x * math.log(x) if x else 0.0, 1, 1), "centropy": (_centropy, 2, 3),
     "signpower": (_signpower, 2, 2), "vcpower": (_vcpower, 2, 2), "rpower": (_vcpower, 2, 2),
-    "poly": (_poly, 4, 22), "arctan2": (lambda y, x: math.atan2(y + 0.0, x + 0.0), 2, 2),  # EPS is -0.0, which has another angle
+    "poly": (_poly, 4, 22), "arctan2": (_arctan2, 2, 2),
     "gamma": (math.gamma, 1, 1), "loggamma": (_loggamma, 1, 1), "binomial": (_binomial, 2, 2),
     "cvpower": (lambda x, y: power(x, y) if x else 0.0, 2, 2), "slexp": (_slexp, 1, 2), "sqexp": (_sqexp, 1, 2),
+    **{name: (_smooth_unary(name), 1, 2) for name in SMOOTH_UNARY_FUNCS},
     **{name: (_smooth(name), 2, 3) for name in SMOOTH_MIN_FUNCS},
     # of the function library stodclib, see $funcLibIn; NormalDist refuses a deviation below 0
     "stodclib.pdfnormal": (lambda x, mean, dev: NormalDist(mean, dev).pdf(x), 3, 3),

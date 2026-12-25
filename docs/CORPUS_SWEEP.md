@@ -108,7 +108,7 @@ Most of what is left is not about the language: data that the repository does no
 | Row labels such as `1 .2` or `coal .CH4` | 2 repositories | Read as tuples where the dimension asks for it |
 | `maximize`, `minimum`, `us`; `display` without commas; `File log / '' /`; `$ifE set x`; a parameter called `pi`; `RMINLP` | 1 or 2 repositories each | Supported |
 
-Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and later implemented in [#48](https://github.com/star-boy-95/opengams/issues/48) and [#49](https://github.com/star-boy-95/opengams/issues/49): implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError`. Still raising an error from that list: `sllog10`, `slrec`, `sqlog10`, `sqrec`.
+Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and subsequently implemented: implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError` ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)), and `sllog10`, `slrec`, `sqlog10`, `sqrec` ([#44](https://github.com/star-boy-95/opengams/issues/44)).
 
 ## Corpus
 

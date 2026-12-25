@@ -164,6 +164,9 @@ class NLNode:
                 rendered[nid] = repr(node.value)
             elif isinstance(node, NLVar):
                 rendered[nid] = var_names[node.col]
+            elif isinstance(node, NLSmoothUnary):
+                inner = rendered[id(node.arg)]
+                rendered[nid] = f"{node.op}({inner}, {node.s!r})"
             elif isinstance(node, NLUnaryOp):
                 inner = rendered[id(node.arg)]
                 if node.op in ("+", "-"):
@@ -175,7 +178,7 @@ class NLNode:
                 rstr = rendered[id(node.right)]
                 if isinstance(node, NLSmoothMin):
                     rendered[nid] = f"{node.op}({lstr}, {rstr}, {node.mu!r})"
-                elif node.op in ("min", "max", "signpower"):
+                elif node.op in ("min", "max", "signpower", "arctan2", "binomial"):
                     rendered[nid] = f"{node.op}({lstr}, {rstr})"
                 elif node.op == "+":
                     # Flatten associative '+' chains so exported large sums do not deeply nest parentheses
@@ -253,6 +256,139 @@ def sigmoid(v: float) -> float:
 
 
 SMOOTH_MIN_FUNCS = ("ncpvupow", "ncpvusin")
+SMOOTH_UNARY_FUNCS = ("sllog10", "sqlog10", "slrec", "sqrec")
+SMOOTH_UNARY_DEFAULTS: dict[str, float] = {
+    "sllog10": 1e-150,
+    "sqlog10": 1e-150,
+    "slrec": 1e-10,
+    "sqrec": 1e-10,
+}
+
+_LN10 = math.log(10.0)
+_DIGAMMA_ASYMP = (
+    -1.0 / 12.0,
+    1.0 / 120.0,
+    -1.0 / 252.0,
+    1.0 / 240.0,
+    -1.0 / 132.0,
+    691.0 / 32760.0,
+    -1.0 / 12.0,
+    3617.0 / 8160.0,
+)
+_TRIGAMMA_ASYMP = (
+    1.0 / 6.0,
+    -1.0 / 30.0,
+    1.0 / 42.0,
+    -1.0 / 30.0,
+    5.0 / 66.0,
+    -691.0 / 2730.0,
+    7.0 / 6.0,
+    -3617.0 / 510.0,
+)
+
+
+def digamma(x: float) -> float:
+    """Digamma function psi(x) = d/dx log(gamma(x)) via recurrence + Bernoulli asymptotic series."""
+    if not math.isfinite(x):
+        raise EvaluationError(f"Non-finite argument in digamma({x})")
+    if x <= 0.0:
+        r = x - math.floor(x + 0.5)
+        if r == 0.0:
+            raise EvaluationError(f"Pole at non-positive integer {x} in digamma()")
+        cot_term = 0.0 if abs(r) == 0.5 else math.pi * (math.cos(math.pi * r) / math.sin(math.pi * r))
+        res = digamma(1.0 - x) - cot_term
+        if not math.isfinite(res):
+            raise EvaluationError(f"Overflow in digamma({x})")
+        return res
+    result = 0.0
+    while x < 12.0:
+        result -= 1.0 / x
+        x += 1.0
+    inv = 1.0 / x
+    inv2 = inv * inv
+    poly = 0.0
+    for c in reversed(_DIGAMMA_ASYMP):
+        poly = poly * inv2 + c
+    res = result + math.log(x) - 0.5 * inv + inv2 * poly
+    if not math.isfinite(res):
+        raise EvaluationError(f"Overflow in digamma({x})")
+    return res
+
+
+def trigamma(x: float) -> float:
+    """Trigamma function psi_1(x) = d^2/dx^2 log(gamma(x)) via recurrence + Bernoulli asymptotic series."""
+    if not math.isfinite(x):
+        raise EvaluationError(f"Non-finite argument in trigamma({x})")
+    if x <= 0.0:
+        r = x - math.floor(x + 0.5)
+        if r == 0.0:
+            raise EvaluationError(f"Pole at non-positive integer {x} in trigamma()")
+        pi_over_sin = math.pi if abs(r) == 0.5 else math.pi / math.sin(math.pi * r)
+        res = pi_over_sin * pi_over_sin - trigamma(1.0 - x)
+        if not math.isfinite(res):
+            raise EvaluationError(f"Overflow in trigamma({x})")
+        return res
+    result = 0.0
+    while x < 12.0:
+        inv = 1.0 / x
+        result += inv * inv
+        x += 1.0
+    inv = 1.0 / x
+    inv2 = inv * inv
+    poly = 0.0
+    for c in reversed(_TRIGAMMA_ASYMP):
+        poly = poly * inv2 + c
+    res = result + inv * (1.0 + 0.5 * inv + inv2 * poly)
+    if not math.isfinite(res):
+        raise EvaluationError(f"Overflow in trigamma({x})")
+    return res
+
+
+def smooth_unary_value(name: str, x: float, s: float) -> float:
+    """Official GAMS smooth functions: sllog10/sqlog10 (default S=1e-150) and slrec/sqrec (default S=1e-10)."""
+    if not (s > 0.0 and math.isfinite(s)):
+        raise EvaluationError(f"{name}() requires a finite smoothing parameter s > 0, got {s}")
+    if x >= s:
+        return math.log10(x) if name in ("sllog10", "sqlog10") else 1.0 / x
+    t = (x - s) / s
+    if name == "sllog10":
+        return math.log10(s) + t / _LN10
+    if name == "sqlog10":
+        return math.log10(s) + (t - 0.5 * t * t) / _LN10
+    if name == "slrec":
+        return (1.0 - t) / s
+    if name == "sqrec":
+        return (1.0 - t + t * t) / s
+    raise EvaluationError(f"Unsupported smooth unary function: {name}")
+
+
+def smooth_unary_deriv1(name: str, x: float, s: float) -> float:
+    """Exact first derivative d/dx of sllog10, sqlog10, slrec, sqrec."""
+    if not (s > 0.0 and math.isfinite(s)):
+        raise EvaluationError(f"{name}() requires a finite smoothing parameter s > 0, got {s}")
+    if x >= s:
+        return 1.0 / (x * _LN10) if name in ("sllog10", "sqlog10") else -(1.0 / x) / x
+    t = (x - s) / s
+    if name == "sllog10":
+        return 1.0 / (s * _LN10)
+    if name == "sqlog10":
+        return (1.0 - t) / (s * _LN10)
+    if name == "slrec":
+        return -(1.0 / s) / s
+    if name == "sqrec":
+        return ((-1.0 + 2.0 * t) / s) / s
+    raise EvaluationError(f"Unsupported smooth unary function: {name}")
+
+
+def _binomial_eval(n: float, k: float) -> float:
+    if not (math.isfinite(n) and math.isfinite(k) and n > -1.0 and -1.0 < k < n + 1.0):
+        raise EvaluationError(f"Domain error in binomial({n}, {k}): needs finite n > -1 and -1 < k < n + 1")
+    if n == math.floor(n) and k == math.floor(k) and n <= 1000.0:
+        return float(math.comb(int(n), int(k)))
+    try:
+        return math.exp(math.lgamma(n + 1.0) - math.lgamma(k + 1.0) - math.lgamma(n - k + 1.0))
+    except OverflowError as exc:
+        raise EvaluationError(f"Overflow in binomial({n}, {k})") from exc
 
 
 def smooth_min(name: str, r: float, s: float, mu: float) -> tuple[float, float]:
@@ -350,6 +486,22 @@ class NLUnaryOp(NLNode):
             if v < 0.0:
                 raise EvaluationError(f"Domain error in entropy({v}): argument must be >= 0")
             return -v * math.log(v) if v else 0.0
+        if op == "gamma":
+            if not math.isfinite(v):
+                raise EvaluationError(f"Non-finite argument in gamma({v})")
+            if v <= 0.0 and v == math.floor(v):
+                raise EvaluationError(f"Domain error in gamma({v}): pole at non-positive integer")
+            try:
+                return math.gamma(v)
+            except (ValueError, OverflowError) as exc:
+                raise EvaluationError(f"Domain/overflow error in gamma({v}): {exc}") from exc
+        if op == "loggamma":
+            if v <= 0.0:
+                raise EvaluationError(f"Domain error in loggamma({v}): argument must be > 0")
+            try:
+                return math.lgamma(v)
+            except (ValueError, OverflowError) as exc:
+                raise EvaluationError(f"Domain/overflow error in loggamma({v}): {exc}") from exc
         raise EvaluationError(f"Unsupported nonlinear unary op: {op}")
 
     def _backward(self, adj, values, adjoints, grad) -> None:
@@ -416,9 +568,33 @@ class NLUnaryOp(NLNode):
             if v <= 0.0:
                 raise EvaluationError(f"Singular derivative in entropy({v}) at 0")
             d = -1.0 - math.log(v)
+        elif op == "gamma":
+            d = values[id(self)] * digamma(v)
+        elif op == "loggamma":
+            if v <= 0.0:
+                raise EvaluationError(f"Domain error in d/dx loggamma({v}): argument must be > 0")
+            d = digamma(v)
         else:
             d = 0.0
         aid = id(self.arg)
+        adjoints[aid] = adjoints.get(aid, 0.0) + adj * d
+
+
+class NLSmoothUnary(NLUnaryOp):
+    """sllog10(arg, s), sqlog10(arg, s), slrec(arg, s), or sqrec(arg, s) with constant s > 0."""
+
+    __slots__ = ("s",)
+
+    def __init__(self, op: str, arg: NLNode, s: float) -> None:
+        super().__init__(op, arg)
+        self.s = s
+
+    def _forward(self, x: list[float], values: dict[int, float]) -> float:
+        return smooth_unary_value(self.op, values[id(self.arg)], self.s)
+
+    def _backward(self, adj, values, adjoints, grad) -> None:
+        aid = id(self.arg)
+        d = smooth_unary_deriv1(self.op, values[aid], self.s)
         adjoints[aid] = adjoints.get(aid, 0.0) + adj * d
 
 
@@ -472,6 +648,12 @@ class NLBinOp(NLNode):
                 return math.copysign(math.pow(abs(a), b), a)
             except OverflowError as exc:
                 raise EvaluationError(f"Overflow in signpower({a}, {b})") from exc
+        if op == "arctan2":
+            if a == 0.0 and b == 0.0:
+                raise EvaluationError("Domain error in arctan2(0, 0)")
+            return math.atan2(a + 0.0, b + 0.0)
+        if op == "binomial":
+            return _binomial_eval(a, b)
         raise EvaluationError(f"Unsupported nonlinear binary op: {op}")
 
     def _backward(self, adj, values, adjoints, grad) -> None:
@@ -536,6 +718,22 @@ class NLBinOp(NLNode):
                 adjoints[lid] = adjoints.get(lid, 0.0) + adj
             else:
                 adjoints[rid] = adjoints.get(rid, 0.0) + adj
+        elif op == "arctan2":
+            m = max(abs(a), abs(b))
+            if m == 0.0:
+                raise EvaluationError("Singular derivative in arctan2(0, 0)")
+            u = b / m
+            v = a / m
+            s = u * u + v * v
+            adjoints[lid] = adjoints.get(lid, 0.0) + adj * ((u / s) / m)
+            adjoints[rid] = adjoints.get(rid, 0.0) + adj * ((-v / s) / m)
+        elif op == "binomial":
+            val = values[id(self)]
+            pn = digamma(a + 1.0)
+            pk = digamma(b + 1.0)
+            pd = digamma(a - b + 1.0)
+            adjoints[lid] = adjoints.get(lid, 0.0) + adj * val * (pn - pd)
+            adjoints[rid] = adjoints.get(rid, 0.0) + adj * val * (pd - pk)
 
 
 class NLSmoothMin(NLBinOp):
@@ -597,6 +795,8 @@ def remap_columns(root: NLNode, col_map: Mapping[int, int], replaced: Mapping[in
             cloned[nid] = NLConst(node.value)
         elif isinstance(node, NLVar):
             cloned[nid] = replaced.get(node.col) or NLVar(col_map[node.col])
+        elif isinstance(node, NLSmoothUnary):
+            cloned[nid] = NLSmoothUnary(node.op, cloned[id(node.arg)], node.s)
         elif isinstance(node, NLUnaryOp):
             cloned[nid] = NLUnaryOp(node.op, cloned[id(node.arg)])
         elif isinstance(node, NLSmoothMin):
@@ -871,6 +1071,29 @@ def sym_smooth_min(name: str, r: SymExpr, s: SymExpr, mu: SymExpr) -> SymExpr:
     if not am.const >= 0.0:
         raise EvaluationError(f"{name}() requires a smoothing parameter mu >= 0, got {am.const}")
     return NLSmoothMin(name, _to_nl(r), _to_nl(s), am.const)
+
+
+def sym_smooth_unary(name: str, x: SymExpr, s: SymExpr) -> SymExpr:
+    """Symbolic sllog10 / sqlog10 / slrec / sqrec; the smoothing parameter must be a positive constant."""
+    as_ = _as_affine(s)
+    if as_ is None or not as_.is_constant():
+        raise EvaluationError(f"{name}() smoothing parameter must be constant inside an equation")
+    if not (as_.const > 0.0 and math.isfinite(as_.const)):
+        raise EvaluationError(f"{name}() requires a finite smoothing parameter s > 0, got {as_.const}")
+    ax = _as_affine(x)
+    if ax is not None and ax.is_constant():
+        return sym_const(smooth_unary_value(name, ax.const, as_.const))
+    return NLSmoothUnary(name, _to_nl(x), as_.const)
+
+
+def sym_binary_func(name: str, a: SymExpr, b: SymExpr) -> SymExpr:
+    """Symbolic binary function such as arctan2(y, x) or binomial(n, k)."""
+    aa, ab = _as_affine(a), _as_affine(b)
+    if aa is not None and ab is not None and aa.is_constant() and ab.is_constant():
+        left, right = NLConst(aa.const), NLConst(ab.const)
+        val = NLBinOp(name, left, right)._forward([], {id(left): aa.const, id(right): ab.const})
+        return sym_const(val)
+    return NLBinOp(name, _to_nl(a), _to_nl(b))
 
 
 def sym_sum(first: SymExpr, rest: list[tuple[str, SymExpr]]) -> SymExpr:
