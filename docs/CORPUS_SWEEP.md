@@ -27,7 +27,7 @@ A full 47-repository sweep takes one to two minutes (the first run also download
 - **Licences.** The corpus has 47 repositories, each with an MIT, BSD, Apache-2.0 or CC0 licence file, at pinned commits ([list](#corpus)). The script downloads them to a folder that must lie outside this repository. No model is copied into OpenGAMS, and this page only holds counts and error messages. A copy of a GAMS Model Library file is not covered by the licence of the repository it was copied to; such files are recognised by the `SEQ=` in their title and left out. MANAGE-WB and GTAP files are not part of the corpus.
 - **Clean room.** No GAMS system is involved. New features follow the public GAMS documentation.
 - **Programs.** Every `.gms` file that no other file includes counts as a program. This heuristic also catches files that only work as a part of another program; they show up as undeclared symbols or undefined `%variables%`.
-- **Limits.** Each program gets 5 seconds, no external commands (`--allow-exec` is off), and the files in its repository up to 500 KB. The numbers below are from Python 3.15 without optional packages. A linear model that `simplex` cannot solve in time may take HiGHS a moment.
+- **Limits.** Each program gets 5 seconds, no external commands (`--allow-exec` is off), and the files in its repository up to 500 KB. The P2 numbers below are from Python 3.15 and the `v0.4.0` numbers from Python 3.14.10, both without optional packages. A linear model that `simplex` cannot solve in time may take HiGHS a moment.
 - **What it does not show.** A program that runs to the end has been accepted and executed. The sweep does not compare its results with GAMS. The results of new features are checked in `tests/test_p2_corpus_coverage.py` against closed-form solutions or a second formulation of the same problem.
 
 ## Results
@@ -45,7 +45,7 @@ A full 47-repository sweep takes one to two minutes (the first run also download
 | stops in parse | 39 | 13 | 12 |
 | stops in preprocess | 89 | 79 | 79 |
 
-OpenGAMS accepted the whole program in 100 cases before P2, 158 at P2, and 155 in the `v0.4.0` zero-dependency 5-second run (where `model type minlp` and `model type miqcp` errors dropped from 5 to **0**, `stops in parse` dropped from 13 to **12**, distinct error categories dropped from 22 to **20**, and 9 additional programs—including newly accepted `MINLP`/`MIQCP` models and exact rational/interval-checked solves—reached the 5-second time limit).
+OpenGAMS accepted the whole program in 100 cases before P2, 158 at P2, and 155 in the `v0.4.0` zero-dependency 5-second run (where `model type minlp` and `model type miqcp` errors dropped from 5 to **0**, `stops in parse` dropped from 13 to **12**, distinct error categories dropped from 22 to **20**, and 9 additional programs reached the 5-second time limit before acceptance—raising total timeouts from 76 to 85 as newly runnable `MINLP`/`MIQCP` models and exact rational/interval checks ran within the 5 s cutoff).
 
 ### Before
 
@@ -141,9 +141,9 @@ python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir /tmp/opengams-c
     --json-out /tmp/corpus-compare.json --markdown-out /tmp/corpus-compare.md
 ```
 
-## Built-in Model Library Multi-Solver Baseline (`v0.4.0`)
+## Built-in Model Library Multi-Solver Baseline (`075aec9` / `v0.4.0` pre-release)
 
-Generated live from `.github/workflows/benchmark.yml` (`python -I scripts/corpus_sweep.py --compare-solvers --builtin`, Python `3.13.18` in `python:3.13-trixie` with all optional solvers installed except `bonmin`). All **34/34** compatible solver runs across **9 active backends** passed with **0 objective mismatches** (max cross-solver objective spread `Δ ≤ 2.04e-7`).
+Generated live from `.github/workflows/benchmark.yml` ([run `51761081977`](https://github.com/star-boy-95/opengams/actions/runs/51761081977) at `075aec9`, prior to the Clarabel `Fraction` dual-bound refinement in `#66`; `python -I scripts/corpus_sweep.py --compare-solvers --builtin`, Python `3.13.18` in `python:3.13-trixie` with 11 backends available and `bonmin` unavailable). All **34/34** compatible solver runs across the **9 backends applicable to the 7 built-in models** passed with **0 objective mismatches** (max cross-solver objective spread `Δ ≤ 2.04e-7`; `mcp` and `minlp` are available but have no matching model in the 7-model library).
 
 ### Solver Summary (All Built-in + Optional CI Backends)
 
