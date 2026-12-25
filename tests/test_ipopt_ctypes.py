@@ -1,19 +1,22 @@
-"""Tests for the ctypes IPOPT C-API loader and IPOPTSolver integration."""
+"""Tests for the ctypes IPOPT C-API loader, IPOPTSolver integration, and doctor wiring."""
 
 from __future__ import annotations
 
 import ctypes
 import gc
+import importlib
+import json
 import math
 import os
 import sys
+import tempfile
 import types
+import unittest
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 from unittest import mock
 
-import pytest
-
+from opengams.doctor import run_doctor
 from opengams.ir import (
     ModelStatus,
     OptimizationProblem,
@@ -35,7 +38,13 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.ipopt import IPOPTSolver, _one_thread
 
-np = pytest.importorskip("numpy")
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_OPENGAMS_IPOPT_PKG_DIR = _REPO_ROOT / "packages" / "opengams-ipopt"
 
 
 # ---------------------------------------------------------------------------
@@ -323,547 +332,6 @@ def _instantiate(source: str) -> OptimizationProblem:
     return GAMSRuntime(check_only=True).run_source(source).solves[-1].problem
 
 
-@pytest.fixture(autouse=True)
-def _clean_capi_cache(monkeypatch: pytest.MonkeyPatch) -> None:
-    clear_library_cache()
-    monkeypatch.delenv("OPENGAMS_IPOPT_LIB", raising=False)
-    yield
-    clear_library_cache()
-
-
-# ---------------------------------------------------------------------------
-# 1. Core C-API callback, indexing, symmetry, options, and memory-safety tests
-# ---------------------------------------------------------------------------
-
-
-def test_all_callbacks_sparse_0based_and_lower_triangle_hessian() -> None:
-    """Verify all 6 callbacks, 0-based indexing, obj_factor forwarding, and lower-triangle Hessian."""
-    seen_intermediate: list[tuple[Any, ...]] = []
-    seen_obj_factors: list[float] = []
-
-    class QuadNLP:
-        # f(x) = x0^2 + x0*x1 + 2*x1^2
-        # g(x) = [x0 + x1]
-        def objective(self, x: Any) -> float:
-            return float(x[0] ** 2 + x[0] * x[1] + 2.0 * x[1] ** 2)
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([2.0 * x[0] + x[1], x[0] + 4.0 * x[1]])
-
-        def constraints(self, x: Any) -> Any:
-            return np.array([x[0] + x[1]])
-
-        def jacobianstructure(self) -> tuple[Any, Any]:
-            return np.array([0, 0]), np.array([0, 1])
-
-        def jacobian(self, x: Any) -> Any:
-            return np.array([1.0, 1.0])
-
-        def hessianstructure(self) -> tuple[Any, Any]:
-            # Deliberately supply an upper-triangle entry (0, 1) to verify lower-triangle canonicalization
-            return np.array([0, 0, 1]), np.array([0, 1, 1])
-
-        def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
-            seen_obj_factors.append(obj_factor)
-            return obj_factor * np.array([2.0, 1.0, 4.0]) + lam[0] * np.array([0.0, 0.0, 0.0])
-
-        def intermediate(self, *args: Any) -> bool:
-            seen_intermediate.append(args)
-            return True
-
-    fake = FakeIpoptCDLL(
-        solve_hook=lambda st, x0: {
-            "x": [1.0, 2.0],
-            "mult_g": [0.5],
-            "mult_x_L": [0.1, 0.0],
-            "mult_x_U": [0.0, 0.2],
-            "obj_factor": 2.5,
-            "status": 0,
-            "iterations": 7,
-            "regularization": 0.0,
-        }
-    )
-    bound = _bound_fake(fake)
-
-    x0_orig = np.array([0.5, 0.5])
-    with IpoptCProblem(
-        n=2,
-        m=1,
-        problem_obj=QuadNLP(),
-        lb=np.array([0.0, 0.0]),
-        ub=np.array([10.0, 10.0]),
-        cl=np.array([3.0]),
-        cu=np.array([3.0]),
-        lib=bound,
-    ) as nlp:
-        nlp.add_option("print_level", 0)
-        nlp.add_option("tol", 1e-9)
-        nlp.add_option("sb", "yes")
-        x, info = nlp.solve(x0_orig)
-
-    # x0 passed by caller must never be mutated in-place
-    assert x0_orig.tolist() == [0.5, 0.5]
-
-    assert len(fake.created_handles) == 1
-    assert fake.freed_handles == fake.created_handles  # FreeIpoptProblem called on exit
-    state = fake.problems[fake.created_handles[0]]
-    assert state.index_style == 0  # C-style 0-based indexing
-    assert state.int_options == {"print_level": 0}
-    assert state.num_options == {"tol": 1e-9}
-    assert state.str_options == {"sb": "yes"}
-
-    trace = fake.last_trace
-    assert trace["ok_f"] == 1
-    assert math.isclose(trace["obj"], 1.0 + 2.0 + 8.0)
-    assert trace["ok_grad"] == 1
-    assert trace["grad"] == pytest.approx([4.0, 9.0])
-    assert trace["ok_g"] == 1
-    assert trace["g"] == pytest.approx([3.0])
-    assert trace["ok_jac_s"] == 1
-    assert trace["jac_rows"] == [0, 0]
-    assert trace["jac_cols"] == [0, 1]
-    assert trace["ok_jac_v"] == 1
-    assert trace["jac_vals"] == pytest.approx([1.0, 1.0])
-    assert trace["ok_h_s"] == 1
-    # Upper-triangle (0, 1) was canonicalized to lower-triangle (1, 0) so iRow >= jCol everywhere
-    assert trace["hess_rows"] == [0, 1, 1]
-    assert trace["hess_cols"] == [0, 0, 1]
-    assert all(r >= c for r, c in zip(trace["hess_rows"], trace["hess_cols"]))
-    assert trace["ok_h_v"] == 1
-    assert seen_obj_factors == [2.5]
-    assert trace["hess_vals"] == pytest.approx([5.0, 2.5, 10.0])
-
-    assert len(seen_intermediate) == 1
-    assert seen_intermediate[0][1] == 7  # iter_count
-    assert info["status"] == 0
-    assert "locally optimal" in info["status_msg"].lower()
-    assert x.tolist() == pytest.approx([1.0, 2.0])
-    assert info["mult_g"].tolist() == pytest.approx([0.5])
-    assert info["mult_x_L"].tolist() == pytest.approx([0.1, 0.0])
-    assert info["mult_x_U"].tolist() == pytest.approx([0.0, 0.2])
-
-
-def test_options_typing_and_rejection() -> None:
-    class MinimalNLP:
-        def objective(self, x: Any) -> float:
-            return float(x[0])
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([1.0])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-    fake = FakeIpoptCDLL(reject_options={"bad_opt"})
-    with IpoptCProblem(n=1, m=0, problem_obj=MinimalNLP(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(fake)) as nlp:
-        nlp.add_option("max_iter", np.int64(250))
-        nlp.add_option("tol", np.float64(1e-11))
-        nlp.add_option("mu_strategy", "adaptive")
-        nlp.add_option(b"sb", b"yes")
-
-        with pytest.raises(TypeError, match="bool"):
-            nlp.add_option("print_level", True)
-        with pytest.raises(TypeError, match="Unsupported"):
-            nlp.add_option("print_level", [1, 2])
-        with pytest.raises(IpoptOptionError):
-            nlp.add_option("bad_opt", 1)
-
-    state = fake.problems[fake.created_handles[0]]
-    assert state.int_options == {"max_iter": 250}
-    assert state.num_options == {"tol": 1e-11}
-    assert state.str_options == {"mu_strategy": "adaptive", "sb": "yes"}
-
-
-def test_bound_only_problem_and_unconstrained_hessian() -> None:
-    """m=0 must not dereference NULL pointers for constraints, Jacobian, or multipliers."""
-
-    class UnconstrainedNLP:
-        def objective(self, x: Any) -> float:
-            return float((x[0] - 2.0) ** 2)
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([2.0 * (x[0] - 2.0)])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-        def hessianstructure(self) -> tuple[Any, Any]:
-            return np.array([0]), np.array([0])
-
-        def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
-            assert len(lam) == 0
-            return np.array([2.0 * obj_factor])
-
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [2.0], "status": 0})
-    with IpoptCProblem(
-        n=1, m=0, problem_obj=UnconstrainedNLP(), lb=[0.0], ub=[10.0], cl=[], cu=[], lib=_bound_fake(fake)
-    ) as nlp:
-        x, info = nlp.solve([0.0])
-
-    assert fake.last_trace["ok_g"] == 1
-    assert fake.last_trace["ok_jac_s"] == 1
-    assert fake.last_trace["ok_jac_v"] == 1
-    assert fake.last_trace["ok_h_s"] == 1
-    assert fake.last_trace["ok_h_v"] == 1
-    assert fake.last_trace["hess_vals"] == pytest.approx([2.0])
-    assert x.tolist() == pytest.approx([2.0])
-    assert len(info["g"]) == 0
-    assert len(info["mult_g"]) == 0
-
-
-def test_callback_exception_returns_false_and_reraises_on_failure() -> None:
-    class ExplodingNLP:
-        def objective(self, x: Any) -> float:
-            raise ZeroDivisionError("boom")
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([1.0, 2.0, 3.0])  # wrong length!
-
-        def constraints(self, x: Any) -> Any:
-            return np.array([0.0])
-
-        def jacobianstructure(self) -> tuple[Any, Any]:
-            return np.array([0]), np.array([0])
-
-        def jacobian(self, x: Any) -> Any:
-            raise RuntimeError("jac boom")
-
-        def hessianstructure(self) -> tuple[Any, Any]:
-            return np.array([0]), np.array([0])
-
-        def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
-            return np.array([1.0, 2.0])  # wrong length!
-
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": -13})
-    with IpoptCProblem(
-        n=1, m=1, problem_obj=ExplodingNLP(), lb=[0.0], ub=[1.0], cl=[0.0], cu=[0.0], lib=_bound_fake(fake)
-    ) as nlp:
-        with pytest.raises(ZeroDivisionError, match="boom"):
-            nlp.solve([0.5])
-
-    assert fake.last_trace["ok_f"] == 0
-    assert fake.last_trace["ok_grad"] == 0
-    assert fake.last_trace["ok_jac_v"] == 0
-    assert fake.last_trace["ok_h_v"] == 0
-    assert fake.freed_handles == fake.created_handles
-
-
-@pytest.mark.parametrize("success_status", [0, 6])
-def test_callback_transient_exception_allows_recovery_when_ipopt_converges(success_status: int) -> None:
-    class RecoverableNLP:
-        def objective(self, x: Any) -> float:
-            raise ValueError("rejected trial point")
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([1.0])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": success_status})
-    with IpoptCProblem(
-        n=1, m=0, problem_obj=RecoverableNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
-    ) as nlp:
-        x, info = nlp.solve([0.5])
-    assert info["status"] == success_status
-    assert x.tolist() == pytest.approx([1.0])
-
-
-def test_callback_keyboard_interrupt_always_reraises() -> None:
-    class InterruptedNLP:
-        def objective(self, x: Any) -> float:
-            raise KeyboardInterrupt("user cancelled")
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([1.0])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": 0})
-    with IpoptCProblem(
-        n=1, m=0, problem_obj=InterruptedNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
-    ) as nlp:
-        with pytest.raises(KeyboardInterrupt, match="user cancelled"):
-            nlp.solve([0.5])
-    assert fake.freed_handles == fake.created_handles
-
-
-def test_compiled_nlsystem_int64_indices_marshal_to_c_int_0based_lower_triangle(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Real CompiledNLSystem (int64 sparse indices) marshals cleanly into 32-bit c_int buffers."""
-    fake = FakeIpoptCDLL(
-        solve_hook=lambda st, x0: {
-            "x": [2.0, 2.0, 1.0],  # z = (2-3)^2 + (1-2)^2 = 2, x=2, y=1
-            "mult_g": [-1.0, 2.0],
-            "mult_x_L": [0.0, 0.0, 0.0],
-            "mult_x_U": [0.0, 0.0, 0.0],
-            "status": 0,
-            "iterations": 6,
-            "regularization": 0.0,
-        }
-    )
-    monkeypatch.setattr("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake))
-    prob = _instantiate(
-        """
-        Variables z, x, y;
-        Equations obj, c1;
-        obj.. z =e= sqr(x - 3) + sqr(y - 2) + x*y;
-        c1.. x + y =l= 3;
-        Model m /all/;
-        Solve m using NLP min z;
-        """
-    )
-    # Solve through IPOPTSolver (even if solution above doesn't satisfy x*y, we inspect the real callback trace)
-    IPOPTSolver().solve(prob)
-    trace = fake.last_trace
-    assert trace["ok_jac_s"] == 1
-    assert trace["ok_h_s"] == 1
-    assert len(trace["jac_rows"]) > 0
-    assert len(trace["hess_rows"]) > 0
-    # Strictly 0-based and lower-triangle (iRow >= jCol)
-    assert min(trace["jac_rows"]) >= 0 and max(trace["jac_rows"]) < 2
-    assert min(trace["jac_cols"]) >= 0 and max(trace["jac_cols"]) < 3
-    assert all(r >= c for r, c in zip(trace["hess_rows"], trace["hess_cols"]))
-    assert fake.freed_handles == fake.created_handles
-
-
-def test_free_ipopt_problem_called_on_error_and_idempotent_close() -> None:
-    class SimpleNLP:
-        def objective(self, x: Any) -> float:
-            return 0.0
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([0.0])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"raise": RuntimeError("native failure")})
-    nlp = IpoptCProblem(n=1, m=0, problem_obj=SimpleNLP(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(fake))
-    with pytest.raises(RuntimeError, match="native failure"):
-        try:
-            nlp.solve([0.0])
-        finally:
-            nlp.close()
-            nlp.close()  # idempotent: must not double-free
-
-    assert fake.freed_handles == fake.created_handles
-    with pytest.raises(IpoptLibraryError, match="closed"):
-        nlp.solve([0.0])
-
-
-def test_create_null_and_set_intermediate_failure_cleanup() -> None:
-    class WithIntermediate:
-        def objective(self, x: Any) -> float:
-            return 0.0
-
-        def gradient(self, x: Any) -> Any:
-            return np.array([0.0])
-
-        def constraints(self, x: Any) -> Any:
-            return np.empty(0)
-
-        def intermediate(self, *args: Any) -> bool:
-            return True
-
-    null_fake = FakeIpoptCDLL(return_null_handle=True)
-    with pytest.raises(IpoptLibraryError, match="NULL"):
-        IpoptCProblem(n=1, m=0, problem_obj=WithIntermediate(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(null_fake))
-    assert null_fake.freed_handles == []
-
-    inter_fake = FakeIpoptCDLL(fail_set_intermediate=True)
-    with pytest.raises(IpoptLibraryError, match="SetIntermediateCallback"):
-        IpoptCProblem(n=1, m=0, problem_obj=WithIntermediate(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(inter_fake))
-    # Handle was freed on SetIntermediateCallback failure
-    assert inter_fake.freed_handles == inter_fake.created_handles
-
-
-# ---------------------------------------------------------------------------
-# 2. IPOPTSolver integration: deadline stop, status mapping, leak retry, threading
-# ---------------------------------------------------------------------------
-
-
-def test_intermediate_deadline_stop_returns_resource_interrupt(monkeypatch: pytest.MonkeyPatch) -> None:
-    """When reslim=0, intermediate callback returns 0 -> IPOPT status 5 -> RESOURCE_INTERRUPT."""
-    fake = FakeIpoptCDLL(
-        solve_hook=lambda st, x0: {
-            "x": x0,
-            "mult_g": [0.0] * st.m,
-            "status": 0,
-            "intermediate_steps": [(1, 0.0), (2, 0.0)],
-        }
-    )
-    monkeypatch.setattr(capi, "load_ipopt_library", lambda required=True: _bound_fake(fake))
-    monkeypatch.setattr("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake))
-
-    prob = _instantiate(
-        "Variables z, x; Equation e; e.. z =e= sqr(x - 1); Model m /all/; m.reslim = 0; Solve m using NLP min z;"
-    )
-    res = IPOPTSolver().solve(prob)
-    assert fake.last_trace["intermediate_returns"] == [0]
-    assert res.solve_status == SolveStatus.RESOURCE_INTERRUPT
-    assert res.model_status == ModelStatus.ERROR_UNKNOWN
-    assert fake.freed_handles == fake.created_handles
-
-
-@pytest.mark.parametrize(
-    "ipopt_status,expected_solve,expected_model",
-    [
-        (1, SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL),
-        (2, SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE),
-        (5, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
-        (-1, SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
-        (-4, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
-        (-5, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
-        (-10, SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),
-        (-13, SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN),
-        (-199, SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),
-    ],
-)
-def test_error_status_mapping(
-    monkeypatch: pytest.MonkeyPatch,
-    ipopt_status: int,
-    expected_solve: SolveStatus,
-    expected_model: ModelStatus,
-) -> None:
-    fake = FakeIpoptCDLL(
-        solve_hook=lambda st, x0: {
-            "x": [0.0, 0.0],
-            "mult_g": [0.0],
-            "status": ipopt_status,
-            "skip_intermediate": True,
-        }
-    )
-    monkeypatch.setattr("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake))
-    prob = _instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
-    res = IPOPTSolver().solve(prob)
-    assert res.solve_status == expected_solve
-    assert res.model_status == expected_model
-    assert fake.freed_handles == fake.created_handles
-
-
-def test_cns_square_feasible_status_certified(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeIpoptCDLL(
-        solve_hook=lambda st, x0: {
-            "x": [1.0, 2.0],
-            "mult_g": [0.0, 0.0],
-            "status": 6,  # Feasible_Point_Found
-            "iterations": 3,
-            "regularization": 0.0,
-        }
-    )
-    monkeypatch.setattr("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake))
-    prob = _instantiate(
-        "Variables x, y; Equations e1, e2; e1.. sqr(x) + y =e= 3; e2.. x - y =e= -1; "
-        "Model m /all/; Solve m using CNS;"
-    )
-    res = IPOPTSolver().solve(prob)
-    assert res.solve_status == SolveStatus.NORMAL_COMPLETION
-    assert res.model_status == ModelStatus.SOLVED
-    assert res.primal == pytest.approx([1.0, 2.0])
-
-
-def test_leak_retry_and_ipopt_options_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """First solve leaks via bound_relax_factor=1e-10; strict retry enforces bound_relax_factor=0.0."""
-    seen_relax: list[float] = []
-    seen_tol: list[float] = []
-
-    def hook(st: FakeIpoptProblemState, x0: list[float]) -> dict[str, Any]:
-        relax = st.num_options["bound_relax_factor"]
-        seen_relax.append(relax)
-        seen_tol.append(st.num_options["tol"])
-        if relax > 0.0:
-            # Slightly violates x >= 0 by 1e-10, leaking 1e9 * 1e-10 = 0.1 into objective
-            x = -1e-10
-            return {
-                "x": [1e9 * x + x * x, x],
-                "mult_g": [-1.0],
-                "mult_x_L": [0.0, 1e9],
-                "mult_x_U": [0.0, 0.0],
-                "status": 0,
-                "iterations": 4,
-                "regularization": 0.0,
-            }
-        return {
-            "x": [0.0, 0.0],
-            "mult_g": [-1.0],
-            "mult_x_L": [0.0, 1e9],
-            "mult_x_U": [0.0, 0.0],
-            "status": 0,
-            "iterations": 5,
-            "regularization": 0.0,
-        }
-
-    fake = FakeIpoptCDLL(solve_hook=hook)
-    monkeypatch.setattr("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake))
-    prob = _instantiate(
-        "Variables z, x; Equation e; e.. z =e= 1e9*x + sqr(x); x.lo = 0; Model m /all/; Solve m using NLP min z;"
-    )
-    # Also pass custom ipopt_options (including mixed-case BOUND_RELAX_FACTOR that must NOT defeat strict retry)
-    prob.options["ipopt_options"] = {"tol": 1e-11, "BOUND_RELAX_FACTOR": 1e-10}
-    res = IPOPTSolver().solve(prob)
-
-    assert res.model_status == ModelStatus.LOCALLY_OPTIMAL
-    assert res.objective_value == pytest.approx(0.0, abs=1e-9)
-    assert res.primal == pytest.approx([0.0, 0.0])
-    assert seen_relax == [1e-10, 0.0]
-    assert seen_tol == [1e-11, 1e-11]
-    assert res.iterations == 9
-    assert fake.freed_handles == fake.created_handles
-
-
-def test_one_thread_sets_and_restores_openblas_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    all_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
-    for var in all_vars:
-        monkeypatch.delenv(var, raising=False)
-    with _one_thread():
-        for var in all_vars:
-            assert os.environ.get(var) == "1"
-    for var in all_vars:
-        assert var not in os.environ
-
-    # Explicit user settings are preserved
-    monkeypatch.setenv("OMP_NUM_THREADS", "2")
-    monkeypatch.setenv("OPENBLAS_NUM_THREADS", "4")
-    with _one_thread():
-        assert os.environ.get("OMP_NUM_THREADS") == "2"
-        assert os.environ.get("OPENBLAS_NUM_THREADS") == "4"
-    assert os.environ.get("OMP_NUM_THREADS") == "2"
-    assert os.environ.get("OPENBLAS_NUM_THREADS") == "4"
-
-
-def test_cdll_load_sets_single_thread_env_during_dlopen(monkeypatch: pytest.MonkeyPatch) -> None:
-    observed: dict[str, Optional[str]] = {}
-    fake = FakeIpoptCDLL(name="/fake/libipopt.so.3")
-
-    def spy_cdll(path: str, *args: Any, **kwargs: Any) -> Any:
-        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-            observed[var] = os.environ.get(var)
-        return fake
-
-    for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
-        monkeypatch.delenv(var, raising=False)
-    monkeypatch.setattr(ctypes, "CDLL", spy_cdll)
-    monkeypatch.setenv("OPENGAMS_IPOPT_LIB", "/fake/libipopt.so.3")
-
-    load_ipopt_library(required=True)
-    assert observed == {
-        "OMP_NUM_THREADS": "1",
-        "OPENBLAS_NUM_THREADS": "1",
-        "MKL_NUM_THREADS": "1",
-        "VECLIB_MAXIMUM_THREADS": "1",
-    }
-    for var in observed:
-        assert var not in os.environ
-
-
-# ---------------------------------------------------------------------------
-# 3. Library discovery precedence and ipopt_backend_info()
-# ---------------------------------------------------------------------------
-
-
 def _make_fake_bundled_module(
     lib_path: Path,
     *,
@@ -933,159 +401,810 @@ def _make_fake_cyipopt_module(solve_calls: Optional[list[Any]] = None) -> types.
     return mod
 
 
-def test_discovery_precedence_env_over_bundled_over_system_over_cyipopt(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    env_path = tmp_path / "libipopt.so.3.14.16"
-    bundled_path = tmp_path / "bundled" / "libipopt.3.dylib"
-    preload_log: list[str] = []
+class _BaseIpoptTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        clear_library_cache()
+        self._env_patch = mock.patch.dict(os.environ, {}, clear=False)
+        self._env_patch.start()
+        os.environ.pop("OPENGAMS_IPOPT_LIB", None)
+        self.addCleanup(self._env_patch.stop)
+        self.addCleanup(clear_library_cache)
 
-    env_fake = FakeIpoptCDLL(name=str(env_path))
-    bundled_fake = FakeIpoptCDLL(name=str(bundled_path))
-    system_fake = FakeIpoptCDLL(name="libipopt.so.3")
-
-    available_libs: dict[str, FakeIpoptCDLL] = {
-        str(env_path): env_fake,
-        str(bundled_path): bundled_fake,
-        "libipopt.so.3": system_fake,
-        "libipopt.3.dylib": system_fake,
-        "ipopt-3.dll": system_fake,
-    }
-
-    def fake_cdll(path: str, *args: Any, **kwargs: Any) -> Any:
-        if path in available_libs:
-            return available_libs[path]
-        raise OSError(f"cannot open {path}")
-
-    monkeypatch.setattr(ctypes, "CDLL", fake_cdll)
-    monkeypatch.setitem(
-        sys.modules,
-        "opengams_ipopt",
-        _make_fake_bundled_module(bundled_path, ipopt_version="3.14.17", preload_log=preload_log),
-    )
-    monkeypatch.setitem(sys.modules, "cyipopt", _make_fake_cyipopt_module())
-
-    # (a) OPENGAMS_IPOPT_LIB wins over everything
-    monkeypatch.setenv("OPENGAMS_IPOPT_LIB", str(env_path))
-    info = ipopt_backend_info()
-    assert info == {
-        "available": True,
-        "backend": "system_capi",
-        "library_path": str(env_path),
-        "version": "3.14.16",
-        "reason": None,
-    }
-    assert IPOPTSolver().is_available() is True
-
-    # (b) Unset env -> bundled opengams_ipopt wins over system and cyipopt
-    monkeypatch.delenv("OPENGAMS_IPOPT_LIB")
-    info = ipopt_backend_info()
-    assert info["available"] is True
-    assert info["backend"] == "bundled"
-    assert info["library_path"] == str(bundled_path)
-    assert info["version"] == "3.14.17"
-    assert info["reason"] is None
-    assert preload_log == ["preloaded"]
-
-    # (c) Un-staged opengams_ipopt -> falls through to system libipopt
-    monkeypatch.setitem(
-        sys.modules,
-        "opengams_ipopt",
-        _make_fake_bundled_module(bundled_path, raise_not_found=True),
-    )
-    info = ipopt_backend_info()
-    assert info["available"] is True
-    assert info["backend"] == "system_capi"
-    assert info["reason"] is None
-
-    # (d) No system libipopt -> automatic fallback to cyipopt
-    available_libs.clear()
-    clear_library_cache()
-    info = ipopt_backend_info()
-    assert info["available"] is True
-    assert info["backend"] == "cyipopt"
-    assert info["version"] == "1.5.0"
-    assert info["reason"] is None
+    def assertSeqAlmostEqual(
+        self,
+        actual: Sequence[float],
+        expected: Sequence[float],
+        *,
+        abs_tol: float = 1e-6,
+        rel_tol: float = 1e-6,
+    ) -> None:
+        self.assertEqual(len(actual), len(expected), f"Length mismatch: {actual!r} vs {expected!r}")
+        for idx, (a, e) in enumerate(zip(actual, expected)):
+            self.assertTrue(
+                math.isclose(float(a), float(e), rel_tol=rel_tol, abs_tol=abs_tol),
+                f"Index {idx}: {a!r} != {e!r} (rel_tol={rel_tol}, abs_tol={abs_tol})",
+            )
 
 
-def test_invalid_env_var_raises_and_does_not_fallback(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    bundled_path = tmp_path / "libipopt.so.3"
-    monkeypatch.setitem(sys.modules, "opengams_ipopt", _make_fake_bundled_module(bundled_path))
-    monkeypatch.setitem(sys.modules, "cyipopt", _make_fake_cyipopt_module())
-    monkeypatch.setenv("OPENGAMS_IPOPT_LIB", str(tmp_path / "does_not_exist.so"))
-
-    with pytest.raises(IpoptLibraryError, match="OPENGAMS_IPOPT_LIB"):
-        load_ipopt_library(required=False)
-
-    info = ipopt_backend_info()
-    assert info["available"] is False
-    assert info["backend"] is None
-    assert info["library_path"] == str(tmp_path / "does_not_exist.so")
-    assert info["reason"] and "OPENGAMS_IPOPT_LIB" in info["reason"]
-    assert IPOPTSolver().is_available() is False
+# ---------------------------------------------------------------------------
+# 1. Core C-API callback, indexing, symmetry, options, and memory-safety tests
+# ---------------------------------------------------------------------------
 
 
-def test_missing_symbols_in_env_library_raises_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
-    class IncompleteLib:
-        _name = "/fake/incomplete.so"
-        CreateIpoptProblem = lambda *a: 1  # noqa: E731
+@unittest.skipIf(np is None, "numpy not installed")
+class TestIpoptCapiCore(_BaseIpoptTestCase):
+    def test_all_callbacks_sparse_0based_and_lower_triangle_hessian(self) -> None:
+        """Verify all 6 callbacks, 0-based indexing, obj_factor forwarding, and lower-triangle Hessian."""
+        seen_intermediate: list[tuple[Any, ...]] = []
+        seen_obj_factors: list[float] = []
 
-    monkeypatch.setattr(ctypes, "CDLL", lambda path, *a, **kw: IncompleteLib())
-    monkeypatch.setenv("OPENGAMS_IPOPT_LIB", "/fake/incomplete.so")
+        class QuadNLP:
+            # f(x) = x0^2 + x0*x1 + 2*x1^2
+            # g(x) = [x0 + x1]
+            def objective(self, x: Any) -> float:
+                return float(x[0] ** 2 + x[0] * x[1] + 2.0 * x[1] ** 2)
 
-    with pytest.raises(IpoptLibraryError, match="missing required IPOPT C-API symbols"):
-        load_ipopt_library(required=True)
+            def gradient(self, x: Any) -> Any:
+                return np.array([2.0 * x[0] + x[1], x[0] + 4.0 * x[1]])
 
-    info = ipopt_backend_info()
-    assert info["available"] is False
-    assert info["backend"] is None
-    assert "missing required IPOPT C-API symbols" in (info["reason"] or "")
+            def constraints(self, x: Any) -> Any:
+                return np.array([x[0] + x[1]])
+
+            def jacobianstructure(self) -> tuple[Any, Any]:
+                return np.array([0, 0]), np.array([0, 1])
+
+            def jacobian(self, x: Any) -> Any:
+                return np.array([1.0, 1.0])
+
+            def hessianstructure(self) -> tuple[Any, Any]:
+                # Deliberately supply an upper-triangle entry (0, 1) to verify lower-triangle canonicalization
+                return np.array([0, 0, 1]), np.array([0, 1, 1])
+
+            def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
+                seen_obj_factors.append(obj_factor)
+                return obj_factor * np.array([2.0, 1.0, 4.0]) + lam[0] * np.array([0.0, 0.0, 0.0])
+
+            def intermediate(self, *args: Any) -> bool:
+                seen_intermediate.append(args)
+                return True
+
+        fake = FakeIpoptCDLL(
+            solve_hook=lambda st, x0: {
+                "x": [1.0, 2.0],
+                "mult_g": [0.5],
+                "mult_x_L": [0.1, 0.0],
+                "mult_x_U": [0.0, 0.2],
+                "obj_factor": 2.5,
+                "status": 0,
+                "iterations": 7,
+                "regularization": 0.0,
+            }
+        )
+        bound = _bound_fake(fake)
+
+        x0_orig = np.array([0.5, 0.5])
+        with IpoptCProblem(
+            n=2,
+            m=1,
+            problem_obj=QuadNLP(),
+            lb=np.array([0.0, 0.0]),
+            ub=np.array([10.0, 10.0]),
+            cl=np.array([3.0]),
+            cu=np.array([3.0]),
+            lib=bound,
+        ) as nlp:
+            nlp.add_option("print_level", 0)
+            nlp.add_option("tol", 1e-9)
+            nlp.add_option("sb", "yes")
+            x, info = nlp.solve(x0_orig)
+
+        # x0 passed by caller must never be mutated in-place
+        self.assertEqual(x0_orig.tolist(), [0.5, 0.5])
+
+        self.assertEqual(len(fake.created_handles), 1)
+        self.assertEqual(fake.freed_handles, fake.created_handles)  # FreeIpoptProblem called on exit
+        state = fake.problems[fake.created_handles[0]]
+        self.assertEqual(state.index_style, 0)  # C-style 0-based indexing
+        self.assertEqual(state.int_options, {"print_level": 0})
+        self.assertEqual(state.num_options, {"tol": 1e-9})
+        self.assertEqual(state.str_options, {"sb": "yes"})
+
+        trace = fake.last_trace
+        self.assertEqual(trace["ok_f"], 1)
+        self.assertTrue(math.isclose(trace["obj"], 1.0 + 2.0 + 8.0))
+        self.assertEqual(trace["ok_grad"], 1)
+        self.assertSeqAlmostEqual(trace["grad"], [4.0, 9.0])
+        self.assertEqual(trace["ok_g"], 1)
+        self.assertSeqAlmostEqual(trace["g"], [3.0])
+        self.assertEqual(trace["ok_jac_s"], 1)
+        self.assertEqual(trace["jac_rows"], [0, 0])
+        self.assertEqual(trace["jac_cols"], [0, 1])
+        self.assertEqual(trace["ok_jac_v"], 1)
+        self.assertSeqAlmostEqual(trace["jac_vals"], [1.0, 1.0])
+        self.assertEqual(trace["ok_h_s"], 1)
+        # Upper-triangle (0, 1) was canonicalized to lower-triangle (1, 0) so iRow >= jCol everywhere
+        self.assertEqual(trace["hess_rows"], [0, 1, 1])
+        self.assertEqual(trace["hess_cols"], [0, 0, 1])
+        self.assertTrue(all(r >= c for r, c in zip(trace["hess_rows"], trace["hess_cols"])))
+        self.assertEqual(trace["ok_h_v"], 1)
+        self.assertEqual(seen_obj_factors, [2.5])
+        self.assertSeqAlmostEqual(trace["hess_vals"], [5.0, 2.5, 10.0])
+
+        self.assertEqual(len(seen_intermediate), 1)
+        self.assertEqual(seen_intermediate[0][1], 7)  # iter_count
+        self.assertEqual(info["status"], 0)
+        self.assertIn("locally optimal", info["status_msg"].lower())
+        self.assertSeqAlmostEqual(x.tolist(), [1.0, 2.0])
+        self.assertSeqAlmostEqual(info["mult_g"].tolist(), [0.5])
+        self.assertSeqAlmostEqual(info["mult_x_L"].tolist(), [0.1, 0.0])
+        self.assertSeqAlmostEqual(info["mult_x_U"].tolist(), [0.0, 0.2])
+
+    def test_options_typing_and_rejection(self) -> None:
+        class MinimalNLP:
+            def objective(self, x: Any) -> float:
+                return float(x[0])
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([1.0])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+        fake = FakeIpoptCDLL(reject_options={"bad_opt"})
+        with IpoptCProblem(
+            n=1, m=0, problem_obj=MinimalNLP(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(fake)
+        ) as nlp:
+            nlp.add_option("max_iter", np.int64(250))
+            nlp.add_option("tol", np.float64(1e-11))
+            nlp.add_option("mu_strategy", "adaptive")
+            nlp.add_option(b"sb", b"yes")
+
+            with self.assertRaisesRegex(TypeError, "bool"):
+                nlp.add_option("print_level", True)
+            with self.assertRaisesRegex(TypeError, "Unsupported"):
+                nlp.add_option("print_level", [1, 2])
+            with self.assertRaises(IpoptOptionError):
+                nlp.add_option("bad_opt", 1)
+
+        state = fake.problems[fake.created_handles[0]]
+        self.assertEqual(state.int_options, {"max_iter": 250})
+        self.assertEqual(state.num_options, {"tol": 1e-11})
+        self.assertEqual(state.str_options, {"mu_strategy": "adaptive", "sb": "yes"})
+
+    def test_bound_only_problem_and_unconstrained_hessian(self) -> None:
+        """m=0 must not dereference NULL pointers for constraints, Jacobian, or multipliers."""
+
+        class UnconstrainedNLP:
+            def objective(self, x: Any) -> float:
+                return float((x[0] - 2.0) ** 2)
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([2.0 * (x[0] - 2.0)])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+            def hessianstructure(self) -> tuple[Any, Any]:
+                return np.array([0]), np.array([0])
+
+            def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
+                assert len(lam) == 0
+                return np.array([2.0 * obj_factor])
+
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [2.0], "status": 0})
+        with IpoptCProblem(
+            n=1, m=0, problem_obj=UnconstrainedNLP(), lb=[0.0], ub=[10.0], cl=[], cu=[], lib=_bound_fake(fake)
+        ) as nlp:
+            x, info = nlp.solve([0.0])
+
+        self.assertEqual(fake.last_trace["ok_g"], 1)
+        self.assertEqual(fake.last_trace["ok_jac_s"], 1)
+        self.assertEqual(fake.last_trace["ok_jac_v"], 1)
+        self.assertEqual(fake.last_trace["ok_h_s"], 1)
+        self.assertEqual(fake.last_trace["ok_h_v"], 1)
+        self.assertSeqAlmostEqual(fake.last_trace["hess_vals"], [2.0])
+        self.assertSeqAlmostEqual(x.tolist(), [2.0])
+        self.assertEqual(len(info["g"]), 0)
+        self.assertEqual(len(info["mult_g"]), 0)
+
+    def test_callback_exception_returns_false_and_reraises_on_failure(self) -> None:
+        class ExplodingNLP:
+            def objective(self, x: Any) -> float:
+                raise ZeroDivisionError("boom")
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([1.0, 2.0, 3.0])  # wrong length!
+
+            def constraints(self, x: Any) -> Any:
+                return np.array([0.0])
+
+            def jacobianstructure(self) -> tuple[Any, Any]:
+                return np.array([0]), np.array([0])
+
+            def jacobian(self, x: Any) -> Any:
+                raise RuntimeError("jac boom")
+
+            def hessianstructure(self) -> tuple[Any, Any]:
+                return np.array([0]), np.array([0])
+
+            def hessian(self, x: Any, lam: Any, obj_factor: float) -> Any:
+                return np.array([1.0, 2.0])  # wrong length!
+
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": -13})
+        with IpoptCProblem(
+            n=1, m=1, problem_obj=ExplodingNLP(), lb=[0.0], ub=[1.0], cl=[0.0], cu=[0.0], lib=_bound_fake(fake)
+        ) as nlp:
+            with self.assertRaisesRegex(ZeroDivisionError, "boom"):
+                nlp.solve([0.5])
+
+        self.assertEqual(fake.last_trace["ok_f"], 0)
+        self.assertEqual(fake.last_trace["ok_grad"], 0)
+        self.assertEqual(fake.last_trace["ok_jac_v"], 0)
+        self.assertEqual(fake.last_trace["ok_h_v"], 0)
+        self.assertEqual(fake.freed_handles, fake.created_handles)
+
+    def test_callback_transient_exception_allows_recovery_when_ipopt_converges(self) -> None:
+        class RecoverableNLP:
+            def objective(self, x: Any) -> float:
+                raise ValueError("rejected trial point")
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([1.0])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+        for success_status in (0, 6):
+            with self.subTest(success_status=success_status):
+                fake = FakeIpoptCDLL(solve_hook=lambda st, x0, status=success_status: {"x": [1.0], "status": status})
+                with IpoptCProblem(
+                    n=1, m=0, problem_obj=RecoverableNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
+                ) as nlp:
+                    x, info = nlp.solve([0.5])
+                self.assertEqual(info["status"], success_status)
+                self.assertSeqAlmostEqual(x.tolist(), [1.0])
+
+    def test_callback_keyboard_interrupt_always_reraises(self) -> None:
+        class InterruptedNLP:
+            def objective(self, x: Any) -> float:
+                raise KeyboardInterrupt("user cancelled")
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([1.0])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": 0})
+        with IpoptCProblem(
+            n=1, m=0, problem_obj=InterruptedNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
+        ) as nlp:
+            with self.assertRaisesRegex(KeyboardInterrupt, "user cancelled"):
+                nlp.solve([0.5])
+        self.assertEqual(fake.freed_handles, fake.created_handles)
+
+    def test_compiled_nlsystem_int64_indices_marshal_to_c_int_0based_lower_triangle(self) -> None:
+        """Real CompiledNLSystem (int64 sparse indices) marshals cleanly into 32-bit c_int buffers."""
+        fake = FakeIpoptCDLL(
+            solve_hook=lambda st, x0: {
+                "x": [2.0, 2.0, 1.0],
+                "mult_g": [-1.0, 2.0],
+                "mult_x_L": [0.0, 0.0, 0.0],
+                "mult_x_U": [0.0, 0.0, 0.0],
+                "status": 0,
+                "iterations": 6,
+                "regularization": 0.0,
+            }
+        )
+        with mock.patch("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake)):
+            prob = _instantiate(
+                """
+                Variables z, x, y;
+                Equations obj, c1;
+                obj.. z =e= sqr(x - 3) + sqr(y - 2) + x*y;
+                c1.. x + y =l= 3;
+                Model m /all/;
+                Solve m using NLP min z;
+                """
+            )
+            IPOPTSolver().solve(prob)
+        trace = fake.last_trace
+        self.assertEqual(trace["ok_jac_s"], 1)
+        self.assertEqual(trace["ok_h_s"], 1)
+        self.assertGreater(len(trace["jac_rows"]), 0)
+        self.assertGreater(len(trace["hess_rows"]), 0)
+        # Strictly 0-based and lower-triangle (iRow >= jCol)
+        self.assertGreaterEqual(min(trace["jac_rows"]), 0)
+        self.assertLess(max(trace["jac_rows"]), 2)
+        self.assertGreaterEqual(min(trace["jac_cols"]), 0)
+        self.assertLess(max(trace["jac_cols"]), 3)
+        self.assertTrue(all(r >= c for r, c in zip(trace["hess_rows"], trace["hess_cols"])))
+        self.assertEqual(fake.freed_handles, fake.created_handles)
+
+    def test_free_ipopt_problem_called_on_error_and_idempotent_close(self) -> None:
+        class SimpleNLP:
+            def objective(self, x: Any) -> float:
+                return 0.0
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([0.0])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"raise": RuntimeError("native failure")})
+        nlp = IpoptCProblem(n=1, m=0, problem_obj=SimpleNLP(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(fake))
+        with self.assertRaisesRegex(RuntimeError, "native failure"):
+            try:
+                nlp.solve([0.0])
+            finally:
+                nlp.close()
+                nlp.close()  # idempotent: must not double-free
+
+        self.assertEqual(fake.freed_handles, fake.created_handles)
+        with self.assertRaisesRegex(IpoptLibraryError, "closed"):
+            nlp.solve([0.0])
+
+    def test_create_null_and_set_intermediate_failure_cleanup(self) -> None:
+        class WithIntermediate:
+            def objective(self, x: Any) -> float:
+                return 0.0
+
+            def gradient(self, x: Any) -> Any:
+                return np.array([0.0])
+
+            def constraints(self, x: Any) -> Any:
+                return np.empty(0)
+
+            def intermediate(self, *args: Any) -> bool:
+                return True
+
+        null_fake = FakeIpoptCDLL(return_null_handle=True)
+        with self.assertRaisesRegex(IpoptLibraryError, "NULL"):
+            IpoptCProblem(
+                n=1, m=0, problem_obj=WithIntermediate(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(null_fake)
+            )
+        self.assertEqual(null_fake.freed_handles, [])
+
+        inter_fake = FakeIpoptCDLL(fail_set_intermediate=True)
+        with self.assertRaisesRegex(IpoptLibraryError, "SetIntermediateCallback"):
+            IpoptCProblem(
+                n=1, m=0, problem_obj=WithIntermediate(), lb=[0.0], ub=[1.0], cl=[], cu=[], lib=_bound_fake(inter_fake)
+            )
+        # Handle was freed on SetIntermediateCallback failure
+        self.assertEqual(inter_fake.freed_handles, inter_fake.created_handles)
 
 
-def test_cyipopt_fallback_solve_when_capi_absent(monkeypatch: pytest.MonkeyPatch) -> None:
-    solve_calls: list[Any] = []
-    monkeypatch.setattr(ctypes, "CDLL", mock.Mock(side_effect=OSError("no libipopt")))
-    monkeypatch.setitem(sys.modules, "opengams_ipopt", None)
-    monkeypatch.setitem(sys.modules, "cyipopt", _make_fake_cyipopt_module(solve_calls=solve_calls))
-
-    assert ipopt_backend_info()["backend"] == "cyipopt"
-    prob = _instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
-    res = IPOPTSolver().solve(prob)
-    assert res.model_status == ModelStatus.LOCALLY_OPTIMAL
-    assert len(solve_calls) >= 1
+# ---------------------------------------------------------------------------
+# 2. IPOPTSolver integration: deadline stop, status mapping, leak retry, threading
+# ---------------------------------------------------------------------------
 
 
-def test_missing_numpy_makes_ipopt_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = FakeIpoptCDLL(name="/fake/libipopt.so.3")
-    monkeypatch.setattr(ctypes, "CDLL", lambda path, *a, **kw: fake)
-    monkeypatch.setenv("OPENGAMS_IPOPT_LIB", "/fake/libipopt.so.3")
-    monkeypatch.setattr(capi, "_has_module", lambda name: False if name == "numpy" else True)
+class TestIpoptSolverIntegration(_BaseIpoptTestCase):
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_intermediate_deadline_stop_returns_resource_interrupt(self) -> None:
+        """When reslim=0, intermediate callback returns 0 -> IPOPT status 5 -> RESOURCE_INTERRUPT."""
+        fake = FakeIpoptCDLL(
+            solve_hook=lambda st, x0: {
+                "x": x0,
+                "mult_g": [0.0] * st.m,
+                "status": 0,
+                "intermediate_steps": [(1, 0.0), (2, 0.0)],
+            }
+        )
+        with (
+            mock.patch.object(capi, "load_ipopt_library", lambda required=True: _bound_fake(fake)),
+            mock.patch("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake)),
+        ):
+            prob = _instantiate(
+                "Variables z, x; Equation e; e.. z =e= sqr(x - 1); Model m /all/; m.reslim = 0; Solve m using NLP min z;"
+            )
+            res = IPOPTSolver().solve(prob)
+        self.assertEqual(fake.last_trace["intermediate_returns"], [0])
+        self.assertEqual(res.solve_status, SolveStatus.RESOURCE_INTERRUPT)
+        self.assertEqual(res.model_status, ModelStatus.ERROR_UNKNOWN)
+        self.assertEqual(fake.freed_handles, fake.created_handles)
 
-    info = ipopt_backend_info()
-    assert info["available"] is False
-    assert info["backend"] is None
-    assert "numpy" in (info["reason"] or "").lower()
-    assert IPOPTSolver().is_available() is False
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_error_status_mapping(self) -> None:
+        cases = [
+            (1, SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL),
+            (2, SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE),
+            (5, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+            (-1, SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+            (-4, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+            (-5, SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+            (-10, SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),
+            (-13, SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN),
+            (-199, SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),
+        ]
+        prob = _instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
+        for ipopt_status, expected_solve, expected_model in cases:
+            with self.subTest(ipopt_status=ipopt_status):
+                fake = FakeIpoptCDLL(
+                    solve_hook=lambda st, x0, status=ipopt_status: {
+                        "x": [0.0, 0.0],
+                        "mult_g": [0.0],
+                        "status": status,
+                        "skip_intermediate": True,
+                    }
+                )
+                with mock.patch("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake)):
+                    res = IPOPTSolver().solve(prob)
+                self.assertEqual(res.solve_status, expected_solve)
+                self.assertEqual(res.model_status, expected_model)
+                self.assertEqual(fake.freed_handles, fake.created_handles)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_cns_square_feasible_status_certified(self) -> None:
+        fake = FakeIpoptCDLL(
+            solve_hook=lambda st, x0: {
+                "x": [1.0, 2.0],
+                "mult_g": [0.0, 0.0],
+                "status": 6,  # Feasible_Point_Found
+                "iterations": 3,
+                "regularization": 0.0,
+            }
+        )
+        with mock.patch("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake)):
+            prob = _instantiate(
+                "Variables x, y; Equations e1, e2; e1.. sqr(x) + y =e= 3; e2.. x - y =e= -1; "
+                "Model m /all/; Solve m using CNS;"
+            )
+            res = IPOPTSolver().solve(prob)
+        self.assertEqual(res.solve_status, SolveStatus.NORMAL_COMPLETION)
+        self.assertEqual(res.model_status, ModelStatus.SOLVED)
+        self.assertSeqAlmostEqual(res.primal, [1.0, 2.0])
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_leak_retry_and_ipopt_options_override(self) -> None:
+        """First solve leaks via bound_relax_factor=1e-10; strict retry enforces bound_relax_factor=0.0."""
+        seen_relax: list[float] = []
+        seen_tol: list[float] = []
+
+        def hook(st: FakeIpoptProblemState, x0: list[float]) -> dict[str, Any]:
+            relax = st.num_options["bound_relax_factor"]
+            seen_relax.append(relax)
+            seen_tol.append(st.num_options["tol"])
+            if relax > 0.0:
+                # Slightly violates x >= 0 by 1e-10, leaking 1e9 * 1e-10 = 0.1 into objective
+                x = -1e-10
+                return {
+                    "x": [1e9 * x + x * x, x],
+                    "mult_g": [-1.0],
+                    "mult_x_L": [0.0, 1e9],
+                    "mult_x_U": [0.0, 0.0],
+                    "status": 0,
+                    "iterations": 4,
+                    "regularization": 0.0,
+                }
+            return {
+                "x": [0.0, 0.0],
+                "mult_g": [-1.0],
+                "mult_x_L": [0.0, 1e9],
+                "mult_x_U": [0.0, 0.0],
+                "status": 0,
+                "iterations": 5,
+                "regularization": 0.0,
+            }
+
+        fake = FakeIpoptCDLL(solve_hook=hook)
+        with mock.patch("opengams.solvers.ipopt.load_ipopt_library", lambda required=True: _bound_fake(fake)):
+            prob = _instantiate(
+                "Variables z, x; Equation e; e.. z =e= 1e9*x + sqr(x); x.lo = 0; Model m /all/; Solve m using NLP min z;"
+            )
+            # Also pass custom ipopt_options (including mixed-case BOUND_RELAX_FACTOR that must NOT defeat strict retry)
+            prob.options["ipopt_options"] = {"tol": 1e-11, "BOUND_RELAX_FACTOR": 1e-10}
+            res = IPOPTSolver().solve(prob)
+
+        self.assertEqual(res.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertIsNotNone(res.objective_value)
+        self.assertAlmostEqual(float(res.objective_value), 0.0, delta=1e-9)
+        self.assertSeqAlmostEqual(res.primal, [0.0, 0.0])
+        self.assertEqual(seen_relax, [1e-10, 0.0])
+        self.assertEqual(seen_tol, [1e-11, 1e-11])
+        self.assertEqual(res.iterations, 9)
+        self.assertEqual(fake.freed_handles, fake.created_handles)
+
+    @unittest.skipIf(np is None, "numpy not installed")
+    def test_cyipopt_fallback_solve_when_capi_absent(self) -> None:
+        solve_calls: list[Any] = []
+        with (
+            mock.patch.object(ctypes, "CDLL", mock.Mock(side_effect=OSError("no libipopt"))),
+            mock.patch.dict(
+                sys.modules,
+                {"opengams_ipopt": None, "cyipopt": _make_fake_cyipopt_module(solve_calls=solve_calls)},
+            ),
+        ):
+            self.assertEqual(ipopt_backend_info()["backend"], "cyipopt")
+            prob = _instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
+            res = IPOPTSolver().solve(prob)
+        self.assertEqual(res.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertGreaterEqual(len(solve_calls), 1)
+
+    def test_one_thread_sets_and_restores_openblas_env(self) -> None:
+        all_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+        for var in all_vars:
+            os.environ.pop(var, None)
+        with _one_thread():
+            for var in all_vars:
+                self.assertEqual(os.environ.get(var), "1")
+        for var in all_vars:
+            self.assertNotIn(var, os.environ)
+
+        # Explicit user settings are preserved
+        os.environ["OMP_NUM_THREADS"] = "2"
+        os.environ["OPENBLAS_NUM_THREADS"] = "4"
+        with _one_thread():
+            self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "2")
+            self.assertEqual(os.environ.get("OPENBLAS_NUM_THREADS"), "4")
+        self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "2")
+        self.assertEqual(os.environ.get("OPENBLAS_NUM_THREADS"), "4")
+
+    def test_cdll_load_sets_single_thread_env_during_dlopen(self) -> None:
+        observed: dict[str, Optional[str]] = {}
+        fake = FakeIpoptCDLL(name="/fake/libipopt.so.3")
+
+        def spy_cdll(path: str, *args: Any, **kwargs: Any) -> Any:
+            for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+                observed[var] = os.environ.get(var)
+            return fake
+
+        for var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+            os.environ.pop(var, None)
+        os.environ["OPENGAMS_IPOPT_LIB"] = "/fake/libipopt.so.3"
+        with mock.patch.object(ctypes, "CDLL", spy_cdll):
+            load_ipopt_library(required=True)
+
+        self.assertEqual(
+            observed,
+            {
+                "OMP_NUM_THREADS": "1",
+                "OPENBLAS_NUM_THREADS": "1",
+                "MKL_NUM_THREADS": "1",
+                "VECLIB_MAXIMUM_THREADS": "1",
+            },
+        )
+        for var in observed:
+            self.assertNotIn(var, os.environ)
 
 
-def test_nothing_installed_reports_unavailable(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ctypes, "CDLL", mock.Mock(side_effect=OSError("missing")))
-    monkeypatch.setattr(capi, "_has_module", lambda name: name == "numpy")
-    info = ipopt_backend_info()
-    assert info == {
-        "available": False,
-        "backend": None,
-        "library_path": None,
-        "version": None,
-        "reason": "No IPOPT backend found (checked opengams-ipopt bundled library, system libipopt, and cyipopt)",
-    }
-    assert IPOPTSolver().is_available() is False
+# ---------------------------------------------------------------------------
+# 3. Library discovery precedence, ipopt_backend_info(), and doctor integration
+# ---------------------------------------------------------------------------
 
 
-def test_candidate_system_library_names_per_platform() -> None:
-    assert _candidate_system_libraries("linux")[:2] == ["libipopt.so.3", "libipopt.so"]
-    assert _candidate_system_libraries("darwin")[:2] == ["libipopt.3.dylib", "libipopt.dylib"]
-    assert _candidate_system_libraries("win32")[:2] == ["ipopt-3.dll", "ipopt.dll"]
+class TestIpoptDiscoveryAndDoctorIntegration(_BaseIpoptTestCase):
+    def test_discovery_precedence_env_over_bundled_over_system_over_cyipopt(self) -> None:
+        real_has_module = capi._has_module
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            env_path = tmp_path / "libipopt.so.3.14.16"
+            bundled_path = tmp_path / "bundled" / "libipopt.3.dylib"
+            preload_log: list[str] = []
+
+            env_fake = FakeIpoptCDLL(name=str(env_path))
+            bundled_fake = FakeIpoptCDLL(name=str(bundled_path))
+            system_fake = FakeIpoptCDLL(name="libipopt.so.3")
+
+            available_libs: dict[str, FakeIpoptCDLL] = {
+                str(env_path): env_fake,
+                str(bundled_path): bundled_fake,
+                "libipopt.so.3": system_fake,
+                "libipopt.3.dylib": system_fake,
+                "ipopt-3.dll": system_fake,
+            }
+
+            def fake_cdll(path: str, *args: Any, **kwargs: Any) -> Any:
+                if path in available_libs:
+                    return available_libs[path]
+                raise OSError(f"cannot open {path}")
+
+            with (
+                mock.patch.object(ctypes, "CDLL", fake_cdll),
+                mock.patch.object(
+                    capi,
+                    "_has_module",
+                    side_effect=lambda name: True if name == "numpy" else real_has_module(name),
+                ),
+                mock.patch.dict(
+                    sys.modules,
+                    {
+                        "opengams_ipopt": _make_fake_bundled_module(
+                            bundled_path, ipopt_version="3.14.17", preload_log=preload_log
+                        ),
+                        "cyipopt": _make_fake_cyipopt_module(),
+                    },
+                ),
+            ):
+                # (a) OPENGAMS_IPOPT_LIB wins over everything
+                os.environ["OPENGAMS_IPOPT_LIB"] = str(env_path)
+                info = ipopt_backend_info()
+                self.assertEqual(
+                    info,
+                    {
+                        "available": True,
+                        "backend": "system_capi",
+                        "library_path": str(env_path),
+                        "version": "3.14.16",
+                        "reason": None,
+                    },
+                )
+                self.assertTrue(IPOPTSolver().is_available())
+
+                # (b) Unset env -> bundled opengams_ipopt wins over system and cyipopt
+                os.environ.pop("OPENGAMS_IPOPT_LIB", None)
+                info = ipopt_backend_info()
+                self.assertTrue(info["available"])
+                self.assertEqual(info["backend"], "bundled")
+                self.assertEqual(info["library_path"], str(bundled_path))
+                self.assertEqual(info["version"], "3.14.17")
+                self.assertIsNone(info["reason"])
+                self.assertEqual(preload_log, ["preloaded"])
+
+                # (c) Un-staged opengams_ipopt -> falls through to system libipopt
+                sys.modules["opengams_ipopt"] = _make_fake_bundled_module(bundled_path, raise_not_found=True)
+                info = ipopt_backend_info()
+                self.assertTrue(info["available"])
+                self.assertEqual(info["backend"], "system_capi")
+                self.assertIsNone(info["reason"])
+
+                # (d) No system libipopt -> automatic fallback to cyipopt
+                available_libs.clear()
+                clear_library_cache()
+                info = ipopt_backend_info()
+                self.assertTrue(info["available"])
+                self.assertEqual(info["backend"], "cyipopt")
+                self.assertEqual(info["version"], "1.5.0")
+                self.assertIsNone(info["reason"])
+
+    def test_invalid_env_var_raises_and_does_not_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            bundled_path = tmp_path / "libipopt.so.3"
+            missing_path = str(tmp_path / "does_not_exist.so")
+            os.environ["OPENGAMS_IPOPT_LIB"] = missing_path
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "opengams_ipopt": _make_fake_bundled_module(bundled_path),
+                    "cyipopt": _make_fake_cyipopt_module(),
+                },
+            ):
+                with self.assertRaisesRegex(IpoptLibraryError, "OPENGAMS_IPOPT_LIB"):
+                    load_ipopt_library(required=False)
+
+                info = ipopt_backend_info()
+                self.assertFalse(info["available"])
+                self.assertIsNone(info["backend"])
+                self.assertEqual(info["library_path"], missing_path)
+                self.assertIn("OPENGAMS_IPOPT_LIB", info["reason"] or "")
+                self.assertFalse(IPOPTSolver().is_available())
+
+    def test_missing_symbols_in_env_library_raises_clear_error(self) -> None:
+        class IncompleteLib:
+            _name = "/fake/incomplete.so"
+
+            def CreateIpoptProblem(self, *args: Any) -> int:
+                return 1
+
+        os.environ["OPENGAMS_IPOPT_LIB"] = "/fake/incomplete.so"
+        with mock.patch.object(ctypes, "CDLL", lambda path, *a, **kw: IncompleteLib()):
+            with self.assertRaisesRegex(IpoptLibraryError, "missing required IPOPT C-API symbols"):
+                load_ipopt_library(required=True)
+
+            info = ipopt_backend_info()
+            self.assertFalse(info["available"])
+            self.assertIsNone(info["backend"])
+            self.assertIn("missing required IPOPT C-API symbols", info["reason"] or "")
+
+    def test_missing_numpy_makes_ipopt_unavailable(self) -> None:
+        fake = FakeIpoptCDLL(name="/fake/libipopt.so.3")
+        os.environ["OPENGAMS_IPOPT_LIB"] = "/fake/libipopt.so.3"
+        with (
+            mock.patch.object(ctypes, "CDLL", lambda path, *a, **kw: fake),
+            mock.patch.object(capi, "_has_module", lambda name: False if name == "numpy" else True),
+        ):
+            info = ipopt_backend_info()
+            self.assertFalse(info["available"])
+            self.assertIsNone(info["backend"])
+            self.assertIn("numpy", (info["reason"] or "").lower())
+            self.assertFalse(IPOPTSolver().is_available())
+
+    def test_nothing_installed_reports_unavailable(self) -> None:
+        with (
+            mock.patch.object(ctypes, "CDLL", mock.Mock(side_effect=OSError("missing"))),
+            mock.patch.object(capi, "_has_module", lambda name: name == "numpy"),
+        ):
+            info = ipopt_backend_info()
+            self.assertEqual(
+                info,
+                {
+                    "available": False,
+                    "backend": None,
+                    "library_path": None,
+                    "version": None,
+                    "reason": (
+                        "No IPOPT backend found (checked opengams-ipopt bundled library, system libipopt, and cyipopt)"
+                    ),
+                },
+            )
+            self.assertFalse(IPOPTSolver().is_available())
+
+    def test_candidate_system_library_names_per_platform(self) -> None:
+        self.assertEqual(_candidate_system_libraries("linux")[:2], ["libipopt.so.3", "libipopt.so"])
+        self.assertEqual(_candidate_system_libraries("darwin")[:2], ["libipopt.3.dylib", "libipopt.dylib"])
+        self.assertEqual(_candidate_system_libraries("win32")[:2], ["ipopt-3.dll", "ipopt.dll"])
+
+    def test_doctor_integrates_with_ipopt_backend_info_and_real_opengams_ipopt(self) -> None:
+        """Combined check: doctor -> ipopt_backend_info() -> real opengams_ipopt package."""
+        real_has_module = capi._has_module
+        pkg_str = str(_OPENGAMS_IPOPT_PKG_DIR)
+        added_to_path = False
+        if pkg_str not in sys.path:
+            sys.path.insert(0, pkg_str)
+            added_to_path = True
+        try:
+            sys.modules.pop("opengams_ipopt", None)
+            sys.modules.pop("opengams_ipopt._version", None)
+            opengams_ipopt = importlib.import_module("opengams_ipopt")
+
+            with tempfile.TemporaryDirectory() as td:
+                libs_dir = Path(td) / "_libs"
+                libs_dir.mkdir()
+                staged_lib = libs_dir / "libipopt.so.3"
+                staged_lib.write_bytes(b"fake-ipopt-binary")
+                (libs_dir / "_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "library_filename": "libipopt.so.3",
+                            "ipopt_version": "3.14.17",
+                            "platform": "test_platform",
+                            "preload_order": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                fake_cdll = FakeIpoptCDLL(name=str(staged_lib.resolve()))
+                fake_openpyxl = types.ModuleType("openpyxl")
+                fake_openpyxl.__version__ = "3.1.5"  # type: ignore[attr-defined]
+
+                with (
+                    mock.patch.object(opengams_ipopt, "libs_dir", return_value=libs_dir),
+                    mock.patch.object(ctypes, "CDLL", return_value=fake_cdll),
+                    mock.patch.object(
+                        capi,
+                        "_has_module",
+                        side_effect=lambda name: True if name == "numpy" else real_has_module(name),
+                    ),
+                    mock.patch.dict(sys.modules, {"opengams_ipopt": opengams_ipopt, "openpyxl": fake_openpyxl}),
+                ):
+                    report = run_doctor(manage=True, target_dir=td, run_smoke=False, min_free_mb=0)
+                    checks_by_name = {c.name: c for c in report.checks}
+                    ipopt_chk = checks_by_name["ipopt"]
+                    self.assertEqual(ipopt_chk.status, "ok")
+                    self.assertIn("bundled", ipopt_chk.summary)
+                    self.assertIn("3.14.17", ipopt_chk.summary)
+                    self.assertIn(str(staged_lib.resolve()), ipopt_chk.detail)
+                    self.assertTrue(report.ok)
+                    self.assertTrue(report.ready_for_manage)
+
+                    # Invalid OPENGAMS_IPOPT_LIB must override bundled and fail doctor --manage
+                    os.environ["OPENGAMS_IPOPT_LIB"] = str(Path(td) / "missing_libipopt.so")
+                    clear_library_cache()
+                    with mock.patch.object(ctypes, "CDLL", side_effect=OSError("missing")):
+                        bad_report = run_doctor(manage=True, target_dir=td, run_smoke=False, min_free_mb=0)
+                    bad_ipopt = {c.name: c for c in bad_report.checks}["ipopt"]
+                    self.assertEqual(bad_ipopt.status, "fail")
+                    self.assertIn("OPENGAMS_IPOPT_LIB", bad_ipopt.detail)
+                    self.assertFalse(bad_report.ok)
+                    self.assertFalse(bad_report.ready_for_manage)
+        finally:
+            sys.modules.pop("opengams_ipopt", None)
+            sys.modules.pop("opengams_ipopt._version", None)
+            if added_to_path and pkg_str in sys.path:
+                sys.path.remove(pkg_str)
 
 
 # ---------------------------------------------------------------------------
@@ -1093,37 +1212,43 @@ def test_candidate_system_library_names_per_platform() -> None:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.skipif(not ipopt_backend_info()["available"], reason="No real IPOPT backend installed")
-def test_live_ipopt_nlp_and_cns() -> None:
-    ctx_nlp = GAMSRuntime(forced_solver="ipopt").run_source(
-        """
-        Variables z, x, y;
-        Equations obj, c1;
-        obj.. z =e= sqr(x - 3) + sqr(y - 2);
-        c1.. x + y =l= 3;
-        x.l = 0; y.l = 0;
-        Model m /all/;
-        Solve m using NLP minimizing z;
-        """
-    )
-    res_nlp = ctx_nlp.solves[0].result
-    assert res_nlp.model_status == ModelStatus.LOCALLY_OPTIMAL, res_nlp.message
-    assert ctx_nlp.vars["x"].level[()] == pytest.approx(2.0, abs=1e-6)
-    assert ctx_nlp.vars["y"].level[()] == pytest.approx(1.0, abs=1e-6)
-    assert res_nlp.objective_value == pytest.approx(2.0, abs=1e-6)
+@unittest.skipIf(np is None or not ipopt_backend_info()["available"], "No real IPOPT backend installed")
+class TestLiveIpopt(_BaseIpoptTestCase):
+    def test_live_ipopt_nlp_and_cns(self) -> None:
+        ctx_nlp = GAMSRuntime(forced_solver="ipopt").run_source(
+            """
+            Variables z, x, y;
+            Equations obj, c1;
+            obj.. z =e= sqr(x - 3) + sqr(y - 2);
+            c1.. x + y =l= 3;
+            x.l = 0; y.l = 0;
+            Model m /all/;
+            Solve m using NLP minimizing z;
+            """
+        )
+        res_nlp = ctx_nlp.solves[0].result
+        self.assertEqual(res_nlp.model_status, ModelStatus.LOCALLY_OPTIMAL, res_nlp.message)
+        self.assertAlmostEqual(ctx_nlp.vars["x"].level[()], 2.0, delta=1e-6)
+        self.assertAlmostEqual(ctx_nlp.vars["y"].level[()], 1.0, delta=1e-6)
+        self.assertIsNotNone(res_nlp.objective_value)
+        self.assertAlmostEqual(float(res_nlp.objective_value), 2.0, delta=1e-6)
 
-    ctx_cns = GAMSRuntime(forced_solver="ipopt").run_source(
-        """
-        Variables x, y;
-        Equations e1, e2;
-        e1.. sqr(x) + y =e= 3;
-        e2.. x - y =e= -1;
-        x.l = 2; y.l = 2;
-        Model m /all/;
-        Solve m using CNS;
-        """
-    )
-    res_cns = ctx_cns.solves[0].result
-    assert res_cns.model_status == ModelStatus.SOLVED, res_cns.message
-    assert ctx_cns.vars["x"].level[()] == pytest.approx(1.0, abs=1e-6)
-    assert ctx_cns.vars["y"].level[()] == pytest.approx(2.0, abs=1e-6)
+        ctx_cns = GAMSRuntime(forced_solver="ipopt").run_source(
+            """
+            Variables x, y;
+            Equations e1, e2;
+            e1.. sqr(x) + y =e= 3;
+            e2.. x - y =e= -1;
+            x.l = 2; y.l = 2;
+            Model m /all/;
+            Solve m using CNS;
+            """
+        )
+        res_cns = ctx_cns.solves[0].result
+        self.assertEqual(res_cns.model_status, ModelStatus.SOLVED, res_cns.message)
+        self.assertAlmostEqual(ctx_cns.vars["x"].level[()], 1.0, delta=1e-6)
+        self.assertAlmostEqual(ctx_cns.vars["y"].level[()], 2.0, delta=1e-6)
+
+
+if __name__ == "__main__":
+    unittest.main()
