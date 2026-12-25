@@ -238,3 +238,14 @@ For commercial solver names in existing `.gms` files:
 - `conopt*`, `knitro`, `minos`, `snopt` fall back to `ipopt` with a logged notice (and error if `ipopt` is not installed).
 - `path`, `miles`, `nlpec` fall back to the MCP solver chain with a logged notice.
 - `dicopt`, `sbb`, `baron`, `scip` (when `pyscipopt` is not installed), `shot`, etc. fall back to `minlp` with a logged notice.
+
+---
+
+## 8. Next Steps: Worked Tutorials
+
+Ready to build complete, multi-step models? See the [Worked Tutorials Index](tutorials/README.md) for four zero-dependency end-to-end guides:
+
+1. [Scenario-Driven Multi-Period `.gms` Workflows (LP, MIP, NLP)](tutorials/01_gms_scenarios.md)
+2. [Algebraic Modeling in Python (`OpenGAMSPy`)](tutorials/02_opengamspy.md)
+3. [Binary GDX v7, OGDX JSON/CSV, and GAMS Connect ETL](tutorials/03_gdx_ogdx_connect.md)
+4. [Economic MCP Equilibrium Models](tutorials/04_mcp_equilibrium.md)
