@@ -18,13 +18,16 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Run zero-dependency test suite
@@ -38,9 +41,12 @@ jobs:
   test-external-solvers:
     name: Test with Optional Solvers (SciPy + HiGHS)
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install GLPK CLI (glpsol)
@@ -56,10 +62,13 @@ jobs:
   test-ipopt:
     name: Test with IPOPT
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 20
     # cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
     container: python:3.13-trixie
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - name: Install IPOPT and package with the ipopt extra
         run: |
           apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
@@ -70,9 +79,12 @@ jobs:
   package-check:
     name: Package Check
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.12"
       - name: Install build and twine

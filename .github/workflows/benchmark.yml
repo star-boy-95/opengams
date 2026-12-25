@@ -40,7 +40,9 @@ jobs:
       BENCH_OUT_DIR: /tmp/opengams-benchmark-out
       CORPUS_CACHE_DIR: /tmp/opengams-corpus-cache
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Install system solver libraries and optional Python backends
         run: |
@@ -97,7 +99,7 @@ jobs:
 
       - name: Upload benchmark JSON and Markdown reports
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: opengams-benchmark-${{ github.event_name == 'schedule' && 'corpus' || inputs.scope || 'builtin' }}
           path: |
@@ -112,7 +114,9 @@ jobs:
     timeout-minutes: 20
     container: python:3.13-trixie
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Check Debian Trixie apt packaging for COIN-OR Bonmin
         run: |
