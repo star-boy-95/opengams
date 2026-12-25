@@ -267,12 +267,20 @@ def _range(text: str) -> tuple[str, int, int, Optional[int], Optional[int]]:
 # ---------------------------------------------------------------------------------- reading a workbook
 
 
-def _openpyxl() -> Any:
+def require_openpyxl(context: str = "gdxxrw") -> Any:
+    """Verify openpyxl is importable before opening, truncating, creating, or writing any workbook."""
     try:
         import openpyxl
     except ImportError:
-        raise OpenGAMSError("gdxxrw needs openpyxl for Excel files: pip install opengams[excel]") from None
+        raise OpenGAMSError(
+            f"{context} needs openpyxl for Excel files: pip install opengams[excel] "
+            '(or uv tool install "opengams[manage]")'
+        ) from None
     return openpyxl
+
+
+def _openpyxl() -> Any:
+    return require_openpyxl("gdxxrw")
 
 
 def _parts(path: str) -> dict[str, bytes]:
@@ -1348,6 +1356,7 @@ def _index(book: _Book, where: str, command: _Command, notes: _Notes) -> None:
 def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     from .binary import write_gdx
 
+    require_openpyxl("gdxxrw")
     book = _Book(source)
     if "index" in command.opts:
         _index(book, command.opts["index"], command, notes)
@@ -1758,6 +1767,7 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
 def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> None:
     from .binary import GdxFile
 
+    require_openpyxl("gdxxrw")
     if "index" in command.opts:
         raise OpenGAMSError("gdxxrw: index= is only supported when reading Excel")
     entries = _without_unranged(command.entries, notes)
@@ -1778,7 +1788,6 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
                 raise OpenGAMSError(f"gdxxrw: {entry.kind}={entry.name} does not fit a {symbol.kind}{hint}")
             loaded.append((entry, symbol))
 
-    _openpyxl()
     target = os.path.realpath(target)
     exists = os.path.exists(target)
     if not exists and not target.lower().endswith(".xlsx"):
@@ -1796,6 +1805,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
 
 def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
     """Write (symbol, range, rdim) over the cells of a workbook, new or old; other cells stay, as with GAMS Connect."""
+    require_openpyxl("Excel overlay")
     path = os.path.realpath(path)
     first = _range(items[0][1])[0] or "Sheet1" if items else "Sheet1"
     book = _Workbook(_parts(path) if os.path.exists(path) else _blank_workbook(first))
@@ -1808,6 +1818,7 @@ def overlay(path: str, items: list[tuple[GdxSymbol, str, int]]) -> None:
 
 def put_cells(path: str, cells: list[tuple[str, int, int, Any]]) -> None:
     """Set single cells (sheet, row, column, text or number) of a workbook, new or old."""
+    require_openpyxl("Excel cell update")
     path = os.path.realpath(path)
     book = _Workbook(_parts(path) if os.path.exists(path) else _blank_workbook(cells[0][0]))
     for sheet, row, column, value in cells:
@@ -1861,6 +1872,7 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         # only a different spelling of the same path: a finder may search include folders too
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
+        require_openpyxl("gdxxrw")
         (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
     except OpenGAMSError:
         raise

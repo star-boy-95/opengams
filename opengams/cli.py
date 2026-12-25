@@ -228,6 +228,23 @@ def _cmd_library(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    from opengams.doctor import run_doctor
+
+    report = run_doctor(
+        manage=args.manage,
+        target_dir=Path(args.target_dir) if args.target_dir else None,
+        run_smoke=not args.no_smoke,
+        min_free_mb=args.min_free_mb,
+    )
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.format_text())
+    ready = report.ready_for_manage if args.manage else report.ok
+    return 0 if ready else 1
+
+
 def _cmd_studio(args: argparse.Namespace) -> int:
     from opengams.studio.server import run_studio_server
 
@@ -301,6 +318,29 @@ def build_parser() -> argparse.ArgumentParser:
     p_slv = sub.add_parser("solvers", help="List built-in and detected external solvers")
     p_slv.add_argument("--json", action="store_true")
     p_slv.set_defaults(func=_cmd_solvers)
+
+    p_doc = sub.add_parser("doctor", help="Check Python, solvers, Excel support, permissions, and smoke solves")
+    p_doc.add_argument(
+        "--manage",
+        action="store_true",
+        help="Require full MANAGE workflow dependencies (IPOPT and openpyxl)",
+    )
+    p_doc.add_argument(
+        "--dir",
+        dest="target_dir",
+        default=None,
+        metavar="PATH",
+        help="Directory to check for disk space and write permissions (default: current directory)",
+    )
+    p_doc.add_argument("--no-smoke", action="store_true", help="Skip built-in LP and IPOPT NLP smoke solves")
+    p_doc.add_argument("--json", action="store_true", help="Print structured diagnostic report as JSON")
+    p_doc.add_argument(
+        "--min-free-mb",
+        type=int,
+        default=500,
+        help="Minimum required free disk space in MB (default: 500)",
+    )
+    p_doc.set_defaults(func=_cmd_doctor)
 
     p_lib = sub.add_parser("library", help="Browse and run built-in GAMS Model Library examples")
     p_lib.add_argument("lib_action", choices=["list", "show", "run"])
