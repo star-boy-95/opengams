@@ -21,7 +21,7 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
-from opengams.solvers.duality import is_unproven
+from opengams.solvers.duality import _Claim, is_unproven
 from opengams.solvers.simplex import SimplexLPSolver
 
 
@@ -124,6 +124,10 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 options=sub_opts,
             )
             return self.lp_solver.solve(sub_prob)
+
+        def _proof_tol(value: float) -> float:
+            """The gap that still counts as none."""
+            return min(OPT_PROOF_TOL, max(optca, optcr * abs(value)))
 
         def _most_fractional(
             primal: list[float],
@@ -238,7 +242,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     # If rounding worsened the objective relative to node relaxation AND
                     # some discrete variable had tiny fractionality, we MUST still branch
                     # so we don't miss a strictly better integer solution (e.g. x=1 vs x=0)!
-                    round_proof_tol = 0.0 if (optca == 0.0 and optcr == 0.0) else OPT_PROOF_TOL
+                    round_proof_tol = _proof_tol(fixed_obj)
                     branch = None
                     if fixed_obj > node_obj + round_proof_tol:
                         branch = _most_fractional(lp_res.primal, node_bounds, tol=BRANCH_EPS)
@@ -328,6 +332,16 @@ class BranchAndBoundMIPSolver(SolverBackend):
                     solve_time=elapsed,
                     message="Root LP relaxation is unbounded, but no feasible integer solution exists",
                 )
+            if feas_res.has_feasible_solution and _Claim(problem, feas_res, self.lp_solver.solve).snapped(feas_res.primal[:-1]) is None:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                    model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                    iterations=total_iters,
+                    nodes=nodes_explored,
+                    solve_time=elapsed,
+                    message="The LP relaxation is unbounded, but integer points are only feasible within tolerances",
+                )
             if feas_res.has_feasible_solution:
                 return SolveResult(
                     solver_name=self.name,
@@ -396,8 +410,6 @@ class BranchAndBoundMIPSolver(SolverBackend):
         else:
             _enqueue_children(base_bounds, frac_root[0], frac_root[1], root_bound)
 
-        zero_gap_requested = (optca == 0.0 and optcr == 0.0)
-        proof_tol = 0.0 if zero_gap_requested else OPT_PROOF_TOL
 
         hit_limit = False
 
@@ -410,7 +422,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             # Bound pruning with optcr / optca
             if best_result is not None:
-                eff_proof = 0.0 if zero_gap_requested else proof_tol
+                eff_proof = _proof_tol(best_incumbent_obj)
                 if node.priority >= best_incumbent_obj - eff_proof:
                     # Strictly fathomed: all remaining nodes in min-heap have priority >= node.priority
                     heap.clear()
@@ -444,7 +456,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
             node_obj = sense_sign * res.objective_value
             if best_result is not None:
-                eff_proof = 0.0 if zero_gap_requested else proof_tol
+                eff_proof = _proof_tol(best_incumbent_obj)
                 if node_obj >= best_incumbent_obj - eff_proof:
                     continue
                 gap_abs = best_incumbent_obj - node_obj
@@ -463,7 +475,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                         best_incumbent_obj = fixed_obj
                         best_result = verified_res
                     else:
-                        imp_tol = 0.0 if zero_gap_requested else 1e-12
+                        imp_tol = min(1e-12, _proof_tol(best_incumbent_obj))
                         if fixed_obj < best_incumbent_obj - imp_tol:
                             best_incumbent_obj = fixed_obj
                             best_result = verified_res
@@ -521,7 +533,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             not hit_limit
             and not had_interrupted_node
             and not heap
-            and gap_abs <= OPT_PROOF_TOL
+            and gap_abs <= _proof_tol(best_incumbent_obj)
         )
 
         if proven_optimal:
@@ -537,7 +549,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             elif had_interrupted_node:
                 sstat = interrupted_solve_status or SolveStatus.ITERATION_INTERRUPT
                 msg = f"Feasible integer solution found with interrupted node(s) (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
-            elif pruned_by_tol or gap_abs > OPT_PROOF_TOL:
+            elif pruned_by_tol or gap_abs > _proof_tol(best_incumbent_obj):
                 sstat = SolveStatus.NORMAL_COMPLETION
                 msg = f"Feasible integer solution within optcr/optca tolerance (gap={mip_gap:.4%}, abs_gap={gap_abs:.3e}, {nodes_explored} nodes)"
             else:

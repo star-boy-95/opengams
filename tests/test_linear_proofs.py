@@ -13,6 +13,7 @@ import time
 import unittest
 from fractions import Fraction
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from opengams import run_gams
@@ -20,6 +21,7 @@ from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
 from opengams.solvers.duality import _solve_exactly, is_unproven
+from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
 
@@ -93,7 +95,9 @@ class LinearCase:
             text = (f"Set i / i1*i{rows} /; Positive Variables x, y; Variable z; Equations o, t, e(i); o.. z =e= x; t.. x =e= y; "
                     "e(i).. x - 0.99999999999999*y =l= 1; Model m /all/; Solve m using LP " + sense + " z;")
             result = run_gams(text, solver=self.lp or None).solves[-1].result
-            self.assertIn(result.model_status, (OPTIMAL,) if self.settles and rows == 248 else (OPTIMAL, UNDECIDED), result.message)
+            if self.settles:
+                self.assertEqual(result.model_status, OPTIMAL if rows == 248 else UNDECIDED, result.message)
+            self.assertNotIn(result.model_status, (UNBOUNDED, *CLAIMS_INFEASIBLE), result.message)
 
     def test_unbounded_is_proven(self):
         """Also for many rows, but not without a feasible point."""
@@ -108,6 +112,27 @@ class LinearCase:
                 self.assertIn(result.model_status, allowed, result.message)
         for result in self.solves([(POSITIVE, "obj.. z =e= x + y; e.. x - y =l= 3; f.. x - y =g= 4;", "maximizing")]):
             self.assertNotEqual(result.model_status, UNBOUNDED, result.message)
+
+    def test_unbounded_needs_an_exact_point(self):
+        """y <= 0 and y >= 1e-9 hold within the tolerances of all solvers, but there is no such y."""
+        for declare, rows in (
+            (FREE, "obj.. z =e= x; e.. y =l= 0; f.. y =g= 1e-9;"),
+            (FREE + "Binary Variable c; ", "obj.. z =e= x; e.. y =l= c; f.. y =g= 1e-9; g.. c =l= 0.5;"),  # the LP has one, with c = 0.5
+        ):
+            for kind in ("MIP",) if "Binary" in declare else ("LP", "MIP"):
+                text = source(kind, declare, rows, "maximizing")
+                result = run_gams(text, solver=(self.lp if kind == "LP" else self.mip) or None).solves[-1].result
+                self.assertNotEqual(result.model_status, UNBOUNDED, result.message)
+
+    def test_far_from_zero_a_gap_is_no_rounding(self):
+        """1000 more is not much for 1e14, but improves the objective by 1e-7."""
+        for gap in ("0", "1e-9"):
+            text = ("Positive Variables x, y; Variable z; x.lo = 1e14; y.lo = 1e14; x.up = 1e14 + 1000; y.up = 1e14 + 1000; Equations o, e;"
+                    f"o.. z =e= {TINY}; e.. x =e= y; Model m /all/; m.optCa = {gap}; m.optCr = 0; Solve m using LP minimizing z;")
+            result = run_gams(text, solver=self.lp or None).solves[-1].result
+            if self.settles or result.model_status == OPTIMAL:
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertEqual(result.primal, [-10000.0000001, 1e14 + 1000, 1e14 + 1000])
 
     def test_zero_gap(self):
         """x = y = 1000 is better than x = y = 0, but only by 1e-7."""
@@ -346,12 +371,47 @@ class ProofTests(unittest.TestCase):
                 result = run_gams(text.format(rows, gap=gap), solver="highs").solves[-1].result
                 self.assertEqual(result.model_status, expected, (rows, gap, result.message))
 
+    def test_mip_with_a_small_gap(self):
+        """An external solver finds x = y = low, but x = y = low + 1000 is better by 1e-7. That is more than was asked for."""
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+        simplex = SimplexLPSolver(prove=False)
+        for low, bound, optca, optcr in ((0, "z.lo = -1;", "1e-9", "0"), (0, "", "0", "1e-6"), (1000000, "", "0", "0"), (1000000, "", "1e-9", "0")):
+            def answer(self, problem):
+                if problem.problem_type != ProblemType.MIP:
+                    return simplex.solve(problem)
+                value = 1000 * low - 1000.0000000001 * low
+                return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, value, [value, float(low), float(low)])
+
+            text = (f"Integer Variables x, y; Variable z; x.lo = {low}; y.lo = {low}; x.up = {low + 1000}; y.up = {low + 1000}; {bound}"
+                    f"Equations o, e; o.. z =e= {TINY}; e.. x =e= y; Model m /all/; m.optCa = {optca}; m.optCr = {optcr};"
+                    "Solve m using MIP minimizing z;")
+            with self.subTest(low=low, optca=optca, optcr=optcr), mock.patch.object(highs, "_solve", answer), \
+                    mock.patch.object(highs, "is_available", lambda self: True):
+                self.assertTrue(is_unproven(run_gams(text, solver="highs").solves[-1].result))
+                result = run_gams(text).solves[-1].result
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, -1e-10 * (low + 1000), delta=1e-12)
+
+    def test_solver_errors(self):
+        """HiGHS may give up with an error, which says nothing about the model."""
+        problem = run_gams(source("LP", FREE, "obj.. z =e= x; e.. x =g= 1;"), solver="simplex").solves[-1].problem
+        names = ("kOptimal", "kInfeasible", "kUnbounded", "kUnboundedOrInfeasible", "kUnknown", "kSolveError", "kPresolveError", "kPostsolveError")
+        module = SimpleNamespace(HighsModelStatus=SimpleNamespace(**{name: name for name in names}))
+        for status in ("kUnknown", "kSolveError", "kPresolveError", "kPostsolveError"):
+            result = _interpret_highs_result(problem, module, status, SimpleNamespace(col_value=[1.0] * 3), SimpleNamespace(), 0.0, "highs")
+            self.assertTrue(is_unproven(result), status)
+        for message, expected in (("Unknown", True), ("Solve error", True), ("Unbounded or Infeasible", False)):
+            self.assertEqual(_highs_gave_up(SimpleNamespace(message=f"(HiGHS Status 1: model_status is {message}; primal_status is None)")), expected)
+
     def test_verdict_of_the_glpk_presolver(self):
-        """It is only printed. The solution file calls the solution undefined."""
+        """GLPK 5.0 only prints it. The solution file calls the solution undefined."""
         glpk = DEFAULT_REGISTRY._solvers["glpk"]
         problem = run_gams(source("LP", POSITIVE, "obj.. z =e= x; e.. x + y =l= 1; f.. x + 2*y =g= 3;"), solver="simplex").solves[-1].problem
-        for text, expected in (("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INFEASIBLE), ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", UNBOUNDED),
-                               ("", ModelStatus.NO_SOLUTION)):
+        for text, expected in (
+            ("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INFEASIBLE), ("LP HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INFEASIBLE),
+            ("PROBLEM HAS NO FEASIBLE SOLUTION", ModelStatus.INFEASIBLE), ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", UNBOUNDED),
+            ("LP HAS UNBOUNDED PRIMAL SOLUTION", UNBOUNDED), ("PROBLEM HAS UNBOUNDED SOLUTION", UNBOUNDED), ("", ModelStatus.NO_SOLUTION),
+        ):
             def run(cmd, **options):
                 Path(cmd[cmd.index("-w") + 1]).write_text("s bas 3 3 u u 0\ne o f\n")
                 return subprocess.CompletedProcess(cmd, 0, f"GLPK Simplex Optimizer\n{text}\n", "")

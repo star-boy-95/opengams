@@ -709,7 +709,7 @@ def _interpret_highs_result(
     k_time = getattr(ms_enum, "kTimeLimit", None)
     k_iter = getattr(ms_enum, "kIterationLimit", None)
     k_nodes = getattr(ms_enum, "kSolutionLimit", None)  # also what a node limit ends with
-    k_unknown = getattr(ms_enum, "kUnknown", None)
+    gave_up = [getattr(ms_enum, name, None) for name in ("kUnknown", "kSolveError", "kPresolveError", "kPostsolveError")]
 
     col_values = list(getattr(sol, "col_value", ()))
     col_duals = list(getattr(sol, "col_dual", ()))
@@ -742,7 +742,7 @@ def _interpret_highs_result(
         mstat = ModelStatus.UNBOUNDED
     elif status == k_unbnd_inf:
         mstat = ModelStatus.ERROR_UNKNOWN
-    elif k_unknown is not None and status == k_unknown:  # it gave up, perhaps at a point that is feasible
+    elif status is not None and status in gave_up:  # perhaps at a point that is feasible
         solve_status = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
     elif k_time is not None and status == k_time:
@@ -766,7 +766,7 @@ def _interpret_highs_result(
     cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     keep_primal = (
         mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.INTERMEDIATE_NONOPTIMAL)
-        and len(col_values) == problem.num_vars and (status != k_unknown or has_primal)
+        and len(col_values) == problem.num_vars and (status not in gave_up or has_primal)
     )
     primal = [_clean_zero(float(v)) / cscales[j] for j, v in enumerate(col_values)] if keep_primal else []
     if primal and obj_shift != 0.0:
@@ -858,6 +858,11 @@ def _extract_scipy_lp_duals(
     return duals, reduced_costs
 
 
+def _highs_gave_up(res: Any) -> bool:
+    """Whether HiGHS, called by SciPy, ended in a status that says nothing about the model."""
+    return re.search(r"model_status is (Unknown|\w+ error)", str(getattr(res, "message", "")), re.IGNORECASE) is not None
+
+
 def _interpret_scipy_mip_result(
     problem: OptimizationProblem,
     res: Any,
@@ -890,7 +895,7 @@ def _interpret_scipy_mip_result(
     else:
         sstat = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.NO_SOLUTION if not has_x else ModelStatus.ERROR_UNKNOWN
-        if "model_status is Unknown" in str(getattr(res, "message", "")):  # as for HiGHS itself
+        if _highs_gave_up(res):
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
 
     keep_primal = mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and has_x
@@ -1135,8 +1140,7 @@ class SciPySolver(LinearSolver):
             mstat = ModelStatus.UNBOUNDED
         else:
             sstat = SolveStatus.TERMINATED_BY_SOLVER
-            is_unknown = "model_status is Unknown" in str(getattr(res, "message", ""))  # as for HiGHS itself
-            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_unknown else ModelStatus.ERROR_UNKNOWN
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if _highs_gave_up(res) else ModelStatus.ERROR_UNKNOWN
 
         primal = (
             [_clean_zero(float(x)) / col_scales[j] for j, x in enumerate(res.x)]
@@ -1270,16 +1274,12 @@ class GLPKCliSolver(LinearSolver):
                 row_order=row_order,
                 timed_out=timed_out,
             )
-            # What the presolver finds out is only printed; the solution file calls it undefined
+            # With its presolver, GLPK only prints that there is no solution; the solution file calls it undefined
             if result.model_status == ModelStatus.NO_SOLUTION and not timed_out:
-                for text, status in (
-                    ("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INTEGER_INFEASIBLE if is_mip else ModelStatus.INFEASIBLE),
-                    ("PROBLEM HAS NO INTEGER FEASIBLE SOLUTION", ModelStatus.INTEGER_INFEASIBLE),
-                    ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", ModelStatus.UNBOUNDED),  # if it is feasible, which is checked
-                ):
-                    if text in proc.stdout:
-                        result.model_status = status
-                        break
+                if re.search(r"HAS NO (PRIMAL |INTEGER )?FEASIBLE SOLUTION", proc.stdout):
+                    result.model_status = ModelStatus.INTEGER_INFEASIBLE if is_mip else ModelStatus.INFEASIBLE
+                elif re.search(r"HAS (NO DUAL FEASIBLE|UNBOUNDED( PRIMAL)?) SOLUTION", proc.stdout):
+                    result.model_status = ModelStatus.UNBOUNDED  # if it is feasible, which is checked
             return result
 
 

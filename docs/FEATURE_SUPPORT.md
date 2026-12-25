@@ -195,13 +195,13 @@ Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls 
 
 | Model status | `LP` with any solver, `MIP` with `bnb` | `MIP` with `highs`, `scipy` or `glpk` |
 |---|---|---|
-| 1 Optimal | The marginals, corrected for rounding, prove that nothing is better by more than `optCa` or `optCr` allow, at most 1e-6 of the objective's size without its constant | Proven if the LP relaxation or a search by `bnb` (small models, 1 second) gives the same value. Otherwise trusted if the gap asked for is not below the default and either all variables stay within 1e4, or no better solution has the same integers and no direction leads to infinity |
-| 8 Integer Solution | `bnb`: a gap remains | Also if `optCa` and `optCr` are below their defaults and the optimum is not proven |
-| 3 Unbounded | A feasible point, and a direction that improves the objective and violates no row or bound, checked without rounding | The same |
+| 1 Optimal | The marginals, corrected for rounding, prove that nothing is better by more than `optCa` or `optCr` allow, at most 1e-6 of the objective's size without its constant | Proven if the LP relaxation or a search by `bnb` (small models, 1 second) gives the same value. Otherwise trusted if neither `optCa` nor `optCr` is below its default (1e-9 and 1e-6) and either all variables stay within 1e4, or no better solution has the same integers and no direction leads to infinity |
+| 8 Integer Solution | `bnb`: a gap remains | Also if `optCa` or `optCr` is below its default and the optimum is neither proven nor refuted |
+| 3 Unbounded | A point that satisfies all rows and bounds exactly, and a direction from it that improves the objective and violates none of them | The same |
 | 4 Infeasible, 10 Integer Infeasible | Multipliers of the rows, or the bounds, prove it | The same for the LP relaxation, or proven by `bnb` (small models). If all variables stay within 1e4, trusted unless `bnb` finds a solution within 1 second |
 | 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
 
-The points themselves satisfy rows and bounds within the usual tolerances. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
+A solution satisfies rows and bounds within the usual tolerances. If `optCa` or `optCr` is below its default, optimality is judged at the exact point next to it, which is then returned. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
 
 `simplex`, `bnb` and the automatic choice settle a disputed `LP` with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
 
