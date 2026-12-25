@@ -70,7 +70,7 @@ _SMALL = 500
 
 _OPENMP = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
 _OPENMP_WIN = ("libgomp-1.dll", "libomp.dll", "libiomp5md.dll")
-_OPENBLAS = ("libopenblas.so.0", "libopenblas.so", "libopenblas.0.dylib", "libopenblas.dylib")
+_OPENBLAS = ("libopenblas.so.0", "libopenblas.so", "libopenblas.0.dylib", "libopenblas.dylib", "libblas.3.dylib")
 _OPENBLAS_WIN = ("libopenblas.dll", "openblas.dll")
 _THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 

@@ -769,6 +769,37 @@ class TestLicenseBundleValidator(unittest.TestCase):
         self.assertFalse(bundle_ipopt.is_disallowed_copyleft_license("EPL-2.0"))
         self.assertFalse(bundle_ipopt.is_disallowed_copyleft_license("CeCILL-C"))
 
+    def test_find_license_files_in_micromamba_210_nested_https_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prefix = root / "prefix"
+            prefix.mkdir()
+            pkgs_dir = root / "pkgs"
+            nested_lic_dir = (
+                pkgs_dir
+                / "https"
+                / "conda.anaconda.org"
+                / "conda-forge"
+                / "linux-64"
+                / "ipopt-3.14.19-h12345_0"
+                / "info"
+                / "licenses"
+            )
+            nested_lic_dir.mkdir(parents=True)
+            (nested_lic_dir / "LICENSE").write_text("Eclipse Public License - v 2.0\n" + "x" * 200, encoding="utf-8")
+            pkg = bundle_ipopt.CondaPackageInfo(
+                name="ipopt",
+                version="3.14.19",
+                build="h12345_0",
+                license="EPL-2.0",
+                extracted_package_dir=None,
+                files=(),
+                meta_stem="ipopt-3.14.19-h12345_0",
+            )
+            found = bundle_ipopt._find_package_license_files(pkg, prefix, pkgs_dir, None)
+            self.assertEqual(len(found), 1)
+            self.assertEqual(found[0][0].name, "LICENSE")
+
 
 class TestEndToEndWheelBuildAndVerification(unittest.TestCase):
     """Test complete synthetic wheel build, retagging, RECORD checks, and license bundling."""

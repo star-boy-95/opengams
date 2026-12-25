@@ -970,9 +970,19 @@ def _find_package_license_files(
     if pkg.extracted_package_dir is not None:
         candidate_roots.append(pkg.extracted_package_dir / "info" / "licenses")
     if pkgs_dir is not None:
-        candidate_roots.append(pkgs_dir / pkg.meta_stem / "info" / "licenses")
+        stem_names = [pkg.meta_stem]
         if pkg.version and pkg.build:
-            candidate_roots.append(pkgs_dir / f"{pkg.name}-{pkg.version}-{pkg.build}" / "info" / "licenses")
+            alt_stem = f"{pkg.name}-{pkg.version}-{pkg.build}"
+            if alt_stem not in stem_names:
+                stem_names.append(alt_stem)
+        for stem in stem_names:
+            candidate_roots.append(pkgs_dir / stem / "info" / "licenses")
+        # micromamba >= 2.10 nests extracted cache entries under pkgs/https/<host>/<channel>/<subdir>/<stem>/
+        https_root = pkgs_dir / "https"
+        if https_root.is_dir():
+            for stem in stem_names:
+                for match in sorted(https_root.glob(f"*/*/*/{stem}/info/licenses")):
+                    candidate_roots.append(match)
     candidate_roots.append(prefix / "share" / "licenses" / pkg.name)
     if extra_licenses_dir is not None:
         candidate_roots.append(extra_licenses_dir / pkg.name)

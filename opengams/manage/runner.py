@@ -80,7 +80,13 @@ _SINGLE_THREAD_ENV_VARS: tuple[str, ...] = (
     "BLIS_NUM_THREADS",
 )
 _OPENMP_LIBS: tuple[str, ...] = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
-_OPENBLAS_LIBS: tuple[str, ...] = ("libopenblas.so.0", "libopenblas.so", "libopenblas.dylib")
+_OPENBLAS_LIBS: tuple[str, ...] = (
+    "libopenblas.so.0",
+    "libopenblas.so",
+    "libopenblas.0.dylib",
+    "libopenblas.dylib",
+    "libblas.3.dylib",
+)
 _IGNORED_WORKSPACE_PATTERNS = (".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _FORBIDDEN_GAMS_CHARS = frozenset("\r\n\"';$%`\\\x00")
@@ -559,14 +565,16 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     clean workspace checkpoint. Excludes ONLY:
       - Exact top-level auto-generated ``fromGuiToRun.gms`` (nested ``sub/fromGuiToRun.gms`` IS hashed)
       - VCS / bytecode directories (``.git``, ``__pycache__``)
-      - Generated runtime output/scratch top-level directories (``res/``, ``sav/``, ``scr/``, ``htlm/``)
+      - Non-code runtime outputs inside top-level ``res/``, ``sav/``, ``scr/``, ``htlm/``
+        (any ``.gms`` or ``.inc`` file placed inside those directories IS hashed!)
       - Generated listing/GDX/log artifacts (``*.lst``, ``*.gdx``, ``*.log``)
     All other files (including ``.txt``, ``.gms``, ``.inc``, ``.xml``, ``.py``, ``.opt``) are hashed
     and any symlink inside ``workspace/`` is rejected.
     """
     import hashlib
 
-    excluded_top_dirs = {"res", "sav", "scr", "htlm"}
+    output_top_dirs = {"res", "sav", "scr", "htlm"}
+    code_exts = {".gms", ".inc"}
     excluded_any_dirs = {".git", "__pycache__"}
     excluded_exts = {".lst", ".gdx", ".log"}
 
@@ -579,11 +587,12 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     entries: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
         cur = Path(dirpath)
-        is_top = cur == ws_root
+        rel_dir_parts = cur.relative_to(ws_root).parts
+        in_output_top_dir = bool(rel_dir_parts) and rel_dir_parts[0].lower() in output_top_dirs
         kept: list[str] = []
         for d in sorted(dirnames):
             low_d = d.lower()
-            if low_d in excluded_any_dirs or (is_top and low_d in excluded_top_dirs):
+            if low_d in excluded_any_dirs:
                 continue
             dpath = cur / d
             if dpath.is_symlink():
@@ -598,7 +607,12 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
             # Exclude ONLY exact top-level generated fromGuiToRun.gms (never nested files!)
             if rel_posix.lower() == "fromguitorun.gms":
                 continue
-            if fpath.suffix.lower() in excluded_exts:
+            ext = fpath.suffix.lower()
+            if ext in excluded_exts:
+                continue
+            # Inside generated output directories (res/, sav/, scr/, htlm/), still hash .gms/.inc
+            # files so planted GAMS includes cannot bypass --resume integrity verification.
+            if in_output_top_dir and ext not in code_exts:
                 continue
             if fpath.is_file():
                 entries.append((rel_posix, fpath))

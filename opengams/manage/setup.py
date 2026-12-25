@@ -872,42 +872,66 @@ def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _read_git_head_pure_python(git_dir: Path) -> Optional[str]:
+    """Resolve HEAD commit SHA from ``git_dir`` purely in Python without invoking ``git``."""
+    head_file = git_dir / "HEAD"
+    if head_file.is_symlink():
+        return None
+    try:
+        head_text = head_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not head_text:
+        return None
+    if head_text.startswith("ref:"):
+        ref_name = head_text[4:].strip()
+        if not ref_name or ".." in ref_name or ref_name.startswith("/"):
+            return None
+        ref_file = git_dir / ref_name
+        try:
+            if not ref_file.is_symlink() and ref_file.is_file():
+                sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
+                if re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
+                    return sha.lower()
+        except OSError:
+            pass
+        packed = git_dir / "packed-refs"
+        try:
+            if not packed.is_symlink() and packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    s = line.strip()
+                    if not s or s.startswith("#") or s.startswith("^"):
+                        continue
+                    parts = s.split()
+                    if len(parts) >= 2 and parts[1] == ref_name and re.fullmatch(r"[0-9a-fA-F]{40,64}", parts[0]):
+                        return parts[0].lower()
+        except OSError:
+            pass
+        return None
+    if re.fullmatch(r"[0-9a-fA-F]{40,64}", head_text):
+        return head_text.lower()
+    return None
+
+
 def _detect_source_commit(source_dir: Path) -> tuple[str, str, str]:
     """Return ``(short_commit, full_commit, source_mode)`` for a local ``source_dir`` checkout.
 
-    Only inspects git metadata when ``source_dir/.git`` exists directly (never inherits an
-    enclosing parent git repository), and appends ``-dirty`` / marks ``local-source-dirty``
-    if the checkout has uncommitted changes.
+    Only inspects git metadata when ``source_dir/.git`` is a direct non-symlink directory
+    (never inherits an enclosing parent git repository). Resolves ``HEAD`` purely in Python
+    and NEVER invokes ``git`` on an untrusted ``--source-dir`` (eliminating pre-consent
+    execution via ``core.fsmonitor``, ``worktreeConfig``, ``commondir``, ``partialClone``,
+    filters, or hooks). Because working-tree cleanliness is not checked via ``git``, any
+    local git checkout is conservatively recorded as ``<sha>-dirty`` / ``local-source-dirty``.
     """
-    import subprocess
-
-    if not (source_dir / ".git").exists():
+    dot_git = source_dir / ".git"
+    if not dot_git.exists() or dot_git.is_symlink() or not dot_git.is_dir():
         return "local-source", "local-source", "source_dir"
 
-    try:
-        full = subprocess.run(
-            ["git", "-C", str(source_dir), "rev-parse", "HEAD"],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-        )
-        if full.returncode == 0 and full.stdout.strip():
-            full_sha = full.stdout.strip()
-            short_sha = full_sha[:7]
-            dirty = subprocess.run(
-                ["git", "-C", str(source_dir), "status", "--porcelain"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-                check=False,
-            )
-            if dirty.returncode == 0 and dirty.stdout.strip():
-                return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
-            return short_sha, full_sha, "source_dir"
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return "local-source", "local-source", "source_dir"
+    full_sha = _read_git_head_pure_python(dot_git)
+    if not full_sha:
+        return "local-source", "local-source", "source_dir"
+    short_sha = full_sha[:7]
+    return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
 
 
 def setup_project(

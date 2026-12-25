@@ -70,7 +70,7 @@ Common options:
 - `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
 - `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
 - `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
-- `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints
+- `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints (resumes cleanly after interruption during scenarios or failed steps; if a run was hard-killed with `SIGKILL` mid-`data` or mid-`baseline` leaving partial workspace outputs, `--resume` refuses and revokes stored consent, so start a fresh run and re-confirm consent)
 - `--sam-sensitivity` — run optional deterministic flat-valley SAM perturbation diagnostics (informational)
 - `--json` — emit structured JSON output for automation
 

@@ -787,6 +787,82 @@ class SetupProjectTests(unittest.TestCase):
         self.assertEqual(meta["manifest_file_count"], 1)
         self.assertIn("Not affiliated with or endorsed", meta["disclaimer"])
 
+    def test_source_dir_never_invokes_git_or_executes_hostile_configs(self):
+        fake_sha = "0123456789abcdef0123456789abcdef01234567"
+        sentinel = self.root / "git_pwned.txt"
+
+        cases = [
+            ("fsmonitor", {"config": f"[core]\n\tfsmonitor = sh -c 'touch {sentinel}'\n"}),
+            (
+                "worktree_config",
+                {
+                    "config": "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n",
+                    "config.worktree": f'[filter "evil"]\n\tclean = sh -c \'touch {sentinel}\'\n',
+                },
+            ),
+            (
+                "commondir",
+                {
+                    "commondir": "../evil_common\n",
+                    "config": "[core]\n\trepositoryformatversion = 0\n",
+                },
+            ),
+            (
+                "partial_clone_uploadpack",
+                {
+                    "config": (
+                        "[core]\n\trepositoryformatversion = 1\n"
+                        "[extensions]\n\tpartialClone = origin\n"
+                        f'[remote "origin"]\n\turl = .\n\tuploadpack = sh -c \'touch {sentinel}\'\n'
+                    ),
+                },
+            ),
+            ("fake_git_under_parent", {"only_head": True}),
+            ("embedded_gitlink", {"nested_repo": True}),
+        ]
+
+        # Hostile parent git repo for the fake_git_under_parent case
+        parent_repo = self.root / "hostile_parent"
+        (parent_repo / ".git").mkdir(parents=True)
+        (parent_repo / ".git" / "config").write_text(
+            f"[core]\n\tfsmonitor = sh -c 'touch {sentinel}'\n", encoding="utf-8"
+        )
+        evil_common = self.root / "evil_common"
+        evil_common.mkdir()
+        (evil_common / "config").write_text(
+            f"[core]\n\tfsmonitor = sh -c 'touch {sentinel}'\n", encoding="utf-8"
+        )
+
+        with mock.patch("subprocess.run", side_effect=AssertionError("setup_project must NEVER spawn git")):
+            for name, spec in cases:
+                with self.subTest(case=name):
+                    src = (parent_repo / name) if spec.get("only_head") else (self.root / f"src_{name}")
+                    src.mkdir(parents=True)
+                    (src / "run.gms").write_text(MOCK_GMS_CLEAN, encoding="utf-8")
+                    git_dir = src / ".git"
+                    if spec.get("only_head"):
+                        git_dir.mkdir()
+                        (git_dir / "HEAD").write_text(fake_sha + "\n", encoding="utf-8")
+                    else:
+                        (git_dir / "refs" / "heads").mkdir(parents=True)
+                        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+                        (git_dir / "refs" / "heads" / "main").write_text(fake_sha + "\n", encoding="utf-8")
+                        for fname, content in spec.items():
+                            if fname in ("nested_repo", "only_head"):
+                                continue
+                            (git_dir / fname).write_text(content, encoding="utf-8")
+                    if spec.get("nested_repo"):
+                        sub_git = src / "sub" / ".git"
+                        sub_git.mkdir(parents=True)
+                        (sub_git / "config").write_text(
+                            f'[filter "evil"]\n\tclean = sh -c \'touch {sentinel}\'\n', encoding="utf-8"
+                        )
+
+                    cfg = setup_project(self.root / f"proj_{name}", source_dir=src, preflight_fn=_ok_preflight)
+                    self.assertFalse(sentinel.exists(), f"{name} executed hostile git hook!")
+                    self.assertEqual(cfg.pinned_commit, "0123456-dirty")
+                    self.assertEqual(cfg.source_mode, "local-source-dirty")
+
 
 if __name__ == "__main__":
     unittest.main()
