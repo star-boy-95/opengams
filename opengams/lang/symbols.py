@@ -49,10 +49,9 @@ class SymbolScanner:
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
-        self.delim = self.eps = self.epstozero = False  # states of $onDelim, $onEps, $onEpsToZero for the line being fed
+        self.delim = self.eps = False  # states of $onDelim, $onEps for the line being fed
         self._delim_lines: set[int] = set()  # lines of _raw under these switches
         self._eps_lines: set[int] = set()
-        self._epstozero_lines: set[int] = set()
         self._raw_line = 0
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
@@ -275,9 +274,7 @@ class SymbolScanner:
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
-        switches = DataSwitches(
-            frozenset(self._delim_lines), frozenset(self._eps_lines), frozenset(self._epstozero_lines)
-        )
+        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines))
         try:
             if self._kind == "set":
                 raw = _undelimited(raw, dim, switches, "set", 0)
@@ -309,15 +306,12 @@ class SymbolScanner:
         self._raw, self._raw_line = "", 0
         self._delim_lines.clear()
         self._eps_lines.clear()
-        self._epstozero_lines.clear()
 
     def _mark_line(self) -> None:
         if self.delim:
             self._delim_lines.add(self._raw_line)
         if self.eps:
             self._eps_lines.add(self._raw_line)
-        if self.epstozero:
-            self._epstozero_lines.add(self._raw_line)
 
     def _begin(self, keyword: str) -> None:
         self._kind = _PREFIXES.get(keyword) or _KINDS[keyword]

@@ -357,8 +357,41 @@ x.l = 999;
         self.assertAlmostEqual(ctx.vars["z"].level[()], 6.0)
 
     def test_compile_time_dollar_abort_noerror(self) -> None:
-        ctx = self.run_gams("Scalar x / 5 /;\n$abort.noError clean compile stop\nx = 999;\n")
-        self.assertEqual(ctx.params["x"].get(()), 5.0)
+        side = self.dir / "side.txt"
+        src = (
+            f"File f / '{side.name}' /;\n"
+            "put f 'ran';\n"
+            "putclose;\n"
+            "Scalar x / 5 /;\n"
+            "$abort.noError dry run\n"
+            "x = 999;\n"
+        )
+        ctx = self.run_gams(src)
+        self.assertFalse(side.exists(), "$abort.noError must not execute put statements above it")
+        self.assertNotIn("x", ctx.params, "$abort.noError must skip the execution phase")
+        self.assertTrue(any("dry run" in line for line in ctx.log))
+
+        # CLI exit code is 0 and side.txt is still not created
+        gms = self.dir / "compile_abort.gms"
+        gms.write_text(src, encoding="utf-8")
+        lst = self.dir / "compile_abort.lst"
+        rc = cli_main(["run", str(gms), "--lst", str(lst), "--quiet"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(side.exists())
+
+        # External execute above $abort.noError must not run either
+        marker = self.dir / "exec_ran.txt"
+        exec_src = (
+            f"execute 'echo ran > \"{marker.name}\"';\n"
+            "$abort.noError dry run\n"
+        )
+        rt = GAMSRuntime(base_dir=str(self.dir), allow_exec=True)
+        rt.run_source(exec_src)
+        self.assertFalse(marker.exists(), "$abort.noError must not execute commands above it")
+
+        # Contrast: $stop still executes statements parsed before $stop
+        ctx_stop = self.run_gams("Scalar x / 5 /;\n$stop\nx = 999;\n")
+        self.assertEqual(ctx_stop.params["x"].get(()), 5.0)
 
     def test_invalid_abort_suffix_rejected(self) -> None:
         with self.assertRaisesRegex(ParseError, "Unsupported abort suffix"):
@@ -371,105 +404,153 @@ x.l = 999;
 
 
 class AuditedSwitchTests(LangCompletenessCase):
-    def test_onepstozero_data_assignments_and_gdx(self) -> None:
+    def test_onepstozero_in_memory_unchanged_and_gdx_writes_explicit_zero(self) -> None:
+        # $onEpsToZero must NEVER alter in-memory EPS values (data, tables, vars, assignments, options)
         src = """
-Set i / a, b, c /;
 $onEpsToZero
+Set i / a, b /;
 Scalar s / EPS /;
-Parameter p(i) / a EPS, b 2 /;
-Table t(i,i)
+Parameter p(i) / a EPS, b 1 /, n;
+n = sum(i$p(i), 1);
+Table t(i, i)
     a    b
 a  EPS   4;
-Parameter q(i);
+Parameter q(i), proj(i);
 q('a') = EPS;
 q('b') = 5;
+option proj < q;
+Variable v(i) / a.l EPS, b.l 2 /;
 $offEpsToZero
-Parameter r(i) / a EPS, b 3 /;
-Parameter w(i);
-w('a') = EPS;
 """
         ctx = self.run_gams(src)
-        self.assertFalse(is_eps(ctx.params["s"].get(())))
-        self.assertEqual(ctx.params["s"].get(()), 0.0)
-        self.assertEqual(ctx.params["p"].values, {("b",): 2.0})
-        self.assertEqual(ctx.params["t"].values, {("a", "b"): 4.0})
-        self.assertEqual(ctx.params["q"].values, {("b",): 5.0})
-        # After $offEpsToZero, EPS is preserved as -0.0
-        self.assertIn(("a",), ctx.params["r"].values)
-        self.assertTrue(is_eps(ctx.params["r"].values[("a",)]))
-        self.assertIn(("a",), ctx.params["w"].values)
-        self.assertTrue(is_eps(ctx.params["w"].values[("a",)]))
+        self.assertEqual(ctx.params["n"].get(()), 2.0)
+        self.assertTrue(is_eps(ctx.params["s"].get(())))
+        self.assertTrue(is_eps(ctx.params["p"].values[("a",)]))
+        self.assertTrue(is_eps(ctx.params["t"].values[("a", "a")]))
+        self.assertTrue(is_eps(ctx.params["q"].values[("a",)]))
+        self.assertTrue(is_eps(ctx.params["proj"].values[("a",)]))
+        self.assertTrue(is_eps(ctx.vars["v"].level[("a",)]))
 
-        # Unload under $onEpsToZero strips EPS to 0
-        gdx_path = self.dir / "epz.gdx"
+        # Official GAMS zero.gdx example: execute_unload under $onEpsToZero writes explicit 0.0 (not EPS, not dropped)
+        gdx_path = self.dir / "zero.gdx"
         self.run_gams(
             f"""
-Set i / a, b /;
-Parameter p(i) / a EPS, b 2 /;
+Set i / zero, one, two /;
+Parameter a(i) / zero eps, one 1, two 2 /;
+Variable v(i) / zero.l eps, one.l 3 /;
 $onEpsToZero
-execute_unload '{gdx_path.name}', p;
+execute_unload '{gdx_path.name}', a, v;
 $offEpsToZero
 """
         )
         with GdxFile(str(gdx_path)) as gdx:
-            rec = gdx.load("p").records
-        self.assertEqual(rec, {("b",): 2.0})
+            rec_a = gdx.load("a").records
+            rec_v = gdx.load("v").records
+        self.assertIn(("zero",), rec_a)
+        self.assertEqual(rec_a[("zero",)], 0.0)
+        self.assertFalse(is_eps(rec_a[("zero",)]))
+        self.assertEqual(rec_a[("one",)], 1.0)
+        self.assertEqual(rec_a[("two",)], 2.0)
+        self.assertIn(("zero",), rec_v)
+        self.assertEqual(rec_v[("zero",)][0], 0.0)
+        self.assertFalse(is_eps(rec_v[("zero",)][0]))
 
-    def test_onepstozero_midblock_transitions_all_decl_kinds(self) -> None:
-        src = """
-Set i / a, b /;
-$onEpsToZero
-Scalar s_off /
-$offEpsToZero
-EPS
-/;
-Scalar s_on /
-$onEpsToZero
-EPS
-/;
-Parameter p0_off /
-$offEpsToZero
-EPS
-/;
-$onEpsToZero
-Parameter p(i) /
-a EPS
-$offEpsToZero
-b EPS
-/;
-$onEpsToZero
-Table t(i, i)
-     a    b
-a   EPS   1
-$offEpsToZero
-b   EPS   2;
-$onEpsToZero
-Variable v(i) /
-a.l EPS
-$offEpsToZero
-b.l EPS
-/;
+        # Reloading zero.gdx with $load k<a.dim1 and execute_load preserves 'zero' in k, while a('zero') is 0 (not EPS)
+        ctx_reload = self.run_gams(
+            f"""
+Set k, k2;
+Parameter a(k), a2(k2);
+$gdxin '{gdx_path.name}'
+$load k<a.dim1 a
+$gdxin
+execute_load '{gdx_path.name}', k2<a.dim1, a2=a;
 """
-        ctx = self.run_gams(src)
-        # Scalar mid-block $offEpsToZero preserves EPS; mid-block $onEpsToZero converts to 0.0
-        self.assertTrue(is_eps(ctx.params["s_off"].get(())))
-        self.assertFalse(is_eps(ctx.params["s_on"].get(())))
-        self.assertEqual(ctx.params["s_on"].get(()), 0.0)
-        self.assertTrue(is_eps(ctx.params["p0_off"].get(())))
-        # Parameter mid-block $offEpsToZero: 'a' stripped to 0, 'b' preserved as EPS
-        self.assertNotIn(("a",), ctx.params["p"].values)
-        self.assertIn(("b",), ctx.params["p"].values)
-        self.assertTrue(is_eps(ctx.params["p"].values[("b",)]))
-        # Table mid-block $offEpsToZero: ('a','a') stripped, ('b','a') preserved as EPS
-        self.assertNotIn(("a", "a"), ctx.params["t"].values)
-        self.assertIn(("b", "a"), ctx.params["t"].values)
-        self.assertTrue(is_eps(ctx.params["t"].values[("b", "a")]))
-        self.assertEqual(ctx.params["t"].values[("a", "b")], 1.0)
-        self.assertEqual(ctx.params["t"].values[("b", "b")], 2.0)
-        # Variable data mid-block $offEpsToZero: a.l is 0.0 (not EPS), b.l is EPS
-        self.assertFalse(is_eps(ctx.vars["v"].level[("a",)]))
-        self.assertEqual(ctx.vars["v"].level[("a",)], 0.0)
-        self.assertTrue(is_eps(ctx.vars["v"].level[("b",)]))
+        )
+        self.assertEqual(ctx_reload.sets["k"].elements, [("zero",), ("one",), ("two",)])
+        self.assertEqual(ctx_reload.sets["k2"].elements, [("zero",), ("one",), ("two",)])
+        self.assertEqual(ctx_reload.params["a"].values, {("one",): 1.0, ("two",): 2.0})
+        self.assertEqual(ctx_reload.params["a2"].values, {("one",): 1.0, ("two",): 2.0})
+
+    def test_onepstozero_compile_time_unload_and_ogdx_and_loads_preserve_eps(self) -> None:
+        # Compile-time $unload under $onEpsToZero vs $offEpsToZero
+        gdx_zero = self.dir / "ct_zero.gdx"
+        gdx_eps = self.dir / "ct_eps.gdx"
+        self.run_gams(
+            f"""
+Set i / zero, one, two /;
+Parameter a(i) / zero eps, one 1, two 2 /;
+$onEpsToZero
+$gdxout '{gdx_zero.name}'
+$unload a
+$gdxout
+$offEpsToZero
+$gdxout '{gdx_eps.name}'
+$unload a
+$gdxout
+"""
+        )
+        with GdxFile(str(gdx_zero)) as gdx:
+            rec_z = gdx.load("a").records
+        self.assertEqual(list(rec_z.keys()), [("zero",), ("one",), ("two",)])
+        self.assertEqual(rec_z[("zero",)], 0.0)
+        self.assertFalse(is_eps(rec_z[("zero",)]))
+        with GdxFile(str(gdx_eps)) as gdx:
+            rec_e = gdx.load("a").records
+        self.assertTrue(is_eps(rec_e[("zero",)]))
+
+        # Loading EPS under $onEpsToZero must NOT drop or alter EPS in memory
+        ctx_load = self.run_gams(
+            f"""
+$onEpsToZero
+Set i / zero, one, two /;
+Parameter a_ct(i), a_rt(i);
+$gdxin '{gdx_eps.name}'
+$load a_ct=a
+$gdxin
+execute_load '{gdx_eps.name}', a_rt=a;
+"""
+        )
+        self.assertIn(("zero",), ctx_load.params["a_ct"].values)
+        self.assertTrue(is_eps(ctx_load.params["a_ct"].values[("zero",)]))
+        self.assertIn(("zero",), ctx_load.params["a_rt"].values)
+        self.assertTrue(is_eps(ctx_load.params["a_rt"].values[("zero",)]))
+
+        # OGDX JSON execute_unload under $onEpsToZero writes explicit 0.0 and preserves 'zero' on reload
+        ogdx_path = self.dir / "zero.ogdx.json"
+        self.run_gams(
+            f"""
+Set i / zero, one, two /;
+Parameter a(i) / zero eps, one 1, two 2 /;
+$onEpsToZero
+execute_unload '{ogdx_path.name}', a;
+$offEpsToZero
+"""
+        )
+        import json
+
+        payload = json.loads(ogdx_path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            payload["parameters"]["a"]["values"],
+            [
+                {"key": ["zero"], "value": 0.0},
+                {"key": ["one"], "value": 1.0},
+                {"key": ["two"], "value": 2.0},
+            ],
+        )
+        ctx_ogdx = self.run_gams(
+            f"""
+Set k, k2;
+Parameter a(k), a2(k2);
+$gdxin '{ogdx_path.name}'
+$load k<a.dim1 a
+$gdxin
+execute_load '{ogdx_path.name}', k2<a.dim1, a2=a;
+"""
+        )
+        self.assertEqual(ctx_ogdx.sets["k"].elements, [("zero",), ("one",), ("two",)])
+        self.assertEqual(ctx_ogdx.sets["k2"].elements, [("zero",), ("one",), ("two",)])
+        self.assertEqual(ctx_ogdx.params["a"].values, {("one",): 1.0, ("two",): 2.0})
+        self.assertEqual(ctx_ogdx.params["a2"].values, {("one",): 1.0, ("two",): 2.0})
 
     def test_onuni_relaxes_domain_checks_and_offuni_restores(self) -> None:
         src = """
@@ -883,13 +964,26 @@ Table tb2(*, *, *)
         ctx_q = self.run_gams("Set t / '10:30', '11:45' /;\n")
         self.assertEqual(ctx_q.sets["t"].elements, [("10:30",), ("11:45",)])
 
-    def test_matching_operator_mismatched_cardinalities(self) -> None:
-        with self.assertRaisesRegex(ParseError, "equal cardinalities"):
-            self.run_gams("Set s / (a, b):(1, 2, 3) /;\n")
-        with self.assertRaisesRegex(ParseError, "equal cardinalities"):
-            self.run_gams("Set s / i1*i2:j1*j3 /;\n")
-        with self.assertRaisesRegex(EvaluationError, "equal cardinalities"):
-            self.run_gams("Set i / a, b /, j / c, d, e /, s(i,j) / #i:#j /;\n")
+    def test_matching_operator_unequal_cardinalities(self) -> None:
+        # GAMS UG_SetDefinition.html ij6a semantics: pair up to min(len(lhs), len(rhs))
+        ctx = self.run_gams(
+            """
+Set s_lit / (a, b):(1, 2, 3) /;
+Set s_rng / i1*i2:j1*j3 /;
+Set i / a, b /, j / c, d, e /, empty / /;
+Set ij6a(i, j) / #i:#j /;
+Set ji6a(j, i) / #j:#i /;
+Set s_empty(i, empty) / #i:#empty /;
+$eval n_ij6a card(ij6a)
+Scalar ct_ij6a / %n_ij6a% /;
+"""
+        )
+        self.assertEqual(ctx.sets["s_lit"].elements, [("a", "1"), ("b", "2")])
+        self.assertEqual(ctx.sets["s_rng"].elements, [("i1", "j1"), ("i2", "j2")])
+        self.assertEqual(ctx.sets["ij6a"].elements, [("a", "c"), ("b", "d")])
+        self.assertEqual(ctx.sets["ji6a"].elements, [("c", "a"), ("d", "b")])
+        self.assertEqual(ctx.sets["s_empty"].elements, [])
+        self.assertEqual(ctx.params["ct_ij6a"].get(()), 2.0)
 
 
 # ---------------------------------------------------------------------------

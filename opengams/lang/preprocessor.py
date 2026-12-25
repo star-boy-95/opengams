@@ -204,6 +204,7 @@ class PreprocessedSource:
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
+    aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
     # Unique elements the source introduces, in order: lower case -> spelling
     labels: Callable[[], dict[str, str]] = dict
 
@@ -302,7 +303,7 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, tuple[Any, bool, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps, $onEpsToZero
+        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -385,19 +386,12 @@ class Preprocessor:
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
             get = self.modes.get
-            self._unscanned.append(
-                (text, (get("multi", False), bool(get("delim")), bool(get("eps")), bool(get("epstozero"))))
-            )
+            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, (
-            self._scanner.multi,
-            self._scanner.delim,
-            self._scanner.eps,
-            self._scanner.epstozero,
-        ) in self._unscanned:
+        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
             self._scanner.feed(text)
         self._unscanned.clear()
         return self._scanner
@@ -502,7 +496,7 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False, False)))
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -1162,6 +1156,7 @@ class Preprocessor:
             if msg:
                 self.result.log.append(msg)
                 logger.info("%s", msg)
+            self.result.aborted_no_error = True
             for frame in self.frames:
                 frame.pos = len(frame.lines)
                 frame.ifs.clear()
@@ -1476,7 +1471,7 @@ class Preprocessor:
             if eps_to_zero and symbol.kind in ("par", "var", "equ"):
                 if symbol.kind == "par":
                     symbol.records = {
-                        k: v for k, v in symbol.records.items() if not is_eps(v)
+                        k: (0.0 if is_eps(v) else v) for k, v in symbol.records.items()
                     }
                 else:
                     symbol.records = {
@@ -1651,15 +1646,7 @@ class Preprocessor:
         if dropped:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
             logger.info("%s", self.result.log[-1])
-        if self.modes.get("epstozero"):
-            if symbol.kind == "par":
-                records = {key: value for key, value in records.items() if not is_eps(value)}
-            elif symbol.kind in ("var", "equ"):
-                records = {
-                    key: tuple(0.0 if is_eps(v) else v for v in value)
-                    for key, value in records.items()
-                }
-        elif self.modes.get("eps") and symbol.dim:  # $onEps keeps the zeros of the data; scalars are left alone
+        if self.modes.get("eps") and symbol.dim:  # $onEps keeps the zeros of the data; scalars are left alone
             records = {
                 key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
                 for key, value in records.items()}

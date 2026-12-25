@@ -1189,10 +1189,9 @@ class Evaluator:
             build = self.check(name, symbol.domain, plan, line, not symbol.domain)
             if not plain and not symbol.domain:  # also when the value is the default, which leaves no record
                 symbol.always_scalar = True
-        eps_to_zero = bool(self.rt._mode("epstozero", line))
         existing = [Atom(symbol, plan.parts)] if plain and plan.parts and not plan.lags else []
         constant = _constant(stmt.expr)
-        erase = bool(existing) and constant == 0.0 and (eps_to_zero or not is_eps(constant))
+        erase = bool(existing) and constant == 0.0 and not is_eps(constant)
         factors: list[Atom] = []
         finite: list[Records] = []
         if existing and not erase and isinstance(symbol, ParamSymbol):
@@ -1208,12 +1207,8 @@ class Evaluator:
 
         def staged(f: Frame) -> list[tuple[Key, float]]:
             if lagged:
-                rows = [(key, value(f)) for _ in walk(f) if None not in (key := build(f))]
-            else:
-                rows = [(build(f), value(f)) for _ in walk(f)]
-            if eps_to_zero:
-                return [(key, 0.0 if is_eps(v) else v) for key, v in rows]
-            return rows
+                return [(key, value(f)) for _ in walk(f) if None not in (key := build(f))]
+            return [(build(f), value(f)) for _ in walk(f)]
 
         if isinstance(symbol, SetSymbol):
             return lambda f: self.rt.assign_set(symbol, [(k, is_true(v)) for k, v in staged(f)], line)
@@ -1231,8 +1226,6 @@ class Evaluator:
 
             return update
         blanket = self._blanket(stmt.expr, symbol, conds, domain, plan)
-        if blanket is not None and eps_to_zero and is_eps(blanket[0]):
-            blanket = (0.0, blanket[1])
         targets = [symbol.lower, symbol.upper, symbol.level] if attr == "fx" else [
             getattr(symbol, FIELD_NAMES[attr or ""])]
 
