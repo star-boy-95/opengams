@@ -15,6 +15,7 @@
     --text-dim: #8b949e;
     --accent: #3b82f6;
     --accent-hover: #2563eb;
+    --focus-ring: #93c5fd;
     --ok: #22c55e;
     --warn: #f59e0b;
     --err: #ef4444;
@@ -25,6 +26,35 @@
     --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   }
   * { box-sizing: border-box; }
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip: rect(0, 0, 0, 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .skip-link {
+    position: absolute;
+    top: -100px;
+    left: 10px;
+    z-index: 1000;
+    background: var(--accent);
+    color: #fff;
+    padding: 8px 12px;
+    border-radius: 6px;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .skip-link:focus,
+  .skip-link:focus-visible {
+    top: 8px;
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+  }
   html, body {
     margin: 0; padding: 0; height: 100%;
     background: var(--bg); color: var(--text);
@@ -41,6 +71,7 @@
     padding: 0 14px; gap: 12px; flex-shrink: 0;
   }
   .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; }
+  .brand-title { margin: 0; font-size: 14px; font-weight: 600; }
   .logo {
     width: 24px; height: 24px; border-radius: 6px;
     background: linear-gradient(135deg, #3b82f6, #8b5cf6);
@@ -52,11 +83,16 @@
     font-family: var(--sans); font-size: 12px;
     background: var(--bg-elev); color: var(--text);
     border: 1px solid var(--border); border-radius: 6px;
-    padding: 5px 10px; outline: none;
+    padding: 5px 10px;
   }
   select:focus, input:focus { border-color: var(--accent); }
+  :is(a, button, select, input, textarea, [role="tabpanel"]):focus-visible {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+  }
   button { cursor: pointer; font-weight: 500; transition: background 0.12s; }
   button:hover { background: #293241; }
+  button:disabled { opacity: 0.6; cursor: not-allowed; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
   button.primary:hover { background: var(--accent-hover); }
   button.sm { padding: 4px 8px; font-size: 11px; }
@@ -75,13 +111,15 @@
     border-bottom: 1px solid var(--border);
     display: flex; align-items: center; justify-content: space-between;
   }
+  .pane-head-title { margin: 0; font-size: 11px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; }
   .model-list { overflow-y: auto; padding: 8px; display: flex; flex-direction: column; gap: 5px; }
-  .model-card {
+  button.model-card {
+    width: 100%; text-align: left; background: transparent; color: var(--text);
     padding: 8px 10px; border-radius: 7px; border: 1px solid transparent;
-    cursor: pointer; transition: all 0.12s;
+    cursor: pointer; transition: all 0.12s; font-family: var(--sans);
   }
-  .model-card:hover { background: var(--bg-elev); }
-  .model-card.active { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.5); }
+  button.model-card:hover { background: var(--bg-elev); }
+  button.model-card.active { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.5); }
   .model-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 3px; }
   .model-name { font-weight: 600; font-size: 12.5px; }
   .badge { font-size: 10px; font-weight: 700; padding: 1px 6px; border-radius: 4px; }
@@ -97,9 +135,14 @@
   .editor-wrap { flex: 1; display: flex; min-height: 0; position: relative; }
   textarea#code {
     flex: 1; width: 100%; height: 100%; resize: none;
-    background: var(--bg); color: #e2e8f0; border: none; outline: none;
+    background: var(--bg); color: #e2e8f0; border: none;
     font-family: var(--mono); font-size: 12.5px; line-height: 1.55;
     padding: 12px 14px; tab-size: 3; white-space: pre; overflow: auto;
+  }
+  textarea#code:focus-visible,
+  button.tab:focus-visible,
+  [role="tabpanel"]:focus-visible {
+    outline-offset: -2px;
   }
   .status-bar {
     padding: 6px 12px; font-size: 11px; color: var(--text-dim);
@@ -113,14 +156,17 @@
     display: flex; background: var(--bg-panel); border-bottom: 1px solid var(--border);
     padding: 0 8px; gap: 2px;
   }
-  .tab {
+  button.tab {
+    background: transparent; border: none; border-radius: 0;
     padding: 9px 12px; font-size: 12px; font-weight: 500; color: var(--text-dim);
     cursor: pointer; border-bottom: 2px solid transparent;
   }
-  .tab:hover { color: var(--text); }
-  .tab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+  button.tab:hover { background: transparent; color: var(--text); }
+  button.tab.active,
+  button.tab[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
   .tab-body { flex: 1; overflow-y: auto; padding: 14px; display: none; }
   .tab-body.active { display: block; }
+  .tab-body[hidden] { display: none; }
 
   /* KPI Grid */
   .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; margin-bottom: 14px; }
@@ -176,73 +222,76 @@
 </style>
 </head>
 <body>
+<a href="#code" class="skip-link">Skip to code editor</a>
 <div class="app">
   <header>
     <div class="brand">
-      <div class="logo">OG</div>
-      <span>OpenGAMS Studio</span>
+      <div class="logo" aria-hidden="true">OG</div>
+      <h1 class="brand-title">OpenGAMS Studio</h1>
       <span class="tag">MIT Open Source</span>
       <span class="tag">MIRO Scenarios</span>
     </div>
-    <div class="toolbar">
+    <div class="toolbar" role="group" aria-label="Studio actions">
       <label for="solverSelect" style="color:var(--text-dim);font-size:11.5px;">Solver:</label>
       <select id="solverSelect">
         <option value="auto">Auto (Best Available)</option>
       </select>
-      <button class="sm" onclick="exportModel('lp')" title="Download CPLEX LP">Export .LP</button>
-      <button class="sm" onclick="exportModel('mps')" title="Download MPS">Export .MPS</button>
-      <button class="sm" onclick="exportModel('json')" title="Download OGDX JSON">Export OGDX</button>
-      <button class="primary" id="runBtn" onclick="runModel()">&#9654; Solve (⌘↵)</button>
+      <button type="button" class="sm" onclick="exportModel('lp')" title="Download CPLEX LP" aria-label="Export model as CPLEX LP">Export .LP</button>
+      <button type="button" class="sm" onclick="exportModel('mps')" title="Download MPS" aria-label="Export model as MPS">Export .MPS</button>
+      <button type="button" class="sm" onclick="exportModel('json')" title="Download OGDX JSON" aria-label="Export model as OGDX JSON">Export OGDX</button>
+      <button type="button" class="primary" id="runBtn" onclick="runModel()" aria-keyshortcuts="Meta+Enter Control+Enter"><span aria-hidden="true">&#9654; </span>Solve <span aria-hidden="true">(⌘↵)</span></button>
     </div>
   </header>
 
-  <div class="main">
-    <aside class="sidebar">
+  <main class="main" id="main-content">
+    <aside class="sidebar" aria-labelledby="modelLibraryHeading">
       <div class="pane-head">
-        <span>Model Library</span>
-        <span id="modelCount">0</span>
+        <h2 id="modelLibraryHeading" class="pane-head-title">Model Library</h2>
+        <span id="modelCount" aria-label="Available models">0</span>
       </div>
-      <div class="model-list" id="modelList"></div>
+      <div class="model-list" id="modelList" role="group" aria-label="Sample GAMS models"></div>
     </aside>
 
-    <section class="editor-pane">
+    <section class="editor-pane" aria-labelledby="activeFileName">
       <div class="pane-head">
-        <span id="activeFileName">trnsport.gms</span>
+        <h2 id="activeFileName" class="pane-head-title">trnsport.gms</h2>
         <span style="font-weight:400;text-transform:none;letter-spacing:0;">GAMS Algebraic Modeling Language</span>
       </div>
       <div class="editor-wrap">
-        <textarea id="code" spellcheck="false" placeholder="Write GAMS (.gms) model code here..."></textarea>
+        <label for="code" class="sr-only">GAMS model source code</label>
+        <textarea id="code" spellcheck="false" placeholder="Write GAMS (.gms) model code here..." aria-describedby="editorShortcutHint"></textarea>
       </div>
       <div class="status-bar">
-        <span id="statusText">Ready</span>
-        <span>Press Cmd/Ctrl + Enter to solve</span>
+        <span id="statusText" role="status" aria-live="polite" aria-atomic="true">Ready</span>
+        <span id="editorShortcutHint">Press Cmd/Ctrl + Enter to solve</span>
       </div>
     </section>
 
-    <section class="results-pane">
-      <div class="tabs">
-        <div class="tab active" data-tab="solution" onclick="switchTab('solution')">Solution</div>
-        <div class="tab" data-tab="miro" onclick="switchTab('miro')">MIRO Scenarios</div>
-        <div class="tab" data-tab="listing" onclick="switchTab('listing')">Listing (.lst)</div>
-        <div class="tab" data-tab="display" onclick="switchTab('display')">Display</div>
+    <section class="results-pane" aria-label="Model output">
+      <div class="tabs" role="tablist" aria-label="Output views">
+        <button type="button" role="tab" id="tab-btn-solution" class="tab active" data-tab="solution" aria-selected="true" aria-controls="tab-solution" tabindex="0" onclick="switchTab('solution')">Solution</button>
+        <button type="button" role="tab" id="tab-btn-miro" class="tab" data-tab="miro" aria-selected="false" aria-controls="tab-miro" tabindex="-1" onclick="switchTab('miro')">MIRO Scenarios</button>
+        <button type="button" role="tab" id="tab-btn-listing" class="tab" data-tab="listing" aria-selected="false" aria-controls="tab-listing" tabindex="-1" onclick="switchTab('listing')">Listing (.lst)</button>
+        <button type="button" role="tab" id="tab-btn-display" class="tab" data-tab="display" aria-selected="false" aria-controls="tab-display" tabindex="-1" onclick="switchTab('display')">Display</button>
       </div>
 
-      <div id="tab-solution" class="tab-body active">
+      <div id="tab-solution" role="tabpanel" aria-labelledby="tab-btn-solution" tabindex="0" class="tab-body active">
         <div class="empty">Click <strong>Solve</strong> to run the model and inspect primal levels, dual shadow prices, and charts.</div>
       </div>
 
-      <div id="tab-miro" class="tab-body">
+      <div id="tab-miro" role="tabpanel" aria-labelledby="tab-btn-miro" tabindex="0" class="tab-body" hidden>
         <div class="card">
           <div class="card-head">
             <span>Interactive Parameter Inputs (MIRO)</span>
             <div style="display:flex;gap:6px;">
-              <button class="sm" onclick="resetMiro()">Reset</button>
-              <button class="sm primary" onclick="runMiroScenario()">Run Scenario</button>
+              <button type="button" class="sm" onclick="resetMiro()">Reset</button>
+              <button type="button" class="sm primary" onclick="runMiroScenario()">Run Scenario</button>
             </div>
           </div>
           <div class="miro-toolbar">
+            <label for="miroFilter" class="sr-only">Filter MIRO parameters</label>
             <input type="text" id="miroFilter" placeholder="Filter parameters..." oninput="filterMiroInputs()" />
-            <span id="miroCount" class="tag">0 parameters</span>
+            <span id="miroCount" class="tag" aria-live="polite" aria-atomic="true">0 parameters</span>
           </div>
           <div id="miroInputs" class="miro-grid">
             <div class="empty" style="grid-column:1/-1;">Solve a model first to auto-discover editable scalar and parameter inputs.</div>
@@ -251,21 +300,21 @@
         <div class="card" id="scenarioCard" style="display:none;">
           <div class="card-head">
             <span>Scenario Comparison</span>
-            <button class="sm" onclick="clearScenarios()">Clear</button>
+            <button type="button" class="sm" onclick="clearScenarios()">Clear</button>
           </div>
           <div id="scenarioTable"></div>
         </div>
       </div>
 
-      <div id="tab-listing" class="tab-body">
+      <div id="tab-listing" role="tabpanel" aria-labelledby="tab-btn-listing" tabindex="0" class="tab-body" hidden>
         <div class="empty">GAMS-style .lst output will appear here after solving.</div>
       </div>
 
-      <div id="tab-display" class="tab-body">
+      <div id="tab-display" role="tabpanel" aria-labelledby="tab-btn-display" tabindex="0" class="tab-body" hidden>
         <div class="empty">Outputs from GAMS Display statements will appear here.</div>
       </div>
     </section>
-  </div>
+  </main>
 </div>
 
 <script>
@@ -294,22 +343,40 @@ async function init() {
 
   const list = document.getElementById("modelList");
   document.getElementById("modelCount").textContent = mRes.models.length;
-  list.innerHTML = "";
+  list.replaceChildren();
   for (const m of mRes.models) {
-    const el = document.createElement("div");
+    const el = document.createElement("button");
+    el.type = "button";
     el.className = "model-card";
     el.dataset.name = m.name;
-    el.innerHTML = `
-      <div class="model-top">
-        <span class="model-name">${escapeHtml(m.name)}.gms</span>
-        <span class="badge ${escapeHtml(m.type)}">${escapeHtml(m.type)}</span>
-      </div>
-      <div class="model-desc">${escapeHtml(m.description)}</div>
-    `;
+    el.setAttribute("aria-pressed", "false");
+
+    const top = document.createElement("div");
+    top.className = "model-top";
+
+    const nameSpan = document.createElement("span");
+    nameSpan.className = "model-name";
+    nameSpan.textContent = `${m.name}.gms`;
+
+    const badge = document.createElement("span");
+    const safeType = String(m.type || "").replace(/[^A-Za-z0-9_-]/g, "");
+    badge.className = safeType ? `badge ${safeType}` : "badge";
+    badge.textContent = m.type;
+
+    top.appendChild(nameSpan);
+    top.appendChild(badge);
+
+    const desc = document.createElement("div");
+    desc.className = "model-desc";
+    desc.textContent = m.description;
+
+    el.appendChild(top);
+    el.appendChild(desc);
     el.onclick = () => loadModel(m.name);
     list.appendChild(el);
   }
 
+  initTabKeyboardNavigation();
   await loadModel("trnsport");
   await runModel();
 }
@@ -319,16 +386,61 @@ async function loadModel(name) {
   scenarios = [];
   activeOverrides = {};
   renderScenarios();
-  document.querySelectorAll(".model-card").forEach(c => c.classList.toggle("active", c.dataset.name === name));
+  document.querySelectorAll(".model-card").forEach(c => {
+    const isActive = c.dataset.name === name;
+    c.classList.toggle("active", isActive);
+    c.setAttribute("aria-pressed", isActive ? "true" : "false");
+  });
   const res = await fetch(`/api/models/${encodeURIComponent(name)}`).then(r => r.json());
   document.getElementById("code").value = res.source || "";
   document.getElementById("activeFileName").textContent = `${name}.gms`;
   document.getElementById("statusText").textContent = `Loaded ${name}.gms`;
 }
 
-function switchTab(name) {
-  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.dataset.tab === name));
-  document.querySelectorAll(".tab-body").forEach(b => b.classList.toggle("active", b.id === `tab-${name}`));
+function switchTab(name, focusTab = false) {
+  let targetTab = null;
+  document.querySelectorAll('[role="tab"]').forEach(t => {
+    const isActive = t.dataset.tab === name;
+    t.classList.toggle("active", isActive);
+    t.setAttribute("aria-selected", isActive ? "true" : "false");
+    t.setAttribute("tabindex", isActive ? "0" : "-1");
+    if (isActive) targetTab = t;
+  });
+  document.querySelectorAll('[role="tabpanel"]').forEach(b => {
+    const isActive = b.id === `tab-${name}`;
+    b.classList.toggle("active", isActive);
+    b.hidden = !isActive;
+  });
+  if (focusTab && targetTab) {
+    targetTab.focus();
+  }
+}
+
+function initTabKeyboardNavigation() {
+  const tablist = document.querySelector('[role="tablist"]');
+  if (!tablist) return;
+  tablist.addEventListener("keydown", e => {
+    const tabs = Array.from(tablist.querySelectorAll('[role="tab"]'));
+    const currentIndex = tabs.indexOf(e.target);
+    if (currentIndex === -1 || !tabs.length) return;
+
+    let nextIndex = -1;
+    if (e.key === "ArrowRight") {
+      nextIndex = (currentIndex + 1) % tabs.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIndex = (currentIndex - 1 + tabs.length) % tabs.length;
+    } else if (e.key === "Home") {
+      nextIndex = 0;
+    } else if (e.key === "End") {
+      nextIndex = tabs.length - 1;
+    } else {
+      return;
+    }
+
+    e.preventDefault();
+    const nextTab = tabs[nextIndex];
+    switchTab(nextTab.dataset.tab, true);
+  });
 }
 
 function fmt(v) {
@@ -389,13 +501,21 @@ async function runModel(paramOverrides = null, scenarioLabel = null) {
       : "Completed (no solve statement)";
   } catch (err) {
     renderError(String(err));
+    document.getElementById("statusText").textContent = "Error";
   } finally {
     btn.disabled = false;
   }
 }
 
 function renderError(msg) {
-  document.getElementById("tab-solution").innerHTML = `<div class="error-box">${escapeHtml(msg)}</div>`;
+  const container = document.getElementById("tab-solution");
+  const alertBox = document.createElement("div");
+  alertBox.className = "error-box";
+  alertBox.setAttribute("role", "alert");
+  alertBox.setAttribute("aria-live", "assertive");
+  alertBox.textContent = String(msg);
+  container.replaceChildren(alertBox);
+  switchTab("solution");
 }
 
 function escapeHtml(s) {
@@ -426,7 +546,7 @@ function renderSolution(data) {
           ${nonzeroVars.slice(0, 16).map(v => `
             <div class="bar-row">
               <span title="${escapeHtml(v.name)}">${escapeHtml(v.name)}</span>
-              <div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, (Math.abs(v.level) / maxVal) * 100).toFixed(1)}%"></div></div>
+              <div class="bar-track" aria-hidden="true"><div class="bar-fill" style="width:${Math.min(100, (Math.abs(v.level) / maxVal) * 100).toFixed(1)}%"></div></div>
               <span style="text-align:right;">${fmt(v.level)}</span>
             </div>
           `).join("")}
@@ -461,7 +581,8 @@ function renderSolution(data) {
     <div class="card">
       <div class="card-head"><span>Variables (${s.variables.length})</span></div>
       <table>
-        <thead><tr><th>Variable</th><th>Type</th><th>Lower</th><th>Level (.l)</th><th>Upper</th><th>Marginal (.m)</th></tr></thead>
+        <caption class="sr-only">Model variables and optimal values</caption>
+        <thead><tr><th scope="col">Variable</th><th scope="col">Type</th><th scope="col">Lower</th><th scope="col">Level (.l)</th><th scope="col">Upper</th><th scope="col">Marginal (.m)</th></tr></thead>
         <tbody>
           ${s.variables.map(v => `
             <tr>
@@ -479,7 +600,8 @@ function renderSolution(data) {
     <div class="card">
       <div class="card-head"><span>Equations (${s.equations.length})</span></div>
       <table>
-        <thead><tr><th>Equation</th><th>Lower</th><th>Level (.l)</th><th>Upper</th><th>Marginal (.m)</th></tr></thead>
+        <caption class="sr-only">Model equations and shadow prices</caption>
+        <thead><tr><th scope="col">Equation</th><th scope="col">Lower</th><th scope="col">Level (.l)</th><th scope="col">Upper</th><th scope="col">Marginal (.m)</th></tr></thead>
         <tbody>
           ${s.equations.map(e => `
             <tr>
@@ -514,6 +636,10 @@ function renderDisplays(data) {
   `).join("");
 }
 
+function sanitizeDomId(raw) {
+  return String(raw).toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "") || "param";
+}
+
 function buildMiroInputs(data) {
   const box = document.getElementById("miroInputs");
   const filterInput = document.getElementById("miroFilter");
@@ -532,16 +658,48 @@ function buildMiroInputs(data) {
   }
   if (filterInput) filterInput.value = "";
   if (!fields.length) {
-    box.innerHTML = `<div class="empty" style="grid-column:1/-1;">No scalar or 1D parameters detected in this model.</div>`;
+    const empty = document.createElement("div");
+    empty.className = "empty";
+    empty.style.gridColumn = "1/-1";
+    empty.textContent = "No scalar or 1D parameters detected in this model.";
+    box.replaceChildren(empty);
     updateMiroCount(0, 0);
     return;
   }
-  box.innerHTML = fields.map(f => `
-    <div class="miro-field" data-search="${escapeHtml((f.label + " " + f.key).toLowerCase())}">
-      <label>${escapeHtml(f.label)}</label>
-      <input type="number" step="any" data-param="${escapeHtml(f.param)}" data-idx="${escapeHtml(f.idx || "")}" data-orig="${escapeHtml(f.val)}" value="${escapeHtml(f.val)}" />
-    </div>
-  `).join("");
+  const usedIds = new Set();
+  const fragment = document.createDocumentFragment();
+  for (const f of fields) {
+    const baseId = `miro-param-${sanitizeDomId(f.key)}`;
+    let inputId = baseId;
+    let suffix = 2;
+    while (usedIds.has(inputId)) {
+      inputId = `${baseId}-${suffix}`;
+      suffix += 1;
+    }
+    usedIds.add(inputId);
+
+    const field = document.createElement("div");
+    field.className = "miro-field";
+    field.dataset.search = `${f.label} ${f.key}`.toLowerCase();
+
+    const label = document.createElement("label");
+    label.setAttribute("for", inputId);
+    label.textContent = f.label;
+
+    const input = document.createElement("input");
+    input.type = "number";
+    input.step = "any";
+    input.id = inputId;
+    input.dataset.param = f.param;
+    input.dataset.idx = f.idx || "";
+    input.dataset.orig = String(f.val);
+    input.value = String(f.val);
+
+    field.appendChild(label);
+    field.appendChild(input);
+    fragment.appendChild(field);
+  }
+  box.replaceChildren(fragment);
   updateMiroCount(fields.length, fields.length);
 }
 
@@ -604,7 +762,8 @@ function renderScenarios() {
   card.style.display = "block";
   document.getElementById("scenarioTable").innerHTML = `
     <table>
-      <thead><tr><th>Scenario</th><th>Status</th><th>Objective</th><th>Solver</th><th>Time (ms)</th></tr></thead>
+      <caption class="sr-only">MIRO scenario comparison results</caption>
+      <thead><tr><th scope="col">Scenario</th><th scope="col">Status</th><th scope="col">Objective</th><th scope="col">Solver</th><th scope="col">Time (ms)</th></tr></thead>
       <tbody>
         ${scenarios.map(sc => `
           <tr>
@@ -655,7 +814,9 @@ async function exportModel(fmtType) {
 document.addEventListener("keydown", e => {
   if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
     e.preventDefault();
-    runModel();
+    if (!document.getElementById("runBtn").disabled) {
+      runModel();
+    }
   }
 });
 
