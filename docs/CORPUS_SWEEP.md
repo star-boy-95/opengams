@@ -3,11 +3,24 @@
 `scripts/corpus_sweep.py` runs OpenGAMS over public GAMS models of economics, energy, climate and operations research and ranks what stops them ([#20](https://github.com/star-boy-95/opengams/issues/20)). The ranking decided which features were added.
 
 ```bash
+# Public corpus failure-ranking sweep (47 repositories, 304 programs)
 python3 -I scripts/corpus_sweep.py --cache ~/corpus --json after.json --markdown after.md
 python3 -I scripts/corpus_sweep.py --cache ~/corpus --only DICE     # one repository
+
+# Built-in 7-model solver comparison (instant, zero downloads, < 1s)
+python3 -I scripts/corpus_sweep.py --compare-solvers --builtin \
+    --json-out /tmp/builtin.json --markdown-out /tmp/builtin.md
+
+# Multi-solver comparison across the 47-repo public corpus
+python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir ~/corpus \
+    --json-out /tmp/corpus-compare.json --markdown-out /tmp/corpus-compare.md
+
+# Regression check against a previous JSON baseline (exits nonzero on breach)
+python3 -I scripts/corpus_sweep.py --compare-solvers --builtin \
+    --compare-baseline /tmp/prev.json --max-pass-drop 0 --max-slowdown-factor 2.0
 ```
 
-A sweep takes one to two minutes. The first run also downloads about 25 MB.
+A full 47-repository sweep takes one to two minutes (the first run also downloads about 25 MB into `--cache` / `--cache-dir`). The built-in 7-model comparison runs in under a second with no network access.
 
 ## Rules
 
@@ -109,6 +122,177 @@ Most of what is left is not about the language: data that the repository does no
 | `maximize`, `minimum`, `us`; `display` without commas; `File log / '' /`; `$ifE set x`; a parameter called `pi`; `RMINLP` | 1 or 2 repositories each | Supported |
 
 Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and subsequently implemented: implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError` ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)), and `sllog10`, `slrec`, `sqlog10`, `sqrec` ([#44](https://github.com/star-boy-95/opengams/issues/44)).
+
+## `v0.3.0+` Capability Summary
+
+The 304-program corpus numbers above reflect the P2 checkpoint (`c9bd303`), before `v0.3.0` and subsequent post-`v0.3.0` improvements landed on `main`:
+
+- **P3 (`v0.3.0`, [#21](https://github.com/star-boy-95/opengams/issues/21), [#40](https://github.com/star-boy-95/opengams/issues/40)):** `MINLP` and `MIQCP` solving (`minlp` branch-and-bound + optional `bonmin` adapter), `RMINLP`/`RMIQCP`, asynchronous `solveLink` 3/4/6/7, GAMS Connect ETL agents, rational LP/MIP duality certification, and exact constant-cancellation checks.
+- **Smooth math & special-function AD ([#44](https://github.com/star-boy-95/opengams/issues/44), [#45](https://github.com/star-boy-95/opengams/issues/45)):** `sllog10`, `slrec`, `sqlog10`, `sqrec` and exact first/second derivatives in equations for `arctan2`, `gamma`, `loggamma`, and `binomial`.
+- **Preprocessor & language completeness ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)):** `$onPut`/`$onEnd`, `abort.noError`, remaining `$on`/`$off` switches, implicit sets (`i<`), the matching operator (`:`), and option data operations (`a < b`, `a > b`, `a(i:j)`).
+- **Optional solver ecosystem ([#50](https://github.com/star-boy-95/opengams/issues/50)):** `--compare-solvers` discovers all registered built-in (`simplex`, `bnb`, `auglag`, `mcp`, `minlp`) and optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) directly from `DEFAULT_REGISTRY.list_solvers()`.
+- **In-process Excel formula evaluation ([#51](https://github.com/star-boy-95/opengams/issues/51)):** expanded workbook formula coverage in `gdxxrw` without requiring Excel or LibreOffice.
+
+To capture a fresh corpus sweep or multi-solver comparison on the current revision (keeping all downloaded repositories strictly outside the git checkout):
+
+```bash
+python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir /tmp/opengams-corpus \
+    --json-out /tmp/corpus-compare.json --markdown-out /tmp/corpus-compare.md
+```
+
+## Built-in Model Library Baseline (`v0.3.0+`)
+
+Generated live from `python3 scripts/corpus_sweep.py --compare-solvers --builtin` at `main` (`6bf6bc6`, OpenGAMS `0.3.0`, zero optional packages, Python `3.15.3`). When optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) are installed, `--compare-solvers` automatically includes them and verifies cross-solver objective agreement across every compatible backend.
+
+### Solver Summary (Zero-Dependency Built-in Backends)
+
+| Solver | Kind | Supported Types | Attempted | Passed | Pass Rate | Total Time (s) | Max Residual |
+|---|---|---|---:|---:|---:|---:|---:|
+| `simplex` | built-in | LP, RMIP | 3 | 3 | 100.0% | 0.0098 | 1.42e-14 |
+| `bnb` | built-in | MIP | 2 | 2 | 100.0% | 0.0169 | 7.11e-15 |
+| `auglag` | built-in | NLP, QCP, DNLP, RMINLP, RMIQCP | 2 | 2 | 100.0% | 0.0234 | 1.21e-08 |
+| `mcp` | built-in | MCP, CNS | 0 | 0 | — | 0.0000 | — |
+| `minlp` | built-in | MINLP, MIQCP | 0 | 0 | — | 0.0000 | — |
+
+### Model-by-Solver Comparison
+
+| Model | Type | Solver | Result | ModelStatus | SolveStatus | Objective | Max Violation | Time (s) | Obj Agreement |
+|---|---|---|---|---|---|---:|---:|---:|---|
+| `trnsport` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 153.675 | 1.42e-14 | 0.0035 | single |
+| `diet` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 9.25 | 8.88e-16 | 0.0026 | single |
+| `production` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 14800 | 0.00e+00 | 0.0036 | single |
+| `knapsack` | MIP | `bnb` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 43 | 0.00e+00 | 0.0060 | single |
+| `facility` | MIP | `bnb` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 1445 | 7.11e-15 | 0.0110 | single |
+| `portfolio` | NLP | `auglag` | PASS | `LOCALLY_OPTIMAL` | `NORMAL_COMPLETION` | 0.0152718 | 1.21e-08 | 0.0190 | single |
+| `cobb_douglas` | NLP | `auglag` | PASS | `LOCALLY_OPTIMAL` | `NORMAL_COMPLETION` | 3.43689 | 0.00e+00 | 0.0044 | single |
+
+## Comparison Table Format, JSON Diff Schema, and Regression Thresholds
+
+### Markdown Comparison Columns
+
+Every row in the **Model-by-Solver Comparison** table reports:
+
+- **Model / Type / Solver:** benchmark identifier, instantiated GAMS problem type(s), and backend forced for compatible solves.
+- **Result:** `PASS` only when the program finishes cleanly with at least one solve, every solve returns an acceptable status (`OPTIMAL`, `LOCALLY_OPTIMAL`, `INTEGER_SOLUTION`, or `SOLVED`), and `verify_primal_feasibility` confirms primal feasibility and integrality.
+- **ModelStatus / SolveStatus:** GAMS-compatible termination statuses (`opengams.ir.ModelStatus`, `SolveStatus`).
+- **Objective:** finite scalar objective value from the primary solve (`—` for `MCP`/`CNS` or failed runs).
+- **Max Violation:** exact maximum primal residual norm across variable bounds, discrete integrality, and unscaled equation residuals (computed via `compute_primal_max_violation`).
+- **Time (s):** end-to-end wall-clock seconds for the run.
+- **Obj Agreement:** cross-solver objective consistency across all passing solvers on that model:
+  - `agree (Δ=...)`: at least two passing solvers agree within `--obj-tol` (`max_diff <= obj_tol * max(1, max(|obj|))`, default `1e-4`).
+  - `MISMATCH (Δ=...)`: two or more passing solvers disagree beyond `--obj-tol`.
+  - `single`: only one available solver passed on that model.
+  - `none`: no passing solver produced a finite objective.
+
+### JSON Report & Diff Schema (`schema_version: 1`)
+
+`--json-out` writes strictly valid JSON (no `NaN`/`Infinity`) with top-level keys:
+
+```json
+{
+  "schema_version": 1,
+  "mode": "compare_solvers",
+  "scope": "builtin",
+  "opengams_version": "0.3.0",
+  "python_version": "3.13.x",
+  "git_sha": "6bf6bc6",
+  "timestamp_utc": "2026-12-25T00:00:00Z",
+  "limit_seconds": 5.0,
+  "obj_tol": 0.0001,
+  "solvers": [{"name": "simplex", "available": true, "builtin": true, "supported_types": ["LP", "RMIP"], "selected": true}],
+  "available_solvers": ["simplex", "bnb", "auglag", "mcp", "minlp"],
+  "unavailable_solvers": ["highs", "scipy", "glpk", "ipopt", "bonmin"],
+  "skipped_solvers": [],
+  "models": [
+    {
+      "id": "trnsport",
+      "problem_types": ["LP"],
+      "compatible_solvers": ["simplex"],
+      "results": {"simplex": {"passed": true, "model_status": "OPTIMAL", "solve_status": "NORMAL_COMPLETION", "objective": 153.675, "max_violation": 1.42e-14, "feasible": true, "seconds": 0.0035}},
+      "agreement": {"status": "single", "solvers_compared": ["simplex"], "max_diff": 0.0, "rel_diff": 0.0, "tolerance": 0.0001}
+    }
+  ],
+  "summary": {"total_models": 7, "total_runs": 7, "total_passed": 7, "overall_pass_rate": 1.0, "total_seconds": 0.05, "objective_mismatches": 0, "by_solver": {}},
+  "baseline_comparison": {"passed": true, "thresholds": {}, "solver_deltas": {}, "regressions": [], "warnings": [], "improvements": []}
+}
+```
+
+### Regression Thresholds (`--compare-baseline`)
+
+Pass `--compare-baseline <prev.json>` to compare the current run against a prior JSON report. Both `--json-out` and `--markdown-out` are written even on failure, and the script exits with code `1` whenever any threshold is breached:
+
+| Flag | Default | Condition Triggering Nonzero Exit (`1`) |
+|---|---|---|
+| `--max-pass-drop` | `0` | Any solver's or overall common pass count drops by more than `N`, or more than `N` individual `(model, solver)` pairs regress from `PASS` to `FAIL`. |
+| `--max-slowdown-factor` | `2.0` | Any common passing `(model, solver)` or solver aggregate runtime exceeds `factor * baseline_seconds` (for entries with `baseline_seconds >= --min-baseline-seconds`). |
+| `--min-baseline-seconds` | `0.05` | Minimum baseline duration (seconds) before slowdown ratios are enforced, avoiding false positives from sub-millisecond OS jitter. |
+| `--obj-tol` | `1e-4` | Any cross-solver `MISMATCH`, or any passing `(model, solver)` objective drifting beyond `obj_tol * max(1, |base|, |curr|)`. |
+| *(always enforced)* | — | Any status-rank downgrade on a passing run (e.g. `OPTIMAL` -> `INTEGER_SOLUTION`) or schema mismatch. |
+
+## Automated Benchmark Workflow
+
+[`.github/workflows/benchmark.yml`](../.github/workflows/benchmark.yml) automates solver comparisons and periodic corpus sweeps without committing any downloaded models:
+
+- **Manual trigger (`workflow_dispatch`):** choose `scope` (`builtin` default, or `corpus` for all 47 repositories) and `timeout_seconds` (default `5`).
+- **Monthly schedule (`cron: '0 6 1 * *'`):** runs the full built-in + 47-repo corpus comparison on the 1st of each month at 06:00 UTC.
+- **Jobs & environment:**
+  1. `solver-comparison` runs inside `container: python:3.13-trixie` with `coinor-libipopt-dev`, `glpk-utils`, `highspy`, `scipy`, `openpyxl`, `cyipopt`, and best-effort `pyscipopt`/`clarabel` (plus `coinor-bonmin` if packaged by apt). External repositories are cached strictly in `/tmp/opengams-corpus-cache` outside the checkout. Markdown tables are appended to `$GITHUB_STEP_SUMMARY`, and JSON + Markdown reports are uploaded via `actions/upload-artifact@v4`.
+  2. `bonmin-check` runs inside `container: python:3.13-trixie`, inspects Debian 13 apt packaging for `coinor-bonmin`, and executes a live `bonmin` MINLP/MIQCP smoke solve when a `bonmin` executable is present (or verifies the built-in `minlp` fallback and `tests/test_minlp.py` when absent).
+
+## Reproducing a Live `bonmin` Verification Container
+
+OpenGAMS's optional `bonmin` adapter (`opengams/solvers/bonmin.py`) invokes a standalone `bonmin` executable supporting AMPL `.nl`/`.sol` files (`bonmin model.nl -AMPL`).
+
+### 1. Checking Debian 13 (`python:3.13-trixie`)
+
+In Debian 13 (Trixie), the `coinor-bonmin` source package provides C++ runtime and development libraries (`coinor-libbonmin4t64` and `coinor-libbonmin-dev`) rather than a standalone `/usr/bin/bonmin` AMPL executable. You can reproduce the CI environment check directly:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work python:3.13-trixie bash -euo pipefail -c '
+  apt-get update -qq
+  apt-get install -y -qq coinor-libipopt-dev pkg-config glpk-utils
+  apt-cache policy coinor-bonmin coinor-libbonmin4t64 coinor-libbonmin-dev || true
+  pip install -e ".[solvers,ipopt,excel]"
+  python -I scripts/corpus_sweep.py --compare-solvers --builtin
+'
+```
+
+### 2. Running a Live `bonmin` Binary (CONDA-FORGE / `micromamba` Container)
+
+To verify `opengams/solvers/bonmin.py` against a real compiled `bonmin` AMPL binary on Linux without building from source, use `conda-forge`'s `coin-or-bonmin` package inside `mambaorg/micromamba`:
+
+```bash
+docker run --rm -v "$PWD:/work" -w /work mambaorg/micromamba:latest bash -euo pipefail -c '
+  micromamba install -y -n base -c conda-forge python=3.13 coin-or-bonmin
+  eval "$(micromamba shell hook --shell bash)"
+  micromamba activate base
+  which bonmin
+  pip install -e .
+  python - << "PY"
+from opengams import ModelStatus, run_gams
+from opengams.ir import verify_primal_feasibility
+
+minlp_src = """
+Variables z, x; Integer Variable n;
+x.lo = 0; x.up = 5; n.lo = 0; n.up = 5;
+Equations obj, c1;
+obj.. z =e= sqr(n - 2.6) + sqr(x - 1.2);
+c1.. n + x =g= 3;
+Model m /all/;
+Solve m using MINLP minimizing z;
+"""
+ctx_ref = run_gams(minlp_src, solver="minlp")
+ctx_bon = run_gams(minlp_src, solver="bonmin")
+rec = ctx_bon.solves[-1]
+ok, viol, msg = verify_primal_feasibility(rec.problem, rec.result.primal, check_integrality=True)
+print("bonmin:", rec.result.model_status, rec.result.objective_value, "viol=", viol)
+assert rec.result.model_status == ModelStatus.INTEGER_SOLUTION and ok, msg
+assert abs(rec.result.objective_value - ctx_ref.solves[-1].result.objective_value) < 1e-4
+PY
+'
+```
+
+*(Alternatively, on `python:3.13-trixie`, a standalone ASL-linked `bonmin` binary can be compiled from source with COIN-OR's `coinbrew fetch Bonmin && coinbrew build Bonmin --prefix=/usr/local` after installing `build-essential gfortran liblapack-dev libblas-dev pkg-config git`.)*
 
 ## Corpus
 

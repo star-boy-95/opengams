@@ -1,14 +1,23 @@
 #!/usr/bin/env python3
-"""Run OpenGAMS over public, permissively licensed GAMS models and rank what stops them.
+"""Run OpenGAMS over public, permissively licensed GAMS models or the built-in library.
 
+Sweep mode (public corpus, failure ranking):
     python3 -I scripts/corpus_sweep.py --cache DIR [--json out.json] [--markdown out.md] [--only TEXT]
 
-The models are downloaded at pinned commits into ``--cache`` (never into this repository) and unpacked
-into a temporary directory for every sweep. Nothing is redistributed: only repository names, commits and
-error counts are reported. Copies of GAMS Model Library files, which are not covered by the licence of the
-repository they were copied to, are recognised by their ``SEQ=`` title and left out. External commands stay
-disabled. Programs of one folder, below which they may write, run one after another, so that the result does
-not depend on timing.
+Solver comparison mode (built-in 7-model library or external public corpus):
+    python3 -I scripts/corpus_sweep.py --compare-solvers --builtin [--json-out out.json] [--markdown-out out.md]
+    python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir DIR [--json-out out.json] [--markdown-out out.md]
+
+Baseline regression check:
+    python3 -I scripts/corpus_sweep.py --compare-solvers --builtin --compare-baseline prev.json \
+        --max-pass-drop 0 --max-slowdown-factor 2.0
+
+In external corpus mode, models are downloaded at pinned commits into ``--cache`` / ``--cache-dir``
+(strictly outside this repository) and unpacked into a temporary directory for every run. Nothing is
+redistributed: only repository names, commits, solver metrics, and error counts are reported. Copies of
+GAMS Model Library files, which are not covered by the licence of the repository they were copied to,
+are recognised by their ``SEQ=`` title and left out. External commands stay disabled. Programs of one
+folder, below which they may write, run one after another, so that the result does not depend on timing.
 """
 
 from __future__ import annotations
@@ -17,18 +26,22 @@ import argparse
 import collections
 import concurrent.futures
 import contextlib
+import datetime
 import json
+import math
 import os
+import platform
 import re
 import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 # repository, commit, SPDX identifier of its LICENSE file (checked 2026-12-24)
 CORPUS = [
@@ -90,6 +103,32 @@ OUTCOMES = {"ok": "runs to the end", "solve": "is accepted; a solve or a later s
 _LIBRARY = re.compile(r"\bSEQ\s*=\s*\d+", re.IGNORECASE)
 _INCLUDE = re.compile(r"\$+\s*(?:bat)?include\s+[\"']?([^\s\"';]+)", re.IGNORECASE)
 
+# Canonical ordering for built-in and optional solver backends
+KNOWN_SOLVER_ORDER = (
+    "simplex",
+    "bnb",
+    "auglag",
+    "mcp",
+    "minlp",
+    "highs",
+    "scipy",
+    "glpk",
+    "scip",
+    "clarabel",
+    "ipopt",
+    "bonmin",
+)
+
+# ModelStatus quality rank used for regression detection on passing runs
+_STATUS_RANK: dict[str, int] = {
+    "OPTIMAL": 3,
+    "LOCALLY_OPTIMAL": 2,
+    "SOLVED": 2,
+    "INTEGER_SOLUTION": 1,
+}
+
+SCHEMA_VERSION = 1
+
 
 def slug(repo: str, commit: str) -> str:
     return f"{repo.replace('/', '__')}@{commit[:10]}"
@@ -97,7 +136,16 @@ def slug(repo: str, commit: str) -> str:
 
 def git(folder: Path, *args: str, data: bytes = b"") -> bytes:
     env = {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(["git", "-C", str(folder), *args], input=data, stdout=subprocess.PIPE, check=True, env=env).stdout
+    return subprocess.run(
+        ["git", "-C", str(folder), *args], input=data, stdout=subprocess.PIPE, check=True, env=env
+    ).stdout
+
+
+def _current_git_sha() -> str:
+    try:
+        return git(ROOT, "rev-parse", "--short", "HEAD").decode().strip()
+    except Exception:
+        return "unknown"
 
 
 def fetch(cache: Path, repo: str, commit: str) -> Path:
@@ -138,16 +186,29 @@ def unpack(source: Path, commit: str, target: Path) -> None:
 
 def main_files(folder: Path) -> tuple[list[Path], int]:
     """Programs that no other file includes, and how many Model Library copies were left out."""
-    texts = {p: p.read_text(encoding="utf-8", errors="replace")
-             for p in sorted(folder.rglob("*")) if p.suffix.lower() in (".gms", ".inc")}
+    texts = {
+        p: p.read_text(encoding="utf-8", errors="replace")
+        for p in sorted(folder.rglob("*"))
+        if p.suffix.lower() in (".gms", ".inc")
+    }
     included = {Path(name.replace("\\", "/")).stem.lower() for text in texts.values() for name in _INCLUDE.findall(text)}
     programs = [p for p in texts if p.suffix.lower() == ".gms" and p.stem.lower() not in included]
     own = [p for p in programs if not _LIBRARY.search(texts[p][:2000])]
     return own, len(programs) - len(own)
 
 
+def _finite_or_none(value: Any) -> Optional[float]:
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 # ---------------------------------------------------------------------------
-# One program, in a process of its own
+# One program, in a process of its own (standard sweep mode)
 # ---------------------------------------------------------------------------
 
 
@@ -193,8 +254,14 @@ def check(path: str) -> dict[str, Any]:
 
 def run_file(path: Path, limit: float) -> dict[str, Any]:
     try:
-        done = subprocess.run([sys.executable, "-I", __file__, "--check", str(path)], cwd=path.parent, timeout=limit,
-                              capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        done = subprocess.run(
+            [sys.executable, "-I", __file__, "--check", str(path)],
+            cwd=path.parent,
+            timeout=limit,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
     except subprocess.TimeoutExpired as late:
         lines = (late.stdout or b"").decode().splitlines()
         return json.loads(lines[-1]) if lines else {"stage": "run", "errors": ["time limit of the sweep"]}
@@ -205,7 +272,1053 @@ def run_file(path: Path, limit: float) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Report
+# Solver discovery, feasibility residual norm, and solver comparison mode
+# ---------------------------------------------------------------------------
+
+
+def discover_solvers(requested: Optional[Iterable[str]] = None) -> tuple[list[dict[str, Any]], list[str]]:
+    """Discover registered built-in and optional backends in deterministic order.
+
+    Returns ``(solvers_info, skipped_requested)`` where ``solvers_info`` lists every registered
+    backend and ``skipped_requested`` lists any user-requested solvers that are unavailable or
+    unregistered (never raising on unavailable optional backends).
+    """
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    raw = DEFAULT_REGISTRY.list_solvers()
+    by_name: dict[str, dict[str, Any]] = {}
+    for entry in raw:
+        name = str(entry["name"]).lower()
+        by_name[name] = {
+            "name": name,
+            "description": str(entry.get("description", "")),
+            "available": bool(entry.get("available", False)),
+            "builtin": bool(entry.get("builtin", False)),
+            "supported_types": [str(pt).upper() for pt in entry.get("supported_types", [])],
+        }
+
+    ordered_names = [n for n in KNOWN_SOLVER_ORDER if n in by_name]
+    ordered_names += sorted(n for n in by_name if n not in KNOWN_SOLVER_ORDER)
+    solvers_info = [by_name[n] for n in ordered_names]
+
+    skipped: list[str] = []
+    if requested is not None:
+        req_clean = [s.strip().lower() for s in requested if s.strip()]
+        for name in req_clean:
+            if name not in by_name or not by_name[name]["available"]:
+                skipped.append(name)
+        req_set = set(req_clean)
+        for info in solvers_info:
+            if info["name"] not in req_set:
+                info["selected"] = False
+            else:
+                info["selected"] = info["available"]
+    else:
+        for info in solvers_info:
+            info["selected"] = info["available"]
+
+    return solvers_info, skipped
+
+
+def compute_primal_max_violation(
+    problem: Any,
+    primal: list[float],
+    feas_tol: float = 1e-5,
+) -> tuple[bool, Optional[float], str]:
+    """Verify primal feasibility and compute exact maximum bound/equation/integrality residual norm."""
+    from opengams.errors import OpenGAMSError
+    from opengams.ir import (
+        DISCRETE_TYPES,
+        NO_OBJECTIVE_TYPES,
+        EqSense,
+        VarType,
+        row_violations,
+        verify_primal_feasibility,
+    )
+
+    if not primal or len(primal) != problem.num_vars:
+        return False, None, f"Primal vector length {len(primal)} != {problem.num_vars}"
+    if not all(math.isfinite(val) for val in primal):
+        return False, None, "Non-finite value in primal vector"
+
+    discrete = problem.problem_type in DISCRETE_TYPES
+    is_feas, gate_viol, gate_msg = verify_primal_feasibility(
+        problem, primal, feas_tol=feas_tol, check_integrality=discrete
+    )
+
+    max_viol = gate_viol if math.isfinite(gate_viol) else 0.0
+
+    if problem.problem_type in NO_OBJECTIVE_TYPES:
+        viols = row_violations(problem, primal, tol=0.0)
+        if viols is None:
+            return False, None, gate_msg or "Equations cannot be evaluated at primal point"
+        if viols:
+            max_viol = max(max_viol, max(viols))
+        return is_feas, _finite_or_none(max_viol), gate_msg
+
+    for v in problem.variables:
+        val = primal[v.col]
+        if math.isfinite(v.lower):
+            max_viol = max(max_viol, v.lower - val)
+        if math.isfinite(v.upper):
+            max_viol = max(max_viol, val - v.upper)
+        if discrete and v.var_type in (VarType.BINARY, VarType.INTEGER):
+            max_viol = max(max_viol, abs(val - round(val)))
+            if v.var_type == VarType.BINARY:
+                max_viol = max(max_viol, -val, val - 1.0)
+
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        try:
+            try:
+                res, _ = eq.eval_residual(primal)
+            except OpenGAMSError:
+                if eq.nl_node is None:
+                    raise
+                res = eq.nl_node.value_at(primal)
+        except Exception as exc:
+            return False, None, f"Evaluation error in {eq.full_name}: {exc}"
+        if not math.isfinite(res):
+            return False, None, f"Non-finite residual in {eq.full_name}: {res}"
+        if eq.sense == EqSense.EQ:
+            viol = abs(res)
+        elif eq.sense == EqSense.LE:
+            viol = max(0.0, res)
+        elif eq.sense == EqSense.GE:
+            viol = max(0.0, -res)
+        else:
+            viol = 0.0
+        if viol > max_viol:
+            max_viol = viol
+
+    return is_feas, _finite_or_none(max_viol), gate_msg
+
+
+def _extract_solve_types(statements: Iterable[Any]) -> list[str]:
+    """Collect distinct SolveStmt problem types (upper-case, in encounter order) from an AST."""
+    from opengams.lang import ast_nodes as ast
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def walk(stmts: Iterable[Any]) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, ast.SolveStmt):
+                pt = stmt.problem_type.upper()
+                if pt not in seen:
+                    seen.add(pt)
+                    found.append(pt)
+            for attr in ("body", "else_body", "statements"):
+                child = getattr(stmt, attr, None)
+                if isinstance(child, list):
+                    walk(child)
+            elif_branches = getattr(stmt, "elif_branches", None)
+            if isinstance(elif_branches, list):
+                for branch in elif_branches:
+                    if isinstance(branch, tuple) and len(branch) >= 2 and isinstance(branch[1], list):
+                        walk(branch[1])
+
+    walk(statements)
+    return found
+
+
+def probe_problem_types(path: str) -> dict[str, Any]:
+    """Parse a GAMS file without solving to discover its Solve statement problem types."""
+    from opengams.errors import OpenGAMSError
+    from opengams.lang.parser import parse_gams
+
+    file = Path(path)
+    source = file.read_text(encoding="utf-8", errors="replace")
+    try:
+        program = parse_gams(source, base_dir=str(file.parent), filename=file.name, allow_exec=False)
+        return {"stage": "parsed", "problem_types": _extract_solve_types(program.statements), "error": None}
+    except (OpenGAMSError, RecursionError) as exc:
+        return {"stage": "parse", "problem_types": [], "error": str(exc) or type(exc).__name__}
+    except Exception as exc:
+        return {"stage": "parse", "problem_types": [], "error": f"CRASH {type(exc).__name__}: {exc}"}
+
+
+def benchmark_source(
+    source: str,
+    solver_name: str,
+    base_dir: str = ".",
+    filename: Optional[str] = None,
+) -> dict[str, Any]:
+    """Execute a GAMS program forcing ``solver_name`` for compatible solves and collect metrics."""
+    from opengams.errors import OpenGAMSError
+    from opengams.ir import ModelStatus
+    from opengams.lang.runtime import GAMSRuntime
+    from opengams.solvers.registry import DEFAULT_REGISTRY
+
+    t0 = time.perf_counter()
+    try:
+        backend = DEFAULT_REGISTRY.get(solver_name)
+    except OpenGAMSError as exc:
+        return {
+            "solver": solver_name,
+            "passed": False,
+            "stage": "unavailable",
+            "model_status": None,
+            "model_status_code": None,
+            "solve_status": None,
+            "solve_status_code": None,
+            "objective": None,
+            "max_violation": None,
+            "feasible": None,
+            "seconds": round(time.perf_counter() - t0, 6),
+            "solve_time": 0.0,
+            "iterations": 0,
+            "error": str(exc),
+            "solves": [],
+        }
+
+    def solve_cb(problem: Any, requested: Optional[str]) -> Any:
+        target = solver_name if backend.supports(problem.problem_type) else requested
+        return DEFAULT_REGISTRY.solve(problem, solver_name=target)
+
+    rt = GAMSRuntime(
+        solve_callback=solve_cb,
+        base_dir=base_dir,
+        allow_file_io=True,
+        allow_exec=False,
+        filename=filename,
+    )
+    try:
+        ctx = rt.run_source(source)
+    except (OpenGAMSError, RecursionError) as exc:
+        return {
+            "solver": solver_name,
+            "passed": False,
+            "stage": "run",
+            "model_status": None,
+            "model_status_code": None,
+            "solve_status": None,
+            "solve_status_code": None,
+            "objective": None,
+            "max_violation": None,
+            "feasible": None,
+            "seconds": round(time.perf_counter() - t0, 6),
+            "solve_time": 0.0,
+            "iterations": 0,
+            "error": str(exc) or type(exc).__name__,
+            "solves": [],
+        }
+    except Exception as exc:
+        return {
+            "solver": solver_name,
+            "passed": False,
+            "stage": "run",
+            "model_status": None,
+            "model_status_code": None,
+            "solve_status": None,
+            "solve_status_code": None,
+            "objective": None,
+            "max_violation": None,
+            "feasible": None,
+            "seconds": round(time.perf_counter() - t0, 6),
+            "solve_time": 0.0,
+            "iterations": 0,
+            "error": f"CRASH {type(exc).__name__}: {exc}",
+            "solves": [],
+        }
+
+    wall_seconds = round(time.perf_counter() - t0, 6)
+    acceptable_statuses = {
+        ModelStatus.OPTIMAL,
+        ModelStatus.LOCALLY_OPTIMAL,
+        ModelStatus.INTEGER_SOLUTION,
+        ModelStatus.SOLVED,
+    }
+
+    solve_records: list[dict[str, Any]] = []
+    all_passed = bool(ctx.solves)
+    overall_max_viol: Optional[float] = 0.0 if ctx.solves else None
+    all_feasible: Optional[bool] = True if ctx.solves else None
+
+    for rec in ctx.solves:
+        res = rec.result
+        is_feas, max_viol, feas_msg = compute_primal_max_violation(rec.problem, res.primal)
+        status_ok = res.model_status in acceptable_statuses
+        solve_ok = status_ok and is_feas
+        if not solve_ok:
+            all_passed = False
+        if not is_feas:
+            all_feasible = False
+        if max_viol is None:
+            overall_max_viol = None
+        elif overall_max_viol is not None:
+            overall_max_viol = max(overall_max_viol, max_viol)
+
+        solve_records.append({
+            "model_name": rec.model_name,
+            "problem_type": rec.problem.problem_type.value.upper(),
+            "solver_used": res.solver_name,
+            "passed": solve_ok,
+            "model_status": res.model_status.name,
+            "model_status_code": int(res.model_status.value),
+            "solve_status": res.solve_status.name,
+            "solve_status_code": int(res.solve_status.value),
+            "objective": _finite_or_none(res.objective_value),
+            "max_violation": max_viol,
+            "feasible": is_feas,
+            "feasibility_message": feas_msg or None,
+            "solve_time": round(float(res.solve_time), 6),
+            "iterations": int(res.iterations),
+            "nodes": int(res.nodes),
+            "message": res.message or None,
+        })
+
+    primary = solve_records[-1] if solve_records else None
+    total_solve_time = round(sum(s["solve_time"] for s in solve_records), 6)
+    total_iters = sum(s["iterations"] for s in solve_records)
+    err_msg = None
+    if not ctx.solves:
+        err_msg = "Program completed without executing any Solve statement"
+    elif not all_passed and primary is not None:
+        err_msg = primary.get("feasibility_message") or primary.get("message") or primary["model_status"]
+
+    return {
+        "solver": solver_name,
+        "passed": all_passed,
+        "stage": "ok",
+        "model_status": primary["model_status"] if primary else None,
+        "model_status_code": primary["model_status_code"] if primary else None,
+        "solve_status": primary["solve_status"] if primary else None,
+        "solve_status_code": primary["solve_status_code"] if primary else None,
+        "objective": primary["objective"] if primary else None,
+        "max_violation": overall_max_viol,
+        "feasible": all_feasible,
+        "seconds": wall_seconds,
+        "solve_time": total_solve_time,
+        "iterations": total_iters,
+        "error": err_msg,
+        "solves": solve_records,
+    }
+
+
+def _run_file_with_solver(path: Path, solver_name: str, limit: float) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", __file__, "--check-solver", str(path), "--worker-solver", solver_name],
+            cwd=path.parent,
+            timeout=limit,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "solver": solver_name,
+            "passed": False,
+            "stage": "solve",
+            "model_status": None,
+            "model_status_code": None,
+            "solve_status": "RESOURCE_INTERRUPT",
+            "solve_status_code": 3,
+            "objective": None,
+            "max_violation": None,
+            "feasible": None,
+            "seconds": round(time.perf_counter() - t0, 6),
+            "solve_time": 0.0,
+            "iterations": 0,
+            "error": "time limit of the sweep",
+            "solves": [],
+        }
+    lines = done.stdout.splitlines()
+    if done.returncode or not lines:
+        return {
+            "solver": solver_name,
+            "passed": False,
+            "stage": "run",
+            "model_status": None,
+            "model_status_code": None,
+            "solve_status": None,
+            "solve_status_code": None,
+            "objective": None,
+            "max_violation": None,
+            "feasible": None,
+            "seconds": round(time.perf_counter() - t0, 6),
+            "solve_time": 0.0,
+            "iterations": 0,
+            "error": f"CRASH exit code {done.returncode}: {done.stderr[-300:]}",
+            "solves": [],
+        }
+    return json.loads(lines[-1])
+
+
+def _probe_file_subprocess(path: Path, limit: float) -> dict[str, Any]:
+    try:
+        done = subprocess.run(
+            [sys.executable, "-I", __file__, "--probe-types", str(path)],
+            cwd=path.parent,
+            timeout=limit,
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+        )
+    except subprocess.TimeoutExpired:
+        return {"stage": "parse", "problem_types": [], "error": "time limit of the sweep"}
+    lines = done.stdout.splitlines()
+    if done.returncode or not lines:
+        return {"stage": "parse", "problem_types": [], "error": f"CRASH exit code {done.returncode}: {done.stderr[-200:]}"}
+    return json.loads(lines[-1])
+
+
+def compute_objective_agreement(
+    results: dict[str, dict[str, Any]],
+    obj_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Compute cross-solver objective agreement across all passing solvers with a finite objective."""
+    passing = [
+        (sname, float(entry["objective"]))
+        for sname, entry in results.items()
+        if entry.get("passed") and entry.get("objective") is not None and math.isfinite(float(entry["objective"]))
+    ]
+    if not passing:
+        return {
+            "status": "none",
+            "solvers_compared": [],
+            "min_objective": None,
+            "max_objective": None,
+            "max_diff": None,
+            "rel_diff": None,
+            "tolerance": obj_tol,
+        }
+    solvers_compared = [s for s, _ in passing]
+    vals = [v for _, v in passing]
+    lo, hi = min(vals), max(vals)
+    diff = hi - lo
+    scale = max(1.0, max(abs(v) for v in vals))
+    rel = diff / scale
+    if len(passing) == 1:
+        status = "single"
+    else:
+        status = "agree" if diff <= obj_tol * scale else "mismatch"
+    return {
+        "status": status,
+        "solvers_compared": solvers_compared,
+        "min_objective": lo,
+        "max_objective": hi,
+        "max_diff": diff,
+        "rel_diff": rel,
+        "tolerance": obj_tol,
+    }
+
+
+def _summarize_comparison(
+    scope: str,
+    solvers_info: list[dict[str, Any]],
+    skipped_solvers: list[str],
+    models: list[dict[str, Any]],
+    limit: float,
+    obj_tol: float,
+    skipped_library_copies: int = 0,
+) -> dict[str, Any]:
+    import opengams
+
+    by_solver: dict[str, dict[str, Any]] = {}
+    for info in solvers_info:
+        if not info.get("selected"):
+            continue
+        sname = info["name"]
+        runs = [m["results"][sname] for m in models if sname in m["results"]]
+        attempted = len(runs)
+        passed = sum(1 for r in runs if r.get("passed"))
+        total_sec = round(sum(float(r.get("seconds", 0.0)) for r in runs), 6)
+        viols = [float(r["max_violation"]) for r in runs if r.get("max_violation") is not None]
+        by_solver[sname] = {
+            "builtin": info["builtin"],
+            "supported_types": info["supported_types"],
+            "attempted": attempted,
+            "passed": passed,
+            "failed": attempted - passed,
+            "pass_rate": round(passed / attempted, 6) if attempted else None,
+            "total_seconds": total_sec,
+            "max_violation": max(viols) if viols else None,
+        }
+
+    total_runs = sum(s["attempted"] for s in by_solver.values())
+    total_passed = sum(s["passed"] for s in by_solver.values())
+    total_seconds = round(sum(s["total_seconds"] for s in by_solver.values()), 6)
+    mismatches = sum(1 for m in models if m.get("agreement", {}).get("status") == "mismatch")
+
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "mode": "compare_solvers",
+        "scope": scope,
+        "opengams_version": opengams.__version__,
+        "python_version": platform.python_version(),
+        "git_sha": _current_git_sha(),
+        "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "limit_seconds": limit,
+        "obj_tol": obj_tol,
+        "skipped_library_copies": skipped_library_copies,
+        "solvers": solvers_info,
+        "available_solvers": [s["name"] for s in solvers_info if s["available"]],
+        "selected_solvers": [s["name"] for s in solvers_info if s.get("selected")],
+        "unavailable_solvers": [s["name"] for s in solvers_info if not s["available"]],
+        "skipped_solvers": skipped_solvers,
+        "models": models,
+        "summary": {
+            "total_models": len(models),
+            "total_runs": total_runs,
+            "total_passed": total_passed,
+            "overall_pass_rate": round(total_passed / total_runs, 6) if total_runs else None,
+            "total_seconds": total_seconds,
+            "objective_mismatches": mismatches,
+            "by_solver": by_solver,
+        },
+    }
+
+
+def run_builtin_comparison(
+    requested_solvers: Optional[Iterable[str]] = None,
+    only: str = "",
+    limit: float = 5.0,
+    obj_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Compare all available compatible solvers across the built-in 7-model OpenGAMS library."""
+    from opengams.models import MODELS_DIR, get_library_model_source, list_library_models
+
+    solvers_info, skipped_solvers = discover_solvers(requested_solvers)
+    selected_solvers = [s for s in solvers_info if s.get("selected")]
+
+    needle = only.strip().lower()
+    library_models = list_library_models()
+    if needle:
+        library_models = [
+            m for m in library_models
+            if needle in m["name"].lower()
+            or needle in m["type"].lower()
+            or needle in m["category"].lower()
+            or needle in m["title"].lower()
+        ]
+
+    models_out: list[dict[str, Any]] = []
+    for meta in library_models:
+        name = meta["name"]
+        ptype = meta["type"].upper()
+        source = get_library_model_source(name)
+        compat = [s["name"] for s in selected_solvers if ptype in s["supported_types"]]
+        results: dict[str, dict[str, Any]] = {}
+        for sname in compat:
+            results[sname] = benchmark_source(
+                source,
+                solver_name=sname,
+                base_dir=str(MODELS_DIR),
+                filename=f"{name}.gms",
+            )
+        models_out.append({
+            "id": name,
+            "name": name,
+            "title": meta["title"],
+            "category": meta["category"],
+            "problem_types": [ptype],
+            "compatible_solvers": compat,
+            "probe_error": None,
+            "results": results,
+            "agreement": compute_objective_agreement(results, obj_tol=obj_tol),
+        })
+
+    return _summarize_comparison(
+        scope="builtin",
+        solvers_info=solvers_info,
+        skipped_solvers=skipped_solvers,
+        models=models_out,
+        limit=limit,
+        obj_tol=obj_tol,
+    )
+
+
+def _compare_corpus_folder(
+    repo: str,
+    folder: Path,
+    programs: list[Path],
+    selected_solvers: list[dict[str, Any]],
+    limit: float,
+    obj_tol: float,
+) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    for path in programs:
+        rel_id = f"{repo}/{path.relative_to(folder)}"
+        probe = _probe_file_subprocess(path, limit)
+        ptypes: list[str] = probe.get("problem_types") or []
+        compat = [
+            s["name"] for s in selected_solvers
+            if any(pt in s["supported_types"] for pt in ptypes)
+        ] if ptypes else []
+        results: dict[str, dict[str, Any]] = {}
+        for sname in compat:
+            results[sname] = _run_file_with_solver(path, sname, limit)
+        entries.append({
+            "id": rel_id,
+            "name": rel_id,
+            "repo": repo,
+            "title": rel_id,
+            "category": repo,
+            "problem_types": ptypes,
+            "compatible_solvers": compat,
+            "probe_error": probe.get("error"),
+            "results": results,
+            "agreement": compute_objective_agreement(results, obj_tol=obj_tol),
+        })
+    return entries
+
+
+def run_corpus_comparison(
+    cache: Path,
+    requested_solvers: Optional[Iterable[str]] = None,
+    only: str = "",
+    jobs: int = 4,
+    limit: float = 5.0,
+    obj_tol: float = 1e-4,
+) -> dict[str, Any]:
+    """Compare all available compatible solvers across the external pinned 47-repo public corpus."""
+    solvers_info, skipped_solvers = discover_solvers(requested_solvers)
+    selected_solvers = [s for s in solvers_info if s.get("selected")]
+
+    cache.mkdir(parents=True, exist_ok=True)
+    chosen = [entry for entry in CORPUS if only.lower() in entry[0].lower()]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        archives = dict(zip(chosen, pool.map(lambda e: fetch(cache, e[0], e[1]), chosen)))
+    with tempfile.TemporaryDirectory() as temp, concurrent.futures.ThreadPoolExecutor(jobs) as pool:
+        folders = {entry: Path(temp, slug(*entry[:2])) for entry in chosen}
+        for entry in chosen:
+            unpack(archives[entry], entry[1], folders[entry])
+        found = {entry: main_files(folders[entry]) for entry in chosen}
+        tasks: dict[tuple[Any, Path], list[Path]] = collections.defaultdict(list)
+        for entry, (programs, _) in found.items():
+            for path in programs:
+                tasks[entry, path.parent].append(path)
+        order = sorted(tasks.items(), key=lambda task: -len(task[1]))
+        parts = list(
+            pool.map(
+                lambda task: _compare_corpus_folder(
+                    task[0][0][0], folders[task[0][0]], task[1], selected_solvers, limit, obj_tol
+                ),
+                order,
+            )
+        )
+    models_out = sorted((m for part in parts for m in part), key=lambda m: m["id"])
+    skipped_lib = sum(skipped for _, skipped in found.values())
+    return _summarize_comparison(
+        scope="corpus",
+        solvers_info=solvers_info,
+        skipped_solvers=skipped_solvers,
+        models=models_out,
+        limit=limit,
+        obj_tol=obj_tol,
+        skipped_library_copies=skipped_lib,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Baseline diff and regression checks
+# ---------------------------------------------------------------------------
+
+
+def _status_rank(entry: dict[str, Any]) -> int:
+    if not entry.get("passed"):
+        return 0
+    return _STATUS_RANK.get(str(entry.get("model_status") or "").upper(), 1)
+
+
+def compare_with_baseline(
+    current: Any,
+    baseline: Any,
+    *,
+    max_pass_drop: int = 0,
+    max_slowdown_factor: float = 2.0,
+    min_baseline_seconds: float = 0.05,
+    obj_tol: float = 1e-4,
+    baseline_label: str = "",
+) -> dict[str, Any]:
+    """Compare current benchmark JSON against a previous baseline JSON and enforce regression thresholds.
+
+    Supports both ``compare_solvers`` reports (dicts with ``mode == "compare_solvers"``) and
+    standard corpus sweep reports (either a list of program result dicts or a dict with ``results``).
+    """
+    if isinstance(current, dict) and current.get("mode") == "compare_solvers":
+        return _compare_solver_reports(
+            current,
+            baseline,
+            max_pass_drop=max_pass_drop,
+            max_slowdown_factor=max_slowdown_factor,
+            min_baseline_seconds=min_baseline_seconds,
+            obj_tol=obj_tol,
+            baseline_label=baseline_label,
+        )
+    return _compare_sweep_reports(
+        current,
+        baseline,
+        max_pass_drop=max_pass_drop,
+        max_slowdown_factor=max_slowdown_factor,
+        min_baseline_seconds=min_baseline_seconds,
+        baseline_label=baseline_label,
+    )
+
+
+def _compare_solver_reports(
+    current: dict[str, Any],
+    baseline: Any,
+    *,
+    max_pass_drop: int,
+    max_slowdown_factor: float,
+    min_baseline_seconds: float,
+    obj_tol: float,
+    baseline_label: str,
+) -> dict[str, Any]:
+    if not isinstance(baseline, dict) or baseline.get("mode") != "compare_solvers":
+        return {
+            "baseline": baseline_label,
+            "passed": False,
+            "thresholds": {
+                "max_pass_drop": max_pass_drop,
+                "max_slowdown_factor": max_slowdown_factor,
+                "min_baseline_seconds": min_baseline_seconds,
+                "obj_tol": obj_tol,
+            },
+            "solver_deltas": {},
+            "regressions": [
+                {"kind": "schema_mismatch", "message": "Baseline JSON is not a compare_solvers report"}
+            ],
+            "improvements": [],
+        }
+
+    regressions: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+    improvements: list[dict[str, Any]] = []
+    pass_to_fail_events: list[dict[str, Any]] = []
+
+    base_models = {m["id"]: m for m in baseline.get("models", [])}
+    curr_models = {m["id"]: m for m in current.get("models", [])}
+    common_model_ids = sorted(set(base_models) & set(curr_models))
+
+    # Track per-solver common pass/time deltas
+    solver_common: dict[str, dict[str, Any]] = {}
+    total_base_passed = 0
+    total_curr_passed = 0
+
+    for mid in common_model_ids:
+        bm = base_models[mid]
+        cm = curr_models[mid]
+        b_res = bm.get("results", {})
+        c_res = cm.get("results", {})
+
+        # Cross-solver disagreement in current run
+        c_agree = cm.get("agreement", {})
+        if c_agree.get("status") == "mismatch":
+            regressions.append({
+                "kind": "objective_mismatch",
+                "model": mid,
+                "message": (
+                    f"{mid}: cross-solver objective mismatch across {c_agree.get('solvers_compared')} "
+                    f"(max_diff={c_agree.get('max_diff'):.3e}, rel_diff={c_agree.get('rel_diff'):.3e})"
+                ),
+            })
+
+        for sname in sorted(set(b_res) & set(c_res)):
+            br = b_res[sname]
+            cr = c_res[sname]
+            b_pass = bool(br.get("passed"))
+            c_pass = bool(cr.get("passed"))
+
+            sc = solver_common.setdefault(
+                sname,
+                {
+                    "common_models": 0,
+                    "baseline_passed": 0,
+                    "current_passed": 0,
+                    "baseline_seconds": 0.0,
+                    "current_seconds": 0.0,
+                },
+            )
+            sc["common_models"] += 1
+            if b_pass:
+                sc["baseline_passed"] += 1
+                total_base_passed += 1
+            if c_pass:
+                sc["current_passed"] += 1
+                total_curr_passed += 1
+
+            # Status regression / improvement
+            b_rank = _status_rank(br)
+            c_rank = _status_rank(cr)
+            if b_pass and not c_pass:
+                pass_to_fail_events.append({
+                    "kind": "status_regression",
+                    "model": mid,
+                    "solver": sname,
+                    "baseline_status": br.get("model_status"),
+                    "current_status": cr.get("model_status"),
+                    "message": (
+                        f"{mid} [{sname}]: regressed from PASS ({br.get('model_status')}) "
+                        f"to FAIL ({cr.get('model_status') or cr.get('error') or 'FAIL'})"
+                    ),
+                })
+            elif c_rank < b_rank:
+                regressions.append({
+                    "kind": "status_regression",
+                    "model": mid,
+                    "solver": sname,
+                    "baseline_status": br.get("model_status"),
+                    "current_status": cr.get("model_status"),
+                    "message": (
+                        f"{mid} [{sname}]: status downgraded from "
+                        f"{br.get('model_status')} to {cr.get('model_status')}"
+                    ),
+                })
+            elif c_rank > b_rank:
+                improvements.append({
+                    "kind": "status_improvement",
+                    "model": mid,
+                    "solver": sname,
+                    "message": (
+                        f"{mid} [{sname}]: status improved from "
+                        f"{br.get('model_status') or 'FAIL'} to {cr.get('model_status') or 'PASS'}"
+                    ),
+                })
+
+            if b_pass and c_pass:
+                # Objective drift check
+                b_obj = _finite_or_none(br.get("objective"))
+                c_obj = _finite_or_none(cr.get("objective"))
+                if b_obj is not None and c_obj is not None:
+                    diff = abs(c_obj - b_obj)
+                    scale = max(1.0, abs(b_obj), abs(c_obj))
+                    if diff > obj_tol * scale:
+                        regressions.append({
+                            "kind": "objective_drift",
+                            "model": mid,
+                            "solver": sname,
+                            "baseline_objective": b_obj,
+                            "current_objective": c_obj,
+                            "diff": diff,
+                            "message": (
+                                f"{mid} [{sname}]: objective drifted from {b_obj:.6g} to {c_obj:.6g} "
+                                f"(diff={diff:.3e})"
+                            ),
+                        })
+
+                # Timing check
+                b_sec = float(br.get("seconds", 0.0))
+                c_sec = float(cr.get("seconds", 0.0))
+                sc["baseline_seconds"] += b_sec
+                sc["current_seconds"] += c_sec
+                if b_sec >= min_baseline_seconds and c_sec > b_sec * max_slowdown_factor:
+                    ratio = c_sec / b_sec
+                    regressions.append({
+                        "kind": "slowdown",
+                        "model": mid,
+                        "solver": sname,
+                        "baseline_seconds": round(b_sec, 6),
+                        "current_seconds": round(c_sec, 6),
+                        "slowdown_factor": round(ratio, 3),
+                        "message": (
+                            f"{mid} [{sname}]: slowed down {ratio:.2f}x "
+                            f"({b_sec:.4f}s -> {c_sec:.4f}s, limit {max_slowdown_factor:.2f}x)"
+                        ),
+                    })
+
+    if len(pass_to_fail_events) > max_pass_drop:
+        regressions.extend(pass_to_fail_events)
+    elif pass_to_fail_events:
+        warnings.extend(pass_to_fail_events)
+
+    # Per-solver aggregate pass-drop and slowdown checks
+    solver_deltas: dict[str, dict[str, Any]] = {}
+    for sname in sorted(solver_common):
+        sc = solver_common[sname]
+        pass_delta = sc["current_passed"] - sc["baseline_passed"]
+        b_tot = round(sc["baseline_seconds"], 6)
+        c_tot = round(sc["current_seconds"], 6)
+        factor = round(c_tot / b_tot, 4) if b_tot > 0 else None
+        solver_deltas[sname] = {
+            "common_models": sc["common_models"],
+            "baseline_passed": sc["baseline_passed"],
+            "current_passed": sc["current_passed"],
+            "pass_delta": pass_delta,
+            "baseline_seconds": b_tot,
+            "current_seconds": c_tot,
+            "slowdown_factor": factor,
+        }
+        if pass_delta < -max_pass_drop:
+            regressions.append({
+                "kind": "pass_drop",
+                "solver": sname,
+                "pass_delta": pass_delta,
+                "message": (
+                    f"solver {sname}: passed count dropped by {-pass_delta} "
+                    f"({sc['baseline_passed']} -> {sc['current_passed']}, max drop {max_pass_drop})"
+                ),
+            })
+        if b_tot >= min_baseline_seconds and c_tot > b_tot * max_slowdown_factor:
+            ratio = c_tot / b_tot
+            regressions.append({
+                "kind": "solver_slowdown",
+                "solver": sname,
+                "baseline_seconds": b_tot,
+                "current_seconds": c_tot,
+                "slowdown_factor": round(ratio, 3),
+                "message": (
+                    f"solver {sname}: total time slowed down {ratio:.2f}x "
+                    f"({b_tot:.4f}s -> {c_tot:.4f}s, limit {max_slowdown_factor:.2f}x)"
+                ),
+            })
+
+    total_pass_delta = total_curr_passed - total_base_passed
+    if total_pass_delta < -max_pass_drop:
+        regressions.append({
+            "kind": "total_pass_drop",
+            "pass_delta": total_pass_delta,
+            "message": (
+                f"overall: passed runs dropped by {-total_pass_delta} "
+                f"({total_base_passed} -> {total_curr_passed}, max drop {max_pass_drop})"
+            ),
+        })
+
+    return {
+        "baseline": baseline_label,
+        "passed": len(regressions) == 0,
+        "thresholds": {
+            "max_pass_drop": max_pass_drop,
+            "max_slowdown_factor": max_slowdown_factor,
+            "min_baseline_seconds": min_baseline_seconds,
+            "obj_tol": obj_tol,
+        },
+        "common_models": len(common_model_ids),
+        "baseline_total_passed": total_base_passed,
+        "current_total_passed": total_curr_passed,
+        "total_pass_delta": total_pass_delta,
+        "solver_deltas": solver_deltas,
+        "regressions": regressions,
+        "warnings": warnings,
+        "improvements": improvements,
+    }
+
+
+def _extract_sweep_list(payload: Any) -> Optional[list[dict[str, Any]]]:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+        return payload["results"]
+    return None
+
+
+def _compare_sweep_reports(
+    current: Any,
+    baseline: Any,
+    *,
+    max_pass_drop: int,
+    max_slowdown_factor: float,
+    min_baseline_seconds: float,
+    baseline_label: str,
+) -> dict[str, Any]:
+    curr_list = _extract_sweep_list(current)
+    base_list = _extract_sweep_list(baseline)
+    if curr_list is None or base_list is None:
+        return {
+            "baseline": baseline_label,
+            "passed": False,
+            "thresholds": {
+                "max_pass_drop": max_pass_drop,
+                "max_slowdown_factor": max_slowdown_factor,
+                "min_baseline_seconds": min_baseline_seconds,
+            },
+            "regressions": [{"kind": "schema_mismatch", "message": "Incompatible sweep JSON format"}],
+            "improvements": [],
+        }
+
+    base_by_file = {r["file"]: r for r in base_list if "file" in r}
+    curr_by_file = {r["file"]: r for r in curr_list if "file" in r}
+    common_files = sorted(set(base_by_file) & set(curr_by_file))
+
+    stage_order = {s: idx for idx, s in enumerate(STAGES)}
+    regressions: list[dict[str, Any]] = []
+    improvements: list[dict[str, Any]] = []
+
+    base_ok = 0
+    curr_ok = 0
+    base_sec_total = 0.0
+    curr_sec_total = 0.0
+
+    for fname in common_files:
+        br = base_by_file[fname]
+        cr = curr_by_file[fname]
+        b_stage = str(br.get("stage", "preprocess"))
+        c_stage = str(cr.get("stage", "preprocess"))
+        if b_stage == "ok":
+            base_ok += 1
+        if c_stage == "ok":
+            curr_ok += 1
+        if stage_order.get(c_stage, -1) < stage_order.get(b_stage, -1):
+            regressions.append({
+                "kind": "stage_regression",
+                "file": fname,
+                "baseline_stage": b_stage,
+                "current_stage": c_stage,
+                "message": f"{fname}: stage regressed from {b_stage} to {c_stage}",
+            })
+        elif stage_order.get(c_stage, -1) > stage_order.get(b_stage, -1):
+            improvements.append({
+                "kind": "stage_improvement",
+                "file": fname,
+                "message": f"{fname}: stage improved from {b_stage} to {c_stage}",
+            })
+        if b_stage == "ok" and c_stage == "ok":
+            b_sec = float(br.get("seconds", 0.0))
+            c_sec = float(cr.get("seconds", 0.0))
+            base_sec_total += b_sec
+            curr_sec_total += c_sec
+            if b_sec >= min_baseline_seconds and c_sec > b_sec * max_slowdown_factor:
+                ratio = c_sec / b_sec
+                regressions.append({
+                    "kind": "slowdown",
+                    "file": fname,
+                    "baseline_seconds": b_sec,
+                    "current_seconds": c_sec,
+                    "slowdown_factor": round(ratio, 3),
+                    "message": f"{fname}: slowed down {ratio:.2f}x ({b_sec:.2f}s -> {c_sec:.2f}s)",
+                })
+
+    pass_delta = curr_ok - base_ok
+    if pass_delta < -max_pass_drop:
+        regressions.append({
+            "kind": "pass_drop",
+            "pass_delta": pass_delta,
+            "message": f"ok programs dropped by {-pass_delta} ({base_ok} -> {curr_ok}, max drop {max_pass_drop})",
+        })
+    if base_sec_total >= min_baseline_seconds and curr_sec_total > base_sec_total * max_slowdown_factor:
+        ratio = curr_sec_total / base_sec_total
+        regressions.append({
+            "kind": "total_slowdown",
+            "baseline_seconds": round(base_sec_total, 4),
+            "current_seconds": round(curr_sec_total, 4),
+            "slowdown_factor": round(ratio, 3),
+            "message": f"total ok runtime slowed down {ratio:.2f}x ({base_sec_total:.2f}s -> {curr_sec_total:.2f}s)",
+        })
+
+    return {
+        "baseline": baseline_label,
+        "passed": len(regressions) == 0,
+        "thresholds": {
+            "max_pass_drop": max_pass_drop,
+            "max_slowdown_factor": max_slowdown_factor,
+            "min_baseline_seconds": min_baseline_seconds,
+        },
+        "common_files": len(common_files),
+        "baseline_ok": base_ok,
+        "current_ok": curr_ok,
+        "pass_delta": pass_delta,
+        "regressions": regressions,
+        "improvements": improvements,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Report rendering (standard sweep & solver comparison)
 # ---------------------------------------------------------------------------
 
 CATEGORIES = [  # the first pattern that matches names the category; {1} is its first group
@@ -235,11 +1348,16 @@ def category(message: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"'[^']*'|\"[^\"]*\"|\d[\d.e+-]*", "…", message))[:110]
 
 
-def report(results: Iterable[dict[str, Any]], skipped: int) -> str:
+def report(results: Iterable[dict[str, Any]], skipped: int, baseline_diff: Optional[dict[str, Any]] = None) -> str:
     results = list(results)
     reached = collections.Counter(r["stage"] for r in results)
-    lines = [f"Programs: {len(results)} from {len({r['repo'] for r in results})} repositories "
-             f"({skipped} GAMS Model Library copies left out)", "", "| Outcome | Programs |", "|---|---:|"]
+    lines = [
+        f"Programs: {len(results)} from {len({r['repo'] for r in results})} repositories "
+        f"({skipped} GAMS Model Library copies left out)",
+        "",
+        "| Outcome | Programs |",
+        "|---|---:|",
+    ]
     lines += [f"| {OUTCOMES.get(s, 'stops in ' + s)} | {reached[s]} |" for s in reversed(STAGES)]
     seen: dict[str, tuple[set[str], set[str]]] = collections.defaultdict(lambda: (set(), set()))
     for r in results:
@@ -249,8 +1367,156 @@ def report(results: Iterable[dict[str, Any]], skipped: int) -> str:
             repos.add(r["repo"])
     lines += ["", "| Rank | Category | Programs | Repositories |", "|---:|---|---:|---:|"]
     ranked = sorted(seen.items(), key=lambda kv: (-len(kv[1][1]), -len(kv[1][0]), kv[0]))
-    lines += [f"| {n} | {name.replace('|', chr(92) + '|')} | {len(f)} | {len(r)} |"
-              for n, (name, (f, r)) in enumerate(ranked, 1)]
+    lines += [
+        f"| {n} | {name.replace('|', chr(92) + '|')} | {len(f)} | {len(r)} |"
+        for n, (name, (f, r)) in enumerate(ranked, 1)
+    ]
+    if baseline_diff is not None:
+        lines += ["", *_render_baseline_lines(baseline_diff)]
+    return "\n".join(lines) + "\n"
+
+
+def _fmt_float(val: Optional[float], spec: str = ".6g") -> str:
+    if val is None or not math.isfinite(val):
+        return "—"
+    return format(val, spec)
+
+
+def _fmt_viol(val: Optional[float]) -> str:
+    if val is None or not math.isfinite(val):
+        return "—"
+    return f"{val:.2e}"
+
+
+def _esc_md(text: str) -> str:
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _render_baseline_lines(diff: dict[str, Any]) -> list[str]:
+    status_label = "PASS" if diff.get("passed") else f"FAIL ({len(diff.get('regressions', []))} regression(s))"
+    thresh = diff.get("thresholds", {})
+    lines = [
+        "## Baseline Comparison",
+        "",
+        f"- **Status:** {status_label}",
+        f"- **Baseline:** `{diff.get('baseline') or 'previous'}`",
+        f"- **Thresholds:** `max_pass_drop={thresh.get('max_pass_drop')}`, "
+        f"`max_slowdown_factor={thresh.get('max_slowdown_factor')}x`, "
+        f"`min_baseline_seconds={thresh.get('min_baseline_seconds')}s`",
+    ]
+    solver_deltas = diff.get("solver_deltas") or {}
+    if solver_deltas:
+        lines += [
+            "",
+            "| Solver | Common Models | Baseline Passed | Current Passed | Pass Delta | Baseline Time (s) | Current Time (s) | Speed Ratio |",
+            "|---|---:|---:|---:|---:|---:|---:|---:|",
+        ]
+        for sname, sd in solver_deltas.items():
+            ratio_s = f"{sd['slowdown_factor']:.2f}x" if sd.get("slowdown_factor") is not None else "—"
+            delta = sd["pass_delta"]
+            delta_s = f"+{delta}" if delta > 0 else str(delta)
+            lines.append(
+                f"| `{sname}` | {sd['common_models']} | {sd['baseline_passed']} | {sd['current_passed']} "
+                f"| {delta_s} | {sd['baseline_seconds']:.4f} | {sd['current_seconds']:.4f} | {ratio_s} |"
+            )
+    regs = diff.get("regressions") or []
+    if regs:
+        lines += ["", "### Regressions", ""]
+        for reg in regs:
+            lines.append(f"- **[{reg.get('kind', 'regression')}]** {_esc_md(str(reg.get('message', '')))}")
+    warns = diff.get("warnings") or []
+    if warns:
+        lines += ["", "### Tolerated Drops (within threshold)", ""]
+        for warn in warns:
+            lines.append(f"- **[{warn.get('kind', 'warning')}]** {_esc_md(str(warn.get('message', '')))}")
+    imps = diff.get("improvements") or []
+    if imps:
+        lines += ["", "### Improvements", ""]
+        for imp in imps:
+            lines.append(f"- **[{imp.get('kind', 'improvement')}]** {_esc_md(str(imp.get('message', '')))}")
+    return lines
+
+
+def render_comparison_markdown(data: dict[str, Any]) -> str:
+    """Render a deterministic Markdown comparison report suitable for docs and $GITHUB_STEP_SUMMARY."""
+    avail = ", ".join(f"`{s}`" for s in data.get("available_solvers", [])) or "none"
+    unavail = ", ".join(f"`{s}`" for s in data.get("unavailable_solvers", [])) or "none"
+    summary = data["summary"]
+    pass_rate = summary.get("overall_pass_rate")
+    pass_rate_s = f"{100.0 * pass_rate:.1f}%" if pass_rate is not None else "—"
+
+    lines = [
+        "# OpenGAMS Solver Comparison Report",
+        "",
+        f"- **Scope:** `{data['scope']}` ({summary['total_models']} model(s), {summary['total_runs']} solver run(s), "
+        f"{summary['total_passed']}/{summary['total_runs']} passed, {pass_rate_s})",
+        f"- **Environment:** OpenGAMS `{data['opengams_version']}` (`{data['git_sha']}`), Python `{data['python_version']}`",
+        f"- **Available solvers:** {avail}",
+        f"- **Unavailable optional solvers:** {unavail}",
+    ]
+    if data.get("skipped_solvers"):
+        skipped = ", ".join(f"`{s}`" for s in data["skipped_solvers"])
+        lines.append(f"- **Requested but skipped (unavailable):** {skipped}")
+    if data.get("skipped_library_copies"):
+        lines.append(f"- **GAMS Model Library copies excluded:** {data['skipped_library_copies']}")
+
+    lines += [
+        "",
+        "## Solver Summary",
+        "",
+        "| Solver | Kind | Supported Types | Attempted | Passed | Pass Rate | Total Time (s) | Max Residual |",
+        "|---|---|---|---:|---:|---:|---:|---:|",
+    ]
+    by_solver = summary.get("by_solver", {})
+    for sname, stats in by_solver.items():
+        kind = "built-in" if stats["builtin"] else "optional"
+        types_s = ", ".join(stats["supported_types"])
+        pr = f"{100.0 * stats['pass_rate']:.1f}%" if stats["pass_rate"] is not None else "—"
+        lines.append(
+            f"| `{sname}` | {kind} | {types_s} | {stats['attempted']} | {stats['passed']} "
+            f"| {pr} | {stats['total_seconds']:.4f} | {_fmt_viol(stats['max_violation'])} |"
+        )
+
+    lines += [
+        "",
+        "## Model-by-Solver Comparison",
+        "",
+        "| Model | Type | Solver | Result | ModelStatus | SolveStatus | Objective | Max Violation | Time (s) | Obj Agreement |",
+        "|---|---|---|---|---|---|---:|---:|---:|---|",
+    ]
+    for model in data.get("models", []):
+        mname = _esc_md(model["name"])
+        types_s = "/".join(model["problem_types"]) if model["problem_types"] else "—"
+        agree = model.get("agreement", {})
+        agree_status = agree.get("status", "none")
+        if agree_status == "agree":
+            agree_s = f"agree (Δ={_fmt_viol(agree.get('max_diff'))})"
+        elif agree_status == "mismatch":
+            agree_s = f"MISMATCH (Δ={_fmt_viol(agree.get('max_diff'))})"
+        else:
+            agree_s = agree_status
+
+        results = model.get("results", {})
+        if not results:
+            reason = _esc_md(str(model.get("probe_error") or "no compatible available solver"))[:60]
+            lines.append(f"| `{mname}` | {types_s} | — | SKIP | — | — | — | — | — | {reason} |")
+            continue
+
+        for sname, res in results.items():
+            verdict = "PASS" if res.get("passed") else "FAIL"
+            mstat = res.get("model_status") or "—"
+            sstat = res.get("solve_status") or "—"
+            obj_s = _fmt_float(res.get("objective"))
+            viol_s = _fmt_viol(res.get("max_violation"))
+            sec_s = f"{float(res.get('seconds', 0.0)):.4f}"
+            lines.append(
+                f"| `{mname}` | {types_s} | `{sname}` | {verdict} | `{mstat}` | `{sstat}` "
+                f"| {obj_s} | {viol_s} | {sec_s} | {agree_s} |"
+            )
+
+    if data.get("baseline_comparison") is not None:
+        lines += ["", *_render_baseline_lines(data["baseline_comparison"])]
+
     return "\n".join(lines) + "\n"
 
 
@@ -263,21 +1529,132 @@ def sweep(repo: str, folder: Path, programs: list[Path], limit: float) -> list[d
     return results
 
 
-def main() -> None:
+def _write_text_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def main(argv: Optional[list[str]] = None) -> int:
     cli = argparse.ArgumentParser(description=(__doc__ or "").split("\n")[0])
-    cli.add_argument("--cache", type=Path, help="folder for the downloads, outside this repository")
-    cli.add_argument("--json", type=Path)
-    cli.add_argument("--markdown", type=Path)
-    cli.add_argument("--only", default="", help="sweep only repositories whose name contains this text")
-    cli.add_argument("--jobs", type=int, default=4)
-    cli.add_argument("--limit", type=float, default=5.0, help="seconds for one program")
+    cli.add_argument(
+        "--cache", "--cache-dir", dest="cache", type=Path,
+        help="folder for external corpus downloads, strictly outside this repository",
+    )
+    cli.add_argument("--json", "--json-out", dest="json_out", type=Path, help="path to write JSON results")
+    cli.add_argument("--markdown", "--markdown-out", dest="markdown_out", type=Path, help="path to write Markdown report")
+    cli.add_argument("--only", default="", help="filter repositories (corpus) or model names/types (builtin)")
+    cli.add_argument("--jobs", type=int, default=4, help="parallel workers for corpus runs")
+    cli.add_argument("--limit", "--timeout", dest="limit", type=float, default=5.0, help="seconds per program/solve")
+    cli.add_argument(
+        "--compare-solvers", action="store_true",
+        help="compare all compatible available solver backends per model",
+    )
+    cli.add_argument(
+        "--builtin", action="store_true",
+        help="run on the built-in 7-model library instead of downloading the external 47-repo corpus",
+    )
+    cli.add_argument(
+        "--solvers", default="",
+        help="comma-separated list of solver names to include in --compare-solvers (unavailable solvers skipped)",
+    )
+    cli.add_argument(
+        "--compare-baseline", type=Path, default=None,
+        help="previous JSON report to diff against for regression checks",
+    )
+    cli.add_argument(
+        "--max-pass-drop", type=int, default=0,
+        help="maximum allowed drop in passing count vs. baseline before nonzero exit (default: 0)",
+    )
+    cli.add_argument(
+        "--max-slowdown-factor", type=float, default=2.0,
+        help="maximum allowed runtime slowdown factor vs. baseline before nonzero exit (default: 2.0)",
+    )
+    cli.add_argument(
+        "--min-baseline-seconds", type=float, default=0.05,
+        help="minimum baseline runtime in seconds before slowdown factor is enforced (default: 0.05)",
+    )
+    cli.add_argument(
+        "--obj-tol", type=float, default=1e-4,
+        help="relative/absolute tolerance for cross-solver objective agreement (default: 1e-4)",
+    )
+    # Internal subprocess worker flags
     cli.add_argument("--check", metavar="FILE", help=argparse.SUPPRESS)
-    args = cli.parse_args()
+    cli.add_argument("--check-solver", metavar="FILE", help=argparse.SUPPRESS)
+    cli.add_argument("--worker-solver", default="", help=argparse.SUPPRESS)
+    cli.add_argument("--probe-types", metavar="FILE", help=argparse.SUPPRESS)
+
+    args = cli.parse_args(argv)
+
     if args.check:
-        print("\n" + json.dumps(check(args.check)))
-        return
-    if args.cache is None or args.cache.resolve().is_relative_to(ROOT):
-        cli.error("--cache must name a folder outside this repository: the models are not ours to commit")
+        print("\n" + json.dumps(check(args.check), allow_nan=False))
+        return 0
+    if args.probe_types:
+        print("\n" + json.dumps(probe_problem_types(args.probe_types), allow_nan=False))
+        return 0
+    if args.check_solver:
+        file = Path(args.check_solver)
+        source = file.read_text(encoding="utf-8", errors="replace")
+        res = benchmark_source(source, solver_name=args.worker_solver, base_dir=str(file.parent), filename=file.name)
+        print("\n" + json.dumps(res, allow_nan=False))
+        return 0
+
+    if not args.builtin:
+        if args.cache is None or args.cache.resolve().is_relative_to(ROOT):
+            cli.error("--cache / --cache-dir must name a folder outside this repository: the models are not ours to commit")
+
+    baseline_data: Any = None
+    if args.compare_baseline is not None:
+        if not args.compare_baseline.is_file():
+            cli.error(f"--compare-baseline file not found: {args.compare_baseline}")
+        baseline_data = json.loads(args.compare_baseline.read_text(encoding="utf-8"))
+
+    requested_solvers = [s.strip() for s in args.solvers.split(",") if s.strip()] if args.solvers else None
+
+    if args.compare_solvers or args.builtin:
+        if args.builtin:
+            data = run_builtin_comparison(
+                requested_solvers=requested_solvers,
+                only=args.only,
+                limit=args.limit,
+                obj_tol=args.obj_tol,
+            )
+        else:
+            data = run_corpus_comparison(
+                cache=args.cache,
+                requested_solvers=requested_solvers,
+                only=args.only,
+                jobs=args.jobs,
+                limit=args.limit,
+                obj_tol=args.obj_tol,
+            )
+
+        exit_code = 0
+        if baseline_data is not None:
+            diff = compare_with_baseline(
+                data,
+                baseline_data,
+                max_pass_drop=args.max_pass_drop,
+                max_slowdown_factor=args.max_slowdown_factor,
+                min_baseline_seconds=args.min_baseline_seconds,
+                obj_tol=args.obj_tol,
+                baseline_label=str(args.compare_baseline),
+            )
+            data["baseline_comparison"] = diff
+            if not diff["passed"]:
+                exit_code = 1
+
+        text = render_comparison_markdown(data)
+        if args.json_out:
+            _write_text_file(args.json_out, json.dumps(data, indent=2, allow_nan=False) + "\n")
+        if args.markdown_out:
+            _write_text_file(args.markdown_out, text)
+        print(text, end="")
+        if exit_code != 0:
+            for reg in data["baseline_comparison"]["regressions"]:
+                print(f"REGRESSION: {reg['message']}", file=sys.stderr)
+        return exit_code
+
+    # Standard 47-repo public corpus failure-ranking sweep
     args.cache.mkdir(parents=True, exist_ok=True)
     chosen = [entry for entry in CORPUS if args.only.lower() in entry[0].lower()]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
@@ -295,13 +1672,32 @@ def main() -> None:
         order = sorted(tasks.items(), key=lambda task: -len(task[1]))
         parts = list(pool.map(lambda task: sweep(task[0][0][0], folders[task[0][0]], task[1], args.limit), order))
     results = sorted((r for part in parts for r in part), key=lambda r: r["file"])
-    text = report(results, sum(skipped for _, skipped in found.values()))
-    if args.json:
-        args.json.write_text(json.dumps(results, indent=1))
-    if args.markdown:
-        args.markdown.write_text(text)
-    print(text)
+
+    exit_code = 0
+    baseline_diff: Optional[dict[str, Any]] = None
+    if baseline_data is not None:
+        baseline_diff = compare_with_baseline(
+            results,
+            baseline_data,
+            max_pass_drop=args.max_pass_drop,
+            max_slowdown_factor=args.max_slowdown_factor,
+            min_baseline_seconds=args.min_baseline_seconds,
+            baseline_label=str(args.compare_baseline),
+        )
+        if not baseline_diff["passed"]:
+            exit_code = 1
+
+    text = report(results, sum(skipped for _, skipped in found.values()), baseline_diff=baseline_diff)
+    if args.json_out:
+        _write_text_file(args.json_out, json.dumps(results, indent=1, allow_nan=False) + "\n")
+    if args.markdown_out:
+        _write_text_file(args.markdown_out, text)
+    print(text, end="")
+    if exit_code != 0 and baseline_diff is not None:
+        for reg in baseline_diff["regressions"]:
+            print(f"REGRESSION: {reg['message']}", file=sys.stderr)
+    return exit_code
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
