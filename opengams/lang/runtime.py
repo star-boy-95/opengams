@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 import itertools
+import json
 import logging
 import math
 import os
@@ -18,7 +19,7 @@ from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_eps, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -42,12 +43,12 @@ from opengams.lang.ad import (
     AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg,
     sym_sub,
 )
-from opengams.lang.arith import INF, SystemState, acronym_number
+from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
 from opengams.lang.evaluator import (
     LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
 )
-from opengams.lang.parser import SET_REFERENCE, _split_label_tuple, parse_gams
+from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
@@ -330,6 +331,10 @@ class LoopControl(Exception):
         self.levels = levels
 
 
+class NormalAbort(Exception):
+    """Clean early termination triggered by ``abort.noError``."""
+
+
 DECLARATIONS: dict[type[ast.Statement], str] = {
     ast.SetDecl: "set", ast.AliasDecl: "alias", ast.ScalarDecl: "parameter", ast.ParamDecl: "parameter",
     ast.TableDecl: "parameter", ast.VarDecl: "variable", ast.EqDecl: "equation", ast.EqDef: "equation",
@@ -400,6 +405,8 @@ class GAMSRuntime:
         try:
             for stmt in program.statements:
                 self._exec_top(stmt, program)
+        except NormalAbort:
+            pass
         except Exception:
             with suppress(OpenGAMSError):  # what was put so far may explain the error
                 self.put.close_all()
@@ -484,11 +491,28 @@ class GAMSRuntime:
             if stmt.cond is not None:
                 should_abort = self._eval_cond(stmt.cond, env)
             if should_abort:
+                if stmt.no_error:
+                    if stmt.message:
+                        self.ctx.displays.append(DisplayRecord(stmt.line, "", stmt.message, dim=0))
+                    if stmt.items:
+                        self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
+                    message = " ".join(
+                        [stmt.message, *(i.value for i in stmt.items if isinstance(i, ast.StringLit))]
+                    ).strip()
+                    if message:
+                        self._print(f"abort.noError: {message}")
+                    raise NormalAbort()
                 self._exec_display(ast.DisplayStmt(stmt.line, stmt.items), env)
                 message = " ".join([stmt.message, *(i.value for i in stmt.items if isinstance(i, ast.StringLit))])
                 names = ", ".join(i.name for i in stmt.items if isinstance(i, ast.SymbolRef))
                 message = message.strip() or "condition triggered"
                 raise EvaluationError(f"Aborted: {message}" + (f" ({names})" if names else ""), stmt.line)
+        elif isinstance(stmt, ast.PutBlockStmt):
+            if not self.allow_file_io:
+                raise EvaluationError("$onPut is disabled in restricted/Studio mode", stmt.line)
+            if not self.check_only:
+                with self._errors(stmt.line):
+                    self.put.write_block(stmt.lines, stmt.line)
         elif isinstance(stmt, ast.GdxStmt):
             if stmt.cond is None or self._eval_cond(stmt.cond, env):
                 self._exec_gdx(stmt)
@@ -652,6 +676,13 @@ class GAMSRuntime:
     def _exec_option(self, stmt: ast.OptionStmt) -> None:
         entries = stmt.items if stmt.items else [(k, "assign", v) for k, v in stmt.options.items()]
         for key, kind, val in entries:
+            if kind == "project":
+                op, rhs = val
+                self._exec_option_project(key, op, rhs, stmt.line)
+                continue
+            if kind == "match":
+                self._exec_option_match(key, val, stmt.line)
+                continue
             if kind == "format":
                 if (
                     key in self.ctx.params
@@ -698,6 +729,222 @@ class GAMSRuntime:
                 self.system.seed(val)
             self.ctx.options[key] = val
 
+    def _root_set_name(self, name: str) -> str:
+        """Outermost non-'*' domain ancestor of a set, for matching domains in option projections."""
+        canon = self.ctx.resolve_set_name(name)
+        if canon == "*":
+            return "*"
+        visited: set[str] = {canon}
+        cur = self.ctx.sets.get(canon)
+        while cur is not None and len(cur.domain) == 1:
+            parent = cur.domain[0]
+            if parent == "*":
+                break
+            pcanon = self.ctx.resolve_set_name(parent)
+            if pcanon in visited:
+                break
+            visited.add(pcanon)
+            canon = pcanon
+            cur = self.ctx.sets.get(pcanon)
+        return canon
+
+    def _symbol_atomic_domain(self, sym: Union[SetSymbol, ParamSymbol], line: int) -> list[str]:
+        if isinstance(sym, SetSymbol):
+            if sym.domain:
+                return self._expand_domain_atomic(sym.domain, line)
+            return ["*"] * self.ctx.set_dimension(sym)
+        if sym.domain:
+            return self._expand_domain_atomic(sym.domain, line)
+        if sym.is_scalar or not sym.values:
+            return []
+        return ["*"] * len(next(iter(sym.values)))
+
+    def _key_in_symbol_domain(self, sym: Union[SetSymbol, ParamSymbol], key: Key, line: int) -> bool:
+        if not sym.domain or self._mode("uni", line):
+            return True
+        offset = 0
+        for d in sym.domain:
+            if d == "*":
+                offset += 1
+                continue
+            ssym = self.ctx.resolve_set(d)
+            if ssym is None:
+                raise EvaluationError(f"Unknown domain set {d!r} for {sym.name!r}", line)
+            kdim = self.ctx.set_dimension(ssym)
+            if key[offset : offset + kdim] not in ssym.element_set:
+                return False
+            offset += kdim
+        return True
+
+    def _exec_option_project(self, lhs_name: str, op: str, rhs_name: str, line: int) -> None:
+        """Execute ``option a < b;``, ``option a <= b;``, ``option a > b;``, ``option a >= b;``."""
+        left_to_right = op in ("<=", ">=")
+        target_name, source_name = (lhs_name, rhs_name) if op in ("<", "<=") else (rhs_name, lhs_name)
+        target: Optional[Union[SetSymbol, ParamSymbol]] = (
+            self.ctx.params.get(target_name) or self.ctx.resolve_set(target_name)
+        )
+        source: Optional[Union[SetSymbol, ParamSymbol]] = (
+            self.ctx.params.get(source_name) or self.ctx.resolve_set(source_name)
+        )
+        if target is None:
+            raise EvaluationError(
+                f"Option '{op}': target {target_name!r} must be a declared set or parameter", line
+            )
+        if source is None:
+            raise EvaluationError(
+                f"Option '{op}': source {source_name!r} must be a declared set or parameter", line
+            )
+
+        tgt_dom = self._symbol_atomic_domain(target, line)
+        src_dom = self._symbol_atomic_domain(source, line)
+        tgt_dim, src_dim = len(tgt_dom), len(src_dom)
+        if tgt_dim > src_dim:
+            raise EvaluationError(
+                f"Option '{op}': target {target.name!r} (dim {tgt_dim}) cannot have higher dimension "
+                f"than source {source.name!r} (dim {src_dim})",
+                line,
+            )
+
+        mapping: list[int] = []
+        if tgt_dim > 0:
+            tgt_canon = [self.ctx.resolve_set_name(d) for d in tgt_dom]
+            src_canon = [self.ctx.resolve_set_name(d) for d in src_dom]
+            tgt_roots = [self._root_set_name(d) for d in tgt_canon]
+            src_roots = [self._root_set_name(d) for d in src_canon]
+            tgt_wildcards = [d == "*" for d in tgt_canon]
+            if (
+                isinstance(target, SetSymbol)
+                and (not target.domain or target.domain == ["*"])
+                and self.ctx.set_dimension(target) == 1
+            ):
+                t_canon = self.ctx.resolve_set_name(target.name)
+                tgt_canon = [t_canon]
+                tgt_roots = [self._root_set_name(t_canon)]
+                tgt_wildcards = [True]
+            avail = list(range(src_dim))
+            for t_idx in range(tgt_dim):
+                candidates = avail if left_to_right else list(reversed(avail))
+                tc, tr = tgt_canon[t_idx], tgt_roots[t_idx]
+                chosen = next((s for s in candidates if tc != "*" and src_canon[s] == tc), None)
+                if chosen is None:
+                    chosen = next((s for s in candidates if tr != "*" and src_roots[s] == tr), None)
+                if chosen is None:
+                    chosen = next(
+                        (s for s in candidates if tgt_wildcards[t_idx] or src_canon[s] == "*"),
+                        None,
+                    )
+                if chosen is None:
+                    raise EvaluationError(
+                        f"Option '{op}': cannot match domain {tgt_dom[t_idx]!r} of {target.name!r} "
+                        f"in {source.name!r}",
+                        line,
+                    )
+                avail.remove(chosen)
+                mapping.append(chosen)
+
+        if isinstance(source, SetSymbol):
+            src_items: list[tuple[Key, float]] = [(k, 1.0) for k in source.elements]
+        else:
+            src_items = sorted(source.values.items(), key=lambda kv: self.rank(kv[0]))
+
+        if isinstance(target, SetSymbol):
+            seen: dict[Key, None] = {}
+            for k, _ in src_items:
+                pk = tuple(k[s] for s in mapping) if mapping else ()
+                if self._key_in_symbol_domain(target, pk, line):
+                    seen[pk] = None
+            new_keys = list(seen)
+            if target.singleton and len(new_keys) > 1:
+                if self.ctx.options.get("strictsingleton", 1):
+                    raise EvaluationError(
+                        f"Multiple assignment to singleton set {target.name!r} not allowed "
+                        "(see option strictSingleton)",
+                        line,
+                    )
+                new_keys = new_keys[:1]
+            target.clear()
+            for pk in new_keys:
+                target.add(pk)
+            target.arrange(self.rank)
+        else:
+            eps_to_zero = bool(self._mode("epstozero", line))
+            acc: dict[Key, float] = {}
+            for k, v in src_items:
+                pk = tuple(k[s] for s in mapping) if mapping else ()
+                if not self._key_in_symbol_domain(target, pk, line):
+                    continue
+                acc[pk] = arith_add(acc[pk], v) if pk in acc else v
+            if eps_to_zero:
+                acc = {pk: (0.0 if is_eps(v) else v) for pk, v in acc.items()}
+            target.clear()
+            target.update(acc.items())
+        self.ctx.assigned.add(target.name)
+
+    def _exec_option_match(self, target_name: str, groups: list[list[str]], line: int) -> None:
+        """Execute ``option a(i:j);`` / ``option b(i:j, k);`` index matching into a set."""
+        target = self.ctx.resolve_set(target_name)
+        if target is None:
+            raise EvaluationError(
+                f"Option index matching {target_name}(...) requires a declared set", line
+            )
+        group_lists: list[list[Key]] = []
+        total_dim = 0
+        for chain in groups:
+            chain_sets: list[SetSymbol] = []
+            for sname in chain:
+                ssym = self.ev.find_set(sname)
+                if ssym is None:
+                    raise EvaluationError(
+                        f"Unknown set {sname!r} in option {target_name}(...)", line
+                    )
+                chain_sets.append(ssym)
+                total_dim += self.ctx.set_dimension(ssym)
+            if len(chain_sets) == 1:
+                group_lists.append(list(chain_sets[0].elements))
+            else:
+                count = min(len(s.elements) for s in chain_sets)
+                group_lists.append(
+                    [tuple(itertools.chain.from_iterable(s.elements[k] for s in chain_sets)) for k in range(count)]
+                )
+
+        if target.domain:
+            expected_dim = self._domain_expanded_dim(target.domain, line)
+            if total_dim != expected_dim:
+                raise EvaluationError(
+                    f"Option {target_name}(...): index arity mismatch (expected {expected_dim}, got {total_dim})",
+                    line,
+                )
+        elif target.elements and len(target.elements[0]) != total_dim:
+            raise EvaluationError(
+                f"Option {target_name}(...): index arity mismatch (expected {len(target.elements[0])}, got {total_dim})",
+                line,
+            )
+
+        result_tuples = [
+            tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*group_lists)
+        ]
+        if target.domain:
+            for tup in result_tuples:
+                self._validate_key(target.name, target.domain, tup, line)
+        elif total_dim > 1 and not target.domain:
+            target.domain = ["*"] * total_dim
+            target.domain_inferred = True
+
+        if target.singleton and len(result_tuples) > 1:
+            if self.ctx.options.get("strictsingleton", 1):
+                raise EvaluationError(
+                    f"Multiple assignment to singleton set {target.name!r} not allowed "
+                    "(see option strictSingleton)",
+                    line,
+                )
+            result_tuples = result_tuples[:1]
+
+        target.clear()
+        for tup in result_tuples:
+            target.add(tup)
+        target.arrange(self.rank)
+        self.ctx.assigned.add(target.name)
+
     def _clear_symbol(self, sym_name: str, op: str, line: int) -> None:
         sym_name, _, attr = sym_name.partition(".")
         self.ctx.assigned.add(self.ctx.resolve_set_name(sym_name))
@@ -719,7 +966,25 @@ class GAMSRuntime:
     def _all_or_nothing(self, stmt: Any) -> Iterator[None]:
         """If a declaration fails, undo what it did to its symbols: type, domain, records, all of it."""
         ctx = self.ctx
-        names = [item.name for item in getattr(stmt, "items", None) or (stmt,) if hasattr(item, "name")]
+        items = getattr(stmt, "items", None) or (stmt,)
+        names = [item.name for item in items if hasattr(item, "name")]
+        for item in items:
+            item_name = getattr(item, "name", None)
+            existing = (
+                ctx.params.get(item_name)
+                or ctx.sets.get(item_name)
+                or ctx.vars.get(item_name)
+                or ctx.eqs.get(item_name)
+            ) if item_name is not None else None
+            dom = getattr(item, "domain", ()) or (
+                getattr(existing, "domain", ()) if existing is not None else ()
+            )
+            imp = getattr(item, "implicit_domains", ()) or (
+                getattr(existing, "implicit_domains", ()) if existing is not None else ()
+            )
+            for pos in imp:
+                if pos < len(dom) and dom[pos] not in names:
+                    names.append(dom[pos])
         tables: tuple[dict[str, Any], ...] = (
             ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params, ctx.models, self.put.files)
         states = [(table, name, table.get(name), snapshot(table[name]) if name in table else {})
@@ -740,10 +1005,105 @@ class GAMSRuntime:
             self.ev.epoch += 1
             raise
 
+    def _validate_implicit_domains(
+        self, domain: list[str], implicit_domains: list[int], line: int
+    ) -> list[tuple[int, SetSymbol]]:
+        """Validate implicit domain positions ``i<`` and return ``(domain_index, SetSymbol)`` pairs."""
+        ctx = self.ctx
+        other_tables: dict[str, Any] = {
+            "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs,
+            "model": ctx.models, "acronym": ctx.acronyms, "file": self.put.files,
+        }
+        out: list[tuple[int, SetSymbol]] = []
+        for pos in implicit_domains:
+            if pos >= len(domain):
+                continue
+            dname = domain[pos]
+            if dname == "*":
+                raise EvaluationError("Cannot implicitly define the universal set '*<'", line)
+            if dname in ctx.aliases:
+                raise EvaluationError(f"Implicit domain {dname!r} cannot be an alias", line)
+            if dname not in ctx.sets:
+                for kind, table in other_tables.items():
+                    if dname in table:
+                        raise EvaluationError(
+                            f"Implicit domain {dname!r} is declared as {kind}, not a set", line
+                        )
+                raise EvaluationError(f"Implicit domain set {dname!r} is not declared", line)
+            ssym = ctx.sets[dname]
+            dim = ctx.set_dimension(ssym)
+            if dim != 1:
+                raise EvaluationError(
+                    f"Implicit domain set {dname!r} must be 1-dimensional, not {dim}-dimensional", line
+                )
+            out.append((pos, ssym))
+        return out
+
+    def _populate_implicit_domains(
+        self, domain: list[str], implicit_domains: list[int], keys: Sequence[Key], line: int
+    ) -> None:
+        """Populate sets referenced with ``<`` in ``domain`` from ``keys`` in order of appearance."""
+        if not implicit_domains:
+            return
+        targets = self._validate_implicit_domains(domain, implicit_domains, line)
+        if not keys:
+            return
+        # Compute atomic coordinate offset for each domain position
+        offsets: list[int] = []
+        cur = 0
+        for d in domain:
+            offsets.append(cur)
+            if d == "*":
+                cur += 1
+            else:
+                ssym = self.ctx.resolve_set(d)
+                cur += self.ctx.set_dimension(ssym) if ssym is not None else 1
+
+        # Group extracted labels per target set (handles repeated sets like p(i<, i<))
+        by_set: dict[str, tuple[SetSymbol, list[Key]]] = {}
+        for pos, ssym in targets:
+            coord = offsets[pos]
+            bucket = by_set.setdefault(ssym.name, (ssym, []))[1]
+            for key in keys:
+                if coord < len(key):
+                    elem = (key[coord],)
+                    bucket.append(elem)
+
+        multi = self._mode("multi", line)
+        for ssym, raw_elems in by_set.values():
+            deduped = list(dict.fromkeys(raw_elems))
+            if not deduped:
+                continue
+            self._check_data_order(ssym.name, line)
+            if ssym.elements and not multi:
+                raise EvaluationError(
+                    f"Implicit set {ssym.name!r} already has data (use $onMulti to merge or $onMultiR to replace)",
+                    line,
+                )
+            if multi == "r":
+                self._check_replaceable(ssym, set(deduped), line)
+                ssym.clear()
+            for elem in deduped:
+                self._labels.setdefault(elem[0], elem[0])
+                if ssym.domain:
+                    self._validate_key(ssym.name, ssym.domain, elem, line)
+                ssym.add(elem)
+            if ssym.singleton and len(ssym.elements) > 1:
+                if self._mode("strictsingleton", line) is not False or not self._switched("strictsingleton"):
+                    raise EvaluationError(
+                        f"Singleton set {ssym.name!r} with more than one element (see $onStrictSingleton)",
+                        line,
+                    )
+                ssym.discard(ssym.elements[1:])
+            ssym.arrange(self.rank, data=True)
+        self._learn_labels()
+
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
             if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
                 item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
+            if item.implicit_domains:
+                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             sym = self.ctx.sets.get(item.name)
@@ -753,6 +1113,7 @@ class GAMSRuntime:
                     domain=item.domain,
                     description=item.description,
                     singleton=item.singleton,
+                    implicit_domains=list(item.implicit_domains),
                 )
                 self.ctx.sets[item.name] = sym
             else:
@@ -760,6 +1121,8 @@ class GAMSRuntime:
                     sym.domain = item.domain
                     for existing_key in sym.elements:
                         self._validate_key(item.name, sym.domain, existing_key, item.line)
+                if item.implicit_domains:
+                    sym.implicit_domains = list(item.implicit_domains)
                 if item.description:
                     sym.description = item.description
             if item.has_data:
@@ -768,12 +1131,17 @@ class GAMSRuntime:
                     (key, entry.description)
                     for entry in item.elements for key in self._expand_key(entry.key, item.line)
                 ]
+                implicit = item.implicit_domains or sym.implicit_domains
+                if implicit and sym.domain:
+                    self._populate_implicit_domains(sym.domain, implicit, [k for k, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
                     self._check_replaceable(sym, {key for key, _ in records}, item.line)
                     sym.clear()
                 for key, text in records:
                     if sym.domain:
                         self._validate_key(item.name, sym.domain, key, item.line)
+                    for label in key:
+                        self._labels.setdefault(label, label)
                     sym.add(key, text)
                 if sym.singleton and len(sym.elements) > 1:
                     if self._mode("strictsingleton", item.line) is not False or not self._switched("strictsingleton"):
@@ -781,6 +1149,7 @@ class GAMSRuntime:
                             f"Singleton set {item.name!r} with more than one element (see $onStrictSingleton)",
                             item.line)
                     sym.discard(sym.elements[1:])
+                self._learn_labels()
                 sym.arrange(self.rank, data=True)
             self._apply_loads(item.name)
 
@@ -788,12 +1157,44 @@ class GAMSRuntime:
         """Whether the program uses $on<name> or $off<name> at all."""
         return self._modes is not None and any(event[1] == name for event in self._modes.events)
 
+    def _eval_match_tree(self, node: Any, line: int) -> list[Key]:
+        kind = node[0]
+        if kind == "lit":
+            return [tuple(t) for t in node[1]]
+        if kind == "set":
+            found = self.ctx.resolve_set(node[1])
+            if found is None:
+                raise EvaluationError(f"Unknown set {node[1]!r} in data", line)
+            return list(found.elements)
+        if kind == "union":
+            out: list[Key] = []
+            for branch in node[1]:
+                out.extend(self._eval_match_tree(branch, line))
+            return out
+        if kind == "dot":
+            left = self._eval_match_tree(node[1], line)
+            right = self._eval_match_tree(node[2], line)
+            return [l + r for l in left for r in right]
+        if kind == "match":
+            left = self._eval_match_tree(node[1], line)
+            right = self._eval_match_tree(node[2], line)
+            if len(left) != len(right):
+                raise EvaluationError(
+                    f"Matching operator ':' requires equal cardinalities (got {len(left)} and {len(right)})",
+                    line,
+                )
+            return [l + r for l, r in zip(left, right)]
+        raise EvaluationError(f"Invalid label expression node {kind!r}", line)
+
     def _expand_key(self, key: Key, line: int) -> list[Key]:
-        """Replace references to sets in data (set.x or #x, marked by the parser) by their elements."""
-        if not any(part.startswith(SET_REFERENCE) for part in key):
+        """Replace references to sets and matching expressions in data by their elements."""
+        if not any(part.startswith((SET_REFERENCE, MATCH_EXPR)) for part in key):
             return [key]
         choices: list[list[Key]] = []
         for part in key:
+            if part.startswith(MATCH_EXPR):
+                choices.append(self._eval_match_tree(json.loads(part[len(MATCH_EXPR):]), line))
+                continue
             if not part.startswith(SET_REFERENCE):
                 choices.append([(part,)])
                 continue
@@ -870,7 +1271,7 @@ class GAMSRuntime:
                 always_scalar=True,
             )
             val = item.value if item.value is not None else 0.0
-            is_eps = item.is_eps
+            is_eps_val = item.is_eps
             overridden = False
             if item.name in self.param_overrides:
                 ov = self.param_overrides[item.name]
@@ -880,11 +1281,11 @@ class GAMSRuntime:
                         item.line,
                     )
                 val = float(ov)
-                is_eps = False
+                is_eps_val = False
                 overridden = True
                 self.ctx.applied_overrides.add(item.name)
                 self._loads.pop(item.name, None)
-            sym.set((), val, is_eps=is_eps)
+            sym.set((), val, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
             if sym.has_initial_data or overridden:
@@ -1003,6 +1404,8 @@ class GAMSRuntime:
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:
         for item in stmt.items:
             item = self._with_domain(item, item.data)
+            if item.implicit_domains:
+                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             sym = ParamSymbol(
@@ -1011,16 +1414,30 @@ class GAMSRuntime:
                 description=item.description,
                 is_scalar=(len(item.domain) == 0),
                 has_initial_data=item.has_data,
+                implicit_domains=list(item.implicit_domains),
             )
             existing = self._redeclared(item, item.has_data)
             if existing is not None and not item.has_data:
+                if item.implicit_domains:
+                    existing.implicit_domains = list(item.implicit_domains)
                 continue
             sym = existing or sym
+            if item.implicit_domains:
+                sym.implicit_domains = list(item.implicit_domains)
             if item.has_data:
-                for raw, v in item.data.items():
-                    for k in self._expand_key(raw, item.line):
-                        self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
-                        sym.set(k, v, is_eps=(raw in item.eps_keys))
+                expanded_rows = [
+                    (k, v, raw in item.eps_keys)
+                    for raw, v in item.data.items()
+                    for k in self._expand_key(raw, item.line)
+                ]
+                implicit = item.implicit_domains or sym.implicit_domains
+                if implicit and item.domain:
+                    self._populate_implicit_domains(
+                        item.domain, implicit, [k for k, _, _ in expanded_rows], item.line
+                    )
+                for k, v, is_eps_val in expanded_rows:
+                    self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
+                    sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
             # Apply MIRO/CLI parameter overrides if provided
@@ -1053,11 +1470,23 @@ class GAMSRuntime:
             return item
         existing = self.ctx.params.get(item.name)
         domain = existing.domain if existing is not None else []
-        return replace(item, domain=list(domain) or ["*"] * max(
-            len(full) for key in data for full in self._expand_key(key, item.line)))
+        implicit = (
+            list(existing.implicit_domains)
+            if existing is not None and not getattr(item, "implicit_domains", ())
+            else list(getattr(item, "implicit_domains", ()))
+        )
+        return replace(
+            item,
+            domain=list(domain) or ["*"] * max(
+                len(full) for key in data for full in self._expand_key(key, item.line)
+            ),
+            implicit_domains=implicit,
+        )
 
     def _exec_table_decl(self, stmt: ast.TableDecl) -> None:
         stmt = self._with_domain(stmt, stmt.data)
+        if stmt.implicit_domains:
+            self._validate_implicit_domains(stmt.domain, stmt.implicit_domains, stmt.line)
         if stmt.domain:
             self._validate_domain_sets(stmt.domain, stmt.line)
         sym = ParamSymbol(
@@ -1065,12 +1494,24 @@ class GAMSRuntime:
             domain=stmt.domain,
             description=stmt.description,
             has_initial_data=True,
+            implicit_domains=list(stmt.implicit_domains),
         )
         sym = self._redeclared(stmt, True) or sym
-        for raw, v in stmt.data.items():
-            for k in self._expand_key(raw, stmt.line):
-                self._validate_key(stmt.name, stmt.domain, k, stmt.line)
-                sym.set(k, v, is_eps=(raw in stmt.eps_keys))
+        if stmt.implicit_domains:
+            sym.implicit_domains = list(stmt.implicit_domains)
+        expanded_rows = [
+            (k, v, raw in stmt.eps_keys)
+            for raw, v in stmt.data.items()
+            for k in self._expand_key(raw, stmt.line)
+        ]
+        implicit = stmt.implicit_domains or sym.implicit_domains
+        if implicit and stmt.domain:
+            self._populate_implicit_domains(
+                stmt.domain, implicit, [k for k, _, _ in expanded_rows], stmt.line
+            )
+        for k, v, is_eps_val in expanded_rows:
+            self._validate_key(stmt.name, stmt.domain, k, stmt.line)
+            sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name)
         if stmt.name in self.param_overrides:
@@ -1090,6 +1531,8 @@ class GAMSRuntime:
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
         vtype = VarType(stmt.var_type)
         for item in stmt.items:
+            if item.implicit_domains:
+                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             existing = self.ctx.vars.get(item.name)
@@ -1097,6 +1540,8 @@ class GAMSRuntime:
                 # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
                 self._supply_domain(existing, item.domain, item.line)
                 existing.set_type(vtype)
+                if item.implicit_domains:
+                    existing.implicit_domains = list(item.implicit_domains)
                 if item.description and not existing.description:
                     existing.description = item.description
                 vsym = existing
@@ -1107,8 +1552,14 @@ class GAMSRuntime:
                     var_type=vtype,
                     description=item.description,
                 )
+                vsym.implicit_domains = list(item.implicit_domains)
                 self.ctx.vars[item.name] = vsym
 
+            implicit = item.implicit_domains or vsym.implicit_domains
+            if implicit and vsym.domain and item.initial_attrs:
+                self._populate_implicit_domains(
+                    vsym.domain, implicit, [key for key, _, _ in item.initial_attrs], item.line
+                )
             for key, attr, val in item.initial_attrs:
                 self.ev.infer_domain(vsym, len(key))
                 self._validate_key(
@@ -1147,18 +1598,24 @@ class GAMSRuntime:
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:
+            if item.implicit_domains:
+                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
             if item.domain:
                 self._validate_domain_sets(item.domain, item.line)
             existing = self.ctx.eqs.get(item.name)
             if existing is not None:  # keeps its definition, attributes and type
                 self._supply_domain(existing, item.domain, item.line)
+                if item.implicit_domains:
+                    existing.implicit_domains = list(item.implicit_domains)
                 existing.description = existing.description or item.description
             else:
-                self.ctx.eqs[item.name] = EqSymbol(
+                esym = EqSymbol(
                     name=item.name,
                     domain=item.domain,
                     description=item.description,
                 )
+                esym.implicit_domains = list(item.implicit_domains)
+                self.ctx.eqs[item.name] = esym
             self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
@@ -1209,6 +1666,8 @@ class GAMSRuntime:
         if len(parts) != expected:
             raise EvaluationError(
                 f"Equation {stmt.name!r} defined with index arity {len(parts)}, declared with {expected}", line)
+        if self._mode("uni", line):
+            return
         own: list[Optional[str]] = []  # per position the set of its labels, as far as declarations tell
         while len(own) < len(parts):
             part = parts[len(own)]
@@ -1365,8 +1824,14 @@ class GAMSRuntime:
             if stmt.action == "unload":
                 from opengams.gdx.context import unload
 
-                unload(self.ctx, self._path(default_extension(filename)), self._labels, stmt.items,
-                       wants_compression(self._env))
+                unload(
+                    self.ctx,
+                    self._path(default_extension(filename)),
+                    self._labels,
+                    stmt.items,
+                    wants_compression(self._env),
+                    eps_to_zero=bool(self._mode("epstozero", stmt.line)),
+                )
             else:
                 self._load(stmt, filename)
 
@@ -1395,7 +1860,7 @@ class GAMSRuntime:
                 items = [LoadItem(s.name, s.name) for s in known]
                 new = [s for s in known if self._kind_of(s.name) is None]
             self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
-                            f"execute_{stmt.action}", new, point)
+                            f"execute_{stmt.action}", new, point, line=stmt.line)
         finally:
             file.close()
 
@@ -1406,6 +1871,7 @@ class GAMSRuntime:
         what: str,
         new: Sequence[GdxSymbol] = (),
         point: bool = False,
+        line: int = 0,
     ) -> None:
         """Check the records of all items, then store them: a failure changes nothing.
 
@@ -1421,6 +1887,8 @@ class GAMSRuntime:
         sets: dict[str, tuple[int, set[Key]]] = {}  # dimension and elements after this load
         staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
         messages: list[str] = []
+        eps_to_zero = bool(self._mode("epstozero", line)) if line else False
+        uni = bool(self._mode("uni", line)) if line else False
         for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
             name = self.ctx.resolve_set_name(item.target)
             if name in fresh:
@@ -1430,9 +1898,102 @@ class GAMSRuntime:
             if not kind:
                 raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
             symbol, strict, replace = fetch(item, kind, dim)
-            records, dropped = self._in_domain(symbol, name, strict, sets)
+
+            # Implicit domain extraction from inline `p(i<)` or declared `Parameter p(i<);`
+            sym_obj: Any = (
+                self.ctx.sets.get(name)
+                or self.ctx.params.get(name)
+                or self.ctx.vars.get(name)
+                or self.ctx.eqs.get(name)
+            )
+            implicit_targets: list[tuple[int, str]] = []
+            if item.implicit:
+                dom_entries = item.domain or tuple(d or "*" for d in item.implicit)
+                offset = 0
+                offsets: list[int] = []
+                for d, imp_d in zip(dom_entries, item.implicit):
+                    offsets.append(offset)
+                    if imp_d is not None or d == "*":
+                        offset += 1
+                    else:
+                        offset += self.ctx.dimension([d], sets)
+                if offset != symbol.dim:
+                    raise OpenGAMSError(
+                        f"{what} {item.target}: expected {symbol.dim} domain position(s), got {offset}"
+                    )
+                implicit_targets = [(offsets[pos], d) for pos, d in enumerate(item.implicit) if d is not None]
+            elif sym_obj is not None and getattr(sym_obj, "implicit_domains", ()):
+                doms = self._get_symbol_domain(name)
+                offset = 0
+                offsets = []
+                for d in doms:
+                    offsets.append(offset)
+                    if d == "*":
+                        offset += 1
+                    else:
+                        offset += self.ctx.dimension([d], sets)
+                for pos in sym_obj.implicit_domains:
+                    if pos < len(doms):
+                        implicit_targets.append((offsets[pos], doms[pos]))
+            if implicit_targets:
+                dom_names = [d for _, d in implicit_targets]
+                self._validate_implicit_domains(dom_names, list(range(len(dom_names))), line)
+                source_records = symbol.records
+                if not uni:
+                    implicit_coords = {coord for coord, _ in implicit_targets}
+                    pre_members: list[Optional[tuple[int, set[Key]]]] = []
+                    coord_at = 0
+                    for domain in self._get_symbol_domain(name):
+                        if domain == "*":
+                            pre_members.append(None)
+                            coord_at += 1
+                            continue
+                        elements = self.ctx.resolve_set(domain)
+                        if elements is None:
+                            pre_members.append(None)
+                            coord_at += 1
+                            continue
+                        kdim, elem_set = sets.get(elements.name) or (
+                            self.ctx.dimension([domain], sets),
+                            elements.element_set,
+                        )
+                        if any(c in implicit_coords for c in range(coord_at, coord_at + kdim)):
+                            pre_members.extend([None] * kdim)
+                        else:
+                            pre_members.append((kdim, elem_set))
+                        coord_at += kdim
+                    if any(pre_members):
+                        source_records, _ = in_domain(symbol, name, pre_members, strict)
+                by_target: dict[str, dict[Key, str]] = {}
+                for coord, dname in implicit_targets:
+                    bucket = by_target.setdefault(dname, {})
+                    for key in source_records:
+                        if coord < len(key):
+                            bucket.setdefault((key[coord],), "")
+                for dname, extracted in by_target.items():
+                    dom_sym = GdxSymbol(dname, "set", 1, domain=["*"], records=extracted)
+                    kept_dom, _ = (
+                        (dom_sym.records, 0) if uni else self._in_domain(dom_sym, dname, strict, sets)
+                    )
+                    elements = {tuple(map(str.lower, k)) for k in kept_dom}
+                    if not replace:
+                        elements |= sets[dname][1] if dname in sets else self.ctx.sets[dname].element_set
+                    sets[dname] = (1, elements)
+                    staged.append((dname, dom_sym, kept_dom, replace))
+
+            records, dropped = (
+                (symbol.records, 0) if uni else self._in_domain(symbol, name, strict, sets)
+            )
             if dropped:
                 messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
+            if eps_to_zero:
+                if symbol.kind == "par":
+                    records = {k: v for k, v in records.items() if not is_eps(v)}
+                elif symbol.kind in ("var", "equ"):
+                    records = {
+                        k: tuple(0.0 if is_eps(v) else v for v in vals)
+                        for k, vals in records.items()
+                    }
             if kind == "set":
                 elements = {tuple(map(str.lower, key)) for key in records}
                 if not replace:
@@ -2441,6 +3002,12 @@ class GAMSRuntime:
                 f"Index arity mismatch for {symbol_name!r}: expected {expected_dim}, got {len(key)}",
                 line,
             )
+
+        if self._mode("uni", line):
+            for label in key:
+                self._labels.setdefault(label, label)
+            self._learn_labels()
+            return
 
         offset = 0
         for d in domain:

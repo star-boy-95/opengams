@@ -142,6 +142,7 @@ class SetDeclItem(Node):
     elements: list[SetEntry] = field(default_factory=list)
     has_data: bool = False
     singleton: bool = False
+    implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -198,6 +199,7 @@ class ParamDeclItem(Node):
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     has_data: bool = False
+    implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -212,6 +214,7 @@ class TableDecl(Statement):
     description: str = ""
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
+    implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -220,6 +223,7 @@ class VarDeclItem(Node):
     domain: list[str] = field(default_factory=list)
     description: str = ""
     initial_attrs: list[tuple[tuple[str, ...], str, float]] = field(default_factory=list)
+    implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -233,6 +237,7 @@ class EqDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -349,6 +354,14 @@ class AbortStmt(Statement):
     cond: Optional[Expr] = None
     message: str = ""
     items: list[Expr] = field(default_factory=list)  # symbols to display after the message
+    no_error: bool = False
+
+
+@dataclass
+class PutBlockStmt(Statement):
+    """$onPut[S|V] ... $offPut block; writes raw text lines to the active put file."""
+
+    lines: list[str] = field(default_factory=list)
 
 
 @dataclass

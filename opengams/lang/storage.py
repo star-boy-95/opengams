@@ -113,6 +113,7 @@ class SetSymbol:
     element_descs: dict[Key, str] = field(default_factory=dict)
     singleton: bool = False
     unordered: bool = False  # the data came in another order than the labels, so GAMS defines no ord and lag
+    implicit_domains: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.keys = Keys()
@@ -211,6 +212,7 @@ class ParamSymbol:
     is_scalar: bool = False
     has_initial_data: bool = False
     always_scalar: bool = False  # from a Scalar statement, so its use cannot supply a domain
+    implicit_domains: list[int] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.domain_inferred = False  # from its use or data, until a declaration supplies one
@@ -345,6 +347,7 @@ class _Levels:
     def _make_fields(self, low: float, up: float) -> None:
         self.domain_inferred = False  # as in ParamSymbol
         self.always_scalar = False  # assigned or defined without index, so its use cannot supply a domain
+        self.implicit_domains: list[int] = []
         for name, base in (("level", 0.0), ("marginal", 0.0), ("lower", low), ("upper", up), ("scale", 1.0)):
             setattr(self, name, Field(base, getattr(self, name)))
 

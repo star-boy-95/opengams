@@ -191,6 +191,7 @@ def unload(
     labels: dict[str, str],
     items: Optional[list[LoadItem]] = None,
     compress: bool = False,
+    eps_to_zero: bool = False,
 ) -> None:
     """Write a GDX file, or OGDX JSON when the file name ends in .json."""
     if path.lower().endswith(".json"):
@@ -205,8 +206,18 @@ def unload(
     folder = os.path.dirname(path)
     if folder:
         os.makedirs(folder, exist_ok=True)
+    symbols = export_symbols(ctx, labels, items)
+    if eps_to_zero:
+        for sym in symbols:
+            if sym.kind == "par":
+                sym.records = {k: v for k, v in sym.records.items() if not is_eps(v)}
+            elif sym.kind in ("var", "equ"):
+                sym.records = {
+                    k: tuple(0.0 if is_eps(v) else v for v in vals)
+                    for k, vals in sym.records.items()
+                }
     write_gdx(
-        path, export_symbols(ctx, labels, items), uels=labels.values(), compress=compress, acronyms=ctx.acronyms
+        path, symbols, uels=labels.values(), compress=compress, acronyms=ctx.acronyms
     )
 
 

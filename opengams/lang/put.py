@@ -182,6 +182,19 @@ class PutFiles:
         finally:
             self._frozen = {}
 
+    def write_block(self, lines: list[str], line: int) -> None:
+        """Write raw text lines from a ``$onPut[S|V] ... $offPut`` block to the active put file."""
+        self._line = line
+        f = self._file("", line)
+        self._open(f)
+        area = f.areas["window"]
+        for text in lines:
+            if text:
+                self._write(f, "window", text)
+            else:
+                self._reach(f, "window")
+            area.row, area.col = area.row + 1, 1
+
     def close_all(self) -> None:
         for f in self.files.values():
             if f.target is not None:
