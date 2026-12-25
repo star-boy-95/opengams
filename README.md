@@ -152,6 +152,7 @@ opengams studio
 ## Documentation
 
 - [Getting Started](docs/GETTING_STARTED.md) — installation modes, CLI flags, Python API, GDX/Excel/Connect, and solver selection
+- [Worked Tutorials](docs/tutorials/README.md) — zero-dependency end-to-end guides for `.gms` scenarios, `OpenGAMSPy`, binary GDX/OGDX/Connect ETL, and MCP equilibrium models
 - [Architecture](docs/ARCHITECTURE.md) — system pipeline diagram, module layout, verification gates, and security boundaries
 - [Feature Support Matrix](docs/FEATURE_SUPPORT.md) — full directive, statement, function, solver, option, and Connect reference
 - [Corpus Sweep](docs/CORPUS_SWEEP.md) — 304-program public GAMS benchmark and gap analysis
