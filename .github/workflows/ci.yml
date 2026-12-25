@@ -15,12 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # NOTE (public repo): `instabox-medium` is the current CI runner used by branch
-  # protection. Before accepting external fork PRs on a public repo, decide
-  # whether to switch PR checks to `ubuntu-latest` or gate self-hosted runners.
   test:
     name: Test (Python ${{ matrix.python-version }})
-    runs-on: instabox-medium
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -40,7 +37,7 @@ jobs:
 
   test-external-solvers:
     name: Test with Optional Solvers (SciPy + HiGHS)
-    runs-on: instabox-medium
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -58,7 +55,7 @@ jobs:
 
   test-ipopt:
     name: Test with IPOPT
-    runs-on: instabox-medium
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     # cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
     container: python:3.13-trixie
     steps:
@@ -69,3 +66,73 @@ jobs:
           pip install -e ".[ipopt,excel]"
       - name: Run test suite with IPOPT and Excel enabled
         run: python -m unittest discover -s tests -v
+
+  package-check:
+    name: Package Check
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build and twine
+        run: python -m pip install --upgrade build twine
+      - name: Build sdist and wheel
+        run: python -m build
+      - name: Validate distribution metadata with twine
+        run: twine check --strict dist/*
+      - name: Verify license files in sdist and wheel
+        run: |
+          python - <<'PY'
+          import glob
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          expected = {"LICENSE", "THIRD_PARTY_LICENSES"}
+
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if len(sdists) != 1 or len(wheels) != 1:
+              sys.exit(f"Expected 1 sdist and 1 wheel, found {sdists} and {wheels}")
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = [m.name for m in tf.getmembers() if m.isfile()]
+              found = {
+                  pathlib.PurePosixPath(n).name
+                  for n in names
+                  if len(pathlib.PurePosixPath(n).parts) == 2
+              }
+              missing = sorted(expected - found)
+              if missing:
+                  sys.exit(f"sdist {sdists[0]} missing license files: {missing}")
+              print(f"sdist OK: {sdists[0]} contains {sorted(expected)}")
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              found = {
+                  pathlib.PurePosixPath(n).name
+                  for n in names
+                  if len(pathlib.PurePosixPath(n).parts) == 3
+                  and pathlib.PurePosixPath(n).parts[0].endswith(".dist-info")
+                  and pathlib.PurePosixPath(n).parts[1] == "licenses"
+              }
+              missing = sorted(expected - found)
+              if missing:
+                  sys.exit(
+                      f"wheel {wheels[0]} missing license files in dist-info/licenses/: {missing}"
+                  )
+              print(f"wheel OK: {wheels[0]} contains {sorted(expected)} in dist-info/licenses/")
+          PY
+      - name: Smoke-test wheel and sdist installs in fresh virtual environments
+        run: |
+          python -m venv .venv-wheel
+          .venv-wheel/bin/pip install dist/*.whl
+          .venv-wheel/bin/python -c "import opengams; print(opengams.__version__)"
+          .venv-wheel/bin/opengams solvers
+
+          python -m venv .venv-sdist
+          .venv-sdist/bin/pip install dist/*.tar.gz
+          .venv-sdist/bin/python -c "import opengams; print(opengams.__version__)"
+          .venv-sdist/bin/opengams solvers

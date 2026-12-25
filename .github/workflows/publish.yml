@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build:
     name: Build and validate distributions
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -38,6 +38,50 @@ jobs:
         run: python -m build
       - name: Validate distribution metadata with twine
         run: twine check --strict dist/*
+      - name: Verify license files in sdist and wheel
+        run: |
+          python - <<'PY'
+          import glob
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          expected = {"LICENSE", "THIRD_PARTY_LICENSES"}
+
+          sdists = sorted(glob.glob("dist/*.tar.gz"))
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if len(sdists) != 1 or len(wheels) != 1:
+              sys.exit(f"Expected 1 sdist and 1 wheel, found {sdists} and {wheels}")
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              names = [m.name for m in tf.getmembers() if m.isfile()]
+              found = {
+                  pathlib.PurePosixPath(n).name
+                  for n in names
+                  if len(pathlib.PurePosixPath(n).parts) == 2
+              }
+              missing = sorted(expected - found)
+              if missing:
+                  sys.exit(f"sdist {sdists[0]} missing license files: {missing}")
+              print(f"sdist OK: {sdists[0]} contains {sorted(expected)}")
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = zf.namelist()
+              found = {
+                  pathlib.PurePosixPath(n).name
+                  for n in names
+                  if len(pathlib.PurePosixPath(n).parts) == 3
+                  and pathlib.PurePosixPath(n).parts[0].endswith(".dist-info")
+                  and pathlib.PurePosixPath(n).parts[1] == "licenses"
+              }
+              missing = sorted(expected - found)
+              if missing:
+                  sys.exit(
+                      f"wheel {wheels[0]} missing license files in dist-info/licenses/: {missing}"
+                  )
+              print(f"wheel OK: {wheels[0]} contains {sorted(expected)} in dist-info/licenses/")
+          PY
       - name: Upload built distributions
         uses: actions/upload-artifact@v4
         with:
@@ -49,7 +93,7 @@ jobs:
     name: Publish to PyPI
     needs: build
     if: github.event_name == 'release'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     environment:
       name: pypi
       url: https://pypi.org/p/opengams
