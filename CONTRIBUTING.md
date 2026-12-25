@@ -12,7 +12,7 @@ pip install -e .
 
 # Optional: install extras for cross-backend, IPOPT, Excel, or packaging/lint testing
 pip install -e ".[solvers]"   # highspy + scipy
-pip install -e ".[ipopt]"     # cyipopt + numpy (needs system IPOPT library)
+pip install -e ".[ipopt]"     # opengams-ipopt (or cyipopt) + numpy
 pip install -e ".[excel]"     # openpyxl
 pip install -e ".[manage]"    # all optional solver/Excel extras combined (alias: ".[all]")
 pip install -e ".[dev]"       # build, twine, ruff

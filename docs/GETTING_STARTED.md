@@ -23,11 +23,13 @@ Install optional extras when you want faster external solvers, Excel support, or
 | `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
 | `opengams[scip]` | `pyscipopt>=5.0` | Global LP, MIP, QCP, NLP, MIQCP, and MINLP models |
 | `opengams[clarabel]` | `clarabel>=0.9`, `scipy>=1.11` | Interior-point LP, RMIP, and convex QCP (including SOC quadratic constraints) |
-| `opengams[ipopt]` | `cyipopt>=1.4`, `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations (requires the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`) |
+| `opengams[ipopt]` | `opengams-ipopt>=0.4.0` (`cyipopt>=1.4` where no wheel exists), `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations |
 | `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
 | `opengams[manage]` | `solvers` + `ipopt` + `excel` | MANAGE-WB workflow stack |
 | `opengams[all]` | `solvers` + `scip` + `clarabel` + `ipopt` + `excel` | All optional solver and Excel extras |
 | `opengams[dev]` | `build>=1.2`, `twine>=5.0`, `ruff>=0.6` | Packaging checks and linting |
+
+`opengams-ipopt` bundles the IPOPT library and ships wheels for macOS arm64 (14+), Linux x86_64/aarch64 (glibc 2.28+), and Windows x86_64. Other platforms, such as Intel macOS, get `cyipopt` instead, which requires a system IPOPT library (e.g., `coinor-libipopt-dev >= 3.12`). On older macOS arm64, older glibc, or musl Linux, `pip` finds no `opengams-ipopt` wheel: install `cyipopt>=1.4` and `numpy` directly instead of the extra.
 
 ```bash
 pip install "opengams[solvers]"

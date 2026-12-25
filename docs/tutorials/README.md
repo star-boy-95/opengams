@@ -50,7 +50,7 @@ python3 -m unittest tests/test_tutorials.py -v
 All four tutorials run out of the box with OpenGAMS's built-in solvers. When your own models grow larger or need specialized backends, you can install optional external solvers without changing your model code:
 
 - **HiGHS (`highspy`)** — install via `pip install "opengams[solvers]"` for fast LP, RMIP, and MIP solves.
-- **IPOPT (`cyipopt` + `numpy` + system IPOPT library)** — install via `pip install "opengams[ipopt]"` for large-scale NLP, QCP, CNS, and MCP models (required for CNS above 500 equations and strongly recommended for large CGE/MCP models).
+- **IPOPT (`opengams-ipopt` wheel + `numpy`; `cyipopt` + system IPOPT library where no wheel exists)** — install via `pip install "opengams[ipopt]"` for large-scale NLP, QCP, CNS, and MCP models (required for CNS above 500 equations and strongly recommended for large CGE/MCP models).
 - **SCIP (`pyscipopt`) and Clarabel (`clarabel`)** — optional open-source solvers in the OpenGAMS ecosystem for larger MIP/MINLP (`scip`) and conic/QP (`clarabel`) workloads where installed.
 
 Regardless of solver backend, OpenGAMS still applies its exact rational and outward-rounded interval verification gates before reporting `1 Optimal` or `16 Solved` (see [Feature Support Matrix](../FEATURE_SUPPORT.md)).
