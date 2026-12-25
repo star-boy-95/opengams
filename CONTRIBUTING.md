@@ -10,11 +10,12 @@ OpenGAMS has **zero mandatory dependencies** and requires Python 3.10+. See [Get
 # Install editable package (core zero-dependency engine)
 pip install -e .
 
-# Optional: install extras for cross-backend, IPOPT, or Excel testing
+# Optional: install extras for cross-backend, IPOPT, Excel, or packaging/lint testing
 pip install -e ".[solvers]"   # highspy + scipy
 pip install -e ".[ipopt]"     # cyipopt + numpy (needs system IPOPT library)
 pip install -e ".[excel]"     # openpyxl
-pip install -e ".[manage]"    # all optional extras combined
+pip install -e ".[manage]"    # all optional solver/Excel extras combined (alias: ".[all]")
+pip install -e ".[dev]"       # build, twine, ruff
 
 # Run the unit, regression, and randomized verification suite
 python3 -m unittest discover -s tests -v

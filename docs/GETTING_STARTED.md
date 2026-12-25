@@ -12,17 +12,19 @@ OpenGAMS requires **Python 3.10+** and has **zero mandatory dependencies**.
 
 ```bash
 # Core engine (pure Python: language, runtime, built-in solvers, binary GDX v7, Studio)
+# Available on PyPI once published; to install from source run `pip install .`
 pip install opengams
 ```
 
-Install optional extras when you want faster external solvers or Excel support:
+Install optional extras when you want faster external solvers, Excel support, or packaging/lint tools:
 
 | Extra | Installs | Best For |
 | --- | --- | --- |
 | `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
 | `opengams[ipopt]` | `cyipopt>=1.4`, `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations (requires the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`) |
 | `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
-| `opengams[manage]` | `solvers` + `ipopt` + `excel` | Full workflow stack (including MANAGE-WB) |
+| `opengams[manage]` / `opengams[all]` | `solvers` + `ipopt` + `excel` | Full workflow stack (including MANAGE-WB) |
+| `opengams[dev]` | `build>=1.2`, `twine>=5.0`, `ruff>=0.6` | Packaging checks and linting |
 
 ```bash
 pip install "opengams[solvers]"

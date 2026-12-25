@@ -104,7 +104,7 @@ class TestReAuditSolvers(unittest.TestCase):
             Model m /all/; Solve m using LP maximizing z;
             """)
 
-    def test_opus_b8_redundant_degenerate_lp_strong_duality(self) -> None:
+    def test_redundant_degenerate_lp_strong_duality(self) -> None:
         ctx = run_gams("""
         Positive Variables x, y;
         Variable z;
@@ -262,7 +262,7 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         s = ctx.solves[0].problem.equations[0].nl_node.to_gams_str([v.lp_name for v in ctx.solves[0].problem.variables])
         self.assertIn("v1", s)
 
-    def test_opus_b3_b4_directives_model_exclusions_var_blocks_round_options(self) -> None:
+    def test_directives_model_exclusions_var_blocks_round_options(self) -> None:
         # Unsupported directives rejected
         for bad in ("$gdxin foo.gdx\n", "$load d\n", "$terminate\n", "$abort\n", "$onecho > x\n"):
             with self.assertRaises(LexError):
@@ -1119,14 +1119,14 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             self.assertEqual(ctx_al.params["q"].get(("b",)), 5.0)
 
         # Strict retry interior tolerance preserves OPTIMAL 1000 on near-parallel free vars
-        c_opus_free = run_gams(
+        c_near_parallel_free = run_gams(
             "Variables z, x, w; Equations o, c, e; "
             "o.. z =e= x - w; c.. x =l= 1e12; e.. w =e= 0.999999999*x; "
             "Model m /all/; Solve m using lp maximizing z;",
             solver="simplex",
         )
-        self.assertEqual(c_opus_free.solves[0].result.model_status, ModelStatus.OPTIMAL)
-        self.assertAlmostEqual(c_opus_free.solves[0].result.objective_value, 1000.0, places=3)
+        self.assertEqual(c_near_parallel_free.solves[0].result.model_status, ModelStatus.OPTIMAL)
+        self.assertAlmostEqual(c_near_parallel_free.solves[0].result.objective_value, 1000.0, places=3)
 
         # math.fsum objective extraction handles 1e16*x + y - 1e16 = 1 without cancellation
         c_fsum_lp = run_gams(

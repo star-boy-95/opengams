@@ -33,6 +33,7 @@ flowchart TD
 ```text
 opengams/
 ├── __init__.py          # Public API exports and run_gams() helper
+├── __main__.py          # Module entrypoint for python3 -m opengams
 ├── _version.py          # Single source of truth for __version__ ("0.3.0")
 ├── api.py               # OpenGAMSPy: Container, Set, Parameter, Variable, Equation, Model, Sum
 ├── cli.py               # CLI entrypoint (run, check, export, solvers, library, studio)

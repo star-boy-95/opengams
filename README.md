@@ -37,20 +37,20 @@ Requires **Python 3.10+**.
 ### Install
 
 ```bash
-# Core engine (zero external dependencies)
+# Core engine (zero external dependencies; available on PyPI once published)
 pip install opengams
 
 # Optional extras
 pip install "opengams[solvers]"   # HiGHS (highspy) and SciPy
 pip install "opengams[ipopt]"     # IPOPT (cyipopt + numpy); requires system IPOPT library
 pip install "opengams[excel]"     # Built-in gdxxrw and Excel Connect agents (openpyxl)
-pip install "opengams[manage]"    # All of the above (solvers + ipopt + excel)
+pip install "opengams[manage]"    # All of the above (alias: "opengams[all]")
 ```
 
-For development from source:
+To install from source (including before the first PyPI release):
 
 ```bash
-pip install -e .                  # or: pip install -e ".[manage]"
+pip install -e .                  # or: pip install -e ".[manage]" / ".[dev]"
 ```
 
 ### CLI
