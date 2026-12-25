@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="opengams-manage-token" content="__OPENGAMS_MANAGE_TOKEN__" />
+  <title>OpenGAMS MANAGE Local Runner</title>
+  <link rel="stylesheet" href="/static/style.css" />
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+
+  <div class="page-shell">
+    <header class="top-header">
+      <div class="brand-group">
+        <div class="logo" aria-hidden="true">OG</div>
+        <div>
+          <h1 class="brand-title">OpenGAMS MANAGE Local Runner</h1>
+          <p class="brand-subtitle" id="projectPathLabel">Loading project…</p>
+        </div>
+      </div>
+      <div class="header-meta">
+        <span class="pill pill-neutral" id="pinnedCommitBadge">Commit: —</span>
+        <span class="pill pill-warn" id="trustBadge" aria-live="polite">Consent Required</span>
+        <button type="button" class="btn-secondary" id="openConsentBtn">Review Trust</button>
+      </div>
+    </header>
+
+    <section class="readiness-bar" id="readinessSection" aria-labelledby="readinessHeading">
+      <div class="readiness-summary-row">
+        <div class="readiness-status-wrap">
+          <span class="status-dot" id="readinessDot" aria-hidden="true"></span>
+          <h2 class="readiness-heading" id="readinessHeading">Checking system readiness…</h2>
+        </div>
+        <button type="button" class="btn-secondary btn-sm" id="recheckReadinessBtn">Re-check Readiness</button>
+      </div>
+      <ul class="readiness-checks" id="readinessList" aria-live="polite"></ul>
+    </section>
+
+    <div class="workspace-grid">
+      <main id="main-content" class="main-column" tabindex="-1">
+        <section class="card" aria-labelledby="runConfigHeading">
+          <div class="card-header">
+            <h2 id="runConfigHeading">Configure &amp; Run Model</h2>
+            <span class="hash-chip" id="manifestHashChip" title="SHA-256 manifest hash of pinned model files">Hash: —</span>
+          </div>
+
+          <form id="runForm" class="run-form" novalidate>
+            <div class="form-row">
+              <div class="form-field">
+                <label for="countrySelect">Country</label>
+                <select id="countrySelect" name="country">
+                  <option value="GHA">GHA (Default)</option>
+                  <option value="__CUSTOM__">Custom SAM Workbook…</option>
+                </select>
+              </div>
+
+              <div class="form-field" id="customCountryCodeWrap" hidden>
+                <label for="customCountryInput">Custom Country Code</label>
+                <input
+                  type="text"
+                  id="customCountryInput"
+                  name="custom_country"
+                  placeholder="e.g. SYN"
+                  maxlength="16"
+                  autocomplete="off"
+                />
+              </div>
+
+              <div class="form-field">
+                <label for="toYearInput">Target Year</label>
+                <input
+                  type="number"
+                  id="toYearInput"
+                  name="to_year"
+                  min="2000"
+                  max="2150"
+                  step="1"
+                  value="2050"
+                />
+              </div>
+            </div>
+
+            <div class="sam-panel" id="customSamPanel" hidden>
+              <h3 class="sub-heading">Custom Country SAM Workbook (.xlsx)</h3>
+              <p class="helper-text">
+                Upload a custom SAM workbook (stored inside this project's <code>inputs/uploads/</code> folder)
+                or enter a relative path inside the project, then validate before running.
+              </p>
+
+              <div class="form-row">
+                <div class="form-field">
+                  <label for="samFileInput">Upload SAM Workbook (.xlsx)</label>
+                  <input type="file" id="samFileInput" accept=".xlsx" />
+                </div>
+
+                <div class="form-field">
+                  <label for="samPathInput">Or Project Relative SAM Path</label>
+                  <input
+                    type="text"
+                    id="samPathInput"
+                    name="sam_path"
+                    placeholder="inputs/my_country_sam.xlsx"
+                    autocomplete="off"
+                  />
+                </div>
+              </div>
+
+              <div class="inline-actions">
+                <button type="button" class="btn-secondary" id="validateSamBtn">Validate SAM Workbook</button>
+                <span class="helper-text" id="samStatusHint" aria-live="polite"></span>
+              </div>
+
+              <div id="samValidationOutput" class="validation-box" aria-live="polite" hidden></div>
+            </div>
+
+            <fieldset class="scenario-fieldset">
+              <legend>Scenarios to Run</legend>
+              <div id="scenarioCheckboxes" class="checkbox-grid"></div>
+            </fieldset>
+
+            <div class="toggle-row">
+              <input type="checkbox" id="samSensitivityInput" name="sam_sensitivity" />
+              <label for="samSensitivityInput">
+                Run optional SAM sensitivity check (flags flat-valley sectors as informational findings)
+              </label>
+            </div>
+
+            <div class="form-actions">
+              <button
+                type="submit"
+                id="runBtn"
+                class="btn-primary"
+                aria-describedby="runBtnHint"
+                disabled
+              >
+                Run Model
+              </button>
+              <p class="helper-text" id="runBtnHint" aria-live="polite">
+                Waiting for readiness checks…
+              </p>
+            </div>
+
+            <div id="formErrorBanner" class="alert-banner alert-danger" role="alert" hidden></div>
+          </form>
+        </section>
+
+        <section class="card" id="liveRunSection" aria-labelledby="liveRunHeading">
+          <div class="card-header">
+            <h2 id="liveRunHeading">Live Run Progress</h2>
+            <span class="pill pill-neutral" id="liveRunStatusBadge">Idle</span>
+          </div>
+
+          <div class="progress-body">
+            <div class="progress-meta">
+              <span id="liveStepText" aria-live="polite">No active run.</span>
+              <span id="liveYearText"></span>
+              <span id="liveElapsedText"></span>
+            </div>
+            <div
+              class="progress-track"
+              id="liveProgressBar"
+              role="progressbar"
+              aria-label="Model run progress"
+              aria-valuemin="0"
+              aria-valuemax="100"
+              aria-valuenow="0"
+            >
+              <div class="progress-fill" id="liveProgressFill"></div>
+            </div>
+            <div class="log-wrap">
+              <h3 class="sub-heading" id="logTailHeading">Recent Log Output</h3>
+              <pre id="liveLogTail" class="log-tail" aria-labelledby="logTailHeading" tabindex="0">Ready.</pre>
+            </div>
+          </div>
+        </section>
+
+        <section class="card" id="runSummarySection" aria-labelledby="runSummaryHeading">
+          <div class="card-header">
+            <h2 id="runSummaryHeading">Run Summary &amp; Results</h2>
+            <span class="pill pill-neutral" id="summaryBadge">No Run Selected</span>
+          </div>
+          <div id="runSummaryBody" class="summary-body">
+            <p class="empty-state">Select a completed run from Past Runs to inspect its checks, caveats, and downloads.</p>
+          </div>
+        </section>
+      </main>
+
+      <aside class="sidebar-column" aria-labelledby="pastRunsHeading">
+        <div class="card sidebar-card">
+          <div class="card-header">
+            <h2 id="pastRunsHeading">Past Runs</h2>
+            <button type="button" class="btn-secondary btn-sm" id="refreshRunsBtn">Refresh</button>
+          </div>
+          <p class="sidebar-note">Each run is stored in its own immutable folder under <code>runs/</code>.</p>
+          <div id="pastRunsList" class="runs-list" aria-live="polite">
+            <p class="empty-state">No past runs yet.</p>
+          </div>
+        </div>
+      </aside>
+    </div>
+
+    <footer class="page-footer">
+      <p>
+        OpenGAMS is an independent open-source project. It is not affiliated with or endorsed by
+        GAMS Development Corp. or the World Bank. Local loopback runner only.
+      </p>
+    </footer>
+  </div>
+
+  <div
+    id="consentModalBackdrop"
+    class="modal-backdrop"
+    hidden
+  >
+    <div
+      id="consentModal"
+      class="modal-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="consentModalTitle"
+      aria-describedby="consentModalDesc"
+      tabindex="-1"
+    >
+      <div class="modal-header">
+        <h2 id="consentModalTitle">Execution Consent for Pinned Model</h2>
+        <button type="button" class="btn-secondary btn-sm" id="closeConsentBtn" aria-label="Close consent dialog">Close</button>
+      </div>
+      <div class="modal-body">
+        <p id="consentModalDesc">
+          Before running this MANAGE-WB project locally, review the pinned model version and SHA-256
+          manifest hash below. Running the model executes its structured GAMS steps inside an isolated
+          run folder under this project directory.
+        </p>
+
+        <dl class="trust-details">
+          <dt>Upstream Repository</dt>
+          <dd id="modalRepoValue">—</dd>
+          <dt>Pinned Commit</dt>
+          <dd><code id="modalCommitValue">—</code></dd>
+          <dt>Live Manifest SHA-256</dt>
+          <dd><code id="modalHashValue" class="hash-full">—</code></dd>
+        </dl>
+
+        <div id="modalExecDirectivesWrap" class="exec-directives-box" hidden>
+          <h3 class="sub-heading">External / Embedded Directives Detected in Model</h3>
+          <ul id="modalExecDirectivesList" class="validation-issues"></ul>
+        </div>
+
+        <p class="helper-text">
+          Consent applies <strong>only</strong> to this exact commit and SHA-256 hash. If any model
+          file changes later, execution is automatically paused until you review and confirm again.
+        </p>
+
+        <div class="toggle-row">
+          <input type="checkbox" id="consentAckCheckbox" />
+          <label for="consentAckCheckbox">
+            I have reviewed the pinned commit and SHA-256 manifest hash and authorize local execution.
+          </label>
+        </div>
+
+        <div id="consentErrorBanner" class="alert-banner alert-danger" role="alert" hidden></div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="cancelConsentBtn">Cancel</button>
+        <button type="button" class="btn-primary" id="grantConsentBtn" disabled>
+          Grant Execution Consent
+        </button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,990 @@
+"""Comprehensive tests for opengams.manage.{trust,provenance,runner}.
+
+Uses purely synthetic miniature multi-step CGE models (zero GTAP or proprietary files)
+running on OpenGAMS's built-in pure-Python solvers (auglag + mcp) so every test runs
+fast with zero third-party dependencies.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from opengams._version import __version__
+from opengams.errors import OpenGAMSError
+from opengams.gdx.binary import GdxFile
+from opengams.ir import OptimizationProblem, SolveResult
+from opengams.manage.provenance import (
+    PROVENANCE_FILENAME,
+    load_provenance,
+    sha256_file,
+)
+from opengams.manage.runner import (
+    DEFAULT_SAM_CONSTR_VIOL_TOL,
+    DEFAULT_SAM_TOL,
+    STATE_FILENAME,
+    ProgressEvent,
+    RunnerError,
+    run_project,
+    run_sam_sensitivity,
+)
+from opengams.manage.trust import (
+    TRUST_FILENAME,
+    TrustError,
+    TrustPrompt,
+    check_trust,
+    compute_manifest_sha256,
+    ensure_trusted,
+    is_trusted,
+    load_trust_record,
+    record_trust,
+    revoke_trust,
+    scan_exec_directives,
+)
+from opengams.solvers.registry import solve_problem
+
+
+# ---------------------------------------------------------------------------
+# Synthetic miniature multi-step CGE project (zero GTAP/kit files)
+# ---------------------------------------------------------------------------
+
+SYNTHETIC_INC = """\
+* Shared sector definitions for synthetic multi-step CGE test model
+Set i / stb, flt /;
+"""
+
+# Data step: strictly convex quadratic SAM balancing problem (`hpd`) with two sectors:
+# - 'stb' has steep quadratic curvature (well-determined domestic share)
+# - 'flt' has configurable curvature `flat_curv`: when tiny (1e-5), the balancing
+#   valley is flat along `d_flt` + `e_flt` = 100 (mimicking export-dominated sectors
+#   where small domestic-supply shifts inside a flat valley move baseline output).
+SYNTHETIC_DATA_GMS = """\
+$include fromGuiToRun.gms
+$include sectors.inc
+$if not set flatCurv $set flatCurv 1e-5
+$if not set regName $set regName SYN
+
+* Synthetic external call marker inside a guarded branch (never runs unless enabled)
+$if set runMarker $call echo marker
+$if set samFile $log Using custom SAM %samFile%
+
+Scalar
+    c_stb   / 2.0 /
+    c_flt   / %flatCurv% /
+    tot_stb / 100.0 /
+    tot_flt / 100.0 /
+    d0_stb  / 60.0 /
+    d0_flt  / 5.0 /;
+
+Positive Variables
+    d_stb, e_stb, d_flt, e_flt;
+Variable z;
+
+d_stb.lo = 1.0;  d_stb.up = 99.0;  d_stb.l = 60.0;
+e_stb.lo = 1.0;  e_stb.up = 99.0;  e_stb.l = 40.0;
+d_flt.lo = 0.5;  d_flt.up = 99.0;  d_flt.l = 5.0;
+e_flt.lo = 1.0;  e_flt.up = 99.5;  e_flt.l = 95.0;
+
+Equations bal_stb, bal_flt, obj_hpd;
+bal_stb.. d_stb + e_stb =e= tot_stb;
+bal_flt.. d_flt + e_flt =e= tot_flt;
+obj_hpd.. z =e= 0.01
+              + c_stb * sqr(d_stb - d0_stb)
+              + c_flt * sqr(d_flt - d0_flt);
+
+Model hpd / bal_stb, bal_flt, obj_hpd /;
+Solve hpd using qcp minimizing z;
+abort$(hpd.modelstat > 2) "SAM balancing failed";
+
+Parameters
+    sam_dom(i)
+    sam_exp(i)
+    sam_obj;
+sam_dom('stb') = d_stb.l;
+sam_dom('flt') = d_flt.l;
+sam_exp('stb') = e_stb.l;
+sam_exp('flt') = e_flt.l;
+sam_obj = z.l;
+
+execute_unload 'reg/%regName%/sam_%regName%.gdx', sam_dom, sam_exp, sam_obj;
+"""
+
+# Baseline & Simulation CGE step:
+# Reads balanced SAM from data step, checks %gams.optdir%, solves year-by-year CNS
+# model from 2015..%lastSimYear%, supports optional infeasible auxiliary sub-model
+# (m_ghgInv) that does NOT stop the run, and supports 'none' (shock=1.0) and
+# 'numtest' (shock=1.1) exchange-rate homogeneity tests.
+SYNTHETIC_RUN_GMS = """\
+$include fromGuiToRun.gms
+$include sectors.inc
+$if not set RegGtapName $set RegGtapName SYN
+$if not set lastSimYear $set lastSimYear 2018
+$if not set shk_file $set shk_file none
+$if not set includeAuxFail $set includeAuxFail 0
+
+$setglobal seenOptDir %gams.optdir%
+
+Set all_t / 2015*2020 /;
+Set t(all_t);
+t(all_t) = yes$(all_t.val <= %lastSimYear%);
+Singleton Set t0(all_t) / 2015 /;
+Set ts(all_t);
+
+Parameters
+    sam_dom(i)
+    sam_exp(i)
+    be(i) / stb 0.45, flt 0.55 /
+    sh(i)
+    ls(all_t)
+    ks(all_t)
+    ft(all_t)
+    p0(i)
+    shock_val / 1.0 /;
+
+execute_load 'reg/%RegGtapName%/sam_%RegGtapName%.gdx', sam_dom, sam_exp;
+
+* Demand share of 'flt' responds directly to its balanced domestic market share
+Scalar dom_tot;
+dom_tot = sam_dom('stb') + sam_dom('flt');
+sh('stb') = sam_dom('stb') / dom_tot;
+sh('flt') = sam_dom('flt') / dom_tot;
+
+ls(all_t) = 100 * 1.02**(all_t.pos - 1);
+ks(all_t) = 80 * 1.03**(all_t.pos - 1);
+ft(all_t) = 5 * 1.01**(all_t.pos - 1);
+p0(i) = 1.0;
+
+$iftheni %shk_file%==numtest
+  shock_val = 1.1;
+$endif
+
+* Optional infeasible auxiliary sub-model (models Ghana m_ghgInv behavior: non-fatal)
+$ifthen %includeAuxFail%==1
+  Positive Variable ghg_v;
+  Variable ghg_obj;
+  ghg_v.up = 1.0;
+  ghg_v.l = 0.5;
+  Equations e_ghg_bal, e_ghg_obj;
+  e_ghg_bal.. ghg_v =e= 10.0;
+  e_ghg_obj.. ghg_obj =e= sqr(ghg_v - 1.0);
+  Model m_ghgInv / e_ghg_bal, e_ghg_obj /;
+  Solve m_ghgInv using nlp minimizing ghg_obj;
+$endif
+
+Positive Variables
+    p(i,all_t), xp(i,all_t), l(i,all_t), k(i,all_t), c(i,all_t), w(all_t), r(all_t);
+Variables
+    y(all_t), er(all_t), gdpmp(all_t), rgdpmp(all_t), walras(all_t);
+
+Equations
+    e_xp(i,all_t), e_l(i,all_t), e_k(i,all_t), e_c(i,all_t), e_y(all_t),
+    e_ls(all_t), e_ks(all_t), e_p(all_t), e_flt(all_t), e_stb(all_t),
+    e_gdp(all_t), e_rgdp(all_t);
+
+e_xp(i,ts(all_t))..  xp(i,all_t) =e= l(i,all_t)**be(i) * k(i,all_t)**(1 - be(i));
+e_l(i,ts(all_t))..   w(all_t)*l(i,all_t) =e= be(i)*p(i,all_t)*xp(i,all_t);
+e_k(i,ts(all_t))..   r(all_t)*k(i,all_t) =e= (1 - be(i))*p(i,all_t)*xp(i,all_t);
+e_c(i,ts(all_t))..   p(i,all_t)*c(i,all_t) =e= sh(i)*y(all_t);
+e_y(ts(all_t))..     y(all_t) =e= w(all_t)*ls(all_t) + r(all_t)*ks(all_t) + er(all_t)*ft(all_t);
+e_ls(ts(all_t))..    sum(i, l(i,all_t)) =e= ls(all_t);
+e_ks(ts(all_t))..    sum(i, k(i,all_t)) =e= ks(all_t);
+e_p(ts(all_t))..     p('stb',all_t) =e= er(all_t);
+e_flt(ts(all_t))..   xp('flt',all_t) =e= c('flt',all_t);
+e_stb(ts(all_t))..   xp('stb',all_t) + ft(all_t) =e= c('stb',all_t) + walras(all_t);
+e_gdp(ts(all_t))..   gdpmp(all_t) =e= sum(i, p(i,all_t)*xp(i,all_t));
+e_rgdp(ts(all_t))..  rgdpmp(all_t) =e= sum(i, p0(i)*xp(i,all_t));
+
+Model cge / e_xp, e_l, e_k, e_c, e_y, e_ls, e_ks, e_p, e_flt, e_stb, e_gdp, e_rgdp /;
+
+$iftheni %task%==Baseline
+  p.l(i,all_t) = 1.0;
+  xp.l(i,all_t) = 50.0;
+  l.l(i,all_t) = 50.0;
+  k.l(i,all_t) = 40.0;
+  c.l(i,all_t) = 50.0;
+  w.l(all_t) = 0.5;
+  r.l(all_t) = 0.5;
+  y.l(all_t) = 90.0;
+  er.fx(all_t) = 1.0;
+$else
+  execute_load 'res/%RegGtapName%/%RegGtapName%_BaU.gdx', p, xp, l, k, c, w, r, y, er, gdpmp, rgdpmp, walras;
+  option kill=xp.lo, kill=xp.up;
+  er.fx(all_t) = er.l(t0) * shock_val;
+$endif
+
+p.lo(i,all_t) = 1e-6;
+l.lo(i,all_t) = 1e-6;
+k.lo(i,all_t) = 1e-6;
+w.lo(all_t) = 1e-6;
+r.lo(all_t) = 1e-6;
+
+cge.holdfixed = 1;
+loop(t,
+  option kill=ts;
+  ts(t) = yes;
+  Solve cge using cns;
+  abort$(cge.modelstat <> 16) "CGE year solve failed";
+  xp.fx(i,t) = xp.l(i,t);
+);
+option kill=ts;
+
+Parameter optdir_ok;
+optdir_ok = 0;
+$if exist "%gams.optdir%ipopt.opt" optdir_ok = 1;
+
+$iftheni %task%==Baseline
+  execute_unload 'res/%RegGtapName%/%RegGtapName%_BaU.gdx', p, xp, l, k, c, w, r, y, er, gdpmp, rgdpmp, walras, optdir_ok, sam_dom;
+$else
+  execute_unload 'res/%RegGtapName%/%shk_file%.gdx', p, xp, l, k, c, w, r, y, er, gdpmp, rgdpmp, walras, optdir_ok, sam_dom;
+$endif
+"""
+
+
+def _build_synthetic_project(
+    root: Path,
+    *,
+    pinned_commit: str = "4de012a",
+    flat_curv: str = "1e-5",
+    include_aux_fail: bool = False,
+) -> Path:
+    proj = root / "project"
+    model_dir = proj / "model"
+    (model_dir / "opt").mkdir(parents=True, exist_ok=True)
+    (model_dir / "opt" / "ipopt.opt").write_text("tol 1e-11\n", encoding="utf-8")
+    (model_dir / "sectors.inc").write_text(SYNTHETIC_INC, encoding="utf-8")
+    (model_dir / "gtapSamV6.gms").write_text(
+        SYNTHETIC_DATA_GMS.replace("%flatCurv%", flat_curv),
+        encoding="utf-8",
+    )
+    (model_dir / "run.gms").write_text(
+        SYNTHETIC_RUN_GMS.replace("%includeAuxFail%", "1" if include_aux_fail else "0"),
+        encoding="utf-8",
+    )
+
+    manifest = compute_manifest_sha256(model_dir)
+    project_meta = {
+        "pinned_commit": pinned_commit,
+        "manifest_sha256": manifest,
+        "model_dir": "model",
+        "runs_dir": "runs",
+        "start_year": 2015,
+        "last_year": 2020,
+        "solver": "auto",
+        "optdir": "opt",
+        "sam_tol": DEFAULT_SAM_TOL,
+        "sam_constr_viol_tol": DEFAULT_SAM_CONSTR_VIOL_TOL,
+        "applied_patches": [],
+    }
+    (proj / "project.json").write_text(json.dumps(project_meta, indent=2) + "\n", encoding="utf-8")
+    return proj
+
+
+def _read_gdx_levels(path: Path, *names: str) -> dict[str, dict[tuple[str, ...], float]]:
+    with GdxFile(path) as gdx:
+        out: dict[str, dict[tuple[str, ...], float]] = {}
+        for name in names:
+            sym = gdx.load(name)
+            out[name] = {
+                k: float(rec[0]) if isinstance(rec, tuple) else float(rec)
+                for k, rec in sym.records.items()
+            }
+        return out
+
+
+# ---------------------------------------------------------------------------
+# 1. Trust consent & hash-change invalidation tests
+# ---------------------------------------------------------------------------
+
+
+class TestTrustConsent(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.proj = _build_synthetic_project(self.root)
+        self.model_dir = self.proj / "model"
+
+    def test_non_interactive_refuses_without_consent_and_creates_no_files(self) -> None:
+        with self.assertRaises(TrustError):
+            ensure_trusted(
+                self.proj,
+                pinned_commit="4de012a",
+                model_dir=self.model_dir,
+                interactive=False,
+            )
+        self.assertFalse((self.proj / TRUST_FILENAME).exists())
+
+    def test_callback_prompt_explains_exec_directives_and_remembers_once(self) -> None:
+        prompts: list[TrustPrompt] = []
+
+        def approve(prompt: TrustPrompt) -> bool:
+            prompts.append(prompt)
+            return True
+
+        rec1 = ensure_trusted(
+            self.proj,
+            pinned_commit="4de012a",
+            model_dir=self.model_dir,
+            trust_callback=approve,
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(prompts[0].pinned_commit, "4de012a")
+        self.assertTrue(any("$call" in d for d in prompts[0].exec_directives))
+        self.assertIn("4de012a", prompts[0].message)
+        self.assertEqual(rec1.method, "callback")
+        self.assertTrue(is_trusted(self.proj, pinned_commit="4de012a", manifest_sha256=rec1.manifest_sha256))
+
+        # Second check MUST NOT prompt again
+        rec2 = ensure_trusted(
+            self.proj,
+            pinned_commit="4de012a",
+            model_dir=self.model_dir,
+            trust_callback=approve,
+        )
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(rec2.manifest_sha256, rec1.manifest_sha256)
+
+    def test_gms_or_inc_change_automatically_revokes_consent_and_reprompts(self) -> None:
+        # Grant initial trust
+        rec = ensure_trusted(
+            self.proj,
+            pinned_commit="4de012a",
+            model_dir=self.model_dir,
+            trust_model=True,
+        )
+        self.assertEqual(rec.method, "flag")
+        self.assertTrue((self.proj / TRUST_FILENAME).is_file())
+
+        # Mutate a .gms file -> trust must automatically revoke!
+        run_gms = self.model_dir / "run.gms"
+        run_gms.write_text(run_gms.read_text(encoding="utf-8") + "\n* tampered\n", encoding="utf-8")
+
+        status = check_trust(self.proj, pinned_commit="4de012a", model_dir=self.model_dir)
+        self.assertFalse(status.trusted)
+        self.assertTrue(status.revoked)
+        self.assertNotEqual(status.manifest_sha256, rec.manifest_sha256)
+        self.assertFalse((self.proj / TRUST_FILENAME).exists())
+
+        # Re-approve via callback, then mutate an included .inc file -> also revokes!
+        reprompted: list[TrustPrompt] = []
+        ensure_trusted(
+            self.proj,
+            pinned_commit="4de012a",
+            model_dir=self.model_dir,
+            expected_manifest_sha256=rec.manifest_sha256,
+            trust_callback=lambda p: (reprompted.append(p), True)[1],
+        )
+        self.assertEqual(len(reprompted), 1)
+        self.assertTrue(reprompted[0].modified_since_setup)
+
+        inc = self.model_dir / "sectors.inc"
+        inc.write_text(inc.read_text(encoding="utf-8") + "\n* inc edit\n", encoding="utf-8")
+        status_inc = check_trust(self.proj, pinned_commit="4de012a", model_dir=self.model_dir)
+        self.assertFalse(status_inc.trusted)
+        self.assertTrue(status_inc.revoked)
+
+    def test_commit_change_automatically_revokes_consent(self) -> None:
+        ensure_trusted(self.proj, pinned_commit="4de012a", model_dir=self.model_dir, trust_model=True)
+        status = check_trust(self.proj, pinned_commit="deadbee", model_dir=self.model_dir)
+        self.assertFalse(status.trusted)
+        self.assertTrue(status.revoked)
+        self.assertIsNone(load_trust_record(self.proj))
+
+    def test_declining_callback_raises_and_writes_no_trust_file(self) -> None:
+        with self.assertRaises(TrustError):
+            ensure_trusted(
+                self.proj,
+                pinned_commit="4de012a",
+                model_dir=self.model_dir,
+                trust_callback=lambda _p: False,
+            )
+        self.assertFalse((self.proj / TRUST_FILENAME).exists())
+
+    def test_symlink_in_model_dir_rejected(self) -> None:
+        outside = self.root / "outside.gms"
+        outside.write_text("* outside\n", encoding="utf-8")
+        link = self.model_dir / "linked.gms"
+        try:
+            link.symlink_to(outside)
+        except OSError:
+            self.skipTest("symlinks unavailable on this platform")
+        with self.assertRaises(TrustError):
+            compute_manifest_sha256(self.model_dir)
+
+    def test_scan_exec_directives_ignores_execute_load_and_comments(self) -> None:
+        directives = scan_exec_directives(self.model_dir)
+        self.assertTrue(any("$call echo marker" in d for d in directives))
+        self.assertFalse(any("execute_load" in d or "execute_unload" in d for d in directives))
+
+    def test_record_and_revoke_roundtrip(self) -> None:
+        h = compute_manifest_sha256(self.model_dir)
+        record_trust(self.proj, pinned_commit="4de012a", manifest_sha256=h, method="ui")
+        self.assertTrue(is_trusted(self.proj, pinned_commit="4de012a", manifest_sha256=h))
+        self.assertTrue(revoke_trust(self.proj))
+        self.assertFalse(revoke_trust(self.proj))
+        self.assertFalse(is_trusted(self.proj, pinned_commit="4de012a", manifest_sha256=h))
+
+    def test_tty_prompt_approve_and_decline(self) -> None:
+        with mock.patch("builtins.input", return_value="n"):
+            with self.assertRaises(TrustError):
+                ensure_trusted(
+                    self.proj,
+                    pinned_commit="4de012a",
+                    model_dir=self.model_dir,
+                    interactive=True,
+                )
+        self.assertFalse((self.proj / TRUST_FILENAME).exists())
+
+        with mock.patch("builtins.input", return_value="y"):
+            rec = ensure_trusted(
+                self.proj,
+                pinned_commit="4de012a",
+                model_dir=self.model_dir,
+                interactive=True,
+            )
+        self.assertEqual(rec.method, "tty")
+        self.assertTrue(is_trusted(self.proj, pinned_commit="4de012a", manifest_sha256=rec.manifest_sha256))
+
+    def test_corrupt_trust_file_fails_closed(self) -> None:
+        (self.proj / TRUST_FILENAME).write_text("{not valid json", encoding="utf-8")
+        self.assertIsNone(load_trust_record(self.proj))
+        status = check_trust(self.proj, pinned_commit="4de012a", model_dir=self.model_dir)
+        self.assertFalse(status.trusted)
+
+
+# ---------------------------------------------------------------------------
+# 2. Preflight zero-file-mutation & input validation tests
+# ---------------------------------------------------------------------------
+
+
+class TestPreflightAndSafety(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.proj = _build_synthetic_project(self.root)
+
+    def test_preflight_failure_creates_zero_files(self) -> None:
+        before = sorted(p.relative_to(self.proj).as_posix() for p in self.proj.rglob("*"))
+
+        def failing_preflight(*, target_dir: Path) -> None:
+            raise OpenGAMSError("Simulated missing IPOPT")
+
+        with self.assertRaisesRegex(OpenGAMSError, "Simulated missing IPOPT"):
+            run_project(
+                self.proj,
+                country="SYN",
+                to_year=2017,
+                scenarios=("none",),
+                trust_model=True,
+                preflight_fn=failing_preflight,
+            )
+
+        after = sorted(p.relative_to(self.proj).as_posix() for p in self.proj.rglob("*"))
+        self.assertEqual(before, after)
+        self.assertFalse((self.proj / "runs").exists())
+        self.assertFalse((self.proj / TRUST_FILENAME).exists())
+
+    def test_unsafe_country_or_scenario_rejected_before_creating_run_dir(self) -> None:
+        for bad_country in ("../evil", "GHA\n$call rm", "GHA;bad", ".hidden"):
+            with self.subTest(country=bad_country), self.assertRaises(RunnerError):
+                run_project(
+                    self.proj,
+                    country=bad_country,
+                    to_year=2017,
+                    scenarios=("none",),
+                    trust_model=True,
+                    skip_preflight=True,
+                )
+        for bad_scen in ("../escape", "none\n$call x"):
+            with self.subTest(scenario=bad_scen), self.assertRaises(RunnerError):
+                run_project(
+                    self.proj,
+                    country="SYN",
+                    to_year=2017,
+                    scenarios=(bad_scen,),
+                    trust_model=True,
+                    skip_preflight=True,
+                )
+        bad_sam = self.root / "bad$sam;name.xlsx"
+        bad_sam.write_text("dummy", encoding="utf-8")
+        with self.assertRaises(RunnerError):
+            run_project(
+                self.proj,
+                country="SYN",
+                to_year=2017,
+                scenarios=("none",),
+                sam_path=bad_sam,
+                trust_model=True,
+                skip_preflight=True,
+            )
+        self.assertFalse((self.proj / "runs").exists())
+
+
+# ---------------------------------------------------------------------------
+# 3. Immutable runs, optdir, progress callbacks, auxiliary sub-models & reports
+# ---------------------------------------------------------------------------
+
+
+class TestImmutableRunsAndProgress(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.proj = _build_synthetic_project(self.root, include_aux_fail=True)
+
+    def test_full_end_to_end_run_immutability_progress_and_homogeneity(self) -> None:
+        model_dir = self.proj / "model"
+        manifest_before = compute_manifest_sha256(model_dir)
+        model_files_before = sorted(p.relative_to(model_dir).as_posix() for p in model_dir.rglob("*"))
+
+        events: list[ProgressEvent] = []
+        reports_calls: list[dict[str, Any]] = []
+
+        def fake_reports(**kwargs: Any) -> tuple[dict[str, Any], dict[str, Any]]:
+            reports_calls.append(kwargs)
+            return {"overall_status": "WARN"}, {"summary_md": str(kwargs["run_dir"] / "summary.md")}
+
+        res1 = run_project(
+            self.proj,
+            country="SYN",
+            to_year=2017,
+            scenarios=("none", "numtest"),
+            trust_callback=lambda _p: True,
+            progress_callback=events.append,
+            skip_preflight=True,
+            reports_fn=fake_reports,
+        )
+
+        # Base model/ directory MUST stay 100% clean and unchanged
+        self.assertEqual(compute_manifest_sha256(model_dir), manifest_before)
+        self.assertEqual(
+            sorted(p.relative_to(model_dir).as_posix() for p in model_dir.rglob("*")),
+            model_files_before,
+        )
+        self.assertFalse((model_dir / "fromGuiToRun.gms").exists())
+
+        # Run result & immutable folder layout
+        self.assertEqual(res1.status, "completed")
+        self.assertRegex(res1.run_id, r"^\d{8}-\d{6}-SYN-[0-9a-f]{6}$")
+        self.assertEqual(set(res1.steps), {"data", "baseline", "scenario:none", "scenario:numtest"})
+        self.assertIsNotNone(res1.baseline_gdx)
+        assert res1.baseline_gdx is not None
+        self.assertTrue(res1.baseline_gdx.is_file())
+        self.assertEqual(set(res1.scenario_gdxs), {"none", "numtest"})
+
+        # Verify optdir=opt was propagated to GAMSRuntime
+        bau = _read_gdx_levels(res1.baseline_gdx, "rgdpmp", "gdpmp", "er", "xp", "optdir_ok")
+        self.assertEqual(bau["optdir_ok"][()], 1.0)
+
+        # Verify economic homogeneity: none == baseline, numtest shifts nominal +10%, real unchanged
+        none_data = _read_gdx_levels(res1.scenario_gdxs["none"], "rgdpmp", "gdpmp", "er", "xp")
+        num_data = _read_gdx_levels(res1.scenario_gdxs["numtest"], "rgdpmp", "gdpmp", "er", "xp")
+        for yr in ("2015", "2016", "2017"):
+            self.assertAlmostEqual(none_data["gdpmp"][(yr,)], bau["gdpmp"][(yr,)], places=6)
+            self.assertAlmostEqual(none_data["rgdpmp"][(yr,)], bau["rgdpmp"][(yr,)], places=6)
+            self.assertAlmostEqual(num_data["gdpmp"][(yr,)] / bau["gdpmp"][(yr,)], 1.1, places=6)
+            self.assertAlmostEqual(num_data["er"][(yr,)] / bau["er"][(yr,)], 1.1, places=6)
+            self.assertAlmostEqual(num_data["rgdpmp"][(yr,)] / bau["rgdpmp"][(yr,)], 1.0, places=6)
+            for sec in ("stb", "flt"):
+                self.assertAlmostEqual(
+                    num_data["xp"][(sec, yr)] / bau["xp"][(sec, yr)], 1.0, places=6
+                )
+
+        # Verify infeasible auxiliary sub-model (m_ghgInv) was recorded without aborting baseline
+        bau_solves = res1.steps["baseline"].solves
+        aux_solves = [s for s in bau_solves if s["model_name"] == "m_ghginv"]
+        self.assertEqual(len(aux_solves), 1)
+        self.assertTrue(aux_solves[0]["auxiliary"])
+        self.assertFalse(aux_solves[0]["has_feasible_solution"])
+        self.assertEqual(res1.steps["baseline"].year_solve_count, 3)
+
+        # Verify step-by-step & year-by-year progress callbacks
+        event_names = [e.event for e in events]
+        self.assertEqual(event_names[0], "run_started")
+        self.assertEqual(event_names[-1], "run_completed")
+        self.assertIn("step_started", event_names)
+        self.assertIn("step_completed", event_names)
+        bau_years_emitted = [
+            e.year for e in events if e.step == "baseline" and e.event == "solve_completed" and e.year
+        ]
+        self.assertEqual(bau_years_emitted, ["2015", "2016", "2017"])
+
+        # Verify reports hook was invoked with full contract
+        self.assertEqual(len(reports_calls), 1)
+        self.assertEqual(reports_calls[0]["run_dir"], res1.run_dir)
+        self.assertEqual(reports_calls[0]["baseline_gdx"], res1.baseline_gdx)
+        self.assertEqual(set(reports_calls[0]["scenario_gdxs"]), {"none", "numtest"})
+
+        # Second run creates a brand-new immutable folder and does NOT touch res1
+        res1_prov_before = (res1.run_dir / PROVENANCE_FILENAME).read_bytes()
+        res2 = run_project(
+            self.proj,
+            country="SYN",
+            to_year=2017,
+            scenarios=("none",),
+            skip_preflight=True,
+        )
+        self.assertNotEqual(res1.run_dir, res2.run_dir)
+        self.assertNotEqual(res1.run_id, res2.run_id)
+        self.assertEqual((res1.run_dir / PROVENANCE_FILENAME).read_bytes(), res1_prov_before)
+        self.assertEqual(len(list((self.proj / "runs").iterdir())), 2)
+
+
+# ---------------------------------------------------------------------------
+# 4. Interruption & --resume checkpointing tests
+# ---------------------------------------------------------------------------
+
+
+class TestResumeCheckpointing(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.proj = _build_synthetic_project(self.root)
+        ensure_trusted(self.proj, pinned_commit="4de012a", model_dir=self.proj / "model", trust_model=True)
+
+    def test_interrupted_run_resumes_skipping_completed_steps(self) -> None:
+        executed_steps_first: list[str] = []
+        from opengams.manage import runner as runner_mod
+
+        real_exec = runner_mod._execute_step
+
+        def crash_on_numtest(**kwargs: Any) -> Any:
+            executed_steps_first.append(kwargs["step_name"])
+            if kwargs["step_name"] == "scenario:numtest":
+                raise KeyboardInterrupt("Simulated Ctrl+C during scenario:numtest")
+            return real_exec(**kwargs)
+
+        with mock.patch.object(runner_mod, "_execute_step", side_effect=crash_on_numtest):
+            with self.assertRaises(KeyboardInterrupt):
+                run_project(
+                    self.proj,
+                    country="SYN",
+                    to_year=2016,
+                    scenarios=("none", "numtest"),
+                    skip_preflight=True,
+                )
+
+        self.assertEqual(executed_steps_first, ["data", "baseline", "scenario:none", "scenario:numtest"])
+        run_dirs = list((self.proj / "runs").iterdir())
+        self.assertEqual(len(run_dirs), 1)
+        interrupted_dir = run_dirs[0]
+
+        state = json.loads((interrupted_dir / STATE_FILENAME).read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "interrupted")
+        self.assertEqual(state["steps"]["data"]["status"], "completed")
+        self.assertEqual(state["steps"]["baseline"]["status"], "completed")
+        self.assertEqual(state["steps"]["scenario:none"]["status"], "completed")
+        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
+        self.assertTrue((interrupted_dir / PROVENANCE_FILENAME).is_file())
+
+        # Now resume: ONLY scenario:numtest should execute!
+        executed_steps_resume: list[str] = []
+        resume_events: list[ProgressEvent] = []
+
+        def spy_exec(**kwargs: Any) -> Any:
+            executed_steps_resume.append(kwargs["step_name"])
+            return real_exec(**kwargs)
+
+        with mock.patch.object(runner_mod, "_execute_step", side_effect=spy_exec):
+            resumed = run_project(
+                self.proj,
+                country="SYN",
+                to_year=2016,
+                scenarios=("none", "numtest"),
+                resume_dir=interrupted_dir,
+                progress_callback=resume_events.append,
+                skip_preflight=True,
+            )
+
+        self.assertEqual(resumed.run_dir.resolve(), interrupted_dir.resolve())
+        self.assertEqual(resumed.status, "completed")
+        self.assertEqual(executed_steps_resume, ["scenario:numtest"])
+        self.assertTrue(resumed.steps["data"].resumed_from_checkpoint)
+        self.assertTrue(resumed.steps["baseline"].resumed_from_checkpoint)
+        self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
+        self.assertFalse(resumed.steps["scenario:numtest"].resumed_from_checkpoint)
+        self.assertEqual(set(resumed.scenario_gdxs), {"none", "numtest"})
+        self.assertTrue(resumed.baseline_gdx and resumed.baseline_gdx.is_file())
+        self.assertEqual(len(list((self.proj / "runs").iterdir())), 1)
+
+        skipped_events = [e.step for e in resume_events if e.event == "step_skipped"]
+        self.assertEqual(skipped_events, ["data", "baseline", "scenario:none"])
+
+    def test_resume_rejects_modified_model_manifest(self) -> None:
+        from opengams.manage import runner as runner_mod
+
+        real_exec = runner_mod._execute_step
+
+        def crash_on_baseline(**kwargs: Any) -> Any:
+            if kwargs["step_name"] == "baseline":
+                raise RuntimeError("Simulated baseline failure")
+            return real_exec(**kwargs)
+
+        with mock.patch.object(runner_mod, "_execute_step", side_effect=crash_on_baseline):
+            with self.assertRaises(RuntimeError):
+                run_project(
+                    self.proj,
+                    country="SYN",
+                    to_year=2016,
+                    scenarios=("none",),
+                    skip_preflight=True,
+                )
+
+        run_dir = next((self.proj / "runs").iterdir())
+        # Tamper with model file and re-trust -> resume must still refuse mismatched manifest
+        gms = self.proj / "model" / "run.gms"
+        gms.write_text(gms.read_text(encoding="utf-8") + "\n* changed\n", encoding="utf-8")
+        with self.assertRaisesRegex(RunnerError, "model manifest changed"):
+            run_project(
+                self.proj,
+                country="SYN",
+                to_year=2016,
+                scenarios=("none",),
+                resume_dir=run_dir,
+                trust_model=True,
+                skip_preflight=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 5. Provenance completeness tests
+# ---------------------------------------------------------------------------
+
+
+class TestProvenance(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.proj = _build_synthetic_project(self.root)
+
+    def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
+        custom_sam = self.root / "custom_syn_sam.gdx"
+        custom_sam.write_bytes(b"GAMSGDX-SYNTHETIC-CUSTOM-SAM")
+        expected_sam_hash = sha256_file(custom_sam)
+
+        res = run_project(
+            self.proj,
+            country="SYN",
+            to_year=2017,
+            scenarios=("none",),
+            sam_path=custom_sam,
+            trust_model=True,
+            skip_preflight=True,
+        )
+
+        self.assertIsNotNone(res.provenance_path)
+        assert res.provenance_path is not None
+        prov = load_provenance(res.run_dir)
+
+        self.assertEqual(prov["schema_version"], "1.0")
+        self.assertEqual(prov["run_id"], res.run_id)
+        self.assertEqual(prov["opengams_version"], __version__)
+        self.assertTrue(prov["python"]["version"])
+        self.assertTrue(prov["platform"]["os"])
+        self.assertTrue(prov["platform"]["arch"])
+        self.assertIn("available", prov["ipopt"])
+        self.assertIn("backend", prov["ipopt"])
+
+        self.assertEqual(prov["project"]["pinned_commit"], "4de012a")
+        self.assertEqual(
+            prov["project"]["manifest_sha256"],
+            compute_manifest_sha256(self.proj / "model"),
+        )
+
+        # Every input file hashed, including model .gms files and custom --sam
+        inputs = prov["inputs"]
+        self.assertIn("model/gtapSamV6.gms", inputs)
+        self.assertIn("model/run.gms", inputs)
+        self.assertIn("project.json", inputs)
+        sam_entries = [v for v in inputs.values() if v["sha256"] == expected_sam_hash]
+        self.assertEqual(len(sam_entries), 1)
+
+        # Verify fromGuiToRun.gms received workspace-relative POSIX path (no absolute/backslash path)
+        gui_text = (res.run_dir / "workspace" / "fromGuiToRun.gms").read_text(encoding="utf-8")
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.gdx", gui_text)
+        scen_gui = (res.run_dir / "workspace_scenarios" / "none" / "fromGuiToRun.gms").read_text(encoding="utf-8")
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.gdx", scen_gui)
+        self.assertTrue((res.run_dir / "workspace_scenarios" / "none" / "inputs" / "custom_syn_sam.gdx").is_file())
+        self.assertEqual(prov["settings"]["sam_mode"], "model_samFile")
+
+        # Resolved settings
+        self.assertEqual(prov["settings"]["country"], "SYN")
+        self.assertEqual(prov["settings"]["to_year"], 2017)
+        self.assertEqual(prov["settings"]["optdir"], "opt")
+        self.assertEqual(prov["settings"]["sam_tol"], DEFAULT_SAM_TOL)
+        self.assertEqual(prov["settings"]["sam_constr_viol_tol"], DEFAULT_SAM_CONSTR_VIOL_TOL)
+        self.assertTrue(prov["settings"]["sam_single_thread"])
+
+        # Per-step timing, solver statuses, max residuals, year-solve counts
+        for step_name in ("data", "baseline", "scenario:none"):
+            s = prov["steps"][step_name]
+            self.assertEqual(s["status"], "completed")
+            self.assertGreaterEqual(s["wall_seconds"], 0.0)
+            self.assertIsNotNone(s["max_residual"])
+            self.assertLess(s["max_residual"], 1e-6)
+            self.assertGreaterEqual(len(s["solves"]), 1)
+        self.assertEqual(prov["steps"]["baseline"]["year_solve_count"], 3)
+        self.assertEqual(prov["steps"]["scenario:none"]["year_solve_count"], 3)
+        self.assertEqual(prov["totals"]["year_solve_count"], 6)
+        self.assertTrue(prov["totals"]["all_steps_succeeded"])
+
+        # Strict RFC 8259 JSON roundtrip (no NaN / Infinity)
+        raw_text = (res.run_dir / PROVENANCE_FILENAME).read_text(encoding="utf-8")
+        json.loads(raw_text, parse_constant=self._forbid_json_constant)
+
+    @staticmethod
+    def _forbid_json_constant(token: str) -> Any:
+        raise AssertionError(f"Non-standard JSON constant found: {token}")
+
+
+# ---------------------------------------------------------------------------
+# 6. Item 6 — Repeatable SAM balancing & flat-valley sensitivity tests
+# ---------------------------------------------------------------------------
+
+
+class TestSamBalancingAndSensitivity(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_sam_balancing_injects_tight_ipopt_tolerances_and_single_thread_env(self) -> None:
+        proj = _build_synthetic_project(self.root)
+        observed: list[dict[str, Any]] = []
+
+        def spy_solve(problem: OptimizationProblem, solver_name: str | None = None) -> SolveResult:
+            if problem.model_name == "hpd":
+                observed.append(
+                    {
+                        "ipopt_options": dict(problem.options.get("ipopt_options") or {}),
+                        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
+                        "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS"),
+                        "MKL_NUM_THREADS": os.environ.get("MKL_NUM_THREADS"),
+                    }
+                )
+            return solve_problem(problem, solver_name=solver_name)
+
+        prev_omp = os.environ.get("OMP_NUM_THREADS")
+        os.environ["OMP_NUM_THREADS"] = "4"
+        try:
+            with mock.patch("opengams.manage.runner.solve_problem", side_effect=spy_solve):
+                res = run_project(
+                    proj,
+                    country="SYN",
+                    to_year=2016,
+                    scenarios=(),
+                    trust_model=True,
+                    skip_preflight=True,
+                )
+            # Previous env var MUST be restored after run
+            self.assertEqual(os.environ.get("OMP_NUM_THREADS"), "4")
+        finally:
+            if prev_omp is None:
+                os.environ.pop("OMP_NUM_THREADS", None)
+            else:
+                os.environ["OMP_NUM_THREADS"] = prev_omp
+
+        self.assertEqual(res.status, "completed")
+        self.assertEqual(len(observed), 1)
+        self.assertEqual(observed[0]["ipopt_options"]["tol"], DEFAULT_SAM_TOL)
+        self.assertEqual(observed[0]["ipopt_options"]["constr_viol_tol"], DEFAULT_SAM_CONSTR_VIOL_TOL)
+        self.assertEqual(observed[0]["OMP_NUM_THREADS"], "1")
+        self.assertEqual(observed[0]["OPENBLAS_NUM_THREADS"], "1")
+        self.assertEqual(observed[0]["MKL_NUM_THREADS"], "1")
+
+    def test_sam_balancing_is_repeatable_across_runs(self) -> None:
+        proj = _build_synthetic_project(self.root)
+        r1 = run_project(proj, country="SYN", to_year=2016, scenarios=(), trust_model=True, skip_preflight=True)
+        r2 = run_project(proj, country="SYN", to_year=2016, scenarios=(), trust_model=True, skip_preflight=True)
+        assert r1.baseline_gdx and r2.baseline_gdx
+        d1 = _read_gdx_levels(r1.baseline_gdx, "sam_dom", "xp", "rgdpmp")
+        d2 = _read_gdx_levels(r2.baseline_gdx, "sam_dom", "xp", "rgdpmp")
+        self.assertEqual(d1, d2)
+
+    def test_sam_sensitivity_flags_flat_valley_sector_as_informational_finding(self) -> None:
+        # Flat curvature on 'flt' (1e-4) vs steep curvature on 'stb' (2.0):
+        # a tiny near-optimal perturbation shifts 'flt' > 5% while 'stb' stays < 2%.
+        proj = _build_synthetic_project(self.root, flat_curv="1e-4")
+        res = run_project(
+            proj,
+            country="SYN",
+            to_year=2016,
+            scenarios=("none",),
+            trust_model=True,
+            skip_preflight=True,
+            sam_sensitivity=True,
+            sensitivity_threshold=0.05,
+            sensitivity_perturbations=3,
+            sensitivity_epsilon=5e-2,
+        )
+
+        # Finding MUST be informational — never an error!
+        self.assertEqual(res.status, "completed")
+        self.assertIsNotNone(res.sam_sensitivity)
+        sens = res.sam_sensitivity
+        assert sens is not None
+        self.assertEqual(sens.status, "advisory")
+        self.assertEqual(sens.num_perturbations, 3)
+        self.assertEqual(len(sens.perturbations), 3)
+        self.assertTrue(all(p["solved"] and p["balanced_feasible"] for p in sens.perturbations))
+
+        flagged_names = [f.sector for f in sens.flagged_sectors]
+        self.assertIn("flt", flagged_names)
+        self.assertNotIn("stb", flagged_names)
+        flt_finding = next(f for f in sens.flagged_sectors if f.sector == "flt")
+        self.assertEqual(flt_finding.severity, "info")
+        self.assertGreater(flt_finding.max_rel_shift, 0.05)
+        self.assertIn("data-flatness", flt_finding.finding.lower())
+
+        # Deterministic repeatability of sensitivity report
+        assert res.baseline_gdx is not None
+        sens_repeat = run_sam_sensitivity(
+            proj,
+            res.run_dir,
+            baseline_gdx=res.baseline_gdx,
+            country="SYN",
+            to_year=2016,
+            num_perturbations=3,
+            epsilon=5e-2,
+            threshold=0.05,
+        )
+        self.assertEqual(sens_repeat.sector_shifts, sens.sector_shifts)
+        self.assertEqual([f.sector for f in sens_repeat.flagged_sectors], flagged_names)
+
+        # Provenance includes sam_sensitivity summary
+        prov = load_provenance(res.run_dir)
+        self.assertIn("sam_sensitivity", prov)
+        self.assertTrue(prov["sam_sensitivity"]["informational"])
+
+    def test_sam_sensitivity_reports_ok_when_no_flat_valley(self) -> None:
+        # Steep curvature on BOTH sectors -> neither shifts > 5%
+        proj = _build_synthetic_project(self.root, flat_curv="2.0")
+        res = run_project(
+            proj,
+            country="SYN",
+            to_year=2016,
+            scenarios=(),
+            trust_model=True,
+            skip_preflight=True,
+            sam_sensitivity=True,
+            sensitivity_threshold=0.05,
+            sensitivity_perturbations=2,
+            sensitivity_epsilon=1e-3,
+        )
+        self.assertEqual(res.status, "completed")
+        assert res.sam_sensitivity is not None
+        self.assertEqual(res.sam_sensitivity.status, "ok")
+        self.assertEqual(res.sam_sensitivity.flagged_sectors, [])
+        self.assertLess(max(res.sam_sensitivity.sector_shifts.values()), 0.01)
+
+
+if __name__ == "__main__":
+    unittest.main()

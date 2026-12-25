@@ -1,0 +1,132 @@
+# Running MANAGE-WB with OpenGAMS
+
+> **Independent Project Notice:** OpenGAMS is an independent open-source project. It is **not** affiliated with, sponsored by, or endorsed by GAMS Development Corp. or the World Bank. MANAGE-WB model code and data belong to their respective upstream authors and are downloaded at your request from the upstream repository.
+
+This guide walks through installing OpenGAMS, initializing a pinned MANAGE-WB project, running baseline and scenario simulations, interpreting automated verification checks and caveats, validating custom country SAMs, and using the local browser UI.
+
+---
+
+## 1. Install OpenGAMS for MANAGE
+
+Install OpenGAMS with the `manage` extra (includes IPOPT support and Excel reporting via `openpyxl`):
+
+```bash
+pip install "opengams[manage]"
+```
+
+If you prefer a clean virtual environment:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install "opengams[manage]"
+```
+
+## 2. Check System Readiness (`opengams doctor`)
+
+Before downloading or solving a model, run the built-in diagnostic check:
+
+```bash
+opengams doctor --manage
+```
+
+`opengams doctor --manage` verifies your Python version, IPOPT availability (bundled library or `cyipopt`), Excel support (`openpyxl`), write permissions, free disk space, and quick LP + IPOPT NLP smoke solves. Fix any flagged item before proceeding.
+
+## 3. Set Up a Pinned MANAGE-WB Project (`setup`)
+
+Create a self-contained project folder pinned to a verified MANAGE-WB commit:
+
+```bash
+opengams manage setup ./my-manage-project \
+  --country GHA \
+  --to 2050 \
+  --scenarios none,numtest
+```
+
+You can also initialize offline from a local archive or checkout:
+
+```bash
+opengams manage setup ./my-manage-project --archive /path/to/MANAGE-WB.tar.gz
+opengams manage setup ./my-manage-project --source-dir /path/to/MANAGE-WB
+```
+
+This creates:
+- `model/` — clean pinned model sources (never mutated during runs)
+- `manage.toml` — human-readable project defaults (`country`, `start_year`, `end_year`, `scenarios`, `solver`)
+- `project.json` — pinned commit, SHA-256 manifest hash over all model files, and applied compatibility metadata
+- `inputs/` and `runs/` — staged user inputs and immutable per-run folders
+
+## 4. Run Baseline & Scenarios (`run`)
+
+Run the project end-to-end into a fresh, immutable folder under `runs/<timestamp>-<country>-<id>/`:
+
+```bash
+opengams manage run ./my-manage-project --trust-model
+```
+
+Common options:
+- `--country GHA` — override default country/region code
+- `--to 2050` — override final simulation year
+- `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
+- `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
+- `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
+- `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints
+- `--sam-sensitivity` — run optional deterministic flat-valley SAM perturbation diagnostics (informational)
+- `--json` — emit structured JSON output for automation
+
+### Pinned Execution Consent (`--trust-model`)
+
+MANAGE-WB uses GAMS `$call` / `execute` directives during preprocessing and runs. OpenGAMS requires explicit consent bound to the exact `(pinned_commit, manifest_sha256)` of the files in `model/`. If any file in `model/` changes later, stored consent is automatically revoked and must be re-confirmed.
+
+## 5. Check Results, Reports & Caveats
+
+Every completed run writes a self-contained audit bundle inside `runs/<run_id>/`:
+
+| File | Purpose |
+|---|---|
+| `results_summary.xlsx` | Formatted multi-sheet Excel workbook (`Overview & Checks`, `Macro Baseline`, `Scenario Comparison`, `Sector Output (xp)`, `Caveats & Provenance`). Falls back to `results_summary_csv/` if `openpyxl` is unavailable. |
+| `summary.html` | Standalone, offline-safe HTML executive summary with status badge and caveats box. |
+| `summary.md` | One-page Markdown summary suitable for briefs or version control. |
+| `verification.json` | Machine-readable automated checks (`year_solves`, `none_vs_baseline`, `numtest_homogeneity`, optional `reference_comparison`). |
+| `provenance.json` | Complete reproducibility record: OpenGAMS version, Python/OS/IPOPT details, pinned commit, manifest SHA-256, input file hashes, and per-solve metrics. |
+
+### Always Read "Results Not to Use / Caveats"
+
+Inspect the **Do Not Use / Caveats** section at the top of `summary.html` / `summary.md` and in `results_summary.xlsx` before citing model outputs:
+- **Infeasible auxiliary sub-models** (such as `m_ghgInv` emissions inventories when a dataset lacks complete inventory mappings) are allowed to finish without aborting the core CGE run, and are explicitly flagged **DO NOT USE** so affected sub-model outputs are never cited by mistake.
+- **High-sensitivity SAM sectors** (when `--sam-sensitivity` is enabled) highlight activities whose baseline output shifts noticeably across near-optimal SAM balances—an informational data-flatness finding, not a solver bug.
+
+## 6. Bring Your Own Country SAM (`sam-template`, `sam-check`, `--sam`)
+
+Generate a starter Excel workbook with the required sheets (`Metadata`, `Accounts`, `SAM`):
+
+```bash
+opengams manage sam-template ./inputs/my_country_sam.xlsx \
+  --country NEW \
+  --sectors agr,ind,srv
+```
+
+Edit the workbook in Excel, then validate row/column balances, missing/duplicate accounts, non-numeric entries, and unexpected negative values:
+
+```bash
+opengams manage sam-check ./inputs/my_country_sam.xlsx --balance-tol 1e-4
+```
+
+Once validation passes, pass the workbook directly to `run`:
+
+```bash
+opengams manage run ./my-manage-project \
+  --country NEW \
+  --sam ./inputs/my_country_sam.xlsx \
+  --trust-model
+```
+
+## 7. Use the Local Runner Web UI (`ui`)
+
+Prefer a browser workflow without editing CLI commands? Launch the dedicated loopback-only MANAGE UI:
+
+```bash
+opengams manage ui ./my-manage-project --port 8766
+```
+
+Use `--no-open` if you want to open `http://127.0.0.1:8766` manually. The UI binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`), enforces explicit pinned-hash consent via a confirmation modal, validates uploaded `.xlsx` SAMs, streams live step/year progress, displays check badges and caveats, and lets you download `results_summary.xlsx` and `summary.html` from any run.
