@@ -96,6 +96,8 @@ Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
 | `check <file>` | Parse and instantiate without solving | `--allow-exec`, `--gams-arg name=value` |
 | `export <file>` | Export to CPLEX LP, MPS, or OGDX JSON | `--format {lp,mps,json}`, `-o/--output <path>`, `--solver <name>`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
 | `solvers` | List built-in and detected external solvers | `--json` |
+| `doctor` | Check environment readiness, IPOPT/Excel, and run smoke solves | `--manage`, `--dir <path>`, `--no-smoke`, `--json` |
+| `manage {setup,run,sam-template,sam-check,ui}` | Turnkey MANAGE-WB project workflow, checks/reports, custom SAM tools, and safe local runner UI (see [MANAGE_GUIDE.md](MANAGE_GUIDE.md)) | `--country`, `--to`, `--scenarios`, `--sam`, `--resume`, `--trust-model`, `--sam-sensitivity`, `--json` |
 | `library {list,show,run} [name]` | Browse or run built-in examples | `--solver <name>` (for `run`) |
 | `studio` | Launch the local Web IDE & MIRO runner | `--host`, `--port`, `--no-open`, `--allow-remote`, `--allowed-host` |
 

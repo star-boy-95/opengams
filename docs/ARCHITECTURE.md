@@ -36,7 +36,8 @@ opengams/
 ├── __main__.py          # Module entrypoint for python3 -m opengams
 ├── _version.py          # Single source of truth for __version__ ("0.4.0")
 ├── api.py               # OpenGAMSPy: Container, Set, Parameter, Variable, Equation, Model, Sum
-├── cli.py               # CLI entrypoint (run, check, export, solvers, library, studio)
+├── cli.py               # CLI entrypoint (run, check, export, solvers, doctor, manage, library, studio)
+├── doctor.py            # Environment readiness diagnostics & zero-mutation preflight_check()
 ├── errors.py            # OpenGAMSError hierarchy
 ├── ir.py                # OptimizationProblem, SolveResult, status enums, validation & checks
 ├── lang/
@@ -66,7 +67,8 @@ opengams/
 │   ├── minlp.py         # Branch-and-Bound MINLP/MIQCP with relaxation proofs
 │   ├── mcp.py           # Pure-Python semismooth Newton solver (MCP, CNS)
 │   ├── nlsystem.py      # Compiled sparse Jacobian & Lagrangian Hessian tape (numpy)
-│   ├── ipopt.py         # Optional cyipopt adapter (NLP, QCP, DNLP, RMINLP, RMIQCP, MCP, CNS)
+│   ├── _ipopt_capi.py   # Pure-Python ctypes IpStdCInterface loader (bundled/system libipopt)
+│   ├── ipopt.py         # Optional IPOPT adapter (ctypes C-API + cyipopt fallback)
 │   ├── scip.py          # Optional PySCIPOpt adapter (LP, MIP, QCP, NLP, MIQCP, MINLP)
 │   ├── clarabel.py      # Optional Clarabel conic adapter (LP, RMIP, convex QCP + exact dual gate)
 │   ├── bonmin.py        # Optional Bonmin executable adapter (.nl / .sol)
@@ -83,6 +85,7 @@ opengams/
 │   ├── connect.py       # GAMS Connect YAML subset & Excel/GAMS agents
 │   ├── etl.py           # GAMS Connect CSV, GDX, RawExcel & transform agents
 │   └── transfer.py      # gams.transfer subset for embedded Python
+├── manage/              # Turnkey MANAGE-WB runner (setup, xml_settings, runner, trust, provenance, checks, reports, custom_sam, web UI)
 ├── reporting/
 │   └── listing.py       # Authentic GAMS-style .lst listing & JSON serializer
 ├── studio/
