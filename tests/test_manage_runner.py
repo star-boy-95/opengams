@@ -510,6 +510,18 @@ class TestPreflightAndSafety(unittest.TestCase):
                     trust_model=True,
                     skip_preflight=True,
                 )
+        bad_sam = self.root / "bad$sam;name.xlsx"
+        bad_sam.write_text("dummy", encoding="utf-8")
+        with self.assertRaises(RunnerError):
+            run_project(
+                self.proj,
+                country="SYN",
+                to_year=2017,
+                scenarios=("none",),
+                sam_path=bad_sam,
+                trust_model=True,
+                skip_preflight=True,
+            )
         self.assertFalse((self.proj / "runs").exists())
 
 
@@ -793,6 +805,13 @@ class TestProvenance(unittest.TestCase):
         self.assertIn("project.json", inputs)
         sam_entries = [v for v in inputs.values() if v["sha256"] == expected_sam_hash]
         self.assertEqual(len(sam_entries), 1)
+
+        # Verify fromGuiToRun.gms received workspace-relative POSIX path (no absolute/backslash path)
+        gui_text = (res.run_dir / "workspace" / "fromGuiToRun.gms").read_text(encoding="utf-8")
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.csv", gui_text)
+        scen_gui = (res.run_dir / "workspace_scenarios" / "none" / "fromGuiToRun.gms").read_text(encoding="utf-8")
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.csv", scen_gui)
+        self.assertTrue((res.run_dir / "workspace_scenarios" / "none" / "inputs" / "custom_syn_sam.csv").is_file())
 
         # Resolved settings
         self.assertEqual(prov["settings"]["country"], "SYN")

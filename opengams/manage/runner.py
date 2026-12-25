@@ -77,11 +77,11 @@ _SINGLE_THREAD_ENV_VARS: tuple[str, ...] = (
     "NUMEXPR_NUM_THREADS",
     "BLIS_NUM_THREADS",
 )
-_OPENMP_LIBS: tuple[str, ...] = ("libgomp.so.1", "libomp.so", "libiomp5.so", "libomp.dylib")
+_OPENMP_LIBS: tuple[str, ...] = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
 _OPENBLAS_LIBS: tuple[str, ...] = ("libopenblas.so.0", "libopenblas.so", "libopenblas.dylib")
 _IGNORED_WORKSPACE_PATTERNS = (".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
-_FORBIDDEN_GAMS_CHARS = frozenset("\r\n\"';$%`\x00")
+_FORBIDDEN_GAMS_CHARS = frozenset("\r\n\"';$%`\\\x00")
 
 
 class RunnerError(OpenGAMSError):
@@ -1192,7 +1192,13 @@ def run_sam_sensitivity(
 
     sens_root = rdir / "sensitivity"
     sens_root.mkdir(parents=True, exist_ok=True)
-    sam_file_arg = str(Path(sam_path).resolve()) if sam_path else None
+    sam_file_arg: Optional[str] = None
+    if sam_path is not None:
+        spath_check = Path(sam_path).resolve()
+        if not spath_check.is_file():
+            raise RunnerError(f"Custom SAM file not found: {sam_path}")
+        safe_sam_name = _validate_safe_identifier(spath_check.name, "SAM filename")
+        sam_file_arg = f"inputs/{safe_sam_name}"
 
     pert_records: list[dict[str, Any]] = []
     worst_per_sector: dict[str, tuple[float, Optional[str], float, float, int]] = {}
@@ -1554,10 +1560,12 @@ def run_project(
     safe_scenarios = tuple(_validate_safe_identifier(s, "scenario") for s in scenarios)
 
     resolved_sam: Optional[Path] = None
+    safe_sam_filename: Optional[str] = None
     if sam_path is not None:
         resolved_sam = Path(sam_path).resolve()
         if not resolved_sam.is_file():
             raise RunnerError(f"Custom SAM file not found: {sam_path}")
+        safe_sam_filename = _validate_safe_identifier(resolved_sam.name, "SAM filename")
 
     resolved_ref: Optional[Path] = None
     if reference_dir is not None:
@@ -1638,16 +1646,16 @@ def run_project(
 
     # Snapshot custom SAM into immutable run inputs/ and stage into workspace
     staged_sam_name: Optional[str] = None
-    if resolved_sam is not None:
+    if resolved_sam is not None and safe_sam_filename is not None:
         run_inputs_dir = run_dir / "inputs"
         run_inputs_dir.mkdir(parents=True, exist_ok=True)
-        snap_sam = run_inputs_dir / resolved_sam.name
+        snap_sam = run_inputs_dir / safe_sam_filename
         if not snap_sam.exists():
             shutil.copy2(resolved_sam, snap_sam)
         ws_inputs = workspace_dir / "inputs"
         ws_inputs.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(snap_sam, ws_inputs / snap_sam.name)
-        staged_sam_name = str((ws_inputs / snap_sam.name).resolve())
+        shutil.copy2(snap_sam, ws_inputs / safe_sam_filename)
+        staged_sam_name = f"inputs/{safe_sam_filename}"
 
     # Collect SHA-256 of every input file (including --sam and reference files)
     extra_input_files: list[Path] = []
