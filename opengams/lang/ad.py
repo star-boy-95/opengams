@@ -381,8 +381,8 @@ def smooth_unary_deriv1(name: str, x: float, s: float) -> float:
 
 
 def _binomial_eval(n: float, k: float) -> float:
-    if not (n > -1.0 and -1.0 < k < n + 1.0):
-        raise EvaluationError(f"Domain error in binomial({n}, {k}): needs n > -1 and -1 < k < n + 1")
+    if not (math.isfinite(n) and math.isfinite(k) and n > -1.0 and -1.0 < k < n + 1.0):
+        raise EvaluationError(f"Domain error in binomial({n}, {k}): needs finite n > -1 and -1 < k < n + 1")
     if n == math.floor(n) and k == math.floor(k) and n <= 1000.0:
         return float(math.comb(int(n), int(k)))
     try:
@@ -487,6 +487,8 @@ class NLUnaryOp(NLNode):
                 raise EvaluationError(f"Domain error in entropy({v}): argument must be >= 0")
             return -v * math.log(v) if v else 0.0
         if op == "gamma":
+            if not math.isfinite(v):
+                raise EvaluationError(f"Non-finite argument in gamma({v})")
             if v <= 0.0 and v == math.floor(v):
                 raise EvaluationError(f"Domain error in gamma({v}): pole at non-positive integer")
             try:

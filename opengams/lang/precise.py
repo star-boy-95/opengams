@@ -29,6 +29,8 @@ from opengams.lang.ad import (
     NLUnaryOp,
     NLVar,
     digamma,
+    smooth_min,
+    smooth_unary_value,
 )
 
 Interval = tuple[float, float]
@@ -382,8 +384,23 @@ class _Rules:
                 keys[id(node)] = names.setdefault(name, ("", len(names)))
                 if not any(child.factors for child in children):
                     exact = self.constant(node, {id(c): p.exact for c, p in zip(nodes, children)}, {})
-                    value = node.value if isinstance(node, (NLConst, NLFunction)) else node._forward(
-                        [], {id(c): p.value for c, p in zip(nodes, children)})
+                    if isinstance(node, NLConst):
+                        value = node.value
+                    elif isinstance(node, NLFunction):
+                        if op in SMOOTH_UNARY_FUNCS:
+                            s = children[1].value if len(children) > 1 else SMOOTH_UNARY_DEFAULTS[op]
+                            value = smooth_unary_value(op, children[0].value, s)
+                            if not math.isfinite(value):
+                                raise _Undecided(f"non-finite {op}")
+                        elif op in SMOOTH_MIN_FUNCS:
+                            mu = children[2].value if len(children) > 2 else 0.0
+                            value = smooth_min(op, children[0].value, children[1].value, mu)[0]
+                            if not math.isfinite(value):
+                                raise _Undecided(f"non-finite {op}")
+                        else:
+                            value = node.value
+                    else:
+                        value = node._forward([], {id(c): p.value for c, p in zip(nodes, children)})
                     part = _Part(value, exact)
                 elif op in ("+", "-"):
                     if op == "-" or len(children) == 1:  # also a copy, as a sum may grow its first operand in place

@@ -16,7 +16,7 @@ from pathlib import Path
 
 from opengams.errors import EvaluationError, OpenGAMSError, SolverError
 from opengams.gdx.model import is_na
-from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, VariableIR
+from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, VariableIR, misjudged_rows
 from opengams.lang.ad import (
     NLBinOp,
     NLConst,
@@ -384,6 +384,26 @@ class DerivativeVerificationTests(BaseCase):
                 with self.assertRaises(EvaluationError):
                     bad_node.eval_and_grad(pt)
 
+        # Direct _forward with non-finite inputs raises EvaluationError (never OverflowError)
+        g_node = NLUnaryOp("gamma", NLVar(0))
+        b_node = NLBinOp("binomial", NLVar(0), NLVar(1))
+        for bad_v in (math.inf, -math.inf, math.nan):
+            with self.subTest(op="gamma_nonfinite", v=bad_v):
+                with self.assertRaises(EvaluationError):
+                    g_node._forward([], {id(g_node.arg): bad_v})
+        for n_v, k_v in (
+            (math.inf, 1.0),
+            (-math.inf, 1.0),
+            (5.0, math.inf),
+            (5.0, -math.inf),
+            (math.inf, math.inf),
+            (math.nan, 1.0),
+            (5.0, math.nan),
+        ):
+            with self.subTest(op="binomial_nonfinite", n=n_v, k=k_v):
+                with self.assertRaises(EvaluationError):
+                    b_node._forward([], {id(b_node.left): n_v, id(b_node.right): k_v})
+
         if HAS_NUMPY:
             from opengams.solvers.nlsystem import CompiledNLSystem
 
@@ -708,6 +728,98 @@ class IntervalSoundnessTests(BaseCase):
                     ctx = self.run_source(source, solver)
                     status = ctx.solves[-1].result.model_status
                     self.assertNotIn(status, GOOD, f"False OPTIMAL on cancelled equation: {ctx.solves[-1].result.message}")
+
+    def test_cancelled_smooth_constant_zero_exact_soundness(self):
+        # Failure Mode A (Soundness): exact value of sllog10/sqlog10(0.5 + ((1e16 + 0.5) - 1e16), 0.5) is 0.0,
+        # while float evaluates sllog10(0.5, 0.5) = log10(0.5) != 0. Must return INTERMEDIATE_NONOPTIMAL,
+        # never LOCALLY_OPTIMAL (both NLP and QCP).
+        lost_half = "((1e16 + 0.5) - 1e16)"
+        for fn in ("sllog10", "sqlog10"):
+            for mtype in ("nlp", "qcp"):
+                source = f"""
+                    Variable x, z; x.lo = 1; x.up = 2; x.l = 1;
+                    Equation obj;
+                    obj.. z =e= -0.1 * (x - 1) - (x - 1) * {fn}(0.5 + {lost_half}, 0.5) + sqr(x - 1);
+                    Model m /all/; Solve m using {mtype} minimizing z;
+                """
+                solvers = NLP_SOLVERS if mtype == "nlp" else (None,)
+                for solver in solvers:
+                    with self.subTest(fn=fn, mtype=mtype, solver=solver):
+                        ctx = self.run_source(source, solver)
+                        status = ctx.solves[-1].result.model_status
+                        self.assertEqual(
+                            status,
+                            ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                            f"Expected INTERMEDIATE_NONOPTIMAL, got {status}: {ctx.solves[-1].result.message}",
+                        )
+
+            # Symmetric false-infeasible case: exact e2 is 0 >= 0 (feasible), float e2 is negative (infeasible).
+            infeas_src = f"""
+                Variable x, z; x.lo = 0; x.up = 5; x.l = 2;
+                Equations obj, e1, e2;
+                obj.. z =e= x;
+                e1..  x =g= 1.5;
+                e2..  sqr(x - 1) * {fn}(0.5 + {lost_half}, 0.5) =g= 0;
+                Model m /all/; Solve m using nlp minimizing z;
+            """
+            with self.subTest(fn=fn, case="false_infeasible_misjudged"):
+                check_ctx = GAMSRuntime(check_only=True).run_source(infeas_src)
+                prob = check_ctx.solves[0].problem
+                e2 = next(eq for eq in prob.equations if eq.full_name == "e2")
+                self.assertIsNotNone(e2.exact)
+                self.assertTrue(
+                    loses_constants(
+                        e2.exact(),
+                        lambda col: (prob.variables[col].lower, prob.variables[col].upper),
+                        1e-9,
+                        1e-6,
+                    )
+                )
+                self.assertIn("e2", misjudged_rows(prob, []))
+            for solver in NLP_SOLVERS:
+                with self.subTest(fn=fn, case="false_infeasible_solve", solver=solver):
+                    ctx = self.run_source(infeas_src, solver)
+                    self.assertEqual(ctx.solves[-1].result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+
+        # Smoothing parameter cancelling to 0.0 in floats must also be flagged as losing constants
+        zero_s = NLFunction(
+            "slrec",
+            (NLConst(2.0), NLBinOp("-", NLBinOp("+", NLConst(1e16), NLConst(0.5)), NLConst(1e16))),
+            0.0,
+        )
+        self.assertTrue(loses_constants(zero_s, lambda _: (-10.0, 10.0), 1e-9, 1e-6))
+
+    def test_clean_constant_smooth_calls_certify_optimal(self):
+        # Failure Mode B: clean constant smooth calls must not trigger spurious INTERMEDIATE_NONOPTIMAL
+        eq_cases = [
+            ("sllog10_2arg", "z =e= x", "sllog10(x, 0.5) =e= sllog10(2, 0.5)", 2.0),
+            ("slrec_2arg", "z =e= x", "slrec(x, 0.5) =e= slrec(2, 0.5)", 2.0),
+            ("sllog10_1arg", "z =e= x", "sllog10(x) =e= sllog10(10)", 10.0),
+            ("sqlog10_1arg", "z =e= x", "sqlog10(x) =e= sqlog10(10)", 10.0),
+            ("slrec_1arg", "z =e= x", "slrec(x) =e= slrec(2)", 2.0),
+            ("sqrec_1arg", "z =e= x", "sqrec(x) =e= sqrec(2)", 2.0),
+            ("slrec_var_cancelled", "z =e= x", "slrec(x, 0.5) =e= slrec(x - x + 2, 0.5)", 2.0),
+            ("ncpvupow_const", "z =e= sqr(x - ncpvupow(2, 3, 0.1))", "x =g= 0.5", 2.0),
+            ("ncpvusin_const", "z =e= sqr(x - ncpvusin(2, 3, 0.1))", "x =g= 0.5", 2.0),
+        ]
+        for label, obj_body, eq_body, expected_x in eq_cases:
+            source = f"""
+                Variable x, z; x.lo = 0.5; x.up = 15; x.l = 1.5;
+                Equations obj, e;
+                obj.. {obj_body};
+                e..   {eq_body};
+                Model m /all/; Solve m using nlp minimizing z;
+            """
+            with self.subTest(case=label, check="misjudged_rows"):
+                check_ctx = GAMSRuntime(check_only=True).run_source(source)
+                prob = check_ctx.solves[0].problem
+                self.assertEqual(misjudged_rows(prob, []), [])
+            for solver in NLP_SOLVERS:
+                with self.subTest(case=label, solver=solver):
+                    ctx = self.run_source(source, solver)
+                    res = ctx.solves[-1].result
+                    self.assertEqual(res.model_status, ModelStatus.LOCALLY_OPTIMAL, f"{solver}: {res.message}")
+                    self.assertAlmostEqual(ctx.vars["x"].level[()], expected_x, places=4)
 
 
 if __name__ == "__main__":
