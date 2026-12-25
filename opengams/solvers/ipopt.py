@@ -1,13 +1,14 @@
-"""Optional IPOPT adapter (via cyipopt) for NLP, QCP, DNLP, MCP and CNS models."""
+"""Optional IPOPT adapter (ctypes C-API with cyipopt fallback) for NLP, QCP, DNLP, MCP and CNS models."""
 
 from __future__ import annotations
 
 import ctypes
-import importlib.util
 import math
 import os
+import sys
 import threading
 import time
+from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Optional
@@ -32,9 +33,17 @@ from opengams.ir import (
     zero_tolerance,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
+from opengams.solvers._ipopt_capi import (
+    IpoptCProblem,
+    IpoptLibraryError,
+    ipopt_backend_info,
+    load_ipopt_library,
+)
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.mcp import mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
+
+__all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
 # Ipopt ApplicationReturnStatus values
 _SOLVED = 0
@@ -49,6 +58,8 @@ _FAILURES = {
     _DIVERGING: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),  # proves nothing by itself
     5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # stopped by our reslim check
     -1: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+    -4: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max CPU time exceeded
+    -5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max wallclock time exceeded
     -10: (SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),  # more equality rows than free variables
     -13: (SolveStatus.EVALUATION_ERROR, ModelStatus.ERROR_UNKNOWN),
 }
@@ -58,31 +69,85 @@ _SMALL = 500
 
 
 _OPENMP = ("libgomp.so.1", "libomp.so", "libiomp5.so", "libomp.dylib")
+_OPENMP_WIN = ("libgomp-1.dll", "libomp.dll", "libiomp5md.dll")
+_OPENBLAS = ("libopenblas.so.0", "libopenblas.so", "libopenblas.0.dylib", "libopenblas.dylib")
+_OPENBLAS_WIN = ("libopenblas.dll", "openblas.dll")
+_BLAS_THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 
 
-# MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: cyipopt keeps Python's own lock.
+# MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: callbacks hold Python's lock.
 _LOCK = threading.RLock()
+
+
+def _loaded_dll_handles(posix_names: tuple[str, ...], win_names: tuple[str, ...]) -> list[Any]:
+    """Return ctypes handles for already-loaded runtime libraries without loading new ones."""
+    loaded: list[Any] = []
+    if hasattr(os, "RTLD_NOLOAD"):
+        for name in posix_names:
+            with suppress(OSError, AttributeError, TypeError):
+                loaded.append(ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY))
+    elif sys.platform == "win32" and hasattr(ctypes, "windll"):
+        with suppress(OSError, AttributeError, TypeError):
+            get_mod = ctypes.windll.kernel32.GetModuleHandleW
+            get_mod.argtypes = [ctypes.c_wchar_p]
+            get_mod.restype = ctypes.c_void_p
+            for name in win_names:
+                handle = get_mod(name)
+                if handle:
+                    with suppress(OSError, AttributeError, TypeError):
+                        loaded.append(ctypes.CDLL(name, handle=handle))
+    return loaded
 
 
 @contextmanager
 def _one_thread() -> Iterator[None]:
-    """Run the sparse linear algebra on one OpenMP thread, unless OMP_NUM_THREADS says otherwise.
+    """Run sparse linear algebra on one OpenMP and BLAS thread unless configured otherwise.
 
     The fronts of these sparse systems are too small for threads: they slow IPOPT down several times,
     and change its iterates from run to run.
     """
-    restore = []
-    if "OMP_NUM_THREADS" not in os.environ and hasattr(os, "RTLD_NOLOAD"):
-        for name in _OPENMP:
-            with suppress(OSError, AttributeError):  # not loaded in this process
-                library = ctypes.CDLL(name, mode=os.RTLD_NOLOAD | os.RTLD_LAZY)
-                restore.append((library, library.omp_get_max_threads()))
-                library.omp_set_num_threads(1)
+    restore_omp: list[tuple[Any, int]] = []
+    restore_blas: list[tuple[Any, int]] = []
+    unset_blas_vars = [var for var in _BLAS_THREAD_ENV_VARS if var not in os.environ]
+    openblas_unset = "OPENBLAS_NUM_THREADS" in unset_blas_vars
+
+    for var in unset_blas_vars:
+        os.environ[var] = "1"
+
+    if "OMP_NUM_THREADS" not in os.environ:
+        for library in _loaded_dll_handles(_OPENMP, _OPENMP_WIN):
+            with suppress(OSError, AttributeError, TypeError):
+                get_max = library.omp_get_max_threads
+                set_num = library.omp_set_num_threads
+                get_max.restype = ctypes.c_int
+                set_num.argtypes = [ctypes.c_int]
+                prev = int(get_max())
+                if prev > 0:
+                    restore_omp.append((set_num, prev))
+                    set_num(1)
+
+    if openblas_unset:
+        for library in _loaded_dll_handles(_OPENBLAS, _OPENBLAS_WIN):
+            with suppress(OSError, AttributeError, TypeError):
+                get_num = library.openblas_get_num_threads
+                set_num = library.openblas_set_num_threads
+                get_num.restype = ctypes.c_int
+                set_num.argtypes = [ctypes.c_int]
+                prev = int(get_num())
+                if prev > 0:
+                    restore_blas.append((set_num, prev))
+                    set_num(1)
     try:
         yield
     finally:
-        for library, count in reversed(restore):
-            library.omp_set_num_threads(count)
+        for set_num, count in reversed(restore_blas):
+            with suppress(OSError, AttributeError):
+                set_num(count)
+        for set_num, count in reversed(restore_omp):
+            with suppress(OSError, AttributeError):
+                set_num(count)
+        for var in unset_blas_vars:
+            os.environ.pop(var, None)
 
 
 def _equation_level(eq: EquationIR, x: list[float]) -> float:
@@ -136,8 +201,6 @@ class _Session:
         self.cu = np.array([math.inf if s == EqSense.GE else 0.0 for s in senses])
 
     def _run(self, x0: Any, bound_relax: float, local: bool) -> _Run:
-        import cyipopt
-
         system = self.system
         session = self
         last = _Run(x0, {}, 0, 0.0)
@@ -165,9 +228,30 @@ class _Session:
                 last.regularization = regularization_size
                 return time.perf_counter() < session.deadline
 
-        nlp = cyipopt.Problem(
-            n=system.n, m=system.m, problem_obj=Callbacks(), lb=self.lb, ub=self.ub, cl=self.cl, cu=self.cu
-        )
+        capi_lib = load_ipopt_library(required=False)
+        if capi_lib is not None:
+            nlp: Any = IpoptCProblem(
+                n=system.n,
+                m=system.m,
+                problem_obj=Callbacks(),
+                lb=self.lb,
+                ub=self.ub,
+                cl=self.cl,
+                cu=self.cu,
+                lib=capi_lib,
+            )
+        else:
+            try:
+                import cyipopt
+            except ImportError as exc:
+                raise IpoptLibraryError(
+                    "No IPOPT backend is available. Install opengams-ipopt, set OPENGAMS_IPOPT_LIB, "
+                    "or install cyipopt."
+                ) from exc
+            nlp = cyipopt.Problem(
+                n=system.n, m=system.m, problem_obj=Callbacks(), lb=self.lb, ub=self.ub, cl=self.cl, cu=self.cu
+            )
+
         options: dict[str, Any] = {
             "print_level": 0,
             "sb": "yes",
@@ -185,11 +269,20 @@ class _Session:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
             options["max_iter"] = min(options["max_iter"], 200)
-        for key, val in options.items():
-            nlp.add_option(key, val)
-        with _one_thread():
-            last.x, last.info = nlp.solve(x0)
-        nlp.close()
+        extra_opts = self.problem.options.get("ipopt_options")
+        if isinstance(extra_opts, Mapping):
+            for key, val in extra_opts.items():
+                if bound_relax == 0.0 and key == "bound_relax_factor":
+                    continue  # never defeat strict bound-relaxation leak retry
+                options[str(key)] = val
+
+        try:
+            for key, val in options.items():
+                nlp.add_option(key, val)
+            with _one_thread():
+                last.x, last.info = nlp.solve(x0)
+        finally:
+            nlp.close()
         self.iterations += last.iterations
         return last
 
@@ -383,7 +476,7 @@ class IPOPTSolver(SolverBackend):
     is_builtin = False
 
     def is_available(self) -> bool:
-        return all(importlib.util.find_spec(mod) is not None for mod in ("cyipopt", "numpy"))
+        return bool(ipopt_backend_info()["available"])
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
         with _LOCK:
