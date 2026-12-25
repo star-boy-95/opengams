@@ -124,6 +124,23 @@ class LinearCase:
                 result = run_gams(text, solver=(self.lp if kind == "LP" else self.mip) or None).solves[-1].result
                 self.assertNotEqual(result.model_status, UNBOUNDED, result.message)
 
+    def test_zero_gap_needs_an_exact_point(self):
+        """y <= 0 and y >= 1e-9 hold within tolerances only, so without any tolerance for the gap nothing is optimal."""
+        for kind in ("LP", "MIP"):
+            text = source(kind, POSITIVE, "obj.. z =e= x; e.. y =l= 0; f.. y =g= 1e-9;").replace("Solve", "m.optCa = 0; m.optCr = 0; Solve")
+            result = run_gams(text, solver=(self.lp if kind == "LP" else self.mip) or None).solves[-1].result
+            self.assertNotIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+
+    def test_zero_gap_does_not_round_integers(self):
+        """Only b = 1 is feasible, and in the second model only b = 0."""
+        for objective, row, expected in (("b", "b =g= 1e-13", 1.0), ("-b", "b =l= 0.9999999999999", 0.0)):
+            text = (f"Binary Variable b; Variable z; Equations o, e; o.. z =e= {objective}; e.. {row}; Model m /all/;"
+                    "m.optCa = 0; m.optCr = 0; Solve m using MIP minimizing z;")
+            result = run_gams(text, solver=self.mip or None).solves[-1].result
+            if result.model_status in (OPTIMAL, ModelStatus.INTEGER_SOLUTION):
+                self.assertEqual(result.objective_value, expected, result.message)
+            self.assertFalse(self.settles and result.model_status not in (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+
     def test_far_from_zero_a_gap_is_no_rounding(self):
         """1000 more is not much for 1e14, but improves the objective by 1e-7."""
         for gap in ("0", "1e-9"):
@@ -391,6 +408,24 @@ class ProofTests(unittest.TestCase):
                 result = run_gams(text).solves[-1].result
                 self.assertEqual(result.model_status, OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, -1e-10 * (low + 1000), delta=1e-12)
+
+    def test_mip_objective_that_no_exact_point_has(self):
+        """With x = 1, z = 1e-8*x is not 0, whatever the solver reports. In the second model x = 1 has no exact point at all."""
+        def answer(self, problem):
+            if problem.problem_type != ProblemType.MIP:
+                return SimplexLPSolver(prove=False).solve(problem)
+            point = [0.0 if v.symbol == "z" else 1.0 for v in problem.variables]
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0, point)
+
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+        for bound in ("z.lo = 0;", "z.fx = 0;"):
+            text = (f"Binary Variable x; Variable z; {bound} Equation o; o.. z =e= 1e-8*x; Model m /all/; m.optCa = 0; m.optCr = 0;"
+                    "Solve m using MIP minimizing z;")
+            with self.subTest(bound=bound), mock.patch.object(highs, "_solve", answer), \
+                    mock.patch.object(highs, "is_available", lambda self: True):
+                self.assertTrue(is_unproven(run_gams(text, solver="highs").solves[-1].result))
+                result = run_gams(text).solves[-1].result
+                self.assertEqual((result.model_status, result.primal), (OPTIMAL, [0.0, 0.0]), result.message)
 
     def test_solver_errors(self):
         """HiGHS may give up with an error, which says nothing about the model."""

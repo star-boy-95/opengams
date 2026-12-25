@@ -207,8 +207,9 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 fixed_bounds[c] = (rv, rv)
                 snapped[c] = rv
 
-            # If already exact integer within STRICT_INT_TOL, check feasibility directly first
-            if max_frac <= STRICT_INT_TOL:
+            # If already exact integer within STRICT_INT_TOL, check feasibility directly first. For a gap below the
+            # defaults rounding is no option: x >= 1e-13 leaves only 1 of a binary x
+            if max_frac <= (0.0 if optca < 1e-9 or optcr < 1e-6 else STRICT_INT_TOL):
                 ok, _, _ = verify_primal_feasibility(
                     problem, snapped, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
                 )

@@ -161,15 +161,16 @@ def slopes_of(cuts: Sequence[Cut], weights: Mapping[int, Fraction], goal: int, s
 
 def corrected(
     cuts: Sequence[Cut], weights: Mapping[int, Fraction], low: Sequence[float], high: Sequence[float], goal: int, sign: float,
-    deadline: float = INF, level: Iterable[int] = (), usable: Optional[Iterable[int]] = None,
+    deadline: float = INF, level: Iterable[int] = (), usable: Optional[Iterable[int]] = None, first: bool = True,
 ) -> Optional[tuple[dict[int, Fraction], dict[int, Fraction]]]:
     """Multipliers next to the given ones without a slope towards an infinite bound, and their slopes; None if none are found.
 
     ``level`` are columns whose slope has to be 0 anyway, and ``usable`` the only cuts whose multipliers may change.
+    ``first`` prefers equations and large multipliers, else those are used that keep the elimination sparse.
     """
     weights = dict(weights)
     level = set(level)
-    first, usable = usable is None, set(range(len(cuts)) if usable is None else usable)
+    usable = set(range(len(cuts)) if usable is None else usable)
     users: dict[int, list[int]] = {}
     for _ in range(CORRECTIONS):
         slopes = slopes_of(cuts, weights, goal, sign)
@@ -200,11 +201,12 @@ def corrected(
 
 def candidates(
     cuts: Sequence[Cut], weights: Mapping[int, Fraction], low: Sequence[float], high: Sequence[float], goal: int, sign: float, deadline: float,
-    loose: Container[int] = (),
+    loose: Container[int] = (), fixed: Container[int] = (),
 ) -> Iterator[tuple[dict[int, Fraction], dict[int, Fraction]]]:
     """Results of ``corrected`` for the multipliers that a solver found at a vertex, the most likely one first.
 
-    ``loose`` are columns whose slope need not be 0, although it is but for rounding.
+    ``loose`` are columns whose slope need not be 0, although it is but for rounding. The multipliers of the ``fixed``
+    cuts do not change.
     """
     size = {col: 0.0 for _, (_, line) in cuts for col in line}  # the largest term in the slope of each column
     size[goal] = 1.0
@@ -218,11 +220,12 @@ def candidates(
         kept = {n: weight for n, weight in weights.items() if n not in zero}
         slopes = slopes_of(cuts, kept, goal, sign)
         level = [col for col, largest in size.items() if col not in loose and abs(slopes.get(col, 0)) <= rounding * largest]
-        usable = [n for n, (sense, _) in enumerate(cuts) if n in kept or sense == EqSense.EQ]
-        if (found := corrected(cuts, kept, low, high, goal, sign, deadline, level, usable)) is not None:
+        usable = [n for n, (sense, _) in enumerate(cuts) if n not in fixed and (n in kept or sense == EqSense.EQ)]
+        if (found := corrected(cuts, kept, low, high, goal, sign, deadline, level, usable, first=False)) is not None:
             yield found
     # Any cut may have to help
-    if (found := corrected(cuts, weights, low, high, goal, sign, deadline)) is not None:
+    usable = [n for n in range(len(cuts)) if n not in fixed]
+    if (found := corrected(cuts, weights, low, high, goal, sign, deadline, usable=usable)) is not None:
         yield found
 
 
@@ -345,7 +348,7 @@ class _Claim:
         low = [0.0 if sense == EqSense.GE else -INF for sense in senses] + [0.0]
         high = [0.0 if sense == EqSense.LE else INF for sense in senses] + [0.0]
         steps = {col: step for col, step in steps.items() if step and columns[col][1][1] and _has_valid_sign(columns[col][0], step)}
-        return (found for found, _ in candidates(columns, steps, low, high, len(senses), 1.0, self.deadline, loose))
+        return (found for found, _ in candidates(columns, steps, low, high, len(senses), 1.0, self.deadline, loose, {len(self.low)}))
 
     def snapped(self, point: Sequence[float], duals: Sequence[float] = ()) -> Optional[list[Fraction]]:
         """The exact point next to that of a solver, or None if none is found. Integers are only rounded.
@@ -365,8 +368,8 @@ class _Claim:
         loose = {n for n, eq in enumerate(self.used) if eq.sense != EqSense.EQ and duals and not duals[eq.row]}
         steps = {one: Fraction(1), **{col: Fraction(value) - ends[col] for col, value in enumerate(point)}}
         for found in self.multipliers(columns, senses, steps, loose):
-            if scale := found.get(one):
-                return [end + found.get(col, 0) / scale for col, end in enumerate(ends)]
+            if found.get(one) == 1:  # else it was taken for 0 beside huge numbers
+                return [end + found.get(col, 0) for col, end in enumerate(ends)]
         return None
 
     def gaps(self, weights: Mapping[int, Fraction], slopes: Mapping[int, Fraction], box: Box) -> dict[int, Union[float, Fraction]]:
@@ -386,7 +389,8 @@ class _Claim:
         primal, duals = self.result.primal, self.result.duals
         if len(primal) != len(self.low) or len(duals) != self.problem.num_eqs or not all(map(math.isfinite, primal)):
             return False
-        for self.is_snapped in (True, False) if self.is_strict else (False, True):
+        # For a small gap only an exact point counts: one that is feasible within tolerances may seem better than any that is
+        for self.is_snapped in (True,) if self.is_strict else (False, True):
             point = self.snapped(primal, duals) if self.is_snapped else [Fraction(value) for value in primal]
             if point is not None:
                 self.x = point
@@ -473,6 +477,8 @@ class _Claim:
         if self.is_near(box) and not self.is_strict:
             return ModelStatus.OPTIMAL
         value, self.x, self.is_snapped = self.value_at(primal)
+        if self.is_strict and not self.is_snapped:
+            return ModelStatus.INTERMEDIATE_NONOPTIMAL  # its objective is not one that an exact point has
         bound = self.lp_bound({})
         if bound is not None and value - bound <= tolerance:
             return ModelStatus.OPTIMAL
