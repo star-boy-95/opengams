@@ -124,12 +124,22 @@ print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
 print(transport.to_gams())  # Export directly to .gms syntax
 ```
 
-### Web Studio
+### Web Studio & Turnkey MANAGE-WB Runner
 
 ```bash
-# Launch OpenGAMS Studio & MIRO at http://127.0.0.1:8765
+# Check environment readiness (Python, IPOPT, Excel, solvers, smoke tests)
+opengams doctor --manage
+
+# Launch OpenGAMS Studio & MIRO at http://127.0.0.1:8765 (strictly sandboxed)
 opengams studio
+
+# Or set up, run, and inspect a pinned MANAGE-WB project end-to-end
+opengams manage setup ./my-project
+opengams manage run ./my-project --country GHA --to 2050 --scenarios none,numtest
+opengams manage ui ./my-project
 ```
+
+*(OpenGAMS is an independent MIT-licensed project and is not affiliated with or endorsed by GAMS Development Corp. or the World Bank.)*
 
 ## Security & Correctness Guarantees
 
@@ -152,6 +162,7 @@ opengams studio
 ## Documentation
 
 - [Getting Started](docs/GETTING_STARTED.md) — installation modes, CLI flags, Python API, GDX/Excel/Connect, and solver selection
+- [Turnkey MANAGE-WB Guide](docs/MANAGE_GUIDE.md) — one-page guide for `opengams doctor`, `opengams manage {setup,run,sam-template,sam-check,ui}`, automated checks, and custom country SAMs
 - [Worked Tutorials](docs/tutorials/README.md) — zero-dependency end-to-end guides for `.gms` scenarios, `OpenGAMSPy`, binary GDX/OGDX/Connect ETL, and MCP equilibrium models
 - [Architecture](docs/ARCHITECTURE.md) — system pipeline diagram, module layout, verification gates, and security boundaries
 - [Feature Support Matrix](docs/FEATURE_SUPPORT.md) — full directive, statement, function, solver, option, and Connect reference
