@@ -872,26 +872,11 @@ def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-_UNSAFE_GIT_CONFIG_TOKENS = (
-    "fsmonitor",
-    "filter",
-    "textconv",
-    "external",
-    "hookspath",
-    "sshcommand",
-    "credential",
-    "include",
-    "pager",
-    "editor",
-    "difftool",
-    "mergetool",
-    "askpass",
-)
-
-
 def _read_git_head_pure_python(git_dir: Path) -> Optional[str]:
     """Resolve HEAD commit SHA from ``git_dir`` purely in Python without invoking ``git``."""
     head_file = git_dir / "HEAD"
+    if head_file.is_symlink():
+        return None
     try:
         head_text = head_file.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
@@ -904,7 +889,7 @@ def _read_git_head_pure_python(git_dir: Path) -> Optional[str]:
             return None
         ref_file = git_dir / ref_name
         try:
-            if ref_file.is_file():
+            if not ref_file.is_symlink() and ref_file.is_file():
                 sha = ref_file.read_text(encoding="utf-8", errors="replace").strip()
                 if re.fullmatch(r"[0-9a-fA-F]{40,64}", sha):
                     return sha.lower()
@@ -912,7 +897,7 @@ def _read_git_head_pure_python(git_dir: Path) -> Optional[str]:
             pass
         packed = git_dir / "packed-refs"
         try:
-            if packed.is_file():
+            if not packed.is_symlink() and packed.is_file():
                 for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
                     s = line.strip()
                     if not s or s.startswith("#") or s.startswith("^"):
@@ -928,86 +913,24 @@ def _read_git_head_pure_python(git_dir: Path) -> Optional[str]:
     return None
 
 
-def _git_config_has_exec_directives(git_dir: Path) -> bool:
-    """Return True if ``git_dir/config`` contains hooks, fsmonitor, filters, or includes."""
-    cfg_file = git_dir / "config"
-    try:
-        if not cfg_file.is_file():
-            return False
-        text = cfg_file.read_text(encoding="utf-8", errors="replace").lower()
-    except OSError:
-        return True
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith(";"):
-            continue
-        if any(tok in line for tok in _UNSAFE_GIT_CONFIG_TOKENS):
-            return True
-    return False
-
-
 def _detect_source_commit(source_dir: Path) -> tuple[str, str, str]:
     """Return ``(short_commit, full_commit, source_mode)`` for a local ``source_dir`` checkout.
 
-    Only inspects git metadata when ``source_dir/.git`` exists directly (never inherits an
-    enclosing parent git repository). Resolves ``HEAD`` purely in Python and refuses to run
-    ``git status`` if ``.git/config`` contains fsmonitor, filter, hook, or include directives
-    so a hostile ``--source-dir`` can never execute code during setup before consent.
+    Only inspects git metadata when ``source_dir/.git`` is a direct non-symlink directory
+    (never inherits an enclosing parent git repository). Resolves ``HEAD`` purely in Python
+    and NEVER invokes ``git`` on an untrusted ``--source-dir`` (eliminating pre-consent
+    execution via ``core.fsmonitor``, ``worktreeConfig``, ``commondir``, ``partialClone``,
+    filters, or hooks). Because working-tree cleanliness is not checked via ``git``, any
+    local git checkout is conservatively recorded as ``<sha>-dirty`` / ``local-source-dirty``.
     """
-    import subprocess
-
     dot_git = source_dir / ".git"
-    if not dot_git.exists() or dot_git.is_symlink():
+    if not dot_git.exists() or dot_git.is_symlink() or not dot_git.is_dir():
         return "local-source", "local-source", "source_dir"
 
-    git_dir: Optional[Path] = None
-    if dot_git.is_dir():
-        git_dir = dot_git
-    elif dot_git.is_file():
-        # Worktree / submodule pointer file ("gitdir: ...") — do not follow arbitrary paths
-        # outside source_dir via subprocess; treat as local-source safely.
-        return "local-source", "local-source", "source_dir"
-
-    if git_dir is None:
-        return "local-source", "local-source", "source_dir"
-
-    full_sha = _read_git_head_pure_python(git_dir)
+    full_sha = _read_git_head_pure_python(dot_git)
     if not full_sha:
         return "local-source", "local-source", "source_dir"
     short_sha = full_sha[:7]
-
-    # Never invoke git on a repo whose .git/config defines fsmonitor/filter/hooks/include directives.
-    if _git_config_has_exec_directives(git_dir):
-        return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
-
-    try:
-        env = dict(os.environ)
-        env["GIT_CONFIG_NOSYSTEM"] = "1"
-        env["GIT_CONFIG_GLOBAL"] = os.devnull
-        dirty = subprocess.run(
-            [
-                "git",
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                f"core.hooksPath={os.devnull}",
-                "-C",
-                str(source_dir),
-                "status",
-                "--porcelain",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=False,
-            env=env,
-        )
-        if dirty.returncode == 0:
-            if dirty.stdout.strip():
-                return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
-            return short_sha, full_sha, "source_dir"
-    except (OSError, subprocess.SubprocessError):
-        pass
     return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
 
 
