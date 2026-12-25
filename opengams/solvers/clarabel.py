@@ -1537,6 +1537,49 @@ def _check_qcp_recession(
 
     k_vars = len(rec_vars)
     k_rows = len(norm_eqs_exact) + len(norm_les_exact)
+
+    # Reduce objective q_rec modulo exact recession equalities (H_0 d = 0, H_k d = 0, A_eq d = 0)
+    # in exact Fraction arithmetic so huge quadratic linear-shift terms cancel completely before scaling.
+    if norm_eqs_exact and max(k_vars, len(norm_eqs_exact)) <= 200:
+        pivots: list[tuple[int, dict[int, Fraction]]] = []
+        pivot_cols: set[int] = set()
+        for orig_row in norm_eqs_exact:
+            cur = dict(orig_row)
+            for pcol, prow in pivots:
+                factor = cur.pop(pcol, None)
+                if factor:
+                    for c_idx, c_val in prow.items():
+                        if c_idx == pcol:
+                            continue
+                        nv = cur.get(c_idx, _ZERO) - factor * c_val
+                        if nv:
+                            cur[c_idx] = nv
+                        else:
+                            cur.pop(c_idx, None)
+            if not cur:
+                continue
+            pcol = min(cur)
+            pval = cur[pcol]
+            norm_p = {c_idx: c_val / pval for c_idx, c_val in cur.items()}
+            pivots.append((pcol, norm_p))
+            pivot_cols.add(pcol)
+        if pivots:
+            q_reduced = dict(q_rec)
+            for pcol, prow in pivots:
+                factor = q_reduced.pop(pcol, None)
+                if factor:
+                    for c_idx, c_val in prow.items():
+                        if c_idx == pcol:
+                            continue
+                        nv = q_reduced.get(c_idx, _ZERO) - factor * c_val
+                        if nv:
+                            q_reduced[c_idx] = nv
+                        else:
+                            q_reduced.pop(c_idx, None)
+            q_rec = q_reduced
+            if not q_rec:
+                return True, ""
+
     q_scaled_f, q_max = _scale_fraction_row_pow2(q_rec)
     d_bounds: list[tuple[float, float]] = [
         (0.0 if math.isfinite(bounds_v[v_idx][0]) else -1.0, 0.0 if math.isfinite(bounds_v[v_idx][1]) else 1.0)
@@ -1646,8 +1689,8 @@ def _check_qcp_recession(
     if not solved or obj_scaled is None or d_cand is None:
         return False, "Clarabel QCP recession-direction LP check was inconclusive"
 
-    if obj_scaled < -1e-14:
-        # Verify candidate recession direction against exact Fraction recession cone & objective slope
+    if obj_scaled < 0.0:
+        # Verify candidate recession direction against exact Fraction recession cone & reduced objective slope
         d_frac = [as_written(v) for v in d_cand]
         exact_obj = sum((coef * d_frac[k] for k, coef in q_rec.items()), _ZERO)
         max_viol = _ZERO
@@ -1810,7 +1853,7 @@ def _compute_convex_dual_lower_bound(
         return -math.inf, f"negative quadratic completion term ({quad_val:.3e})", g_vec, lam_lo, lam_up, h_rows
     quad_term = max(0.0, quad_val)
 
-    # 4. Exact box lower-bound term over [lo_j, up_j]
+    # 4. Box lower-bound term over [lo_j, up_j] (and conservative 1e9-radius penalty on free-side roundoff)
     box_terms: list[float] = []
     for j in range(m):
         rj = r_rem[j]
@@ -1832,6 +1875,8 @@ def _compute_convex_dual_lower_bound(
                     lam_up,
                     h_rows,
                 )
+            else:
+                box_terms.append(-abs(rj) * 1e9)
         else:
             if math.isfinite(up_j):
                 box_terms.append(rj * (up_j - x_v[j]))
@@ -1844,6 +1889,8 @@ def _compute_convex_dual_lower_bound(
                     lam_up,
                     h_rows,
                 )
+            else:
+                box_terms.append(-abs(rj) * 1e9)
 
     box_term = math.fsum(box_terms)
     lb = l_tilde - quad_term + box_term
@@ -1857,15 +1904,14 @@ def _verify_qcp_kkt(
     result: SolveResult,
     orig_polys: Optional[Mapping[int, QuadPoly]] = None,
 ) -> tuple[bool, str]:
-    """Verify convex QCP optimality via exact LP recession check and exact convex Lagrangian dual lower bound.
+    """Verify convex QCP optimality via an equality-reduced LP recession check and convex Lagrangian dual lower bound.
 
     1. Proves exact PSD convexity of the objective and every quadratic constraint (after substituting fixed vars).
-    2. Check 1 — Exact LP Recession-Direction Check: rejects any improving recession direction in the exact
-       convex QCP recession cone (catching all unbounded QCPs regardless of scaling or linear couplings).
-    3. Check 2 — Exact Convex Lagrangian Dual Lower Bound: verifies dual sign feasibility, refines tiny dual
-       noise on equalities/tight constraints within valid sign bounds, completes the square on ``H_L >= 0``,
-       evaluates exact finite box terms without tolerance skipping, and verifies the resulting valid global
-       dual gap against ``optCa`` / ``optCr``.
+    2. Check 1 — LP Recession-Direction Check: eliminates exact equality rows from the objective in ``Fraction``
+       arithmetic and rejects any improving recession direction in the convex QCP recession cone.
+    3. Check 2 — Convex Lagrangian Dual Lower Bound: verifies dual sign feasibility, refines tiny dual
+       residuals via scaled least squares, completes the square on ``H_L >= 0``, evaluates exact finite box
+       terms, and penalizes tiny free-variable residuals over a ``1e9`` radius before checking the dual gap.
     """
     n = problem.num_vars
     if len(result.primal) != n or not all(math.isfinite(v) for v in result.primal):

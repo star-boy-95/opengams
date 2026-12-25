@@ -1762,6 +1762,8 @@ class TestClarabelLive(unittest.TestCase):
             "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - x - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= 1e3*sqr(y - x - 1) - 5e-8*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= 1e8*sqr(y - x - 1) - 1e-3*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e8*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - x - 1000) - 1e-7*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, w, y, z; Equations o, c; o.. z =e= 1e6*sqr(y - 1) + x - 1.00001*w; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
         ):
@@ -1770,18 +1772,33 @@ class TestClarabelLive(unittest.TestCase):
                 self.assertNotIn(r.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r.message)
                 self.assertIn(r.model_status, (UNBOUNDED, UNDECIDED), r.message)
 
-        # Bounded [-1e9, 1e9] rank-deficient QCP must NEVER falsely certify z ~ 0 as LOCALLY_OPTIMAL
-        bounded_huge_src = (
-            "Variables x, y, z; x.lo = -1e9; x.up = 1e9; y.lo = -1e9; y.up = 1e9; "
-            "Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;"
-        )
-        r_bh = run_gams(bounded_huge_src, solver="clarabel").solves[-1].result
-        self.assertNotEqual(r_bh.model_status, OPTIMAL, r_bh.message)
-        if r_bh.model_status == ModelStatus.LOCALLY_OPTIMAL:
-            self.assertIsNotNone(r_bh.objective_value)
-            self.assertLess(r_bh.objective_value, -999.0, r_bh.message)
-        else:
-            self.assertEqual(r_bh.model_status, UNDECIDED, r_bh.message)
+        # Bounded large-box rank-deficient QCPs (including via linear equality coupling x =e= w)
+        # must NEVER falsely certify z ~ 0 as LOCALLY_OPTIMAL
+        for bounded_src, target_upper in (
+            (
+                "Variables x, y, z; x.lo = -1e9; x.up = 1e9; y.lo = -1e9; y.up = 1e9; "
+                "Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+                -999.0,
+            ),
+            (
+                "Variables x, w, y, z; w.lo = -1e9; w.up = 1e9; "
+                "Equations o, c; o.. z =e= 1e6*sqr(y - x - 1) - 2e-8*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                -19.9,
+            ),
+            (
+                "Variables x, w, y, z; w.lo = -1e5; w.up = 1e5; "
+                "Equations o, c; o.. z =e= 1e8*sqr(y - x - 1) - 1e-6*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                -0.099,
+            ),
+        ):
+            with self.subTest(bounded_src=bounded_src):
+                r_bh = run_gams(bounded_src, solver="clarabel").solves[-1].result
+                self.assertNotEqual(r_bh.model_status, OPTIMAL, r_bh.message)
+                if r_bh.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                    self.assertIsNotNone(r_bh.objective_value)
+                    self.assertLess(r_bh.objective_value, target_upper, r_bh.message)
+                else:
+                    self.assertEqual(r_bh.model_status, UNDECIDED, r_bh.message)
 
         # Fixed variables in quadratic objective & quadratic constraint match auglag reduced costs exactly
         for src, expected_xm in (
