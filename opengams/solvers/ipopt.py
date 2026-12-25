@@ -46,6 +46,7 @@ from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
 # Ipopt ApplicationReturnStatus values
+_MAX_ITERATIONS = -1
 _SOLVED = 0
 _ACCEPTABLE = 1
 _DIVERGING = 4
@@ -57,7 +58,7 @@ _FAILURES = {
     2: (SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE),
     _DIVERGING: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),  # proves nothing by itself
     5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # stopped by our reslim check
-    -1: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+    _MAX_ITERATIONS: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
     -4: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max CPU time exceeded
     -5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max wallclock time exceeded
     -10: (SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),  # more equality rows than free variables
@@ -66,6 +67,12 @@ _FAILURES = {
 
 # Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
 _SMALL = 500
+
+# Iteration cap of a local solve
+_LOCAL_ITERS = 200
+
+# How close (relative to the point) a restart may be retried after one that used up that cap
+_RETRY_SCALE = 1e-4
 
 
 _OPENMP = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
@@ -283,7 +290,7 @@ class _Session:
         if local:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
-            options["max_iter"] = min(options["max_iter"], 200)
+            options["max_iter"] = min(options["max_iter"], _LOCAL_ITERS)
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
@@ -333,20 +340,23 @@ class _Session:
             )
         )
 
-    def _perturbed_starts(self, x: Any) -> list[Any]:
-        """Two opposite points about 1% away from x, moved closer if the model is undefined there."""
+    def _perturbed_starts(self, x: Any) -> list[Iterator[tuple[float, Any]]]:
+        """For two opposite directions, (scale, point) pairs from about 1% away from x towards it.
+
+        Points where the model is undefined are left out.
+        """
         import numpy as np
 
         rng = np.random.default_rng(0)
         step = rng.uniform(0.5, 1.0, len(x)) * rng.choice([-1.0, 1.0], len(x)) * np.maximum(1.0, np.abs(x))
-        starts = []
-        for sign in (1.0, -1.0):
+
+        def closer(sign: float) -> Iterator[tuple[float, Any]]:
             for scale in (1e-2, 1e-4, 1e-6, 1e-8):
                 point = np.clip(x + sign * scale * step, self.lb, self.ub)
                 if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.raw_jacobian(point))):
-                    starts.append(point)
-                    break
-        return starts
+                    yield scale, point
+
+        return [closer(1.0), closer(-1.0)]
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
         """Rule out saddles and maxima, which also satisfy IPOPT's first-order stopping test.
@@ -370,18 +380,28 @@ class _Session:
             better: Optional[_Run] = None
             returned = 0
             unresolved = False
-            for start in self._perturbed_starts(run.x):
-                trial = self.solve(start, local=True)
-                moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
-                drop = objective - (system.objective(trial.x) + trial.leak)
-                if drop > _OBJ_TOL:
-                    if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
-                        better = trial
+            for direction in self._perturbed_starts(run.x):
+                for attempt, (scale, start) in enumerate(direction):
+                    if attempt and scale < _RETRY_SCALE:
                         break
-                elif moved and drop + rounding > _OBJ_TOL:
-                    unresolved = True  # rounding of a large objective may hide an improvement
-                elif trial.status == _SOLVED:
-                    returned += 1
+                    trial = self.solve(start, local=True)
+                    moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
+                    drop = objective - (system.objective(trial.x) + trial.leak)
+                    if drop > _OBJ_TOL:
+                        if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
+                            better = trial
+                    elif moved and drop + rounding > _OBJ_TOL:
+                        unresolved = True  # rounding of a large objective may hide an improvement
+                    elif trial.status == _SOLVED:
+                        returned += 1
+                    # A restart that used its full budget without converging or getting lower says nothing: retry it from
+                    # closer. One that got lower, even to an infeasible point, hints at a descent a closer start could miss;
+                    # one that stopped early for any other reason never had a fair try.
+                    capped = trial.status == _MAX_ITERATIONS and trial.iterations >= _LOCAL_ITERS
+                    if not capped or not drop <= _OBJ_TOL:
+                        break
+                if better is not None:
+                    break
             if better is None and unresolved:
                 return run, False, "a different point is equally good within the rounding error of the objective"
             if better is None:
