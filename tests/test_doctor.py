@@ -96,6 +96,11 @@ class TestDoctorDiagnostics(unittest.TestCase):
             mock.patch.dict(sys.modules, {"openpyxl": fake_openpyxl, "numpy": fake_numpy}),
             mock.patch("opengams.doctor._probe_ipopt_backend", return_value=ipopt_info),
             mock.patch("opengams.doctor._check_smoke_ipopt", side_effect=fake_ipopt_smoke),
+            # Probing solvers imports real packages (pyscipopt needs real numpy), so fake that too.
+            mock.patch(
+                "opengams.doctor._check_linear_solvers",
+                return_value=CheckResult(name="linear_solvers", status="ok", summary="mocked", detail="", fix=""),
+            ),
             mock.patch("shutil.disk_usage", return_value=_HEALTHY_DISK),
         ):
             report = run_doctor(manage=True, target_dir=self.tmp_dir, run_smoke=True)

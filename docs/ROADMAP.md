@@ -85,7 +85,7 @@ Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py`
 - **Compiled Sparse AD Tape (`CompiledNLSystem`)**:
   - Compile instantiated `NLNode` graphs once per solve into compact flat opcode arrays (`op`, `lhs`, `rhs`, `const`, `var_col`) instead of re-traversing Python object graphs on every solver iteration.
   - Precompute exact sparse Jacobian sparsity pattern `(jac_rows, jac_cols)` and exact sparse **Hessian of the Lagrangian** `(hess_rows, hess_cols)` lower-triangle pattern using symbolic/reverse-over-forward second-order tape evaluation (verified against finite differences on every supported operator including `ncpvupow`, `ncpvusin`, `sigmoid`, `power`, `log`, `exp`, `sqrt`, `sqr`).
-- **`IPOPTSolver` (`cyipopt`) & `CNS` Certification**:
+- **`IPOPTSolver` (IPOPT C API, `cyipopt` fallback) & `CNS` Certification**:
   - Optional adapter in `opengams/solvers/ipopt.py` supporting `NLP`, `QCP`, `DNLP`, and `CNS`.
   - `CNS` is validated as square (`num_eqs == num_free_vars`), passed to IPOPT with a constant `0.0` objective, and certified solved **only** after `verify_primal_feasibility` confirms all original unscaled equation residuals pass.
   - Hard-coded unavailable solvers such as `option nlp=conopt4` automatically fall back to `ipopt` with a clear logged notice (never silently).
@@ -105,7 +105,7 @@ Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py`
 
 ### 3.6 Review of Pre-Made Architectural Decisions
 All 6 decisions in the specification are adopted as-is with **no proposed reversals**:
-1. IPOPT (`cyipopt`) with exact sparse Jacobians & Hessians as optional dependency.
+1. IPOPT (`opengams-ipopt` wheel or system `libipopt` C API, `cyipopt` fallback) with exact sparse Jacobians & Hessians as optional dependency.
 2. CNS solved as a square system with constant objective and unscaled residual certification.
 3. Open-source `GAMS-dev/gdx` for real binary GDX while retaining OGDX.
 4. Built-in `openpyxl`-based `gdxxrw` inside OpenGAMS. *(Implementation note: because `openpyxl` does not evaluate Excel formulas itself, we will preserve cached values on read via `data_only=True` and audit whether any MANAGE-WB output workbook written during `gtapSamV6.gms` has dependent formulas read back before recalculation; if so, we will evaluate simple workbook formulas in-process or document the exact gap before M4 sign-off.)*

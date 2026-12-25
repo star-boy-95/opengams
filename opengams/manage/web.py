@@ -723,7 +723,7 @@ def _extract_badge_and_caveats(
     if not overall:
         if any(c["status"] in ("FAIL", "ERROR") for c in checks):
             overall = "FAIL"
-        elif caveats or any(c["status"] in ("WARN", "WARNING") for c in checks):
+        elif any(c["severity"] != "INFO" for c in caveats) or any(c["status"] in ("WARN", "WARNING") for c in checks):
             overall = "WARN"
         elif checks:
             overall = "PASS"
@@ -1763,6 +1763,7 @@ class ManageWebApp:
                     "scenarios": summary["scenarios"],
                     "started_at": summary["started_at"],
                     "caveat_count": len(summary["caveats"]),
+                    "alert_count": sum(c["severity"] != "INFO" for c in summary["caveats"]),
                     "has_excel": summary["has_excel"],
                     "excel_download_url": summary["excel_download_url"],
                 }
@@ -1783,6 +1784,7 @@ class ManageWebApp:
                     "scenarios": list(state["scenarios"]),
                     "started_at": state["started_at"],
                     "caveat_count": len(state["caveats"]),
+                    "alert_count": sum(c["severity"] != "INFO" for c in state["caveats"]),
                     "has_excel": "results_summary.xlsx" in state["artifacts"],
                     "excel_download_url": state["artifacts"].get("results_summary.xlsx"),
                 }

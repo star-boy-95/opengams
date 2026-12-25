@@ -24,6 +24,7 @@ from opengams.manage.web import (
     SESSION_TOKEN_PLACEHOLDER,
     ManageWebApp,
     _compute_manifest_sha256_fallback,
+    _extract_badge_and_caveats,
     create_manage_server,
 )
 from opengams.studio.server import handle_run_request as studio_handle_run_request
@@ -1188,6 +1189,19 @@ class TestManageUIAccessibilityAndStaticAssets(unittest.TestCase):
 
         # Non-endorsement notice present
         self.assertIn("not affiliated with or endorsed by", self.html.lower())
+
+    def test_info_only_caveats_are_not_warnings(self) -> None:
+        def badge(*severities: str) -> str:
+            caveats = [{"severity": s, "message": "m"} for s in severities]
+            return _extract_badge_and_caveats({"ok": True, "caveats": caveats})[0]
+
+        self.assertEqual(badge("info"), "PASS")
+        self.assertEqual(badge("info", "warn"), "WARN")
+        self.assertEqual(badge("info", "do_not_use"), "WARN")
+        self.assertIn('role: urgent ? "alert" : null', self.js)
+        self.assertIn('class: urgent ? "alert-banner alert-caveat" : "alert-banner"', self.js)
+        self.assertIn('run.alert_count > 0 ? " caveat(s) / alert(s)" : " informational note(s)"', self.js)
+        self.assertIn('"pill pill-neutral"', self.js)
 
     def test_static_assets_served_over_http(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

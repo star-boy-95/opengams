@@ -860,11 +860,14 @@ def _render_html(
     # Caveats box HTML
     if verification.caveats:
         has_dnu = any(c.severity == "do_not_use" for c in verification.caveats)
-        box_class = "caveat-box caveat-danger" if has_dnu else "caveat-box caveat-warn"
+        # Info-only is a note, not a warning: plain box, no role=alert.
+        urgent = any(c.severity != "info" for c in verification.caveats)
+        box_class = "caveat-box caveat-danger" if has_dnu else "caveat-box caveat-warn" if urgent else "caveat-box"
+        role = " role=\"alert\"" if urgent else ""
         caveat_items_html = []
         for cav in verification.caveats:
             sev_tag = "DO NOT USE" if cav.severity == "do_not_use" else cav.severity.upper()
-            sev_cls = "tag-dnu" if cav.severity == "do_not_use" else "tag-warn"
+            sev_cls = {"do_not_use": "tag-dnu", "info": "pill-skip"}.get(cav.severity, "tag-warn")
             caveat_items_html.append(
                 "<li>"
                 f"<span class=\"tag {sev_cls}\">{_h(sev_tag)}</span> "
@@ -874,7 +877,7 @@ def _render_html(
                 "</li>"
             )
         caveats_html = (
-            f"<section class=\"{box_class}\" role=\"alert\" aria-labelledby=\"caveats-heading\">"
+            f"<section class=\"{box_class}\"{role} aria-labelledby=\"caveats-heading\">"
             "<h2 id=\"caveats-heading\">Do Not Use / Caveats</h2>"
             f"<ul>{''.join(caveat_items_html)}</ul>"
             "</section>"
