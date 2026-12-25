@@ -985,6 +985,22 @@ class TestSamBalancingAndSensitivity(unittest.TestCase):
         self.assertEqual(res.sam_sensitivity.flagged_sectors, [])
         self.assertLess(max(res.sam_sensitivity.sector_shifts.values()), 0.01)
 
+    def test_resume_detects_planted_inc_inside_sav_output_dir(self) -> None:
+        from opengams.manage.runner import _compute_workspace_manifest_sha256
+
+        run_dir = self.root / "run_sav_check"
+        ws = run_dir / "workspace"
+        (ws / "sav").mkdir(parents=True)
+        (ws / "run.gms").write_text("Scalar x / 1 /;\n", encoding="utf-8")
+        (ws / "sav" / "data.gdx").write_bytes(b"binary-output")
+        before = _compute_workspace_manifest_sha256(run_dir)
+        # Updating binary output inside sav/ does not alter code hash
+        (ws / "sav" / "data.gdx").write_bytes(b"binary-output-2")
+        self.assertEqual(_compute_workspace_manifest_sha256(run_dir), before)
+        # Planting an .inc or .gms inside sav/ MUST change the hash so --resume catches it
+        (ws / "sav" / "gen.inc").write_text("$call echo tampered\n", encoding="utf-8")
+        self.assertNotEqual(_compute_workspace_manifest_sha256(run_dir), before)
+
 
 if __name__ == "__main__":
     unittest.main()

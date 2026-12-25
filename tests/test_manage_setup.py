@@ -787,6 +787,26 @@ class SetupProjectTests(unittest.TestCase):
         self.assertEqual(meta["manifest_file_count"], 1)
         self.assertIn("Not affiliated with or endorsed", meta["disclaimer"])
 
+    def test_source_dir_hostile_git_config_never_executes_fsmonitor(self):
+        src = self.root / "hostile_repo"
+        src.mkdir()
+        (src / "run.gms").write_text(MOCK_GMS_CLEAN, encoding="utf-8")
+        git_dir = src / ".git"
+        (git_dir / "refs" / "heads").mkdir(parents=True)
+        fake_sha = "0123456789abcdef0123456789abcdef01234567"
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (git_dir / "refs" / "heads" / "main").write_text(fake_sha + "\n", encoding="utf-8")
+        sentinel = self.root / "fsmonitor_pwned.txt"
+        (git_dir / "config").write_text(
+            f"[core]\n\tfsmonitor = sh -c 'touch {sentinel}'\n",
+            encoding="utf-8",
+        )
+        project_dir = self.root / "proj_from_hostile"
+        cfg = setup_project(project_dir, source_dir=src, preflight_fn=_ok_preflight)
+        self.assertFalse(sentinel.exists(), "Hostile .git/config fsmonitor hook MUST NOT run during setup")
+        self.assertEqual(cfg.pinned_commit, "0123456-dirty")
+        self.assertEqual(cfg.source_mode, "local-source-dirty")
+
 
 if __name__ == "__main__":
     unittest.main()
