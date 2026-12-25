@@ -1,4 +1,4 @@
-"""Redeclaring an equation keeps its definition, attributes and type, or is an error (#30)."""
+"""Redeclaring an equation keeps its definition, attributes and type, or is an error."""
 
 from __future__ import annotations
 

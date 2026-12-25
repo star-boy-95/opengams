@@ -18,7 +18,6 @@ from opengams import (
     Set,
     Sum,
     Variable,
-    context_to_dict,
     generate_listing,
     log,
     run_gams,

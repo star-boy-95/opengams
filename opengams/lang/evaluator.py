@@ -35,7 +35,6 @@ from opengams.lang.ad import (
     sym_pow,
     sym_signpower,
     sym_smooth_min,
-    sym_sub,
     sym_unary_func,
 )
 from opengams.lang.arith import (

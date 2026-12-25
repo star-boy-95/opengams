@@ -1,4 +1,4 @@
-"""M4: runtime semantics of whole programs, judged by the public GAMS User's Guide."""
+"""Runtime semantics of whole programs, judged by the public GAMS User's Guide."""
 
 import importlib.util
 import math

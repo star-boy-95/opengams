@@ -10,7 +10,7 @@ from dataclasses import replace
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx.binary import write_gdx
-from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
+from opengams.gdx.model import EPS, NA, GdxSymbol, is_eps, is_na
 from opengams.lang.embedded import EmbeddedPython
 
 INF = math.inf
@@ -361,7 +361,7 @@ class RunTests(Case):
 
 
 class ManageWbPatterns(Case):
-    """Synthetic blocks with the shapes used by the model this milestone targets."""
+    """Synthetic blocks with common MANAGE-WB embedded-code patterns."""
 
     def test_label_mapping(self):
         self.use(Store(S("ag", records=["wht", "ric"]), S("out"), S("map", 2), S("test", records=["r1"]),

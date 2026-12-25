@@ -1,4 +1,4 @@
-"""MINLP, MIQCP and their relaxations (#21), and rows with huge constants in all nonlinear models (#34).
+"""MINLP, MIQCP and their relaxations, and rows with huge constants in all nonlinear models.
 
 Expected values are closed forms, enumerations or a literature value (Duran and Grossmann 1986, example 1). Where IPOPT
 or HiGHS is installed, the same tests run with them.
@@ -32,7 +32,6 @@ from opengams.lang.precise import precise_interval
 from opengams.solvers.bonmin import export_nl, read_sol
 from opengams.solvers.duality import dual_bound
 from opengams.solvers.external import HiGHSSolver
-from opengams.solvers.minlp import _Search
 from opengams.solvers.relaxation import Box, Infeasible, Relaxation, Row, _eliminate, _is_psd, form_of, tighten
 from opengams.solvers.simplex import SimplexLPSolver
 
@@ -281,7 +280,7 @@ class ExactnessTests(Case):
 
 
 class HugeConstantTests(Case):
-    """#34: y - x = 1e16 + 8 is off by 8 for x = 0, which is little beside 1e16, but nothing can make up for it."""
+    """y - x = 1e16 + 8 is off by 8 for x = 0, which is little beside 1e16, but nothing can make up for it."""
 
     def run_all(self, bounds, row, holds=(0, 1)):
         """The results of all model types and solvers, collected before anything is checked."""

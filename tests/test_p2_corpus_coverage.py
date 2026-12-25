@@ -1,4 +1,4 @@
-"""Language coverage found by the corpus sweep (docs/CORPUS_SWEEP.md), and economic models built on it (#20, #32).
+"""Language coverage found by the corpus sweep (docs/CORPUS_SWEEP.md), and economic models built on it.
 
 All models are written from textbook formulas for this file. Their results are compared with closed-form
 solutions or with a second formulation of the same problem, never with recorded numbers.
@@ -73,7 +73,7 @@ def level(ctx, name, *key):
 
 
 # ---------------------------------------------------------------------------
-# Issue #32
+# Model lists, symbol references and solver options
 # ---------------------------------------------------------------------------
 
 
@@ -891,7 +891,7 @@ class SquareSystemTests(Case):
 
 
 class CertificationTests(Case):
-    """Findings of the audit of PR #38: no verdict may rest on an equation that floats changed, or on a loose tolerance."""
+    """No verdict may rest on an equation that floats changed, or on a loose tolerance."""
 
     LOST = "((1e16 + 1) - 1e16)"  # 1, but 0 in floats
 

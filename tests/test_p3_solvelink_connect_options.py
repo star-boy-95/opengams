@@ -1,4 +1,4 @@
-"""solveLink and handles, the ETL agents of GAMS Connect, wider options and model attributes, and issue #37.
+"""solveLink and handles, the ETL agents of GAMS Connect, wider options and model attributes, and merge defaults.
 
 GAMS is not needed. The expected return codes, option ranges and agent options come from its public documentation.
 """
@@ -467,7 +467,7 @@ o.. z =e= sum(i, v(i)*x(i)); c.. sum(i, w(i)*x(i)) =l= 31.5; Model m / all /;
 
 
 class MergeDefaults(Case):
-    """Issue #37: at run time data are merged unless the program says otherwise, at compile time $onMulti decides."""
+    """At run time data are merged unless the program says otherwise, at compile time $onMulti decides."""
 
     HEAD = "Set i / a, b, c /; Parameter new(i) / b 2 /, more(i) / c 3 /, q(i) / a 1 /;\n"
     WAYS = {

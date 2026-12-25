@@ -1,4 +1,4 @@
-"""M4: the sparse engine must give exactly the result of the naive definition.
+"""The sparse engine must give exactly the result of the naive definition.
 
 The oracle runs random programs by dense loops over ``itertools.product`` with the special-value
 operations of ``opengams.lang.arith``. A program is a tree of tuples that is printed as GAMS for
