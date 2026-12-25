@@ -743,35 +743,36 @@ class TestIsolationAndTimeoutEnforcement(unittest.TestCase):
     def test_timeout_kills_child_process_group(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "grandchild.pid"
-            # Worker spawns a grandchild sleep process in the same session/process group,
-            # writes grandchild PID to pid_file, and blocks waiting on it.
+            survived_file = Path(tmp) / "grandchild.survived"
+            # Worker spawns a grandchild process in the same session/process group that sleeps
+            # past the worker timeout and then writes a marker file if it survived. Using a marker
+            # file avoids false failures in containers whose PID 1 does not reap killed zombies.
+            grandchild_code = (
+                "import pathlib, time\n"
+                "time.sleep(1.0)\n"
+                f"pathlib.Path({str(survived_file)!r}).write_text('survived', encoding='utf-8')\n"
+            )
             script = (
                 "import pathlib, subprocess, sys, time\n"
-                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"child = subprocess.Popen([sys.executable, '-c', {grandchild_code!r}])\n"
                 f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
                 "time.sleep(30)\n"
             )
             timed_out, _rc, _out, _err = cs._run_worker_subprocess(
                 [sys.executable, "-c", script],
                 cwd=Path(tmp),
-                limit=0.5,
+                limit=0.4,
             )
             self.assertTrue(timed_out)
             self.assertTrue(pid_file.is_file(), "Worker did not spawn grandchild before timeout")
             grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
 
-            # Give the OS a brief moment to reap the SIGKILLed grandchild
-            alive = True
-            for _ in range(20):
-                try:
-                    os.kill(grandchild_pid, 0)
-                except ProcessLookupError:
-                    alive = False
-                    break
-                except PermissionError:
-                    alive = True
-                time.sleep(0.05)
-            self.assertFalse(alive, f"Grandchild process {grandchild_pid} survived worker timeout!")
+            # Wait past the grandchild's sleep duration to confirm it was terminated (not merely zombie)
+            time.sleep(1.1)
+            self.assertFalse(
+                survived_file.exists(),
+                f"Grandchild process {grandchild_pid} survived worker timeout and wrote marker file!",
+            )
 
 
 class TestProbeAndResidualHelpers(unittest.TestCase):

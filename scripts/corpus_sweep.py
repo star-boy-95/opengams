@@ -300,6 +300,11 @@ def _run_worker_subprocess(
         if not stderr and exc.stderr:
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
         return True, proc.returncode if proc.returncode is not None else -9, stdout or "", stderr or ""
+    except BaseException:
+        _terminate_process_group(proc)
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            proc.wait(timeout=5)
+        raise
 
 
 def _copy_workspace_tree(src: Path, dst: Path, exclude_dir: Path) -> None:
