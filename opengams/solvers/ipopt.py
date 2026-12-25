@@ -366,6 +366,7 @@ class _Session:
         system = self.system
         # Movement below this is solver noise. It must not scale with |x|: an offset in x says nothing about distance.
         same_point = np.minimum(1e-6, 1e-4 * (self.ub - self.lb))
+        reran = False
         for _ in range(5):
             if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
@@ -378,13 +379,10 @@ class _Session:
             better: Optional[_Run] = None
             returned = 0
             unresolved = False
-            for start in self._perturbed_starts(run.x):
-                trial = self.solve(start, local=_LOCAL_ITERS)
-                # Stopping at the cap clearly no lower says nothing: give the same start more room. One that got lower,
-                # even to an infeasible point or only within rounding, stays evidence, although it might drift back.
-                if (trial.status == _MAX_ITERATIONS and trial.iterations == _LOCAL_ITERS
-                        and objective - (system.objective(trial.x) + trial.leak) + rounding <= _OBJ_TOL):
-                    trial = self.solve(start, local=_LONG_ITERS)
+            # Reruns are appended, so that they never use up the shared limits before every start had its first run
+            restarts = [(start, _LOCAL_ITERS) for start in self._perturbed_starts(run.x)]
+            for start, cap in restarts:
+                trial = self.solve(start, local=cap)
                 moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
                 drop = objective - (system.objective(trial.x) + trial.leak)
                 if drop > _OBJ_TOL:
@@ -395,13 +393,20 @@ class _Session:
                     unresolved = True  # rounding of a large objective may hide an improvement
                 elif trial.status == _SOLVED:
                     returned += 1
+                elif trial.status == _MAX_ITERATIONS and trial.iterations == cap == _LOCAL_ITERS:
+                    # Stopping at the cap no lower says nothing: give the same start more room. One that got lower, even
+                    # to an infeasible point or within rounding, stays evidence, although it might drift back.
+                    restarts.append((start, _LONG_ITERS))
             if better is None and unresolved:
                 return run, False, "a different point is equally good within the rounding error of the objective"
             if better is None:
-                if run.has_curvature_evidence or returned == 2:
+                # Curvature evidence needs restarts that could run: earlier reruns may have used up the limits
+                starved = reran and (self.iterations >= self.iterlim or time.perf_counter() >= self.deadline)
+                if returned == 2 or (run.has_curvature_evidence and not starved):
                     return run, True, ""
                 return run, False, "could not confirm that the stationary point is a local minimum"
             run = better
+            reran = reran or restarts[-1][1] == _LONG_ITERS
             if run.status != _SOLVED:
                 return run, False, "the stationary point found first is not a local minimum"
         return run, False, "kept finding better points near stationary points"

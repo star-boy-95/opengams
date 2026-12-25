@@ -505,42 +505,53 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertEqual(relaxations[:2], [1e-10, 0.0])
 
     def test_capped_restart_is_rerun_from_the_same_start_unless_it_got_lower(self):
-        """Never from closer (that certified saddles), and never to let a restart that got lower drift back."""
+        """Never from closer (that certified saddles), nor before the other start ran, nor if it may drift back."""
         import numpy as np
 
         from opengams.solvers.ipopt import _Run
 
         source = "Variables z, x; Equation e; e.. z =e= sqr(sqr(x) - 1); Model m /all/; Solve m using NLP min z;"
-        # objective of the point, of the first restart and its iterations, status and objective of the rerun
-        for point, first, used, rerun, end, certified, caps in (
-            (1e-3, 2e-3, 200, 0, 1e-3, True, [200, 1000, 200]),  # comes back
-            (1e-3, 2e-3, 200, -1, 1e-3, False, [200, 1000, 200]),  # capped again
-            (1e-3, 2e-3, 200, 0, 0.0, True, [200, 1000, 200, 200]),  # finds a better point, which is then checked
-            (1e-3, 2e-3, 30, 0, 1e-3, False, [200, 200]),  # stopped short of the cap
-            (1e-3, -1.0, 200, 0, 1e-3, False, [200, 200]),  # got lower, although infeasible
-            (1e15, 1e15, 200, 0, 1e15, False, [200, 200]),  # may have got lower within rounding
+        unconfirmed = "could not confirm"
+        once, again = [200, 200], [200, 200, 1000]
+        # objective of the point, of the first restart and its iterations, status and objective of the rerun, iterlim,
+        # curvature evidence at the point and at the rerun's
+        for point, first, used, rerun, end, iterlim, curved, reason, caps in (
+            (1e-3, 2e-3, 200, 0, 1e-3, 9999, (False, False), "", again),  # comes back
+            (1e-3, 2e-3, 200, -1, 1e-3, 9999, (False, False), unconfirmed, again),  # capped again
+            (1e-3, 2e-3, 200, 0, 0.0, 9999, (False, False), "", again + once),  # finds a better point, checked next
+            (1e-3, 2e-3, 200, -1, 0.0, 9999, (False, False), "found first is not", again),  # the same, but stopped there
+            (1e-3, 2e-3, 200, 0, 0.0, 1000, (False, True), unconfirmed, again + once),  # no iterations left to check it
+            (1e-3, 2e-3, 200, 0, 0.0, 9999, (True, True), "", again + once),  # curvature evidence is no reason to stop
+            (1e-3, 2e-3, 30, 0, 1e-3, 9999, (False, False), unconfirmed, once),  # stopped short of the cap
+            (1e-3, -1.0, 200, 0, 1e-3, 9999, (False, False), unconfirmed, once),  # got lower, although infeasible
+            (1e15, 1e15, 200, 0, 1e15, 9999, (False, False), "rounding error", once),  # may have got lower
         ):
-            with self.subTest(point=point, first=first, used=used, rerun=rerun, end=end):
+            with self.subTest(first=first, used=used, rerun=rerun, end=end, iterlim=iterlim, curved=curved):
                 session, zeros = self.session(source, None)
+                session.iterlim = iterlim
                 restarts = []
 
                 def fake_run(x0, bound_relax, local):
-                    status, z, x, iterations = 0, point, 1.0, 5
+                    status, z, x, iterations, curvature = 0, point, 1.0, 5, curved[0]
                     if local:
                         restarts.append((float(x0[1]), local))
-                        if len(restarts) == 1:
+                        if session.iterations >= iterlim:
+                            status, iterations = -1, 0
+                        elif len(restarts) == 1:
                             status, z, x, iterations = -1, first, 1.1, used
                         elif local == 1000:
-                            status, z = rerun, end
+                            status, z, iterations, curvature = rerun, end, 900, curved[1]
+                    session.iterations += iterations
                     info = {"status": status, "mult_g": np.array([-1.0]), "mult_x_L": zeros, "mult_x_U": zeros}
-                    return _Run(np.array([z, x]), info, iterations, 1.0)  # no curvature evidence
+                    return _Run(np.array([z, x]), info, iterations, 0.0 if curvature else 1.0)
 
                 session._run = fake_run
                 found, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, 0))
-                self.assertEqual((ok, found.x[0]), (certified, min(point, end)), why)
+                self.assertEqual((ok, found.x[0]), (not reason, min(point, end)), why)
+                self.assertIn(reason, why)
                 self.assertEqual([cap for _, cap in restarts], caps)
                 if 1000 in caps:
-                    self.assertEqual(restarts[0][0], restarts[1][0])
+                    self.assertEqual(restarts[0][0], restarts[2][0])
 
     def test_large_offset_does_not_hide_relaxation(self):
         source = """Variables z, x; Equation e; e.. z =e= 1e9 + 1e9*x + sqr(x); x.lo = 0;
@@ -609,6 +620,14 @@ class TestIPOPT(unittest.TestCase):
             x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; Solve m using NLP min z;"""
         result = run(source, "ipopt").solves[0].result
         self.assertNotEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+
+    def test_rerun_leaves_iterations_for_the_other_restart(self):
+        source = """Variables z, x, y, u1, u2; Equation e; y.lo = -5; y.up = 5;
+            e.. z =e= sqr(x) + power(y,3) + 5e4*sqr(sqr(u1) + sqr(u2) - 2) + 1e-4*sqr(u1 - 1);
+            x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; m.iterlim = 500; Solve m using NLP min z;"""
+        result = run(source, "ipopt").solves[0].result
+        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(result.objective_value, -125.0, places=4)
 
     def test_limits_and_failures_are_not_certified(self):
         rosenbrock = """Variables z, x, y; Equation o; o.. z =e= 100*sqr(y - sqr(x)) + sqr(1 - x);
