@@ -310,7 +310,29 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        if is_auto and backend.name == "clarabel" and problem.problem_type == ProblemType.QCP:
+        if is_auto and backend.name == "scip" and problem.problem_type in (
+            ProblemType.QCP, ProblemType.NLP, ProblemType.RMIQCP, ProblemType.RMINLP
+        ):
+            try:
+                result = backend.solve(problem)
+            except SolverError:
+                fallback_chain = (
+                    ("clarabel", "auglag") if problem.problem_type == ProblemType.QCP else ("auglag",)
+                )
+                result = None  # type: ignore[assignment]
+                for fb_name in fallback_chain:
+                    fb = self._solvers.get(fb_name)
+                    if not (fb and fb.is_available() and fb.supports(problem.problem_type)):
+                        continue
+                    try:
+                        backend = fb
+                        result = backend.solve(problem)
+                        break
+                    except SolverError:
+                        if fb_name == "auglag":
+                            raise
+                assert result is not None
+        elif is_auto and backend.name == "clarabel" and problem.problem_type == ProblemType.QCP:
             try:
                 result = backend.solve(problem)
             except SolverError:

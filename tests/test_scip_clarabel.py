@@ -33,7 +33,9 @@ from opengams.solvers.clarabel import (
     _build_clarabel_cones,
     _configure_clarabel_settings,
     _interpret_clarabel_result,
+    _verify_qcp_dual_infeasible,
     build_conic_spec,
+    check_psd_and_factor_rows,
     extract_quadratic_poly,
 )
 from opengams.solvers.registry import DEFAULT_REGISTRY, SolverRegistry
@@ -290,6 +292,29 @@ class TestRegistryAndSelection(unittest.TestCase):
             self.assertEqual(res.model_status, OPTIMAL)
             self.assertIn("'scip' is not available", res.message)
 
+    def test_auto_mode_falls_back_from_scip_to_auglag_on_unsupported_op(self):
+        reg = SolverRegistry()
+        # Small NLP forced to pick scip in select_default, then scip raises SolverError on unsupported op
+        prob = _qcp_from_gams("""
+            Variables x, z; x.lo = 0.2; x.up = 3.0;
+            Equations obj;
+            obj.. z =e= sqr(x - 1.5);
+            Model m /all/;
+            Solve m using NLP minimizing z;
+        """)
+        with (
+            mock.patch.object(reg, "select_default", return_value=reg._solvers["scip"]),
+            mock.patch.object(
+                reg._solvers["scip"],
+                "solve",
+                side_effect=SolverError("SCIP adapter does not support nonlinear unary operator 'entropy'"),
+            ),
+        ):
+            res = reg.solve(prob, "auto")
+        self.assertEqual(res.solver_name, "auglag")
+        self.assertIn(res.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), res.message)
+        self.assertAlmostEqual(res.objective_value, 0.0, places=4)
+
 
 # ---------------------------------------------------------------------------
 # Zero-Dependency Unit Tests: SCIP Adapter
@@ -318,12 +343,15 @@ class TestSCIPUnit(unittest.TestCase):
             self.assertIn(token, out.text)
 
         # Constant folding & derived smooth ops
-        for op in ("log10", "log2", "tan", "sinh", "cosh", "tanh", "sigmoid", "entropy"):
+        for op in ("log10", "log2", "tan", "sinh", "cosh", "tanh", "sigmoid"):
             res = _translate_nl_expr(NLUnaryOp(op, NLVar(0)), v, _FAKE_SCIP_MOD)
             self.assertIsInstance(res, _FakeExpr)
         # Constant evaluation works without calling pyscipopt functions on floats
         c_val = _translate_nl_expr(NLUnaryOp("exp", NLConst(0.0)), v, _FAKE_SCIP_MOD)
         self.assertAlmostEqual(c_val, 1.0)
+        self.assertAlmostEqual(_translate_nl_expr(NLUnaryOp("entropy", NLConst(0.0)), v, _FAKE_SCIP_MOD), 0.0)
+        self.assertAlmostEqual(_translate_nl_expr(NLBinOp("**", NLConst(-2.0), NLConst(3.0)), v, _FAKE_SCIP_MOD), -8.0)
+        self.assertAlmostEqual(_translate_nl_expr(NLBinOp("**", NLConst(-2.0), NLConst(2.0)), v, _FAKE_SCIP_MOD), 4.0)
         # holdfixed substitution
         fixed_res = _translate_nl_expr(NLBinOp("*", NLVar(0), NLVar(1)), v, _FAKE_SCIP_MOD, {0: 3.0})
         self.assertIn("3.0", fixed_res.text)
@@ -331,9 +359,11 @@ class TestSCIPUnit(unittest.TestCase):
 
     def test_nl_expression_translation_rejects_unsupported_ops(self):
         v = [_FakeExpr("x0"), _FakeExpr("x1")]
-        for op in ("arctan", "arcsin", "arccos", "errorf"):
+        for op in ("arctan", "arcsin", "arccos", "errorf", "entropy"):
             with self.subTest(op=op), self.assertRaisesRegex(SolverError, "does not support"):
                 _translate_nl_expr(NLUnaryOp(op, NLVar(0)), v, _FAKE_SCIP_MOD)
+        with self.assertRaisesRegex(SolverError, "Domain error"):
+            _translate_nl_expr(NLUnaryOp("entropy", NLConst(-1.0)), v, _FAKE_SCIP_MOD)
         for op in ("min", "max", "signpower"):
             with self.subTest(op=op), self.assertRaisesRegex(SolverError, "does not support"):
                 _translate_nl_expr(NLBinOp(op, NLVar(0), NLVar(1)), v, _FAKE_SCIP_MOD)
@@ -343,41 +373,50 @@ class TestSCIPUnit(unittest.TestCase):
             _translate_nl_expr(NLBinOp("**", NLVar(0), NLVar(1)), v, _FAKE_SCIP_MOD)
         with self.assertRaisesRegex(SolverError, "Division by zero"):
             _translate_nl_expr(NLBinOp("/", NLVar(0), NLConst(0.0)), v, _FAKE_SCIP_MOD)
+        # Negative constant base with non-integer exponent must raise SolverError, never silently round
+        for exp in (0.5, 1.4, -0.5):
+            with self.subTest(exp=exp), self.assertRaisesRegex(SolverError, "exact integer exponent"):
+                _translate_nl_expr(NLBinOp("**", NLConst(-2.0), NLConst(exp)), v, _FAKE_SCIP_MOD)
+        with self.assertRaises(SolverError):
+            _translate_nl_expr(NLBinOp("**", NLConst(0.0), NLConst(-1.0)), v, _FAKE_SCIP_MOD)
 
     def test_option_mapping(self):
-        calls: dict[str, object] = {}
+        calls: dict[str, tuple[str, object]] = {}
 
         class _FakeModel:
-            def hideOutput(self, flag): calls["hide"] = flag
-            def setPresolve(self, val): calls["presolve"] = val
-            def setHeuristics(self, val): calls["heuristics"] = val
-            def disablePropagation(self): calls["prop_off"] = True
-            def setRealParam(self, k, v): calls[k] = v
-            def setLongintParam(self, k, v): calls[k] = v
-            def setIntParam(self, k, v): calls[k] = v
+            def hideOutput(self, flag): calls["hide"] = ("hideOutput", flag)
+            def setPresolve(self, val): calls["presolve"] = ("setPresolve", val)
+            def setHeuristics(self, val): calls["heuristics"] = ("setHeuristics", val)
+            def disablePropagation(self): calls["prop_off"] = ("disablePropagation", True)
+            def setRealParam(self, k, v): calls[k] = ("setRealParam", v)
+            def setLongintParam(self, k, v): calls[k] = ("setLongintParam", v)
+            def setIntParam(self, k, v): calls[k] = ("setIntParam", v)
 
         prob = _simple_lp()
         prob.options = {"reslim": 12.5, "nodlim": 500, "iterlim": 2500, "optcr": 0.05, "optca": 0.1, "threads": 2}
         # Pure LP disables presolve/heuristics/propagation and tightens gap to 0
         _configure_scip_model(_FakeModel(), _FAKE_SCIP_MOD, prob, is_pure_lp=True)
-        self.assertEqual(calls["hide"], True)
-        self.assertEqual(calls["presolve"], "OFF")
-        self.assertEqual(calls["heuristics"], "OFF")
-        self.assertTrue(calls["prop_off"])
-        self.assertEqual(calls["limits/time"], 12.5)
-        self.assertEqual(calls["limits/nodes"], 500)
-        self.assertEqual(calls["lp/iterlim"], 2500)
-        self.assertEqual(calls["parallel/maxnthreads"], 2)
-        self.assertEqual(calls["limits/gap"], 0.0)
+        self.assertEqual(calls["hide"], ("hideOutput", True))
+        self.assertEqual(calls["presolve"], ("setPresolve", "OFF"))
+        self.assertEqual(calls["heuristics"], ("setHeuristics", "OFF"))
+        self.assertEqual(calls["prop_off"], ("disablePropagation", True))
+        self.assertEqual(calls["limits/time"], ("setRealParam", 12.5))
+        self.assertEqual(calls["limits/nodes"], ("setLongintParam", 500))
+        # lp/iterlim is an int param in SCIP (not longint)
+        self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2500))
+        self.assertEqual(calls["parallel/maxnthreads"], ("setIntParam", 2))
+        self.assertEqual(calls["limits/gap"], ("setRealParam", 0.0))
 
-        # MIP honors optCr and optCa and omits nodlim when 0
+        # Huge iterlim is clamped to 2**31 - 1
         calls.clear()
+        prob.options["iterlim"] = 10**12
         prob.options["nodlim"] = 0
         _configure_scip_model(_FakeModel(), _FAKE_SCIP_MOD, prob, is_pure_lp=False)
         self.assertNotIn("presolve", calls)
         self.assertNotIn("limits/nodes", calls)
-        self.assertEqual(calls["limits/gap"], 0.05)
-        self.assertEqual(calls["limits/absgap"], 0.1)
+        self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2**31 - 1))
+        self.assertEqual(calls["limits/gap"], ("setRealParam", 0.05))
+        self.assertEqual(calls["limits/absgap"], ("setRealParam", 0.1))
 
     def test_result_interpretation_and_dual_signs(self):
         lp_max = _simple_lp(ObjSense.MAX)
@@ -401,6 +440,142 @@ class TestSCIPUnit(unittest.TestCase):
         self.assertAlmostEqual(res.objective_value, 12.0)
         self.assertEqual(res.duals, [1.0, 3.0])
         self.assertEqual(res.reduced_costs, [0.0, -1.0, 0.0])
+
+        # KKT reduced cost derivation fallback when PySCIPOpt lacks getVarRedcost / getRedcost
+        class _MockSCIPNoRedcost(_MockSCIPModel):
+            getRedcost = None  # type: ignore[assignment]
+
+        res_kkt = _interpret_scip_result(
+            lp_max, _MockSCIPNoRedcost(), ["v0", "v1", "v2"], {0: "c0", 1: "c1"}, 0.01, "scip", is_pure_lp=True
+        )
+        self.assertEqual(res_kkt.duals, [1.0, 3.0])
+        self.assertEqual(res_kkt.reduced_costs, [0.0, -1.0, 0.0])
+
+    def test_mip_gap_normalization_and_strict_optcr_optca(self):
+        mip = OptimizationProblem(
+            "mip_gap", ProblemType.MIP, ObjSense.MIN, "z", 0,
+            [VariableIR(0, "z", ()), VariableIR(1, "b", (), VarType.BINARY, 0.0, 1.0)],
+            [EquationIR(0, "o", (), EqSense.EQ, {0: 1.0, 1: -1.0}, 0.0)],
+        )
+
+        def _make_mock(status: str, obj: float, dualbound: float):
+            return SimpleNamespace(
+                getStatus=lambda: status,
+                getNSols=lambda: 1,
+                getBestSol=lambda: "s",
+                getSolVal=lambda sol, v: obj if v == "v0" else 0.0,
+                getDualbound=lambda: dualbound,
+                getNTotalNodes=lambda: 1,
+                getNLPIterations=lambda: 1,
+            )
+
+        # 1. obj_val == 0 with best_bound == -1e-11 must normalize by max(1.0, |obj|), NOT 1e-10 (which gave 10%)
+        mip.options = {"optca": 1e-9, "optcr": 1e-6}
+        res_zero = _interpret_scip_result(
+            mip, _make_mock("optimal", 0.0, -1e-11), ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False
+        )
+        self.assertAlmostEqual(res_zero.mip_gap, 1e-11, places=15)
+        self.assertEqual(res_zero.model_status, OPTIMAL)
+
+        # 2. Strict optCr == 0 and optCa == 0 must NOT accept 9e-4 or 9e-7 gaps as optimal on MIP, LP, or QCP
+        qcp = OptimizationProblem(
+            "qcp_gap", ProblemType.QCP, ObjSense.MIN, "z", 0,
+            [VariableIR(0, "z", ()), VariableIR(1, "x", ())],
+            [EquationIR(0, "o", (), EqSense.EQ, is_linear=False, nl_node=NLBinOp("-", NLVar(0), NLUnaryOp("sqr", NLVar(1))))],
+        )
+        lp = _simple_lp()
+        for gap in (9e-4, 9e-7):
+            with self.subTest(gap=gap):
+                mip.options = {"optca": 0.0, "optcr": 0.0}
+                r_mip = _interpret_scip_result(
+                    mip, _make_mock("optimal", 1.0, 1.0 - gap), ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False
+                )
+                self.assertEqual(r_mip.model_status, INTEGER_SOL)
+
+                lp.options = {"optca": 0.0, "optcr": 0.0}
+                r_lp = _interpret_scip_result(
+                    lp,
+                    SimpleNamespace(
+                        getStatus=lambda: "optimal",
+                        getNSols=lambda: 1,
+                        getBestSol=lambda: "s",
+                        getSolVal=lambda sol, v: {"v0": 8.0, "v1": 4.0, "v2": 0.0}[v],
+                        getDualbound=lambda: 8.0 - gap,
+                        getNTotalNodes=lambda: 1,
+                        getNLPIterations=lambda: 1,
+                    ),
+                    ["v0", "v1", "v2"], {}, 0.01, "scip", is_pure_lp=True,
+                )
+                self.assertEqual(r_lp.model_status, UNDECIDED)
+
+                qcp.options = {"optca": 0.0, "optcr": 0.0}
+                r_qcp = _interpret_scip_result(
+                    qcp, _make_mock("optimal", 1.0, 1.0 - gap), ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False
+                )
+                self.assertEqual(r_qcp.model_status, UNDECIDED)
+
+    def test_nonlinear_soundness_contract_statuses(self):
+        # Continuous nonlinear types (QCP/RMIQCP/NLP/RMINLP) must NEVER claim unproven global OPTIMAL/INFEASIBLE/UNBOUNDED
+        for ptype in (ProblemType.QCP, ProblemType.RMIQCP, ProblemType.NLP, ProblemType.RMINLP):
+            prob = OptimizationProblem(
+                f"nl_{ptype.value}", ptype, ObjSense.MIN, "z", 0,
+                [VariableIR(0, "z", ()), VariableIR(1, "x", ())],
+                [EquationIR(0, "o", (), EqSense.EQ, is_linear=False, nl_node=NLBinOp("-", NLVar(0), NLUnaryOp("sqr", NLVar(1))))],
+            )
+            with self.subTest(ptype=ptype):
+                m_opt = SimpleNamespace(
+                    getStatus=lambda: "optimal", getNSols=lambda: 1, getBestSol=lambda: "s",
+                    getSolVal=lambda sol, v: 0.0, getDualbound=lambda: 0.0,
+                )
+                r_opt = _interpret_scip_result(prob, m_opt, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_opt.model_status, ModelStatus.LOCALLY_OPTIMAL)
+
+                m_inf = SimpleNamespace(getStatus=lambda: "infeasible", getNSols=lambda: 0)
+                r_inf = _interpret_scip_result(prob, m_inf, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_inf.model_status, ModelStatus.LOCALLY_INFEASIBLE)
+
+                m_unb = SimpleNamespace(getStatus=lambda: "unbounded", getNSols=lambda: 0)
+                r_unb = _interpret_scip_result(prob, m_unb, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_unb.model_status, UNDECIDED)
+
+        # Discrete nonlinear types (MIQCP/MINLP) must map verified solutions to INTEGER_SOLUTION and infeasible to LOCALLY_INFEASIBLE
+        for ptype in (ProblemType.MIQCP, ProblemType.MINLP):
+            prob = OptimizationProblem(
+                f"dnl_{ptype.value}", ptype, ObjSense.MIN, "z", 0,
+                [VariableIR(0, "z", ()), VariableIR(1, "b", (), VarType.BINARY, 0.0, 1.0)],
+                [EquationIR(0, "o", (), EqSense.EQ, is_linear=False, nl_node=NLBinOp("-", NLVar(0), NLUnaryOp("sqr", NLVar(1))))],
+            )
+            with self.subTest(ptype=ptype):
+                m_opt = SimpleNamespace(
+                    getStatus=lambda: "optimal", getNSols=lambda: 1, getBestSol=lambda: "s",
+                    getSolVal=lambda sol, v: 0.0, getDualbound=lambda: 0.0,
+                )
+                r_opt = _interpret_scip_result(prob, m_opt, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_opt.model_status, INTEGER_SOL)
+
+                m_inf = SimpleNamespace(getStatus=lambda: "infeasible", getNSols=lambda: 0)
+                r_inf = _interpret_scip_result(prob, m_inf, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_inf.model_status, ModelStatus.LOCALLY_INFEASIBLE)
+
+                m_unb = SimpleNamespace(getStatus=lambda: "unbounded", getNSols=lambda: 0)
+                r_unb = _interpret_scip_result(prob, m_unb, ["v0", "v1"], {}, 0.01, "scip", is_pure_lp=False)
+                self.assertEqual(r_unb.model_status, UNDECIDED)
+
+        # LOCALLY_INFEASIBLE must still be demoted to UNDECIDED when misjudged_rows flags 1e16 cancellation
+        cancel_src = (
+            "Variables x, z; x.lo = 0; x.up = 10; Equations o, c; "
+            "o.. z =e= sqr(x); c.. x =g= (1e16 + 1) - 1e16; "
+            "Model m /all/; Solve m using QCP min z;"
+        )
+        backend = DEFAULT_REGISTRY._solvers["scip"]
+        fake_inf = SolveResult("scip", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE, message="SCIP status: infeasible")
+        with (
+            mock.patch.object(backend, "is_available", return_value=True),
+            mock.patch.object(backend, "_solve_raw", return_value=fake_inf),
+        ):
+            checked = run_gams(cancel_src, solver="scip").solves[-1].result
+        self.assertEqual(checked.model_status, UNDECIDED)
+        self.assertIn("constants cancel", checked.message)
 
     def test_soundness_gate_rejects_false_optimal_lp(self):
         prob = _tiny_slope_unbounded_lp()
@@ -645,6 +820,182 @@ class TestClarabelUnit(unittest.TestCase):
         self.assertEqual(checked_qcp.model_status, UNDECIDED)
         self.assertIn("primal feasibility gate failed", checked_qcp.message)
 
+    def test_psd_congruence_scaling_soc_and_non_dropping(self):
+        def _in_soc(spec, x_vec: list[float], start: int, end: int) -> bool:
+            A_dense = [[0.0] * spec.n_eff for _ in range(spec.A_rows_count)]
+            for r, c, v in spec.A_triplets:
+                A_dense[r][c] += v
+            s = [spec.b[r] - sum(A_dense[r][c] * x_vec[c] for c in range(spec.n_eff)) for r in range(start, end)]
+            return s[0] + 1e-12 >= math.sqrt(sum(val * val for val in s[1:]))
+
+        # 1. Small-scale coupled quadratic 1e-14*(sqr(x) + x*y + sqr(y)) <= 1e-14 keeps rank-2 SOC & stays bounded
+        prob_small = _qcp_from_gams("""
+            Variables x, y, z;
+            Equations obj, c1;
+            obj.. z =e= -x - y;
+            c1..  1e-14*(sqr(x) + x*y + sqr(y)) =l= 1e-14;
+            Model m /all/;
+            Solve m using QCP min z;
+        """)
+        spec_small = build_conic_spec(prob_small)
+        self.assertEqual(spec_small.cones, [("soc", 4)])
+        self.assertTrue(_in_soc(spec_small, [0.5, 0.5], 0, 4))
+        self.assertFalse(_in_soc(spec_small, [1.0, 1.0], 0, 4))
+
+        # 2. Tiny diagonal SOC 1e-17*sqr(x) <= 1e-17; x >= 0.5 scales UP cleanly (does not collapse 0.5 - d_scaled == 0.5)
+        prob_tiny = _qcp_from_gams("""
+            Variables x, z;
+            Equations obj, c1, c2;
+            obj.. z =e= x;
+            c1..  1e-17*sqr(x) =l= 1e-17;
+            c2..  x =g= 0.5;
+            Model m /all/;
+            Solve m using QCP min z;
+        """)
+        spec_tiny = build_conic_spec(prob_tiny)
+        self.assertEqual(spec_tiny.cones, [("nonneg", 1), ("soc", 3)])
+        # SOC rows start at index 1 (after the 1 nonneg row); d_scaled = -1.0 => b_0 = 1.5, b_1 = 0.5
+        self.assertAlmostEqual(spec_tiny.b[1], 1.5, places=12)
+        self.assertAlmostEqual(spec_tiny.b[2], 0.5, places=12)
+        self.assertTrue(_in_soc(spec_tiny, [0.5], 1, 4))
+        self.assertTrue(_in_soc(spec_tiny, [1.0], 1, 4))
+        self.assertFalse(_in_soc(spec_tiny, [1.5], 1, 4))
+
+        def _eff_vec(prob: OptimizationProblem, spec, values: dict[str, float]) -> list[float]:
+            name_to_val = {k.lower(): v for k, v in values.items()}
+            return [name_to_val.get(prob.variables[orig].full_name.lower(), 0.0) for orig in spec.eff_to_orig]
+
+        # 3. Ill-conditioned 1e14*sqr(x) + sqr(y) + 0.01*x*y <= 1 keeps rank-2 SOC ('soc', 4), never drops y^2
+        prob_ill = _qcp_from_gams("""
+            Variables x, y, z;
+            Equations obj, c1;
+            obj.. z =e= -y;
+            c1..  1e14*sqr(x) + sqr(y) + 0.01*x*y =l= 1;
+            Model m /all/;
+            Solve m using QCP min z;
+        """)
+        spec_ill = build_conic_spec(prob_ill)
+        self.assertEqual(spec_ill.cones, [("soc", 4)])
+        self.assertTrue(_in_soc(spec_ill, _eff_vec(prob_ill, spec_ill, {"x": 0.0, "y": 0.5}), 0, 4))
+        self.assertFalse(_in_soc(spec_ill, _eff_vec(prob_ill, spec_ill, {"x": 0.0, "y": 2.0}), 0, 4))
+
+        # 4. k = 41 subnormal indefinite (1.7e-162) AND k = 41 ill-conditioned indefinite (1e13) rejected with SolverError
+        from fractions import Fraction as _F
+
+        # Build a 3x3 indefinite block whose 2x2 principal minors are all positive (passes Cauchy-Schwarz, fails 3x3):
+        # x0^2 + x1^2 + x2^2 - 1.5*(x0*x1 + x1*x2 + x0*x2) has eigenvalues (2.75, 2.75, -1.0) on H
+        sub_scale = _F(1.7e-162)
+        quad_sub_41: dict[tuple[int, int], _F] = {(i, i): sub_scale for i in range(41)}
+        for pair in ((0, 1), (1, 2), (0, 2)):
+            quad_sub_41[pair] = _F(-3, 2) * sub_scale
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            check_psd_and_factor_rows(quad_sub_41, 1, "subnormal_41", need_factor=False)
+
+        quad_ill_41: dict[tuple[int, int], _F] = {(i, i): _F(1) for i in range(41)}
+        quad_ill_41[(0, 0)] = _F(10**13)
+        for pair in ((1, 2), (2, 3), (1, 3)):
+            quad_ill_41[pair] = _F(-3, 2)
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            check_psd_and_factor_rows(quad_ill_41, 1, "illcond_41", need_factor=False)
+
+        # 5. Non-dropping guarantee: empty factorization for nonzero poly.quad must raise SolverError
+        with mock.patch("opengams.solvers.clarabel.check_psd_and_factor_rows", return_value=[]):
+            with self.assertRaisesRegex(SolverError, "refusing to drop quadratic terms"):
+                build_conic_spec(prob_small)
+
+    def test_constant_power_domain_and_overflow_guards(self):
+        for base, exp in ((-2.0, 0.5), (-2.0, 1.4), (0.0, -1.0), (1e200, 10.0)):
+            eq = EquationIR(
+                0, "bad_pow", (), EqSense.EQ, is_linear=False,
+                nl_node=NLBinOp("-", NLVar(0), NLBinOp("**", NLConst(base), NLConst(exp))),
+            )
+            with self.subTest(base=base, exp=exp), self.assertRaises(SolverError):
+                extract_quadratic_poly(eq)
+        # Exact integer exponent on negative constant base succeeds cleanly
+        eq_ok = EquationIR(
+            0, "ok_pow", (), EqSense.EQ, is_linear=False,
+            nl_node=NLBinOp("-", NLVar(0), NLBinOp("**", NLConst(-2.0), NLConst(3.0))),
+        )
+        poly_ok = extract_quadratic_poly(eq_ok)
+        self.assertEqual(float(poly_ok.const), 8.0)
+
+    def test_qcp_almost_solved_and_dual_infeasible_verification_gates(self):
+        prob_qcp = _qcp_from_gams(
+            "Variables x, z; Equations o, c; o.. z =e= sqr(x); c.. sqr(x) =l= 4; Model m /all/; Solve m using QCP min z;"
+        )
+        spec_qcp = build_conic_spec(prob_qcp)
+
+        # AlmostSolved with missing obj_val / obj_val_dual -> demoted to UNDECIDED
+        s_missing = SimpleNamespace(status="SolverStatus.AlmostSolved", x=[0.0], z=[0.0, 0.0, 0.0], iterations=5)
+        r_missing = _interpret_clarabel_result(prob_qcp, spec_qcp, s_missing, 0.01, "clarabel")
+        self.assertEqual(r_missing.model_status, UNDECIDED)
+
+        # AlmostSolved with large primal-dual gap -> demoted to UNDECIDED
+        s_bad_gap = SimpleNamespace(
+            status="SolverStatus.AlmostSolved", x=[0.0], z=[0.0, 0.0, 0.0],
+            obj_val=1.0, obj_val_dual=0.99, iterations=5,
+        )
+        r_bad_gap = _interpret_clarabel_result(prob_qcp, spec_qcp, s_bad_gap, 0.01, "clarabel")
+        self.assertEqual(r_bad_gap.model_status, UNDECIDED)
+
+        # AlmostSolved within default tolerances -> LOCALLY_OPTIMAL (never blindly OPTIMAL)
+        s_tight_gap = SimpleNamespace(
+            status="SolverStatus.AlmostSolved", x=[0.0], z=[0.0, 0.0, 0.0],
+            obj_val=0.0, obj_val_dual=-1e-8, iterations=5,
+        )
+        r_tight = _interpret_clarabel_result(prob_qcp, spec_qcp, s_tight_gap, 0.01, "clarabel")
+        self.assertEqual(r_tight.model_status, ModelStatus.LOCALLY_OPTIMAL)
+
+        # AlmostSolved with strict optCa = 0, optCr = 0 and nonzero gap -> demoted to UNDECIDED
+        prob_qcp.options = {"optca": 0.0, "optcr": 0.0}
+        r_strict = _interpret_clarabel_result(prob_qcp, spec_qcp, s_tight_gap, 0.01, "clarabel")
+        self.assertEqual(r_strict.model_status, UNDECIDED)
+
+        def _eff_vec(prob: OptimizationProblem, spec, values: dict[str, float]) -> list[float]:
+            name_to_val = {k.lower(): v for k, v in values.items()}
+            return [name_to_val.get(prob.variables[orig].full_name.lower(), 0.0) for orig in spec.eff_to_orig]
+
+        # QCP DualInfeasible verification gate: infeasible auxiliary point must NOT certify UNBOUNDED
+        prob_unb = _qcp_from_gams(
+            "Variables x, y, z; Equations o, c; o.. z =e= -y; c.. sqr(x) =l= 1; Model m /all/; Solve m using QCP min z;"
+        )
+        spec_unb = build_conic_spec(prob_unb)
+        base_unb = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, UNBOUNDED, message="Clarabel status: DualInfeasible")
+        bad_feas = SimpleNamespace(status="SolverStatus.Solved", x=_eff_vec(prob_unb, spec_unb, {"x": 5.0, "y": 0.0}))
+        r_bad_unb = _verify_qcp_dual_infeasible(prob_unb, spec_unb, base_unb, bad_feas)
+        self.assertEqual(r_bad_unb.model_status, UNDECIDED)
+        self.assertIn("failed verification", r_bad_unb.message)
+
+        # Verified feasible auxiliary point preserves UNBOUNDED
+        base_unb2 = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, UNBOUNDED, message="Clarabel status: DualInfeasible")
+        good_feas = SimpleNamespace(status="SolverStatus.Solved", x=_eff_vec(prob_unb, spec_unb, {"x": 0.5, "y": 0.0}))
+        r_good_unb = _verify_qcp_dual_infeasible(prob_unb, spec_unb, base_unb2, good_feas)
+        self.assertEqual(r_good_unb.model_status, UNBOUNDED)
+
+        # Misjudged cancellation at feasibility point must demote UNBOUNDED to UNDECIDED
+        cancel_unb_src = (
+            "Variables x, y, z; x.lo = 0; x.up = 10; Equations o, c1, c2; "
+            "o.. z =e= -y; c1.. sqr(x) =l= 4; c2.. x =g= (1e16 + 1) - 1e16; "
+            "Model m /all/; Solve m using QCP min z;"
+        )
+        cu_results: list[SolveResult] = []
+
+        def _run_cu(prob_cu: OptimizationProblem, solver_name=None):
+            spec_cu = build_conic_spec(prob_cu)
+            base_cu = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, UNBOUNDED, message="Clarabel status: DualInfeasible")
+            res_cu = _verify_qcp_dual_infeasible(
+                prob_cu, spec_cu, base_cu,
+                SimpleNamespace(status="SolverStatus.Solved", x=_eff_vec(prob_cu, spec_cu, {"x": 0.5, "y": 0.0})),
+            )
+            cu_results.append(res_cu)
+            return res_cu
+
+        with mock.patch.object(DEFAULT_REGISTRY, "solve", side_effect=_run_cu):
+            run_gams(cancel_unb_src)
+        self.assertEqual(len(cu_results), 1)
+        self.assertEqual(cu_results[0].model_status, UNDECIDED)
+        self.assertIn("constants cancel", cu_results[0].message)
+
 
 # ---------------------------------------------------------------------------
 # Live SCIP Tests (executed in CI when pyscipopt is installed)
@@ -654,9 +1005,9 @@ class TestClarabelUnit(unittest.TestCase):
 @unittest.skipUnless(HAS_SCIP, "pyscipopt not installed")
 class TestSCIPLive(unittest.TestCase):
     def test_lp_min_max_and_duals(self):
-        for sense, rel, expected_obj, expected_dual in (
-            ("minimizing", "=g=", 8.0, 2.0),
-            ("maximizing", "=l=", 12.0, 3.0),
+        for sense, rel, expected_obj, expected_dual, expected_rc_x, expected_rc_y in (
+            ("minimizing", "=g=", 8.0, 2.0, 0.0, 1.0),
+            ("maximizing", "=l=", 12.0, 3.0, -1.0, 0.0),
         ):
             src = f"""
                 Positive Variables x, y; Variable z;
@@ -671,6 +1022,8 @@ class TestSCIPLive(unittest.TestCase):
             self.assertEqual((res.solver_name, res.model_status), ("scip", OPTIMAL), res.message)
             self.assertAlmostEqual(res.objective_value, expected_obj, places=6)
             self.assertAlmostEqual(ctx.eqs["c1"].marginal[()], expected_dual, places=5)
+            self.assertAlmostEqual(ctx.vars["x"].marginal[()], expected_rc_x, places=5)
+            self.assertAlmostEqual(ctx.vars["y"].marginal[()], expected_rc_y, places=5)
 
     def test_rmip_and_mip(self):
         src = """
@@ -706,9 +1059,9 @@ class TestSCIPLive(unittest.TestCase):
         """
         r_miqcp = run_gams(src.format(ptype="MIQCP"), solver="scip").solves[-1].result
         r_rmiqcp = run_gams(src.format(ptype="RMIQCP"), solver="scip").solves[-1].result
-        self.assertIn(r_miqcp.model_status, (OPTIMAL, INTEGER_SOL), r_miqcp.message)
+        self.assertEqual(r_miqcp.model_status, INTEGER_SOL, r_miqcp.message)
         self.assertAlmostEqual(r_miqcp.objective_value, 0.16, places=4)
-        self.assertEqual(r_rmiqcp.model_status, OPTIMAL, r_rmiqcp.message)
+        self.assertEqual(r_rmiqcp.model_status, ModelStatus.LOCALLY_OPTIMAL, r_rmiqcp.message)
         self.assertAlmostEqual(r_rmiqcp.objective_value, 0.0, places=4)
 
         # Continuous QCP
@@ -721,7 +1074,7 @@ class TestSCIPLive(unittest.TestCase):
             Solve m using QCP minimizing z;
         """
         r_qcp = run_gams(qcp_src, solver="scip").solves[-1].result
-        self.assertEqual(r_qcp.model_status, OPTIMAL, r_qcp.message)
+        self.assertEqual(r_qcp.model_status, ModelStatus.LOCALLY_OPTIMAL, r_qcp.message)
         # Nearest point on disk of radius 2 to (3, 4) (dist 5) is at dist 3 => sqr dist = 9
         self.assertAlmostEqual(r_qcp.objective_value, 9.0, places=4)
 
@@ -737,7 +1090,7 @@ class TestSCIPLive(unittest.TestCase):
             Solve m using NLP minimizing z;
         """
         r_nlp = run_gams(nlp_src, solver="scip").solves[-1].result
-        self.assertEqual(r_nlp.model_status, OPTIMAL, r_nlp.message)
+        self.assertEqual(r_nlp.model_status, ModelStatus.LOCALLY_OPTIMAL, r_nlp.message)
         self.assertTrue(r_nlp.has_feasible_solution)
 
         minlp_src = """
@@ -752,8 +1105,8 @@ class TestSCIPLive(unittest.TestCase):
         """
         r_minlp = run_gams(minlp_src.format(ptype="MINLP"), solver="scip").solves[-1].result
         r_rminlp = run_gams(minlp_src.format(ptype="RMINLP"), solver="scip").solves[-1].result
-        self.assertIn(r_minlp.model_status, (OPTIMAL, INTEGER_SOL), r_minlp.message)
-        self.assertEqual(r_rminlp.model_status, OPTIMAL, r_rminlp.message)
+        self.assertEqual(r_minlp.model_status, INTEGER_SOL, r_minlp.message)
+        self.assertEqual(r_rminlp.model_status, ModelStatus.LOCALLY_OPTIMAL, r_rminlp.message)
         self.assertLessEqual(r_rminlp.objective_value, r_minlp.objective_value + 1e-4)
 
     def test_infeasible_unbounded_and_options(self):
@@ -805,6 +1158,24 @@ class TestSCIPLive(unittest.TestCase):
         )
         r_zero = run_gams(zero_gap_src, solver="scip").solves[-1].result
         self.assertNotEqual(r_zero.model_status, OPTIMAL, r_zero.message)
+
+        # 4. Subnormal nonconvex MIQCP must NEVER be certified global OPTIMAL
+        sub_miqcp_src = (
+            "Binary Variables x, y; Variable z; Equation o; "
+            "o.. z =e= 1.7e-162*(sqr(x) - sqr(y)); "
+            "Model m /all/; Solve m using MIQCP min z;"
+        )
+        r_sub = run_gams(sub_miqcp_src, solver="scip").solves[-1].result
+        self.assertNotEqual(r_sub.model_status, OPTIMAL, r_sub.message)
+
+        # 5. Nonlinear infeasible model reports LOCALLY_INFEASIBLE (never proven INFEASIBLE / INTEGER_INFEASIBLE)
+        inf_qcp = (
+            "Variables x, z; Equations o, c1, c2; "
+            "o.. z =e= sqr(x); c1.. sqr(x) =l= 1; c2.. x =g= 5; "
+            "Model m /all/; Solve m using QCP min z;"
+        )
+        r_inf_qcp = run_gams(inf_qcp, solver="scip").solves[-1].result
+        self.assertEqual(r_inf_qcp.model_status, ModelStatus.LOCALLY_INFEASIBLE, r_inf_qcp.message)
 
 
 # ---------------------------------------------------------------------------
@@ -969,6 +1340,64 @@ class TestClarabelLive(unittest.TestCase):
         )
         r_zero = run_gams(zero_gap_src, solver="clarabel").solves[-1].result
         self.assertNotEqual(r_zero.model_status, OPTIMAL, r_zero.message)
+
+    def test_scaling_reproducers_live(self):
+        # 1. Small-scale coupled QCP stays bounded (NOT UNBOUNDED)
+        small_src = """
+            Variables x, y, z;
+            Equations o, c;
+            o.. z =e= -x - y;
+            c.. 1e-14*(sqr(x) + x*y + sqr(y)) =l= 1e-14;
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        r_small = run_gams(small_src, solver="clarabel").solves[-1].result
+        self.assertIn(r_small.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_small.message)
+        self.assertAlmostEqual(r_small.objective_value, -2.0 / math.sqrt(3.0), places=4)
+
+        # 2. Tiny diagonal SOC 1e-17*sqr(x) <= 1e-17; x >= 0.5 -> feasible optimal x = 0.5 (NOT INFEASIBLE)
+        tiny_src = """
+            Variables x, z;
+            Equations o, c1, c2;
+            o..  z =e= x;
+            c1.. 1e-17*sqr(x) =l= 1e-17;
+            c2.. x =g= 0.5;
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        r_tiny = run_gams(tiny_src, solver="clarabel").solves[-1].result
+        self.assertIn(r_tiny.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_tiny.message)
+        self.assertAlmostEqual(r_tiny.objective_value, 0.5, places=5)
+
+        # 3. Ill-conditioned 1e14*sqr(x) + sqr(y) + 0.01*x*y <= 1 stays bounded in y (never drops y^2)
+        ill_src = """
+            Variables x, y, z;
+            Equations o, c;
+            o.. z =e= -y;
+            c.. 1e14*sqr(x) + sqr(y) + 0.01*x*y =l= 1;
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        r_ill = run_gams(ill_src, solver="clarabel").solves[-1].result
+        self.assertIn(r_ill.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_ill.message)
+        self.assertAlmostEqual(r_ill.objective_value, -1.0, places=3)
+
+        # 4. k = 41 subnormal indefinite and ill-conditioned indefinite rejected (live numpy eigh path)
+        from fractions import Fraction as _F
+
+        sub_scale = _F(1.7e-162)
+        quad_sub_41 = {(i, i): sub_scale for i in range(41)}
+        for pair in ((0, 1), (1, 2), (0, 2)):
+            quad_sub_41[pair] = _F(-3, 2) * sub_scale
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            check_psd_and_factor_rows(quad_sub_41, 1, "subnormal_41_live", need_factor=False)
+
+        quad_ill_41 = {(i, i): _F(1) for i in range(41)}
+        quad_ill_41[(0, 0)] = _F(10**13)
+        for pair in ((1, 2), (2, 3), (1, 3)):
+            quad_ill_41[pair] = _F(-3, 2)
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            check_psd_and_factor_rows(quad_ill_41, 1, "illcond_41_live", need_factor=False)
 
 
 if __name__ == "__main__":

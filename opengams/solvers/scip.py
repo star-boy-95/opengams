@@ -2,7 +2,8 @@
 
 Linear models (LP, RMIP, MIP) are verified in rational arithmetic through ``opengams.solvers.duality.confirm``.
 Nonlinear and quadratic models (QCP, RMIQCP, MIQCP, NLP, RMINLP, MINLP) are checked against strict primal
-feasibility, integrality, and ``misjudged_rows`` before certifying a solution.
+feasibility, integrality, user ``optCr``/``optCa`` tolerances, and ``misjudged_rows`` without certifying
+unproven global optimality, infeasibility, or unboundedness from floating-point SCIP search.
 """
 
 from __future__ import annotations
@@ -77,6 +78,7 @@ _DEFINITE_STATUSES = (
     ModelStatus.LOCALLY_OPTIMAL,
     ModelStatus.INTEGER_SOLUTION,
     ModelStatus.INFEASIBLE,
+    ModelStatus.LOCALLY_INFEASIBLE,
     ModelStatus.INTEGER_INFEASIBLE,
     ModelStatus.UNBOUNDED,
 )
@@ -217,7 +219,10 @@ def _translate_nl_expr(
             elif op == "abs":
                 built[nid] = abs(arg)
             elif op == "entropy":
-                built[nid] = -arg * scip_mod.log(arg)
+                raise SolverError(
+                    "SCIP adapter does not support nonlinear unary operator 'entropy' "
+                    "(0*log(0) boundary); use 'auglag' or 'ipopt'"
+                )
             else:
                 raise SolverError(f"SCIP adapter does not support nonlinear unary operator {op!r}")
         elif isinstance(node, NLSmoothMin):
@@ -248,12 +253,20 @@ def _translate_nl_expr(
                     )
                 exp_val = float(right)
                 if _is_const(left):
+                    base_val = float(left)
+                    if not math.isfinite(base_val) or not math.isfinite(exp_val):
+                        raise SolverError(f"Non-finite power ({base_val} ** {exp_val}) for SCIP")
+                    if base_val < 0.0 and exp_val != math.trunc(exp_val):
+                        raise SolverError(
+                            f"Domain error in power ({base_val} ** {exp_val}) for SCIP: "
+                            "negative base requires an exact integer exponent"
+                        )
                     try:
-                        val = float(math.pow(float(left), exp_val)) if float(left) >= 0.0 else float(float(left) ** int(round(exp_val)))
-                    except (OverflowError, ValueError) as exc:
-                        raise SolverError(f"Power evaluation error ({left} ** {exp_val}) for SCIP: {exc}") from exc
+                        val = math.pow(base_val, exp_val)
+                    except (OverflowError, ValueError, TypeError) as exc:
+                        raise SolverError(f"Power evaluation error ({base_val} ** {exp_val}) for SCIP: {exc}") from exc
                     if not math.isfinite(val):
-                        raise SolverError(f"Non-finite power ({left} ** {exp_val}) for SCIP")
+                        raise SolverError(f"Non-finite power ({base_val} ** {exp_val}) for SCIP")
                     built[nid] = val
                 elif exp_val == 0.0:
                     built[nid] = 1.0
@@ -268,14 +281,15 @@ def _translate_nl_expr(
     return built[id(root)]
 
 
-def _set_param_safe(model: Any, setter: str, name: str, value: Any) -> None:
+def _set_param_safe(model: Any, setter: str, name: str, value: Any) -> bool:
     fn = getattr(model, setter, None)
     if fn is None:
-        return
+        return False
     try:
         fn(name, value)
+        return True
     except Exception:
-        pass
+        return False
 
 
 def _configure_scip_model(model: Any, pyscipopt_mod: Any, problem: OptimizationProblem, is_pure_lp: bool) -> None:
@@ -313,7 +327,9 @@ def _configure_scip_model(model: Any, pyscipopt_mod: Any, problem: OptimizationP
     if "iterlim" in opts and opts["iterlim"] is not None:
         iterlim = int(opts["iterlim"])  # type: ignore[arg-type]
         if iterlim > 0:
-            _set_param_safe(model, "setLongintParam", "lp/iterlim", iterlim)
+            clamped = min(iterlim, 2**31 - 1)
+            if not _set_param_safe(model, "setIntParam", "lp/iterlim", clamped):
+                _set_param_safe(model, "setParam", "lp/iterlim", clamped)
     if threads := int(opts.get("threads") or 0):  # type: ignore[arg-type]
         cpus = os.cpu_count() or 1
         n_threads = min(threads, cpus) if threads > 0 else max(1, cpus + threads)
@@ -340,6 +356,29 @@ def _eval_equation_level(eq: EquationIR, primal: list[float]) -> float:
         return math.nan
 
 
+def _gap_exceeds_tolerances(
+    obj_val: Optional[float],
+    best_bound: Optional[float],
+    mip_gap: Optional[float],
+    options: Mapping[str, Any],
+    cap: float,
+) -> bool:
+    """Return True if the reported primal-dual gap exceeds user optCa/optCr or the default cap."""
+    optca = max(0.0, float(options["optca"])) if options.get("optca") is not None else 1e-9
+    optcr = max(0.0, float(options["optcr"])) if options.get("optcr") is not None else 1e-6
+    if obj_val is not None and best_bound is not None:
+        abs_gap = abs(obj_val - best_bound)
+        scale = max(1.0, abs(obj_val))
+        allowed = min(cap * scale, max(optca, optcr * abs(obj_val)))
+        ulp_floor = 4.0 * math.ulp(scale)
+        return abs_gap > max(allowed, ulp_floor)
+    if mip_gap is not None:
+        if optca == 0.0 and optcr == 0.0:
+            return mip_gap > 1e-12
+        return mip_gap > max(min(cap, optcr), 1e-12)
+    return False
+
+
 def _interpret_scip_result(
     problem: OptimizationProblem,
     model: Any,
@@ -354,6 +393,7 @@ def _interpret_scip_result(
     status = str(model.getStatus()).lower()
     is_discrete = problem.problem_type in DISCRETE_TYPES and problem.has_discrete_vars
     is_linear_type = problem.problem_type in _LINEAR_TYPES
+    opts = problem.options or {}
     sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
 
     n_sols = int(model.getNSols()) if hasattr(model, "getNSols") else 0
@@ -396,7 +436,7 @@ def _interpret_scip_result(
     mip_gap: Optional[float] = None
     if obj_val is not None and best_bound is not None:
         diff = abs(obj_val - best_bound)
-        mip_gap = 0.0 if diff <= 1e-12 else diff / max(1e-10, abs(obj_val))
+        mip_gap = 0.0 if diff == 0.0 else diff / max(1.0, abs(obj_val))
     elif hasattr(model, "getGap"):
         try:
             raw_gap = float(model.getGap())
@@ -425,23 +465,49 @@ def _interpret_scip_result(
         if not primal:
             solve_status = SolveStatus.TERMINATED_BY_SOLVER
             mstat = ModelStatus.NO_SOLUTION
-        elif is_discrete:
-            mstat = ModelStatus.INTEGER_SOLUTION if (mip_gap is not None and mip_gap > 1e-9) else ModelStatus.OPTIMAL
         elif is_linear_type:
-            mstat = ModelStatus.OPTIMAL
+            if is_discrete:
+                gap_bad = _gap_exceeds_tolerances(obj_val, best_bound, mip_gap, opts, cap=1e-9)
+                mstat = ModelStatus.INTEGER_SOLUTION if gap_bad else ModelStatus.OPTIMAL
+            else:
+                gap_bad = _gap_exceeds_tolerances(obj_val, best_bound, mip_gap, opts, cap=1e-6)
+                if gap_bad:
+                    solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                    mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                else:
+                    mstat = ModelStatus.OPTIMAL
+        elif is_discrete:
+            # MIQCP/MINLP: never certify unproven global OPTIMAL from float SCIP search (matches BonminSolver)
+            mstat = ModelStatus.INTEGER_SOLUTION
         else:
-            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if (mip_gap is not None and mip_gap > 1e-6) else ModelStatus.OPTIMAL
+            # QCP/RMIQCP/NLP/RMINLP: never certify unproven global OPTIMAL from float SCIP search
+            gap_bad = _gap_exceeds_tolerances(obj_val, best_bound, mip_gap, opts, cap=1e-6)
+            if gap_bad:
+                solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
+            else:
+                mstat = ModelStatus.LOCALLY_OPTIMAL
     elif status == "gaplimit":
         if is_discrete and primal:
             mstat = ModelStatus.INTEGER_SOLUTION
         elif primal:
+            solve_status = SolveStatus.TERMINATED_BY_SOLVER
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
         else:
             mstat = ModelStatus.NO_SOLUTION
     elif status == "infeasible":
-        mstat = ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE
+        if is_linear_type:
+            mstat = ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE
+        else:
+            # Float SCIP search on nonlinear models does not prove global/integer infeasibility
+            mstat = ModelStatus.LOCALLY_INFEASIBLE
     elif status == "unbounded":
-        mstat = ModelStatus.UNBOUNDED
+        if is_linear_type:
+            mstat = ModelStatus.UNBOUNDED
+        else:
+            # Float SCIP search on nonlinear models does not prove unboundedness
+            solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
     elif status == "inforunbd":
         solve_status = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.ERROR_UNKNOWN
@@ -510,6 +576,21 @@ def _interpret_scip_result(
                     break
             if rc_ok:
                 reduced_costs = extracted_rc
+        if not reduced_costs and duals:
+            # Derive exact LP reduced costs from verified duals via KKT stationarity (c - A^T y)
+            # when PySCIPOpt does not expose getVarRedcost after solve.
+            derived_rc = [0.0] * problem.num_vars
+            derived_rc[problem.objective_col] = 1.0
+            for eq in problem.equations:
+                if eq.sense == EqSense.FREE:
+                    continue
+                y_i = duals[eq.row]
+                if y_i == 0.0:
+                    continue
+                for col, coef in eq.linear_coeffs.items():
+                    derived_rc[col] -= y_i * float(coef)
+            if all(math.isfinite(val) for val in derived_rc):
+                reduced_costs = [_clean_zero(val, 1e-10) for val in derived_rc]
 
     return SolveResult(
         solver_name=solver_name,
@@ -666,10 +747,15 @@ class SCIPSolver(SolverBackend):
                         terms.append(c * scip_vars[col])
                 if not terms:
                     if not _check_constant_constraint(const_acc, eff_rhs, eq.sense):
+                        infeas_mstat = (
+                            (ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE)
+                            if problem.problem_type in _LINEAR_TYPES
+                            else ModelStatus.LOCALLY_INFEASIBLE
+                        )
                         return SolveResult(
                             solver_name=self.name,
                             solve_status=SolveStatus.NORMAL_COMPLETION,
-                            model_status=ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE,
+                            model_status=infeas_mstat,
                             solve_time=time.perf_counter() - t0,
                             message=f"Constant equation {eq.full_name} is infeasible",
                         )
@@ -685,10 +771,15 @@ class SCIPSolver(SolverBackend):
                 rhs_val = 0.0
                 if _is_const(lhs_expr):
                     if not _check_constant_constraint(float(lhs_expr), 0.0, eq.sense):
+                        infeas_mstat = (
+                            (ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE)
+                            if problem.problem_type in _LINEAR_TYPES
+                            else ModelStatus.LOCALLY_INFEASIBLE
+                        )
                         return SolveResult(
                             solver_name=self.name,
                             solve_status=SolveStatus.NORMAL_COMPLETION,
-                            model_status=ModelStatus.INTEGER_INFEASIBLE if is_discrete else ModelStatus.INFEASIBLE,
+                            model_status=infeas_mstat,
                             solve_time=time.perf_counter() - t0,
                             message=f"Constant equation {eq.full_name} is infeasible",
                         )

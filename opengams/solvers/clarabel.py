@@ -50,6 +50,7 @@ _DEFINITE_STATUSES = (
     ModelStatus.OPTIMAL,
     ModelStatus.LOCALLY_OPTIMAL,
     ModelStatus.INFEASIBLE,
+    ModelStatus.LOCALLY_INFEASIBLE,
     ModelStatus.UNBOUNDED,
 )
 
@@ -251,10 +252,22 @@ def extract_quadratic_poly(eq: EquationIR) -> QuadPoly:
                     polys[nid] = left.multiply(left, ctx)
                 elif left.degree == 0:
                     try:
-                        val = float(float(left.const) ** float(exp))
+                        base_val = float(left.const)
+                        exp_val = float(exp)
                     except (OverflowError, ValueError) as exc:
                         raise SolverError(f"Constant power error in {ctx}: {exc}") from exc
-                    if not math.isfinite(val):
+                    if not math.isfinite(base_val) or not math.isfinite(exp_val):
+                        raise SolverError(f"Non-finite constant power in {ctx}")
+                    if base_val < 0.0 and (exp.denominator != 1 or exp_val != math.trunc(exp_val)):
+                        raise SolverError(
+                            f"Domain error in constant power ({base_val} ** {exp_val}) in {ctx}: "
+                            "negative base requires an exact integer exponent"
+                        )
+                    try:
+                        val = math.pow(base_val, exp_val)
+                    except (OverflowError, ValueError, ZeroDivisionError, TypeError) as exc:
+                        raise SolverError(f"Constant power error in {ctx}: {exc}") from exc
+                    if isinstance(val, complex) or not math.isfinite(val):
                         raise SolverError(f"Non-finite constant power in {ctx}")
                     polys[nid] = QuadPoly(as_written(val), {}, {})
                 else:
@@ -270,29 +283,70 @@ def extract_quadratic_poly(eq: EquationIR) -> QuadPoly:
     return polys[id(root)]
 
 
-def _pivoted_cholesky_rows(
+def _congruence_exps_and_scaled(
     cols: list[int],
     quad: Mapping[tuple[int, int], Fraction],
+    diag: Mapping[int, Fraction],
     sign: int,
     label: str,
-) -> list[list[tuple[int, float]]]:
-    """Pure-Python pivoted Cholesky factorization H = F^T F for symmetric PSD Hessian H."""
+) -> tuple[list[int], list[list[float]]]:
+    """Compute exact power-of-2 diagonal congruence scaling S H S with diagonal in [0.5, 4.0].
+
+    For symmetric Hessian H (representing 0.5 x^T H x = sign * quad) with strictly positive
+    diagonals H_aa = 2 * diag[a] > 0, sets exp_a = floor((bit_length(num) - bit_length(den)) / 2)
+    and shift_a = 2^(-exp_a). Verifies exact 2x2 Cauchy-Schwarz H_ab^2 <= H_aa * H_bb before
+    converting S H S to float64 so tiny, subnormal, and ill-conditioned forms never lose accuracy.
+    """
     k = len(cols)
     pos = {c: idx for idx, c in enumerate(cols)}
-    mat = [[0.0] * k for _ in range(k)]
+    h_diag = [2 * diag[c] for c in cols]
+    exps = [(d.numerator.bit_length() - d.denominator.bit_length()) // 2 for d in h_diag]
+    shifts = [Fraction(2) ** (-e) for e in exps]
+
+    off_exact: dict[tuple[int, int], Fraction] = {}
     for (i, j), val in quad.items():
-        sv = float(sign * val)
-        if sv == 0.0:
+        sv = sign * val
+        if not sv or i == j:
             continue
         a, b = pos[i], pos[j]
-        if a == b:
-            mat[a][a] += 2.0 * sv
-        else:
-            mat[a][b] += sv
-            mat[b][a] += sv
+        if a > b:
+            a, b = b, a
+        off_exact[(a, b)] = off_exact.get((a, b), _ZERO) + sv
 
-    max_diag = max((abs(mat[i][i]) for i in range(k)), default=1.0)
-    tol = 1e-12 * max(1.0, max_diag)
+    mat = [[0.0] * k for _ in range(k)]
+    for a in range(k):
+        try:
+            mat[a][a] = float(h_diag[a] * shifts[a] * shifts[a])
+        except OverflowError as exc:
+            raise SolverError(f"Clarabel cannot represent extreme quadratic scaling in {label}") from exc
+
+    for (a, b), sv in off_exact.items():
+        if not sv:
+            continue
+        if sv * sv > h_diag[a] * h_diag[b]:
+            raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (not PSD)")
+        try:
+            scaled_val = float(sv * shifts[a] * shifts[b])
+        except OverflowError as exc:
+            raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (not PSD)") from exc
+        mat[a][b] = scaled_val
+        mat[b][a] = scaled_val
+    return exps, mat
+
+
+def _pivoted_cholesky_scaled_rows(
+    cols: list[int],
+    scaled_mat: Sequence[Sequence[float]],
+    exps: Sequence[int],
+    label: str,
+) -> list[list[tuple[int, float]]]:
+    """Pure-Python pivoted Cholesky factorization on congruence-scaled PSD matrix S H S = F_s^T F_s."""
+    k = len(cols)
+    mat = [list(row) for row in scaled_mat]
+    max_diag = max((abs(mat[i][i]) for i in range(k)), default=0.0)
+    if max_diag <= 0.0 or not math.isfinite(max_diag):
+        raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (degenerate Hessian)")
+    tol = 1e-12 * max_diag
     perm = list(range(k))
     rows: list[list[tuple[int, float]]] = []
 
@@ -301,7 +355,7 @@ def _pivoted_cholesky_rows(
         pivot = mat[perm[best]][perm[best]]
         if pivot < -tol:
             raise SolverError(
-                f"Clarabel requires convex quadratic forms; {label} is nonconvex (negative pivot {pivot:.3e})"
+                f"Clarabel requires convex quadratic forms; {label} is nonconvex (negative scaled pivot {pivot:.3e})"
             )
         if pivot <= tol:
             for a_idx in range(p, k):
@@ -314,16 +368,26 @@ def _pivoted_cholesky_rows(
         perm[p], perm[best] = perm[best], perm[p]
         rp = perm[p]
         root = math.sqrt(pivot)
-        row_entries: list[tuple[int, float]] = [(cols[rp], root)]
+        row_entries: list[tuple[int, float]] = []
+        unscaled_root = math.ldexp(root, exps[rp])
+        if not math.isfinite(unscaled_root):
+            raise SolverError(f"Clarabel cannot represent extreme quadratic scaling in {label}")
+        if unscaled_root != 0.0:
+            row_entries.append((cols[rp], unscaled_root))
         inv_root = 1.0 / root
         factors: list[tuple[int, float]] = []
         for idx in range(p + 1, k):
             ri = perm[idx]
             val = mat[rp][ri] * inv_root
             if abs(val) > 0.0:
-                row_entries.append((cols[ri], val))
+                unscaled_val = math.ldexp(val, exps[ri])
+                if not math.isfinite(unscaled_val):
+                    raise SolverError(f"Clarabel cannot represent extreme quadratic scaling in {label}")
+                if unscaled_val != 0.0:
+                    row_entries.append((cols[ri], unscaled_val))
                 factors.append((ri, val))
-        rows.append(row_entries)
+        if row_entries:
+            rows.append(row_entries)
         for a_i, (ra, va) in enumerate(factors):
             for rb, vb in factors[a_i:]:
                 mat[ra][rb] -= va * vb
@@ -340,10 +404,12 @@ def check_psd_and_factor_rows(
 ) -> list[list[tuple[int, float]]]:
     """Verify sign * quad (representing 0.5 x^T H x) is PSD and optionally return sparse factor rows F (H = F^T F).
 
-    Uses exact diagonal/off-diagonal checks and ``relaxation._is_psd`` first, with O(k) diagonal
-    fast-path and eigendecomposition (or pure-Python pivoted Cholesky) for SOC factorization.
+    Uses exact diagonal/off-diagonal checks, exact 2x2 Cauchy-Schwarz checks, power-of-2 diagonal
+    congruence scaling S H S, and ``relaxation._is_psd`` before eigendecomposition or pure-Python
+    pivoted Cholesky for SOC factorization.
     """
-    cols = sorted({col for pair in quad for col in pair})
+    nonzero_quad = {(i, j): val for (i, j), val in quad.items() if val}
+    cols = sorted({col for pair in nonzero_quad for col in pair})
     if not cols:
         return []
 
@@ -351,10 +417,8 @@ def check_psd_and_factor_rows(
     diag: dict[int, Fraction] = {c: _ZERO for c in cols}
     has_offdiag = False
     offdiag_col: dict[int, bool] = {c: False for c in cols}
-    for (i, j), val in quad.items():
+    for (i, j), val in nonzero_quad.items():
         sv = sign * val
-        if not sv:
-            continue
         if i == j:
             diag[i] += sv
         else:
@@ -369,10 +433,22 @@ def check_psd_and_factor_rows(
     if not has_offdiag:
         if not need_factor:
             return []
-        return [[(c, math.sqrt(2.0 * float(diag[c])))] for c in cols if diag[c] > 0]
+        out_diag: list[list[tuple[int, float]]] = []
+        for c in cols:
+            if diag[c] > 0:
+                d = 2 * diag[c]
+                exp = (d.numerator.bit_length() - d.denominator.bit_length()) // 2
+                d_scaled = float(d * (Fraction(2) ** (-2 * exp)))
+                val = math.ldexp(math.sqrt(d_scaled), exp)
+                if not math.isfinite(val) or val == 0.0:
+                    raise SolverError(f"Clarabel cannot represent extreme quadratic scaling in {label}")
+                out_diag.append([(c, val)])
+        if not out_diag:
+            raise SolverError(f"Clarabel failed to factorize quadratic form in {label}")
+        return out_diag
 
     col_set = frozenset(cols)
-    exact_psd = _is_psd(dict(quad), col_set, sign)
+    exact_psd = _is_psd(dict(nonzero_quad), col_set, sign)
     k = len(cols)
     if k <= 40 and not exact_psd:
         raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (not PSD)")
@@ -380,43 +456,50 @@ def check_psd_and_factor_rows(
     if not need_factor and exact_psd:
         return []
 
+    # Exact power-of-2 diagonal congruence scaling S H S before float eigendecomposition / Cholesky
+    exps, scaled_mat = _congruence_exps_and_scaled(cols, nonzero_quad, diag, sign, label)
+
     if importlib.util.find_spec("numpy") is not None:
         import numpy as np  # type: ignore
 
-        pos = {c: idx for idx, c in enumerate(cols)}
-        H = np.zeros((k, k), dtype=np.float64)
-        for (i, j), val in quad.items():
-            sv = float(sign * val)
-            if sv == 0.0:
-                continue
-            a, b = pos[i], pos[j]
-            if a == b:
-                H[a, a] += 2.0 * sv
-            else:
-                H[a, b] += sv
-                H[b, a] += sv
-        eigvals, eigvecs = np.linalg.eigh(H)
-        max_eig = max(1.0, float(np.max(eigvals)))
-        min_eig = float(np.min(eigvals))
-        if not exact_psd and min_eig < -1e-11 * max_eig:
+        H_scaled = np.array(scaled_mat, dtype=np.float64)
+        eigvals, eigvecs = np.linalg.eigh(H_scaled)
+        max_scaled_eig = float(np.max(eigvals))
+        min_scaled_eig = float(np.min(eigvals))
+        if not math.isfinite(max_scaled_eig) or not math.isfinite(min_scaled_eig) or max_scaled_eig <= 0.0:
+            raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (degenerate Hessian)")
+        if not exact_psd and min_scaled_eig < -1e-12 * max_scaled_eig:
             raise SolverError(
-                f"Clarabel requires convex quadratic forms; {label} is nonconvex (min eigenvalue {min_eig:.3e})"
+                f"Clarabel requires convex quadratic forms; {label} is nonconvex "
+                f"(scaled min eigenvalue {min_scaled_eig:.3e})"
             )
         if not need_factor:
             return []
-        keep = eigvals > 1e-13 * max_eig
+        keep = eigvals > 1e-13 * max_scaled_eig
         if not np.any(keep):
-            return []
-        F = np.sqrt(eigvals[keep])[:, None] * eigvecs[:, keep].T
+            raise SolverError(f"Clarabel failed to factorize quadratic form in {label}")
+        F_scaled = np.sqrt(eigvals[keep])[:, None] * eigvecs[:, keep].T
         out: list[list[tuple[int, float]]] = []
-        for row_k in range(F.shape[0]):
-            entries = [(cols[idx], float(F[row_k, idx])) for idx in range(k) if F[row_k, idx] != 0.0]
+        for row_k in range(F_scaled.shape[0]):
+            entries: list[tuple[int, float]] = []
+            for idx in range(k):
+                val_s = float(F_scaled[row_k, idx])
+                if val_s != 0.0:
+                    unscaled = math.ldexp(val_s, exps[idx])
+                    if not math.isfinite(unscaled):
+                        raise SolverError(f"Clarabel cannot represent extreme quadratic scaling in {label}")
+                    if unscaled != 0.0:
+                        entries.append((cols[idx], unscaled))
             if entries:
                 out.append(entries)
+        if not out:
+            raise SolverError(f"Clarabel failed to factorize quadratic form in {label}")
         return out
 
-    # Pure-Python pivoted Cholesky fallback (used in zero-dep environments/tests)
-    rows = _pivoted_cholesky_rows(cols, quad, sign, label)
+    # Pure-Python pivoted Cholesky fallback on congruence-scaled matrix (zero-dep environments)
+    rows = _pivoted_cholesky_scaled_rows(cols, scaled_mat, exps, label)
+    if need_factor and not rows:
+        raise SolverError(f"Clarabel failed to factorize quadratic form in {label}")
     return rows if need_factor else []
 
 
@@ -550,30 +633,53 @@ def build_conic_spec(problem: OptimizationProblem) -> ConicSpec:
             factor_rows = check_psd_and_factor_rows(
                 poly.quad, c_sign, f"constraint {eq.full_name}", need_factor=True
             )
-            if factor_rows:
-                c_vec = {col: float(c_sign * coef) for col, coef in poly.lin.items()}
-                d_val = float(c_sign * poly.const)
-                f_max_sq = max((v * v for r_entries in factor_rows for _, v in r_entries), default=0.0)
-                c_max = max((abs(v) for v in c_vec.values()), default=0.0)
-                scale = max(1.0, f_max_sq, c_max, abs(d_val))
-                sqrt_scale = math.sqrt(scale)
-                c_entries = [(orig_to_eff[col], val / scale) for col, val in c_vec.items() if val != 0.0]
-                d_scaled = d_val / scale
+            if not factor_rows:
+                raise SolverError(
+                    f"Clarabel failed to factorize quadratic constraint {eq.full_name}; refusing to drop quadratic terms"
+                )
+            c_vec = {col: float(c_sign * coef) for col, coef in poly.lin.items()}
+            d_val = float(c_sign * poly.const)
+            f_max = max((abs(v) for r_entries in factor_rows for _, v in r_entries), default=0.0)
+            f_max_sq = f_max * f_max
+            c_max = max((abs(v) for v in c_vec.values()), default=0.0)
+            lin_const_scale = max(c_max, abs(d_val))
+            # Prefer scaling by max(|c|, |d|) when positive so d_scaled and c_scaled stay O(1)
+            # relative to the +/- 0.5 SOC lifting constants (preventing 0.5 - d_scaled cancellation
+            # on both tiny constraints like 1e-17*x^2 <= 1e-17 and ill-conditioned 1e14*x^2 + y^2 <= 1).
+            if lin_const_scale > 0.0 and math.isfinite(lin_const_scale):
+                sqrt_lc = math.sqrt(lin_const_scale)
+                if sqrt_lc > 0.0 and math.isfinite(f_max / sqrt_lc) and (f_max / sqrt_lc) <= 1e100:
+                    scale = lin_const_scale
+                else:
+                    scale = max(f_max_sq, lin_const_scale)
+            else:
+                scale = f_max_sq
+            if scale <= 0.0 or not math.isfinite(scale):
+                raise SolverError(
+                    f"Clarabel cannot scale quadratic constraint {eq.full_name} (scale={scale!r})"
+                )
+            sqrt_scale = math.sqrt(scale)
+            c_entries = [(orig_to_eff[col], val / scale) for col, val in c_vec.items() if val != 0.0]
+            d_scaled = d_val / scale
+            if not math.isfinite(d_scaled) or any(not math.isfinite(v) for _, v in c_entries):
+                raise SolverError(
+                    f"Clarabel cannot scale quadratic constraint {eq.full_name} without overflow"
+                )
 
-                # Exact SOC lifting for 0.5 ||F' x||^2 + c'^T x + d' <= 0:
-                # s_0 = 0.5 - d' - c'^T x   => A_0 = c'^T,  b_0 = 0.5 - d'
-                # s_1 = -0.5 - d' - c'^T x  => A_1 = c'^T,  b_1 = -0.5 - d'
-                # s_{2..r+1} = F' x         => A_k = -F'_k, b_k = 0
-                block_rows: list[tuple[list[tuple[int, float]], float]] = [
-                    (c_entries, 0.5 - d_scaled),
-                    (c_entries, -0.5 - d_scaled),
-                ]
-                for f_row in factor_rows:
-                    scaled_entries = [(orig_to_eff[col], -val / sqrt_scale) for col, val in f_row if val != 0.0]
-                    block_rows.append((scaled_entries, 0.0))
-                dual_factor = (-sign if eq.sense == EqSense.LE else sign) / scale
-                soc_blocks.append((len(factor_rows) + 2, block_rows, eq.row, dual_factor))
-                continue
+            # Exact SOC lifting for 0.5 ||F' x||^2 + c'^T x + d' <= 0:
+            # s_0 = 0.5 - d' - c'^T x   => A_0 = c'^T,  b_0 = 0.5 - d'
+            # s_1 = -0.5 - d' - c'^T x  => A_1 = c'^T,  b_1 = -0.5 - d'
+            # s_{2..r+1} = F' x         => A_k = -F'_k, b_k = 0
+            block_rows: list[tuple[list[tuple[int, float]], float]] = [
+                (c_entries, 0.5 - d_scaled),
+                (c_entries, -0.5 - d_scaled),
+            ]
+            for f_row in factor_rows:
+                scaled_entries = [(orig_to_eff[col], -val / sqrt_scale) for col, val in f_row if val != 0.0]
+                block_rows.append((scaled_entries, 0.0))
+            dual_factor = (-sign if eq.sense == EqSense.LE else sign) / scale
+            soc_blocks.append((len(factor_rows) + 2, block_rows, eq.row, dual_factor))
+            continue
 
         # Linear constraint
         eff_const = _ZERO if (obj_shift_row is not None and eq.row == obj_shift_row) else poly.const
@@ -743,6 +849,113 @@ def _eval_equation_level(eq: EquationIR, primal: list[float]) -> float:
         return math.nan
 
 
+def _reconstruct_primal(
+    problem: OptimizationProblem,
+    spec: ConicSpec,
+    raw_x: Any,
+) -> list[float]:
+    """Map Clarabel effective primal vector x back into the full OpenGAMS variable space."""
+    if raw_x is None or len(raw_x) != spec.n_eff:
+        return []
+    try:
+        x_eff = [float(v) for v in raw_x]
+    except (TypeError, ValueError):
+        return []
+    if not all(math.isfinite(v) for v in x_eff):
+        return []
+    primal = [0.0] * spec.n_orig
+    for eff_idx, orig_col in enumerate(spec.eff_to_orig):
+        primal[orig_col] = _clean_zero(x_eff[eff_idx])
+    if spec.obj_eq_row is not None and spec.obj_eq_poly is not None:
+        primal[problem.objective_col] = 0.0
+        rest_val = spec.obj_eq_poly.eval_float(primal)
+        obj_val = -rest_val / spec.obj_eq_az
+        if not math.isfinite(obj_val):
+            return []
+        primal[problem.objective_col] = _clean_zero(obj_val)
+    elif spec.obj_shift != 0.0:
+        primal[problem.objective_col] += spec.obj_shift
+        if not math.isfinite(primal[problem.objective_col]):
+            return []
+    return primal
+
+
+def _almost_solved_within_tol(
+    problem: OptimizationProblem,
+    solution: Any,
+) -> tuple[bool, str]:
+    """Verify Clarabel's primal-dual objective gap on AlmostSolved against optCa/optCr and conservative defaults."""
+    raw_pobj = getattr(solution, "obj_val", None)
+    raw_dobj = getattr(solution, "obj_val_dual", None)
+    if raw_pobj is None or raw_dobj is None:
+        return False, "missing primal/dual objective values on AlmostSolved"
+    try:
+        pobj = float(raw_pobj)
+        dobj = float(raw_dobj)
+    except (TypeError, ValueError):
+        return False, "invalid primal/dual objective values on AlmostSolved"
+    if not (math.isfinite(pobj) and math.isfinite(dobj)):
+        return False, "non-finite primal/dual objective values on AlmostSolved"
+    opts = problem.options or {}
+    optca = max(0.0, float(opts["optca"])) if opts.get("optca") is not None else 1e-9
+    optcr = max(0.0, float(opts["optcr"])) if opts.get("optcr") is not None else 1e-6
+    eff_abs = min(optca, 1e-6)
+    eff_rel = min(optcr, 1e-6)
+    gap = abs(pobj - dobj)
+    allowed = max(eff_abs, eff_rel * max(1.0, abs(pobj), abs(dobj)))
+    if gap <= allowed:
+        return True, f"primal-dual gap={gap:.3e} within tolerance"
+    return False, f"AlmostSolved primal-dual gap={gap:.3e} exceeds tolerance {allowed:.3e}"
+
+
+def _verify_qcp_dual_infeasible(
+    problem: OptimizationProblem,
+    spec: ConicSpec,
+    result: SolveResult,
+    feas_sol: Any,
+) -> SolveResult:
+    """Verify Clarabel's auxiliary feasibility check before certifying QCP UNBOUNDED."""
+    feas_status = str(getattr(feas_sol, "status", "")).split(".")[-1]
+    if feas_status == "PrimalInfeasible":
+        result.model_status = ModelStatus.INFEASIBLE
+        result.message += "; confirmed primal infeasible"
+        return result
+    if feas_status not in ("Solved", "AlmostSolved"):
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += f"; primal feasibility check returned {feas_status}"
+        return result
+    feas_primal = _reconstruct_primal(problem, spec, getattr(feas_sol, "x", None))
+    if not feas_primal:
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += "; primal feasibility check returned no finite point"
+        return result
+    is_feas, max_viol, feas_msg = verify_primal_feasibility(
+        problem,
+        feas_primal,
+        feas_tol=1e-6,
+        check_integrality=False,
+    )
+    if not is_feas:
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += (
+            f"; primal feasibility check point failed verification "
+            f"(max violation={max_viol:.3e}): {feas_msg}"
+        )
+        return result
+    if rows := misjudged_rows(problem, feas_primal):
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+        result.message += (
+            f"; {', '.join(rows[:5])}: constants cancel or are rounded away at feasibility point, "
+            "so Clarabel could not verify unboundedness"
+        )
+        return result
+    return result
+
+
 def _interpret_clarabel_result(
     problem: OptimizationProblem,
     spec: ConicSpec,
@@ -759,10 +972,21 @@ def _interpret_clarabel_result(
     raw_z = getattr(solution, "z", None)
 
     solve_status = SolveStatus.NORMAL_COMPLETION
+    extra_msg = ""
     if status_name == "Solved":
         mstat = ModelStatus.OPTIMAL
     elif status_name == "AlmostSolved":
-        mstat = ModelStatus.OPTIMAL
+        if is_lp:
+            mstat = ModelStatus.OPTIMAL
+        else:
+            ok_gap, gap_note = _almost_solved_within_tol(problem, solution)
+            if ok_gap:
+                mstat = ModelStatus.LOCALLY_OPTIMAL
+                extra_msg = f"; {gap_note}"
+            else:
+                solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                extra_msg = f"; {gap_note}"
     elif status_name == "PrimalInfeasible":
         mstat = ModelStatus.INFEASIBLE
     elif status_name == "AlmostPrimalInfeasible":
@@ -786,20 +1010,10 @@ def _interpret_clarabel_result(
         mstat = ModelStatus.ERROR_UNKNOWN
 
     primal: list[float] = []
-    if raw_x is not None and len(raw_x) == spec.n_eff and mstat in (ModelStatus.OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL):
-        x_eff = [float(v) for v in raw_x]
-        if all(math.isfinite(v) for v in x_eff):
-            primal = [0.0] * spec.n_orig
-            for eff_idx, orig_col in enumerate(spec.eff_to_orig):
-                primal[orig_col] = _clean_zero(x_eff[eff_idx])
-            if spec.obj_eq_row is not None and spec.obj_eq_poly is not None:
-                primal[problem.objective_col] = 0.0
-                rest_val = spec.obj_eq_poly.eval_float(primal)
-                primal[problem.objective_col] = _clean_zero(-rest_val / spec.obj_eq_az)
-            elif spec.obj_shift != 0.0:
-                primal[problem.objective_col] += spec.obj_shift
+    if mstat in (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL):
+        primal = _reconstruct_primal(problem, spec, raw_x)
 
-    if not primal and mstat == ModelStatus.OPTIMAL:
+    if not primal and mstat in (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL):
         solve_status = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.NO_SOLUTION
 
@@ -808,7 +1022,7 @@ def _interpret_clarabel_result(
 
     duals: list[float] = []
     reduced_costs: list[float] = []
-    if mstat == ModelStatus.OPTIMAL and raw_z is not None and len(raw_z) == spec.A_rows_count:
+    if mstat in (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL) and raw_z is not None and len(raw_z) == spec.A_rows_count:
         z_vec = [float(v) for v in raw_z]
         if all(math.isfinite(v) for v in z_vec):
             duals = [0.0] * problem.num_eqs
@@ -816,9 +1030,13 @@ def _interpret_clarabel_result(
                 duals[spec.obj_eq_row] = _clean_zero(1.0 / spec.obj_eq_az, 1e-11)
             for eq_row, kind, factor, z_start, z_end in spec.eq_dual_map:
                 if kind == "linear":
-                    duals[eq_row] = _clean_zero(factor * z_vec[z_start], 1e-11)
+                    val = factor * z_vec[z_start]
+                    if math.isfinite(val):
+                        duals[eq_row] = _clean_zero(val, 1e-11)
                 elif kind == "soc" and z_end - z_start >= 2:
-                    duals[eq_row] = _clean_zero(factor * (z_vec[z_start] + z_vec[z_start + 1]), 1e-11)
+                    val = factor * (z_vec[z_start] + z_vec[z_start + 1])
+                    if math.isfinite(val):
+                        duals[eq_row] = _clean_zero(val, 1e-11)
 
             reduced_costs = [0.0] * spec.n_orig
             for orig_col, factor, z_idx in spec.bound_dual_map:
@@ -836,7 +1054,7 @@ def _interpret_clarabel_result(
         duals=duals,
         iterations=iterations,
         solve_time=elapsed,
-        message=f"Clarabel status: {status_name}",
+        message=f"Clarabel status: {status_name}{extra_msg}",
     )
 
 
@@ -950,14 +1168,7 @@ class ClarabelSolver(SolverBackend):
                 zero_q = np.zeros(spec.n_eff, dtype=np.float64)
                 feas_solver = clarabel.DefaultSolver(zero_P, zero_q, A_csc, b_vec, cones, settings)
                 feas_sol = feas_solver.solve()
-                feas_status = str(getattr(feas_sol, "status", "")).split(".")[-1]
-                if feas_status == "PrimalInfeasible":
-                    result.model_status = ModelStatus.INFEASIBLE
-                    result.message += "; confirmed primal infeasible"
-                elif feas_status not in ("Solved", "AlmostSolved"):
-                    result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
-                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-                    result.message += f"; primal feasibility check returned {feas_status}"
+                result = _verify_qcp_dual_infeasible(problem, spec, result, feas_sol)
             except Exception:
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL

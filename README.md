@@ -46,7 +46,8 @@ pip install "opengams[scip]"      # SCIP global LP/MIP/QCP/NLP/MINLP solver (pys
 pip install "opengams[clarabel]"  # Clarabel conic LP/RMIP/convex QCP solver (clarabel + scipy)
 pip install "opengams[ipopt]"     # IPOPT (cyipopt + numpy); requires system IPOPT library
 pip install "opengams[excel]"     # Built-in gdxxrw and Excel Connect agents (openpyxl)
-pip install "opengams[manage]"    # All of the above (alias: "opengams[all]")
+pip install "opengams[manage]"    # MANAGE-WB workflow stack (solvers + ipopt + excel)
+pip install "opengams[all]"       # All optional solver and Excel extras (solvers + scip + clarabel + ipopt + excel)
 ```
 
 To install from source (including before the first PyPI release):
