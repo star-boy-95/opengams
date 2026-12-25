@@ -49,7 +49,7 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 
 ### Fixed
 
-- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
+- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that stops at its 200-iteration cap without having reached a lower objective is run again from the same start with up to 1000 iterations, so a restart that only needs longer to return no longer rejects a solution. It is not repeated from a closer start, which could certify a saddle. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel on Linux, where a restart needs 270 iterations.
 - **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:
   - Fixed `loses_constants()` float evaluation for unfolded smooth `NLFunction` nodes and prevented exact-zero constant-product folding from dropping `loses_constants()` precision loss on cancelled terms.
 - **Excel lookup error handling & `SUMIF` text-stored numbers (`opengams/gdx/excel.py`)**:

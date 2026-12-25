@@ -504,49 +504,36 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertEqual(ok, certified, why)
             self.assertEqual(relaxations[:2], [1e-10, 0.0])
 
-    def test_unconverged_restart_is_retried_once_from_closer(self):
-        """A capped restart that got no lower says nothing either way; one that got lower warns of a descent."""
+    def test_capped_restart_is_rerun_from_the_same_start_unless_it_got_lower(self):
+        """Never from closer (that certified saddles), and never to let a restart that got lower drift back."""
         import numpy as np
 
+        from opengams.solvers.ipopt import _Run
+
         source = "Variables z, x; Equation e; e.. z =e= sqr(sqr(x) - 1); Model m /all/; Solve m using NLP min z;"
-        # objective and iterations of the first restart (the point has 1e-3), then the outcome of its retry
-        for capped, iterations, retry, certified, x_end in (
-            (2e-3, 200, (0, 0.0, 1.0), True, 1.0),  # converges back
-            (2e-3, 200, (-1, 1e-3, 1.0), False, 1.0),  # capped again
-            (2e-3, 200, (0, -1e-3, -1.0), True, -1.0),  # finds a better point
-            (-1.0, 200, (0, 0.0, 1.0), False, 1.0),  # lower, although infeasible: no retry
-            (2e-3, 30, (0, 0.0, 1.0), False, 1.0),  # stopped short of the cap: no retry
-        ):
-            with self.subTest(capped=capped, iterations=iterations, retry=retry):
+        # objective of the first restart (the point has 1e-3), status of its rerun, certified
+        for capped, rerun, certified in ((2e-3, 0, True), (2e-3, -1, False), (-1.0, 0, False)):
+            with self.subTest(capped=capped, rerun=rerun):
                 session, zeros = self.session(source, None)
-                distances = []
+                restarts = []
 
                 def fake_run(x0, bound_relax, local):
-                    status, z, x, used = 0, 1e-3, 1.0, 200
-                    if local and abs(x0[1] - 1.0) < 0.5:  # restarts around the first point
-                        distances.append(x0[1] - 1.0)
-                        if len(distances) == 1:
-                            status, z, used = -1, capped, iterations
-                        elif len(distances) == 2:
-                            status, gain, x = retry
-                            z += gain
-                    elif local:
-                        z, x = 0.0, x0[1] if abs(x0[1] + 1.0) > 0.5 else -1.0  # restarts around the better point
+                    status, z, used = 0, 1e-3, 5
+                    if local:
+                        restarts.append((float(x0[1]), local))
+                        if len(restarts) == 1:
+                            status, z, used = -1, capped, 200
+                        elif len(restarts) == 2 and capped > 0.0:
+                            status = rerun
                     info = {"status": status, "mult_g": np.array([-1.0]), "mult_x_L": zeros, "mult_x_U": zeros}
-                    return _Run(np.array([z, x]), info, used, 1.0)  # no curvature evidence
-
-                from opengams.solvers.ipopt import _Run
+                    return _Run(np.array([z, 1.0]), info, used, 1.0)  # no curvature evidence
 
                 session._run = fake_run
-                run_, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, False))
-                self.assertEqual((ok, run_.x[1]), (certified, x_end), why)
-                scales = [round(math.log10(abs(d)) + 0.5) for d in distances]
-                if capped < 0.0 or iterations < 200:
-                    self.assertEqual(scales, [-2, -2])  # only the other direction follows
-                elif not certified:
-                    self.assertEqual(scales, [-2, -4, -2])  # one retry, never closer than that
-                else:
-                    self.assertEqual(scales[:2], [-2, -4])
+                _, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, 0))
+                self.assertEqual(ok, certified, why)
+                self.assertEqual([cap for _, cap in restarts], [200, 1000, 200] if capped > 0.0 else [200, 200])
+                if capped > 0.0:
+                    self.assertEqual(restarts[0][0], restarts[1][0])
 
     def test_large_offset_does_not_hide_relaxation(self):
         source = """Variables z, x; Equation e; e.. z =e= 1e9 + 1e9*x + sqr(x); x.lo = 0;
@@ -608,6 +595,13 @@ class TestIPOPT(unittest.TestCase):
                 self.assertEqual(len(lhs), len(rhs))
                 for u, v in zip(lhs, rhs):
                     self.assertAlmostEqual(u, v, places=3)
+
+    def test_saddle_behind_a_stiff_block_is_not_certified(self):
+        source = """Variables z, x, y, u1, u2; Equation e;
+            e.. z =e= power(x,4) - power(y,4) + 1e4*sqr(sqr(u1) + sqr(u2) - 2) + 1e-4*sqr(u1 - 1);
+            x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; Solve m using NLP min z;"""
+        result = run(source, "ipopt").solves[0].result
+        self.assertNotEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
 
     def test_limits_and_failures_are_not_certified(self):
         rosenbrock = """Variables z, x, y; Equation o; o.. z =e= 100*sqr(y - sqr(x)) + sqr(1 - x);
