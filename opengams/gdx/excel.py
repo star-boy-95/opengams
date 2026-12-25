@@ -367,6 +367,7 @@ class _Missing(Exception):
 
 
 _NUM_TEXT = re.compile(r"\s*[+-]?(\d+\.?\d*|\.\d+)([Ee][+-]?\d+)?\s*")
+_PCT_TEXT = re.compile(r"\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[Ee][+-]?\d+)?)\s*%\s*")
 
 
 def _parse_wildcard(pattern: str) -> list[tuple[str, str]]:
@@ -729,6 +730,19 @@ class _Formulas:
         return values
 
     @staticmethod
+    def _cell_as_num(v: Any) -> Optional[float]:
+        """Convert a number or numeric string cell value to finite float, ignoring booleans."""
+        if isinstance(v, bool):
+            return None
+        if isinstance(v, (int, float)):
+            num = float(v)
+            return num if math.isfinite(num) else None
+        if isinstance(v, str) and _NUM_TEXT.fullmatch(v):
+            num = float(v)
+            return num if math.isfinite(num) else None
+        return None
+
+    @staticmethod
     def _criteria_matcher(criteria: Any) -> Callable[[Any], bool]:
         """Build a predicate implementing Excel SUMIF/SUMIFS criteria semantics."""
         if criteria is None:
@@ -739,7 +753,7 @@ class _Formulas:
             num = float(criteria)
             if not math.isfinite(num):
                 raise _Unknown
-            return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and v == num
+            return lambda v: (nv := _Formulas._cell_as_num(v)) is not None and nv == num
         if not isinstance(criteria, str):
             raise _Unknown
         op = "="
@@ -749,12 +763,25 @@ class _Formulas:
                 op = candidate
                 rhs = criteria[len(candidate):]
                 break
+
+        def parse_rhs_num(text: str) -> Optional[tuple[float, bool]]:
+            if _NUM_TEXT.fullmatch(text):
+                val = float(text)
+                if not math.isfinite(val):
+                    raise _Unknown(f"non-finite criteria {criteria!r}")
+                return val, False
+            if pct := _PCT_TEXT.fullmatch(text):
+                val = float(pct.group(1)) / 100.0
+                if not math.isfinite(val):
+                    raise _Unknown(f"non-finite criteria {criteria!r}")
+                return val, True
+            return None
+
         if op in (">", ">=", "<", "<="):
-            if not _NUM_TEXT.fullmatch(rhs):
+            parsed = parse_rhs_num(rhs)
+            if parsed is None:
                 raise _Unknown(f"unsupported criteria {criteria!r}")
-            target = float(rhs)
-            if not math.isfinite(target):
-                raise _Unknown(f"non-finite criteria {criteria!r}")
+            target = parsed[0]
             ops = {
                 ">": lambda x: x > target,
                 ">=": lambda x: x >= target,
@@ -764,24 +791,29 @@ class _Formulas:
             cmp_fn = ops[op]
             return lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and cmp_fn(v)
 
-        def match_eq(v: Any) -> bool:
-            if rhs == "":
-                return v is None or v == ""
-            if any(ch in rhs for ch in "*?~"):
-                return isinstance(v, str) and _wildcard_match(rhs, v)
-            if _NUM_TEXT.fullmatch(rhs):
-                target = float(rhs)
-                if math.isfinite(target):
-                    if isinstance(v, (int, float)) and not isinstance(v, bool):
-                        return v == target
-                    return isinstance(v, str) and v.lower() == rhs.lower()
-            upper = rhs.upper()
-            if upper in ("TRUE", "FALSE"):
-                want_bool = upper == "TRUE"
-                if isinstance(v, bool):
-                    return v is want_bool
-                return isinstance(v, str) and v.lower() == rhs.lower()
-            return isinstance(v, str) and v.lower() == rhs.lower()
+        if rhs == "":
+            match_eq: Callable[[Any], bool] = lambda v: v is None or v == ""
+        elif any(ch in rhs for ch in "*?~"):
+            match_eq = lambda v: isinstance(v, str) and v not in _ERRORS and _wildcard_match(rhs, v)
+        elif (parsed := parse_rhs_num(rhs)) is not None:
+            target, is_pct = parsed
+            if is_pct:
+                rhs_folded = rhs.strip().lower()
+                match_eq = lambda v: (
+                    ((nv := _Formulas._cell_as_num(v)) is not None and nv == target)
+                    or (isinstance(v, str) and v not in _ERRORS and v.strip().lower() == rhs_folded)
+                )
+            else:
+                match_eq = lambda v: (nv := _Formulas._cell_as_num(v)) is not None and nv == target
+        elif (upper := rhs.upper()) in ("TRUE", "FALSE"):
+            want_bool = upper == "TRUE"
+            rhs_folded = rhs.lower()
+            match_eq = lambda v: (
+                (v is want_bool) if isinstance(v, bool) else (isinstance(v, str) and v.lower() == rhs_folded)
+            )
+        else:
+            rhs_folded = rhs.lower()
+            match_eq = lambda v: isinstance(v, str) and v.lower() == rhs_folded
 
         return (lambda v: not match_eq(v)) if op == "<>" else match_eq
 
@@ -801,8 +833,6 @@ class _Formulas:
             matcher = self._criteria_matcher(self._scalar(crit_tree, here))
             crit_cells = self._cells(crit_range, here)
             for value in crit_cells.values():
-                if isinstance(value, str) and value in _ERRORS:
-                    raise _Failed(value)
                 if not isinstance(value, (bool, int, float, str)):
                     raise _Unknown  # dates
             specs.append((crit_cells, cr1, cc1, matcher))
@@ -943,12 +973,13 @@ class _Formulas:
             raise _Failed("#N/A")
         cells = self._cells(args[1], here)
         for value in cells.values():
-            if isinstance(value, str) and value in _ERRORS:
-                raise _Failed(value)
             if not isinstance(value, (bool, int, float, str)):
                 raise _Unknown  # dates
         for r, c in sorted(cells):
-            if self._apply("=", cells[r, c], wanted):
+            val = cells[r, c]
+            if isinstance(val, str) and val in _ERRORS:
+                continue
+            if self._apply("=", val, wanted):
                 return float((r - r1) + (c - c1) + 1)
         raise _Failed("#N/A")
 
@@ -968,12 +999,13 @@ class _Formulas:
             raise _Failed("#REF!")
         keys = self._cells(("range", sheet, r1, c1, r2, c1), here)
         for value in keys.values():
-            if isinstance(value, str) and value in _ERRORS:
-                raise _Failed(value)
             if not isinstance(value, (bool, int, float, str)):
                 raise _Unknown  # dates
         for r, c in sorted(keys):
-            if self._apply("=", keys[r, c], wanted):
+            val = keys[r, c]
+            if isinstance(val, str) and val in _ERRORS:
+                continue
+            if self._apply("=", val, wanted):
                 return self._scalar(("range", sheet, r, target, r, target), here)
         raise _Failed("#N/A")
 
@@ -993,12 +1025,13 @@ class _Formulas:
             raise _Failed("#REF!")
         heads = self._cells(("range", sheet, r1, c1, r1, c2), here)
         for value in heads.values():
-            if isinstance(value, str) and value in _ERRORS:
-                raise _Failed(value)
             if not isinstance(value, (bool, int, float, str)):
                 raise _Unknown  # dates
         for r, c in sorted(heads):
-            if self._apply("=", heads[r, c], wanted):
+            val = heads[r, c]
+            if isinstance(val, str) and val in _ERRORS:
+                continue
+            if self._apply("=", val, wanted):
                 return self._scalar(("range", sheet, target, c, target, c), here)
         raise _Failed("#N/A")
 

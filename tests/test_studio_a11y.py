@@ -322,6 +322,9 @@ class TestStudioAccessibility(unittest.TestCase):
         self.assertIn("X-OpenGAMS-Token", self.html)
         self.assertIn("&quot;", self.html)
         self.assertIn("&#39;", self.html)
+        fmt_match = re.search(r"function fmt\([^)]*\)\s*\{(.*?)\n\}", self.js, re.S)
+        self.assertIsNotNone(fmt_match, "fmt function not found")
+        self.assertIn("escapeHtml(String(v))", fmt_match.group(1))
 
     def test_server_serves_accessible_studio_page(self) -> None:
         server = create_studio_server(host="127.0.0.1", port=0)

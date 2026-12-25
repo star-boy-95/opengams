@@ -223,6 +223,8 @@ class GAMSParser:
             loads=self.pre.loads,
             env=self.pre.env,
             labels=self.pre.labels,
+            aborted_no_error=self.pre.aborted_no_error,
+            compile_log=list(self.pre.log),
         )
 
     def parse_statement(self) -> ast.Statement:
@@ -405,13 +407,13 @@ class GAMSParser:
         return " ".join(parts).strip()
 
     def _switches(self, first_line: int, raw: str) -> DataSwitches:
-        """Where $onDelim, $onEps and $onEpsToZero are active in data that starts in ``first_line``."""
+        """Where $onDelim and $onEps are active in data that starts in ``first_line``."""
         modes = self.pre.modes
-        if not any(value and name in ("delim", "eps", "epstozero") for _, name, value in modes.events):
+        if not any(value and name in ("delim", "eps") for _, name, value in modes.events):
             return DataSwitches()
         lines = range(raw.count("\n") + 1)
         return DataSwitches(
-            *(frozenset(n for n in lines if modes.at(name, first_line + n)) for name in ("delim", "eps", "epstozero"))
+            *(frozenset(n for n in lines if modes.at(name, first_line + n)) for name in ("delim", "eps"))
         )
 
     def _extract_slash_block(self) -> str:
@@ -609,14 +611,11 @@ class GAMSParser:
             is_eps = False
             has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
-                data_line = self.peek_non_nl().line
-                raw_block = self._extract_slash_block()
-                raw = raw_block.strip()
+                raw = self._extract_slash_block().strip()
                 has_data = True
                 if raw:
-                    val_line = data_line + raw_block.count("\n", 0, len(raw_block) - len(raw_block.lstrip()))
-                    is_eps = raw.lower() == "eps" and not self.pre.modes.at("epstozero", val_line)
-                    val = 0.0 if (raw.lower() == "eps" and not is_eps) else _parse_gams_number(raw, name_tok.line, self.acronyms)
+                    is_eps = raw.lower() == "eps"
+                    val = _parse_gams_number(raw, name_tok.line, self.acronyms)
             items.append(
                 ast.ScalarDeclItem(
                     line=name_tok.line,
@@ -2016,11 +2015,10 @@ def _is_scalar_data(raw: str) -> bool:
 
 
 class DataSwitches(NamedTuple):
-    """Lines of a data block, counted from 0, under $onDelim, $onEps, or $onEpsToZero."""
+    """Lines of a data block, counted from 0, under $onDelim or $onEps."""
 
     delim: frozenset[int] = frozenset()
     eps: frozenset[int] = frozenset()
-    epstozero: frozenset[int] = frozenset()
 
 
 def _csv_cells(text: str, line: int) -> list[str]:
@@ -2298,11 +2296,6 @@ def _consume_label_expr(
             if _has_dynamic(tuples) or _has_dynamic(next_factor):
                 tuples = [(MATCH_EXPR + json.dumps(["match", _to_expr_tree(tuples), _to_expr_tree(next_factor)]),)]
             else:
-                if len(tuples) != len(next_factor):
-                    raise ParseError(
-                        f"Matching operator ':' requires equal cardinalities (got {len(tuples)} and {len(next_factor)})",
-                        line,
-                    )
                 tuples = [lhs + rhs for lhs, rhs in zip(tuples, next_factor)]
         else:
             break
@@ -2348,11 +2341,9 @@ def _parse_param_data(
     if dim == 0:
         s = raw.strip()
         if s:
-            val_line = raw.count("\n", 0, len(raw) - len(raw.lstrip()))
             val = _parse_gams_number(s, line, acronyms)
-            is_eps_val = s.lower() == "eps" and val_line not in switches.epstozero
-            data[()] = 0.0 if (s.lower() == "eps" and not is_eps_val) else val
-            if is_eps_val:  # $onEps leaves scalars alone
+            data[()] = val
+            if s.lower() == "eps":  # $onEps leaves scalars alone
                 eps_keys.add(())
         return data, eps_keys
     raw = _undelimited(raw, dim, switches, "parameter", line)
@@ -2388,12 +2379,8 @@ def _parse_param_data(
         if not val_token:
             raise ParseError(f"Malformed parameter data entry: missing value after {tuples[0]!r}", line)
 
-        val_line = raw.count("\n", 0, val_start)
         val = _parse_gams_number(val_token, line, acronyms)
-        is_eps = val_token.lower() == "eps" or (val == 0.0 and bool(switches.eps) and val_line in switches.eps)
-        if is_eps and val_line in switches.epstozero:
-            is_eps = False
-            val = 0.0
+        is_eps = val_token.lower() == "eps" or (val == 0.0 and bool(switches.eps) and raw.count("\n", 0, val_start) in switches.eps)
 
         for tup in tuples:
             if len(tup) < dim and not any(label.startswith((SET_REFERENCE, MATCH_EXPR)) for label in tup):
@@ -2452,10 +2439,9 @@ def _parse_var_data(
                 line,
             )
 
-        val_line = raw.count("\n", 0, val_start)
         val = _parse_gams_number(val_token, line)
-        if val == 0.0 and (val_token.lower() == "eps" or switches.eps and val_line in switches.eps):
-            val = 0.0 if val_line in switches.epstozero else EPS
+        if val == 0.0 and (val_token.lower() == "eps" or switches.eps and raw.count("\n", 0, val_start) in switches.eps):
+            val = EPS
         for tup in tuples:
             attr = tup[-1]
             if attr not in VALID_VAR_DATA_ATTRS:
@@ -2593,9 +2579,6 @@ def _parse_table_body(
 
     def _store(key: tuple[str, ...], text: str, value: float, n: int) -> None:
         is_eps_val = text.lower() == "eps" or (value == 0.0 and n in switches.eps)
-        if is_eps_val and n in switches.epstozero:
-            is_eps_val = False
-            value = 0.0
         data[key] = value
         if is_eps_val:
             eps_keys.add(key)

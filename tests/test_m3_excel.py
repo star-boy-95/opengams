@@ -713,6 +713,61 @@ class FormulaEvaluatorTests(unittest.TestCase):
         self.assertIs(self.eval_warns('=SUMIF(T!A1:A8, ">banana", T!D1:D8)', sheets), excel._Unknown)
         self.assertIs(self.eval_warns('=SUMIF(T!B1:B8, ">=", T!D1:D8)', sheets), excel._Unknown)
 
+    def test_sumif_numbers_stored_as_text_and_percentage_criteria(self) -> None:
+        sheets = {
+            "N": [
+                ["2010", 1, "a"],
+                [2010, 2, "a"],
+                ["010", 10, "b"],
+                [10, 20, "b"],
+                ["-3.5", 4, "c"],
+                [-3.5, 6, "c"],
+                ["1e3", 7, "d"],
+                [1000, 8, "d"],
+                [True, 100, "e"],
+                [False, 200, "e"],
+                [None, 300, "e"],
+            ],
+            "P": [
+                [0.5, 10],
+                [0.25, 20],
+                [0.75, 40],
+                ["0.5", 5],
+                ["50%", 3],
+            ],
+        }
+        # Numbers stored as text match numeric and numeric-string equality/inequality criteria
+        self.assertEqual(self.eval_("=SUMIF(N!A1:A2, 2010, N!B1:B2)", sheets), 3.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A1:A2, "2010", N!B1:B2)', sheets), 3.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A1:A2, "=2010", N!B1:B2)', sheets), 3.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A1:A2, "<>2010", N!B1:B2)', sheets), 0.0)
+        self.assertEqual(self.eval_('=SUMIFS(N!B1:B2, N!A1:A2, 2010, N!C1:C2, "a")', sheets), 3.0)
+        # Relational criteria remain numeric-cell-only per Excel
+        self.assertEqual(self.eval_('=SUMIF(N!A1:A2, ">2000", N!B1:B2)', sheets), 2.0)
+        # Leading zeros, negative decimals, scientific notation
+        self.assertEqual(self.eval_("=SUMIF(N!A3:A4, 10, N!B3:B4)", sheets), 30.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A3:A4, "10", N!B3:B4)', sheets), 30.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A3:A4, "010", N!B3:B4)', sheets), 30.0)
+        self.assertEqual(self.eval_("=SUMIF(N!A5:A6, -3.5, N!B5:B6)", sheets), 10.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A5:A6, "-3.5", N!B5:B6)', sheets), 10.0)
+        self.assertEqual(self.eval_("=SUMIF(N!A7:A8, 1000, N!B7:B8)", sheets), 15.0)
+        self.assertEqual(self.eval_('=SUMIF(N!A7:A8, "1e3", N!B7:B8)', sheets), 15.0)
+        # Booleans and blanks must NOT match 1 or 0
+        self.assertEqual(self.eval_("=SUMIF(N!A9:A11, 1, N!B9:B11)", sheets), 0.0)
+        self.assertEqual(self.eval_("=SUMIF(N!A9:A11, 0, N!B9:B11)", sheets), 0.0)
+        # Percentage criteria parse accurately as value / 100
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, "50%", P!B1:B3)', sheets), 10.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, "=50%", P!B1:B3)', sheets), 10.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, "<>50%", P!B1:B3)', sheets), 60.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, ">50%", P!B1:B3)', sheets), 40.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, ">=50%", P!B1:B3)', sheets), 50.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A3, "<50%", P!B1:B3)', sheets), 20.0)
+        self.assertEqual(self.eval_('=SUMIF(P!A1:A5, "50%", P!B1:B5)', sheets), 18.0)
+        # Non-finite / unsupported percentage criteria fail safe with warning
+        self.assertIs(self.eval_warns('=SUMIF(P!A1:A3, ">1e309%", P!B1:B3)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=SUMIF(P!A1:A3, "1e309%", P!B1:B3)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=SUMIF(P!A1:A3, ">bad%", P!B1:B3)', sheets), excel._Unknown)
+
     def test_index_match_vlookup(self) -> None:
         sheets = {
             "Tbl": [
@@ -922,7 +977,7 @@ class FormulaEvaluatorTests(unittest.TestCase):
         }
         for formula in (
             "=SUM(Bad!A1:E1)", "=AVERAGE(Bad!A1:E1)", "=MIN(Bad!A1:E1)", "=MAX(Bad!A1:E1)",
-            '=SUMIF(Bad!D1:D1, "ok", Bad!A1:A1)', '=SUMIF(Bad!A1:A1, ">0", Bad!E1:E1)',
+            '=SUMIF(Bad!D1:D1, "ok", Bad!A1:A1)', '=SUMIF(Bad!B1:B1, ">0", Bad!E1:E1)',
             '=SUMIFS(Bad!A1:A1, Bad!D1:D1, "ok")',
             "=INDEX(Bad!A1:E1, 1)", '=MATCH("ok", Bad!A1:D1, 0)',
             '=VLOOKUP("ok", Bad!D1:E1, 1, FALSE)',  # control check below
@@ -951,6 +1006,65 @@ class FormulaEvaluatorTests(unittest.TestCase):
                 formula = tmpl.format(c=bad_cell)
                 with self.subTest(formula):
                     self.assertIs(self.eval_warns(formula, sheets), excel._Unknown)
+
+    def test_lookup_and_sumif_skip_nonmatching_errors_but_fail_safe_on_unknown(self) -> None:
+        sheets = {
+            "H": [
+                ["#N/A", "=1/0", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "x"],
+                [1, 2, 3, 4, 5, 6, 7],
+            ],
+            "V": [
+                ["#N/A", 10],
+                ["=1/0", 20],
+                ["x", 7],
+                ["bad_ret", "=1/0"],
+            ],
+            "SF": [
+                ["#N/A", "=1/0", 100],
+                ["=1/0", 5, 200],
+                ["x", 10, 7],
+                ["y", 15, "=1/0"],
+            ],
+            "U": [
+                ["=NOW()", "x"],
+                [1, 7],
+            ],
+            "UV": [
+                ["=NOW()", 10],
+                ["x", 7],
+            ],
+            "Cyc": [
+                ["=A1+1", "x"],
+                [1, 7],
+            ],
+        }
+        # Non-matching error cells (#N/A, #DIV/0!, etc.) are skipped in HLOOKUP, VLOOKUP, MATCH, SUMIF, SUMIFS
+        self.assertEqual(self.eval_('=HLOOKUP("x", H!A1:G2, 2, FALSE)', sheets), 7)
+        self.assertEqual(self.eval_('=VLOOKUP("x", V!A1:B4, 2, FALSE)', sheets), 7)
+        self.assertEqual(self.eval_('=MATCH("x", V!A1:A4, 0)', sheets), 3.0)
+        self.assertEqual(self.eval_('=MATCH("x", H!A1:G1, 0)', sheets), 7.0)
+        self.assertEqual(self.eval_('=SUMIF(SF!A1:A3, "x", SF!C1:C3)', sheets), 7.0)
+        self.assertEqual(self.eval_('=SUMIF(SF!B1:B3, ">0", SF!C1:C3)', sheets), 207.0)
+        self.assertEqual(self.eval_('=SUMIF(SF!A1:A3, "<>#N/A", SF!C1:C3)', sheets), 207.0)
+        self.assertEqual(self.eval_('=SUMIF(SF!A1:A3, "*", SF!C1:C3)', sheets), 7.0)
+        self.assertEqual(self.eval_('=SUMIFS(SF!C1:C3, SF!A1:A3, "x", SF!B1:B3, ">0")', sheets), 7.0)
+        self.assertEqual(self.eval_('=SUMIF(SF!A1:A1, ">0", SF!C1:C1)', sheets), 0.0)
+
+        # Matched error return/sum cells MUST still propagate errors with warning
+        self.assertEqual(self.eval_warns('=VLOOKUP("bad_ret", V!A1:B4, 2, FALSE)', sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns('=SUMIF(SF!A1:A4, "y", SF!C1:C4)', sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(
+            self.eval_warns('=SUMIFS(SF!C1:C4, SF!A1:A4, "y", SF!B1:B4, ">0")', sheets, r"#DIV/0!"),
+            "#DIV/0!",
+        )
+
+        # CRITICAL FAIL-SAFE: _Unknown cells (=NOW(), circular ref) in lookup/criteria ranges MUST fail safe
+        self.assertIs(self.eval_warns('=HLOOKUP("x", U!A1:B2, 2, FALSE)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=HLOOKUP("x", Cyc!A1:B2, 2, FALSE)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=VLOOKUP("x", UV!A1:B2, 2, FALSE)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=MATCH("x", UV!A1:A2, 0)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=SUMIF(UV!A1:A2, "x", UV!B1:B2)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=SUMIFS(UV!B1:B2, UV!A1:A2, "x")', sheets), excel._Unknown)
 
 
 if __name__ == "__main__":

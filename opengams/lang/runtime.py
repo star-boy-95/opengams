@@ -402,6 +402,10 @@ class GAMSRuntime:
         self._source_labels = program.labels
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
+        if program.aborted_no_error:
+            for msg in program.compile_log:
+                self._print(msg)
+            return self.ctx
         try:
             for stmt in program.statements:
                 self._exec_top(stmt, program)
@@ -867,15 +871,12 @@ class GAMSRuntime:
                 target.add(pk)
             target.arrange(self.rank)
         else:
-            eps_to_zero = bool(self._mode("epstozero", line))
             acc: dict[Key, float] = {}
             for k, v in src_items:
                 pk = tuple(k[s] for s in mapping) if mapping else ()
                 if not self._key_in_symbol_domain(target, pk, line):
                     continue
                 acc[pk] = arith_add(acc[pk], v) if pk in acc else v
-            if eps_to_zero:
-                acc = {pk: (0.0 if is_eps(v) else v) for pk, v in acc.items()}
             target.clear()
             target.update(acc.items())
         self.ctx.assigned.add(target.name)
@@ -1178,11 +1179,6 @@ class GAMSRuntime:
         if kind == "match":
             left = self._eval_match_tree(node[1], line)
             right = self._eval_match_tree(node[2], line)
-            if len(left) != len(right):
-                raise EvaluationError(
-                    f"Matching operator ':' requires equal cardinalities (got {len(left)} and {len(right)})",
-                    line,
-                )
             return [l + r for l, r in zip(left, right)]
         raise EvaluationError(f"Invalid label expression node {kind!r}", line)
 
@@ -1887,7 +1883,6 @@ class GAMSRuntime:
         sets: dict[str, tuple[int, set[Key]]] = {}  # dimension and elements after this load
         staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
         messages: list[str] = []
-        eps_to_zero = bool(self._mode("epstozero", line)) if line else False
         uni = bool(self._mode("uni", line)) if line else False
         for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
             name = self.ctx.resolve_set_name(item.target)
@@ -1986,14 +1981,6 @@ class GAMSRuntime:
             )
             if dropped:
                 messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
-            if eps_to_zero:
-                if symbol.kind == "par":
-                    records = {k: v for k, v in records.items() if not is_eps(v)}
-                elif symbol.kind in ("var", "equ"):
-                    records = {
-                        k: tuple(0.0 if is_eps(v) else v for v in vals)
-                        for k, vals in records.items()
-                    }
             if kind == "set":
                 elements = {tuple(map(str.lower, key)) for key in records}
                 if not replace:

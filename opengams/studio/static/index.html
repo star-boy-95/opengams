@@ -445,7 +445,7 @@ function initTabKeyboardNavigation() {
 
 function fmt(v) {
   if (v === null || v === undefined) return "—";
-  if (typeof v === "string") return v;
+  if (typeof v === "string") return escapeHtml(String(v));
   if (Math.abs(v) < 1e-10) return ".";
   return Number(v).toLocaleString(undefined, { maximumFractionDigits: 4 });
 }

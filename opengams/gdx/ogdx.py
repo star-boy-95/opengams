@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EQU_TYPES, MAX_DIM, domain_dimension
+from opengams.gdx.model import EPS, EQU_TYPES, MAX_DIM, domain_dimension, is_eps
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -60,6 +60,8 @@ def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:
 def context_to_ogdx_dict(
     ctx: ExecutionContext,
     symbols: Optional[list[str]] = None,
+    *,
+    eps_to_zero: bool = False,
 ) -> dict[str, Any]:
     """Serialize an ExecutionContext into a 100% load_ogdx-compatible OGDX dictionary."""
     want = {s.lower() for s in symbols} if symbols is not None else None
@@ -92,7 +94,11 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         entries = [
-            {"key": list(k), "value": _clean_num(v) if v else "EPS"} for k, v in sym.values.items()
+            {
+                "key": list(k),
+                "value": 0.0 if (eps_to_zero and is_eps(v)) else (_clean_num(v) if v else "EPS"),
+            }
+            for k, v in sym.values.items()
         ]
         payload["parameters"][name] = {
             "domain": flat(sym.domain),
@@ -148,10 +154,12 @@ def save_ogdx(
     ctx: ExecutionContext,
     path: str | Path,
     symbols: Optional[list[str]] = None,
+    *,
+    eps_to_zero: bool = False,
 ) -> Path:
     """Save sets, parameters, variables, and equations from ctx into an OGDX JSON file."""
     target = Path(path)
-    payload = context_to_ogdx_dict(ctx, symbols=symbols)
+    payload = context_to_ogdx_dict(ctx, symbols=symbols, eps_to_zero=eps_to_zero)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     return target
@@ -161,6 +169,8 @@ def load_ogdx(
     ctx: ExecutionContext,
     path: str | Path,
     symbols: Optional[list[str]] = None,
+    *,
+    _param_records: Optional[dict[str, dict[tuple[str, ...], float]]] = None,
 ) -> set[str]:
     """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext.
 
@@ -406,9 +416,16 @@ def load_ogdx(
         if sym is None:
             sym = ParamSymbol(name=low, domain=dom, description=desc, is_scalar=is_scalar)
         sym.clear()
-        for key, is_eps, val in parsed_entries:
-            if is_eps or val is not None:
-                sym.set(key, val or 0.0, is_eps)
+        raw_recs: dict[tuple[str, ...], float] = {}
+        for key, is_eps_flag, val in parsed_entries:
+            if is_eps_flag:
+                sym.set(key, 0.0, True)
+                raw_recs[key] = EPS
+            elif val is not None:
+                sym.set(key, val, False)
+                raw_recs[key] = float(val) + 0.0
+        if _param_records is not None:
+            _param_records[low] = raw_recs
         ctx.params[low] = sym
 
     for low, dom, vtype, desc, parsed_vrecs in staged_vars:

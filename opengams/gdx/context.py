@@ -23,8 +23,17 @@ class OgdxFile:
 
     def __init__(self, path: str) -> None:
         ctx = ExecutionContext()
-        load_ogdx(ctx, path)
-        self.symbols = SymbolTable(export_symbols(ctx, {}))
+        param_records: dict[str, dict[Key, float]] = {}
+        load_ogdx(ctx, path, _param_records=param_records)
+        exported = export_symbols(ctx, {})
+        for sym in exported:
+            if sym.kind == "par" and sym.name.lower() in param_records:
+                raw = param_records[sym.name.lower()]
+                sym.records = raw
+                if raw and sym.dim == 0:
+                    sym.dim = len(next(iter(raw)))
+                    sym.domain = ["*"] * sym.dim
+        self.symbols = SymbolTable(exported)
         self.uels = list(dict.fromkeys(label for s in self.symbols.values() for label in s.labels()))
 
     def load(self, name: str) -> GdxSymbol:
@@ -201,7 +210,7 @@ def unload(
         for name in names:
             if name not in symbol_names(ctx):
                 raise OpenGAMSError(f"Cannot unload undeclared symbol {name!r}")
-        save_ogdx(ctx, path, symbols=names or None)
+        save_ogdx(ctx, path, symbols=names or None, eps_to_zero=eps_to_zero)
         return
     folder = os.path.dirname(path)
     if folder:
@@ -210,7 +219,7 @@ def unload(
     if eps_to_zero:
         for sym in symbols:
             if sym.kind == "par":
-                sym.records = {k: v for k, v in sym.records.items() if not is_eps(v)}
+                sym.records = {k: (0.0 if is_eps(v) else v) for k, v in sym.records.items()}
             elif sym.kind in ("var", "equ"):
                 sym.records = {
                     k: tuple(0.0 if is_eps(v) else v for v in vals)
