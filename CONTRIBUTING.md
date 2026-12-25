@@ -14,7 +14,7 @@ pip install -e .
 pip install -e ".[solvers]"   # highspy + scipy
 pip install -e ".[ipopt]"     # opengams-ipopt (or cyipopt) + numpy
 pip install -e ".[excel]"     # openpyxl
-pip install -e ".[manage]"    # all optional solver/Excel extras combined (alias: ".[all]")
+pip install -e ".[manage]"    # solvers, IPOPT and Excel (".[all]" adds pyscipopt and clarabel)
 pip install -e ".[dev]"       # build, twine, ruff
 
 # Run the unit, regression, and randomized verification suite

@@ -1008,10 +1008,18 @@ class TestPublishIpoptWorkflow(unittest.TestCase):
             '.path == ".github/workflows/build-ipopt-wheels.yml"',
             '.conclusion == "success"',
             '.head_branch == "main"',
-            '.event == "workflow_dispatch" or .event == "push"',
+            '.event == "workflow_dispatch"',
+            '[[ "${GITHUB_REF}" == refs/tags/v* ]]',
+            '/compare/${head_sha}...${GITHUB_SHA}',
+            '.status == "identical" or .status == "ahead"',
+            "length < 300",
+            'startswith("packages/opengams-ipopt/")',
+            '. == ".github/workflows/build-ipopt-wheels.yml"',
+            'if tag != "v" + found[0][1]:',
             "twine check --strict",
         ):
             self.assertIn(required, verify)
+        self.assertNotIn('.event == "push"', verify)
 
 
 class TestIpoptExtraMarkers(unittest.TestCase):

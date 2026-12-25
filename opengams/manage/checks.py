@@ -292,7 +292,7 @@ def superseded_solves(records: Sequence[Mapping[str, Any]]) -> set[int]:
             rec.get("num_eqs"),
             rec.get("num_vars"),
         )
-        return None if None in parts else parts
+        return None if any(p is None or not str(p).strip() for p in parts) else parts
 
     superseded: set[int] = set()
     next_solved = False  # the following record succeeded, by itself or through its own retry

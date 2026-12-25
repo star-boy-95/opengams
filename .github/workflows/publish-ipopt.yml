@@ -1,7 +1,10 @@
 name: Publish opengams-ipopt to PyPI
 
 # Uploads the already-tested wheels of one successful build-ipopt-wheels.yml run
-# on main. Uses PyPI Trusted Publishing (OIDC) — no API tokens required.
+# on main to the matching release tag: the wheel version must equal the tag
+# (opengams-ipopt releases in step with opengams), and the build must be of the
+# tagged commit, or of an ancestor with identical wheel sources.
+# Uses PyPI Trusted Publishing (OIDC) — no API tokens required.
 # One-time setup: on PyPI (https://pypi.org/manage/account/publishing/), register
 # a (pending) Trusted Publisher for project `opengams-ipopt`, owner `star-boy-95`,
 # repo `opengams`, workflow `publish-ipopt.yml`, environment `pypi`.
@@ -31,13 +34,14 @@ jobs:
       contents: read
       actions: read
     steps:
-      - name: Require a successful wheel build of main in this repository
+      - name: Require a release tag and a wheel build of its sources
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_ID: ${{ inputs.run_id }}
         run: |
           set -euo pipefail
+          [[ "${GITHUB_REF}" == refs/tags/v* ]] || { echo "Dispatch from a v* release tag, not ${GITHUB_REF}" >&2; exit 1; }
           [[ "${RUN_ID}" =~ ^[0-9]+$ ]] || { echo "run_id must be all digits" >&2; exit 1; }
           gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}" > run.json
           jq '{path, conclusion, head_branch, event, head_sha}' run.json
@@ -47,8 +51,17 @@ jobs:
             and .path == ".github/workflows/build-ipopt-wheels.yml"
             and .conclusion == "success"
             and .head_branch == "main"
-            and (.event == "workflow_dispatch" or .event == "push")
+            and .event == "workflow_dispatch"
           ' run.json
+          head_sha="$(jq -er .head_sha run.json)"
+          # The compare API lists at most 300 files, so a full list may be truncated: fail closed.
+          gh api "repos/${GITHUB_REPOSITORY}/compare/${head_sha}...${GITHUB_SHA}" > compare.json
+          jq -e '
+            (.status == "identical" or .status == "ahead")
+            and (.files | type == "array" and length < 300)
+            and all(.files[] | .filename, (.previous_filename // empty);
+              (startswith("packages/opengams-ipopt/") or . == ".github/workflows/build-ipopt-wheels.yml") | not)
+          ' compare.json || { echo "Run ${RUN_ID} did not build the wheel sources of ${GITHUB_REF_NAME}" >&2; exit 1; }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: opengams-ipopt-wheel-*
@@ -59,9 +72,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Require one wheel per platform, all of one version
+      - name: Require one wheel per platform, all of the tagged version
         run: |
           python - <<'PY'
+          import os
           import pathlib
           import re
           import sys
@@ -80,6 +94,9 @@ jobs:
               or len({m[1] for m in found}) != 1
           ):
               sys.exit(f"Expected one wheel per platform {expected} of one version, got {names}")
+          tag = os.environ["GITHUB_REF_NAME"]
+          if tag != "v" + found[0][1]:
+              sys.exit(f"Wheel version {found[0][1]} does not match tag {tag}")
           print("\n".join(names))
           PY
       - name: Validate distribution metadata with twine
