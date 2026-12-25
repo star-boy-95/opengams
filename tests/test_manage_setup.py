@@ -201,6 +201,17 @@ class XmlSettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(OpenGAMSError, "Invalid control GAMS name"):
             parse_manage_xml_text(bad_ctrl)
 
+        # Absolute paths rejected in relative model fields (gmsFile, optdir)
+        for bad_xml in (
+            '<Manage><Task name="Baseline" gmsFile="/etc/passwd"/></Manage>',
+            '<Manage><Task name="Baseline" gmsFile="C:/Windows/run.gms"/></Manage>',
+            '<Manage><Task name="Baseline" gmsFile="run.gms" optdir="/tmp"/></Manage>',
+            '<Manage><Task name="Baseline" gmsFile="run.gms" gamsArgs="optdir=/tmp"/></Manage>',
+        ):
+            with self.subTest(bad_xml=bad_xml):
+                with self.assertRaisesRegex(OpenGAMSError, "Absolute path"):
+                    parse_manage_xml_text(bad_xml)
+
         with tempfile.TemporaryDirectory() as tmp:
             xml_file = Path(tmp) / "manage.xml"
             xml_file.write_text(SYNTHETIC_MANAGE_XML, encoding="utf-8")
@@ -451,8 +462,16 @@ class SetupProjectTests(unittest.TestCase):
             )
         self.assertEqual(list(existing.iterdir()), [])
 
-        # Also test fallback preflight directly when openpyxl is missing
+        # Also test fallback preflight directly: passes when IPOPT + openpyxl are available
+        # and fails with zero files created when openpyxl is missing.
         fallback_dir = self.root / "fallback_project"
+        with (
+            mock.patch("opengams.solvers.ipopt.IPOPTSolver.is_available", return_value=True),
+            mock.patch("opengams.manage.setup.importlib.util.find_spec", return_value=object()),
+        ):
+            setup_mod._fallback_preflight_check(target_dir=fallback_dir)
+        self.assertFalse(fallback_dir.exists())
+
         with mock.patch("opengams.manage.setup.importlib.util.find_spec", return_value=None):
             with self.assertRaisesRegex(OpenGAMSError, "openpyxl"):
                 setup_mod._fallback_preflight_check(target_dir=fallback_dir)
@@ -558,6 +577,11 @@ class SetupProjectTests(unittest.TestCase):
         ti_fifo.type = tarfile.FIFOTYPE
         attacks.append(("fifo", [(ti_fifo, None)]))
 
+        # 8. File/dir collision (file "a" followed by nested "a/b.gms")
+        ti_file_a = tarfile.TarInfo(name="MANAGE-WB-4de012a/a")
+        ti_child_b = tarfile.TarInfo(name="MANAGE-WB-4de012a/a/b.gms")
+        attacks.append(("file_dir_collision", [(ti_file_a, b"file"), (ti_child_b, b"* nested")]))
+
         for label, extra in attacks:
             with self.subTest(attack=label):
                 arch, digest = _make_tarball(
@@ -605,6 +629,21 @@ class SetupProjectTests(unittest.TestCase):
         # Re-applying patches directly to the already-patched model is a strict no-op
         second_patch_run = setup_mod._apply_portability_patches(project_dir / "model")
         self.assertEqual(second_patch_run, [])
+
+        # Nested $ifthen/$endif inside a %system.filesys% block must not prematurely clear guard
+        nested_filesys = (
+            "$iftheni %system.filesys%==UNIX\n"
+            "$ifthen %debug%==1\n"
+            "$log unix debug\n"
+            "$endif\n"
+            "$call cp a b\n"
+            "$else\n"
+            "$call copy /y a b\n"
+            "$endif\n"
+        )
+        patched_nested, nested_ids = setup_mod._patch_gms_text(nested_filesys)
+        self.assertEqual(nested_ids, [])
+        self.assertEqual(patched_nested, nested_filesys)
 
         # Customize manage.toml and add artifacts to runs/ and inputs/
         custom_settings = ManageSettings(country="SYN", start_year=2020, end_year=2040, scenarios=("none",))

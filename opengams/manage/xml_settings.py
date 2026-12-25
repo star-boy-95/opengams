@@ -24,6 +24,7 @@ except ModuleNotFoundError:  # pragma: no cover - exercised directly via _parse_
 MAX_XML_BYTES = 10 * 1024 * 1024  # 10 MiB safety limit
 
 _GAMS_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _FORBIDDEN_VALUE_CHARS = frozenset('$%"\';`|&<>\\')
 _FORBIDDEN_LINE_SEPS = frozenset("\r\n\x0b\x0c\x85\u2028\u2029")
 _FORBIDDEN_SEQUENCES = ("/*", "*/", "!!")
@@ -143,7 +144,13 @@ def sanitize_gams_name(name: str) -> str:
     return name
 
 
-def sanitize_gams_value(value: Any, *, field_name: str = "value", is_path: bool = False) -> str:
+def sanitize_gams_value(
+    value: Any,
+    *,
+    field_name: str = "value",
+    is_path: bool = False,
+    allow_absolute: bool = True,
+) -> str:
     """Validate and normalize a value destined for a GAMS ``$setglobal`` directive.
 
     Rejects newlines, ASCII control characters, GAMS directive/macro characters
@@ -187,8 +194,12 @@ def sanitize_gams_value(value: Any, *, field_name: str = "value", is_path: bool 
         raise OpenGAMSError(f"Value for {field_name!r} must not start with '*'")
 
     if is_path and stripped:
-        parts = PurePosixPath(stripped).parts
-        if any(part == ".." for part in parts):
+        pure = PurePosixPath(stripped)
+        if not allow_absolute and (pure.is_absolute() or _WIN_DRIVE_RE.match(stripped)):
+            raise OpenGAMSError(
+                f"Absolute path is not allowed in GAMS setting {field_name!r}: {stripped!r}"
+            )
+        if any(part == ".." for part in pure.parts):
             raise OpenGAMSError(
                 f"Path traversal '..' is not allowed in GAMS setting {field_name!r}: {stripped!r}"
             )
@@ -451,7 +462,7 @@ def _extract_optdir(task_elem: ET.Element) -> str:
             optdir = m.group(1).strip().strip("\"'")
     if not optdir:
         return "opt"
-    return sanitize_gams_value(optdir, field_name="optdir", is_path=True)
+    return sanitize_gams_value(optdir, field_name="optdir", is_path=True, allow_absolute=False)
 
 
 def parse_manage_xml_text(xml_text: str, *, source_path: Optional[Path] = None) -> ManageXmlSchema:
@@ -492,7 +503,7 @@ def parse_manage_xml_text(xml_text: str, *, source_path: Optional[Path] = None) 
             or _child_text_ci(task_elem, "gmsFile", "file", "model", "script")
             or _DEFAULT_GMS_FILES.get(step, "run.gms")
         ).strip()
-        gms_file = sanitize_gams_value(gms_file, field_name="gms_file", is_path=True)
+        gms_file = sanitize_gams_value(gms_file, field_name="gms_file", is_path=True, allow_absolute=False)
         optdir = _extract_optdir(task_elem)
 
         controls: dict[str, XmlControl] = {}
@@ -556,7 +567,9 @@ class ManageSettings:
         self.gtap_version = sanitize_gams_value(self.gtap_version, field_name="gtap_version")
         self.solver = sanitize_gams_value(self.solver, field_name="solver")
         self.qcp_solver = sanitize_gams_value(self.qcp_solver, field_name="qcp_solver")
-        self.optdir = sanitize_gams_value(self.optdir or "opt", field_name="optdir", is_path=True)
+        self.optdir = sanitize_gams_value(
+            self.optdir or "opt", field_name="optdir", is_path=True, allow_absolute=False
+        )
 
         for field_name in ("start_year", "end_year", "last_year"):
             val = getattr(self, field_name)
@@ -586,7 +599,7 @@ class ManageSettings:
             raw_scenarios = tuple(self.scenarios)
         cleaned_scenarios: list[str] = []
         for scen in raw_scenarios:
-            s_val = sanitize_gams_value(scen, field_name="scenarios", is_path=True)
+            s_val = sanitize_gams_value(scen, field_name="scenarios", is_path=True, allow_absolute=False)
             if not s_val:
                 raise OpenGAMSError("Scenario names must not be empty")
             if s_val not in cleaned_scenarios:
@@ -597,10 +610,10 @@ class ManageSettings:
             s = sanitize_gams_value(self.sam_file, field_name="sam_file", is_path=True)
             self.sam_file = s or None
         if self.bridge_file is not None:
-            b = sanitize_gams_value(self.bridge_file, field_name="bridge_file", is_path=True)
+            b = sanitize_gams_value(self.bridge_file, field_name="bridge_file", is_path=True, allow_absolute=False)
             self.bridge_file = b or None
         if self.bau_file is not None:
-            b = sanitize_gams_value(self.bau_file, field_name="bau_file", is_path=True)
+            b = sanitize_gams_value(self.bau_file, field_name="bau_file", is_path=True, allow_absolute=False)
             self.bau_file = b or None
 
         cleaned_extra: dict[str, str] = {}
@@ -967,7 +980,9 @@ def step_gams_args(
         task = schema.task_for_step(canonical)
         if task is not None and not settings.optdir:
             optdir = task.optdir
-    return {"optdir": sanitize_gams_value(optdir or "opt", field_name="optdir", is_path=True)}
+    return {
+        "optdir": sanitize_gams_value(optdir or "opt", field_name="optdir", is_path=True, allow_absolute=False)
+    }
 
 
 def resolve_step_globals(
@@ -1031,7 +1046,12 @@ def resolve_step_globals(
         _set_ci(
             resolved,
             "bridgeFile",
-            sanitize_gams_value(settings.resolved_bridge_file(eff_country), field_name="bridgeFile", is_path=True),
+            sanitize_gams_value(
+                settings.resolved_bridge_file(eff_country),
+                field_name="bridgeFile",
+                is_path=True,
+                allow_absolute=False,
+            ),
         )
         _set_ci(resolved, "firstSimYear", str(eff_start))
         _set_ci(resolved, "lastYear", str(max(settings.last_year, eff_end)))
@@ -1045,14 +1065,19 @@ def resolve_step_globals(
             if not settings.scenarios:
                 raise OpenGAMSError("Scenario step requires a scenario name (none configured in manage.toml)")
             eff_scenario = settings.scenarios[0]
-        clean_scenario = sanitize_gams_value(eff_scenario, field_name="shk_file", is_path=True)
+        clean_scenario = sanitize_gams_value(eff_scenario, field_name="shk_file", is_path=True, allow_absolute=False)
         if not clean_scenario:
             raise OpenGAMSError("Scenario name must not be empty")
         _set_ci(resolved, "RegGtapName", eff_country)
         _set_ci(
             resolved,
             "bauFile",
-            sanitize_gams_value(settings.resolved_bau_file(eff_country), field_name="bauFile", is_path=True),
+            sanitize_gams_value(
+                settings.resolved_bau_file(eff_country),
+                field_name="bauFile",
+                is_path=True,
+                allow_absolute=False,
+            ),
         )
         _set_ci(resolved, "firstSimYear", str(eff_start))
         _set_ci(resolved, "lastSimYear", str(eff_end))
@@ -1070,8 +1095,10 @@ def resolve_step_globals(
     if overrides:
         for key, val in overrides.items():
             ck = sanitize_gams_name(key)
-            is_path_key = ck.lower() in {"samfile", "bridgefile", "baufile", "shk_file", "optdir"}
-            cv = sanitize_gams_value(val, field_name=ck, is_path=is_path_key)
+            low_k = ck.lower()
+            is_path_key = low_k in {"samfile", "bridgefile", "baufile", "shk_file", "optdir"}
+            allow_abs = low_k == "samfile"
+            cv = sanitize_gams_value(val, field_name=ck, is_path=is_path_key, allow_absolute=allow_abs)
             _set_ci(resolved, ck, cv)
 
     return resolved, gms_file, gams_args

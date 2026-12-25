@@ -297,7 +297,7 @@ def _fallback_preflight_check(*, target_dir: Path) -> None:
     try:
         from opengams.solvers.ipopt import IPOPTSolver
 
-        if not IPOPTSolver.is_available():
+        if not IPOPTSolver().is_available():
             failures.append(
                 "IPOPT solver backend is not available. "
                 'Install with: pip install "opengams[manage]"'
@@ -490,31 +490,36 @@ def _safe_extract_tarball(archive_path: Path, target_dir: Path) -> None:
                     f"Archive member escaped extraction root (rejected): {member.name!r}"
                 )
 
-            if member.isdir():
-                dest.mkdir(parents=True, exist_ok=True)
-                continue
-
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            src = tf.extractfile(member)
-            if src is None:
-                continue
-            with src, open(dest, "wb") as out:
-                written = 0
-                while True:
-                    chunk = src.read(65536)
-                    if not chunk:
-                        break
-                    written += len(chunk)
-                    extracted_total += len(chunk)
-                    if written > MAX_MEMBER_BYTES or extracted_total > MAX_TOTAL_EXTRACT_BYTES:
-                        raise OpenGAMSError(
-                            f"Archive exceeded extraction byte cap while reading {member.name!r}"
-                        )
-                    out.write(chunk)
             try:
-                os.chmod(dest, 0o644)
-            except OSError:
-                pass
+                if member.isdir():
+                    dest.mkdir(parents=True, exist_ok=True)
+                    continue
+
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                src = tf.extractfile(member)
+                if src is None:
+                    continue
+                with src, open(dest, "wb") as out:
+                    written = 0
+                    while True:
+                        chunk = src.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        extracted_total += len(chunk)
+                        if written > MAX_MEMBER_BYTES or extracted_total > MAX_TOTAL_EXTRACT_BYTES:
+                            raise OpenGAMSError(
+                                f"Archive exceeded extraction byte cap while reading {member.name!r}"
+                            )
+                        out.write(chunk)
+                try:
+                    os.chmod(dest, 0o644)
+                except OSError:
+                    pass
+            except OSError as exc:
+                raise OpenGAMSError(
+                    f"Archive contains conflicting or invalid path {member.name!r}: {exc}"
+                ) from exc
 
 
 def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
@@ -575,25 +580,33 @@ def _patch_gms_text(text: str) -> tuple[str, list[str]]:
 
     out: list[str] = []
     applied_ids: list[str] = []
-    filesys_depth = 0
+    if_stack: list[bool] = []
     prev_was_marker = False
 
     for line in lines:
         stripped = line.strip()
         low = stripped.lower()
 
-        # Track whether we are already inside a %system.filesys% conditional block
-        if re.match(r"^\$\$?ifthen[ie]?\b", low) and _FILESYS_GUARD_RE.search(stripped):
-            filesys_depth += 1
-        elif filesys_depth > 0 and re.match(r"^\$\$?endif\b", low):
-            filesys_depth -= 1
+        # Track full $ifthen*/$endif nesting stack so nested conditionals inside a
+        # %system.filesys% block never prematurely clear the outer filesys guard.
+        if re.match(r"^\$\$?ifthen[ie]?(?:\.\w+)?\b", low):
+            if_stack.append(bool(_FILESYS_GUARD_RE.search(stripped)))
+            prev_was_marker = False
+            out.append(line)
+            continue
+        if re.match(r"^\$\$?endif(?:\.\w+)?\b", low):
+            if if_stack:
+                if_stack.pop()
+            prev_was_marker = False
+            out.append(line)
+            continue
 
         if stripped.startswith(_PATCH_MARKER):
             prev_was_marker = True
             out.append(line)
             continue
 
-        if filesys_depth > 0 or prev_was_marker:
+        if any(if_stack) or prev_was_marker:
             prev_was_marker = False
             out.append(line)
             continue
