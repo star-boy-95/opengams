@@ -384,24 +384,54 @@ def _parse_choices(elem: ET.Element) -> tuple[str, ...]:
     return tuple(choices)
 
 
+_OPTION_GLOBAL_ALIASES: dict[str, str] = {
+    "reslim": "resLim",
+    "iterlim": "iterlim",
+    "solprint": "solprint",
+    "limrow": "limrow",
+    "limcol": "limcol",
+    "profile": "profile",
+    "profiletol": "profileTol",
+}
+
+
+def _normalize_xml_control_name(raw_name: str) -> Optional[str]:
+    """Normalize a GGIG/manage.xml control ``gamsName`` into a valid GAMS global identifier.
+
+    Returns ``None`` for compile-time directive controls (``$``) that do not map to
+    ``$setglobal`` variables.
+    """
+    cleaned = raw_name.strip()
+    if not cleaned or cleaned == "$":
+        return None
+    m_opt = re.match(r"^option\s+([A-Za-z_][A-Za-z0-9_]*)$", cleaned, re.IGNORECASE)
+    if m_opt:
+        opt_key = m_opt.group(1)
+        return _OPTION_GLOBAL_ALIASES.get(opt_key.lower(), opt_key)
+    if not _GAMS_NAME_RE.match(cleaned):
+        raise OpenGAMSError(f"Invalid control GAMS name {raw_name!r} in manage.xml")
+    return cleaned
+
+
 def _parse_control_element(elem: ET.Element) -> Optional[XmlControl]:
     tag = _strip_ns(elem.tag).lower()
-    name = _attr_ci(elem, "gmsName", "gamsName", "gms", "global", "var", "name", "id", "key")
-    if not name:
-        name = _child_text_ci(elem, "gmsName", "gamsName", "name", "id")
-    if not name:
+    raw_name = _attr_ci(elem, "gmsName", "gamsName", "gms", "global", "var", "name", "id", "key")
+    if not raw_name:
+        raw_name = _child_text_ci(elem, "gmsName", "gamsName", "name", "id")
+    if not raw_name:
         return None
-    name = name.strip()
-    if not _GAMS_NAME_RE.match(name):
-        raise OpenGAMSError(f"Invalid control GAMS name {name!r} in manage.xml")
+    name = _normalize_xml_control_name(raw_name)
+    if name is None:
+        return None
 
-    ctrl_type = _infer_control_type(tag, _attr_ci(elem, "type", "controlType", "kind"))
+    raw_type = _attr_ci(elem, "type", "controlType", "kind") or _child_text_ci(elem, "type", "controlType", "kind")
+    ctrl_type = _infer_control_type(tag, raw_type)
     true_val = (_attr_ci(elem, "gmsTrue", "trueValue", "onValue") or "on").strip()
     false_val = (_attr_ci(elem, "gmsFalse", "falseValue", "offValue") or "off").strip()
 
     raw_default = _attr_ci(elem, "default", "defaultValue", "value", "selected", "checked")
     if raw_default is None:
-        raw_default = _child_text_ci(elem, "default", "defaultValue", "value")
+        raw_default = _child_text_ci(elem, "default", "defaultValue", "value", "option")
     if raw_default is None:
         default = ""
     else:
@@ -417,10 +447,14 @@ def _parse_control_element(elem: ET.Element) -> Optional[XmlControl]:
     if not default and choices and ctrl_type in ("combo", "radio"):
         default = choices[0]
 
-    label = (_attr_ci(elem, "label", "text", "title", "caption") or _child_text_ci(elem, "label") or name).strip()
+    label = (
+        _attr_ci(elem, "label", "text", "title", "caption")
+        or _child_text_ci(elem, "title", "label")
+        or name
+    ).strip()
     description = (
         _attr_ci(elem, "description", "tooltip", "help", "hint")
-        or _child_text_ci(elem, "description", "help")
+        or _child_text_ci(elem, "description", "tooltip", "help")
         or ""
     ).strip()
     req_raw = (_attr_ci(elem, "required", "mandatory") or "").strip().lower()
@@ -439,6 +473,24 @@ def _parse_control_element(elem: ET.Element) -> Optional[XmlControl]:
     )
 
 
+def _extract_control_tasks(elem: ET.Element) -> list[str]:
+    """Return task names listed on a flat GGIG ``<control>`` via ``<tasks>`` child(ren) or attr."""
+    raw_entries: list[str] = []
+    attr_tasks = _attr_ci(elem, "tasks", "task")
+    if attr_tasks:
+        raw_entries.append(attr_tasks)
+    for child in elem:
+        if _strip_ns(child.tag).lower() in ("tasks", "task") and child.text:
+            raw_entries.append(child.text)
+    out: list[str] = []
+    for raw in raw_entries:
+        for part in raw.split(","):
+            cleaned = re.sub(r"\s+", " ", part.strip())
+            if cleaned and cleaned not in out:
+                out.append(cleaned)
+    return out
+
+
 def _collect_controls(parent: ET.Element, out: dict[str, XmlControl]) -> None:
     for child in parent:
         tag = _strip_ns(child.tag).lower()
@@ -453,7 +505,22 @@ def _collect_controls(parent: ET.Element, out: dict[str, XmlControl]) -> None:
         _collect_controls(child, out)
 
 
-def _extract_optdir(task_elem: ET.Element) -> str:
+def _extract_root_optdir(root: ET.Element) -> Optional[str]:
+    for child in root:
+        if _strip_ns(child.tag).lower() == "gamsoptionssys":
+            raw = _child_text_ci(child, "attr") or (child.text or "").strip()
+            m = re.search(r"\boptdir\s*=\s*([^\s]+)", raw, re.IGNORECASE)
+            if m:
+                return sanitize_gams_value(
+                    m.group(1).strip().strip("\"'"),
+                    field_name="optdir",
+                    is_path=True,
+                    allow_absolute=False,
+                )
+    return None
+
+
+def _extract_optdir(task_elem: ET.Element, default_optdir: str = "opt") -> str:
     optdir = _attr_ci(task_elem, "optdir", "optDir")
     if not optdir:
         gams_args = _attr_ci(task_elem, "gamsArgs", "args", "options") or ""
@@ -461,12 +528,23 @@ def _extract_optdir(task_elem: ET.Element) -> str:
         if m:
             optdir = m.group(1).strip().strip("\"'")
     if not optdir:
-        return "opt"
+        return default_optdir
     return sanitize_gams_value(optdir, field_name="optdir", is_path=True, allow_absolute=False)
 
 
+def _normalize_gms_filename(gms_file: str) -> str:
+    cleaned = sanitize_gams_value(gms_file, field_name="gms_file", is_path=True, allow_absolute=False)
+    if cleaned and not cleaned.lower().endswith(".gms"):
+        cleaned = f"{cleaned}.gms"
+    return cleaned
+
+
 def parse_manage_xml_text(xml_text: str, *, source_path: Optional[Path] = None) -> ManageXmlSchema:
-    """Parse MANAGE-WB ``gui/manage.xml`` XML text into a :class:`ManageXmlSchema`."""
+    """Parse MANAGE-WB ``gui/manage.xml`` XML text into a :class:`ManageXmlSchema`.
+
+    Supports both nested ``<task><control .../></task>`` layouts and the upstream GGIG
+    flat ``<GGIG><task>...</task><control><tasks>...</tasks></control></GGIG>`` layout.
+    """
     if not isinstance(xml_text, str):
         raise OpenGAMSError("XML content must be a string")
     raw_bytes = xml_text.encode("utf-8")
@@ -481,12 +559,17 @@ def parse_manage_xml_text(xml_text: str, *, source_path: Optional[Path] = None) 
         loc = f" ({source_path})" if source_path else ""
         raise OpenGAMSError(f"Malformed manage.xml{loc}: {exc}") from exc
 
-    tasks: dict[str, XmlTask] = {}
+    root_optdir = _extract_root_optdir(root) or "opt"
+
+    tasks_meta: list[tuple[str, str, str, str, dict[str, XmlControl]]] = []
     task_elems: list[ET.Element] = []
     for elem in root.iter():
         if elem is root and _strip_ns(elem.tag).lower() not in _TASK_TAGS:
             continue
         if _strip_ns(elem.tag).lower() in _TASK_TAGS:
+            # Skip <tasks> inside <control> (singular <task> inside a control is also not a task block)
+            if _strip_ns(elem.tag).lower() == "task" and not list(elem) and not elem.attrib:
+                continue
             task_elems.append(elem)
 
     for task_elem in task_elems:
@@ -498,27 +581,55 @@ def parse_manage_xml_text(xml_text: str, *, source_path: Optional[Path] = None) 
             continue
         t_name = t_name.strip()
         step = _slug_step(t_name)
-        gms_file = (
-            _attr_ci(task_elem, "gmsFile", "gms", "file", "script", "model", "program", "target")
-            or _child_text_ci(task_elem, "gmsFile", "file", "model", "script")
+        raw_gms = (
+            _attr_ci(task_elem, "gmsFile", "gamsFile", "gms", "file", "script", "model", "program", "target")
+            or _child_text_ci(task_elem, "gmsFile", "gamsFile", "file", "model", "script")
             or _DEFAULT_GMS_FILES.get(step, "run.gms")
         ).strip()
-        gms_file = sanitize_gams_value(gms_file, field_name="gms_file", is_path=True, allow_absolute=False)
-        optdir = _extract_optdir(task_elem)
+        gms_file = _normalize_gms_filename(raw_gms)
+        optdir = _extract_optdir(task_elem, default_optdir=root_optdir)
 
         controls: dict[str, XmlControl] = {}
         _collect_controls(task_elem, controls)
-        tasks[t_name] = XmlTask(
+        tasks_meta.append((t_name, step, gms_file, optdir, controls))
+
+    if not tasks_meta:
+        loc = f" ({source_path})" if source_path else ""
+        raise OpenGAMSError(f"No task definitions found in manage.xml{loc}")
+
+    # Attach flat root-level <control> elements (upstream GGIG layout) to matching tasks
+    task_lookup: dict[str, dict[str, XmlControl]] = {
+        re.sub(r"\s+", " ", t_name.strip()).lower(): ctrls
+        for t_name, _, _, _, ctrls in tasks_meta
+    }
+    for child in root:
+        if _strip_ns(child.tag).lower() not in _CONTROL_TAGS:
+            continue
+        ctrl = _parse_control_element(child)
+        if ctrl is None:
+            continue
+        linked_tasks = _extract_control_tasks(child)
+        if not linked_tasks:
+            # Global control without <tasks> applies to every task
+            for _, _, _, _, ctrls in tasks_meta:
+                if ctrl.name not in ctrls:
+                    ctrls[ctrl.name] = ctrl
+        else:
+            for t_ref in linked_tasks:
+                target_ctrls = task_lookup.get(t_ref.lower())
+                if target_ctrls is not None:
+                    target_ctrls[ctrl.name] = ctrl
+
+    tasks: dict[str, XmlTask] = {
+        t_name: XmlTask(
             name=t_name,
             step=step,
             gms_file=gms_file,
             optdir=optdir,
             controls=controls,
         )
-
-    if not tasks:
-        loc = f" ({source_path})" if source_path else ""
-        raise OpenGAMSError(f"No task definitions found in manage.xml{loc}")
+        for t_name, step, gms_file, optdir, controls in tasks_meta
+    }
 
     return ManageXmlSchema(source_path=source_path, tasks=tasks)
 
@@ -1029,9 +1140,18 @@ def resolve_step_globals(
     gams_args = step_gams_args(settings, canonical, xml_schema=schema)
 
     resolved: dict[str, str] = {}
+    # Standard GGIG runtime globals expected by inc/title.inc, inc/opt.inc, and gtapSamV6.gms
+    _set_ci(resolved, "JAVA", "on")
+    _set_ci(resolved, "curDir", ".")
+    _set_ci(resolved, "datDir", "dat")
+    _set_ci(resolved, "scrdir", "scr")
+
     if task is not None:
         for ctrl_name, ctrl_default in task.defaults().items():
             resolved[sanitize_gams_name(ctrl_name)] = sanitize_gams_value(ctrl_default, field_name=ctrl_name)
+
+    if not any(k.lower() == "reslim" for k in resolved):
+        _set_ci(resolved, "resLim", "30")
 
     task_title = task.name if task is not None else _CANONICAL_TASK_NAMES[canonical]
     _set_ci(resolved, "task", sanitize_gams_value(task_title, field_name="task"))

@@ -566,13 +566,18 @@ def _posix_arg(token: str) -> str:
     return token.replace("\\", "/")
 
 
-def _patch_gms_text(text: str) -> tuple[str, list[str]]:
+def _patch_gms_text(
+    text: str,
+    *,
+    has_shock_files_cap: bool = False,
+    has_bridge_file_cap: bool = False,
+) -> tuple[str, list[str]]:
     """Apply minimal, idempotent POSIX portability guards to a single ``.gms`` file.
 
     OpenGAMS 0.4.0+ already handles case-insensitive includes, ``gdxxrw``,
     ``conopt4 -> ipopt``, ``$onDelim``, ``type a > b``, ``lhs.exe``, and nested
     ``gams`` calls natively. Only unguarded Windows-only ``$call copy/del/md``
-    shell commands need a POSIX guard.
+    shell commands and case-sensitive shell ``$call cp`` paths need POSIX guards.
     """
     lines = text.splitlines(keepends=True)
     if not lines:
@@ -617,6 +622,21 @@ def _patch_gms_text(text: str) -> tuple[str, list[str]]:
         elif line.endswith("\n"):
             nl = "\n"
         raw_no_nl = line.rstrip("\r\n")
+
+        # Fix case-sensitive POSIX $call cp paths in upstream 4de012a (shockfiles -> shockFiles, Bridgefile_ -> BridgeFile_)
+        if re.match(r"^\s*\$\$?call\b", raw_no_nl, re.IGNORECASE):
+            updated = raw_no_nl
+            if has_shock_files_cap and "shockfiles" in updated:
+                updated = updated.replace("shockfiles", "shockFiles")
+            if has_bridge_file_cap and "Bridgefile_" in updated:
+                updated = updated.replace("Bridgefile_", "BridgeFile_")
+            if "%curDir%\\" in updated:
+                updated = updated.replace("%curDir%\\", "%curDir%%system.dirsep%")
+            if updated != raw_no_nl:
+                out.append(f"{updated}{nl}")
+                if "posix-call-case-and-sep" not in applied_ids:
+                    applied_ids.append("posix-call-case-and-sep")
+                continue
 
         m_copy = _CALL_COPY_RE.match(raw_no_nl)
         if m_copy:
@@ -670,6 +690,16 @@ def _apply_portability_patches(model_dir: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     needs_opt_dir = False
 
+    inc_dir = root / "inc"
+    inc_entries = {p.name for p in inc_dir.iterdir()} if inc_dir.is_dir() else set()
+    has_shock_files_cap = "shockFiles" in inc_entries and "shockfiles" not in inc_entries
+
+    dat_dir = root / "dat"
+    dat_entries = {p.name for p in dat_dir.iterdir()} if dat_dir.is_dir() else set()
+    has_bridge_file_cap = any(n.startswith("BridgeFile_") for n in dat_entries) and not any(
+        n.startswith("Bridgefile_") for n in dat_entries
+    )
+
     gms_files = sorted(
         (p for p in root.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".gms"),
         key=lambda p: p.relative_to(root).as_posix(),
@@ -687,7 +717,11 @@ def _apply_portability_patches(model_dir: Path) -> list[dict[str, Any]]:
         if re.search(r"\b(?:optdir|optfile)\b", text, re.IGNORECASE):
             needs_opt_dir = True
 
-        patched_text, patch_ids = _patch_gms_text(text)
+        patched_text, patch_ids = _patch_gms_text(
+            text,
+            has_shock_files_cap=has_shock_files_cap,
+            has_bridge_file_cap=has_bridge_file_cap,
+        )
         if patch_ids and patched_text != text:
             before_sha = hashlib.sha256(raw_bytes).hexdigest()
             new_bytes = patched_text.encode(encoding, errors="replace")
@@ -773,6 +807,27 @@ def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _detect_source_commit(source_dir: Path) -> tuple[str, str]:
+    """Return ``(short_commit, full_commit)`` for a local ``source_dir`` checkout without fabricating upstream pins."""
+    import subprocess
+
+    try:
+        full = subprocess.run(
+            ["git", "-C", str(source_dir), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if full.returncode == 0 and full.stdout.strip():
+            full_sha = full.stdout.strip()
+            short_sha = full_sha[:7]
+            return short_sha, full_sha
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "local-source", "local-source"
+
+
 def setup_project(
     project_dir: str | Path,
     *,
@@ -830,8 +885,13 @@ def setup_project(
         staged_model.mkdir(parents=True, exist_ok=True)
 
         actual_archive_sha256: Optional[str] = None
+        recorded_commit = PINNED_COMMIT
+        recorded_commit_full = PINNED_COMMIT_FULL
+        recorded_archive_url: Optional[str] = PINNED_ARCHIVE_URL
         if source_dir is not None:
             source_mode = "source_dir"
+            recorded_commit, recorded_commit_full = _detect_source_commit(Path(source_dir))
+            recorded_archive_url = None
             _safe_copy_source_dir(Path(source_dir), staged_model)
         else:
             if archive_path is not None:
@@ -847,6 +907,10 @@ def setup_project(
                 actual_archive_sha256 = _verify_archive_sha256(tarball, digest)
             else:
                 actual_archive_sha256 = sha256_file(tarball)
+                if source_mode == "archive" and actual_archive_sha256 != PINNED_ARCHIVE_SHA256:
+                    recorded_commit = "custom-archive"
+                    recorded_commit_full = "custom-archive"
+                    recorded_archive_url = None
 
             _safe_extract_tarball(tarball, staged_model)
 
@@ -886,9 +950,9 @@ def setup_project(
             "schema_version": PROJECT_SCHEMA_VERSION,
             "disclaimer": PROJECT_DISCLAIMER,
             "upstream_repo": UPSTREAM_REPO,
-            "pinned_commit": PINNED_COMMIT,
-            "pinned_commit_full": PINNED_COMMIT_FULL,
-            "archive_url": PINNED_ARCHIVE_URL,
+            "pinned_commit": recorded_commit,
+            "pinned_commit_full": recorded_commit_full,
+            "archive_url": recorded_archive_url,
             "archive_sha256": actual_archive_sha256,
             "source_mode": source_mode,
             "manifest_sha256": manifest_sha256,

@@ -1512,7 +1512,7 @@ class ManageWebApp:
             if final_status in ("failed", "error"):
                 badge = "FAIL"
             elif badge == "UNKNOWN":
-                badge = "PASS"
+                badge = "UNVERIFIED"
 
             provenance = res_data.get("provenance")
             if not isinstance(provenance, dict) and run_dir is not None:
@@ -1622,6 +1622,16 @@ class ManageWebApp:
         for csv_path in sorted(run_dir.glob("*.csv")):
             if csv_path.is_file() and not csv_path.is_symlink() and _SAFE_FILENAME_RE.match(csv_path.name):
                 found[csv_path.name] = f"/api/runs/{run_id}/download/{csv_path.name}"
+        csv_subdir = run_dir / "results_summary_csv"
+        if csv_subdir.is_dir() and not csv_subdir.is_symlink():
+            for csv_path in sorted(csv_subdir.glob("*.csv")):
+                if (
+                    csv_path.is_file()
+                    and not csv_path.is_symlink()
+                    and _SAFE_FILENAME_RE.match(csv_path.name)
+                    and csv_path.name not in found
+                ):
+                    found[csv_path.name] = f"/api/runs/{run_id}/download/{csv_path.name}"
         return found
 
     def _resolve_run_dir(self, run_id: str) -> Optional[Path]:
@@ -1893,6 +1903,19 @@ class ManageWebApp:
             target.name in _ALLOWED_DOWNLOAD_FILES or target.name.lower().endswith(".csv")
         ):
             return 403, None, f"Download of {target.name!r} is not permitted"
+
+        if not target.is_file() and filename.lower().endswith(".csv"):
+            csv_subdir = run_dir / "results_summary_csv"
+            if csv_subdir.is_dir() and not csv_subdir.is_symlink():
+                sub_direct = csv_subdir / filename
+                if sub_direct.is_symlink():
+                    return 400, None, "Symlinked artifacts are not permitted"
+                try:
+                    sub_target = _resolve_within(csv_subdir, filename)
+                except ValueError as exc:
+                    return 400, None, str(exc)
+                if sub_target.parent == csv_subdir.resolve() and sub_target.is_file():
+                    return 200, sub_target, ""
 
         if not target.is_file():
             return 404, None, f"Artifact not found: {filename}"

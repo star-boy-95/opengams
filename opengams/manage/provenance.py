@@ -323,6 +323,7 @@ def build_provenance(
     created_at: str,
     completed_at: Optional[str] = None,
     applied_patches: Sequence[str] = (),
+    source_mode: Optional[str] = None,
     ipopt_info: Optional[Mapping[str, Any]] = None,
     sam_sensitivity: Optional[Mapping[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -338,6 +339,15 @@ def build_provenance(
     ]
     overall_max_res = max(residuals) if residuals else None
     all_ok = all(s.get("status") in ("completed", "skipped") for s in step_list) if step_list else False
+
+    project_info: dict[str, Any] = {
+        "project_dir": str(Path(project_dir).resolve()),
+        "pinned_commit": pinned_commit,
+        "manifest_sha256": manifest_sha256,
+        "applied_patches": list(applied_patches),
+    }
+    if source_mode:
+        project_info["source_mode"] = str(source_mode)
 
     payload: dict[str, Any] = {
         "schema_version": PROVENANCE_SCHEMA_VERSION,
@@ -357,12 +367,7 @@ def build_provenance(
             "platform": platform.platform(),
         },
         "ipopt": dict(ipopt_info) if ipopt_info is not None else detect_ipopt_info(),
-        "project": {
-            "project_dir": str(Path(project_dir).resolve()),
-            "pinned_commit": pinned_commit,
-            "manifest_sha256": manifest_sha256,
-            "applied_patches": list(applied_patches),
-        },
+        "project": project_info,
         "inputs": dict(input_hashes),
         "settings": dict(settings),
         "steps": dict(steps),

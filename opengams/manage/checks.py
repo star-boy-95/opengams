@@ -1185,15 +1185,37 @@ def check_run_results(
                     )
                 )
 
+            b_er = base_data.get("er", {})
+            s_er = num_data.get("er", {})
+            overlap_er = sorted(set(b_er) & set(s_er), key=lambda k: _year_sort_key(k[-1]))
+
+            year_ratios: dict[str, float] = {}
+            for k in overlap_er:
+                yr = str(k[-1]).lower()
+                if abs(b_er[k]) > 1e-12 and math.isfinite(s_er[k]) and math.isfinite(b_er[k]):
+                    year_ratios[yr] = s_er[k] / b_er[k]
+
+            ordered_years = sorted(year_ratios.keys(), key=_year_sort_key)
+            unshocked_years: list[str] = []
+            shocked_years: list[str] = []
+            saw_shocked = False
+            post_shock_unshocked: list[str] = []
+            for yr in ordered_years:
+                ratio = year_ratios[yr]
+                if abs(ratio - 1.0) <= 1e-4:
+                    if saw_shocked:
+                        post_shock_unshocked.append(yr)
+                    else:
+                        unshocked_years.append(yr)
+                else:
+                    saw_shocked = True
+                    shocked_years.append(yr)
+
             factor = numtest_factor
-            if factor is None:
-                b_er = base_data.get("er", {})
-                s_er = num_data.get("er", {})
-                overlap_er = sorted(set(b_er) & set(s_er), key=lambda k: _year_sort_key(k[-1]))
-                for k in overlap_er:
-                    if abs(b_er[k]) > 1e-12 and math.isfinite(s_er[k]) and math.isfinite(b_er[k]):
-                        factor = s_er[k] / b_er[k]
-                        break
+            if factor is None and shocked_years:
+                factor = year_ratios[shocked_years[0]]
+            elif factor is None and ordered_years:
+                factor = year_ratios[ordered_years[0]]
 
             if factor is None or not math.isfinite(factor) or factor <= 0.0:
                 checks.append(
@@ -1205,42 +1227,108 @@ def check_run_results(
                         tolerance=tolerance,
                     )
                 )
-            elif abs(factor - 1.0) <= 1e-4:
+            elif not shocked_years or abs(factor - 1.0) <= 1e-4:
                 checks.append(
                     CheckItem(
                         name="numtest_homogeneity",
                         title="Exchange-rate homogeneity ('numtest')",
                         status="fail",
                         summary=(
-                            f"Exchange rate in 'numtest' did not change relative to baseline "
+                            f"Exchange rate in 'numtest' did not change relative to baseline in any simulation year "
                             f"(observed factor {factor:.6f}); cannot verify price homogeneity."
                         ),
-                        details={"observed_factor": factor},
+                        details={"observed_factor": factor, "years_observed": ordered_years},
+                        tolerance=tolerance,
+                    )
+                )
+            elif post_shock_unshocked:
+                checks.append(
+                    CheckItem(
+                        name="numtest_homogeneity",
+                        title="Exchange-rate homogeneity ('numtest')",
+                        status="fail",
+                        summary=(
+                            "Exchange rate reverted to baseline after shock started in year(s): "
+                            + ", ".join(post_shock_unshocked)
+                        ),
+                        details={
+                            "observed_factor": factor,
+                            "shocked_years": shocked_years,
+                            "post_shock_unshocked": post_shock_unshocked,
+                        },
                         tolerance=tolerance,
                     )
                 )
             else:
-                ok, max_err, detail, errs = _compare_variables(
-                    base_data,
-                    num_data,
-                    {"er": factor, "gdpmp": factor, "rgdpmp": 1.0, "xp": 1.0},
-                    tolerance=tolerance,
-                    target_years=target_year_strs,
-                )
-                detail["er_shock_factor"] = factor
-                detail["er_shock_pct"] = (factor - 1.0) * 100.0
+                # Filter target years if provided: compare base years at 1.0x and shocked years at factor
+                req_years = {str(y).lower() for y in target_year_strs} if target_year_strs is not None else None
+                base_cmp_years = [y for y in unshocked_years if req_years is None or y in req_years]
+                shocked_cmp_years = [y for y in shocked_years if req_years is None or y in req_years]
+
+                # Ensure every requested target year is accounted for in either base or shocked years
+                missing_targets: list[str] = []
+                if req_years is not None:
+                    covered = set(base_cmp_years) | set(shocked_cmp_years)
+                    missing_targets = sorted(req_years - covered, key=_year_sort_key)
+
+                all_ok = not missing_targets
+                errs: list[str] = []
+                if missing_targets:
+                    errs.append(
+                        f"Target years missing from numtest/baseline comparison: {', '.join(missing_targets)}"
+                    )
+                max_err = 0.0
+                detail: dict[str, Any] = {
+                    "er_shock_factor": factor,
+                    "er_shock_pct": (factor - 1.0) * 100.0,
+                    "base_years": unshocked_years,
+                    "shocked_years": shocked_years,
+                }
+
+                if base_cmp_years:
+                    ok_base, err_base, detail_base, errs_base = _compare_variables(
+                        base_data,
+                        num_data,
+                        {v: 1.0 for v in CORE_VARIABLES},
+                        tolerance=tolerance,
+                        target_years=base_cmp_years,
+                    )
+                    all_ok = all_ok and ok_base
+                    if math.isfinite(err_base):
+                        max_err = max(max_err, err_base)
+                    detail["base_year_check"] = detail_base
+                    errs.extend(errs_base)
+
+                if shocked_cmp_years:
+                    ok_shk, err_shk, detail_shk, errs_shk = _compare_variables(
+                        base_data,
+                        num_data,
+                        {"er": factor, "gdpmp": factor, "rgdpmp": 1.0, "xp": 1.0},
+                        tolerance=tolerance,
+                        target_years=shocked_cmp_years,
+                    )
+                    all_ok = all_ok and ok_shk
+                    if math.isfinite(err_shk):
+                        max_err = max(max_err, err_shk)
+                    detail["shocked_year_check"] = detail_shk
+                    errs.extend(errs_shk)
+                else:
+                    all_ok = False
+                    errs.append("No shocked simulation years overlapped the requested target years.")
+
                 metrics["numtest_factor"] = factor
                 metrics["numtest_max_relative_error"] = max_err if math.isfinite(max_err) else None
                 pct_str = f"{(factor - 1.0) * 100.0:+.1f}%"
-                if ok:
+                if all_ok:
                     checks.append(
                         CheckItem(
                             name="numtest_homogeneity",
                             title="Exchange-rate homogeneity ('numtest')",
                             status="pass",
                             summary=(
-                                f"Price homogeneity passed for {pct_str} ER shock: nominal GDP (gdpmp) "
-                                f"scaled proportionally while real GDP (rgdpmp) and real sector output (xp) "
+                                f"Price homogeneity passed for {pct_str} ER shock across {len(shocked_cmp_years)} shocked year(s)"
+                                + (f" (base year {', '.join(base_cmp_years)} unshocked)" if base_cmp_years else "")
+                                + f": nominal GDP (gdpmp) scaled proportionally while real GDP (rgdpmp) and real sector output (xp) "
                                 f"remained unchanged (max relative error {max_err:.2e} < {tolerance:.1e})."
                             ),
                             details=detail,

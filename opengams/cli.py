@@ -291,30 +291,12 @@ def _cmd_manage_setup(args: argparse.Namespace) -> int:
 
 def _cmd_manage_run(args: argparse.Namespace) -> int:
     from opengams.manage.runner import ProgressEvent, run_project
-    from opengams.manage.setup import load_project
 
     country = args.country
     to_year = args.to_year
     scenarios: Optional[tuple[str, ...]] = (
         _parse_csv_items(args.scenarios, flag="--scenarios") if args.scenarios is not None else None
     )
-
-    if country is None or to_year is None or scenarios is None:
-        try:
-            cfg = load_project(args.project_dir)
-            if country is None:
-                country = cfg.country
-            if to_year is None:
-                to_year = cfg.end_year
-            if scenarios is None:
-                scenarios = cfg.scenarios
-        except OpenGAMSError:
-            if country is None:
-                country = "GHA"
-            if to_year is None:
-                to_year = 2050
-            if scenarios is None:
-                scenarios = ("none", "numtest")
 
     def _on_progress(event: ProgressEvent) -> None:
         if not args.json and event.message:
@@ -517,7 +499,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_m_setup = manage_sub.add_parser("setup", help="Initialize a pinned MANAGE-WB project directory")
     p_m_setup.add_argument("project_dir", help="Target project directory to create or refresh")
-    p_m_setup.add_argument("--archive", default=None, help="Path to a local pinned MANAGE-WB zip/tar archive")
+    p_m_setup.add_argument(
+        "--archive",
+        default=None,
+        help="Path to a local pinned MANAGE-WB .tar.gz/.tgz archive",
+    )
     p_m_setup.add_argument("--source-dir", default=None, help="Path to a local MANAGE-WB source checkout")
     p_m_setup.add_argument("--country", default="GHA", help="Default country/region code (default: GHA)")
     p_m_setup.add_argument("--start-year", type=int, default=2015, help="Default base simulation year (default: 2015)")

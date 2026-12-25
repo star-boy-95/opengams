@@ -75,6 +75,7 @@ _SYNTHETIC_MANAGE_XML = """<?xml version="1.0" encoding="utf-8"?>
 """
 
 _SYNTHETIC_GTAP_SAM_GMS = """$include fromGuiToRun.gms
+$if set samFile $log Using custom SAM %samFile%
 Set a / agr, ind, srv /;
 Parameter sam0(a) / agr 40, ind 35, srv 25 /;
 Positive Variable s(a);
@@ -548,6 +549,397 @@ class TestManageEndToEndPipeline(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5)
+
+
+class TestManageAuditRegressions(unittest.TestCase):
+    """Targeted regression tests for real MANAGE-WB XML, --sam, --resume, numtest, target_years, and hygiene."""
+
+    def test_flat_ggig_xml_layout_and_runtime_globals(self) -> None:
+        from opengams.manage.xml_settings import (
+            ManageSettings,
+            parse_manage_xml_text,
+            resolve_step_globals,
+        )
+
+        # Hand-written flat GGIG layout matching upstream gui/manage.xml structure
+        flat_xml = """<?xml version="1.0" encoding="utf-8"?>
+        <GGIG>
+          <gamsOptionsSys><attr>optdir=opt</attr></gamsOptionsSys>
+          <task>
+            <name>Prepare GTAP SAM</name>
+            <gamsFile>gtapSAMV6</gamsFile>
+            <incFile>fromGuiToRun</incFile>
+          </task>
+          <task>
+            <name>Baseline</name>
+            <gamsFile>run</gamsFile>
+            <incFile>fromGuiToRun</incFile>
+          </task>
+          <task>
+            <name>Simulation</name>
+            <gamsFile>run</gamsFile>
+            <incFile>fromGuiToRun</incFile>
+          </task>
+          <control>
+            <type>Spinner</type>
+            <gamsName>debtStckD</gamsName>
+            <value>0.5</value>
+            <tasks>Prepare GTAP SAM</tasks>
+          </control>
+          <control>
+            <type>Spinner</type>
+            <gamsName>newDebtToGovConsumption</gamsName>
+            <value>0.05</value>
+            <tasks>Prepare GTAP SAM</tasks>
+          </control>
+          <control>
+            <type>Checkbox</type>
+            <gamsName>useAez</gamsName>
+            <value>true</value>
+            <tasks>Prepare GTAP SAM</tasks>
+          </control>
+          <control>
+            <type>singlelist</type>
+            <gamsName>$</gamsName>
+            <value>offListing</value>
+          </control>
+          <control>
+            <type>spinner</type>
+            <gamsName>option reslim</gamsName>
+            <value>45</value>
+          </control>
+          <control>
+            <type>spinner</type>
+            <gamsName>option iterlim</gamsName>
+            <value>250</value>
+          </control>
+          <control>
+            <type>Checkbox</type>
+            <gamsName>vintages</gamsName>
+            <value>false</value>
+            <tasks>Baseline, Simulation</tasks>
+          </control>
+        </GGIG>
+        """
+        schema = parse_manage_xml_text(flat_xml)
+        data_task = schema.task_for_step("data")
+        base_task = schema.task_for_step("baseline")
+        self.assertIsNotNone(data_task)
+        self.assertIsNotNone(base_task)
+        assert data_task is not None and base_task is not None
+        self.assertEqual(data_task.gms_file, "gtapSAMV6.gms")
+        self.assertEqual(base_task.gms_file, "run.gms")
+        self.assertEqual(data_task.optdir, "opt")
+
+        settings = ManageSettings(country="GHA", start_year=2015, end_year=2016)
+        data_globals, data_gms, data_args = resolve_step_globals(settings, "data", xml_schema=schema)
+        self.assertEqual(data_gms, "gtapSAMV6.gms")
+        self.assertEqual(data_args["optdir"], "opt")
+        self.assertEqual(data_globals["JAVA"], "on")
+        self.assertEqual(data_globals["curDir"], ".")
+        self.assertEqual(data_globals["datDir"], "dat")
+        self.assertEqual(data_globals["scrdir"], "scr")
+        self.assertEqual(data_globals["debtStckD"], "0.5")
+        self.assertEqual(data_globals["newDebtToGovConsumption"], "0.05")
+        self.assertEqual(data_globals["useAez"], "on")
+        self.assertEqual(data_globals["resLim"], "45")
+        self.assertEqual(data_globals["iterlim"], "250")
+        self.assertNotIn("$", data_globals)
+
+        base_globals, _, _ = resolve_step_globals(settings, "baseline", xml_schema=schema)
+        self.assertEqual(base_globals["vintages"], "off")
+        self.assertEqual(base_globals["resLim"], "45")
+
+    def test_numtest_homogeneity_with_unshocked_base_year(self) -> None:
+        from opengams.gdx.binary import GdxSymbol, write_gdx
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base_gdx = root / "bau.gdx"
+            num_gdx = root / "numtest.gdx"
+
+            # Base year 2014 unshocked (ratio 1.0), simulation years 2015-2016 shocked by 1.10
+            write_gdx(
+                base_gdx,
+                [
+                    GdxSymbol("er", "par", 1, domain=["t"], records={("2014",): 1.0, ("2015",): 1.0, ("2016",): 1.0}),
+                    GdxSymbol("rgdpmp", "par", 1, domain=["t"], records={("2014",): 100.0, ("2015",): 105.0, ("2016",): 110.0}),
+                    GdxSymbol("gdpmp", "par", 1, domain=["t"], records={("2014",): 100.0, ("2015",): 105.0, ("2016",): 110.0}),
+                    GdxSymbol(
+                        "xp",
+                        "par",
+                        2,
+                        domain=["a", "t"],
+                        records={("agr", "2014"): 40.0, ("agr", "2015"): 42.0, ("agr", "2016"): 44.0},
+                    ),
+                ],
+            )
+            write_gdx(
+                num_gdx,
+                [
+                    GdxSymbol("er", "par", 1, domain=["t"], records={("2014",): 1.0, ("2015",): 1.1, ("2016",): 1.1}),
+                    GdxSymbol("rgdpmp", "par", 1, domain=["t"], records={("2014",): 100.0, ("2015",): 105.0, ("2016",): 110.0}),
+                    GdxSymbol("gdpmp", "par", 1, domain=["t"], records={("2014",): 100.0, ("2015",): 115.5, ("2016",): 121.0}),
+                    GdxSymbol(
+                        "xp",
+                        "par",
+                        2,
+                        domain=["a", "t"],
+                        records={("agr", "2014"): 40.0, ("agr", "2015"): 42.0, ("agr", "2016"): 44.0},
+                    ),
+                ],
+            )
+
+            report = check_run_results(
+                root,
+                baseline_gdx=base_gdx,
+                scenario_gdxs={"numtest": num_gdx},
+                solve_records=[
+                    {"model_name": "cge", "year": "2015", "model_status": "OPTIMAL", "solve_status": "NORMAL_COMPLETION", "primal_violations": 0},
+                    {"model_name": "cge", "year": "2016", "model_status": "OPTIMAL", "solve_status": "NORMAL_COMPLETION", "primal_violations": 0},
+                ],
+                target_years=["2015", "2016"],
+            )
+            checks = {c.name: c for c in report.checks}
+            self.assertEqual(checks["numtest_homogeneity"].status, "pass", checks["numtest_homogeneity"].summary)
+            self.assertAlmostEqual(report.metrics["numtest_factor"], 1.1, places=6)
+
+            # Asking for target_years up to 2020 must FAIL Check 1 (missing years)
+            report_missing = check_run_results(
+                root,
+                baseline_gdx=base_gdx,
+                scenario_gdxs={"numtest": num_gdx},
+                solve_records=[
+                    {"model_name": "cge", "year": "2015", "model_status": "OPTIMAL", "solve_status": "NORMAL_COMPLETION", "primal_violations": 0},
+                    {"model_name": "cge", "year": "2016", "model_status": "OPTIMAL", "solve_status": "NORMAL_COMPLETION", "primal_violations": 0},
+                ],
+                target_years=["2015", "2016", "2017", "2018", "2019", "2020"],
+            )
+            self.assertEqual(report_missing.overall_status, "FAIL")
+
+    def test_resume_security_settings_and_bad_toml(self) -> None:
+        from opengams.manage.runner import RunnerError
+        from opengams.manage.trust import TrustError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            proj_dir = root / "proj"
+            _write_synthetic_cge_source(src_dir)
+
+            cfg = setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            # Non-git source_dir must NOT fabricate pinned_commit = "4de012a"
+            self.assertEqual(cfg.pinned_commit, "local-source")
+            self.assertEqual(cfg.source_mode, "source_dir")
+
+            res = run_project(
+                proj_dir,
+                country="GHA",
+                to_year=2017,
+                scenarios=("none",),
+                trust_model=True,
+                skip_preflight=True,
+            )
+            self.assertEqual(res.provenance["project"]["source_mode"], "source_dir")
+
+            # 1. External resume_dir outside project/runs/ must be rejected
+            ext_dir = root / "external_run"
+            ext_dir.mkdir()
+            (ext_dir / "state.json").write_text((res.run_dir / "state.json").read_text(encoding="utf-8"), encoding="utf-8")
+            with self.assertRaises(RunnerError):
+                run_project(proj_dir, resume_dir=ext_dir, skip_preflight=True)
+
+            # 2. Conflicting settings on --resume must be rejected
+            with self.assertRaises(RunnerError):
+                run_project(proj_dir, country="SEN", resume_dir=res.run_dir, skip_preflight=True)
+            with self.assertRaises(RunnerError):
+                run_project(proj_dir, to_year=2016, resume_dir=res.run_dir, skip_preflight=True)
+            with self.assertRaises(RunnerError):
+                run_project(proj_dir, scenarios=("numtest",), resume_dir=res.run_dir, skip_preflight=True)
+
+            # 3. Tampering with workspace .gms before --resume must raise TrustError & revoke trust
+            ws_run_gms = res.run_dir / "workspace" / "run.gms"
+            ws_run_gms.write_text(ws_run_gms.read_text(encoding="utf-8") + "\n* tampered\n", encoding="utf-8")
+            with self.assertRaises(TrustError):
+                run_project(proj_dir, resume_dir=res.run_dir, skip_preflight=True)
+            self.assertFalse(
+                check_trust(proj_dir, pinned_commit=cfg.pinned_commit, model_dir=cfg.model_dir).trusted
+            )
+
+            # 4. Malformed manage.toml must fail fast with non-zero CLI exit (never silently substitute defaults)
+            (proj_dir / "manage.toml").write_text("country = [not valid toml\n", encoding="utf-8")
+            rc_bad, _, err_bad = _run_cli(["manage", "run", str(proj_dir), "--skip-preflight"])
+            self.assertNotEqual(rc_bad, 0)
+            self.assertIn("Error", err_bad)
+
+    def test_sam_incompatible_refused_and_ui_unverified_badge(self) -> None:
+        from opengams.manage.runner import RunnerError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Model WITHOUT %samFile% reference
+            src_dir = root / "src_no_sam"
+            proj_dir = root / "proj_no_sam"
+            _write_synthetic_cge_source(src_dir)
+            gtap_text = (src_dir / "gtapSamV6.gms").read_text(encoding="utf-8").replace(
+                "$if set samFile $log Using custom SAM %samFile%\n", ""
+            )
+            (src_dir / "gtapSamV6.gms").write_text(gtap_text, encoding="utf-8")
+            setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+
+            if HAS_OPENPYXL:
+                sam_xlsx = root / "valid_template.xlsx"
+                create_sam_template(sam_xlsx, country_code="GHA", sectors=("agr", "ind", "srv"))
+                with self.assertRaises(RunnerError) as cm:
+                    run_project(
+                        proj_dir,
+                        country="GHA",
+                        to_year=2017,
+                        scenarios=("none",),
+                        sam_path=sam_xlsx,
+                        trust_model=True,
+                        skip_preflight=True,
+                    )
+                self.assertIn("Refusing to ignore --sam", str(cm.exception))
+                # Zero run folders created on fail-fast rejection
+                self.assertEqual(list((proj_dir / "runs").iterdir()), [])
+
+            # UI badge: completed run with no verification data must be UNVERIFIED, never PASS
+            fake_run_dir = proj_dir / "runs" / "20261225-120000-GHA-abc123"
+            fake_run_dir.mkdir(parents=True)
+            csv_dir = fake_run_dir / "results_summary_csv"
+            csv_dir.mkdir()
+            (csv_dir / "macro_baseline.csv").write_text("year,rgdpmp\n2015,100\n", encoding="utf-8")
+
+            app = ManageWebApp(
+                proj_dir,
+                preflight_fn=lambda **_kw: {"ok": True, "ready": True, "ready_for_manage": True, "checks": []},
+                run_project_fn=lambda *_a, **_kw: {"status": "completed", "run_dir": str(fake_run_dir)},
+            )
+            proj_info = app.get_project_info()
+            code, _ = app.grant_trust(
+                {
+                    "confirmed": True,
+                    "pinned_commit": proj_info["pinned_commit"],
+                    "manifest_sha256": proj_info["manifest_sha256"],
+                }
+            )
+            self.assertEqual(code, 200)
+            code, started = app.start_run({"country": "GHA", "to_year": 2017, "scenarios": ["none"]})
+            self.assertEqual(code, 202)
+            run_id = started["run_id"]
+            app._worker_threads[run_id].join(timeout=5)
+            code, status_resp = app.get_run_status(run_id)
+            self.assertEqual(code, 200)
+            self.assertEqual(status_resp["run"]["badge"], "UNVERIFIED")
+            # CSV fallback inside results_summary_csv/ must be discoverable and downloadable
+            self.assertIn("macro_baseline.csv", status_resp["run"]["artifacts"])
+            dl_code, dl_path, _ = app.resolve_download_file(fake_run_dir.name, "macro_baseline.csv")
+            self.assertEqual(dl_code, 200)
+            self.assertEqual(dl_path, (csv_dir / "macro_baseline.csv").resolve())
+
+    def test_sam_file_from_toml_failed_solves_preserved_and_sensitivity_zero_success(self) -> None:
+        from opengams.manage.runner import RunnerError
+        from opengams.manage.xml_settings import read_manage_toml, write_manage_toml
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            proj_dir = root / "proj"
+            _write_synthetic_cge_source(src_dir)
+            setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+
+            # 1. sam_file in manage.toml is honored when --sam is omitted
+            sam_gdx = proj_dir / "inputs" / "toml_sam.gdx"
+            sam_gdx.write_bytes(b"GAMSGDX-TOML-SAM")
+            settings = read_manage_toml(proj_dir / "manage.toml")
+            settings.sam_file = "inputs/toml_sam.gdx"
+            write_manage_toml(proj_dir / "manage.toml", settings)
+
+            res = run_project(proj_dir, trust_model=True, skip_preflight=True)
+            self.assertEqual(res.provenance["settings"]["sam_mode"], "model_samFile")
+            self.assertEqual(Path(res.provenance["settings"]["sam_path"]).resolve(), sam_gdx.resolve())
+
+            # 2. run_sam_sensitivity with all perturbations failing must report status == "failed"
+            with unittest.mock.patch(
+                "opengams.manage.runner._execute_step",
+                side_effect=RunnerError("synthetic perturbation failure"),
+            ):
+                sens = run_sam_sensitivity(
+                    proj_dir,
+                    res.run_dir,
+                    baseline_gdx=res.baseline_gdx,
+                    country="GHA",
+                    to_year=2017,
+                    num_perturbations=2,
+                )
+            self.assertEqual(sens.status, "failed")
+            self.assertIn("0 of 2", sens.summary)
+            self.assertNotIn("stayed within", sens.summary)
+
+            # 3. Failed primary solve preserves solve records in state.json and provenance.json
+            bad_src = root / "bad_src"
+            bad_proj = root / "bad_proj"
+            _write_synthetic_cge_source(bad_src)
+            (bad_src / "gtapSamV6.gms").unlink()
+            (bad_src / "run.gms").write_text(
+                """$include fromGuiToRun.gms
+Positive Variable x;
+Variable z;
+Equation e1, e2, obj;
+e1.. x =g= 10;
+e2.. x =l= 5;
+obj.. z =e= x;
+Model cge / e1, e2, obj /;
+Solve cge using lp minimizing z;
+""",
+                encoding="utf-8",
+            )
+            setup_project(
+                bad_proj,
+                source_dir=bad_src,
+                country="GHA",
+                start_year=2015,
+                end_year=2015,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            with self.assertRaises(RunnerError):
+                run_project(bad_proj, trust_model=True, skip_preflight=True)
+            run_dirs = list((bad_proj / "runs").iterdir())
+            self.assertEqual(len(run_dirs), 1)
+            failed_state = json.loads((run_dirs[0] / "state.json").read_text(encoding="utf-8"))
+            failed_prov = json.loads((run_dirs[0] / "provenance.json").read_text(encoding="utf-8"))
+            self.assertGreaterEqual(len(failed_state["steps"]["baseline"]["solves"]), 1)
+            self.assertGreaterEqual(len(failed_prov["steps"]["baseline"]["solves"]), 1)
 
 
 if __name__ == "__main__":

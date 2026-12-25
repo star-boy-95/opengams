@@ -298,7 +298,7 @@ def create_sam_template(
         ["     or rest-of-world net transfers (marked allow_negative = yes on the Accounts sheet)."],
         ["5. Avoid leaving uncalculated Excel formulas or text notes inside the numeric SAM grid."],
         ["6. Validate your workbook before running a model using:"],
-        ["   opengams manage validate-sam <path-to-this-file.xlsx>"],
+        ["   opengams manage sam-check <path-to-this-file.xlsx>"],
         [""],
         ["Note: Starter values in this file are balanced synthetic placeholders for illustration only."],
         ["This template is provided by OpenGAMS (independent open-source software)."],

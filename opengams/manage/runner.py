@@ -53,9 +53,11 @@ from opengams.manage.provenance import (
     write_provenance,
 )
 from opengams.manage.trust import (
+    TrustError,
     TrustPrompt,
     compute_manifest_sha256,
     ensure_trusted,
+    revoke_trust,
 )
 from opengams.solvers.registry import solve_problem
 
@@ -371,6 +373,11 @@ class _ResolvedProject:
     sam_tol: float
     sam_constr_viol_tol: float
     optdir: str
+    source_mode: str = "local"
+    country: str = "GHA"
+    end_year: int = 2050
+    scenarios: tuple[str, ...] = ("none", "numtest")
+    sam_file: Optional[str] = None
     project_config: Optional[Any] = None
     xml_schema: Optional[Any] = None
 
@@ -380,50 +387,62 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
     if not proj.is_dir():
         raise RunnerError(f"Project directory does not exist: {project_dir}")
 
-    # Prefer opengams.manage.setup.load_project when available
-    try:
-        setup_mod = importlib.import_module("opengams.manage.setup")
-        load_project_fn = getattr(setup_mod, "load_project", None)
-    except Exception:
-        load_project_fn = None
-
-    if callable(load_project_fn):
-        try:
-            cfg = load_project_fn(proj)
-            patches = [
-                p.get("name", str(p)) if isinstance(p, Mapping) else str(p)
-                for p in (getattr(cfg, "applied_patches", None) or [])
-            ]
-            return _ResolvedProject(
-                project_dir=proj,
-                model_dir=Path(cfg.model_dir).resolve(),
-                runs_dir=Path(cfg.runs_dir).resolve(),
-                pinned_commit=str(cfg.pinned_commit),
-                expected_manifest_sha256=getattr(cfg, "manifest_sha256", None),
-                applied_patches=patches,
-                start_year=int(getattr(cfg, "start_year", 2015)),
-                last_year=int(getattr(cfg, "last_year", 2100)),
-                solver=str(getattr(cfg, "solver", "ipopt")),
-                sam_tol=float(getattr(cfg, "sam_tol", DEFAULT_SAM_TOL)),
-                sam_constr_viol_tol=DEFAULT_SAM_CONSTR_VIOL_TOL,
-                optdir=str(getattr(cfg, "optdir", "opt")),
-                project_config=cfg,
-                xml_schema=getattr(cfg, "xml_schema", None),
-            )
-        except Exception:
-            # Fall back to lightweight project.json loading if setup metadata is synthetic
-            pass
+    # Validate manage.toml strictly whenever present — never swallow syntax/validation errors
+    toml_path = proj / "manage.toml"
+    toml_settings: Optional[Any] = None
+    if toml_path.is_file():
+        xml_mod = importlib.import_module("opengams.manage.xml_settings")
+        toml_settings = xml_mod.read_manage_toml(toml_path)
 
     meta_path = proj / "project.json"
-    meta: dict[str, Any] = {}
+    raw_meta: Optional[dict[str, Any]] = None
     if meta_path.is_file():
         try:
-            raw = json.loads(meta_path.read_text(encoding="utf-8"))
-            if isinstance(raw, Mapping):
-                meta = dict(raw)
+            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             raise RunnerError(f"Failed to read {meta_path}: {exc}") from exc
+        if not isinstance(loaded, Mapping):
+            raise RunnerError(f"Invalid {meta_path}: expected JSON object")
+        raw_meta = dict(loaded)
 
+    has_full_setup_meta = bool(
+        raw_meta
+        and all(
+            isinstance(raw_meta.get(k), str) and raw_meta[k].strip()
+            for k in ("upstream_repo", "pinned_commit", "manifest_sha256")
+        )
+    )
+
+    if has_full_setup_meta:
+        setup_mod = importlib.import_module("opengams.manage.setup")
+        cfg = setup_mod.load_project(proj)
+        patches = [
+            p.get("name", p.get("id", str(p))) if isinstance(p, Mapping) else str(p)
+            for p in (getattr(cfg, "applied_patches", None) or [])
+        ]
+        return _ResolvedProject(
+            project_dir=proj,
+            model_dir=Path(cfg.model_dir).resolve(),
+            runs_dir=Path(cfg.runs_dir).resolve(),
+            pinned_commit=str(cfg.pinned_commit),
+            expected_manifest_sha256=getattr(cfg, "manifest_sha256", None),
+            applied_patches=patches,
+            start_year=int(getattr(cfg, "start_year", 2015)),
+            last_year=int(getattr(cfg, "last_year", 2100)),
+            solver=str(getattr(cfg, "solver", "ipopt")),
+            sam_tol=float(getattr(cfg, "sam_tol", DEFAULT_SAM_TOL)),
+            sam_constr_viol_tol=DEFAULT_SAM_CONSTR_VIOL_TOL,
+            optdir=str(getattr(cfg, "optdir", "opt")),
+            source_mode=str(getattr(cfg, "source_mode", "download")),
+            country=str(getattr(cfg, "country", "GHA")),
+            end_year=int(getattr(cfg, "end_year", 2050)),
+            scenarios=tuple(getattr(cfg, "scenarios", ("none", "numtest"))),
+            sam_file=getattr(cfg, "sam_file", None),
+            project_config=cfg,
+            xml_schema=getattr(cfg, "xml_schema", None),
+        )
+
+    meta = raw_meta or {}
     model_dir = (proj / str(meta.get("model_dir", "model"))).resolve()
     if not model_dir.is_dir():
         raise RunnerError(f"Model directory not found inside project: {model_dir}")
@@ -432,7 +451,7 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
     pinned_commit = str(meta.get("pinned_commit") or "local").strip()
     expected_manifest = meta.get("manifest_sha256")
     patches = [
-        p.get("name", str(p)) if isinstance(p, Mapping) else str(p)
+        p.get("name", p.get("id", str(p))) if isinstance(p, Mapping) else str(p)
         for p in (meta.get("applied_patches") or [])
     ]
     return _ResolvedProject(
@@ -442,12 +461,17 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
         pinned_commit=pinned_commit,
         expected_manifest_sha256=str(expected_manifest).strip() if expected_manifest else None,
         applied_patches=patches,
-        start_year=int(meta.get("start_year", 2015)),
-        last_year=int(meta.get("last_year", 2100)),
-        solver=str(meta.get("solver", "auto")),
-        sam_tol=float(meta.get("sam_tol", DEFAULT_SAM_TOL)),
+        start_year=int(toml_settings.start_year if toml_settings else meta.get("start_year", 2015)),
+        last_year=int(toml_settings.last_year if toml_settings else meta.get("last_year", 2100)),
+        solver=str(toml_settings.solver if toml_settings else meta.get("solver", "auto")),
+        sam_tol=float(toml_settings.sam_tol if toml_settings else meta.get("sam_tol", DEFAULT_SAM_TOL)),
         sam_constr_viol_tol=float(meta.get("sam_constr_viol_tol", DEFAULT_SAM_CONSTR_VIOL_TOL)),
-        optdir=str(meta.get("optdir", "opt")),
+        optdir=str(toml_settings.optdir if toml_settings else meta.get("optdir", "opt")),
+        source_mode=str(meta.get("source_mode", "local")),
+        country=str(toml_settings.country if toml_settings else meta.get("country", "GHA")),
+        end_year=int(toml_settings.end_year if toml_settings else meta.get("end_year", 2050)),
+        scenarios=tuple(toml_settings.scenarios if toml_settings else meta.get("scenarios", ("none", "numtest"))),
+        sam_file=toml_settings.sam_file if toml_settings else meta.get("sam_file"),
     )
 
 
@@ -516,6 +540,156 @@ def _detect_step_entry_file(workdir: Path, step_kind: str) -> Optional[str]:
     return None
 
 
+def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
+    direct = workdir / filename
+    if direct.is_file():
+        return filename
+    target = filename.lower()
+    for p in workdir.iterdir():
+        if p.is_file() and p.name.lower() == target:
+            return p.name
+    return None
+
+
+def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
+    """Hash executable/config source files inside ``run_dir/workspace`` & ``workspace_scenarios``.
+
+    Excludes auto-generated ``fromGuiToRun.gms`` and runtime output/temp artifacts
+    (``.gdx``, ``.lst``, ``.log``, ``.xlsx``, ``.csv``, ``.txt``) while rejecting symlinks,
+    so any tampering with ``.gms``/``.inc``/``.xml``/``.py``/``.opt`` files before ``--resume``
+    invalidates the checkpoint.
+    """
+    import hashlib
+
+    tracked_exts = {".gms", ".inc", ".xml", ".py", ".opt"}
+    entries: list[tuple[str, Path]] = []
+    for sub in ("workspace", "workspace_scenarios"):
+        sub_root = run_dir / sub
+        if sub_root.is_symlink():
+            raise TrustError(f"Refusing to resume: symlinked workspace directory {sub_root}")
+        if not sub_root.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(sub_root, followlinks=False):
+            cur = Path(dirpath)
+            kept: list[str] = []
+            for d in sorted(dirnames):
+                if d in {".git", "__pycache__"}:
+                    continue
+                dpath = cur / d
+                if dpath.is_symlink():
+                    raise TrustError(f"Refusing to resume: symlinked directory in workspace: {dpath}")
+                kept.append(d)
+            dirnames[:] = kept
+            for fname in sorted(filenames):
+                fpath = cur / fname
+                if fpath.is_symlink():
+                    raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
+                if fname.lower() == "fromguitorun.gms":
+                    continue
+                if fpath.suffix.lower() not in tracked_exts:
+                    continue
+                if fpath.is_file():
+                    entries.append((fpath.relative_to(run_dir).as_posix(), fpath))
+
+    entries.sort(key=lambda item: item[0])
+    h = hashlib.sha256()
+    for rel_posix, path in entries:
+        rel = rel_posix.encode("utf-8")
+        data = path.read_bytes()
+        h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
+    return h.hexdigest()
+
+
+def _model_references_global(model_dir: Path, global_name: str) -> bool:
+    """Return True if any ``.gms`` or ``.inc`` file in ``model_dir`` references ``%<global_name>%``."""
+    pat = re.compile(rf"%{re.escape(global_name)}%", re.IGNORECASE)
+    for p in model_dir.rglob("*"):
+        if not p.is_file() or p.is_symlink() or p.suffix.lower() not in {".gms", ".inc"}:
+            continue
+        try:
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if pat.search(text):
+            return True
+    return False
+
+
+def _validate_and_classify_sam(
+    sam_path: Path,
+    model_dir: Path,
+) -> tuple[str, Optional[str]]:
+    """Validate ``sam_path`` upfront and classify how it wires into ``model_dir``.
+
+    Returns ``(sam_mode, bridge_stem)`` where ``sam_mode`` is one of:
+      - ``"manage_bridge"``: MANAGE-WB bridge workbook (has ``Layout`` sheet) wired via ``bridgeFile``
+      - ``"model_samFile"``: model explicitly references ``%samFile%``
+    Raises :class:`RunnerError` if the workbook is invalid or incompatible with the model.
+    """
+    suffix = sam_path.suffix.lower()
+    if suffix not in {".xlsx", ".gdx"}:
+        raise RunnerError(
+            f"Unsupported custom SAM format {sam_path.name!r}: expected an .xlsx workbook or .gdx file."
+        )
+
+    uses_sam_file = _model_references_global(model_dir, "samFile")
+    uses_bridge_file = _model_references_global(model_dir, "bridgeFile")
+
+    if suffix == ".gdx":
+        if not uses_sam_file:
+            raise RunnerError(
+                f"Cannot use GDX custom SAM {sam_path.name!r}: this model does not reference %samFile%. "
+                "For MANAGE-WB models, supply a bridge workbook (.xlsx containing a Layout sheet)."
+            )
+        return "model_samFile", None
+
+    if importlib.util.find_spec("openpyxl") is None:
+        raise RunnerError(
+            "openpyxl is required to validate and load Excel --sam workbooks. "
+            'Install it with: pip install "opengams[excel]"'
+        )
+    import openpyxl
+
+    try:
+        wb = openpyxl.load_workbook(sam_path, read_only=True, data_only=True)
+    except Exception as exc:
+        raise RunnerError(f"Failed to open --sam workbook {sam_path}: {exc}") from exc
+    try:
+        sheet_names = list(wb.sheetnames)
+        sheet_map = {s.strip().lower(): s for s in sheet_names}
+        is_bridge = "layout" in sheet_map
+        if is_bridge:
+            ws_layout = wb[sheet_map["layout"]]
+            has_layout_content = any(
+                cell is not None for row in ws_layout.iter_rows(max_row=25, values_only=True) for cell in row
+            )
+            if not has_layout_content:
+                raise RunnerError(
+                    f"Bridge workbook {sam_path.name!r} has an empty 'Layout' sheet and cannot be loaded by GDXXRW."
+                )
+    finally:
+        wb.close()
+
+    if is_bridge and uses_bridge_file:
+        bridge_stem = _validate_safe_identifier(sam_path.stem, "bridge workbook name")
+        return "manage_bridge", bridge_stem
+
+    custom_sam_mod = importlib.import_module("opengams.manage.custom_sam")
+    report = custom_sam_mod.validate_sam_workbook(sam_path)
+    if not report.valid:
+        raise RunnerError(f"Custom SAM workbook failed validation:\n{report.format_text()}")
+
+    if uses_sam_file:
+        return "model_samFile", None
+
+    raise RunnerError(
+        f"Custom SAM workbook {sam_path.name!r} passed balance validation, but this model "
+        "does not read %samFile% (upstream MANAGE-WB requires a full bridge workbook such as "
+        "BaseBridge_<country>_GTAP_9.xlsx containing a 'Layout' sheet for GDXXRW). "
+        "Refusing to ignore --sam and silently run default GTAP data."
+    )
+
+
 def _write_step_gui_file(
     workdir: Path,
     project: _ResolvedProject,
@@ -525,12 +699,16 @@ def _write_step_gui_file(
     to_year: int,
     scenario: Optional[str] = None,
     sam_file: Optional[str] = None,
+    bridge_file: Optional[str] = None,
 ) -> tuple[Path, str, dict[str, str]]:
     """Write ``fromGuiToRun.gms`` in ``workdir`` and return ``(gui_path, entry_gms, gams_args)``."""
     safe_country = _validate_safe_identifier(country, "country")
     safe_scenario = _validate_safe_identifier(scenario, "scenario") if scenario else None
     safe_to_year = int(to_year)
     gams_args = {"optdir": _sanitize_gams_value(project.optdir, "optdir")}
+    overrides: dict[str, str] = {}
+    if bridge_file:
+        overrides["bridgeFile"] = bridge_file
 
     # Use opengams.manage.xml_settings when available and project_config is loaded
     try:
@@ -551,6 +729,7 @@ def _write_step_gui_file(
             start_year=project.start_year,
             end_year=safe_to_year,
             sam_file=sam_file,
+            overrides=overrides or None,
         )
         gui_path = write_fn(
             workdir,
@@ -562,9 +741,11 @@ def _write_step_gui_file(
             start_year=project.start_year,
             end_year=safe_to_year,
             sam_file=sam_file,
+            overrides=overrides or None,
         )
         merged_args = {**gams_args, **{str(k): str(v) for k, v in (resolved_args or {}).items()}}
-        entry = gms_file if (workdir / gms_file).is_file() else (_detect_step_entry_file(workdir, step_kind) or gms_file)
+        matched = _find_case_insensitive_file(workdir, gms_file)
+        entry = matched or _detect_step_entry_file(workdir, step_kind) or gms_file
         return Path(gui_path), entry, merged_args
 
     # Clean standalone sanitized fallback matching MANAGE-WB conventions
@@ -576,6 +757,11 @@ def _write_step_gui_file(
     task_name = task_map.get(step_kind, step_kind)
     out_name = "bau" if step_kind == "baseline" else (safe_scenario or step_kind)
     globals_map: dict[str, str] = {
+        "JAVA": "on",
+        "curDir": ".",
+        "datDir": "dat",
+        "scrdir": "scr",
+        "resLim": "30",
         "task": task_name,
         "RegGtapName": safe_country,
         "regName": safe_country,
@@ -596,6 +782,8 @@ def _write_step_gui_file(
         globals_map["shk_file"] = "none"
     elif step_kind == "scenario":
         globals_map["shk_file"] = safe_scenario or "none"
+    if bridge_file:
+        globals_map["bridgeFile"] = _sanitize_gams_value(bridge_file, "bridgeFile")
     if sam_file:
         globals_map["samFile"] = _sanitize_gams_value(sam_file, "samFile")
 
@@ -747,15 +935,17 @@ def _execute_step(
     to_year: int,
     scenario: Optional[str],
     sam_file: Optional[str],
+    bridge_file: Optional[str] = None,
     progress_callback: Optional[Callable[[ProgressEvent], Any]],
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
 ) -> tuple[StepResult, ExecutionContext, Optional[Path]]:
     step_started = time.perf_counter()
-    # Pre-create reg/<country> and res/<country> so POSIX runs never trip on Windows mkdir idioms
+    # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
     safe_ctry = _validate_safe_identifier(country, "country")
     (workdir / "reg" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "res" / safe_ctry).mkdir(parents=True, exist_ok=True)
+    (workdir / "scr").mkdir(parents=True, exist_ok=True)
     gui_path, entry_gms, gams_args = _write_step_gui_file(
         workdir,
         project,
@@ -764,6 +954,7 @@ def _execute_step(
         to_year=to_year,
         scenario=scenario,
         sam_file=sam_file,
+        bridge_file=bridge_file,
     )
     entry_path = workdir / entry_gms
     if not entry_path.is_file():
@@ -948,7 +1139,9 @@ def _execute_step(
         error=step_err,
     )
     if step_err:
-        raise RunnerError(step_err)
+        err = RunnerError(step_err)
+        err.step_result = result  # type: ignore[attr-defined]
+        raise err
 
     _emit_progress(
         progress_callback,
@@ -1407,15 +1600,32 @@ def run_sam_sensitivity(
                 )
             )
 
-    status = "advisory" if flagged else "ok"
-    if flagged:
+    succeeded_count = sum(1 for r in pert_records if r.get("solved"))
+    if succeeded_count == 0:
+        status = "failed"
+        first_err = next((str(r["error"]) for r in pert_records if r.get("error")), "all perturbations failed")
+        summary = (
+            f"SAM sensitivity failed: 0 of {num_perturbations} near-optimal SAM perturbations succeeded "
+            f"({first_err})."
+        )
+    elif flagged:
+        status = "advisory"
         names = ", ".join(f.sector for f in flagged[:5])
         summary = (
             f"Informational data-flatness finding: {len(flagged)} sector(s) shifted > "
-            f"{threshold * 100:.1f}% across {num_perturbations} near-optimal balanced SAM "
+            f"{threshold * 100:.1f}% across {succeeded_count}/{num_perturbations} near-optimal balanced SAM "
             f"perturbations ({names})."
         )
+    elif succeeded_count < num_perturbations:
+        status = "incomplete"
+        max_seen = max(sector_shifts.values(), default=0.0)
+        summary = (
+            f"Incomplete SAM sensitivity: only {succeeded_count} of {num_perturbations} perturbations succeeded; "
+            f"among completed runs, {len(sector_shifts)} sector(s) stayed within {threshold * 100:.1f}% "
+            f"(max shift {max_seen * 100:.2f}%)."
+        )
     else:
+        status = "ok"
         max_seen = max(sector_shifts.values(), default=0.0)
         summary = (
             f"All {len(sector_shifts)} sector(s) stayed within {threshold * 100:.1f}% "
@@ -1466,6 +1676,7 @@ def _invoke_reports(
     sam_sensitivity: Optional[SamSensitivityReport],
     provenance: Mapping[str, Any],
     reports_fn: Optional[Callable[..., Any]],
+    target_years: Optional[Sequence[str]] = None,
 ) -> tuple[Optional[Any], Optional[Any]]:
     sens_dict = sam_sensitivity.to_dict() if sam_sensitivity is not None else None
     if reports_fn is not None:
@@ -1500,6 +1711,7 @@ def _invoke_reports(
         solve_records=dict(solve_records_by_step),
         reference_dir=reference_dir,
         sam_sensitivity=sens_dict,
+        target_years=target_years,
     )
     artifacts = None
     if callable(gen_fn):
@@ -1516,9 +1728,9 @@ def _invoke_reports(
 def run_project(
     project_dir: Union[Path, str],
     *,
-    country: str = "GHA",
-    to_year: int = 2050,
-    scenarios: Sequence[str] = ("none", "numtest"),
+    country: Optional[str] = None,
+    to_year: Optional[int] = None,
+    scenarios: Optional[Sequence[str]] = None,
     sam_path: Optional[Union[Path, str]] = None,
     reference_dir: Optional[Union[Path, str]] = None,
     resume_dir: Optional[Union[Path, str]] = None,
@@ -1533,39 +1745,101 @@ def run_project(
     sensitivity_perturbations: int = DEFAULT_SENSITIVITY_PERTURBATIONS,
     sensitivity_epsilon: float = DEFAULT_SENSITIVITY_EPSILON,
 ) -> RunResult:
-    """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one).
-
-    Order of operations:
-    1. Fail-fast preflight check (ZERO files created or modified if preflight fails).
-    2. Validate inputs and resolve project configuration.
-    3. Verify pinned-hash execution consent (re-prompts / revokes automatically if any
-       ``.gms`` or ``.xml`` file changed).
-    4. Allocate a new immutable ``runs/<YYYYMMDD-HHMMSS>-<country>-<shortid>/`` directory
-       (or load checkpoints from ``resume_dir`` without overwriting completed steps).
-    5. Run steps in order (``data`` -> ``baseline`` -> each requested ``scenario``) inside
-       isolated workspace copies with ``optdir=opt`` and atomic ``state.json`` checkpoints.
-    6. Optionally run deterministic flat-valley SAM sensitivity (informational only).
-    7. Write complete ``provenance.json`` and invoke report/check generation.
-    """
+    """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one)."""
     proj_path = Path(project_dir).resolve()
 
     # 1. Fail-fast preflight BEFORE touching any files
     _run_preflight(proj_path, skip_preflight=skip_preflight, preflight_fn=preflight_fn)
 
-    # 2. Validate parameters and load project metadata (read-only)
-    safe_country = _validate_safe_identifier(country, "country")
-    safe_to_year = int(to_year)
+    # 2. Load project metadata (strict on manage.toml and project.json)
+    project = _resolve_project_info(proj_path)
+
+    # 3. Handle --resume validation, path confinement, and original settings recovery FIRST
+    resume_state: Optional[dict[str, Any]] = None
+    resolved_resume_dir: Optional[Path] = None
+    if resume_dir is not None:
+        raw_resume = Path(resume_dir)
+        if raw_resume.is_symlink():
+            raise RunnerError(f"Cannot resume: symlinked run directory is not permitted: {resume_dir}")
+        runs_root = project.runs_dir.resolve()
+        cand_resume = raw_resume.resolve()
+        if not cand_resume.is_relative_to(runs_root) or cand_resume == runs_root:
+            raise RunnerError(
+                f"Cannot resume: run directory {resume_dir!r} must reside strictly inside {runs_root}"
+            )
+        state_path = cand_resume / STATE_FILENAME
+        if not cand_resume.is_dir() or not state_path.is_file() or state_path.is_symlink():
+            raise RunnerError(f"Cannot resume: missing run directory or {STATE_FILENAME} in {resume_dir}")
+        try:
+            loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RunnerError(f"Cannot resume: unreadable {state_path}: {exc}") from exc
+        if not isinstance(loaded_state, dict):
+            raise RunnerError(f"Cannot resume: malformed {state_path}")
+        resume_state = loaded_state
+        resolved_resume_dir = cand_resume
+
+        orig_country = str(resume_state.get("country") or project.country)
+        orig_to_year = int(resume_state.get("to_year") or project.end_year)
+        orig_scenarios = tuple(str(s) for s in (resume_state.get("scenarios") or project.scenarios))
+        orig_sam_path = resume_state.get("sam_path")
+
+        if country is not None and country != orig_country:
+            raise RunnerError(
+                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
+                f"requested country={country!r} conflicts with original run country={orig_country!r}."
+            )
+        if to_year is not None and int(to_year) != orig_to_year:
+            raise RunnerError(
+                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
+                f"requested to_year={to_year} conflicts with original run to_year={orig_to_year}."
+            )
+        if scenarios is not None and tuple(scenarios) != orig_scenarios:
+            raise RunnerError(
+                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
+                f"requested scenarios={list(scenarios)!r} conflicts with original run scenarios={list(orig_scenarios)!r}."
+            )
+        if sam_path is not None:
+            cand_sam_str = str(Path(sam_path).resolve())
+            if orig_sam_path is None or cand_sam_str != str(Path(str(orig_sam_path)).resolve()):
+                raise RunnerError(
+                    f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
+                    f"requested sam_path={sam_path!r} conflicts with original run sam_path={orig_sam_path!r}."
+                )
+
+        eff_country = orig_country
+        eff_to_year = orig_to_year
+        eff_scenarios = orig_scenarios
+        eff_sam_raw: Optional[Union[Path, str]] = orig_sam_path
+    else:
+        eff_country = country if country is not None else project.country
+        eff_to_year = to_year if to_year is not None else project.end_year
+        eff_scenarios = tuple(scenarios) if scenarios is not None else project.scenarios
+        if sam_path is not None:
+            eff_sam_raw = sam_path
+        elif project.sam_file:
+            cand_cfg_sam = Path(project.sam_file)
+            eff_sam_raw = cand_cfg_sam if cand_cfg_sam.is_absolute() else (proj_path / cand_cfg_sam)
+        else:
+            eff_sam_raw = None
+
+    # 4. Validate parameters and custom SAM upfront (read-only)
+    safe_country = _validate_safe_identifier(eff_country, "country")
+    safe_to_year = int(eff_to_year)
     if safe_to_year < 1900 or safe_to_year > 2200:
-        raise RunnerError(f"Target year out of valid range: {to_year}")
-    safe_scenarios = tuple(_validate_safe_identifier(s, "scenario") for s in scenarios)
+        raise RunnerError(f"Target year out of valid range: {eff_to_year}")
+    safe_scenarios = tuple(_validate_safe_identifier(s, "scenario") for s in eff_scenarios)
 
     resolved_sam: Optional[Path] = None
     safe_sam_filename: Optional[str] = None
-    if sam_path is not None:
-        resolved_sam = Path(sam_path).resolve()
+    sam_mode: Optional[str] = None
+    bridge_stem: Optional[str] = None
+    if eff_sam_raw is not None:
+        resolved_sam = Path(eff_sam_raw).resolve()
         if not resolved_sam.is_file():
-            raise RunnerError(f"Custom SAM file not found: {sam_path}")
+            raise RunnerError(f"Custom SAM file not found: {eff_sam_raw}")
         safe_sam_filename = _validate_safe_identifier(resolved_sam.name, "SAM filename")
+        sam_mode, bridge_stem = _validate_and_classify_sam(resolved_sam, project.model_dir)
 
     resolved_ref: Optional[Path] = None
     if reference_dir is not None:
@@ -1573,9 +1847,7 @@ def run_project(
         if not resolved_ref.is_dir():
             raise RunnerError(f"Reference directory not found: {reference_dir}")
 
-    project = _resolve_project_info(proj_path)
-
-    # 3. Verify pinned execution consent BEFORE creating any run folder or executing code
+    # 5. Verify pinned execution consent BEFORE creating any run folder or executing code
     live_manifest_sha256 = compute_manifest_sha256(project.model_dir)
     ensure_trusted(
         proj_path,
@@ -1586,8 +1858,10 @@ def run_project(
         trust_callback=trust_callback,
     )
 
-    # 4. Determine ordered step plan
-    has_data_step = _detect_step_entry_file(project.model_dir, "data") is not None
+    # 6. Determine ordered step plan
+    has_data_step = (_detect_step_entry_file(project.model_dir, "data") is not None) and (
+        sam_mode != "manage_bridge"
+    )
     step_plan: list[tuple[str, str, Optional[str]]] = []
     if has_data_step:
         step_plan.append(("data", "data", None))
@@ -1595,17 +1869,11 @@ def run_project(
     for sc in safe_scenarios:
         step_plan.append((f"scenario:{sc}", "scenario", sc))
 
-    # 5. Allocate fresh immutable run folder OR load existing state for --resume
+    # 7. Allocate fresh immutable run folder OR verify existing workspace for --resume
     run_started_perf = time.perf_counter()
-    if resume_dir is not None:
-        run_dir = Path(resume_dir).resolve()
-        state_path = run_dir / STATE_FILENAME
-        if not run_dir.is_dir() or not state_path.is_file():
-            raise RunnerError(f"Cannot resume: missing run directory or {STATE_FILENAME} in {resume_dir}")
-        try:
-            state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RunnerError(f"Cannot resume: unreadable {state_path}: {exc}") from exc
+    if resolved_resume_dir is not None and resume_state is not None:
+        run_dir = resolved_resume_dir
+        state = resume_state
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
         prior_manifest = state.get("manifest_sha256")
@@ -1614,15 +1882,27 @@ def run_project(
                 f"Cannot resume run {run_id}: model manifest changed since the run started "
                 f"({str(prior_manifest)[:12]} != {live_manifest_sha256[:12]}). Start a new run instead."
             )
-        # Ensure base workspace exists for resuming
         workspace_dir = run_dir / "workspace"
         if not workspace_dir.is_dir():
             _copy_clean_workspace(project.model_dir, workspace_dir)
+            ws_hash = _compute_workspace_manifest_sha256(run_dir)
+            state["workspace_manifest_sha256"] = ws_hash
+        else:
+            expected_ws_hash = state.get("workspace_manifest_sha256")
+            live_ws_hash = _compute_workspace_manifest_sha256(run_dir)
+            if not expected_ws_hash or str(expected_ws_hash) != live_ws_hash:
+                revoke_trust(proj_path)
+                raise TrustError(
+                    f"Cannot resume run {run_id}: workspace files inside {run_dir} were modified "
+                    "after the checkpoint was recorded (or workspace hash is missing). "
+                    "Stored execution consent has been revoked; inspect the workspace or start a fresh run."
+                )
     else:
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
         _copy_clean_workspace(project.model_dir, workspace_dir)
+        ws_hash = _compute_workspace_manifest_sha256(run_dir)
         state = {
             "schema_version": "1.0",
             "run_id": run_id,
@@ -1633,8 +1913,10 @@ def run_project(
             "to_year": safe_to_year,
             "scenarios": list(safe_scenarios),
             "sam_path": str(resolved_sam) if resolved_sam else None,
+            "sam_mode": sam_mode,
             "pinned_commit": project.pinned_commit,
             "manifest_sha256": live_manifest_sha256,
+            "workspace_manifest_sha256": ws_hash,
             "steps": {name: {"step": name, "status": "pending"} for name, _, _ in step_plan},
         }
         _atomic_write_json(run_dir / STATE_FILENAME, state)
@@ -1644,7 +1926,7 @@ def run_project(
     logs_dir.mkdir(parents=True, exist_ok=True)
     outputs_dir.mkdir(parents=True, exist_ok=True)
 
-    # Snapshot custom SAM into immutable run inputs/ and stage into workspace
+    # Snapshot custom SAM into immutable run inputs/ and stage into workspace according to sam_mode
     staged_sam_name: Optional[str] = None
     if resolved_sam is not None and safe_sam_filename is not None:
         run_inputs_dir = run_dir / "inputs"
@@ -1652,10 +1934,26 @@ def run_project(
         snap_sam = run_inputs_dir / safe_sam_filename
         if not snap_sam.exists():
             shutil.copy2(resolved_sam, snap_sam)
-        ws_inputs = workspace_dir / "inputs"
-        ws_inputs.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(snap_sam, ws_inputs / safe_sam_filename)
-        staged_sam_name = f"inputs/{safe_sam_filename}"
+        if sam_mode == "manage_bridge" and bridge_stem is not None:
+            ws_reg = workspace_dir / "reg" / safe_country
+            ws_reg.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(snap_sam, ws_reg / f"{bridge_stem}.xlsx")
+            ws_sim = ws_reg / "sim"
+            ws_sim.mkdir(parents=True, exist_ok=True)
+            for cand_shock_dir in (workspace_dir / "inc" / "shockFiles", workspace_dir / "inc" / "shockfiles"):
+                if cand_shock_dir.is_dir():
+                    for inc_file in cand_shock_dir.glob("*.inc"):
+                        dest_inc = ws_sim / inc_file.name
+                        if not dest_inc.exists():
+                            shutil.copy2(inc_file, dest_inc)
+                    break
+            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+            _atomic_write_json(run_dir / STATE_FILENAME, state)
+        else:
+            ws_inputs = workspace_dir / "inputs"
+            ws_inputs.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(snap_sam, ws_inputs / safe_sam_filename)
+            staged_sam_name = f"inputs/{safe_sam_filename}"
 
     # Collect SHA-256 of every input file (including --sam and reference files)
     extra_input_files: list[Path] = []
@@ -1679,6 +1977,8 @@ def run_project(
         "last_year": max(project.last_year, safe_to_year),
         "scenarios": list(safe_scenarios),
         "sam_path": str(resolved_sam) if resolved_sam else None,
+        "sam_mode": sam_mode,
+        "bridge_file": bridge_stem,
         "reference_dir": str(resolved_ref) if resolved_ref else None,
         "solver": project.solver,
         "optdir": project.optdir,
@@ -1789,6 +2089,7 @@ def run_project(
                 to_year=safe_to_year,
                 scenario=scenario_name,
                 sam_file=staged_sam_name,
+                bridge_file=bridge_stem,
                 progress_callback=progress_callback,
                 run_started_perf=run_started_perf,
             )
@@ -1802,18 +2103,23 @@ def run_project(
                 **sres.to_dict(),
                 "completed_at": _utc_now_iso(),
             }
+            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
             state["updated_at"] = _utc_now_iso()
             _atomic_write_json(run_dir / STATE_FILENAME, state)
         except BaseException as exc:
             is_interrupt = isinstance(exc, KeyboardInterrupt)
             final_status = "interrupted" if is_interrupt else "failed"
             run_error = str(exc) or exc.__class__.__name__
-            failed_rec = StepResult(
-                step=step_name,
-                status="failed",
-                wall_seconds=0.0,
-                error=run_error,
-            )
+            attached_res = getattr(exc, "step_result", None)
+            if isinstance(attached_res, StepResult):
+                failed_rec = attached_res
+            else:
+                failed_rec = StepResult(
+                    step=step_name,
+                    status="failed",
+                    wall_seconds=0.0,
+                    error=run_error,
+                )
             step_results[step_name] = failed_rec
             state_steps[step_name] = {
                 **failed_rec.to_dict(),
@@ -1821,10 +2127,12 @@ def run_project(
             }
             state["status"] = final_status
             state["error"] = run_error
+            with suppress(Exception):
+                state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
             state["updated_at"] = _utc_now_iso()
             _atomic_write_json(run_dir / STATE_FILENAME, state)
 
-            # Persist partial provenance even on failure / interruption
+            # Persist partial provenance even on failure / interruption (preserving solve records!)
             partial_prov = build_provenance(
                 run_id=run_id,
                 project_dir=proj_path,
@@ -1835,6 +2143,7 @@ def run_project(
                 steps={k: v.to_dict() for k, v in step_results.items()},
                 created_at=created_at,
                 applied_patches=project.applied_patches,
+                source_mode=project.source_mode,
                 ipopt_info=ipopt_info,
             )
             write_provenance(run_dir, partial_prov)
@@ -1882,12 +2191,13 @@ def run_project(
         steps={k: v.to_dict() for k, v in step_results.items()},
         created_at=created_at,
         applied_patches=project.applied_patches,
+        source_mode=project.source_mode,
         ipopt_info=ipopt_info,
         sam_sensitivity=sensitivity_report.to_dict() if sensitivity_report else None,
     )
     provenance_path = write_provenance(run_dir, provenance)
 
-    # 8. Invoke automated checks and reports if available
+    # 8. Invoke automated checks and reports with explicit target_years
     _emit_progress(
         progress_callback,
         ProgressEvent(
@@ -1903,6 +2213,11 @@ def run_project(
         ),
     )
     solve_records_by_step = {k: list(v.solves) for k, v in step_results.items()}
+    target_years = (
+        [str(y) for y in range(project.start_year, safe_to_year + 1)]
+        if project.start_year <= safe_to_year
+        else [str(safe_to_year)]
+    )
     checks_obj, artifacts_obj = _invoke_reports(
         run_dir,
         baseline_gdx=baseline_gdx,
@@ -1912,6 +2227,7 @@ def run_project(
         sam_sensitivity=sensitivity_report,
         provenance=provenance,
         reports_fn=reports_fn,
+        target_years=target_years,
     )
     _emit_progress(
         progress_callback,

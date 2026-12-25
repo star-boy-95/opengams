@@ -71,6 +71,7 @@ $if not set regName $set regName SYN
 
 * Synthetic external call marker inside a guarded branch (never runs unless enabled)
 $if set runMarker $call echo marker
+$if set samFile $log Using custom SAM %samFile%
 
 Scalar
     c_stb   / 2.0 /
@@ -765,8 +766,8 @@ class TestProvenance(unittest.TestCase):
         self.proj = _build_synthetic_project(self.root)
 
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
-        custom_sam = self.root / "custom_syn_sam.csv"
-        custom_sam.write_text("acct,stb,flt\nstb,60,40\nflt,5,95\n", encoding="utf-8")
+        custom_sam = self.root / "custom_syn_sam.gdx"
+        custom_sam.write_bytes(b"GAMSGDX-SYNTHETIC-CUSTOM-SAM")
         expected_sam_hash = sha256_file(custom_sam)
 
         res = run_project(
@@ -808,10 +809,11 @@ class TestProvenance(unittest.TestCase):
 
         # Verify fromGuiToRun.gms received workspace-relative POSIX path (no absolute/backslash path)
         gui_text = (res.run_dir / "workspace" / "fromGuiToRun.gms").read_text(encoding="utf-8")
-        self.assertIn("$setglobal samFile inputs/custom_syn_sam.csv", gui_text)
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.gdx", gui_text)
         scen_gui = (res.run_dir / "workspace_scenarios" / "none" / "fromGuiToRun.gms").read_text(encoding="utf-8")
-        self.assertIn("$setglobal samFile inputs/custom_syn_sam.csv", scen_gui)
-        self.assertTrue((res.run_dir / "workspace_scenarios" / "none" / "inputs" / "custom_syn_sam.csv").is_file())
+        self.assertIn("$setglobal samFile inputs/custom_syn_sam.gdx", scen_gui)
+        self.assertTrue((res.run_dir / "workspace_scenarios" / "none" / "inputs" / "custom_syn_sam.gdx").is_file())
+        self.assertEqual(prov["settings"]["sam_mode"], "model_samFile")
 
         # Resolved settings
         self.assertEqual(prov["settings"]["country"], "SYN")

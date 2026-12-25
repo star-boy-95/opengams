@@ -430,8 +430,8 @@ def _load_dataset(
 def _extract_provenance_summary(
     provenance: Mapping[str, Any],
     verification: VerificationReport,
-) -> tuple[str, str, str, str, str, str]:
-    """Extract ``(country, run_id, og_ver, pinned, manifest, ipopt_backend)`` from flat or nested provenance."""
+) -> tuple[str, str, str, str, str, str, str]:
+    """Extract ``(country, run_id, og_ver, pinned, manifest, ipopt_backend, source_mode)``."""
     settings = provenance.get("settings") if isinstance(provenance.get("settings"), Mapping) else {}
     project = provenance.get("project") if isinstance(provenance.get("project"), Mapping) else {}
     ipopt = provenance.get("ipopt") if isinstance(provenance.get("ipopt"), Mapping) else {}
@@ -446,6 +446,7 @@ def _extract_provenance_summary(
     og_ver = str(provenance.get("opengams_version") or __version__)
     pinned = str(provenance.get("pinned_commit") or project.get("pinned_commit") or "—")
     manifest = str(provenance.get("manifest_sha256") or project.get("manifest_sha256") or "—")
+    source_mode = str(provenance.get("source_mode") or project.get("source_mode") or "")
 
     ipopt_backend = provenance.get("ipopt_backend")
     if not ipopt_backend and ipopt:
@@ -458,7 +459,7 @@ def _extract_provenance_summary(
         elif ipopt.get("available"):
             ipopt_backend = "available"
     ipopt_str = str(ipopt_backend or "—")
-    return country, run_id, og_ver, pinned, manifest, ipopt_str
+    return country, run_id, og_ver, pinned, manifest, ipopt_str, source_mode
 
 
 def _build_sheet_tables(
@@ -468,7 +469,7 @@ def _build_sheet_tables(
 ) -> dict[str, list[list[Any]]]:
     """Build 5 logical sheets shared between Excel and CSV fallback writers."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    country, run_id, og_ver, _, _, _ = _extract_provenance_summary(provenance, verification)
+    country, run_id, og_ver, _, _, _, _ = _extract_provenance_summary(provenance, verification)
     headline = dataset["headline"]
 
     # 1. Overview & Checks
@@ -729,7 +730,7 @@ def _render_markdown(
     dataset: Mapping[str, Any],
     provenance: Mapping[str, Any],
 ) -> str:
-    country, run_id, og_ver, pinned, manifest, ipopt_backend = _extract_provenance_summary(
+    country, run_id, og_ver, pinned, manifest, ipopt_backend, source_mode = _extract_provenance_summary(
         provenance, verification
     )
     headline = dataset["headline"]
@@ -828,8 +829,9 @@ def _render_markdown(
     # Provenance footer
     lines.append("## Provenance")
     lines.append("")
+    source_suffix = f" | **Source Mode:** `{source_mode}`" if source_mode else ""
     lines.append(
-        f"- **OpenGAMS:** `{og_ver}` | **Pinned Model Commit:** `{pinned}` | "
+        f"- **OpenGAMS:** `{og_ver}` | **Pinned Model Commit:** `{pinned}`{source_suffix} | "
         f"**Manifest SHA-256:** `{manifest}` | **IPOPT Backend:** `{ipopt_backend}`"
     )
     lines.append("")
@@ -843,7 +845,7 @@ def _render_html(
     dataset: Mapping[str, Any],
     provenance: Mapping[str, Any],
 ) -> str:
-    country, run_id, og_ver, pinned, manifest, ipopt_backend = _extract_provenance_summary(
+    country, run_id, og_ver, pinned, manifest, ipopt_backend, source_mode = _extract_provenance_summary(
         provenance, verification
     )
     headline = dataset["headline"]
