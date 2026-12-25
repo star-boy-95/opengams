@@ -87,20 +87,6 @@ def parse_gams(
         gams_args=gams_args,
     )
     _reject_unsupported(pre)
-    if pre.aborted_no_error:
-        return ast.Program(
-            line=1,
-            title=pre.title,
-            statements=[],
-            source=pre.text,
-            source_map=pre.source_map,
-            modes=pre.modes,
-            loads=pre.loads,
-            env=pre.env,
-            labels=pre.labels,
-            aborted_no_error=True,
-            compile_log=list(pre.log),
-        )
     try:
         return GAMSParser(tokenize(pre), pre).parse_program()
     except (LexError, NotSupportedError, ParseError) as exc:
