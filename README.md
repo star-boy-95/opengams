@@ -11,7 +11,7 @@ An open-source, MIT-licensed, zero-dependency implementation of the **General Al
 
 - **Run existing `.gms` models with zero core dependencies.** Requires only Python 3.10+ for parsing, preprocessing, sparse execution, binary GDX v7, built-in solvers, `.lst` listings, and Studio.
 - **Zero silent wrong answers.** Every `LP`, `MIP`, `NLP`, `CNS`, `MCP`, and `MINLP` result is verified against the model as written — using exact rational arithmetic and outward-rounded interval arithmetic rather than trusting floating-point solver tolerances.
-- **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `glpsol`, `ipopt` (`cyipopt`), `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
+- **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `pyscipopt`, `clarabel`, `glpsol`, `ipopt` (`cyipopt`), `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
 - **Safe by default.** External execution (`$call`, `execute`, embedded Python/Connect) requires explicit `--allow-exec`, and **OpenGAMS Studio** runs sandboxed on loopback with CSRF and DNS-rebinding defenses.
 
 ## Feature Overview
@@ -20,7 +20,7 @@ An open-source, MIT-licensed, zero-dependency implementation of the **General Al
 | --- | --- |
 | **Model Types** | `LP`, `MIP`, `RMIP`, `NLP`, `DNLP`, `QCP`, `CNS`, `MCP`, `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP` |
 | **Built-in Solvers (zero deps)** | Two-Phase Simplex (`simplex`), Branch-and-Bound MIP (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`), Branch-and-Bound MINLP/MIQCP (`minlp`), Semismooth Newton MCP/CNS (`mcp`) |
-| **Optional External Solvers** | **HiGHS** (`highs`), **SciPy** (`scipy`), **GLPK** (`glpk`), **IPOPT** (`ipopt` with exact sparse Jacobian & Hessian), **Bonmin** (`bonmin` executable adapter, solutions verified without claiming global optimality) |
+| **Optional External Solvers** | **HiGHS** (`highs`), **SciPy** (`scipy`), **SCIP** (`scip` via `pyscipopt` for LP/MIP/QCP/NLP/MIQCP/MINLP), **Clarabel** (`clarabel` for LP/RMIP/convex QCP), **GLPK** (`glpk`), **IPOPT** (`ipopt` with exact sparse Jacobian & Hessian), **Bonmin** (`bonmin` executable adapter, solutions verified without claiming global optimality) |
 | **GAMS Language (`.gms`)** | Full `$` preprocessor (macros, includes, tagged conditionals, `$onDelim`, `$onEps`, Windows-1252 fallback), sparse hash-indexed execution, exact `EPS`/`NA`/`UNDF`/`±INF` arithmetic, `Loop`/`If`/`While`/`For`/`Repeat`, `File`/`Put`, `.lst` reporting, `.lp`/`.mps` export |
 | **Data Exchange (GDX & OGDX)** | Pure-Python binary **GDX v7** reader/writer (compressed & uncompressed, acronyms, domains, projections) plus human-readable **OGDX** JSON/CSV |
 | **Excel & Connect ETL** | Built-in `gdxxrw` replacement on `openpyxl` (including in-process evaluation of common formulas without cached values) and **GAMS Connect** agents (`CSVReader`/`Writer`, `GDXReader`/`Writer`, `GAMSReader`/`Writer`, `PandasExcelReader`/`Writer`, `ExcelWriter`, `RawExcelReader`/`Writer`*, `Projection`, `Filter`, `LabelManipulator`, `PythonCode`) |
@@ -42,6 +42,8 @@ pip install opengams
 
 # Optional extras
 pip install "opengams[solvers]"   # HiGHS (highspy) and SciPy
+pip install "opengams[scip]"      # SCIP global LP/MIP/QCP/NLP/MINLP solver (pyscipopt)
+pip install "opengams[clarabel]"  # Clarabel conic LP/RMIP/convex QCP solver (clarabel + scipy)
 pip install "opengams[ipopt]"     # IPOPT (cyipopt + numpy); requires system IPOPT library
 pip install "opengams[excel]"     # Built-in gdxxrw and Excel Connect agents (openpyxl)
 pip install "opengams[manage]"    # All of the above (alias: "opengams[all]")

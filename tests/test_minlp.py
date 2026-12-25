@@ -550,7 +550,11 @@ class LanguageTests(Case):
 
     def test_solver_options(self):
         names = ("bonmin", "dicopt", "sbb", "baron", "scip", "shot", "knitro", "antigone", "alphaecp", "xpress", "cplex")
-        with mock.patch("shutil.which", return_value=None), self.assertLogs("opengams.solvers.registry", "WARNING") as log:
+        with (
+            mock.patch("shutil.which", return_value=None),
+            mock.patch("opengams.solvers.scip.SCIPSolver.is_available", return_value=False),
+            self.assertLogs("opengams.solvers.registry", "WARNING") as log,
+        ):
             for name in names:
                 for kind in ("minlp", "miqcp"):
                     result = solve(f"option {kind} = {name}; " + self.SQUARE + f"Solve m using {kind} min z;")

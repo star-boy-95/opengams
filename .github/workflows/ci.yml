@@ -47,7 +47,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq glpk-utils
       - name: Install package with optional solver and Excel backends
         # pandas is for gams.transfer in embedded Python, which also works without it
-        run: pip install -e ".[solvers,excel]" pandas
+        run: pip install -e ".[solvers,scip,clarabel,excel]" pandas
       - name: Run test suite with external solvers and Excel enabled
         run: python -m unittest discover -s tests -v
       - name: Verify opengams CLI entrypoint
