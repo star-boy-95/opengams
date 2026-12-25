@@ -546,7 +546,11 @@
       btn.appendChild(createNode("div", { class: "run-item-sub" }, run.run_id));
       if (run.caveat_count > 0) {
         btn.appendChild(
-          createNode("div", { class: "helper-text" }, run.caveat_count + " caveat(s) / alert(s)")
+          createNode(
+            "div",
+            { class: "helper-text" },
+            run.caveat_count + (run.alert_count > 0 ? " caveat(s) / alert(s)" : " informational note(s)")
+          )
         );
       }
       btn.addEventListener("click", () => {
@@ -570,7 +574,12 @@
 
     // Prominent Do Not Use / Caveats alerts first
     if (Array.isArray(summary.caveats) && summary.caveats.length > 0) {
-      const alertBox = createNode("div", { class: "alert-banner alert-caveat", role: "alert" });
+      // Info-only is a note, not a warning: neutral banner, no role=alert.
+      const urgent = summary.caveats.some((c) => c.severity !== "INFO");
+      const alertBox = createNode("div", {
+        class: urgent ? "alert-banner alert-caveat" : "alert-banner",
+        role: urgent ? "alert" : null,
+      });
       alertBox.appendChild(createNode("h3", null, "Do Not Use / Caveats"));
       const ul = createNode("ul");
       for (const cav of summary.caveats) {
@@ -579,7 +588,14 @@
           li.appendChild(
             createNode(
               "span",
-              { class: cav.severity === "DO NOT USE" ? "pill pill-fail" : "pill pill-warn" },
+              {
+                class:
+                  cav.severity === "DO NOT USE"
+                    ? "pill pill-fail"
+                    : cav.severity === "INFO"
+                      ? "pill pill-neutral"
+                      : "pill pill-warn",
+              },
               cav.severity
             )
           );

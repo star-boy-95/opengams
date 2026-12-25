@@ -63,7 +63,7 @@ jobs:
     name: Test with IPOPT
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     timeout-minutes: 20
-    # cyipopt (installed directly to cover that fallback) needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
+    # The suite uses the system libipopt C API; the last step forces the cyipopt fallback. cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
     container: python:3.13-trixie
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,6 +75,21 @@ jobs:
           pip install -e ".[excel]" "cyipopt>=1.4" "numpy>=1.24"
       - name: Run test suite with IPOPT and Excel enabled
         run: python -m unittest discover -s tests -v
+      - name: Solve a small NLP through the cyipopt fallback
+        run: |
+          python - <<'PY'
+          from unittest import mock
+
+          import cyipopt
+
+          from opengams.doctor import _check_smoke_ipopt
+
+          with mock.patch("opengams.solvers.ipopt.load_ipopt_library", return_value=None), \
+                  mock.patch.object(cyipopt, "Problem", wraps=cyipopt.Problem) as used:
+              result = _check_smoke_ipopt()
+          print(result.summary, result.detail, sep="\n")
+          assert used.called and result.status == "ok"
+          PY
 
   package-check:
     name: Package Check

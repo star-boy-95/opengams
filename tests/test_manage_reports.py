@@ -6,6 +6,7 @@ Uses only a synthetic fictional country (SYN / Testland) — zero external count
 from __future__ import annotations
 
 import csv
+import dataclasses
 import importlib.util
 import json
 import math
@@ -17,7 +18,7 @@ from pathlib import Path
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
-from opengams.manage.checks import check_run_results
+from opengams.manage.checks import CaveatItem, check_run_results
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
 from opengams.manage.reports import generate_reports
 from opengams.manage.runner import _step_has_failure
@@ -322,6 +323,9 @@ class VerificationChecksTests(unittest.TestCase):
             ("other step", [solve(), solve(True, step="scenario:none")], False),
             ("no sizes", [solve(**unsized), solve(True, **unsized)], False),
             ("no step", [solve(step=None), solve(True, step=None)], False),
+            ("blank step", [solve(step=""), solve(True, step="")], False),
+            ("blank sizes", [solve(num_eqs="", num_vars=" "), solve(True, num_eqs="", num_vars=" ")], False),
+            ("zero sizes", [solve(num_eqs=0, num_vars=0), solve(True, num_eqs=0, num_vars=0)], True),
         )
         for name, solves, superseded in cases:
             with self.subTest(name):
@@ -583,6 +587,27 @@ class ReportGenerationTests(unittest.TestCase):
             ]
             self.assertFalse(any(v.startswith("=CMD") for v in all_vals))
             self.assertTrue(any(v.startswith("'=CMD") for v in all_vals))
+
+    def test_info_only_caveats_render_as_neutral_notes_not_alerts(self) -> None:
+        def caveats_section(*severities: str) -> str:
+            report = dataclasses.replace(
+                self.verification,
+                caveats=[CaveatItem(code="c", severity=s, scope="s", title="<t>", message="m") for s in severities],
+            )
+            artifacts = generate_reports(self.run_dir, report, baseline_gdx=self.bau, force_csv_fallback=True)
+            html_doc = artifacts.html_path.read_text(encoding="utf-8")
+            return "<section" + html_doc.split('aria-labelledby="caveats-heading"')[0].rsplit("<section", 1)[1] + \
+                html_doc.split('aria-labelledby="caveats-heading"')[1].split("</section>")[0]
+
+        note = caveats_section("info")
+        for loud in ('role="alert"', "caveat-warn", "caveat-danger", "tag-warn", "tag-dnu"):
+            self.assertNotIn(loud, note)
+        self.assertIn("pill-skip", note)
+        self.assertIn("&lt;t&gt;", note)
+        for severity, box, tag in (("warn", "caveat-warn", "tag-warn"), ("do_not_use", "caveat-danger", "tag-dnu")):
+            mixed = caveats_section("info", severity)
+            for loud in ('role="alert"', box, tag, "pill-skip"):
+                self.assertIn(loud, mixed)
 
     def test_failed_run_without_gdx_still_generates_reports(self) -> None:
         fail_dir = self.run_dir / "failed_run"
