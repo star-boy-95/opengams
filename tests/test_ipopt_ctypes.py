@@ -548,7 +548,8 @@ def test_callback_exception_returns_false_and_reraises_on_failure() -> None:
     assert fake.freed_handles == fake.created_handles
 
 
-def test_callback_transient_exception_allows_recovery_when_ipopt_converges() -> None:
+@pytest.mark.parametrize("success_status", [0, 6])
+def test_callback_transient_exception_allows_recovery_when_ipopt_converges(success_status: int) -> None:
     class RecoverableNLP:
         def objective(self, x: Any) -> float:
             raise ValueError("rejected trial point")
@@ -559,12 +560,12 @@ def test_callback_transient_exception_allows_recovery_when_ipopt_converges() -> 
         def constraints(self, x: Any) -> Any:
             return np.empty(0)
 
-    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": 0})
+    fake = FakeIpoptCDLL(solve_hook=lambda st, x0: {"x": [1.0], "status": success_status})
     with IpoptCProblem(
         n=1, m=0, problem_obj=RecoverableNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
     ) as nlp:
         x, info = nlp.solve([0.5])
-    assert info["status"] == 0
+    assert info["status"] == success_status
     assert x.tolist() == pytest.approx([1.0])
 
 
@@ -800,8 +801,8 @@ def test_leak_retry_and_ipopt_options_override(monkeypatch: pytest.MonkeyPatch) 
     prob = _instantiate(
         "Variables z, x; Equation e; e.. z =e= 1e9*x + sqr(x); x.lo = 0; Model m /all/; Solve m using NLP min z;"
     )
-    # Also pass custom ipopt_options (including a bound_relax_factor that must NOT defeat strict retry)
-    prob.options["ipopt_options"] = {"tol": 1e-11, "bound_relax_factor": 1e-10}
+    # Also pass custom ipopt_options (including mixed-case BOUND_RELAX_FACTOR that must NOT defeat strict retry)
+    prob.options["ipopt_options"] = {"tol": 1e-11, "BOUND_RELAX_FACTOR": 1e-10}
     res = IPOPTSolver().solve(prob)
 
     assert res.model_status == ModelStatus.LOCALLY_OPTIMAL
@@ -814,19 +815,22 @@ def test_leak_retry_and_ipopt_options_override(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_one_thread_sets_and_restores_openblas_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+    all_vars = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+    for var in all_vars:
         monkeypatch.delenv(var, raising=False)
     with _one_thread():
-        assert os.environ.get("OPENBLAS_NUM_THREADS") == "1"
-        assert os.environ.get("MKL_NUM_THREADS") == "1"
-        assert os.environ.get("VECLIB_MAXIMUM_THREADS") == "1"
-    for var in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
+        for var in all_vars:
+            assert os.environ.get(var) == "1"
+    for var in all_vars:
         assert var not in os.environ
 
-    # Explicit user setting is preserved
+    # Explicit user settings are preserved
+    monkeypatch.setenv("OMP_NUM_THREADS", "2")
     monkeypatch.setenv("OPENBLAS_NUM_THREADS", "4")
     with _one_thread():
+        assert os.environ.get("OMP_NUM_THREADS") == "2"
         assert os.environ.get("OPENBLAS_NUM_THREADS") == "4"
+    assert os.environ.get("OMP_NUM_THREADS") == "2"
     assert os.environ.get("OPENBLAS_NUM_THREADS") == "4"
 
 

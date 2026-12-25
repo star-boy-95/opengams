@@ -971,7 +971,7 @@ class IpoptCProblem:
         )
         cb_err = self._last_callback_error
         if cb_err is not None:
-            if not isinstance(cb_err, Exception) or status != 0:
+            if not isinstance(cb_err, Exception) or status not in (0, 6):
                 raise cb_err
         status_msg = STATUS_MESSAGES.get(status, f"Unknown IPOPT return status ({status})")
         info: dict[str, Any] = {

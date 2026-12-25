@@ -68,11 +68,11 @@ _FAILURES = {
 _SMALL = 500
 
 
-_OPENMP = ("libgomp.so.1", "libomp.so", "libiomp5.so", "libomp.dylib")
+_OPENMP = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
 _OPENMP_WIN = ("libgomp-1.dll", "libomp.dll", "libiomp5md.dll")
 _OPENBLAS = ("libopenblas.so.0", "libopenblas.so", "libopenblas.0.dylib", "libopenblas.dylib")
 _OPENBLAS_WIN = ("libopenblas.dll", "openblas.dll")
-_BLAS_THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
+_THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS")
 
 
 # MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: callbacks hold Python's lock.
@@ -108,13 +108,14 @@ def _one_thread() -> Iterator[None]:
     """
     restore_omp: list[tuple[Any, int]] = []
     restore_blas: list[tuple[Any, int]] = []
-    unset_blas_vars = [var for var in _BLAS_THREAD_ENV_VARS if var not in os.environ]
-    openblas_unset = "OPENBLAS_NUM_THREADS" in unset_blas_vars
+    unset_thread_vars = [var for var in _THREAD_ENV_VARS if var not in os.environ]
+    omp_unset = "OMP_NUM_THREADS" in unset_thread_vars
+    openblas_unset = "OPENBLAS_NUM_THREADS" in unset_thread_vars
 
-    for var in unset_blas_vars:
+    for var in unset_thread_vars:
         os.environ[var] = "1"
 
-    if "OMP_NUM_THREADS" not in os.environ:
+    if omp_unset:
         for library in _loaded_dll_handles(_OPENMP, _OPENMP_WIN):
             with suppress(OSError, AttributeError, TypeError):
                 get_max = library.omp_get_max_threads
@@ -146,7 +147,7 @@ def _one_thread() -> Iterator[None]:
         for set_num, count in reversed(restore_omp):
             with suppress(OSError, AttributeError):
                 set_num(count)
-        for var in unset_blas_vars:
+        for var in unset_thread_vars:
             os.environ.pop(var, None)
 
 
@@ -272,9 +273,13 @@ class _Session:
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
-                if bound_relax == 0.0 and key == "bound_relax_factor":
-                    continue  # never defeat strict bound-relaxation leak retry
-                options[str(key)] = val
+                key_str = str(key)
+                if key_str.lower() == "bound_relax_factor":
+                    if bound_relax == 0.0:
+                        continue  # never defeat strict bound-relaxation leak retry
+                    options["bound_relax_factor"] = val
+                    continue
+                options[key_str] = val
 
         try:
             for key, val in options.items():
