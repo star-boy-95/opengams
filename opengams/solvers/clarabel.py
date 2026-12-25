@@ -7,8 +7,8 @@ using ZeroConeT, NonnegativeConeT, and SecondOrderConeT (for convex quadratic in
 Nonconvex objectives, nonconvex quadratic inequalities, and non-eliminable quadratic equalities are
 explicitly rejected before calling Clarabel. LP/RMIP claims are verified in rational arithmetic via
 ``opengams.solvers.duality.confirm``, and QCP solutions are verified via exact PSD convexity proofs,
-primal feasibility, ``misjudged_rows``, and unscaled KKT stationarity/complementarity gates (reporting
-at most ``ModelStatus.LOCALLY_OPTIMAL``).
+primal feasibility, ``misjudged_rows``, exact LP recession-direction checks, and convex Lagrangian
+dual lower-bound verification (reporting at most ``ModelStatus.LOCALLY_OPTIMAL``).
 """
 
 from __future__ import annotations
@@ -31,6 +31,8 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    VariableIR,
+    VarType,
     misjudged_rows,
     verify_primal_feasibility,
     without_large_offsets,
@@ -443,18 +445,26 @@ def _eliminate_float_strict(m: list[list[float]]) -> bool:
     return True
 
 
-def _eliminate_exact_psd(m: list[list[Fraction]], deadline: float) -> Optional[bool]:
-    """Exact rational LDL^T PSD check. Returns True (PSD), False (nonconvex), or None (timed out)."""
+def _eliminate_exact_psd_with_strict(
+    m: list[list[Fraction]], deadline: float
+) -> tuple[Optional[bool], bool]:
+    """Exact rational LDL^T PSD check.
+
+    Returns ``(ok, strict_pd)`` where ``ok`` is True (PSD), False (nonconvex), or None (timed out),
+    and ``strict_pd`` is True iff all pivots were strictly positive.
+    """
     n = len(m)
+    strict_pd = True
     for k in range(n):
         if (k & 3) == 0 and time.perf_counter() > deadline:
-            return None
+            return None, False
         pivot = m[k][k]
         if pivot < 0:
-            return False
+            return False, False
         if not pivot:
+            strict_pd = False
             if any(m[k][k + 1:]):
-                return False
+                return False, False
             continue
         above = m[k]
         for i in range(k + 1, n):
@@ -466,7 +476,13 @@ def _eliminate_exact_psd(m: list[list[Fraction]], deadline: float) -> Optional[b
                     akj = above[j]
                     if akj:
                         row[j] -= factor * akj
-    return True
+    return True, strict_pd
+
+
+def _eliminate_exact_psd(m: list[list[Fraction]], deadline: float) -> Optional[bool]:
+    """Exact rational LDL^T PSD check. Returns True (PSD), False (nonconvex), or None (timed out)."""
+    ok, _ = _eliminate_exact_psd_with_strict(m, deadline)
+    return ok
 
 
 def _connected_quad_components(
@@ -499,14 +515,14 @@ def _connected_quad_components(
     return components
 
 
-def _prove_component_psd(
+def _prove_component_psd_with_strict(
     comp_cols: list[int],
     comp_quad: Mapping[tuple[int, int], Fraction],
     diag: Mapping[int, Fraction],
     sign: int,
     label: str,
-) -> tuple[list[int], list[list[float]]]:
-    """Prove exact PSD of a coupled quadratic component; raise SolverError if nonconvex or unproven.
+) -> tuple[list[int], list[list[float]], bool]:
+    """Prove exact PSD of a coupled quadratic component and report whether it is strictly PD.
 
     First attempts a certified-margin float64 LDL^T on the power-of-2 congruence-scaled matrix
     (S H S - margin * I > 0 with margin = 1e-14 * m^2 dominating float64 backward error). If that
@@ -522,7 +538,7 @@ def _prove_component_psd(
             for i in range(m)
         ]
         if _eliminate_float_strict(shifted):
-            return exps, scaled_mat
+            return exps, scaled_mat, True
 
     if m > _EXACT_PSD_LIMIT:
         raise SolverError(
@@ -542,14 +558,70 @@ def _prove_component_psd(
         exact_mat[a][b] += sv
         exact_mat[b][a] += sv
 
-    exact_ok = _eliminate_exact_psd(exact_mat, time.perf_counter() + _EXACT_PSD_TIMEOUT)
+    exact_ok, strict_pd = _eliminate_exact_psd_with_strict(exact_mat, time.perf_counter() + _EXACT_PSD_TIMEOUT)
     if exact_ok is False:
         raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (not PSD)")
     if exact_ok is None:
         raise SolverError(
             f"Clarabel requires proven convex quadratic forms; exact PSD proof timed out on {label}"
         )
+    return exps, scaled_mat, strict_pd
+
+
+def _prove_component_psd(
+    comp_cols: list[int],
+    comp_quad: Mapping[tuple[int, int], Fraction],
+    diag: Mapping[int, Fraction],
+    sign: int,
+    label: str,
+) -> tuple[list[int], list[list[float]]]:
+    """Prove exact PSD of a coupled quadratic component; raise SolverError if nonconvex or unproven."""
+    exps, scaled_mat, _ = _prove_component_psd_with_strict(comp_cols, comp_quad, diag, sign, label)
     return exps, scaled_mat
+
+
+def _analyze_psd_quad(
+    quad: Mapping[tuple[int, int], Fraction],
+    sign: int,
+    label: str,
+) -> set[int]:
+    """Prove ``sign * quad`` is PSD and return columns belonging to strictly positive-definite components."""
+    nonzero_quad = {(i, j): val for (i, j), val in quad.items() if val}
+    cols = sorted({col for pair in nonzero_quad for col in pair})
+    if not cols:
+        return set()
+
+    diag: dict[int, Fraction] = {c: _ZERO for c in cols}
+    has_offdiag = False
+    offdiag_col: dict[int, bool] = {c: False for c in cols}
+    for (i, j), val in nonzero_quad.items():
+        sv = sign * val
+        if i == j:
+            diag[i] += sv
+        else:
+            has_offdiag = True
+            offdiag_col[i] = True
+            offdiag_col[j] = True
+    for c in cols:
+        if diag[c] < 0 or (diag[c] == 0 and offdiag_col[c]):
+            raise SolverError(f"Clarabel requires convex quadratic forms; {label} is nonconvex (not PSD)")
+
+    if not has_offdiag:
+        return {c for c in cols if diag[c] > 0}
+
+    strict_pd_cols: set[int] = set()
+    for comp_cols in _connected_quad_components(cols, nonzero_quad):
+        if len(comp_cols) == 1:
+            c = comp_cols[0]
+            if diag[c] > 0:
+                strict_pd_cols.add(c)
+            continue
+        comp_set = set(comp_cols)
+        comp_quad = {(i, j): val for (i, j), val in nonzero_quad.items() if i in comp_set and j in comp_set}
+        _, _, is_strict_pd = _prove_component_psd_with_strict(comp_cols, comp_quad, diag, sign, label)
+        if is_strict_pd:
+            strict_pd_cols.update(comp_cols)
+    return strict_pd_cols
 
 
 def _factor_proven_psd_component(
@@ -1185,21 +1257,621 @@ def _compute_original_kkt_gradient(
     return rc, grad_scale, hess_diag
 
 
+def _substitute_fixed_full(poly: QuadPoly, fixed: Mapping[int, Fraction]) -> QuadPoly:
+    """Substitute exact fixed variable values into both quadratic and linear terms."""
+    if not fixed:
+        return poly
+    p = poly.substitute_fixed_in_quad(fixed)
+    const = p.const
+    lin: dict[int, Fraction] = {}
+    for col, c in p.lin.items():
+        if col in fixed:
+            const += c * fixed[col]
+        elif c:
+            lin[col] = c
+    return QuadPoly(const, lin, p.quad)
+
+
+def _remap_quad_poly(poly: QuadPoly, col_to_v: Mapping[int, int]) -> QuadPoly:
+    """Remap variable columns of a QuadPoly into local reduced indices ``0..m-1``."""
+    lin = {col_to_v[c]: v for c, v in poly.lin.items() if v and c in col_to_v}
+    quad: dict[tuple[int, int], Fraction] = {}
+    for (i, j), v in poly.quad.items():
+        if not v or i not in col_to_v or j not in col_to_v:
+            continue
+        a, b = col_to_v[i], col_to_v[j]
+        if a > b:
+            a, b = b, a
+        nv = quad.get((a, b), _ZERO) + v
+        if nv:
+            quad[(a, b)] = nv
+        else:
+            quad.pop((a, b), None)
+    return QuadPoly(poly.const, lin, quad)
+
+
+def _scale_fraction_row_pow2(row: Mapping[int, Fraction]) -> tuple[dict[int, float], Fraction]:
+    """Scale a non-empty exact Fraction row by an exact power of 2 so max |entry| is in [0.5, 2.0]."""
+    max_abs = max(abs(v) for v in row.values())
+    exp = max_abs.numerator.bit_length() - max_abs.denominator.bit_length()
+    shift = Fraction(2) ** (-exp)
+    scaled = {k: float(v * shift) for k, v in row.items() if v}
+    return scaled, max_abs
+
+
+def _pure_python_lstsq(
+    mat: Sequence[Sequence[float]],
+    rhs: Sequence[float],
+    rcond: float = 1e-12,
+) -> list[float]:
+    """Column-pivoted Householder QR least-squares solver ``min ||mat @ x - rhs||_2`` (zero dependencies)."""
+    m = len(mat)
+    if m == 0:
+        return []
+    n = len(mat[0])
+    if n == 0:
+        return []
+    R = [list(row) for row in mat]
+    b = list(rhs)
+    perm = list(range(n))
+    col_norms_sq = [math.fsum(R[i][j] * R[i][j] for i in range(m)) for j in range(n)]
+
+    k_max = min(m, n)
+    first_norm = 0.0
+    rank = 0
+    for k in range(k_max):
+        best = max(range(k, n), key=lambda j: col_norms_sq[j])
+        if best != k:
+            for i in range(m):
+                R[i][k], R[i][best] = R[i][best], R[i][k]
+            perm[k], perm[best] = perm[best], perm[k]
+            col_norms_sq[k], col_norms_sq[best] = col_norms_sq[best], col_norms_sq[k]
+
+        norm = math.sqrt(max(0.0, math.fsum(R[i][k] * R[i][k] for i in range(k, m))))
+        if k == 0:
+            first_norm = norm
+            if first_norm <= 0.0 or not math.isfinite(first_norm):
+                break
+        if norm <= rcond * first_norm or not math.isfinite(norm):
+            break
+        rank = k + 1
+
+        x0 = R[k][k]
+        alpha = -norm if x0 >= 0.0 else norm
+        v = [R[i][k] for i in range(k, m)]
+        v[0] = x0 - alpha
+        v_norm_sq = math.fsum(val * val for val in v)
+        if v_norm_sq > 0.0:
+            beta = 2.0 / v_norm_sq
+            R[k][k] = alpha
+            for i in range(k + 1, m):
+                R[i][k] = 0.0
+            for j in range(k + 1, n):
+                dot = math.fsum(v[i - k] * R[i][j] for i in range(k, m))
+                scale = beta * dot
+                for i in range(k, m):
+                    R[i][j] -= scale * v[i - k]
+                col_norms_sq[j] = math.fsum(R[i][j] * R[i][j] for i in range(k + 1, m))
+            dot_b = math.fsum(v[i - k] * b[i] for i in range(k, m))
+            scale_b = beta * dot_b
+            for i in range(k, m):
+                b[i] -= scale_b * v[i - k]
+
+    y = [0.0] * n
+    for k in range(rank - 1, -1, -1):
+        diag_k = R[k][k]
+        if diag_k == 0.0 or not math.isfinite(diag_k):
+            continue
+        s = b[k] - math.fsum(R[k][j] * y[j] for j in range(k + 1, rank))
+        y[k] = s / diag_k
+
+    x = [0.0] * n
+    for idx, orig_col in enumerate(perm):
+        x[orig_col] = y[idx]
+    return x
+
+
+def _solve_lstsq_triplets(
+    n_rows: int,
+    n_cols: int,
+    triplets: Sequence[tuple[int, int, float]],
+    rhs: Sequence[float],
+    rcond: float = 1e-12,
+) -> Optional[list[float]]:
+    """Solve ``min ||M x - rhs||_2`` using numpy lstsq, scipy sparse lsqr, or pure-Python QR."""
+    if n_rows == 0 or n_cols == 0:
+        return [0.0] * n_cols
+
+    np_mod: Any = None
+    if importlib.util.find_spec("numpy") is not None:
+        try:
+            import numpy as np_mod  # type: ignore
+        except (ImportError, OSError):
+            np_mod = None
+
+    if np_mod is not None and max(n_rows, n_cols) <= 600:
+        M = np_mod.zeros((n_rows, n_cols), dtype=np_mod.float64)
+        for r, c, v in triplets:
+            M[r, c] += v
+        b = np_mod.array(rhs, dtype=np_mod.float64)
+        sol, _, _, _ = np_mod.linalg.lstsq(M, b, rcond=rcond)
+        out = [float(v) for v in sol]
+        return out if all(math.isfinite(v) for v in out) else None
+
+    if np_mod is not None and importlib.util.find_spec("scipy") is not None:
+        try:
+            from scipy import sparse  # type: ignore
+            from scipy.sparse.linalg import lsqr  # type: ignore
+
+            rows = [r for r, _, _ in triplets]
+            cols = [c for _, c, _ in triplets]
+            vals = [v for _, _, v in triplets]
+            M_csc = sparse.csc_matrix((vals, (rows, cols)), shape=(n_rows, n_cols), dtype=np_mod.float64)
+            b = np_mod.array(rhs, dtype=np_mod.float64)
+            res = lsqr(M_csc, b, atol=1e-13, btol=1e-13, iter_lim=max(2000, 4 * max(n_rows, n_cols)))
+            out = [float(v) for v in res[0]]
+            return out if all(math.isfinite(v) for v in out) else None
+        except (ImportError, OSError, ValueError):
+            pass
+
+    if max(n_rows, n_cols) > 250:
+        return None
+
+    mat = [[0.0] * n_cols for _ in range(n_rows)]
+    for r, c, v in triplets:
+        mat[r][c] += v
+    out = _pure_python_lstsq(mat, rhs, rcond=rcond)
+    return out if all(math.isfinite(v) for v in out) else None
+
+
+def _check_qcp_recession(
+    m: int,
+    q_exact: Sequence[Fraction],
+    h0_quad: Mapping[tuple[int, int], Fraction],
+    eq_lin_rows: Sequence[Mapping[int, Fraction]],
+    ineq_rows: Sequence[tuple[Mapping[int, Fraction], Mapping[tuple[int, int], Fraction]]],
+    bounds_v: Sequence[tuple[float, float]],
+    strict_pd_vars: set[int],
+) -> tuple[bool, str]:
+    """Check 1: Exact LP recession-direction check for convex QCPs.
+
+    Tests whether there exists a nonzero direction ``d in [-1, 1]^m`` in the exact recession cone:
+      - ``H_0 d = 0`` (objective Hessian nullspace)
+      - ``H_k d = 0`` and ``c_k^T d <= 0`` (each convex quadratic constraint's recession cone)
+      - ``a_i^T d = 0`` / ``a_i^T d <= 0`` (linear equalities / inequalities)
+      - ``d_j >= 0`` if ``lo_j > -inf``; ``d_j <= 0`` if ``up_j < +inf``
+    with strictly improving linear slope ``q^T d < 0``.
+    """
+    zero_vars: set[int] = set(strict_pd_vars)
+    for j, (lo, up) in enumerate(bounds_v):
+        if math.isfinite(lo) and math.isfinite(up):
+            zero_vars.add(j)
+
+    rec_eqs: list[dict[int, Fraction]] = []
+    rec_les: list[dict[int, Fraction]] = []
+
+    def _add_hess_rows(quad: Mapping[tuple[int, int], Fraction]) -> None:
+        if not quad:
+            return
+        h_rows: dict[int, dict[int, Fraction]] = {}
+        for (a, b), c in quad.items():
+            if not c:
+                continue
+            if a == b:
+                if a not in zero_vars:
+                    row = h_rows.setdefault(a, {})
+                    row[a] = row.get(a, _ZERO) + 2 * c
+            else:
+                if b not in zero_vars:
+                    row_a = h_rows.setdefault(a, {})
+                    row_a[b] = row_a.get(b, _ZERO) + c
+                if a not in zero_vars:
+                    row_b = h_rows.setdefault(b, {})
+                    row_b[a] = row_b.get(a, _ZERO) + c
+        for row in h_rows.values():
+            cleaned = {k: v for k, v in row.items() if v and k not in zero_vars}
+            if cleaned:
+                rec_eqs.append(cleaned)
+
+    _add_hess_rows(h0_quad)
+    for lin_row in eq_lin_rows:
+        cleaned = {k: v for k, v in lin_row.items() if v and k not in zero_vars}
+        if cleaned:
+            rec_eqs.append(cleaned)
+    for lin_row, quad_row in ineq_rows:
+        _add_hess_rows(quad_row)
+        cleaned = {k: v for k, v in lin_row.items() if v and k not in zero_vars}
+        if cleaned:
+            rec_les.append(cleaned)
+
+    # Unit propagation on singleton equalities `a * d_j = 0 => d_j = 0`
+    changed = True
+    while changed:
+        changed = False
+        next_eqs: list[dict[int, Fraction]] = []
+        for row in rec_eqs:
+            cleaned = {k: v for k, v in row.items() if v and k not in zero_vars}
+            if len(cleaned) == 1:
+                zero_vars.add(next(iter(cleaned)))
+                changed = True
+            elif cleaned:
+                next_eqs.append(cleaned)
+        rec_eqs = next_eqs
+
+    rec_vars = [j for j in range(m) if j not in zero_vars]
+    if not rec_vars:
+        return True, ""
+
+    v_to_rec = {v_idx: r_idx for r_idx, v_idx in enumerate(rec_vars)}
+    q_rec = {v_to_rec[v_idx]: q_exact[v_idx] for v_idx in rec_vars if q_exact[v_idx]}
+    if not q_rec:
+        return True, ""
+
+    # Deduplicate and normalize exact recession rows in local indices `0..k_vars-1`
+    norm_eqs_exact: list[dict[int, Fraction]] = []
+    seen_eqs: set[tuple[tuple[int, Fraction], ...]] = set()
+    for row in rec_eqs:
+        mapped = {v_to_rec[k]: v for k, v in row.items() if v and k in v_to_rec}
+        if not mapped:
+            continue
+        first_k = min(mapped)
+        scale = max(abs(v) for v in mapped.values())
+        if mapped[first_k] < 0:
+            scale = -scale
+        key = tuple(sorted((k, v / scale) for k, v in mapped.items()))
+        if key not in seen_eqs:
+            seen_eqs.add(key)
+            norm_eqs_exact.append(mapped)
+
+    norm_les_exact: list[dict[int, Fraction]] = []
+    seen_les: set[tuple[tuple[int, Fraction], ...]] = set()
+    for row in rec_les:
+        mapped = {v_to_rec[k]: v for k, v in row.items() if v and k in v_to_rec}
+        if not mapped:
+            continue
+        scale = max(abs(v) for v in mapped.values())
+        key = tuple(sorted((k, v / scale) for k, v in mapped.items()))
+        if key not in seen_les:
+            seen_les.add(key)
+            norm_les_exact.append(mapped)
+
+    k_vars = len(rec_vars)
+    k_rows = len(norm_eqs_exact) + len(norm_les_exact)
+    q_scaled_f, q_max = _scale_fraction_row_pow2(q_rec)
+    d_bounds: list[tuple[float, float]] = [
+        (0.0 if math.isfinite(bounds_v[v_idx][0]) else -1.0, 0.0 if math.isfinite(bounds_v[v_idx][1]) else 1.0)
+        for v_idx in rec_vars
+    ]
+
+    eq_scaled_f = [_scale_fraction_row_pow2(row) for row in norm_eqs_exact]
+    le_scaled_f = [_scale_fraction_row_pow2(row) for row in norm_les_exact]
+
+    def _solve_via_simplex(prove: bool) -> tuple[bool, Optional[float], Optional[list[float]]]:
+        from opengams.solvers.simplex import SimplexLPSolver
+
+        lp_vars = [VariableIR(0, "z", (), VarType.FREE, -math.inf, math.inf)]
+        for idx, (d_lo, d_up) in enumerate(d_bounds):
+            lp_vars.append(VariableIR(idx + 1, f"d_{idx}", (), VarType.FREE, d_lo, d_up))
+        obj_coeffs = {0: 1.0}
+        for idx, coef in q_scaled_f.items():
+            obj_coeffs[idx + 1] = -coef
+        lp_eqs = [EquationIR(0, "rec_obj", (), EqSense.EQ, obj_coeffs, 0.0)]
+        r_id = 1
+        for scaled_row, _ in eq_scaled_f:
+            lp_eqs.append(
+                EquationIR(r_id, f"rec_eq_{r_id}", (), EqSense.EQ, {k + 1: v for k, v in scaled_row.items()}, 0.0)
+            )
+            r_id += 1
+        for scaled_row, _ in le_scaled_f:
+            lp_eqs.append(
+                EquationIR(r_id, f"rec_le_{r_id}", (), EqSense.LE, {k + 1: v for k, v in scaled_row.items()}, 0.0)
+            )
+            r_id += 1
+        lp_prob = OptimizationProblem(
+            model_name="qcp_recession",
+            problem_type=ProblemType.LP,
+            sense=ObjSense.MIN,
+            objective_var="z",
+            objective_col=0,
+            variables=lp_vars,
+            equations=lp_eqs,
+            options={"optca": 0.0, "optcr": 0.0, "reslim": 5.0},
+        )
+        res = SimplexLPSolver(prove=prove).solve(lp_prob)
+        if res.model_status == ModelStatus.OPTIMAL and len(res.primal) == k_vars + 1 and res.objective_value is not None:
+            return True, float(res.objective_value), [float(v) for v in res.primal[1:]]
+        return False, None, None
+
+    def _solve_via_highs() -> tuple[bool, Optional[float], Optional[list[float]]]:
+        if importlib.util.find_spec("scipy") is None or importlib.util.find_spec("numpy") is None:
+            return False, None, None
+        try:
+            import numpy as np  # type: ignore
+            from scipy import sparse  # type: ignore
+            from scipy.optimize import linprog  # type: ignore
+
+            c_vec = np.zeros(k_vars, dtype=np.float64)
+            for idx, val in q_scaled_f.items():
+                c_vec[idx] = val
+
+            A_eq = None
+            b_eq = None
+            if eq_scaled_f:
+                rr, cc, vv = [], [], []
+                for r_i, (row, _) in enumerate(eq_scaled_f):
+                    for k, v in row.items():
+                        rr.append(r_i)
+                        cc.append(k)
+                        vv.append(v)
+                A_eq = sparse.csc_matrix((vv, (rr, cc)), shape=(len(eq_scaled_f), k_vars), dtype=np.float64)
+                b_eq = np.zeros(len(eq_scaled_f), dtype=np.float64)
+
+            A_ub = None
+            b_ub = None
+            if le_scaled_f:
+                rr, cc, vv = [], [], []
+                for r_i, (row, _) in enumerate(le_scaled_f):
+                    for k, v in row.items():
+                        rr.append(r_i)
+                        cc.append(k)
+                        vv.append(v)
+                A_ub = sparse.csc_matrix((vv, (rr, cc)), shape=(len(le_scaled_f), k_vars), dtype=np.float64)
+                b_ub = np.zeros(len(le_scaled_f), dtype=np.float64)
+
+            res = linprog(
+                c_vec,
+                A_ub=A_ub,
+                b_ub=b_ub,
+                A_eq=A_eq,
+                b_eq=b_eq,
+                bounds=d_bounds,
+                method="highs",
+                options={"dual_feasibility_tolerance": 1e-10, "primal_feasibility_tolerance": 1e-10},
+            )
+            if res.success and res.x is not None and res.fun is not None and math.isfinite(float(res.fun)):
+                return True, float(res.fun), [float(v) for v in res.x]
+        except Exception:
+            return False, None, None
+        return False, None, None
+
+    if max(k_vars, k_rows) <= 150:
+        solved, obj_scaled, d_cand = _solve_via_simplex(prove=True)
+        if not solved:
+            solved, obj_scaled, d_cand = _solve_via_highs()
+    else:
+        solved, obj_scaled, d_cand = _solve_via_highs()
+        if not solved:
+            solved, obj_scaled, d_cand = _solve_via_simplex(prove=False)
+
+    if not solved or obj_scaled is None or d_cand is None:
+        return False, "Clarabel QCP recession-direction LP check was inconclusive"
+
+    if obj_scaled < -1e-14:
+        # Verify candidate recession direction against exact Fraction recession cone & objective slope
+        d_frac = [as_written(v) for v in d_cand]
+        exact_obj = sum((coef * d_frac[k] for k, coef in q_rec.items()), _ZERO)
+        max_viol = _ZERO
+        for k, (d_lo, d_up) in enumerate(d_bounds):
+            dk = d_frac[k]
+            if dk < as_written(d_lo):
+                max_viol = max(max_viol, as_written(d_lo) - dk)
+            if dk > as_written(d_up):
+                max_viol = max(max_viol, dk - as_written(d_up))
+        for row, (_, row_max) in zip(norm_eqs_exact, eq_scaled_f):
+            res_eq = abs(sum((coef * d_frac[k] for k, coef in row.items()), _ZERO))
+            if res_eq:
+                max_viol = max(max_viol, res_eq / row_max)
+        for row, (_, row_max) in zip(norm_les_exact, le_scaled_f):
+            res_le = sum((coef * d_frac[k] for k, coef in row.items()), _ZERO)
+            if res_le > 0:
+                max_viol = max(max_viol, res_le / row_max)
+        if exact_obj < 0:
+            norm_improv = float(-exact_obj / q_max)
+            if max_viol == 0 or norm_improv > max(1e-12, 100.0 * float(max_viol)):
+                return False, (
+                    f"Clarabel QCP has an improving recession direction (slope={float(exact_obj):.3e})"
+                )
+
+    return True, ""
+
+
+def _compute_convex_dual_lower_bound(
+    m: int,
+    var_names_v: Sequence[str],
+    x_v: Sequence[float],
+    bounds_v: Sequence[tuple[float, float]],
+    obj_poly: QuadPoly,
+    eq_polys: Sequence[QuadPoly],
+    ineq_polys: Sequence[QuadPoly],
+    u_eq: Sequence[float],
+    u_ineq: Sequence[float],
+    at_lo: Sequence[bool],
+    at_up: Sequence[bool],
+) -> tuple[float, str, list[float], list[float], list[float], list[dict[int, float]]]:
+    """Compute an exact valid convex Lagrangian dual lower bound for given multipliers ``(u_eq, u_ineq)``.
+
+    Requires ``u_ineq[k] >= 0`` for all ``k`` and proven-PSD ``obj_poly`` and ``ineq_polys``.
+    Returns ``(lower_bound, reason, g_vec, lam_lo, lam_up, h_rows)``.
+    """
+    # 1. Exact value L(x*), gradient g = grad L(x*), term scales, and symmetric PSD Hessian H_L
+    l_terms: list[float] = [obj_poly.eval_float(x_v)]
+    g_terms: list[list[float]] = [[] for _ in range(m)]
+    h_rows: list[dict[int, float]] = [{} for _ in range(m)]
+
+    def _accum_poly(poly: QuadPoly, weight: float) -> None:
+        if weight == 0.0:
+            return
+        for col, c in poly.lin.items():
+            g_terms[col].append(weight * float(c))
+        for (a, b), c in poly.quad.items():
+            wf = weight * float(c)
+            if wf == 0.0:
+                continue
+            if a == b:
+                h_aa = 2.0 * wf
+                h_rows[a][a] = h_rows[a].get(a, 0.0) + h_aa
+                g_terms[a].append(h_aa * x_v[a])
+            else:
+                h_rows[a][b] = h_rows[a].get(b, 0.0) + wf
+                h_rows[b][a] = h_rows[b].get(a, 0.0) + wf
+                g_terms[a].append(wf * x_v[b])
+                g_terms[b].append(wf * x_v[a])
+
+    _accum_poly(obj_poly, 1.0)
+    for poly, u_val in zip(eq_polys, u_eq):
+        if u_val != 0.0:
+            l_terms.append(u_val * poly.eval_float(x_v))
+            _accum_poly(poly, u_val)
+    for poly, u_val in zip(ineq_polys, u_ineq):
+        if u_val > 0.0:
+            l_terms.append(u_val * poly.eval_float(x_v))
+            _accum_poly(poly, u_val)
+
+    l_val = math.fsum(l_terms)
+    g_vec = [math.fsum(terms) for terms in g_terms]
+    grad_term_scale = [math.fsum(abs(t) for t in terms) for terms in g_terms]
+    if not math.isfinite(l_val) or not all(math.isfinite(v) for v in g_vec):
+        return -math.inf, "non-finite Lagrangian value or gradient", g_vec, [0.0] * m, [0.0] * m, h_rows
+
+    # 2. Active bound multipliers lambda^L >= 0, lambda^U >= 0
+    lam_lo = [0.0] * m
+    lam_up = [0.0] * m
+    bound_pen_terms: list[float] = []
+    r_vec = [0.0] * m
+    for j in range(m):
+        gj = g_vec[j]
+        lo_j, up_j = bounds_v[j]
+        if at_lo[j] and gj > 0.0:
+            lam_lo[j] = gj
+            bound_pen_terms.append(-gj * (x_v[j] - lo_j))
+            r_vec[j] = 0.0
+        elif at_up[j] and gj < 0.0:
+            lam_up[j] = -gj
+            bound_pen_terms.append((-gj) * (x_v[j] - up_j))
+            r_vec[j] = 0.0
+        else:
+            r_vec[j] = gj
+    l_tilde = l_val + math.fsum(bound_pen_terms)
+    if not math.isfinite(l_tilde):
+        return -math.inf, "non-finite bound-augmented Lagrangian", g_vec, lam_lo, lam_up, h_rows
+
+    # 3. Complete the square on Q = {j : H_L[j, j] > 0} using diagonal congruence scaling
+    q_cols = [j for j in range(m) if h_rows[j].get(j, 0.0) > 0.0]
+    delta = [0.0] * m
+    quad_term = 0.0
+    if q_cols and any(r_vec[j] != 0.0 for j in q_cols):
+        q_pos = {j: idx for idx, j in enumerate(q_cols)}
+        q_dim = len(q_cols)
+        d_scale: list[float] = []
+        for j in q_cols:
+            h_jj = h_rows[j][j]
+            if not math.isfinite(h_jj) or h_jj <= 0.0:
+                return -math.inf, f"invalid Hessian diagonal on {var_names_v[j]}", g_vec, lam_lo, lam_up, h_rows
+            d_scale.append(math.sqrt(h_jj))
+
+        triplets: list[tuple[int, int, float]] = []
+        for a_idx, j in enumerate(q_cols):
+            da = d_scale[a_idx]
+            for k, h_jk in h_rows[j].items():
+                if k in q_pos and h_jk != 0.0:
+                    b_idx = q_pos[k]
+                    val_s = h_jk / (da * d_scale[b_idx])
+                    if not math.isfinite(val_s):
+                        return -math.inf, "non-finite scaled Hessian entry", g_vec, lam_lo, lam_up, h_rows
+                    triplets.append((a_idx, b_idx, val_s))
+        rhs_q = [-r_vec[j] / d_scale[idx] for idx, j in enumerate(q_cols)]
+        if not all(math.isfinite(v) for v in rhs_q):
+            return -math.inf, "non-finite scaled gradient residual", g_vec, lam_lo, lam_up, h_rows
+
+        delta_s = _solve_lstsq_triplets(q_dim, q_dim, triplets, rhs_q, rcond=1e-12)
+        if delta_s is None:
+            return -math.inf, "Hessian least-squares solve failed", g_vec, lam_lo, lam_up, h_rows
+        for idx, j in enumerate(q_cols):
+            dj = delta_s[idx] / d_scale[idx]
+            if not math.isfinite(dj):
+                return -math.inf, "non-finite Hessian completion step", g_vec, lam_lo, lam_up, h_rows
+            delta[j] = dj
+
+    # Compute exact residual r_rem = r + H_L @ delta and quadratic completion term 0.5 * delta^T H_L delta
+    r_rem = [0.0] * m
+    delta_term_scale = [0.0] * m
+    quad_terms: list[float] = []
+    for j in range(m):
+        hd_terms = [h_jk * delta[k] for k, h_jk in h_rows[j].items() if delta[k] != 0.0]
+        hd_j = math.fsum(hd_terms)
+        r_rem[j] = r_vec[j] + hd_j
+        delta_term_scale[j] = abs(r_vec[j]) + math.fsum(abs(t) for t in hd_terms)
+        if delta[j] != 0.0:
+            quad_terms.append(delta[j] * hd_j)
+    quad_val = 0.5 * math.fsum(quad_terms)
+    if not math.isfinite(quad_val):
+        return -math.inf, "non-finite quadratic completion term", g_vec, lam_lo, lam_up, h_rows
+    if quad_val < -1e-9 * max(1.0, abs(l_tilde)):
+        return -math.inf, f"negative quadratic completion term ({quad_val:.3e})", g_vec, lam_lo, lam_up, h_rows
+    quad_term = max(0.0, quad_val)
+
+    # 4. Exact box lower-bound term over [lo_j, up_j]
+    box_terms: list[float] = []
+    for j in range(m):
+        rj = r_rem[j]
+        if rj == 0.0:
+            continue
+        if not math.isfinite(rj):
+            return -math.inf, f"non-finite Lagrangian residual on {var_names_v[j]}", g_vec, lam_lo, lam_up, h_rows
+        lo_j, up_j = bounds_v[j]
+        roundoff_j = max(1e-12 * delta_term_scale[j], 1e-14 * grad_term_scale[j])
+        if rj > 0.0:
+            if math.isfinite(lo_j):
+                box_terms.append(rj * (lo_j - x_v[j]))
+            elif rj > roundoff_j:
+                return (
+                    -math.inf,
+                    f"unbounded Lagrangian residual on {var_names_v[j]} (r_rem={rj:.3e})",
+                    g_vec,
+                    lam_lo,
+                    lam_up,
+                    h_rows,
+                )
+        else:
+            if math.isfinite(up_j):
+                box_terms.append(rj * (up_j - x_v[j]))
+            elif -rj > roundoff_j:
+                return (
+                    -math.inf,
+                    f"unbounded Lagrangian residual on {var_names_v[j]} (r_rem={rj:.3e})",
+                    g_vec,
+                    lam_lo,
+                    lam_up,
+                    h_rows,
+                )
+
+    box_term = math.fsum(box_terms)
+    lb = l_tilde - quad_term + box_term
+    if not math.isfinite(lb):
+        return -math.inf, "non-finite dual lower bound", g_vec, lam_lo, lam_up, h_rows
+    return lb, "", g_vec, lam_lo, lam_up, h_rows
+
+
 def _verify_qcp_kkt(
     problem: OptimizationProblem,
     result: SolveResult,
     orig_polys: Optional[Mapping[int, QuadPoly]] = None,
 ) -> tuple[bool, str]:
-    """Verify unscaled KKT dual feasibility, complementary slackness, and stationarity on the original QCP.
+    """Verify convex QCP optimality via exact LP recession check and exact convex Lagrangian dual lower bound.
 
-    Checks every variable against absolute tolerances (never scaled by another variable's Hessian) and
-    rejects any unbounded improving coordinate recession direction with exact zero tolerance.
+    1. Proves exact PSD convexity of the objective and every quadratic constraint (after substituting fixed vars).
+    2. Check 1 — Exact LP Recession-Direction Check: rejects any improving recession direction in the exact
+       convex QCP recession cone (catching all unbounded QCPs regardless of scaling or linear couplings).
+    3. Check 2 — Exact Convex Lagrangian Dual Lower Bound: verifies dual sign feasibility, refines tiny dual
+       noise on equalities/tight constraints within valid sign bounds, completes the square on ``H_L >= 0``,
+       evaluates exact finite box terms without tolerance skipping, and verifies the resulting valid global
+       dual gap against ``optCa`` / ``optCr``.
     """
     n = problem.num_vars
     if len(result.primal) != n or not all(math.isfinite(v) for v in result.primal):
-        return False, "missing or non-finite primal solution for KKT check"
+        return False, "missing or non-finite primal solution for QCP verification"
     if len(result.duals) != problem.num_eqs or not all(math.isfinite(v) for v in result.duals):
-        return False, "missing or non-finite dual multipliers for KKT check"
+        return False, "missing or non-finite dual multipliers for QCP verification"
 
     if orig_polys is None:
         extracted: dict[int, QuadPoly] = {}
@@ -1208,7 +1880,7 @@ def _verify_qcp_kkt(
                 if eq.sense != EqSense.FREE:
                     extracted[eq.row] = extract_quadratic_poly(eq)
         except SolverError as exc:
-            return False, f"could not extract original equations for KKT check: {exc}"
+            return False, f"could not extract original equations for QCP verification: {exc}"
         orig_polys = extracted
 
     tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
@@ -1218,34 +1890,17 @@ def _verify_qcp_kkt(
     sign = 1 if problem.sense == ObjSense.MIN else -1
     obj_col = problem.objective_col
     obj_val = result.primal[obj_col]
+    f_rep = sign * obj_val
 
-    # 1. Dual sign feasibility & complementary slackness for inequality constraints
-    for eq in problem.equations:
-        if eq.sense not in (EqSense.LE, EqSense.GE) or eq.row not in orig_polys:
-            continue
-        y_i = result.duals[eq.row]
-        if eq.sense == EqSense.LE and sign * y_i > 1e-7 * max(1.0, abs(y_i)):
-            return False, f"KKT dual sign violation on {eq.full_name} (y={y_i:.3e})"
-        if eq.sense == EqSense.GE and sign * y_i < -1e-7 * max(1.0, abs(y_i)):
-            return False, f"KKT dual sign violation on {eq.full_name} (y={y_i:.3e})"
-        slack_i = orig_polys[eq.row].eval_float(result.primal)
-        comp = abs(y_i * slack_i)
-        comp_ok = (comp <= 1e-6 * max(1.0, abs(obj_val))) or (
-            abs(slack_i) <= 1e-8 and comp <= 1e-6 * max(1.0, abs(y_i))
-        )
-        if not comp_ok:
-            return False, f"KKT complementary slackness violation on {eq.full_name} (|y*slack|={comp:.3e})"
+    fixed_frac: dict[int, Fraction] = {
+        j: as_written(lo)
+        for j, (lo, up) in enumerate(tight_bounds)
+        if math.isfinite(lo) and math.isfinite(up) and lo == up
+    }
 
-    # 2. Exact Lagrangian gradient, per-variable term scale, and diagonal curvature on original problem
-    try:
-        rc_exact, grad_scale, hess_diag = _compute_original_kkt_gradient(
-            problem, orig_polys, result.primal, result.duals
-        )
-    except (OverflowError, ValueError) as exc:
-        return False, f"KKT gradient evaluation failed: {exc}"
-
-    # Identify single defining objective equality (for exact coordinate recession check)
+    # Identify single free objective-defining equality (matches build_conic_spec)
     obj_eq_row: Optional[int] = None
+    obj_eq_az: Optional[Fraction] = None
     obj_lo, obj_up = tight_bounds[obj_col]
     if not math.isfinite(obj_lo) and not math.isfinite(obj_up):
         containing = [
@@ -1262,117 +1917,260 @@ def _verify_qcp_kkt(
                 and cand_poly.lin.get(obj_col, _ZERO) != 0
             ):
                 obj_eq_row = cand_row
+                obj_eq_az = cand_poly.lin[obj_col]
 
-    quad_vars = {col for poly in orig_polys.values() for pair in poly.quad for col in pair}
+    # Substitute fixed variables into all equations
+    sub_polys: dict[int, QuadPoly] = {
+        row: _substitute_fixed_full(poly, fixed_frac) for row, poly in orig_polys.items()
+    }
 
-    # 3. Per-variable unscaled stationarity, bound complementarity, and exact recession direction checks
-    for j in range(n):
-        lo, up = tight_bounds[j]
-        if math.isfinite(lo) and math.isfinite(up) and lo == up:
-            continue  # Fixed variable: rc_j is its exact shadow price, unrestricted in sign
-        xj = result.primal[j]
-        s_rc = sign * rc_exact[j]
-        at_lo = math.isfinite(lo) and abs(xj - lo) <= 1e-6 * max(1.0, abs(lo))
-        at_up = math.isfinite(up) and abs(xj - up) <= 1e-6 * max(1.0, abs(up))
+    # Build reduced non-fixed effective variable index map V
+    v_to_orig = [
+        j for j in range(n)
+        if j not in fixed_frac and not (obj_eq_row is not None and j == obj_col)
+    ]
+    orig_to_v = {orig: idx for idx, orig in enumerate(v_to_orig)}
+    m = len(v_to_orig)
+    var_names_v = [problem.variables[orig].full_name for orig in v_to_orig]
+    x_v = [result.primal[orig] for orig in v_to_orig]
+    bounds_v = [tight_bounds[orig] for orig in v_to_orig]
 
-        try:
-            s_rc_f = float(s_rc)
-        except OverflowError:
-            return False, f"KKT reduced cost overflow on {problem.variables[j].full_name}"
-        if not math.isfinite(s_rc_f):
-            return False, f"KKT non-finite reduced cost on {problem.variables[j].full_name}"
-
-        if at_lo and s_rc > 0:
-            gap_lo = abs(xj - lo)
-            if gap_lo > 1e-8 * max(1.0, abs(lo)) and gap_lo * s_rc_f > 1e-6 * max(1.0, abs(obj_val)):
-                return False, f"KKT lower-bound complementarity failed on {problem.variables[j].full_name}"
-        if at_up and s_rc < 0:
-            gap_up = abs(up - xj)
-            if gap_up > 1e-8 * max(1.0, abs(up)) and gap_up * (-s_rc_f) > 1e-6 * max(1.0, abs(obj_val)):
-                return False, f"KKT upper-bound complementarity failed on {problem.variables[j].full_name}"
-
-        improving_dir = 0
-        stat_viol = 0.0
-        if not at_up and s_rc < 0:
-            improving_dir = 1
-            stat_viol = -s_rc_f
-        elif not at_lo and s_rc > 0:
-            improving_dir = -1
-            stat_viol = s_rc_f
-        if stat_viol == 0.0:
-            continue
-
-        unbounded_dir = (
-            (improving_dir == 1 and not math.isfinite(up))
-            or (improving_dir == -1 and not math.isfinite(lo))
-        )
-
-        # Exact zero-tolerance check for coordinate recession directions (e.g. sqr(y) - 1e-11*x)
-        if unbounded_dir and j != obj_col and j not in quad_vars and obj_eq_row is not None:
-            az = orig_polys[obj_eq_row].lin[obj_col]
-            obj_slope = -orig_polys[obj_eq_row].lin.get(j, _ZERO) / az
-            if sign * improving_dir * obj_slope < 0:
-                recession = True
-                for eq in problem.equations:
-                    if eq.sense == EqSense.FREE or eq.row == obj_eq_row or eq.row not in orig_polys:
-                        continue
-                    a_ij = orig_polys[eq.row].lin.get(j, _ZERO)
-                    if eq.sense == EqSense.EQ and a_ij != 0:
-                        recession = False
-                        break
-                    if eq.sense == EqSense.LE and improving_dir * a_ij > 0:
-                        recession = False
-                        break
-                    if eq.sense == EqSense.GE and improving_dir * a_ij < 0:
-                        recession = False
-                        break
-                if recession:
-                    return False, (
-                        f"KKT stationarity failed: {problem.variables[j].full_name} has unbounded "
-                        f"improving slope {float(sign * obj_slope):.3e}"
-                    )
-
-        try:
-            curv_j = float(sign * hess_diag[j])
-            g_scale_j = float(grad_scale[j])
-        except OverflowError:
-            curv_j = math.inf
-            g_scale_j = math.inf
-
-        # Linear variable unbounded in improving direction: require tight relative-to-own-scale KKT match
-        if unbounded_dir and curv_j <= 0.0:
-            if stat_viol > 1e-5 or (g_scale_j > 0.0 and stat_viol > 1e-5 * g_scale_j) or (g_scale_j == 0.0 and stat_viol > 1e-7):
-                return False, (
-                    f"KKT stationarity failed on unbounded variable {problem.variables[j].full_name} "
-                    f"(|rc|={stat_viol:.3e})"
-                )
-
-        # Bounded linear variable with huge range where tiny nonzero slope still leaves large objective gap
-        if not unbounded_dir and curv_j <= 0.0:
-            dist = (up - xj) if improving_dir == 1 else (xj - lo)
-            if dist > 1.0 and stat_viol * dist > 1e-6 * max(1.0, abs(obj_val)) and stat_viol > 1e-6 * g_scale_j:
-                return False, (
-                    f"KKT stationarity failed on {problem.variables[j].full_name} "
-                    f"(|rc|={stat_viol:.3e}, range improvement={stat_viol * dist:.3e})"
-                )
-
-        # General per-variable stationarity check (scaled only by this variable's own Lagrangian terms,
-        # never by another variable's Hessian)
-        if stat_viol > 1e-7:
-            if curv_j > 0.0 and math.isfinite(curv_j):
-                step = stat_viol / curv_j
-                improv = 0.5 * stat_viol * step
-                if (
-                    stat_viol <= 1e-5 * max(1.0, g_scale_j)
-                    and step <= 1e-4 * max(1.0, abs(xj))
-                    and improv <= 1e-7 * max(1.0, abs(obj_val))
-                ):
-                    continue
-            elif g_scale_j > 0.0 and stat_viol <= 1e-5 * g_scale_j and stat_viol <= 1e-5:
-                continue
+    # Build minimization objective polynomial f_min(x_V) in reduced space
+    if obj_eq_row is not None and obj_eq_az is not None:
+        # Check obj_eq_row dual consistency
+        expected_y_obj = 1.0 / float(obj_eq_az)
+        if abs(result.duals[obj_eq_row] - expected_y_obj) > 1e-5 * max(1.0, abs(expected_y_obj)):
             return False, (
-                f"KKT stationarity failed on {problem.variables[j].full_name} (|rc|={stat_viol:.3e})"
+                f"KKT dual mismatch on objective equation {problem.equations[obj_eq_row].full_name} "
+                f"(y={result.duals[obj_eq_row]:.3e}, expected={expected_y_obj:.3e})"
             )
+        alpha = Fraction(-sign) / obj_eq_az
+        raw_obj = sub_polys[obj_eq_row]
+        obj_no_z = QuadPoly(
+            raw_obj.const,
+            {col: c for col, c in raw_obj.lin.items() if col != obj_col},
+            raw_obj.quad,
+        ).scaled(alpha)
+        obj_poly_v = _remap_quad_poly(obj_no_z, orig_to_v)
+    elif obj_col in fixed_frac:
+        obj_poly_v = QuadPoly(Fraction(sign) * fixed_frac[obj_col], {}, {})
+    else:
+        obj_poly_v = QuadPoly(_ZERO, {orig_to_v[obj_col]: Fraction(sign)}, {})
+
+    # Check PSD convexity of objective & constraints and build standardized constraint lists
+    strict_pd_vars: set[int] = set()
+    try:
+        if obj_poly_v.quad:
+            strict_pd_vars.update(
+                _analyze_psd_quad(obj_poly_v.quad, 1, "QCP objective")
+            )
+    except SolverError as exc:
+        return False, f"QCP convexity check failed: {exc}"
+
+    eq_polys_v: list[QuadPoly] = []
+    u_eq_init: list[float] = []
+    ineq_polys_v: list[QuadPoly] = []
+    u_ineq_init: list[float] = []
+
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE or eq.row == obj_eq_row or eq.row not in sub_polys:
+            continue
+        poly_v = _remap_quad_poly(sub_polys[eq.row], orig_to_v)
+        y_i = result.duals[eq.row]
+        if eq.sense == EqSense.EQ:
+            if poly_v.quad:
+                return False, f"nonconvex quadratic equality constraint {eq.full_name}"
+            eq_polys_v.append(poly_v)
+            u_eq_init.append(-sign * y_i)
+        else:
+            c_sign = 1 if eq.sense == EqSense.LE else -1
+            std_poly = poly_v if c_sign == 1 else poly_v.scaled(-_ONE)
+            if std_poly.quad:
+                try:
+                    strict_pd_vars.update(
+                        _analyze_psd_quad(std_poly.quad, 1, f"constraint {eq.full_name}")
+                    )
+                except SolverError as exc:
+                    return False, f"QCP convexity check failed: {exc}"
+            u_raw = (-sign * y_i) if eq.sense == EqSense.LE else (sign * y_i)
+            if u_raw < -1e-7 * max(1.0, abs(u_raw)):
+                return False, f"KKT dual sign violation on {eq.full_name} (y={y_i:.3e})"
+            # Clamp tiny negative dual noise to 0.0 so u_ineq >= 0 is strictly exact
+            ineq_polys_v.append(std_poly)
+            u_ineq_init.append(max(0.0, u_raw))
+
+    # Check 1: Exact LP Recession-Direction Check
+    q_exact = [obj_poly_v.lin.get(j, _ZERO) for j in range(m)]
+    rec_ok, rec_msg = _check_qcp_recession(
+        m=m,
+        q_exact=q_exact,
+        h0_quad=obj_poly_v.quad,
+        eq_lin_rows=[p.lin for p in eq_polys_v],
+        ineq_rows=[(p.lin, p.quad) for p in ineq_polys_v],
+        bounds_v=bounds_v,
+        strict_pd_vars=strict_pd_vars,
+    )
+    if not rec_ok:
+        return False, rec_msg
+
+    # Check 2: Exact Convex Lagrangian Dual Lower Bound
+    at_lo = [
+        math.isfinite(lo_j) and abs(x_v[j] - lo_j) <= 1e-5 * max(1.0, abs(lo_j))
+        for j, (lo_j, _) in enumerate(bounds_v)
+    ]
+    at_up = [
+        math.isfinite(up_j) and abs(up_j - x_v[j]) <= 1e-5 * max(1.0, abs(up_j))
+        for j, (_, up_j) in enumerate(bounds_v)
+    ]
+
+    lb_init, lb_reason, g_vec, lam_lo, lam_up, h_rows = _compute_convex_dual_lower_bound(
+        m=m,
+        var_names_v=var_names_v,
+        x_v=x_v,
+        bounds_v=bounds_v,
+        obj_poly=obj_poly_v,
+        eq_polys=eq_polys_v,
+        ineq_polys=ineq_polys_v,
+        u_eq=u_eq_init,
+        u_ineq=u_ineq_init,
+        at_lo=at_lo,
+        at_up=at_up,
+    )
+    best_lb = lb_init
+    best_reason = lb_reason
+
+    # Step 2b: Absorb tiny Clarabel dual noise on equalities & active tight inequalities via scaled least-squares
+    free_rows = [j for j in range(m) if lam_lo[j] == 0.0 and lam_up[j] == 0.0]
+    if free_rows and any(g_vec[j] != 0.0 for j in free_rows):
+        active_eq_idx = [k for k, p in enumerate(eq_polys_v) if p.lin]
+        active_ineq_idx: list[int] = []
+        for k, p in enumerate(ineq_polys_v):
+            if not p.lin and not p.quad:
+                continue
+            gk_val = p.eval_float(x_v)
+            gk_scale = max(
+                1.0,
+                abs(float(p.const)),
+                math.fsum(abs(float(c) * x_v[col]) for col, c in p.lin.items()),
+                math.fsum(abs(float(c) * x_v[a] * x_v[b]) for (a, b), c in p.quad.items()),
+            )
+            if abs(gk_val) <= 1e-6 * gk_scale:
+                active_ineq_idx.append(k)
+
+        n_act = len(active_eq_idx) + len(active_ineq_idx)
+        if n_act > 0:
+            row_pos = {j: r_i for r_i, j in enumerate(free_rows)}
+            n_free = len(free_rows)
+            q_cols = [j for j in range(m) if h_rows[j].get(j, 0.0) > 0.0]
+            q_dim = len(q_cols)
+            q_pos = {j: idx for idx, j in enumerate(q_cols)}
+            d_row = [math.sqrt(h_rows[j][j]) if h_rows[j].get(j, 0.0) > 0.0 else 1.0 for j in range(m)]
+
+            triplets: list[tuple[int, int, float]] = []
+            # H_L columns: D_row^{-1} H_L[:, Q] D_Q^{-1}
+            for r_i, j in enumerate(free_rows):
+                dj = d_row[j]
+                for col, h_val in h_rows[j].items():
+                    if col in q_pos and h_val != 0.0:
+                        val_s = h_val / (dj * d_row[col])
+                        if math.isfinite(val_s):
+                            triplets.append((r_i, q_pos[col], val_s))
+
+            # Active constraint gradient columns: D_row^{-1} grad(c_k(x*)) / col_norm
+            act_col_scales: list[float] = []
+            act_specs: list[tuple[str, int]] = []
+            col_cursor = q_dim
+
+            def _add_act_grad(kind: str, k_idx: int, poly: QuadPoly) -> None:
+                nonlocal col_cursor
+                grad_k: dict[int, float] = {}
+                for col, c in poly.lin.items():
+                    if col in row_pos:
+                        grad_k[col] = grad_k.get(col, 0.0) + float(c)
+                for (a, b), c in poly.quad.items():
+                    cf = float(c)
+                    if a == b:
+                        if a in row_pos:
+                            grad_k[a] = grad_k.get(a, 0.0) + 2.0 * cf * x_v[a]
+                    else:
+                        if a in row_pos:
+                            grad_k[a] = grad_k.get(a, 0.0) + cf * x_v[b]
+                        if b in row_pos:
+                            grad_k[b] = grad_k.get(b, 0.0) + cf * x_v[a]
+                scaled_entries = [(row_pos[col], val / d_row[col]) for col, val in grad_k.items() if val != 0.0]
+                col_norm = math.sqrt(math.fsum(v * v for _, v in scaled_entries))
+                if col_norm > 0.0 and math.isfinite(col_norm):
+                    for r_i, v in scaled_entries:
+                        triplets.append((r_i, col_cursor, v / col_norm))
+                    act_col_scales.append(col_norm)
+                    act_specs.append((kind, k_idx))
+                    col_cursor += 1
+
+            for k_idx in active_eq_idx:
+                _add_act_grad("eq", k_idx, eq_polys_v[k_idx])
+            for k_idx in active_ineq_idx:
+                _add_act_grad("ineq", k_idx, ineq_polys_v[k_idx])
+
+            if act_specs:
+                rhs_free = [-g_vec[j] / d_row[j] for j in free_rows]
+                if all(math.isfinite(v) for v in rhs_free):
+                    sol_step = _solve_lstsq_triplets(n_free, col_cursor, triplets, rhs_free, rcond=1e-12)
+                    if sol_step is not None:
+                        u_eq_ref = list(u_eq_init)
+                        u_ineq_ref = list(u_ineq_init)
+                        step_ok = True
+                        for s_i, (kind, k_idx) in enumerate(act_specs):
+                            du = sol_step[q_dim + s_i] / act_col_scales[s_i]
+                            u_old = u_eq_init[k_idx] if kind == "eq" else u_ineq_init[k_idx]
+                            if not math.isfinite(du) or abs(du) > 1e-2 * max(1.0, abs(u_old)):
+                                step_ok = False
+                                break
+                            if kind == "eq":
+                                u_eq_ref[k_idx] = u_old + du
+                            else:
+                                u_ineq_ref[k_idx] = max(0.0, u_old + du)
+                        if step_ok:
+                            lb_ref, ref_reason, _, _, _, _ = _compute_convex_dual_lower_bound(
+                                m=m,
+                                var_names_v=var_names_v,
+                                x_v=x_v,
+                                bounds_v=bounds_v,
+                                obj_poly=obj_poly_v,
+                                eq_polys=eq_polys_v,
+                                ineq_polys=ineq_polys_v,
+                                u_eq=u_eq_ref,
+                                u_ineq=u_ineq_ref,
+                                at_lo=at_lo,
+                                at_up=at_up,
+                            )
+                            if lb_ref > best_lb:
+                                best_lb = lb_ref
+                                best_reason = ref_reason
+
+    opts = problem.options or {}
+    optca_raw = opts.get("optca")
+    optcr_raw = opts.get("optcr")
+    if optca_raw is not None and optcr_raw is not None and float(optca_raw) == 0.0 and float(optcr_raw) == 0.0:
+        allowed_gap = 1e-8 * max(1.0, abs(obj_val))
+    else:
+        optca = max(0.0, float(optca_raw)) if optca_raw is not None else 1e-9
+        optcr = max(0.0, float(optcr_raw)) if optcr_raw is not None else 1e-6
+        allowed_gap = max(optca, optcr * max(1.0, abs(obj_val)), 1e-5 * max(1.0, abs(obj_val)))
+
+    if not math.isfinite(best_lb):
+        detail = f" ({best_reason})" if best_reason else ""
+        return False, f"Clarabel QCP dual lower-bound verification failed{detail}"
+
+    dual_gap = f_rep - best_lb
+    if not math.isfinite(dual_gap) or dual_gap > allowed_gap:
+        return False, (
+            f"Clarabel QCP dual lower-bound gap {dual_gap:.3e} exceeds allowed tolerance {allowed_gap:.3e}"
+        )
+    if -dual_gap > allowed_gap:
+        return False, (
+            f"Clarabel QCP dual lower bound exceeds reported objective by {-dual_gap:.3e} "
+            f"(allowed tolerance {allowed_gap:.3e})"
+        )
 
     return True, ""
 

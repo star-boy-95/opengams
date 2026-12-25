@@ -1011,10 +1011,16 @@ class TestClarabelUnit(unittest.TestCase):
                 build_conic_spec(prob_small)
 
     def test_qcp_kkt_stationarity_gate_and_fixed_var_reduced_costs(self):
-        # 1. All 3 unbounded QCP reproducers must fail KKT gate and demote to INTERMEDIATE_NONOPTIMAL
+        # 1. Unbounded QCPs with tiny linear slopes or coupled rank-deficient Hessians must fail
+        # the exact LP recession check and demote to INTERMEDIATE_NONOPTIMAL.
         unbounded_cases = [
             "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - x - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e3*sqr(y - x - 1) - 5e-8*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e8*sqr(y - x - 1) - 1e-3*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, w, y, z; Equations o, c; o.. z =e= 1e6*sqr(y - 1) + x - 1.00001*w; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; x.lo = 0; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
             "Variables x1, x2, y, z; Equations o, c; o.. z =e= sqr(y) - 1e-11*x1; c.. x1 =e= x2; Model m /all/; Solve m using QCP min z;",
@@ -1023,7 +1029,7 @@ class TestClarabelUnit(unittest.TestCase):
         for src in unbounded_cases:
             prob = _qcp_from_gams(src)
             spec = build_conic_spec(prob)
-            # Simulate Clarabel falsely reporting Solved at y = 1 (or 0), x = 0
+            # Simulate Clarabel falsely reporting Solved at y = 1 (or 0), all other vars = 0
             x_eff = [1.0 if prob.variables[orig].full_name == "y" else 0.0 for orig in spec.eff_to_orig]
             z_fake = [0.0] * spec.A_rows_count
             fake_sol = SimpleNamespace(status="SolverStatus.Solved", x=x_eff, z=z_fake, iterations=5)
@@ -1036,7 +1042,142 @@ class TestClarabelUnit(unittest.TestCase):
                 gated = solver.solve(prob)
             self.assertEqual(gated.model_status, UNDECIDED, f"Expected UNDECIDED for {src}, got {gated}")
             self.assertEqual(gated.solve_status, SolveStatus.TERMINATED_BY_SOLVER)
-            self.assertIn("KKT", gated.message)
+            self.assertIn("recession direction", gated.message)
+
+        # 1b. Bounded huge-box case: 1e4*sqr(y - x - 1) - 1e-6*x with x, y in [-1e9, 1e9]
+        # Falsely claiming x=0, y=1, z=0 leaves exact Lagrangian dual gap ~1000.0 -> REJECTED!
+        bounded_src = (
+            "Variables x, y, z; x.lo = -1e9; x.up = 1e9; y.lo = -1e9; y.up = 1e9; "
+            "Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;"
+        )
+        prob_bnd = _qcp_from_gams(bounded_src)
+        spec_bnd = build_conic_spec(prob_bnd)
+        x_bad_bnd = [1.0 if prob_bnd.variables[orig].full_name == "y" else 0.0 for orig in spec_bnd.eff_to_orig]
+        res_bad_bnd = _interpret_clarabel_result(
+            prob_bnd, spec_bnd,
+            SimpleNamespace(status="SolverStatus.Solved", x=x_bad_bnd, z=[0.0] * spec_bnd.A_rows_count, iterations=5),
+            0.01, "clarabel",
+        )
+        ok_bad_bnd, msg_bad_bnd = _verify_qcp_kkt(prob_bnd, res_bad_bnd, spec_bnd.orig_polys)
+        self.assertFalse(ok_bad_bnd)
+        self.assertIn("dual lower-bound", msg_bad_bnd)
+
+        # At the true optimum x = 1e9 - 1, y = 1e9, z = -1000 + 1e-6, dual gap is ~5e-7 -> PASSES!
+        x_good_bnd = [
+            (1e9 if prob_bnd.variables[orig].full_name == "y" else 1e9 - 1.0) for orig in spec_bnd.eff_to_orig
+        ]
+        res_good_bnd = _interpret_clarabel_result(
+            prob_bnd, spec_bnd,
+            SimpleNamespace(status="SolverStatus.Solved", x=x_good_bnd, z=[0.0] * spec_bnd.A_rows_count, iterations=5),
+            0.01, "clarabel",
+        )
+        ok_good_bnd, msg_good_bnd = _verify_qcp_kkt(prob_bnd, res_good_bnd, spec_bnd.orig_polys)
+        self.assertTrue(ok_good_bnd, msg_good_bnd)
+
+        # 1c. Ill-conditioned SOC 1e14*sqr(x) + sqr(y) + 0.01*x*y <= 1 with rc_x ~ 5e-3 passes via H_L completion
+        ill_src = (
+            "Variables x, y, z; Equations o, c; o.. z =e= -y; "
+            "c.. 1e14*sqr(x) + sqr(y) + 0.01*x*y =l= 1; Model m /all/; Solve m using QCP min z;"
+        )
+        prob_ill = _qcp_from_gams(ill_src)
+        primal_ill = [0.0] * prob_ill.num_vars
+        for v in prob_ill.variables:
+            if v.full_name == "x":
+                primal_ill[v.col] = 2.5e-17  # produces rc_x ~ 5e-3 from 1e14 curvature
+            elif v.full_name == "y":
+                primal_ill[v.col] = 1.0
+            else:
+                primal_ill[v.col] = -1.0
+        duals_ill = [1.0 if eq.full_name == "o" else -0.5 for eq in prob_ill.equations]
+        res_ill = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, -1.0, primal_ill, duals=duals_ill)
+        ok_ill, msg_ill = _verify_qcp_kkt(prob_ill, res_ill)
+        self.assertTrue(ok_ill, msg_ill)
+
+        # 1d. Coupled equality dual noise & epigraph SOC dual noise absorbed cleanly without false rejection
+        eq_noise_prob = _qcp_from_gams(
+            "Variables x, w, y, z; Equations o, c; o.. z =e= 1e6*sqr(y - 1) + x - w; c.. x =e= w; Model m /all/; Solve m using QCP min z;"
+        )
+        primal_eqn = [1.0 if v.full_name == "y" else 0.0 for v in eq_noise_prob.variables]
+        duals_eqn = [1.0 if eq.full_name == "o" else (1.0 - 1e-9) for eq in eq_noise_prob.equations]
+        ok_eqn, msg_eqn = _verify_qcp_kkt(
+            eq_noise_prob,
+            SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.0, primal_eqn, duals=duals_eqn),
+        )
+        self.assertTrue(ok_eqn, msg_eqn)
+
+        epi_prob = _qcp_from_gams(
+            "Variables x, t, z; Equations o, c; o.. z =e= t; c.. 0.5*sqr(x) - t =l= 0; Model m /all/; Solve m using QCP min z;"
+        )
+        primal_epi = [0.0] * epi_prob.num_vars
+        duals_epi = [1.0 if eq.full_name == "o" else -(1.0 - 1e-9) for eq in epi_prob.equations]
+        ok_epi, msg_epi = _verify_qcp_kkt(
+            epi_prob,
+            SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.0, primal_epi, duals=duals_epi),
+        )
+        self.assertTrue(ok_epi, msg_epi)
+
+        # Active variable bound on convex quadratic objective: min (x - 2)^2 s.t. x in [0, 1] -> x* = 1, obj = 1
+        act_bnd_prob = _qcp_from_gams(
+            "Variables x, z; x.lo = 0; x.up = 1; Equation o; o.. z =e= sqr(x - 2); Model m /all/; Solve m using QCP min z;"
+        )
+        primal_ab = [1.0 for _ in act_bnd_prob.variables]
+        ok_ab, msg_ab = _verify_qcp_kkt(
+            act_bnd_prob,
+            SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 1.0, primal_ab, duals=[1.0]),
+        )
+        self.assertTrue(ok_ab, msg_ab)
+
+        # 1e. Seeded randomized well-scaled convex QCPs solved by built-in auglag must ALL pass _verify_qcp_kkt
+        import random
+
+        rng = random.Random(20260402)
+        for trial in range(16):
+            n_vars = rng.randint(2, 3)
+            vnames = [f"x{i}" for i in range(n_vars)]
+            mode = trial % 4
+            q_terms = []
+            for _ in range(n_vars if mode in (0, 2) else 1):
+                coeffs = [round(rng.uniform(-1.5, 1.5), 2) for _ in range(n_vars)]
+                if all(abs(c) < 0.25 for c in coeffs):
+                    coeffs[0] = 1.0
+                shift = round(rng.uniform(-1.0, 1.0), 2)
+                inner = " + ".join(f"({c})*{v}" for c, v in zip(coeffs, vnames))
+                q_terms.append(f"sqr({inner} - ({shift}))")
+            if mode in (0, 2):
+                q_terms.append(" + ".join(f"0.25*sqr({v})" for v in vnames))
+            lin_terms = " + ".join(f"({round(rng.uniform(-2.0, 2.0), 2)})*{v}" for v in vnames)
+            lines = [f"Variables {', '.join(vnames)}, z;"]
+            if mode == 1:
+                for v in vnames:
+                    lo = round(rng.uniform(-2.0, -0.3), 2)
+                    up = round(rng.uniform(0.3, 2.0), 2)
+                    lines.append(f"{v}.lo = {lo}; {v}.up = {up};")
+            if mode == 2:
+                lines.append("Equations o, eq1, soc1;")
+                lines.append(f"o.. z =e= 10 - ({' + '.join(q_terms)}) + ({lin_terms});")
+                lines.append(f"eq1.. {vnames[0]} + {vnames[1]} =e= {round(rng.uniform(-0.5, 0.5), 2)};")
+                lines.append(f"soc1.. {' + '.join(f'sqr({v})' for v in vnames)} =l= {round(rng.uniform(4.0, 8.0), 2)};")
+                sense = "maximizing"
+            elif mode == 3:
+                lines.append("Equations o, soc1, lin1;")
+                lines.append(f"o.. z =e= {lin_terms};")
+                lines.append(f"soc1.. {round(rng.uniform(4.0, 10.0), 2)} - ({' + '.join(f'sqr({v})' for v in vnames)}) =g= 0;")
+                lines.append(f"lin1.. {vnames[0]} - {vnames[1]} =l= {round(rng.uniform(0.5, 2.0), 2)};")
+                sense = "minimizing"
+            else:
+                lines.append("Equations o, soc1, lin1;")
+                lines.append(f"o.. z =e= {' + '.join(q_terms)} + ({lin_terms});")
+                lines.append(f"soc1.. {' + '.join(f'sqr({v})' for v in vnames)} =l= {round(rng.uniform(4.0, 10.0), 2)};")
+                lines.append(f"lin1.. {' + '.join(vnames)} =l= {round(rng.uniform(0.5, 3.0), 2)};")
+                sense = "minimizing"
+            lines.append("Model m /all/;")
+            lines.append(f"Solve m using QCP {sense} z;")
+            src = "\n".join(lines)
+            prob_r = _qcp_from_gams(src)
+            res_r = run_gams(src, solver="auglag").solves[-1].result
+            self.assertIn(res_r.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), f"auglag trial={trial}: {res_r.message}")
+            ok_r, msg_r = _verify_qcp_kkt(prob_r, res_r)
+            self.assertTrue(ok_r, f"trial={trial} mode={mode} failed _verify_qcp_kkt: {msg_r}")
 
         # 2. Dual sign violation & complementary slackness violation caught by _verify_qcp_kkt
         prob_ball = _qcp_from_gams(
@@ -1613,16 +1754,34 @@ class TestClarabelLive(unittest.TestCase):
             run_gams(nonconvex_41_live, solver="clarabel")
 
     def test_unbounded_small_slope_qcp_and_fixed_var_reduced_costs_live(self):
-        # Unbounded QCPs with tiny linear slopes must NEVER be certified OPTIMAL or LOCALLY_OPTIMAL
+        # Unbounded QCPs with tiny linear slopes or coupled rank-deficient Hessians must NEVER be certified OPTIMAL/LOCALLY_OPTIMAL
         for src in (
             "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - x - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e3*sqr(y - x - 1) - 5e-8*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e8*sqr(y - x - 1) - 1e-3*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, w, y, z; Equations o, c; o.. z =e= 1e6*sqr(y - 1) + x - 1.00001*w; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
             "Variables x, y, z; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
         ):
             with self.subTest(src=src):
                 r = run_gams(src, solver="clarabel").solves[-1].result
                 self.assertNotIn(r.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r.message)
                 self.assertIn(r.model_status, (UNBOUNDED, UNDECIDED), r.message)
+
+        # Bounded [-1e9, 1e9] rank-deficient QCP must NEVER falsely certify z ~ 0 as LOCALLY_OPTIMAL
+        bounded_huge_src = (
+            "Variables x, y, z; x.lo = -1e9; x.up = 1e9; y.lo = -1e9; y.up = 1e9; "
+            "Equation o; o.. z =e= 1e4*sqr(y - x - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;"
+        )
+        r_bh = run_gams(bounded_huge_src, solver="clarabel").solves[-1].result
+        self.assertNotEqual(r_bh.model_status, OPTIMAL, r_bh.message)
+        if r_bh.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertIsNotNone(r_bh.objective_value)
+            self.assertLess(r_bh.objective_value, -999.0, r_bh.message)
+        else:
+            self.assertEqual(r_bh.model_status, UNDECIDED, r_bh.message)
 
         # Fixed variables in quadratic objective & quadratic constraint match auglag reduced costs exactly
         for src, expected_xm in (
@@ -1646,6 +1805,71 @@ class TestClarabelLive(unittest.TestCase):
                 self.assertEqual(r_c.model_status, ModelStatus.LOCALLY_OPTIMAL, r_c.message)
                 self.assertAlmostEqual(ctx_c.vars["x"].marginal[()], expected_xm, places=4)
                 self.assertAlmostEqual(ctx_c.vars["x"].marginal[()], ctx_a.vars["x"].marginal[()], places=4)
+
+    def test_randomized_well_scaled_convex_qcp_not_demoted_live(self):
+        import random
+
+        rng = random.Random(20260401)
+        for trial in range(24):
+            n_vars = rng.randint(2, 4)
+            vnames = [f"x{i}" for i in range(n_vars)]
+            mode = trial % 4
+
+            # Build guaranteed PSD quadratic form sum_r sqr(sum_j a_rj * x_j - shift_r)
+            n_factors = n_vars if mode in (0, 2) else max(1, n_vars - 1)
+            q_terms = []
+            for _ in range(n_factors):
+                coeffs = [round(rng.uniform(-2.0, 2.0), 2) for _ in range(n_vars)]
+                if all(abs(c) < 0.2 for c in coeffs):
+                    coeffs[0] = 1.0
+                shift = round(rng.uniform(-2.0, 2.0), 2)
+                inner = " + ".join(f"({c})*{v}" for c, v in zip(coeffs, vnames))
+                q_terms.append(f"sqr({inner} - ({shift}))")
+            # Add small ridge on mode 0/2 so strictly convex; leave rank-deficient on mode 1/3 with bounds or SOC
+            if mode in (0, 2):
+                q_terms.append(" + ".join(f"0.2*sqr({v})" for v in vnames))
+            lin_terms = " + ".join(f"({round(rng.uniform(-3.0, 3.0), 2)})*{v}" for v in vnames)
+
+            lines = [f"Variables {', '.join(vnames)}, z;"]
+            if mode == 1:
+                # Box-bounded variables containing 0 so all constraints are strictly feasible
+                for v in vnames:
+                    lo = round(rng.uniform(-2.0, -0.3), 2)
+                    up = round(rng.uniform(0.3, 2.0), 2)
+                    lines.append(f"{v}.lo = {lo}; {v}.up = {up};")
+
+            if mode == 2:
+                # MAX concave quadratic objective + linear equality + SOC ball
+                lines.append("Equations o, eq1, soc1;")
+                lines.append(f"o.. z =e= 10 - ({' + '.join(q_terms)}) + ({lin_terms});")
+                lines.append(f"eq1.. {vnames[0]} + {vnames[1]} =e= {round(rng.uniform(-0.5, 0.5), 2)};")
+                rad = round(rng.uniform(4.0, 9.0), 2)
+                lines.append(f"soc1.. {' + '.join(f'sqr({v})' for v in vnames)} =l= {rad};")
+                sense = "maximizing"
+            elif mode == 3:
+                # Linear objective + strictly convex SOC constraint (=g= concave form) + linear inequality
+                lines.append("Equations o, soc1, lin1;")
+                lines.append(f"o.. z =e= {lin_terms};")
+                rad = round(rng.uniform(4.0, 12.0), 2)
+                lines.append(f"soc1.. {rad} - ({' + '.join(f'sqr({v})' for v in vnames)}) =g= 0;")
+                lines.append(f"lin1.. {vnames[0]} - {vnames[1]} =l= {round(rng.uniform(0.5, 2.0), 2)};")
+                sense = "minimizing"
+            else:
+                # Convex QP objective + SOC constraint + linear inequality
+                lines.append("Equations o, soc1, lin1;")
+                lines.append(f"o.. z =e= {' + '.join(q_terms)} + ({lin_terms});")
+                rad = round(rng.uniform(5.0, 15.0), 2)
+                lines.append(f"soc1.. {' + '.join(f'sqr({v})' for v in vnames)} =l= {rad};")
+                lines.append(f"lin1.. {' + '.join(vnames)} =l= {round(rng.uniform(1.0, 4.0), 2)};")
+                sense = "minimizing"
+
+            lines.append("Model m /all/;")
+            lines.append(f"Solve m using QCP {sense} z;")
+            src = "\n".join(lines)
+            with self.subTest(trial=trial, mode=mode):
+                res = run_gams(src, solver="clarabel").solves[-1].result
+                self.assertEqual(res.model_status, ModelStatus.LOCALLY_OPTIMAL, f"trial={trial} failed: {res.message}")
+                self.assertTrue(res.has_feasible_solution)
 
 
 if __name__ == "__main__":
