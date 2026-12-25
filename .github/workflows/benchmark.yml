@@ -1,0 +1,226 @@
+name: Benchmark & Solver Comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: "Benchmark scope: built-in 7-model library or full 47-repo public corpus"
+        required: false
+        default: "builtin"
+        type: choice
+        options:
+          - builtin
+          - corpus
+      timeout_seconds:
+        description: "Per-program / per-solve wall-clock timeout in seconds"
+        required: false
+        default: "5"
+        type: string
+  schedule:
+    # Monthly run on the 1st of each month at 06:00 UTC
+    - cron: "0 6 1 * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  solver-comparison:
+    name: Solver Comparison (${{ github.event_name == 'schedule' && 'corpus' || inputs.scope || 'builtin' }})
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    # Debian 13 (Trixie) packages IPOPT >= 3.14 required by cyipopt
+    container: python:3.13-trixie
+    env:
+      BENCH_SCOPE: ${{ github.event_name == 'schedule' && 'corpus' || inputs.scope || 'builtin' }}
+      BENCH_TIMEOUT: ${{ inputs.timeout_seconds || '5' }}
+      BENCH_OUT_DIR: /tmp/opengams-benchmark-out
+      CORPUS_CACHE_DIR: /tmp/opengams-corpus-cache
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system solver libraries and optional Python backends
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq coinor-libipopt-dev pkg-config glpk-utils
+          # Install coinor-bonmin binary package if available in Debian Trixie apt
+          if apt-cache show coinor-bonmin >/dev/null 2>&1; then
+            apt-get install -y -qq coinor-bonmin || true
+          fi
+          pip install -e ".[solvers,ipopt,excel]"
+          # Best-effort optional backends if wheels are available for this platform/Python
+          pip install pyscipopt clarabel || true
+          python -m opengams solvers
+
+      - name: Run built-in 7-model solver comparison
+        run: |
+          mkdir -p "${BENCH_OUT_DIR}"
+          python -I scripts/corpus_sweep.py \
+            --compare-solvers \
+            --builtin \
+            --timeout "${BENCH_TIMEOUT}" \
+            --json-out "${BENCH_OUT_DIR}/builtin-comparison.json" \
+            --markdown-out "${BENCH_OUT_DIR}/builtin-comparison.md"
+          cat "${BENCH_OUT_DIR}/builtin-comparison.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Run 47-repo public corpus sweep and solver comparison
+        if: env.BENCH_SCOPE == 'corpus'
+        run: |
+          mkdir -p "${BENCH_OUT_DIR}" "${CORPUS_CACHE_DIR}"
+          python -I scripts/corpus_sweep.py \
+            --cache-dir "${CORPUS_CACHE_DIR}" \
+            --timeout "${BENCH_TIMEOUT}" \
+            --json-out "${BENCH_OUT_DIR}/corpus-sweep.json" \
+            --markdown-out "${BENCH_OUT_DIR}/corpus-sweep.md"
+          python -I scripts/corpus_sweep.py \
+            --compare-solvers \
+            --cache-dir "${CORPUS_CACHE_DIR}" \
+            --timeout "${BENCH_TIMEOUT}" \
+            --json-out "${BENCH_OUT_DIR}/corpus-comparison.json" \
+            --markdown-out "${BENCH_OUT_DIR}/corpus-comparison.md"
+          {
+            echo ""
+            echo "---"
+            echo ""
+            echo "## Public Corpus Failure-Ranking Sweep"
+            echo ""
+            cat "${BENCH_OUT_DIR}/corpus-sweep.md"
+            echo ""
+            echo "---"
+            echo ""
+            cat "${BENCH_OUT_DIR}/corpus-comparison.md"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload benchmark JSON and Markdown reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: opengams-benchmark-${{ github.event_name == 'schedule' && 'corpus' || inputs.scope || 'builtin' }}
+          path: |
+            /tmp/opengams-benchmark-out/*.json
+            /tmp/opengams-benchmark-out/*.md
+          retention-days: 90
+          if-no-files-found: error
+
+  bonmin-check:
+    name: Bonmin Availability & MINLP Smoke Check
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 20
+    container: python:3.13-trixie
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Debian Trixie apt packaging for COIN-OR Bonmin
+        run: |
+          apt-get update -qq
+          echo "### Debian 13 (Trixie) Bonmin Package Check" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          for pkg in coinor-bonmin coinor-libbonmin4t64 coinor-libbonmin-dev; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              ver="$(apt-cache policy "$pkg" | awk '/Candidate:/ {print $2}')"
+              echo "- \`${pkg}\`: packaged (candidate \`${ver}\`)" >> "${GITHUB_STEP_SUMMARY}"
+            else
+              echo "- \`${pkg}\`: not in apt repository" >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          done
+          if apt-cache show coinor-bonmin >/dev/null 2>&1; then
+            apt-get install -y -qq coinor-bonmin || true
+          fi
+          pip install -e .
+
+      - name: Verify live bonmin executable or fallback MINLP/MIQCP smoke test
+        run: |
+          python - <<'PY'
+          import os
+          import shutil
+          import sys
+          from opengams import ModelStatus, run_gams
+          from opengams.ir import verify_primal_feasibility
+          from opengams.solvers.bonmin import BonminSolver
+
+          SMOKE_MODELS = {
+              "minlp_smoke": (
+                  "Variables z, x; Integer Variable n; "
+                  "x.lo = 0; x.up = 5; n.lo = 0; n.up = 5; "
+                  "Equations obj, c1; "
+                  "obj.. z =e= sqr(n - 2.6) + sqr(x - 1.2); "
+                  "c1.. n + x =g= 3; "
+                  "Model m /all/; "
+                  "Solve m using MINLP minimizing z;"
+              ),
+              "miqcp_smoke": (
+                  "Variables z, x; Binary Variable b; "
+                  "x.lo = 0; x.up = 4; "
+                  "Equations obj, quad; "
+                  "obj.. z =e= sqr(x - 2.5) + 0.5 * b; "
+                  "quad.. sqr(x) =l= 4 + 5 * b; "
+                  "Model m /all/; "
+                  "Solve m using MIQCP minimizing z;"
+              ),
+          }
+
+          bonmin_path = shutil.which("bonmin")
+          bonmin_avail = BonminSolver().is_available()
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          lines = ["", "### MINLP / MIQCP Smoke Results", ""]
+
+          if bonmin_avail and bonmin_path:
+              lines.append(f"- Live `bonmin` executable found at `{bonmin_path}`.")
+              lines.append("")
+              lines.append("| Model | Solver | ModelStatus | Objective | Max Violation |")
+              lines.append("|---|---|---|---:|---:|")
+              for name, src in SMOKE_MODELS.items():
+                  ctx_ref = run_gams(src, solver="minlp")
+                  res_ref = ctx_ref.solves[-1].result
+                  ctx_bon = run_gams(src, solver="bonmin")
+                  rec_bon = ctx_bon.solves[-1]
+                  res_bon = rec_bon.result
+                  ok_feas, max_viol, msg = verify_primal_feasibility(
+                      rec_bon.problem, res_bon.primal, feas_tol=1e-5, check_integrality=True
+                  )
+                  assert res_bon.model_status == ModelStatus.INTEGER_SOLUTION, (
+                      f"{name}: expected INTEGER_SOLUTION from bonmin, got {res_bon.model_status} ({res_bon.message})"
+                  )
+                  assert ok_feas, f"{name}: bonmin feasibility failed: {msg}"
+                  assert abs(res_bon.objective_value - res_ref.objective_value) <= 1e-3, (
+                      f"{name}: bonmin obj {res_bon.objective_value} != minlp obj {res_ref.objective_value}"
+                  )
+                  lines.append(
+                      f"| `{name}` | `bonmin` | `{res_bon.model_status.name}` "
+                      f"| {res_bon.objective_value:.6g} | {max_viol:.2e} |"
+                  )
+                  lines.append(
+                      f"| `{name}` | `minlp` | `{res_ref.model_status.name}` "
+                      f"| {res_ref.objective_value:.6g} | 0.00e+00 |"
+                  )
+          else:
+              lines.append(
+                  "- Standalone `bonmin` AMPL executable is **not** installed in stock `python:3.13-trixie` "
+                  "(Debian packages `coinor-libbonmin4t64` / `coinor-libbonmin-dev` libraries only). "
+                  "Verified built-in `minlp` solver and `.nl`/`.sol` adapter unit tests instead."
+              )
+              lines.append("")
+              lines.append("| Model | Solver | ModelStatus | Objective |")
+              lines.append("|---|---|---|---:|")
+              for name, src in SMOKE_MODELS.items():
+                  ctx = run_gams(src, solver="minlp")
+                  rec = ctx.solves[-1]
+                  ok_feas, _, msg = verify_primal_feasibility(
+                      rec.problem, rec.result.primal, feas_tol=1e-5, check_integrality=True
+                  )
+                  assert rec.result.is_optimal and ok_feas, f"{name}: failed ({rec.result.model_status}, {msg})"
+                  lines.append(
+                      f"| `{name}` | `{rec.result.solver_name}` | `{rec.result.model_status.name}` "
+                      f"| {rec.result.objective_value:.6g} |"
+                  )
+
+          report_text = "\n".join(lines) + "\n"
+          print(report_text)
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report_text)
+          PY
+          python -m unittest tests.test_minlp -v
