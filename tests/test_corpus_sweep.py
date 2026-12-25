@@ -8,9 +8,11 @@ import importlib.util
 import io
 import json
 import math
+import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -169,6 +171,21 @@ class TestUnavailableSolversAndCleanRoom(unittest.TestCase):
                 cs.main(["--cache-dir", str(REPO_ROOT / "corpus_cache_bad")])
         self.assertNotEqual(cm.exception.code, 0)
         self.assertIn("outside this repository", err.getvalue())
+
+    def test_clean_room_rejects_case_variant_repo_path(self) -> None:
+        for variant in (
+            Path(str(REPO_ROOT).swapcase()) / "corpus_cache_bad",
+            Path(str(REPO_ROOT).upper()) / "corpus_cache_bad",
+        ):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                with self.assertRaises(SystemExit) as cm:
+                    cs.main(["--cache-dir", str(variant)])
+            self.assertNotEqual(cm.exception.code, 0)
+            self.assertIn("outside this repository", err.getvalue())
+
+        sibling_outside = REPO_ROOT.parent / f"{REPO_ROOT.name}_outside_cache"
+        self.assertFalse(cs._is_path_inside_repo(sibling_outside, REPO_ROOT))
 
     def test_clean_room_requires_cache_for_external_corpus(self) -> None:
         err = io.StringIO()
@@ -438,6 +455,323 @@ class TestAgreementAndBaselineRegression(unittest.TestCase):
         self.assertIn("stage_regression", kinds)
         self.assertIn("pass_drop", kinds)
         self.assertIn("slowdown", kinds)
+
+    def test_vanished_and_syntax_broken_programs_fail_baseline(self) -> None:
+        base = self._sample_report()
+
+        # Case 1: Program vanishes completely from current models list
+        curr_vanished = copy.deepcopy(base)
+        curr_vanished["models"] = [m for m in curr_vanished["models"] if m["id"] != "trnsport"]
+        diff_vanished = cs.compare_with_baseline(curr_vanished, base, max_pass_drop=0)
+        self.assertFalse(diff_vanished["passed"])
+        self.assertEqual(diff_vanished["vanished_passing"], 2)
+        self.assertEqual(diff_vanished["total_pass_delta"], -2)
+        kinds_v = {r["kind"] for r in diff_vanished["regressions"]}
+        self.assertIn("missing_result", kinds_v)
+        self.assertIn("pass_drop", kinds_v)
+        self.assertIn("total_pass_drop", kinds_v)
+
+        # Case 2: Program stops parsing (probe_error set, results dict becomes empty)
+        curr_broken = copy.deepcopy(base)
+        for m in curr_broken["models"]:
+            if m["id"] == "trnsport":
+                m["probe_error"] = "Parse error at line 1"
+                m["results"] = {}
+                m["agreement"] = cs.compute_objective_agreement({})
+        diff_broken = cs.compare_with_baseline(curr_broken, base, max_pass_drop=0)
+        self.assertFalse(diff_broken["passed"])
+        self.assertEqual(diff_broken["vanished_passing"], 2)
+        self.assertEqual(diff_broken["total_pass_delta"], -2)
+        self.assertTrue(
+            any("Parse error at line 1" in r["message"] for r in diff_broken["regressions"])
+        )
+
+        # Case 3: Deliberate --only / --solvers narrowing scopes baseline cleanly,
+        # but still fails if the narrowed program itself vanishes
+        diff_narrow_ok = cs.compare_with_baseline(
+            curr_vanished, base, max_pass_drop=0, only="diet", requested_solvers=["simplex"]
+        )
+        self.assertTrue(diff_narrow_ok["passed"])
+        self.assertEqual(diff_narrow_ok["compared_pairs"], 1)
+
+        diff_narrow_vanished = cs.compare_with_baseline(
+            curr_vanished, base, max_pass_drop=0, only="trnsport"
+        )
+        self.assertFalse(diff_narrow_vanished["passed"])
+        self.assertEqual(diff_narrow_vanished["vanished_passing"], 2)
+
+        # Case 4: Standard sweep vanished ok program fails baseline
+        sweep_base = [
+            {"repo": "r/a", "file": "r/a/m1.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+            {"repo": "r/a", "file": "r/a/m2.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+        ]
+        sweep_curr = [
+            {"repo": "r/a", "file": "r/a/m2.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+        ]
+        diff_sweep = cs.compare_with_baseline(sweep_curr, sweep_base, max_pass_drop=0)
+        self.assertFalse(diff_sweep["passed"])
+        self.assertEqual(diff_sweep["vanished_ok"], 1)
+        self.assertEqual(diff_sweep["pass_delta"], -1)
+        self.assertIn("missing_result", {r["kind"] for r in diff_sweep["regressions"]})
+
+    def test_empty_overlap_fails_compare_baseline_cli_and_unit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_path = Path(tmp) / "baseline.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_gen = cs.main([
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "trnsport",
+                    "--solvers",
+                    "simplex",
+                    "--json-out",
+                    str(baseline_path),
+                ])
+            self.assertEqual(rc_gen, 0)
+
+            # Empty overlap via --only zzz
+            out_zzz = Path(tmp) / "zzz.json"
+            err_zzz = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_zzz):
+                rc_zzz = cs.main([
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "zzz",
+                    "--compare-baseline",
+                    str(baseline_path),
+                    "--json-out",
+                    str(out_zzz),
+                ])
+            self.assertEqual(rc_zzz, 1)
+            self.assertIn("No overlapping benchmark entries compared against baseline", err_zzz.getvalue())
+            zzz_data = json.loads(out_zzz.read_text(encoding="utf-8"))
+            self.assertFalse(zzz_data["baseline_comparison"]["passed"])
+
+            # Empty overlap via unavailable/nonexistent --solvers
+            out_sol = Path(tmp) / "sol.json"
+            err_sol = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_sol):
+                rc_sol = cs.main([
+                    "--compare-solvers",
+                    "--builtin",
+                    "--solvers",
+                    "nonexistent_solver",
+                    "--compare-baseline",
+                    str(baseline_path),
+                    "--json-out",
+                    str(out_sol),
+                ])
+            self.assertEqual(rc_sol, 1)
+            self.assertIn("No overlapping benchmark entries compared against baseline", err_sol.getvalue())
+            sol_data = json.loads(out_sol.read_text(encoding="utf-8"))
+            self.assertFalse(sol_data["baseline_comparison"]["passed"])
+
+            # Valid narrowing to existing subset passes cleanly
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc_narrow = cs.main([
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "trnsport",
+                    "--solvers",
+                    "simplex",
+                    "--compare-baseline",
+                    str(baseline_path),
+                    "--max-slowdown-factor",
+                    "10.0",
+                ])
+            self.assertEqual(rc_narrow, 0)
+
+        # Standard sweep empty overlap also fails cleanly
+        sweep_base = [{"repo": "r/a", "file": "r/a/m1.gms", "stage": "ok", "errors": [], "seconds": 1.0}]
+        sweep_curr: list[dict] = []
+        diff_empty = cs.compare_with_baseline(sweep_curr, sweep_base, only="zzz")
+        self.assertFalse(diff_empty["passed"])
+        self.assertTrue(
+            any("No overlapping benchmark entries compared against baseline" in r["message"]
+                for r in diff_empty["regressions"])
+        )
+
+    def test_preexisting_baseline_mismatch_self_comparison_passes_while_new_mismatch_fails(self) -> None:
+        base_mismatch = self._sample_report()
+        base_mismatch["models"][0]["results"]["highs"]["objective"] = 160.0
+        base_mismatch["models"][0]["agreement"] = cs.compute_objective_agreement(
+            base_mismatch["models"][0]["results"]
+        )
+        self.assertEqual(base_mismatch["models"][0]["agreement"]["status"], "mismatch")
+
+        # Comparing a report containing a pre-existing mismatch against itself MUST pass
+        self_diff = cs.compare_with_baseline(copy.deepcopy(base_mismatch), base_mismatch, max_pass_drop=0)
+        self.assertTrue(self_diff["passed"], self_diff["regressions"])
+        self.assertEqual(self_diff["regressions"], [])
+
+        # A NEW mismatch (agreed in baseline, disagrees in current) MUST fail
+        base_clean = self._sample_report()
+        curr_new_mismatch = copy.deepcopy(base_clean)
+        curr_new_mismatch["models"][0]["results"]["highs"]["objective"] = 160.0
+        curr_new_mismatch["models"][0]["agreement"] = cs.compute_objective_agreement(
+            curr_new_mismatch["models"][0]["results"]
+        )
+        new_diff = cs.compare_with_baseline(curr_new_mismatch, base_clean, max_pass_drop=0)
+        self.assertFalse(new_diff["passed"])
+        self.assertIn("objective_mismatch", {r["kind"] for r in new_diff["regressions"]})
+
+    def test_standard_sweep_max_pass_drop_and_min_baseline_seconds(self) -> None:
+        base = [
+            {"repo": "r/a", "file": "r/a/m1.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+            {"repo": "r/a", "file": "r/a/m2.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+            {"repo": "r/a", "file": "r/a/m3.gms", "stage": "ok", "errors": [], "seconds": 1.0},
+        ]
+
+        # 1 drop: allowed when max_pass_drop=1, rejected when max_pass_drop=0
+        curr_one_drop = copy.deepcopy(base)
+        curr_one_drop[0]["stage"] = "run"
+        curr_one_drop[0]["errors"] = ["err"]
+
+        diff_drop0 = cs.compare_with_baseline(curr_one_drop, base, max_pass_drop=0)
+        self.assertFalse(diff_drop0["passed"])
+
+        diff_drop1_ok = cs.compare_with_baseline(curr_one_drop, base, max_pass_drop=1)
+        self.assertTrue(diff_drop1_ok["passed"], diff_drop1_ok["regressions"])
+        self.assertEqual(len(diff_drop1_ok["warnings"]), 1)
+
+        # 2 drops: rejected when max_pass_drop=1
+        curr_two_drops = copy.deepcopy(curr_one_drop)
+        curr_two_drops[1]["stage"] = "run"
+        curr_two_drops[1]["errors"] = ["err"]
+        diff_drop1_fail = cs.compare_with_baseline(curr_two_drops, base, max_pass_drop=1)
+        self.assertFalse(diff_drop1_fail["passed"])
+        kinds = {r["kind"] for r in diff_drop1_fail["regressions"]}
+        self.assertIn("pass_drop", kinds)
+        self.assertIn("stage_regression", kinds)
+
+        # Sub-threshold timing noise (0.1s -> 0.3s across multiple programs) must NOT fail
+        # when min_baseline_seconds=0.5 (even though sum of 0.1s * 6 = 0.6s >= 0.5s)
+        fast_base = [
+            {"repo": "r/a", "file": f"r/a/fast{i}.gms", "stage": "ok", "errors": [], "seconds": 0.1}
+            for i in range(6)
+        ]
+        fast_curr = [
+            {"repo": "r/a", "file": f"r/a/fast{i}.gms", "stage": "ok", "errors": [], "seconds": 0.3}
+            for i in range(6)
+        ]
+        diff_noise = cs.compare_with_baseline(
+            fast_curr, fast_base, max_pass_drop=0, max_slowdown_factor=2.0, min_baseline_seconds=0.5
+        )
+        self.assertTrue(diff_noise["passed"], diff_noise["regressions"])
+
+        # sweep() preserves unrounded timing precision (not coarsened to 0.1s)
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            gms = folder / "tiny.gms"
+            gms.write_text("Scalar x /1/;\n", encoding="utf-8")
+            with mock.patch.object(cs, "run_file", return_value={"stage": "ok", "errors": []}), \
+                 mock.patch.object(cs.time, "monotonic", side_effect=[100.0, 100.012345]):
+                res = cs.sweep("r/a", folder, [gms], limit=5.0)
+            self.assertAlmostEqual(res[0]["seconds"], 0.012345, places=6)
+
+
+class TestIsolationAndTimeoutEnforcement(unittest.TestCase):
+    """Regression tests for per-solver directory isolation, --builtin timeout, and process-group kill."""
+
+    def test_per_solver_working_directory_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            # Companion include file must be available in every isolated run
+            (folder / "base_cost.inc").write_text("Scalar base_cost /10/;\n", encoding="utf-8")
+            gms = folder / "polluter.gms"
+            gms.write_text(
+                "$include base_cost.inc\n"
+                "Scalar cost;\n"
+                "cost = base_cost;\n"
+                "$if exist polluted.inc cost = 999;\n"
+                "Variables z, x;\n"
+                "Positive Variable x;\n"
+                "Equations obj, c1;\n"
+                "obj.. z =e= cost * x;\n"
+                "c1.. x =g= 1;\n"
+                "Model m /all/;\n"
+                "Solve m using LP minimizing z;\n"
+                "File f /polluted.inc/;\n"
+                'put f "polluted" /;\n'
+                "putclose f;\n",
+                encoding="utf-8",
+            )
+
+            # Run twice (using two available LP solvers if installed, or simplex twice)
+            solvers_info, _ = cs.discover_solvers()
+            lp_solvers = [s["name"] for s in solvers_info if s["available"] and "LP" in s["supported_types"]]
+            self.assertTrue(lp_solvers)
+
+            r1 = cs._run_file_with_solver(gms, lp_solvers[0], limit=10.0, workspace_root=folder)
+            second_solver = lp_solvers[1] if len(lp_solvers) > 1 else lp_solvers[0]
+            r2 = cs._run_file_with_solver(gms, second_solver, limit=10.0, workspace_root=folder)
+
+            self.assertTrue(r1["passed"], r1)
+            self.assertTrue(r2["passed"], r2)
+            self.assertAlmostEqual(r1["objective"], 10.0, places=5)
+            self.assertAlmostEqual(r2["objective"], 10.0, places=5)
+            # Original folder must remain untouched by put output
+            self.assertFalse((folder / "polluted.inc").exists())
+
+    def test_builtin_enforces_timeout(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            json_path = Path(tmp) / "timeout.json"
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = cs.main([
+                    "--compare-solvers",
+                    "--builtin",
+                    "--only",
+                    "trnsport",
+                    "--solvers",
+                    "simplex",
+                    "--timeout",
+                    "0.000001",
+                    "--json-out",
+                    str(json_path),
+                ])
+            self.assertEqual(rc, 0)
+            data = json.loads(json_path.read_text(encoding="utf-8"))
+            res = data["models"][0]["results"]["simplex"]
+            self.assertFalse(res["passed"])
+            self.assertEqual(res["solve_status"], "RESOURCE_INTERRUPT")
+            self.assertEqual(res["error"], "time limit of the sweep")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX process group test")
+    def test_timeout_kills_child_process_group(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grandchild.pid"
+            # Worker spawns a grandchild sleep process in the same session/process group,
+            # writes grandchild PID to pid_file, and blocks waiting on it.
+            script = (
+                "import pathlib, subprocess, sys, time\n"
+                "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                f"pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding='utf-8')\n"
+                "time.sleep(30)\n"
+            )
+            timed_out, _rc, _out, _err = cs._run_worker_subprocess(
+                [sys.executable, "-c", script],
+                cwd=Path(tmp),
+                limit=0.5,
+            )
+            self.assertTrue(timed_out)
+            self.assertTrue(pid_file.is_file(), "Worker did not spawn grandchild before timeout")
+            grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+            # Give the OS a brief moment to reap the SIGKILLed grandchild
+            alive = True
+            for _ in range(20):
+                try:
+                    os.kill(grandchild_pid, 0)
+                except ProcessLookupError:
+                    alive = False
+                    break
+                except PermissionError:
+                    alive = True
+                time.sleep(0.05)
+            self.assertFalse(alive, f"Grandchild process {grandchild_pid} survived worker timeout!")
 
 
 class TestProbeAndResidualHelpers(unittest.TestCase):

@@ -31,6 +31,7 @@ jobs:
   solver-comparison:
     name: Solver Comparison (${{ github.event_name == 'schedule' && 'corpus' || inputs.scope || 'builtin' }})
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 45
     # Debian 13 (Trixie) packages IPOPT >= 3.14 required by cyipopt
     container: python:3.13-trixie
     env:
@@ -107,6 +108,7 @@ jobs:
   bonmin-check:
     name: Bonmin Availability & MINLP Smoke Check
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
+    timeout-minutes: 20
     container: python:3.13-trixie
     steps:
       - uses: actions/checkout@v4

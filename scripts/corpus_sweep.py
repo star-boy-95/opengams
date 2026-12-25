@@ -32,6 +32,9 @@ import math
 import os
 import platform
 import re
+import shutil
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -252,22 +255,119 @@ def check(path: str) -> dict[str, Any]:
     return {"stage": stage, "errors": errors}
 
 
-def run_file(path: Path, limit: float) -> dict[str, Any]:
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    if os.name == "posix":
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    with contextlib.suppress(OSError):
+        proc.kill()
+
+
+def _run_worker_subprocess(
+    cmd: list[str],
+    cwd: Path,
+    limit: float,
+) -> tuple[bool, int, str, str]:
+    """Run a worker subprocess in its own session and kill its entire process group on timeout."""
+    popen_kwargs: dict[str, Any] = {
+        "cwd": cwd,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+        "stdin": subprocess.DEVNULL,
+    }
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     try:
-        done = subprocess.run(
-            [sys.executable, "-I", __file__, "--check", str(path)],
-            cwd=path.parent,
-            timeout=limit,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired as late:
-        lines = (late.stdout or b"").decode().splitlines()
-        return json.loads(lines[-1]) if lines else {"stage": "run", "errors": ["time limit of the sweep"]}
-    lines = done.stdout.splitlines()
-    if done.returncode or not lines:
-        return {"stage": "run", "errors": [f"CRASH exit code {done.returncode}: {done.stderr[-300:]}"]}
+        stdout, stderr = proc.communicate(timeout=limit)
+        return False, proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired as exc:
+        _terminate_process_group(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            stdout, stderr = proc.communicate()
+        if not stdout and exc.stdout:
+            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout)
+        if not stderr and exc.stderr:
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr)
+        return True, proc.returncode if proc.returncode is not None else -9, stdout or "", stderr or ""
+
+
+def _copy_workspace_tree(src: Path, dst: Path, exclude_dir: Path) -> None:
+    exclude_real = os.path.realpath(os.fspath(exclude_dir))
+
+    def _ignore(dirpath: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            if name in (".git", "__pycache__") or name.endswith(".pyc"):
+                ignored.add(name)
+                continue
+            full = os.path.join(dirpath, name)
+            try:
+                if os.path.realpath(full) == exclude_real:
+                    ignored.add(name)
+                    continue
+                if os.path.islink(full) and not os.path.exists(full):
+                    ignored.add(name)
+                    continue
+                st = os.stat(full)
+                if not (stat.S_ISREG(st.st_mode) or stat.S_ISDIR(st.st_mode)):
+                    ignored.add(name)
+            except OSError:
+                ignored.add(name)
+        return ignored
+
+    shutil.copytree(src, dst, ignore=_ignore, symlinks=False)
+
+
+def _prepare_isolated_workspace(
+    path: Path,
+    tmp_dir: Path,
+    workspace_root: Optional[Path] = None,
+) -> Path:
+    """Copy a model and its companion files into a fresh isolated directory for a single solver run."""
+    work_dir = tmp_dir / "work"
+    resolved_path = path.resolve()
+    if workspace_root is not None:
+        resolved_root = workspace_root.resolve()
+        rel = resolved_path.relative_to(resolved_root)
+        _copy_workspace_tree(resolved_root, work_dir, exclude_dir=tmp_dir)
+        return work_dir / rel
+
+    parent = resolved_path.parent
+    if parent == Path(tempfile.gettempdir()).resolve():
+        work_dir.mkdir(parents=True, exist_ok=True)
+        dst = work_dir / resolved_path.name
+        shutil.copy2(resolved_path, dst)
+        return dst
+
+    _copy_workspace_tree(parent, work_dir, exclude_dir=tmp_dir)
+    return work_dir / resolved_path.name
+
+
+def run_file(path: Path, limit: float) -> dict[str, Any]:
+    timed_out, returncode, stdout, stderr = _run_worker_subprocess(
+        [sys.executable, "-I", __file__, "--check", str(path)],
+        cwd=path.parent,
+        limit=limit,
+    )
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if timed_out:
+        if lines:
+            with contextlib.suppress(json.JSONDecodeError):
+                return json.loads(lines[-1])
+        return {"stage": "run", "errors": ["time limit of the sweep"]}
+    if returncode or not lines:
+        return {"stage": "run", "errors": [f"CRASH exit code {returncode}: {stderr[-300:]}"]}
     return json.loads(lines[-1])
 
 
@@ -597,18 +697,21 @@ def benchmark_source(
     }
 
 
-def _run_file_with_solver(path: Path, solver_name: str, limit: float) -> dict[str, Any]:
+def _run_file_with_solver(
+    path: Path,
+    solver_name: str,
+    limit: float,
+    workspace_root: Optional[Path] = None,
+) -> dict[str, Any]:
     t0 = time.perf_counter()
-    try:
-        done = subprocess.run(
-            [sys.executable, "-I", __file__, "--check-solver", str(path), "--worker-solver", solver_name],
-            cwd=path.parent,
-            timeout=limit,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
+    with tempfile.TemporaryDirectory(prefix="opengams-solver-run-") as tmp_dir:
+        isolated_path = _prepare_isolated_workspace(path, Path(tmp_dir), workspace_root=workspace_root)
+        timed_out, returncode, stdout, stderr = _run_worker_subprocess(
+            [sys.executable, "-I", __file__, "--check-solver", str(isolated_path), "--worker-solver", solver_name],
+            cwd=isolated_path.parent,
+            limit=limit,
         )
-    except subprocess.TimeoutExpired:
+    if timed_out:
         return {
             "solver": solver_name,
             "passed": False,
@@ -626,8 +729,8 @@ def _run_file_with_solver(path: Path, solver_name: str, limit: float) -> dict[st
             "error": "time limit of the sweep",
             "solves": [],
         }
-    lines = done.stdout.splitlines()
-    if done.returncode or not lines:
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if returncode or not lines:
         return {
             "solver": solver_name,
             "passed": False,
@@ -642,27 +745,23 @@ def _run_file_with_solver(path: Path, solver_name: str, limit: float) -> dict[st
             "seconds": round(time.perf_counter() - t0, 6),
             "solve_time": 0.0,
             "iterations": 0,
-            "error": f"CRASH exit code {done.returncode}: {done.stderr[-300:]}",
+            "error": f"CRASH exit code {returncode}: {stderr[-300:]}",
             "solves": [],
         }
     return json.loads(lines[-1])
 
 
 def _probe_file_subprocess(path: Path, limit: float) -> dict[str, Any]:
-    try:
-        done = subprocess.run(
-            [sys.executable, "-I", __file__, "--probe-types", str(path)],
-            cwd=path.parent,
-            timeout=limit,
-            capture_output=True,
-            text=True,
-            stdin=subprocess.DEVNULL,
-        )
-    except subprocess.TimeoutExpired:
+    timed_out, returncode, stdout, stderr = _run_worker_subprocess(
+        [sys.executable, "-I", __file__, "--probe-types", str(path)],
+        cwd=path.parent,
+        limit=limit,
+    )
+    if timed_out:
         return {"stage": "parse", "problem_types": [], "error": "time limit of the sweep"}
-    lines = done.stdout.splitlines()
-    if done.returncode or not lines:
-        return {"stage": "parse", "problem_types": [], "error": f"CRASH exit code {done.returncode}: {done.stderr[-200:]}"}
+    lines = [line for line in stdout.splitlines() if line.strip()]
+    if returncode or not lines:
+        return {"stage": "parse", "problem_types": [], "error": f"CRASH exit code {returncode}: {stderr[-200:]}"}
     return json.loads(lines[-1])
 
 
@@ -780,7 +879,7 @@ def run_builtin_comparison(
     obj_tol: float = 1e-4,
 ) -> dict[str, Any]:
     """Compare all available compatible solvers across the built-in 7-model OpenGAMS library."""
-    from opengams.models import MODELS_DIR, get_library_model_source, list_library_models
+    from opengams.models import MODELS_DIR, list_library_models
 
     solvers_info, skipped_solvers = discover_solvers(requested_solvers)
     selected_solvers = [s for s in solvers_info if s.get("selected")]
@@ -800,16 +899,11 @@ def run_builtin_comparison(
     for meta in library_models:
         name = meta["name"]
         ptype = meta["type"].upper()
-        source = get_library_model_source(name)
+        model_path = MODELS_DIR / f"{name}.gms"
         compat = [s["name"] for s in selected_solvers if ptype in s["supported_types"]]
         results: dict[str, dict[str, Any]] = {}
         for sname in compat:
-            results[sname] = benchmark_source(
-                source,
-                solver_name=sname,
-                base_dir=str(MODELS_DIR),
-                filename=f"{name}.gms",
-            )
+            results[sname] = _run_file_with_solver(model_path, sname, limit)
         models_out.append({
             "id": name,
             "name": name,
@@ -851,7 +945,7 @@ def _compare_corpus_folder(
         ] if ptypes else []
         results: dict[str, dict[str, Any]] = {}
         for sname in compat:
-            results[sname] = _run_file_with_solver(path, sname, limit)
+            results[sname] = _run_file_with_solver(path, sname, limit, workspace_root=folder)
         entries.append({
             "id": rel_id,
             "name": rel_id,
@@ -880,7 +974,8 @@ def run_corpus_comparison(
     selected_solvers = [s for s in solvers_info if s.get("selected")]
 
     cache.mkdir(parents=True, exist_ok=True)
-    chosen = [entry for entry in CORPUS if only.lower() in entry[0].lower()]
+    needle = only.strip().lower()
+    chosen = [entry for entry in CORPUS if needle in entry[0].lower()]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         archives = dict(zip(chosen, pool.map(lambda e: fetch(cache, e[0], e[1]), chosen)))
     with tempfile.TemporaryDirectory() as temp, concurrent.futures.ThreadPoolExecutor(jobs) as pool:
@@ -925,6 +1020,24 @@ def _status_rank(entry: dict[str, Any]) -> int:
     return _STATUS_RANK.get(str(entry.get("model_status") or "").upper(), 1)
 
 
+def _model_matches_only(model: dict[str, Any], scope: str, needle: str) -> bool:
+    if not needle:
+        return True
+    if scope == "corpus":
+        repo = model.get("repo") or model.get("category")
+        if repo:
+            return needle in str(repo).lower()
+        return needle in str(model.get("id", "")).lower()
+    fields = [
+        str(model.get("id", "")).lower(),
+        str(model.get("name", "")).lower(),
+        str(model.get("title", "")).lower(),
+        str(model.get("category", "")).lower(),
+        *(str(pt).lower() for pt in model.get("problem_types", [])),
+    ]
+    return any(needle in f for f in fields)
+
+
 def compare_with_baseline(
     current: Any,
     baseline: Any,
@@ -934,6 +1047,8 @@ def compare_with_baseline(
     min_baseline_seconds: float = 0.05,
     obj_tol: float = 1e-4,
     baseline_label: str = "",
+    only: str = "",
+    requested_solvers: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Compare current benchmark JSON against a previous baseline JSON and enforce regression thresholds.
 
@@ -949,6 +1064,8 @@ def compare_with_baseline(
             min_baseline_seconds=min_baseline_seconds,
             obj_tol=obj_tol,
             baseline_label=baseline_label,
+            only=only,
+            requested_solvers=requested_solvers,
         )
     return _compare_sweep_reports(
         current,
@@ -957,6 +1074,7 @@ def compare_with_baseline(
         max_slowdown_factor=max_slowdown_factor,
         min_baseline_seconds=min_baseline_seconds,
         baseline_label=baseline_label,
+        only=only,
     )
 
 
@@ -969,6 +1087,8 @@ def _compare_solver_reports(
     min_baseline_seconds: float,
     obj_tol: float,
     baseline_label: str,
+    only: str = "",
+    requested_solvers: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     if not isinstance(baseline, dict) or baseline.get("mode") != "compare_solvers":
         return {
@@ -984,6 +1104,7 @@ def _compare_solver_reports(
             "regressions": [
                 {"kind": "schema_mismatch", "message": "Baseline JSON is not a compare_solvers report"}
             ],
+            "warnings": [],
             "improvements": [],
         }
 
@@ -992,49 +1113,136 @@ def _compare_solver_reports(
     improvements: list[dict[str, Any]] = []
     pass_to_fail_events: list[dict[str, Any]] = []
 
-    base_models = {m["id"]: m for m in baseline.get("models", [])}
+    scope = str(current.get("scope") or baseline.get("scope") or "")
+    needle = only.strip().lower()
+    raw_base_models = {m["id"]: m for m in baseline.get("models", [])}
+    if needle:
+        base_models = {
+            mid: m for mid, m in raw_base_models.items()
+            if _model_matches_only(m, scope=scope, needle=needle)
+        }
+    else:
+        base_models = raw_base_models
     curr_models = {m["id"]: m for m in current.get("models", [])}
+
+    solver_filter: Optional[set[str]] = None
+    if requested_solvers is not None:
+        solver_filter = {s.strip().lower() for s in requested_solvers if s.strip()}
+
     common_model_ids = sorted(set(base_models) & set(curr_models))
 
-    # Track per-solver common pass/time deltas
+    # Track per-solver common/vanished pass & timing deltas
     solver_common: dict[str, dict[str, Any]] = {}
     total_base_passed = 0
     total_curr_passed = 0
+    overlapping_pairs = 0
+    vanished_passing = 0
 
-    for mid in common_model_ids:
+    def _solver_bucket(sname: str) -> dict[str, Any]:
+        return solver_common.setdefault(
+            sname,
+            {
+                "common_models": 0,
+                "baseline_passed": 0,
+                "current_passed": 0,
+                "baseline_seconds": 0.0,
+                "current_seconds": 0.0,
+                "eligible_baseline_seconds": 0.0,
+                "eligible_current_seconds": 0.0,
+            },
+        )
+
+    for mid in sorted(base_models):
         bm = base_models[mid]
-        cm = curr_models[mid]
-        b_res = bm.get("results", {})
-        c_res = cm.get("results", {})
+        b_res_raw = bm.get("results", {})
+        b_res = {
+            s: r for s, r in b_res_raw.items()
+            if solver_filter is None or s.lower() in solver_filter
+        }
+        cm = curr_models.get(mid)
 
-        # Cross-solver disagreement in current run
-        c_agree = cm.get("agreement", {})
-        if c_agree.get("status") == "mismatch":
+        if cm is None:
+            for sname in sorted(b_res):
+                br = b_res[sname]
+                if bool(br.get("passed")):
+                    sc = _solver_bucket(sname)
+                    sc["common_models"] += 1
+                    sc["baseline_passed"] += 1
+                    total_base_passed += 1
+                    vanished_passing += 1
+                    pass_to_fail_events.append({
+                        "kind": "missing_result",
+                        "model": mid,
+                        "solver": sname,
+                        "baseline_status": br.get("model_status"),
+                        "current_status": None,
+                        "message": (
+                            f"{mid} [{sname}]: vanished from current run "
+                            f"(was PASS ({br.get('model_status')}) in baseline)"
+                        ),
+                    })
+            continue
+
+        c_res_raw = cm.get("results", {})
+        c_res = {
+            s: r for s, r in c_res_raw.items()
+            if solver_filter is None or s.lower() in solver_filter
+        }
+
+        # Flag only NEW cross-solver objective mismatches (pre-existing baseline mismatches do not self-fail)
+        if solver_filter is None:
+            b_agree = bm.get("agreement") or compute_objective_agreement(b_res, obj_tol=obj_tol)
+            c_agree = cm.get("agreement") or compute_objective_agreement(c_res, obj_tol=obj_tol)
+        else:
+            b_agree = compute_objective_agreement(b_res, obj_tol=obj_tol)
+            c_agree = compute_objective_agreement(c_res, obj_tol=obj_tol)
+
+        if c_agree.get("status") == "mismatch" and b_agree.get("status") != "mismatch":
             regressions.append({
                 "kind": "objective_mismatch",
                 "model": mid,
                 "message": (
                     f"{mid}: cross-solver objective mismatch across {c_agree.get('solvers_compared')} "
-                    f"(max_diff={c_agree.get('max_diff'):.3e}, rel_diff={c_agree.get('rel_diff'):.3e})"
+                    f"(max_diff={_fmt_viol(c_agree.get('max_diff'))}, rel_diff={_fmt_viol(c_agree.get('rel_diff'))})"
                 ),
             })
+        elif b_agree.get("status") == "mismatch" and c_agree.get("status") == "agree":
+            improvements.append({
+                "kind": "objective_agreement_improved",
+                "model": mid,
+                "message": f"{mid}: cross-solver objective mismatch resolved across {c_agree.get('solvers_compared')}",
+            })
 
-        for sname in sorted(set(b_res) & set(c_res)):
+        for sname in sorted(b_res):
             br = b_res[sname]
-            cr = c_res[sname]
             b_pass = bool(br.get("passed"))
-            c_pass = bool(cr.get("passed"))
 
-            sc = solver_common.setdefault(
-                sname,
-                {
-                    "common_models": 0,
-                    "baseline_passed": 0,
-                    "current_passed": 0,
-                    "baseline_seconds": 0.0,
-                    "current_seconds": 0.0,
-                },
-            )
+            if sname not in c_res:
+                if b_pass:
+                    sc = _solver_bucket(sname)
+                    sc["common_models"] += 1
+                    sc["baseline_passed"] += 1
+                    total_base_passed += 1
+                    vanished_passing += 1
+                    reason = cm.get("probe_error") or "missing from current results"
+                    pass_to_fail_events.append({
+                        "kind": "missing_result",
+                        "model": mid,
+                        "solver": sname,
+                        "baseline_status": br.get("model_status"),
+                        "current_status": None,
+                        "message": (
+                            f"{mid} [{sname}]: vanished from current run ({reason}; "
+                            f"was PASS ({br.get('model_status')}) in baseline)"
+                        ),
+                    })
+                continue
+
+            cr = c_res[sname]
+            c_pass = bool(cr.get("passed"))
+            overlapping_pairs += 1
+
+            sc = _solver_bucket(sname)
             sc["common_models"] += 1
             if b_pass:
                 sc["baseline_passed"] += 1
@@ -1107,20 +1315,23 @@ def _compare_solver_reports(
                 c_sec = float(cr.get("seconds", 0.0))
                 sc["baseline_seconds"] += b_sec
                 sc["current_seconds"] += c_sec
-                if b_sec >= min_baseline_seconds and c_sec > b_sec * max_slowdown_factor:
-                    ratio = c_sec / b_sec
-                    regressions.append({
-                        "kind": "slowdown",
-                        "model": mid,
-                        "solver": sname,
-                        "baseline_seconds": round(b_sec, 6),
-                        "current_seconds": round(c_sec, 6),
-                        "slowdown_factor": round(ratio, 3),
-                        "message": (
-                            f"{mid} [{sname}]: slowed down {ratio:.2f}x "
-                            f"({b_sec:.4f}s -> {c_sec:.4f}s, limit {max_slowdown_factor:.2f}x)"
-                        ),
-                    })
+                if b_sec >= min_baseline_seconds:
+                    sc["eligible_baseline_seconds"] += b_sec
+                    sc["eligible_current_seconds"] += c_sec
+                    if c_sec > b_sec * max_slowdown_factor:
+                        ratio = c_sec / b_sec
+                        regressions.append({
+                            "kind": "slowdown",
+                            "model": mid,
+                            "solver": sname,
+                            "baseline_seconds": round(b_sec, 6),
+                            "current_seconds": round(c_sec, 6),
+                            "slowdown_factor": round(ratio, 3),
+                            "message": (
+                                f"{mid} [{sname}]: slowed down {ratio:.2f}x "
+                                f"({b_sec:.4f}s -> {c_sec:.4f}s, limit {max_slowdown_factor:.2f}x)"
+                            ),
+                        })
 
     if len(pass_to_fail_events) > max_pass_drop:
         regressions.extend(pass_to_fail_events)
@@ -1154,17 +1365,19 @@ def _compare_solver_reports(
                     f"({sc['baseline_passed']} -> {sc['current_passed']}, max drop {max_pass_drop})"
                 ),
             })
-        if b_tot >= min_baseline_seconds and c_tot > b_tot * max_slowdown_factor:
-            ratio = c_tot / b_tot
+        elig_b = sc["eligible_baseline_seconds"]
+        elig_c = sc["eligible_current_seconds"]
+        if elig_b >= min_baseline_seconds and elig_c > elig_b * max_slowdown_factor:
+            ratio = elig_c / elig_b
             regressions.append({
                 "kind": "solver_slowdown",
                 "solver": sname,
-                "baseline_seconds": b_tot,
-                "current_seconds": c_tot,
+                "baseline_seconds": round(elig_b, 6),
+                "current_seconds": round(elig_c, 6),
                 "slowdown_factor": round(ratio, 3),
                 "message": (
                     f"solver {sname}: total time slowed down {ratio:.2f}x "
-                    f"({b_tot:.4f}s -> {c_tot:.4f}s, limit {max_slowdown_factor:.2f}x)"
+                    f"({elig_b:.4f}s -> {elig_c:.4f}s, limit {max_slowdown_factor:.2f}x)"
                 ),
             })
 
@@ -1179,6 +1392,12 @@ def _compare_solver_reports(
             ),
         })
 
+    if overlapping_pairs == 0 and (vanished_passing == 0 or not regressions):
+        regressions.append({
+            "kind": "no_overlap",
+            "message": "No overlapping benchmark entries compared against baseline",
+        })
+
     return {
         "baseline": baseline_label,
         "passed": len(regressions) == 0,
@@ -1189,6 +1408,8 @@ def _compare_solver_reports(
             "obj_tol": obj_tol,
         },
         "common_models": len(common_model_ids),
+        "compared_pairs": overlapping_pairs,
+        "vanished_passing": vanished_passing,
         "baseline_total_passed": total_base_passed,
         "current_total_passed": total_curr_passed,
         "total_pass_delta": total_pass_delta,
@@ -1215,6 +1436,7 @@ def _compare_sweep_reports(
     max_slowdown_factor: float,
     min_baseline_seconds: float,
     baseline_label: str,
+    only: str = "",
 ) -> dict[str, Any]:
     curr_list = _extract_sweep_list(current)
     base_list = _extract_sweep_list(baseline)
@@ -1228,21 +1450,48 @@ def _compare_sweep_reports(
                 "min_baseline_seconds": min_baseline_seconds,
             },
             "regressions": [{"kind": "schema_mismatch", "message": "Incompatible sweep JSON format"}],
+            "warnings": [],
             "improvements": [],
         }
 
-    base_by_file = {r["file"]: r for r in base_list if "file" in r}
+    needle = only.strip().lower()
+    raw_base_by_file = {r["file"]: r for r in base_list if "file" in r}
+    if needle:
+        base_by_file = {
+            fname: r for fname, r in raw_base_by_file.items()
+            if needle in str(r.get("repo") or fname).lower()
+        }
+    else:
+        base_by_file = raw_base_by_file
     curr_by_file = {r["file"]: r for r in curr_list if "file" in r}
     common_files = sorted(set(base_by_file) & set(curr_by_file))
+    missing_files = sorted(set(base_by_file) - set(curr_by_file))
 
     stage_order = {s: idx for idx, s in enumerate(STAGES)}
     regressions: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
     improvements: list[dict[str, Any]] = []
+    pass_to_fail_events: list[dict[str, Any]] = []
 
     base_ok = 0
     curr_ok = 0
-    base_sec_total = 0.0
-    curr_sec_total = 0.0
+    vanished_ok = 0
+    eligible_base_sec = 0.0
+    eligible_curr_sec = 0.0
+
+    for fname in missing_files:
+        br = base_by_file[fname]
+        b_stage = str(br.get("stage", "preprocess"))
+        if b_stage == "ok":
+            base_ok += 1
+            vanished_ok += 1
+            pass_to_fail_events.append({
+                "kind": "missing_result",
+                "file": fname,
+                "baseline_stage": b_stage,
+                "current_stage": None,
+                "message": f"{fname}: vanished from current run (was ok in baseline)",
+            })
 
     for fname in common_files:
         br = base_by_file[fname]
@@ -1253,7 +1502,15 @@ def _compare_sweep_reports(
             base_ok += 1
         if c_stage == "ok":
             curr_ok += 1
-        if stage_order.get(c_stage, -1) < stage_order.get(b_stage, -1):
+        if b_stage == "ok" and c_stage != "ok":
+            pass_to_fail_events.append({
+                "kind": "stage_regression",
+                "file": fname,
+                "baseline_stage": b_stage,
+                "current_stage": c_stage,
+                "message": f"{fname}: stage regressed from {b_stage} to {c_stage}",
+            })
+        elif stage_order.get(c_stage, -1) < stage_order.get(b_stage, -1):
             regressions.append({
                 "kind": "stage_regression",
                 "file": fname,
@@ -1270,18 +1527,24 @@ def _compare_sweep_reports(
         if b_stage == "ok" and c_stage == "ok":
             b_sec = float(br.get("seconds", 0.0))
             c_sec = float(cr.get("seconds", 0.0))
-            base_sec_total += b_sec
-            curr_sec_total += c_sec
-            if b_sec >= min_baseline_seconds and c_sec > b_sec * max_slowdown_factor:
-                ratio = c_sec / b_sec
-                regressions.append({
-                    "kind": "slowdown",
-                    "file": fname,
-                    "baseline_seconds": b_sec,
-                    "current_seconds": c_sec,
-                    "slowdown_factor": round(ratio, 3),
-                    "message": f"{fname}: slowed down {ratio:.2f}x ({b_sec:.2f}s -> {c_sec:.2f}s)",
-                })
+            if b_sec >= min_baseline_seconds:
+                eligible_base_sec += b_sec
+                eligible_curr_sec += c_sec
+                if c_sec > b_sec * max_slowdown_factor:
+                    ratio = c_sec / b_sec
+                    regressions.append({
+                        "kind": "slowdown",
+                        "file": fname,
+                        "baseline_seconds": b_sec,
+                        "current_seconds": c_sec,
+                        "slowdown_factor": round(ratio, 3),
+                        "message": f"{fname}: slowed down {ratio:.2f}x ({b_sec:.4f}s -> {c_sec:.4f}s)",
+                    })
+
+    if len(pass_to_fail_events) > max_pass_drop:
+        regressions.extend(pass_to_fail_events)
+    elif pass_to_fail_events:
+        warnings.extend(pass_to_fail_events)
 
     pass_delta = curr_ok - base_ok
     if pass_delta < -max_pass_drop:
@@ -1290,14 +1553,23 @@ def _compare_sweep_reports(
             "pass_delta": pass_delta,
             "message": f"ok programs dropped by {-pass_delta} ({base_ok} -> {curr_ok}, max drop {max_pass_drop})",
         })
-    if base_sec_total >= min_baseline_seconds and curr_sec_total > base_sec_total * max_slowdown_factor:
-        ratio = curr_sec_total / base_sec_total
+    if eligible_base_sec >= min_baseline_seconds and eligible_curr_sec > eligible_base_sec * max_slowdown_factor:
+        ratio = eligible_curr_sec / eligible_base_sec
         regressions.append({
             "kind": "total_slowdown",
-            "baseline_seconds": round(base_sec_total, 4),
-            "current_seconds": round(curr_sec_total, 4),
+            "baseline_seconds": round(eligible_base_sec, 6),
+            "current_seconds": round(eligible_curr_sec, 6),
             "slowdown_factor": round(ratio, 3),
-            "message": f"total ok runtime slowed down {ratio:.2f}x ({base_sec_total:.2f}s -> {curr_sec_total:.2f}s)",
+            "message": (
+                f"total ok runtime slowed down {ratio:.2f}x "
+                f"({eligible_base_sec:.4f}s -> {eligible_curr_sec:.4f}s)"
+            ),
+        })
+
+    if len(common_files) == 0 and (vanished_ok == 0 or not regressions):
+        regressions.append({
+            "kind": "no_overlap",
+            "message": "No overlapping benchmark entries compared against baseline",
         })
 
     return {
@@ -1309,10 +1581,12 @@ def _compare_sweep_reports(
             "min_baseline_seconds": min_baseline_seconds,
         },
         "common_files": len(common_files),
+        "vanished_ok": vanished_ok,
         "baseline_ok": base_ok,
         "current_ok": curr_ok,
         "pass_delta": pass_delta,
         "regressions": regressions,
+        "warnings": warnings,
         "improvements": improvements,
     }
 
@@ -1525,8 +1799,34 @@ def sweep(repo: str, folder: Path, programs: list[Path], limit: float) -> list[d
     for path in programs:
         start = time.monotonic()
         result = {"repo": repo, "file": f"{repo}/{path.relative_to(folder)}", **run_file(path, limit)}
-        results.append(result | {"seconds": round(time.monotonic() - start, 1)})
+        results.append(result | {"seconds": time.monotonic() - start})
     return results
+
+
+def _is_path_inside_repo(cache_path: Path, repo_root: Path = ROOT) -> bool:
+    """Return True if ``cache_path`` is inside ``repo_root`` (including case-variant paths)."""
+    norm_cache = os.path.normcase(os.path.realpath(os.fspath(cache_path)))
+    norm_root = os.path.normcase(os.path.realpath(os.fspath(repo_root)))
+    try:
+        if os.path.commonpath([norm_root, norm_cache]) == norm_root:
+            return True
+    except ValueError:
+        pass
+    try:
+        if os.path.commonpath([norm_root.casefold(), norm_cache.casefold()]) == norm_root.casefold():
+            return True
+    except ValueError:
+        pass
+    cur = Path(os.path.abspath(os.fspath(cache_path)))
+    root_real = Path(os.path.realpath(os.fspath(repo_root)))
+    for candidate in (cur, *cur.parents):
+        if candidate.exists():
+            try:
+                if os.path.samefile(candidate, root_real):
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 def _write_text_file(path: Path, content: str) -> None:
@@ -1599,7 +1899,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if not args.builtin:
-        if args.cache is None or args.cache.resolve().is_relative_to(ROOT):
+        if args.cache is None or _is_path_inside_repo(args.cache, ROOT):
             cli.error("--cache / --cache-dir must name a folder outside this repository: the models are not ours to commit")
 
     baseline_data: Any = None
@@ -1638,6 +1938,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 min_baseline_seconds=args.min_baseline_seconds,
                 obj_tol=args.obj_tol,
                 baseline_label=str(args.compare_baseline),
+                only=args.only,
+                requested_solvers=requested_solvers,
             )
             data["baseline_comparison"] = diff
             if not diff["passed"]:
@@ -1656,7 +1958,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     # Standard 47-repo public corpus failure-ranking sweep
     args.cache.mkdir(parents=True, exist_ok=True)
-    chosen = [entry for entry in CORPUS if args.only.lower() in entry[0].lower()]
+    needle = args.only.strip().lower()
+    chosen = [entry for entry in CORPUS if needle in entry[0].lower()]
     with concurrent.futures.ThreadPoolExecutor(8) as pool:
         archives = dict(zip(chosen, pool.map(lambda e: fetch(args.cache, e[0], e[1]), chosen)))
     with tempfile.TemporaryDirectory() as temp, concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:
@@ -1683,6 +1986,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             max_slowdown_factor=args.max_slowdown_factor,
             min_baseline_seconds=args.min_baseline_seconds,
             baseline_label=str(args.compare_baseline),
+            only=args.only,
         )
         if not baseline_diff["passed"]:
             exit_code = 1
