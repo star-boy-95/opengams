@@ -46,6 +46,7 @@ from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
 # Ipopt ApplicationReturnStatus values
+_MAX_ITERATIONS = -1
 _SOLVED = 0
 _ACCEPTABLE = 1
 _DIVERGING = 4
@@ -57,7 +58,7 @@ _FAILURES = {
     2: (SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_INFEASIBLE),
     _DIVERGING: (SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.ERROR_UNKNOWN),  # proves nothing by itself
     5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # stopped by our reslim check
-    -1: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
+    _MAX_ITERATIONS: (SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN),
     -4: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max CPU time exceeded
     -5: (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.ERROR_UNKNOWN),  # max wallclock time exceeded
     -10: (SolveStatus.CAPABILITY_PROBLEM, ModelStatus.NO_SOLUTION),  # more equality rows than free variables
@@ -67,7 +68,10 @@ _FAILURES = {
 # Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
 _SMALL = 500
 
-# How close (relative to the point) a restart may be retried after one that did not converge
+# Iteration cap of a local solve
+_LOCAL_ITERS = 200
+
+# How close (relative to the point) a restart may be retried after one that used up that cap
 _RETRY_SCALE = 1e-4
 
 
@@ -286,7 +290,7 @@ class _Session:
         if local:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
-            options["max_iter"] = min(options["max_iter"], 200)
+            options["max_iter"] = min(options["max_iter"], _LOCAL_ITERS)
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
@@ -390,9 +394,11 @@ class _Session:
                         unresolved = True  # rounding of a large objective may hide an improvement
                     elif trial.status == _SOLVED:
                         returned += 1
-                    # A restart that neither converged nor got lower says nothing: retry it from closer. One that got
-                    # lower, even to an infeasible point, hints at a descent which a closer start could miss.
-                    if trial.status == _SOLVED or not drop <= _OBJ_TOL:
+                    # A restart that used its full budget without converging or getting lower says nothing: retry it from
+                    # closer. One that got lower, even to an infeasible point, hints at a descent a closer start could miss;
+                    # one that stopped early for any other reason never had a fair try.
+                    capped = trial.status == _MAX_ITERATIONS and trial.iterations >= _LOCAL_ITERS
+                    if not capped or not drop <= _OBJ_TOL:
                         break
                 if better is not None:
                     break
