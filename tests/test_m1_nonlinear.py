@@ -511,28 +511,35 @@ class TestIPOPTCertification(unittest.TestCase):
         from opengams.solvers.ipopt import _Run
 
         source = "Variables z, x; Equation e; e.. z =e= sqr(sqr(x) - 1); Model m /all/; Solve m using NLP min z;"
-        # objective of the first restart (the point has 1e-3), status of its rerun, certified
-        for capped, rerun, certified in ((2e-3, 0, True), (2e-3, -1, False), (-1.0, 0, False)):
-            with self.subTest(capped=capped, rerun=rerun):
+        # objective of the point, of the first restart and its iterations, status and objective of the rerun
+        for point, first, used, rerun, end, certified, caps in (
+            (1e-3, 2e-3, 200, 0, 1e-3, True, [200, 1000, 200]),  # comes back
+            (1e-3, 2e-3, 200, -1, 1e-3, False, [200, 1000, 200]),  # capped again
+            (1e-3, 2e-3, 200, 0, 0.0, True, [200, 1000, 200, 200]),  # finds a better point, which is then checked
+            (1e-3, 2e-3, 30, 0, 1e-3, False, [200, 200]),  # stopped short of the cap
+            (1e-3, -1.0, 200, 0, 1e-3, False, [200, 200]),  # got lower, although infeasible
+            (1e15, 1e15, 200, 0, 1e15, False, [200, 200]),  # may have got lower within rounding
+        ):
+            with self.subTest(point=point, first=first, used=used, rerun=rerun, end=end):
                 session, zeros = self.session(source, None)
                 restarts = []
 
                 def fake_run(x0, bound_relax, local):
-                    status, z, used = 0, 1e-3, 5
+                    status, z, x, iterations = 0, point, 1.0, 5
                     if local:
                         restarts.append((float(x0[1]), local))
                         if len(restarts) == 1:
-                            status, z, used = -1, capped, 200
-                        elif len(restarts) == 2 and capped > 0.0:
-                            status = rerun
+                            status, z, x, iterations = -1, first, 1.1, used
+                        elif local == 1000:
+                            status, z = rerun, end
                     info = {"status": status, "mult_g": np.array([-1.0]), "mult_x_L": zeros, "mult_x_U": zeros}
-                    return _Run(np.array([z, 1.0]), info, used, 1.0)  # no curvature evidence
+                    return _Run(np.array([z, x]), info, iterations, 1.0)  # no curvature evidence
 
                 session._run = fake_run
-                _, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, 0))
-                self.assertEqual(ok, certified, why)
-                self.assertEqual([cap for _, cap in restarts], [200, 1000, 200] if capped > 0.0 else [200, 200])
-                if capped > 0.0:
+                found, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, 0))
+                self.assertEqual((ok, found.x[0]), (certified, min(point, end)), why)
+                self.assertEqual([cap for _, cap in restarts], caps)
+                if 1000 in caps:
                     self.assertEqual(restarts[0][0], restarts[1][0])
 
     def test_large_offset_does_not_hide_relaxation(self):

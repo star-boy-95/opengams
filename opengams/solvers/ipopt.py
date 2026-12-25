@@ -380,10 +380,10 @@ class _Session:
             unresolved = False
             for start in self._perturbed_starts(run.x):
                 trial = self.solve(start, local=_LOCAL_ITERS)
-                # Stopping at the cap without getting lower says nothing: give the same start more room. One that got
-                # lower, even to an infeasible point, stays evidence against the point, although it might drift back.
+                # Stopping at the cap clearly no lower says nothing: give the same start more room. One that got lower,
+                # even to an infeasible point or only within rounding, stays evidence, although it might drift back.
                 if (trial.status == _MAX_ITERATIONS and trial.iterations == _LOCAL_ITERS
-                        and objective - (system.objective(trial.x) + trial.leak) <= _OBJ_TOL):
+                        and objective - (system.objective(trial.x) + trial.leak) + rounding <= _OBJ_TOL):
                     trial = self.solve(start, local=_LONG_ITERS)
                 moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
                 drop = objective - (system.objective(trial.x) + trial.leak)
