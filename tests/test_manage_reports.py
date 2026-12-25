@@ -20,6 +20,7 @@ from opengams.ir import ModelStatus, SolveStatus
 from opengams.manage.checks import check_run_results
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
 from opengams.manage.reports import generate_reports
+from opengams.manage.runner import _step_has_failure
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -296,6 +297,65 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(codes["sam_high_sensitivity"].severity, "warn")
         self.assertIn("agr", codes["sam_high_sensitivity"].message)
         self.assertIn("8.2%", codes["sam_high_sensitivity"].message)
+
+    def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
+        def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
+            status = ModelStatus.LOCALLY_OPTIMAL if ok else ModelStatus.INTERMEDIATE_NONOPTIMAL
+            return {
+                "step": "baseline", "model_name": model, "year": year, "num_eqs": 101, "num_vars": 111,
+                "model_status": status.name, "solve_status": "NORMAL_COMPLETION", "has_feasible_solution": ok,
+                "auxiliary": False, **extra,
+            }
+
+        unsized = {"num_eqs": None, "num_vars": None}
+        # name, solves of one primary model, whether every failure among them is superseded
+        cases = (
+            ("retry solves", [solve(), solve(True)], True),
+            ("chain solves", [solve(), solve(), solve(True)], True),
+            ("no retry", [solve()], False),
+            ("retry fails", [solve(), solve()], False),
+            ("retry only feasible", [solve(), solve(has_feasible_solution=True)], False),
+            ("other model between", [solve(), solve(True, "cge_"), solve(True)], False),
+            ("other year between", [solve(), solve(True, year="2021"), solve(True)], False),
+            ("other size", [solve(), solve(True, num_vars=112)], False),
+            ("other year solves", [solve(), solve(True, year="2021")], False),
+            ("other step", [solve(), solve(True, step="scenario:none")], False),
+            ("no sizes", [solve(**unsized), solve(True, **unsized)], False),
+            ("no step", [solve(step=None), solve(True, step=None)], False),
+        )
+        for name, solves, superseded in cases:
+            with self.subTest(name):
+                self.assertEqual(_step_has_failure("baseline", solves) is None, superseded)
+                for model in ("cge_", "ehcal", "hpd"):  # core, auxiliary and data paths of the checks
+                    records = [{**r, "model_name": model if r["model_name"] == "ehcal" else "cge_x"} for r in solves]
+                    records.append(solve(True, "cge_", "2021"))
+                    kept = [dict(r) for r in records]
+                    report = check_run_results(self.run_dir, solve_records=records, write_json=False)
+                    self.assertEqual(records, kept)
+                    codes = {c.code for c in report.caveats}
+                    year_solves = self._by_name(report)["year_solves"]
+                    if superseded:
+                        self.assertEqual((report.overall_status, year_solves.status), ("PASS", "pass"))
+                        self.assertEqual(codes, {"superseded_solve_attempt"})
+                        note = report.caveats[0]
+                        self.assertEqual(note.severity, "info")
+                        for part in (model, "2020", "INTERMEDIATE_NONOPTIMAL"):
+                            self.assertIn(part, note.title)
+                    elif model == "ehcal":
+                        self.assertIn("auxiliary_submodel_infeasible", codes)
+                    else:
+                        self.assertEqual(year_solves.status, "fail")
+
+        # A target year counts as solved only through the retry, and an unretried auxiliary stays Do Not Use
+        records = [
+            solve(model="m_ghginv", year=None, auxiliary=True),
+            solve(model="cge_"),
+            solve(True, "cge_"),
+        ]
+        report = check_run_results(self.run_dir, solve_records=records, target_years=["2020", "2021"], write_json=False)
+        self.assertEqual(self._by_name(report)["year_solves"].details["missing_target_years"], ["2021"])
+        self.assertEqual(report.metrics["core_solves"], 1)
+        self.assertIn("do_not_use", {c.severity for c in report.caveats if "m_ghginv" in c.scope})
 
     def test_reads_solve_records_from_provenance_json_and_supports_ogdx(self) -> None:
         ogdx_path = self.run_dir / "SYN_BaU.ogdx"

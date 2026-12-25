@@ -254,6 +254,56 @@ def _extract_num_infes(rec: Mapping[str, Any]) -> int:
     return 0
 
 
+def _evaluate_record(rec: Mapping[str, Any]) -> tuple[bool, str, int, int, Optional[int]]:
+    m_raw = rec.get("model_status", rec.get("modelstat"))
+    s_raw = rec.get("solve_status", rec.get("solvestat"))
+    m_code = _parse_model_status(m_raw)
+    s_code = _parse_solve_status(s_raw)
+    viols = _extract_violations_count(rec)
+    infes = _extract_num_infes(rec)
+    feasible = rec.get("has_feasible_solution")
+
+    reasons: list[str] = []
+    if m_code is None or m_code not in _CLEAN_MODEL_STATUSES:
+        reasons.append(f"model status {_format_status_label(m_code, m_raw)}")
+    if s_code is not None and s_code != SolveStatus.NORMAL_COMPLETION.value:
+        reasons.append(f"solve status {s_code}")
+    if feasible is False:
+        reasons.append("no feasible solution")
+    if viols > 0:
+        reasons.append(f"{viols} primal violation(s)")
+    if infes > 0:
+        reasons.append(f"{infes} infeasibility(ies)")
+    return (not reasons), "; ".join(reasons), viols, infes, m_code
+
+
+def superseded_solves(records: Sequence[Mapping[str, Any]]) -> set[int]:
+    """Indices of failed solves that the model retried successfully, as MANAGE-WB's calCDE.inc does for ``ehcal``.
+
+    Only an unbroken chain of immediately following solves with the same step, model, year and size counts, and it
+    must end in a clean solve. A record that lacks any of these never matches.
+    """
+
+    def key(rec: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
+        parts = (
+            rec.get("step"),
+            str(rec.get("model_name") or rec.get("model") or "").lower() or None,
+            _infer_year_from_record(rec),
+            rec.get("num_eqs"),
+            rec.get("num_vars"),
+        )
+        return None if None in parts else parts
+
+    superseded: set[int] = set()
+    next_solved = False  # the following record succeeded, by itself or through its own retry
+    for i in range(len(records) - 1, -1, -1):
+        ok = _evaluate_record(records[i])[0]
+        if not ok and next_solved and key(records[i]) is not None and key(records[i]) == key(records[i + 1]):
+            superseded.add(i)
+        next_solved = ok or i in superseded
+    return superseded
+
+
 def _normalize_solve_records(
     solve_records: Sequence[Mapping[str, Any]] | Mapping[str, Sequence[Mapping[str, Any]]] | None,
     run_path: Path,
@@ -881,9 +931,30 @@ def check_run_results(
         aux_records: list[dict[str, Any]] = []
         preproc_records: list[dict[str, Any]] = []
 
-        for rec in records:
+        superseded = superseded_solves(records)
+        for index, rec in enumerate(records):
             mname = str(rec.get("model_name") or rec.get("model") or "model")
-            if _is_auxiliary_model(mname, rec.get("auxiliary")):
+            if index in superseded:
+                status = _format_status_label(
+                    _parse_model_status(rec.get("model_status", rec.get("modelstat"))),
+                    rec.get("model_status", rec.get("modelstat")),
+                )
+                year = _infer_year_from_record(rec)
+                caveats.append(
+                    CaveatItem(
+                        code="superseded_solve_attempt",
+                        severity="info",
+                        scope=f"{mname} ({year}), step {rec.get('step')}",
+                        title=f"Retried solve: {mname} ({year}) first ended {status}",
+                        message=(
+                            f"An attempt to solve '{mname}' for {year} did not end cleanly "
+                            f"({_evaluate_record(rec)[1]}). The model solved it again and that retry succeeded, "
+                            f"so the failed attempt does not count against this run."
+                        ),
+                        details={"model_name": mname, "year": year, "step": rec.get("step"), "model_status": status},
+                    )
+                )
+            elif _is_auxiliary_model(mname, rec.get("auxiliary")):
                 aux_records.append(rec)
             elif has_cge and _is_preproc_model(mname):
                 preproc_records.append(rec)
@@ -892,28 +963,6 @@ def check_run_results(
                 aux_records.append(rec)
             else:
                 core_records.append(rec)
-
-        def _evaluate_record(rec: Mapping[str, Any]) -> tuple[bool, str, int, int, Optional[int]]:
-            m_raw = rec.get("model_status", rec.get("modelstat"))
-            s_raw = rec.get("solve_status", rec.get("solvestat"))
-            m_code = _parse_model_status(m_raw)
-            s_code = _parse_solve_status(s_raw)
-            viols = _extract_violations_count(rec)
-            infes = _extract_num_infes(rec)
-            feasible = rec.get("has_feasible_solution")
-
-            reasons: list[str] = []
-            if m_code is None or m_code not in _CLEAN_MODEL_STATUSES:
-                reasons.append(f"model status {_format_status_label(m_code, m_raw)}")
-            if s_code is not None and s_code != SolveStatus.NORMAL_COMPLETION.value:
-                reasons.append(f"solve status {s_code}")
-            if feasible is False:
-                reasons.append("no feasible solution")
-            if viols > 0:
-                reasons.append(f"{viols} primal violation(s)")
-            if infes > 0:
-                reasons.append(f"{infes} infeasibility(ies)")
-            return (not reasons), "; ".join(reasons), viols, infes, m_code
 
         failed_core: list[dict[str, Any]] = []
         solved_years: set[str] = set()
@@ -1479,7 +1528,7 @@ def check_run_results(
 
     do_not_use_count = sum(1 for c in caveats if c.severity == "do_not_use")
     warn_caveat_count = sum(1 for c in caveats if c.severity == "warn")
-    if caveats:
+    if do_not_use_count or warn_caveat_count:
         checks.append(
             CheckItem(
                 name="caveats_and_do_not_use",
@@ -1502,7 +1551,8 @@ def check_run_results(
                 name="caveats_and_do_not_use",
                 title="Results Not to Use & Caveats",
                 status="pass",
-                summary="No unusable auxiliary outputs or high-sensitivity SAM caveats were detected.",
+                summary="No unusable auxiliary outputs or high-sensitivity SAM caveats were detected."
+                + (f" {len(caveats)} informational note(s) under Caveats." if caveats else ""),
                 details={"do_not_use_count": 0, "warn_count": 0},
             )
         )

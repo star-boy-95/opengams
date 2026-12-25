@@ -44,6 +44,7 @@ from opengams.ir import (
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
+from opengams.manage.checks import superseded_solves
 from opengams.manage.provenance import (
     build_provenance,
     collect_input_hashes,
@@ -933,7 +934,10 @@ def _step_has_failure(step_kind: str, solves: Sequence[Mapping[str, Any]]) -> Op
     """Return an error message if a primary model solve in this step failed."""
     if not solves:
         return None
-    for s in solves:
+    superseded = superseded_solves(solves)
+    for index, s in enumerate(solves):
+        if index in superseded:
+            continue
         # Auxiliary models (e.g. m_ghgInv) are allowed to fail without aborting the run;
         # reports/checks surface them prominently as Do-Not-Use caveats.
         if s.get("auxiliary"):

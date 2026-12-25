@@ -49,12 +49,14 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 
 ### Fixed
 
+- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
 - **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:
   - Fixed `loses_constants()` float evaluation for unfolded smooth `NLFunction` nodes and prevented exact-zero constant-product folding from dropping `loses_constants()` precision loss on cancelled terms.
 - **Excel lookup error handling & `SUMIF` text-stored numbers (`opengams/gdx/excel.py`)**:
   - Restored skipping non-matching error cells in `HLOOKUP`/`VLOOKUP`/`MATCH` while still propagating errors in matched/returned cells, and aligned `SUMIF`/`SUMIFS` numeric equality/inequality with Excel text-stored number coercion.
 - **Compile-time `$abort.noError` handling (`opengams/lang/preprocessor.py`, `opengams/lang/runtime.py`)**:
   - Ensured `$abort.noError` skips execution with normal exit status while still checking syntax on preceding lines, and rejected malformed `$onPut`/`$offPut` tags cleanly.
+- **`opengams manage run` with retried solves** (`opengams/manage/runner.py`, `opengams/manage/checks.py`): MANAGE-WB solves `ehcal` again when the first attempt fails. A failed attempt no longer fails the step or raises a "Do NOT use" caveat when the immediately following solves of the same model, year and size in that step end in a clean solve. It stays in `provenance.json` and is reported as an informational caveat, which does not change the overall verification status.
 
 ## [0.3.0] - 2026-12-25
 
