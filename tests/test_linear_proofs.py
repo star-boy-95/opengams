@@ -481,6 +481,61 @@ class ProofTests(unittest.TestCase):
                     elif result.model_status in CLAIMS_INFEASIBLE:
                         self.assertEqual(found, {ModelStatus.INFEASIBLE}, result.message)
 
+    def test_bound_after_a_node_limit(self):
+        """The optimum is 2. After two nodes only 3 is found, and no gap of 0 may be reported."""
+        text = ("Integer Variable x; x.lo = 1e-10; x.up = 2; Binary Variable b; Variable z; Equations e, f; e.. z =g= x + 2 - 4*b; f.. z =g= x + b;"
+                "Model m /all/; m.optCa = 0; m.optCr = 0; m.nodLim = {}; Solve m using MIP minimizing z;")
+        for limit in range(1, 12):
+            result = run_gams(text.format(limit), solver="bnb").solves[-1].result
+            if result.has_feasible_solution:
+                self.assertLessEqual(result.best_bound, 2.0, (limit, result.message))
+                self.assertAlmostEqual(result.mip_gap, (result.objective_value - result.best_bound) / max(1.0, result.objective_value))
+        self.assertEqual((result.model_status, result.objective_value, result.best_bound), (ModelStatus.INTEGER_SOLUTION, 2.0, 2.0))
+
+    def test_integer_solution_has_the_objective_of_its_exact_point(self):
+        """The solver reports z = 1 for x = 1, where z = 1.00000001. Its bound and gap are not proven, either."""
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+
+        def answer(self, problem):
+            if problem.problem_type != ProblemType.MIP:
+                return SimplexLPSolver(prove=False).solve(problem)
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 1.0, [1.0, 1.0], equation_levels=[0.0], mip_gap=0.0, best_bound=1.0)
+
+        text = ("Integer Variable x; x.lo = 1e-10; x.up = 2; Variable z; Equation o; o.. z =e= 1.00000001*x; Model m /all/;"
+                "m.optCa = 0; m.optCr = 0; Solve m using MIP minimizing z;")
+        with mock.patch.object(highs, "_solve", answer), mock.patch.object(highs, "is_available", lambda self: True):
+            result = run_gams(text, solver="highs").solves[-1].result
+        self.assertEqual((result.model_status, result.objective_value, result.primal), (ModelStatus.INTEGER_SOLUTION, 1.00000001, [1.00000001, 1.0]))
+        self.assertLess(result.best_bound, 1e-9)
+        self.assertGreater(result.mip_gap, 0.99)
+
+    def test_glpk_crash(self):
+        """The presolver of GLPK 5.0 may abort. Without it GLPK works, or else the crash is a result, not an exception."""
+        crash = "Assertion failed: q->lb < q->ub\nError detected in file npp/npp3.c at line 554\n"
+        glpk = DEFAULT_REGISTRY._solvers["glpk"]
+        for kind, options in (("LP", ["--nopresol"]), ("MIP", ["--nopresol", "--nointopt"])):
+            problem = run_gams(source(kind, POSITIVE, "obj.. z =e= x; e.. x + y =g= 1;"), solver="simplex" if kind == "LP" else "bnb").solves[-1].problem
+            for recovers in (True, False):
+                commands = []
+
+                def run(cmd, **settings):
+                    commands.append(cmd)
+                    if len(commands) == 1 or not recovers:
+                        return subprocess.CompletedProcess(cmd, -6, "GLPSOL--GLPK LP/MIP Solver 5.0\n" + crash, "")
+                    Path(cmd[cmd.index("-w") + 1]).write_text("s bas 2 3 f f 0\ne o f\n" if kind == "LP" else "s mip 2 4 o 0\ne o f\n")
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+
+                with self.subTest(kind=kind, recovers=recovers), mock.patch("subprocess.run", run), \
+                        mock.patch.object(type(glpk), "is_available", lambda self: True):
+                    result = glpk._solve(problem)
+                    self.assertEqual(commands[1], commands[0] + options)
+                    self.assertEqual(len(commands), 2)
+                    if recovers:
+                        self.assertEqual(result.model_status, OPTIMAL)
+                    else:
+                        self.assertEqual((result.solve_status, result.model_status), (SolveStatus.INTERNAL_ERROR, ModelStatus.ERROR_UNKNOWN))
+                        self.assertIn("npp3.c", result.message)
+
     def test_solver_errors(self):
         """HiGHS may give up with an error, which says nothing about the model."""
         problem = run_gams(source("LP", FREE, "obj.. z =e= x; e.. x =g= 1;"), solver="simplex").solves[-1].problem

@@ -1245,12 +1245,21 @@ class GLPKCliSolver(LinearSolver):
             if is_mip and "optcr" in opts and opts["optcr"] is not None:
                 cmd.extend(["--mipgap", repr(float(opts["optcr"]))])
 
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            # The presolver of GLPK 5.0 aborts for some bounds that are nearly equal
+            for without_presolver in ([], ["--nopresol", "--nointopt"] if is_mip else ["--nopresol"]):
+                proc = subprocess.run(cmd + without_presolver, capture_output=True, text=True, check=False)
+                printed = f"{proc.stdout}\n{proc.stderr}"
+                has_crashed = "Assertion failed" in printed or "Error detected in file" in printed
+                if not has_crashed:
+                    break
+            if has_crashed:
+                return SolveResult(
+                    solver_name=self.name,
+                    solve_status=SolveStatus.INTERNAL_ERROR,
+                    model_status=ModelStatus.ERROR_UNKNOWN,
+                    solve_time=time.perf_counter() - t0,
+                    message=f"glpsol crashed, also without its presolver: {printed.strip()[-300:]}",
+                )
             if not sol_path.exists():
                 raise SolverError(f"glpsol failed: {proc.stderr or proc.stdout}")
 

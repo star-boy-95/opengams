@@ -168,8 +168,10 @@ class BranchAndBoundMIPSolver(SolverBackend):
         nodes_explored = 0
         best_incumbent_obj = float("inf")  # in minimization space
         best_result: Optional[SolveResult] = None
-        had_interrupted_node = False
-        interrupted_solve_status: Optional[SolveStatus] = None
+        # Integers that are only off by rounding are not in the search. They violate a bound, so its bound holds, but
+        # the result does not count as proven
+        had_interrupted_node = cut_off
+        interrupted_solve_status: Optional[SolveStatus] = SolveStatus.TERMINATED_BY_SOLVER if cut_off else None
         min_unresolved_bound = float("inf")
         min_pruned_by_tol_bound = float("inf")
         pruned_by_tol = False
@@ -181,9 +183,6 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 interrupted_solve_status = sstat
             if bound_val < min_unresolved_bound:
                 min_unresolved_bound = bound_val
-
-        if cut_off:
-            _record_interrupted(SolveStatus.TERMINATED_BY_SOLVER, -math.inf)
 
         def _branch_anyway(primal: list[float], bounds: dict[int, tuple[float, float]]) -> Optional[tuple[int, float]]:
             """The most fractional variable, or if all values only look integral, one that can still take others."""
@@ -541,11 +540,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
         # Compute true global lower bound across ALL remaining, tol-pruned, and interrupted nodes
         open_bound = heap[0].priority if heap else float("inf")
-        min_other_bound = min(open_bound, min_pruned_by_tol_bound, min_unresolved_bound)
-        if math.isfinite(min_other_bound):
-            true_bound = min(best_incumbent_obj, min_other_bound)
-        else:
-            true_bound = best_incumbent_obj
+        true_bound = min(best_incumbent_obj, open_bound, min_pruned_by_tol_bound, min_unresolved_bound)
 
         gap_abs = max(0.0, best_incumbent_obj - true_bound)
         mip_gap = gap_abs / max(1.0, abs(best_incumbent_obj))

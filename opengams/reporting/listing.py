@@ -19,6 +19,7 @@ SOLVE_STATUS_LABELS = {
     SolveStatus.TERMINATED_BY_SOLVER: "4 Terminated By Solver",
     SolveStatus.EVALUATION_ERROR: "5 Evaluation Error",
     SolveStatus.CAPABILITY_PROBLEM: "6 Capability Problem",
+    SolveStatus.INTERNAL_ERROR: "10 Internal Solver Failure",
     SolveStatus.SYSTEM_FAILURE: "13 System Failure",
 }
 

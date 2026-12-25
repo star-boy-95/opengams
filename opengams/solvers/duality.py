@@ -298,6 +298,7 @@ class _Claim:
         self.is_small = is_small(problem)
         self.x: list[Fraction] = []  # the point that is judged
         self.is_snapped = False  # whether it is an exact one, and not that of the solver
+        self.bound: Optional[Fraction] = None  # on the objective of a MIP, to be minimized, from its LP relaxation
         self.left: Union[float, Fraction] = INF  # how much better than that point another one may be
 
     def narrowed(self, below: Optional[float] = None) -> Box:
@@ -483,7 +484,7 @@ class _Claim:
             if self.is_near(box):
                 return ModelStatus.OPTIMAL
             value, self.x, self.is_snapped = self.value_at(primal)
-        bound = self.lp_bound({})
+        bound = self.bound = self.lp_bound({})
         if bound is not None and value - bound <= tolerance:
             return ModelStatus.OPTIMAL
         if self.is_small:
@@ -583,12 +584,17 @@ def confirm(
         elif not (claim.is_optimal() if status == ModelStatus.OPTIMAL else
                   claim.is_unbounded() if status == ModelStatus.UNBOUNDED else claim.is_infeasible()):
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-        if result.model_status == ModelStatus.OPTIMAL and claim.is_snapped:
+        if result.model_status in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and claim.is_snapped:
             claim.apply()
     except (ArithmeticError, SolverError):  # numbers beyond floats, or a backend that refuses an LP
         result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
     if status != ModelStatus.OPTIMAL:
         result.duals = []  # a proof, but no marginals
+    if result.model_status != status:
+        result.mip_gap = result.best_bound = None  # of the solver, which are not proven either
+    if result.model_status == ModelStatus.INTEGER_SOLUTION and claim.bound is not None and result.objective_value is not None:
+        result.best_bound = claim.sign * float(claim.bound)
+        result.mip_gap = abs(result.objective_value - result.best_bound) / max(1.0, abs(result.objective_value))
     if result.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL:
         result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
         result.message += (
