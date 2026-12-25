@@ -4,7 +4,7 @@
 
 In this tutorial you will:
 1. Build a structured multi-node **LP** dispatch network using Python domain aliasing, then inspect primal levels, reduced costs, dual shadow prices, and complementary slackness.
-2. Build a **MIP** (generator commitment with `fix` / `set_upper`) and an **NLP** (Cobb-Douglas utility maximization checked against the closed-form analytical solution).
+2. Build a **MIP** (generator unit commitment with minimum output) and an **NLP** (Cobb-Douglas utility maximization checked against the closed-form analytical solution).
 3. Run a programmatic **sensitivity sweep** in Python.
 4. Export your model to **`.gms`**, **CPLEX `.lp`**, and **`.mps`**, and verify exact round-trip execution of the exported `.gms` file.
 
@@ -145,7 +145,7 @@ assert abs(res.objective_value - 8995.0) < 1e-6
 
 Look closely at the duals (`balance.m` and `flow.m`):
 - `balance.m[(n,)]` is the **Locational Marginal Price (LMP)** at node `n` — the marginal system cost of serving one additional MW of demand at that node.
-- When a transmission line hits its upper limit (`flow.l[(u, v)] == line_cap[u, v]`), its reduced cost `flow.m[(u, v)]` becomes negative, quantifying the hourly savings from expanding that line by 1 MW.
+- When a transmission line hits its upper limit (`flow.l[(u, v)] == line_cap[u, v]`), its reduced cost `flow.m[(u, v)]` can become negative (`<= 0`), quantifying the marginal savings from expanding that line by 1 MW. When an upstream generator is simultaneously at capacity (as with `south -> central` at 35/35 MW here), expanding the line alone yields zero additional savings (`flow.m == 0.00`).
 
 ---
 
@@ -167,7 +167,7 @@ from opengams import (
     log,
 )
 
-# --- Part A: MIP Generator Commitment with Min-Up Output ---
+# --- Part A: MIP Generator Commitment with Minimum Output ---
 m_mip = Container()
 units = Set(m_mip, "u", records=["coal", "gas", "peaker"])
 fixed_cost = Parameter(m_mip, "fc", [units], records={"coal": 500, "gas": 220, "peaker": 90})

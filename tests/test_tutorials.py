@@ -114,7 +114,7 @@ class TutorialDocsAndLinksTests(unittest.TestCase):
 class TutorialExecutionTests(unittest.TestCase):
     def test_every_runnable_block_executes_cleanly(self) -> None:
         """Sweep all tutorials and execute every python/gams block with zero optional deps."""
-        tutorial_files = [TUTORIALS_DIR / name for name in EXPECTED_TUTORIAL_FILES if name != "README.md"]
+        tutorial_files = sorted(p for p in TUTORIALS_DIR.glob("*.md") if p.name != "README.md")
         total_blocks = 0
         for md_path in tutorial_files:
             blocks = extract_code_blocks(md_path)

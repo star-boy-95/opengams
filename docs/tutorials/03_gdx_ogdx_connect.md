@@ -310,7 +310,7 @@ with tempfile.TemporaryDirectory() as tmp:
 
 The example below runs a full zero-dependency ETL loop in a temporary directory:
 1. **Ingest**: `CSVReader` reads `raw_routes.csv` (which contains a retired plant `retired` and a zero-cost invalid row).
-2. **Clean & Transform**: `Filter` drops `retired` (label filter) and non-positive costs (value filter); `Projection` derives active plant/market sets (`asSet: true`) and computes average/sum route metrics (`aggregationMethod: sum`).
+2. **Clean & Transform**: `Filter` drops `retired` (label filter) and non-positive costs (value filter); `Projection` derives active plant/market sets (`asSet: true`) and computes summed route metrics (`aggregationMethod: sum`).
 3. **Persist & Load**: `GDXWriter` saves the curated snapshot to `curated.gdx`; `GAMSWriter` loads the sets and cost parameter into the GAMS model.
 4. **Solve**: GAMS solves the LP on the cleaned data.
 5. **Publish & Verify**: A second Connect block runs `GAMSReader` → `Projection` (extracting variable levels `x.l(i,j)` into parameter `ship_plan`) → `CSVWriter` (`unstack: true` to a clean matrix CSV) → `GDXWriter` (`solution.gdx`) → `GDXReader` (verifying binary GDX round-trip inside Connect).

@@ -79,7 +79,7 @@ Parameters
    rep(scen,*) scenario summary table ;
 
 Positive Variables
-   prod(i,t)   production at plant i in period t
+   make(i,t)   production at plant i in period t
    inv(i,t)    ending inventory at plant i in period t
    x(i,j,t)    shipments from i to j in period t ;
 
@@ -97,12 +97,12 @@ obj ..
        + sum((i,t), hold_cost(i)*inv(i,t)) ;
 
 cap_lim(i,t) ..
-   prod(i,t) =l= cap(i) ;
+   make(i,t) =l= cap(i) ;
 
 inv_bal(i,t) ..
    inv(i,t) =e= init_inv(i)$(ord(t) = 1)
               + inv(i,t-1)$(ord(t) > 1)
-              + prod(i,t)
+              + make(i,t)
               - sum(j$route(i,j), x(i,j,t)) ;
 
 dem_sat(j,t) ..
@@ -339,7 +339,7 @@ Scalar quad_pen  quadratic congestion coefficient ($k per case^2) / 0.0002 / ;
 Positive Variable x(i,j) shipment cases ;
 Variable          z      total linear plus congestion cost ($k) ;
 
-* Provide a feasible interior starting point for the NLP solver
+* Provide a nonzero starting point for the NLP solver
 x.l(i,j) = 150 ;
 
 Equations

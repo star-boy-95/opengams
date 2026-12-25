@@ -262,7 +262,7 @@ q = Variable(c, "q", type="positive", domain=[g])
 p = Variable(c, "p", type="positive", domain=[g])  # producer price
 
 # Zero-profit: (marginal cost + tax) - buyer_willingness_to_pay >= 0  perp  q >= 0
-# Market pricing: supply price - p >= 0  perp  p >= 0
+# Market pricing: p - supply price >= 0  perp  p >= 0
 supply_cond = Equation(c, "supply_cond", [g])
 demand_cond = Equation(c, "demand_cond", [g])
 
