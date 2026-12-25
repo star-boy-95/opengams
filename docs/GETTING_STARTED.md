@@ -70,6 +70,9 @@ opengams run model.gms --lst model.lst --ogdx model.ogdx.json
 # Print structured JSON results instead of the listing
 opengams run model.gms --json
 
+# Suppress the .lst listing on stdout for scripting (still writes --lst and --ogdx)
+opengams run model.gms --quiet --lst model.lst --ogdx model.ogdx.json
+
 # Check syntax and instantiation without invoking a solver
 opengams check model.gms
 ```
@@ -82,9 +85,11 @@ If a run fails and `--lst` is set, the error message is written to the listing f
 
 Every subcommand can also be run with `python3 -m opengams ...`.
 
+Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
+
 | Subcommand | Purpose | Key Flags |
 | --- | --- | --- |
-| `run <file>` | Compile, execute, and solve a `.gms` file | `--solver <name>`, `--lst <path>`, `--ogdx <path>`, `--json`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
+| `run <file>` | Compile, execute, and solve a `.gms` file | `--solver <name>`, `--lst <path>`, `--ogdx <path>`, `--json`, `-q`/`--quiet`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
 | `check <file>` | Parse and instantiate without solving | `--allow-exec`, `--gams-arg name=value` |
 | `export <file>` | Export to CPLEX LP, MPS, or OGDX JSON | `--format {lp,mps,json}`, `-o/--output <path>`, `--solver <name>`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
 | `solvers` | List built-in and detected external solvers | `--json` |
@@ -93,6 +98,7 @@ Every subcommand can also be run with `python3 -m opengams ...`.
 
 ### Common Flag Details
 
+- **`-q` / `--quiet`** (with `run`): Suppresses the `.lst` listing printed to stdout while still writing `--lst` and `--ogdx` files and reporting errors on stderr. If `--json` is also passed, structured JSON is still emitted on stdout.
 - **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `glpk`, `ipopt`, `bonmin`.
 - **`--allow-exec`**: Explicitly permits `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect blocks. Off by default and permanently disabled in Studio. Only enable for sources you trust (see [SECURITY.md](../SECURITY.md)).
 - **`--gams-arg name=value`**: Pass GAMS compile-time options or double-dash parameters (repeatable):
