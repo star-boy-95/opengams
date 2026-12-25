@@ -23,6 +23,7 @@ from opengams.ir import (
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
+from opengams.solvers.clarabel import ClarabelSolver
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver
@@ -30,6 +31,7 @@ from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
+from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
 
 logger = logging.getLogger(__name__)
@@ -76,6 +78,8 @@ class SolverRegistry:
         self.register(BranchAndBoundMINLPSolver())
         self.register(HiGHSSolver())
         self.register(SciPySolver())
+        self.register(SCIPSolver())
+        self.register(ClarabelSolver())
         self.register(GLPKCliSolver())
         self.register(IPOPTSolver())
         self.register(SemismoothMCPSolver())
@@ -157,13 +161,13 @@ class SolverRegistry:
         ptype = problem.problem_type
 
         if ptype in (ProblemType.LP, ProblemType.RMIP):
-            prefs = ("simplex",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "simplex")
+            prefs = ("simplex",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "scip", "clarabel", "simplex")
             for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
         elif ptype == ProblemType.MIP:
-            prefs = ("bnb",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "bnb")
+            prefs = ("bnb",) if self._needs_high_precision_builtin(problem) else ("highs", "scipy", "scip", "bnb")
             for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
@@ -173,7 +177,11 @@ class SolverRegistry:
         elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP):
             # auglag's dense pure-Python iterations are impractical beyond a few hundred rows or columns
             is_large = problem.num_vars > 500 or problem.num_eqs > 500
-            for pref in ("ipopt", "auglag") if is_large else ("auglag",):
+            if is_large:
+                prefs = ("ipopt", "scip", "clarabel", "auglag") if ptype == ProblemType.QCP else ("ipopt", "scip", "auglag")
+            else:
+                prefs = ("auglag",)
+            for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
                     return b
@@ -280,8 +288,9 @@ class SolverRegistry:
             return result
         if (
             solver_name
-            and solver_name.lower() in OTHER_LP_SOLVERS - self._solvers.keys()
+            and solver_name.lower() in OTHER_LP_SOLVERS
             and problem.problem_type in LINEAR_TYPES
+            and not (requested and requested.is_available() and requested.supports(problem.problem_type))
         ):
             result = self._solve(problem, None)
             notice = f"Requested solver {solver_name!r} is not available; using {result.solver_name!r} instead"
@@ -301,7 +310,36 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        result = backend.solve(problem)
+        if is_auto and backend.name == "scip" and problem.problem_type in (
+            ProblemType.QCP, ProblemType.NLP, ProblemType.RMIQCP, ProblemType.RMINLP
+        ):
+            try:
+                result = backend.solve(problem)
+            except SolverError:
+                fallback_chain = (
+                    ("clarabel", "auglag") if problem.problem_type == ProblemType.QCP else ("auglag",)
+                )
+                result = None  # type: ignore[assignment]
+                for fb_name in fallback_chain:
+                    fb = self._solvers.get(fb_name)
+                    if not (fb and fb.is_available() and fb.supports(problem.problem_type)):
+                        continue
+                    try:
+                        backend = fb
+                        result = backend.solve(problem)
+                        break
+                    except SolverError:
+                        if fb_name == "auglag":
+                            raise
+                assert result is not None
+        elif is_auto and backend.name == "clarabel" and problem.problem_type == ProblemType.QCP:
+            try:
+                result = backend.solve(problem)
+            except SolverError:
+                backend = self._solvers["auglag"]
+                result = backend.solve(problem)
+        else:
+            result = backend.solve(problem)
         can_fallback = (
             is_auto
             and not backend.is_builtin

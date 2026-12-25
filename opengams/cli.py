@@ -270,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run", help="Compile and solve a .gms model file")
     p_run.add_argument("file", help="Path to .gms model file")
-    p_run.add_argument("--solver", default=None, help="Solver backend (auto, simplex, bnb, auglag, minlp, mcp, highs, scipy, glpk, ipopt, bonmin)")
+    p_run.add_argument("--solver", default=None, help="Solver backend (auto, simplex, bnb, auglag, minlp, mcp, highs, scipy, scip, clarabel, glpk, ipopt, bonmin)")
     p_run.add_argument("--lst", default=None, help="Write GAMS-style .lst listing to path")
     p_run.add_argument("--ogdx", default=None, help="Write OGDX JSON results to path")
     p_run.add_argument("--json", action="store_true", help="Print structured JSON output instead of listing")

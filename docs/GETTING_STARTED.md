@@ -21,9 +21,12 @@ Install optional extras when you want faster external solvers, Excel support, or
 | Extra | Installs | Best For |
 | --- | --- | --- |
 | `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
+| `opengams[scip]` | `pyscipopt>=5.0` | Global LP, MIP, QCP, NLP, MIQCP, and MINLP models |
+| `opengams[clarabel]` | `clarabel>=0.9`, `scipy>=1.11` | Interior-point LP, RMIP, and convex QCP (including SOC quadratic constraints) |
 | `opengams[ipopt]` | `cyipopt>=1.4`, `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations (requires the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`) |
 | `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
-| `opengams[manage]` / `opengams[all]` | `solvers` + `ipopt` + `excel` | Full workflow stack (including MANAGE-WB) |
+| `opengams[manage]` | `solvers` + `ipopt` + `excel` | MANAGE-WB workflow stack |
+| `opengams[all]` | `solvers` + `scip` + `clarabel` + `ipopt` + `excel` | All optional solver and Excel extras |
 | `opengams[dev]` | `build>=1.2`, `twine>=5.0`, `ruff>=0.6` | Packaging checks and linting |
 
 ```bash
@@ -99,7 +102,7 @@ Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
 ### Common Flag Details
 
 - **`-q` / `--quiet`** (with `run`): Suppresses the `.lst` listing printed to stdout while still writing `--lst` and `--ogdx` files and reporting errors on stderr. If `--json` is also passed, structured JSON is still emitted on stdout.
-- **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `glpk`, `ipopt`, `bonmin`.
+- **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `scip`, `clarabel`, `glpk`, `ipopt`, `bonmin`.
 - **`--allow-exec`**: Explicitly permits `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect blocks. Off by default and permanently disabled in Studio. Only enable for sources you trust (see [SECURITY.md](../SECURITY.md)).
 - **`--gams-arg name=value`**: Pass GAMS compile-time options or double-dash parameters (repeatable):
   ```bash
@@ -215,22 +218,23 @@ Blocks are transactional: all symbols are stored or none. Full agent option list
 
 | Problem Type | Default Auto Selection | Built-in | Optional External |
 | --- | --- | --- | --- |
-| `LP`, `RMIP` | `highs` → `scipy` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `glpk` |
-| `MIP` | `highs` → `scipy` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `glpk` |
-| `NLP`, `QCP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `auglag` above 500 | `auglag` | `ipopt` |
+| `LP`, `RMIP` | `highs` → `scipy` → `scip` → `clarabel` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `scip`, `clarabel`, `glpk` |
+| `MIP` | `highs` → `scipy` → `scip` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `scip`, `glpk` |
+| `QCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `scip` → `clarabel` → `auglag` above 500 | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
+| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `scip` → `auglag` above 500 (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
 | `CNS` | `ipopt` if installed; else `mcp` for ≤ 500 eqs (errors above 500 without IPOPT) | `mcp` | `ipopt` |
 | `MCP` | `ipopt` alone for > 500 eqs; else `mcp` falling back to `ipopt` | `mcp` | `ipopt` |
-| `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `bonmin` (executable on `PATH`) |
+| `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `scip`, `bonmin` (executable on `PATH`) |
 
 ### Verification Semantics to Know
 
 - **`LP`/`RMIP` (all solvers) and `bnb` (`MIP`)**: `OPTIMAL`, `INFEASIBLE`, and `UNBOUNDED` are certified in exact rational arithmetic. Unproven results become `7 Intermediate Nonoptimal`.
-- **External `MIP` (`highs`, `scipy`, `glpk`)**: External MIP solvers do not export proof trees, so results are checked against bounds, LP relaxations, and (for small models) a bounded `bnb` check. See [LP and MIP results](FEATURE_SUPPORT.md#lp-and-mip-results) for the exact trust rules.
-- **`MINLP`/`MIQCP`**: `minlp` only reports `1 Optimal` or `10 Integer Infeasible` with a rational box-relaxation proof; otherwise feasible solutions report `8 Integer Solution` with their gap. `bonmin` solutions are always reported as `8 Integer Solution`.
+- **External `MIP` (`highs`, `scipy`, `scip`, `glpk`)**: External MIP solvers do not export proof trees, so results are checked against bounds, LP relaxations, and (for small models) a bounded `bnb` check. See [LP and MIP results](FEATURE_SUPPORT.md#lp-and-mip-results) for the exact trust rules.
+- **`MINLP`/`MIQCP`**: `minlp` only reports `1 Optimal` or `10 Integer Infeasible` with a rational box-relaxation proof; otherwise feasible solutions report `8 Integer Solution` with their gap. `bonmin` and `scip` nonlinear/MINLP solutions are verified for feasibility without claiming unproven global optimality (`8 Integer Solution` for `MINLP`/`MIQCP`, `2 Locally Optimal` for continuous `QCP`/`NLP`/`RMINLP`/`RMIQCP`, and `5 Locally Infeasible` for unverified infeasibility).
 - **`MCP`/`CNS`**: Solutions are checked on the unscaled equations as written using outward-rounded interval arithmetic (up to 128 digits).
 
 For commercial solver names in existing `.gms` files:
 - `cplex`, `gurobi`, `xpress`, `mosek`, `cbc`, etc. fall back to the default linear solver with a logged notice.
 - `conopt*`, `knitro`, `minos`, `snopt` fall back to `ipopt` with a logged notice (and error if `ipopt` is not installed).
 - `path`, `miles`, `nlpec` fall back to the MCP solver chain with a logged notice.
-- `dicopt`, `sbb`, `baron`, `scip`, `shot`, etc. fall back to `minlp` with a logged notice.
+- `dicopt`, `sbb`, `baron`, `scip` (when `pyscipopt` is not installed), `shot`, etc. fall back to `minlp` with a logged notice.
