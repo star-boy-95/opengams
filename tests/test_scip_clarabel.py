@@ -1062,7 +1062,7 @@ class TestClarabelUnit(unittest.TestCase):
         self.assertFalse(ok_bad_bnd)
         self.assertIn("dual lower-bound", msg_bad_bnd)
 
-        # At the true optimum x = 1e9 - 1, y = 1e9, z = -1000 + 1e-6, dual gap is ~5e-7 -> PASSES!
+        # At the true optimum x = 1e9 - 1, y = 1e9, exact z = -1000 + 1e-6, dual gap is ~5e-7 -> PASSES!
         x_good_bnd = [
             (1e9 if prob_bnd.variables[orig].full_name == "y" else 1e9 - 1.0) for orig in spec_bnd.eff_to_orig
         ]
@@ -1071,8 +1071,50 @@ class TestClarabelUnit(unittest.TestCase):
             SimpleNamespace(status="SolverStatus.Solved", x=x_good_bnd, z=[0.0] * spec_bnd.A_rows_count, iterations=5),
             0.01, "clarabel",
         )
+        self.assertAlmostEqual(res_good_bnd.objective_value, -1000.0 + 1e-6, places=4)
         ok_good_bnd, msg_good_bnd = _verify_qcp_kkt(prob_bnd, res_good_bnd, spec_bnd.orig_polys)
         self.assertTrue(ok_good_bnd, msg_good_bnd)
+
+        # 1b2. Huge expanded quadratic shifts (2*a*k) must NEVER round away tiny linear slopes (-s) in Fraction dual bound
+        for label, src_shift, x_map, duals_shift in (
+            (
+                "1e8_k1_1e-9_eq_1e9",
+                "Variables x, w, y, z; w.lo=-1e9; w.up=1e9; Equations o, c; "
+                "o.. z =e= 1e8*sqr(y - x - 1) - 1e-9*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                {"x": 0.0, "w": 0.0, "y": 1.0, "z": 0.0},
+                [1.0, 0.0],
+            ),
+            (
+                "1e8_k1000_5e-6_eq_1e9",
+                "Variables x, w, y, z; w.lo=-1e9; w.up=1e9; Equations o, c; "
+                "o.. z =e= 1e8*sqr(y - x - 1000) - 5e-6*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                {"x": 0.0, "w": 0.0, "y": 1000.0, "z": 0.0},
+                [1.0, 0.0],
+            ),
+            (
+                "1e10_k1000_1e-4_box_1e6",
+                "Variables x, y, z; x.lo=-1e6; x.up=1e6; Equation o; "
+                "o.. z =e= 1e10*sqr(y - x - 1000) - 1e-4*x; Model m /all/; Solve m using QCP min z;",
+                {"x": 0.0, "y": 1000.0, "z": 0.0},
+                [1.0],
+            ),
+            (
+                "1e10_k1e6_1e-1_box_1e8",
+                "Variables x, y, z; x.lo=-1e8; x.up=1e8; Equation o; "
+                "o.. z =e= 1e10*sqr(y - x - 1e6) - 1e-1*x; Model m /all/; Solve m using QCP min z;",
+                {"x": 0.0, "y": 1e6, "z": 0.0},
+                [1.0],
+            ),
+        ):
+            with self.subTest(case=label):
+                p_sh = _qcp_from_gams(src_shift)
+                pr_sh = [x_map[v.full_name] for v in p_sh.variables]
+                res_sh = SolveResult(
+                    "clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.0, pr_sh, duals=duals_shift
+                )
+                ok_sh, msg_sh = _verify_qcp_kkt(p_sh, res_sh)
+                self.assertFalse(ok_sh, f"Expected dual-bound rejection for {label}: {msg_sh}")
+                self.assertIn("dual lower-bound", msg_sh)
 
         # 1c. Ill-conditioned SOC 1e14*sqr(x) + sqr(y) + 0.01*x*y <= 1 with rc_x ~ 5e-3 passes via H_L completion
         ill_src = (
@@ -1789,6 +1831,26 @@ class TestClarabelLive(unittest.TestCase):
                 "Variables x, w, y, z; w.lo = -1e5; w.up = 1e5; "
                 "Equations o, c; o.. z =e= 1e8*sqr(y - x - 1) - 1e-6*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
                 -0.099,
+            ),
+            (
+                "Variables x, w, y, z; w.lo = -1e9; w.up = 1e9; "
+                "Equations o, c; o.. z =e= 1e8*sqr(y - x - 1) - 1e-9*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                -0.99,
+            ),
+            (
+                "Variables x, w, y, z; w.lo = -1e9; w.up = 1e9; "
+                "Equations o, c; o.. z =e= 1e8*sqr(y - x - 1000) - 5e-6*x; c.. x =e= w; Model m /all/; Solve m using QCP min z;",
+                -4999.0,
+            ),
+            (
+                "Variables x, y, z; x.lo = -1e6; x.up = 1e6; "
+                "Equation o; o.. z =e= 1e10*sqr(y - x - 1000) - 1e-4*x; Model m /all/; Solve m using QCP min z;",
+                -99.9,
+            ),
+            (
+                "Variables x, y, z; x.lo = -1e8; x.up = 1e8; "
+                "Equation o; o.. z =e= 1e10*sqr(y - x - 1e6) - 1e-1*x; Model m /all/; Solve m using QCP min z;",
+                -9.99e6,
             ),
         ):
             with self.subTest(bounded_src=bounded_src):
