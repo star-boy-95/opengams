@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **`opengams manage run` with retried solves** (`opengams/manage/runner.py`, `opengams/manage/checks.py`): MANAGE-WB solves `ehcal` again when the first attempt fails. A failed attempt no longer fails the step or raises a "Do NOT use" caveat when the immediately following solves of the same model, year and size in that step end in a clean solve. It stays in `provenance.json` and is reported as an informational caveat, which does not change the overall verification status.
+
 ## [0.4.0] - 2026-12-25
 
 Public open-source launch release expanding the optional solver ecosystem (`SCIP`, `Clarabel`), GAMS language and smooth/special-function AD coverage, in-process Excel formula evaluation, CLI ergonomics, Web Studio accessibility, worked zero-dependency tutorials, automated multi-solver benchmarking, and PyPI packaging readiness.
