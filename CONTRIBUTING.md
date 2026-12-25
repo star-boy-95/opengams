@@ -1,25 +1,34 @@
 # Contributing to OpenGAMS
 
-Thank you for contributing to **OpenGAMS**!
+Thank you for contributing to **OpenGAMS**! Please review our [Code of Conduct](CODE_OF_CONDUCT.md) and [Architecture Guide](docs/ARCHITECTURE.md) before opening a pull request.
 
 ## Development Setup
 
-OpenGAMS has **zero mandatory dependencies** and requires Python 3.10+.
+OpenGAMS has **zero mandatory dependencies** and requires Python 3.10+. See [Getting Started](docs/GETTING_STARTED.md) for usage details.
 
 ```bash
-# Run the complete unit, regression, and randomized verification suite
-python3 -m unittest discover -s tests -v
+# Install editable package (core zero-dependency engine)
+pip install -e .
 
-# Optional: install external open-source solver adapters for cross-backend testing
-pip install -e ".[solvers]"
+# Optional: install extras for cross-backend, IPOPT, or Excel testing
+pip install -e ".[solvers]"   # highspy + scipy
+pip install -e ".[ipopt]"     # cyipopt + numpy (needs system IPOPT library)
+pip install -e ".[excel]"     # openpyxl
+pip install -e ".[manage]"    # all optional extras combined
+
+# Run the unit, regression, and randomized verification suite
+python3 -m unittest discover -s tests -v
 ```
+
+Tests requiring external MANAGE-WB fixtures (`OPENGAMS_MANAGE_KIT_DIR`, `OPENGAMS_MANAGE_WB_DIR`) skip cleanly when those environment variables are unset.
 
 ## Branching & Pull Request Workflow
 
 1. Create a short-lived feature or fix branch from `main` (e.g., `feat/sos-variables`, `fix/simplex-pivoting`).
 2. Keep pull requests focused, small, and accompanied by tests covering both happy paths and failure/edge cases.
-3. Ensure all CI checks pass before requesting review.
-4. Squash-merge approved pull requests into `main` using a clean Conventional Commit title.
+3. Update [docs/FEATURE_SUPPORT.md](docs/FEATURE_SUPPORT.md) when adding, changing, or fixing GAMS language, solver, or ETL behavior.
+4. Ensure all CI checks pass before requesting review.
+5. Squash-merge approved pull requests into `main` using a clean Conventional Commit title.
 
 ## Commit Message Convention
 
@@ -45,9 +54,11 @@ OpenGAMS follows [Semantic Versioning 2.0.0](https://semver.org/):
 - Document user-facing changes under `[Unreleased]` in `CHANGELOG.md` and promote them to a dated section on release.
 - Tag releases as annotated tags `vX.Y.Z` on `main` and publish GitHub Release notes.
 
-## Mathematical Correctness Standards
+## Mathematical Correctness & Security Standards
 
-Any solver, AD, or exporter change must uphold:
-- **Zero silent wrong answers**: Never return `OPTIMAL` or `LOCALLY_OPTIMAL` unless bounds, original equation residuals (absolute and normalized), integrality (for MIP), and optimality/KKT conditions are verified.
-- **Explicit errors on unsupported constructs**: Reject unsupported model classes, directives, functions, or out-of-domain indices explicitly rather than silently dropping or approximating them.
+Any solver, AD, exporter, or runtime change must uphold:
+- **Zero silent wrong answers**: Never return `OPTIMAL`, `LOCALLY_OPTIMAL`, or `SOLVED` unless bounds, original unscaled equations (using rational or interval arithmetic where applicable), integrality (for discrete models), and optimality/KKT/duality conditions are verified.
+- **Explicit errors on unsupported constructs**: Reject unsupported model classes, directives, functions, options, or out-of-domain indices explicitly rather than silently dropping or approximating them.
+- **Safe execution defaults**: Never bypass `--allow-exec` or Studio's `allow_file_io=False` / CSRF / `Host` / `Origin` checks.
+- **Clean-room policy**: Implement strictly from public GAMS documentation and open-source specifications (such as `GAMS-dev/gdx`); never commit proprietary GAMS or GTAP fixture data.
 - **Randomized & round-trip verification**: Include deterministic regression tests and randomized checks where applicable.
