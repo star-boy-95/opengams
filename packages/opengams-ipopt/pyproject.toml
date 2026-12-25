@@ -1,0 +1,55 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "opengams-ipopt"
+dynamic = ["version"]
+description = "Prebuilt native IPOPT shared libraries (with sequential MUMPS and single-threaded BLAS/LAPACK) for OpenGAMS"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES", "licenses/*"]
+requires-python = ">=3.10"
+keywords = [
+    "optimization",
+    "ipopt",
+    "nlp",
+    "cns",
+    "mcp",
+    "cge",
+    "mumps",
+    "opengams",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Mathematics",
+]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/star-boy-95/opengams"
+Repository = "https://github.com/star-boy-95/opengams"
+Issues = "https://github.com/star-boy-95/opengams/issues"
+Changelog = "https://github.com/star-boy-95/opengams/blob/main/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["opengams_ipopt*"]
+
+[tool.setuptools.dynamic]
+version = { attr = "opengams_ipopt._version.__version__" }
+
+[tool.setuptools.package-data]
+opengams_ipopt = ["_libs/*"]
+
+[tool.setuptools.exclude-package-data]
+opengams_ipopt = ["_libs/.gitkeep"]

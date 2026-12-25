@@ -27,9 +27,10 @@ from opengams.gdx.binary import GdxFile
 from opengams.ir import ModelStatus
 from opengams.lang.preprocessor import Preprocessor
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.ipopt import IPOPTSolver
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
-HAS_IPOPT = all(importlib.util.find_spec(name) for name in ("numpy", "cyipopt"))
+HAS_IPOPT = IPOPTSolver().is_available()
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 MACRO = ("rgdpmp", "gdpmp", "er")
 
@@ -281,7 +282,7 @@ class LateDomainTests(WorkDir):
                 self.run_gams(load + lines)
 
 
-@unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")
+@unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
 class SmallEconomyTests(WorkDir):
     def simulate(self, name, shock):
         ctx = self.run_gams(SMALL_ECONOMY, task="Simulation", shock=shock, out=name)
@@ -321,7 +322,7 @@ json.dump({"seconds": seconds, "solves": solves}, open(sys.argv[2], "w"))
 
 
 @unittest.skipUnless(SOURCE, "OPENGAMS_MANAGE_WB_DIR is not set")
-@unittest.skipUnless(HAS_IPOPT and HAS_OPENPYXL, "needs cyipopt and openpyxl")
+@unittest.skipUnless(HAS_IPOPT and HAS_OPENPYXL, "needs IPOPT and openpyxl")
 class GhanaScenarioTests(unittest.TestCase):
     """Prepare SAM, Baseline 2015-2050, then ``none`` and ``numtest`` 2015-2030."""
 

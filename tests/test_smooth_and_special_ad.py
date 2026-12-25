@@ -34,9 +34,10 @@ from opengams.lang.arith import FUNCTIONS
 from opengams.lang.precise import _amplified, loses_constants, precise_interval
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.bonmin import export_nl
+from opengams.solvers.ipopt import IPOPTSolver
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
-HAS_IPOPT = HAS_NUMPY and importlib.util.find_spec("cyipopt") is not None
+HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 SQUARE_SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
 GOOD = (ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED)

@@ -24,10 +24,11 @@ from opengams.lang.precise import _amplified, affine_intervals, loses_constants,
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
-HAS_IPOPT = HAS_NUMPY and importlib.util.find_spec("cyipopt") is not None
+HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
 SQUARE_SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
 UNDECIDED = (ModelStatus.INTERMEDIATE_NONOPTIMAL,)

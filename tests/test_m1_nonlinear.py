@@ -28,10 +28,11 @@ from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar, sm
 from opengams.lang.runtime import GAMSRuntime
 from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.base import SolverBackend
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 
 HAS_NUMPY = importlib.util.find_spec("numpy") is not None
-HAS_IPOPT = HAS_NUMPY and importlib.util.find_spec("cyipopt") is not None
+HAS_IPOPT = IPOPTSolver().is_available()
 KIT_DIR = os.environ.get("OPENGAMS_MANAGE_KIT_DIR")
 
 
@@ -518,7 +519,7 @@ class TestIPOPTCertification(unittest.TestCase):
         self.assertEqual(session.solve(start).x.tolist(), [1e9, 0.0])
 
 
-@unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")
+@unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
 class TestIPOPT(unittest.TestCase):
     def test_cns(self):
         ctx = run(SQUARE + "Solve m using CNS; Scalars s, ss, ne, nv, it, sec; ss = m.solvestat; ne = m.numequ; nv = m.numvar; s = m.modelstat; it = m.iterusd; sec = m.resusd;")
@@ -716,7 +717,7 @@ class TestIPOPT(unittest.TestCase):
             Model(c, "bad", problem="CNS", objective=x).build_ir()
 
 
-@unittest.skipUnless(KIT_DIR and HAS_IPOPT, "needs OPENGAMS_MANAGE_KIT_DIR and cyipopt")
+@unittest.skipUnless(KIT_DIR and HAS_IPOPT, "needs OPENGAMS_MANAGE_KIT_DIR and IPOPT")
 class TestManageFixtures(unittest.TestCase):
     """MANAGE-WB scalar models. The data is not redistributable, so it is read from an external directory."""
 

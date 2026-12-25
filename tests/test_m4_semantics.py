@@ -1,6 +1,5 @@
 """Runtime semantics of whole programs, judged by the public GAMS User's Guide."""
 
-import importlib.util
 import math
 import os
 import tempfile
@@ -13,6 +12,7 @@ from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.runtime import GAMSRuntime
 from opengams.reporting.listing import generate_listing
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.studio.server import handle_export_request, handle_run_request
 
@@ -1029,7 +1029,7 @@ loop(i$(m.solvestat <> 1),  Solve m using lp min z;  n = n + 1;);
                 run(head + tail)
 
 
-@unittest.skipUnless(importlib.util.find_spec("cyipopt"), "needs cyipopt")
+@unittest.skipUnless(IPOPTSolver().is_available(), "needs IPOPT")
 class IPOPTTests(unittest.TestCase):
     def test_repeated_solves_are_identical(self):
         source = ("Set i /i1*i600/; Alias (i,j); Variable x(i), z; Equation e(i), o;\n"

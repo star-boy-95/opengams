@@ -1,0 +1,510 @@
+name: Build Prebuilt IPOPT Wheels
+
+# Builds self-contained py3-none-<platform> wheels for packages/opengams-ipopt/
+# across macOS arm64, Linux x86_64/aarch64, and Windows x86_64, verifies
+# cross-OS numerical agreement within 1e-9, and uploads wheel artifacts for
+# local/offline testing. This workflow NEVER publishes to PyPI.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipopt_version:
+        description: "Conda-forge ipopt version spec (e.g. 3.14.*)"
+        required: false
+        default: "3.14.*"
+        type: string
+      mumps_version:
+        description: "Conda-forge sequential MUMPS version spec (e.g. 5.7.*)"
+        required: false
+        default: "5.7.*"
+        type: string
+      blas_backend:
+        description: "Single-threaded BLAS/LAPACK backend from conda-forge"
+        required: false
+        default: "openblas"
+        type: choice
+        options:
+          - openblas
+          - netlib
+  push:
+    tags:
+      - "ipopt-wheel-*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MICROMAMBA_VERSION: "2.10.0-1"
+
+jobs:
+  build-wheel:
+    name: Build Wheel (${{ matrix.platform_tag }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            platform_tag: macosx_14_0_arm64
+            mamba_platform: osx-arm64
+            mamba_sha256: 488515013ecdeb3756bb81439a58d612866abecd0b3f3bbbc69de5e31a04efff
+          - os: ubuntu-24.04
+            platform_tag: manylinux_2_28_x86_64
+            mamba_platform: linux-64
+            mamba_sha256: 73ffc9f5294c552c6abf3c647a014e3076a19e6dccd01286302e923a1cba9d1d
+          - os: ubuntu-24.04-arm
+            platform_tag: manylinux_2_28_aarch64
+            mamba_platform: linux-aarch64
+            mamba_sha256: 5f052d6b83c48b49cadd4a1819600835e8d9d33052879a9b68c9880de90e4b07
+          - os: windows-2022
+            platform_tag: win_amd64
+            mamba_platform: win-64
+            mamba_sha256: 6435d25936a58e4c23c83429f5e9d925405929725a10107aa2c6b38527eadb79
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Linux ELF relocation and inspection tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq patchelf binutils
+
+      - name: Download and SHA-256 verify pinned micromamba binary
+        shell: bash
+        env:
+          MAMBA_PLATFORM: ${{ matrix.mamba_platform }}
+          MAMBA_SHA256: ${{ matrix.mamba_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/mamba-bin"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            OUT_BIN="${RUNNER_TEMP}/mamba-bin/micromamba.exe"
+          else
+            OUT_BIN="${RUNNER_TEMP}/mamba-bin/micromamba"
+          fi
+          URL="https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-${MAMBA_PLATFORM}"
+          curl -fsSL --retry 3 --retry-delay 2 -o "${OUT_BIN}" "${URL}"
+          python - "${OUT_BIN}" "${MAMBA_SHA256}" <<'PY'
+          import hashlib, pathlib, sys
+          path = pathlib.Path(sys.argv[1])
+          expected = sys.argv[2].strip().lower()
+          actual = hashlib.sha256(path.read_bytes()).hexdigest().lower()
+          if actual != expected:
+              sys.exit(f"SHA-256 mismatch for {path}: expected {expected}, got {actual}")
+          print(f"Verified micromamba SHA-256: {actual}")
+          PY
+          chmod +x "${OUT_BIN}" || true
+
+      - name: Provision conda-forge IPOPT + sequential MUMPS + BLAS/LAPACK prefix
+        shell: bash
+        env:
+          IPOPT_VER: ${{ inputs.ipopt_version || '3.14.*' }}
+          MUMPS_VER: ${{ inputs.mumps_version || '5.7.*' }}
+          BLAS_BACKEND: ${{ inputs.blas_backend || 'openblas' }}
+        run: |
+          set -euo pipefail
+          export MAMBA_ROOT_PREFIX="${RUNNER_TEMP}/mamba-root"
+          PREFIX="${RUNNER_TEMP}/ipopt-prefix"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            MAMBA="${RUNNER_TEMP}/mamba-bin/micromamba.exe"
+          else
+            MAMBA="${RUNNER_TEMP}/mamba-bin/micromamba"
+          fi
+          "${MAMBA}" create --yes --no-rc --override-channels \
+            -c conda-forge \
+            -p "${PREFIX}" \
+            "ipopt=${IPOPT_VER}" \
+            "mumps-seq=${MUMPS_VER}" \
+            "libblas=*=*${BLAS_BACKEND}" \
+            "liblapack=*=*${BLAS_BACKEND}"
+          "${MAMBA}" list -p "${PREFIX}"
+
+      - name: Install Python wheel build and validation tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade "setuptools>=77" build twine
+
+      - name: Stage libraries, collect licenses, build and validate opengams-ipopt wheel
+        shell: bash
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+        run: |
+          set -euo pipefail
+          python packages/opengams-ipopt/scripts/bundle_ipopt.py \
+            --prefix "${RUNNER_TEMP}/ipopt-prefix" \
+            --pkgs-dir "${RUNNER_TEMP}/mamba-root/pkgs" \
+            --platform-tag "${PLATFORM_TAG}" \
+            --builder pep517 \
+            --output-dir dist-ipopt
+
+      - name: Build root opengams wheel for smoke testing
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m build --wheel --no-isolation --outdir dist-root .
+
+      - name: Remove build prefix before smoke test to guarantee wheel self-containment
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "${RUNNER_TEMP}/ipopt-prefix" "${RUNNER_TEMP}/mamba-root" "${RUNNER_TEMP}/mamba-bin"
+
+      - name: Smoke-install wheels in clean venv and solve nonlinear benchmark
+        shell: bash
+        env:
+          PLATFORM_TAG: ${{ matrix.platform_tag }}
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          VECLIB_MAXIMUM_THREADS: "1"
+        run: |
+          set -euo pipefail
+          python -m venv .venv-smoke
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            VENV_PY=".venv-smoke/Scripts/python.exe"
+          else
+            VENV_PY=".venv-smoke/bin/python"
+          fi
+          "${VENV_PY}" -m pip install --upgrade pip
+          "${VENV_PY}" -m pip install dist-ipopt/*.whl dist-root/*.whl numpy
+          mkdir -p smoke-results
+          "${VENV_PY}" - "${PLATFORM_TAG}" "smoke-results/${PLATFORM_TAG}.json" <<'PY'
+          import ctypes
+          import json
+          import pathlib
+          import sys
+          import opengams
+          import opengams_ipopt
+
+          platform_tag = sys.argv[1]
+          out_path = pathlib.Path(sys.argv[2])
+
+          # 1. Verify discovery API and preload dependencies
+          opengams_ipopt.preload_dependencies()
+          pkg_info = opengams_ipopt.info()
+          lib_path = opengams_ipopt.library_path()
+          assert lib_path.is_file(), f"Bundled libipopt missing at {lib_path}"
+          assert pkg_info["library_path"] == str(lib_path), pkg_info
+          assert pkg_info["platform"] == platform_tag, pkg_info
+
+          # 2. Direct IpoptSolve on Hock-Schittkowski #71 (C-API ABI + numerical smoke check)
+          #    min  x0*x3*(x0 + x1 + x2) + x2
+          #    s.t. x0*x1*x2*x3 >= 25
+          #         x0^2 + x1^2 + x2^2 + x3^2 = 40
+          #         1 <= x_i <= 5,  x0 = (1, 5, 5, 1)
+          lib = ctypes.CDLL(str(lib_path))
+
+          c_int_p = ctypes.POINTER(ctypes.c_int)
+          c_dbl_p = ctypes.POINTER(ctypes.c_double)
+
+          EVAL_F_CB = ctypes.CFUNCTYPE(
+              ctypes.c_bool, ctypes.c_int, c_dbl_p, ctypes.c_bool, c_dbl_p, ctypes.c_void_p
+          )
+          EVAL_GRAD_F_CB = ctypes.CFUNCTYPE(
+              ctypes.c_bool, ctypes.c_int, c_dbl_p, ctypes.c_bool, c_dbl_p, ctypes.c_void_p
+          )
+          EVAL_G_CB = ctypes.CFUNCTYPE(
+              ctypes.c_bool, ctypes.c_int, c_dbl_p, ctypes.c_bool, ctypes.c_int, c_dbl_p, ctypes.c_void_p
+          )
+          EVAL_JAC_G_CB = ctypes.CFUNCTYPE(
+              ctypes.c_bool,
+              ctypes.c_int, c_dbl_p, ctypes.c_bool, ctypes.c_int, ctypes.c_int,
+              c_int_p, c_int_p, c_dbl_p, ctypes.c_void_p,
+          )
+          EVAL_H_CB = ctypes.CFUNCTYPE(
+              ctypes.c_bool,
+              ctypes.c_int, c_dbl_p, ctypes.c_bool, ctypes.c_double,
+              ctypes.c_int, c_dbl_p, ctypes.c_bool, ctypes.c_int,
+              c_int_p, c_int_p, c_dbl_p, ctypes.c_void_p,
+          )
+
+          lib.CreateIpoptProblem.argtypes = [
+              ctypes.c_int, c_dbl_p, c_dbl_p,
+              ctypes.c_int, c_dbl_p, c_dbl_p,
+              ctypes.c_int, ctypes.c_int, ctypes.c_int,
+              EVAL_F_CB, EVAL_G_CB, EVAL_GRAD_F_CB, EVAL_JAC_G_CB, EVAL_H_CB,
+          ]
+          lib.CreateIpoptProblem.restype = ctypes.c_void_p
+          lib.AddIpoptIntOption.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+          lib.AddIpoptIntOption.restype = ctypes.c_bool
+          lib.AddIpoptNumOption.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_double]
+          lib.AddIpoptNumOption.restype = ctypes.c_bool
+          lib.AddIpoptStrOption.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+          lib.AddIpoptStrOption.restype = ctypes.c_bool
+          lib.IpoptSolve.argtypes = [
+              ctypes.c_void_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, c_dbl_p, ctypes.c_void_p
+          ]
+          lib.IpoptSolve.restype = ctypes.c_int
+          lib.FreeIpoptProblem.argtypes = [ctypes.c_void_p]
+          lib.FreeIpoptProblem.restype = None
+
+          def eval_f(n, x, new_x, obj_val, _):
+              obj_val[0] = x[0] * x[3] * (x[0] + x[1] + x[2]) + x[2]
+              return True
+
+          def eval_grad_f(n, x, new_x, grad_f, _):
+              grad_f[0] = x[0] * x[3] + x[3] * (x[0] + x[1] + x[2])
+              grad_f[1] = x[0] * x[3]
+              grad_f[2] = x[0] * x[3] + 1.0
+              grad_f[3] = x[0] * (x[0] + x[1] + x[2])
+              return True
+
+          def eval_g(n, x, new_x, m, g, _):
+              g[0] = x[0] * x[1] * x[2] * x[3]
+              g[1] = x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]
+              return True
+
+          def eval_jac_g(n, x, new_x, m, nele_jac, iRow, jCol, values, _):
+              if not values:
+                  rows = [0, 0, 0, 0, 1, 1, 1, 1]
+                  cols = [0, 1, 2, 3, 0, 1, 2, 3]
+                  for k in range(8):
+                      iRow[k] = rows[k]
+                      jCol[k] = cols[k]
+              else:
+                  values[0] = x[1] * x[2] * x[3]
+                  values[1] = x[0] * x[2] * x[3]
+                  values[2] = x[0] * x[1] * x[3]
+                  values[3] = x[0] * x[1] * x[2]
+                  values[4] = 2.0 * x[0]
+                  values[5] = 2.0 * x[1]
+                  values[6] = 2.0 * x[2]
+                  values[7] = 2.0 * x[3]
+              return True
+
+          def eval_h(n, x, new_x, obj_factor, m, lam, new_lam, nele_hess, iRow, jCol, values, _):
+              if not values:
+                  idx = 0
+                  for row in range(4):
+                      for col in range(row + 1):
+                          iRow[idx] = row
+                          jCol[idx] = col
+                          idx += 1
+              else:
+                  values[0] = obj_factor * (2.0 * x[3]) + lam[1] * 2.0
+                  values[1] = obj_factor * x[3] + lam[0] * (x[2] * x[3])
+                  values[2] = lam[1] * 2.0
+                  values[3] = obj_factor * x[3] + lam[0] * (x[1] * x[3])
+                  values[4] = lam[0] * (x[0] * x[3])
+                  values[5] = lam[1] * 2.0
+                  values[6] = obj_factor * (2.0 * x[0] + x[1] + x[2]) + lam[0] * (x[1] * x[2])
+                  values[7] = obj_factor * x[0] + lam[0] * (x[0] * x[2])
+                  values[8] = obj_factor * x[0] + lam[0] * (x[0] * x[1])
+                  values[9] = lam[1] * 2.0
+              return True
+
+          cb_f = EVAL_F_CB(eval_f)
+          cb_g = EVAL_G_CB(eval_g)
+          cb_grad = EVAL_GRAD_F_CB(eval_grad_f)
+          cb_jac = EVAL_JAC_G_CB(eval_jac_g)
+          cb_h = EVAL_H_CB(eval_h)
+
+          x_L = (ctypes.c_double * 4)(1.0, 1.0, 1.0, 1.0)
+          x_U = (ctypes.c_double * 4)(5.0, 5.0, 5.0, 5.0)
+          g_L = (ctypes.c_double * 2)(25.0, 40.0)
+          g_U = (ctypes.c_double * 2)(2.0e19, 40.0)
+
+          nlp = lib.CreateIpoptProblem(
+              4, x_L, x_U, 2, g_L, g_U, 8, 10, 0, cb_f, cb_g, cb_grad, cb_jac, cb_h
+          )
+          assert nlp, "CreateIpoptProblem returned NULL"
+          try:
+              assert bool(lib.AddIpoptIntOption(nlp, b"print_level", 0))
+              assert bool(lib.AddIpoptNumOption(nlp, b"tol", 1e-12))
+              assert bool(lib.AddIpoptStrOption(nlp, b"linear_solver", b"mumps"))
+              assert bool(lib.AddIpoptStrOption(nlp, b"sb", b"yes"))
+
+              x = (ctypes.c_double * 4)(1.0, 5.0, 5.0, 1.0)
+              g = (ctypes.c_double * 2)()
+              obj_val = ctypes.c_double(0.0)
+              mult_g = (ctypes.c_double * 2)()
+              mult_x_L = (ctypes.c_double * 4)()
+              mult_x_U = (ctypes.c_double * 4)()
+              status = lib.IpoptSolve(nlp, x, g, ctypes.byref(obj_val), mult_g, mult_x_L, mult_x_U, None)
+          finally:
+              lib.FreeIpoptProblem(nlp)
+
+          assert status == 0, f"IpoptSolve failed with status={status}"
+          x_sol = [float(x[i]) for i in range(4)]
+          obj_sol = float(obj_val.value)
+          assert abs(obj_sol - 17.014017145179164) < 1e-8, f"Unexpected HS071 objective: {obj_sol}"
+
+          # 3. End-to-end OpenGAMS NLP smoke check when C-API IPOPTSolver is active
+          opengams_obj = None
+          opengams_status = None
+          from opengams.solvers.ipopt import IPOPTSolver
+
+          if IPOPTSolver().is_available():
+              hs71_gams = """
+              Variables z, x1, x2, x3, x4;
+              x1.lo = 1; x1.up = 5; x1.l = 1;
+              x2.lo = 1; x2.up = 5; x2.l = 5;
+              x3.lo = 1; x3.up = 5; x3.l = 5;
+              x4.lo = 1; x4.up = 5; x4.l = 1;
+              Equations obj, c1, c2;
+              obj.. z =e= x1 * x4 * (x1 + x2 + x3) + x3;
+              c1..  x1 * x2 * x3 * x4 =g= 25;
+              c2..  sqr(x1) + sqr(x2) + sqr(x3) + sqr(x4) =e= 40;
+              Model hs71 /all/;
+              Solve hs71 using NLP minimizing z;
+              """
+              ctx = opengams.run_gams(hs71_gams, solver="ipopt")
+              res = ctx.solves[-1].result
+              assert res.is_optimal, f"OpenGAMS IPOPT solve failed: {res.model_status} {res.message}"
+              opengams_obj = float(res.objective_value)
+              opengams_status = res.model_status.name
+              assert abs(opengams_obj - obj_sol) < 1e-6, (opengams_obj, obj_sol)
+
+          result = {
+              "platform": platform_tag,
+              "status": int(status),
+              "objective": obj_sol,
+              "x": x_sol,
+              "opengams_objective": opengams_obj,
+              "opengams_status": opengams_status,
+              "ipopt_info": pkg_info,
+          }
+          out_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          print(json.dumps(result, indent=2))
+          PY
+
+      - name: Upload built opengams-ipopt wheel artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: opengams-ipopt-wheel-${{ matrix.platform_tag }}
+          path: dist-ipopt/*.whl
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Upload smoke benchmark result
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ipopt-smoke-${{ matrix.platform_tag }}
+          path: smoke-results/${{ matrix.platform_tag }}.json
+          retention-days: 30
+          if-no-files-found: error
+
+  verify-cross-platform-agreement:
+    name: Verify Cross-OS Agreement (<= 1e-9)
+    needs: build-wheel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download all smoke benchmark results
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: ipopt-smoke-*
+          merge-multiple: true
+          path: smoke-results
+
+      - name: Download all built wheels
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: opengams-ipopt-wheel-*
+          merge-multiple: true
+          path: dist-all
+
+      - name: Compare nonlinear optima across all 4 platforms within 1e-9
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          expected_platforms = [
+              "macosx_14_0_arm64",
+              "manylinux_2_28_x86_64",
+              "manylinux_2_28_aarch64",
+              "win_amd64",
+          ]
+          wheels = sorted(p.name for p in pathlib.Path("dist-all").glob("*.whl"))
+          for plat in expected_platforms:
+              if not any(w.endswith(f"-py3-none-{plat}.whl") for w in wheels):
+                  sys.exit(f"Missing built wheel for platform {plat} in dist-all/: {wheels}")
+          tol = 1e-9
+          results = {}
+          for plat in expected_platforms:
+              p = pathlib.Path("smoke-results") / f"{plat}.json"
+              if not p.is_file():
+                  sys.exit(f"Missing smoke result for platform {plat}: {p}")
+              data = json.loads(p.read_text(encoding="utf-8"))
+              if data.get("status") != 0:
+                  sys.exit(f"Platform {plat} failed IpoptSolve with status={data.get('status')}")
+              results[plat] = data
+
+          ref_plat = expected_platforms[0]
+          ref = results[ref_plat]
+          max_obj_diff = 0.0
+          max_x_diff = 0.0
+          max_og_diff = 0.0
+
+          for plat in expected_platforms[1:]:
+              cur = results[plat]
+              obj_diff = abs(cur["objective"] - ref["objective"])
+              x_diff = max(abs(a - b) for a, b in zip(cur["x"], ref["x"], strict=True))
+              max_obj_diff = max(max_obj_diff, obj_diff)
+              max_x_diff = max(max_x_diff, x_diff)
+              if obj_diff > tol or x_diff > tol:
+                  sys.exit(
+                      f"Cross-platform disagreement between {ref_plat} and {plat}: "
+                      f"obj_diff={obj_diff:.3e}, x_diff={x_diff:.3e} (tol={tol:.1e})"
+                  )
+              if ref.get("opengams_objective") is not None and cur.get("opengams_objective") is not None:
+                  og_diff = abs(cur["opengams_objective"] - ref["opengams_objective"])
+                  max_og_diff = max(max_og_diff, og_diff)
+                  if og_diff > tol:
+                      sys.exit(
+                          f"OpenGAMS NLP disagreement between {ref_plat} and {plat}: "
+                          f"og_diff={og_diff:.3e} (tol={tol:.1e})"
+                      )
+
+          lines = [
+              "## Prebuilt `opengams-ipopt` Cross-Platform Agreement",
+              "",
+              f"- Tolerance: `{tol:.1e}`",
+              f"- Max pairwise `IpoptSolve` objective diff: `{max_obj_diff:.3e}`",
+              f"- Max pairwise primal `x` diff: `{max_x_diff:.3e}`",
+              "",
+              "| Platform | IPOPT Version | Status | HS071 Objective | Bundled Libs |",
+              "|---|---|---:|---:|---:|",
+          ]
+          for plat in expected_platforms:
+              r = results[plat]
+              info = r["ipopt_info"]
+              lines.append(
+                  f"| `{plat}` | `{info.get('ipopt_version')}` | `{r['status']}` "
+                  f"| `{r['objective']:.12f}` | {len(info.get('bundled_libs', []))} |"
+              )
+          report = "\n".join(lines) + "\n"
+          print(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write(report)
+          PY
+
+      - name: Upload combined wheel bundle for local/offline testing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: opengams-ipopt-wheels
+          path: dist-all/*.whl
+          retention-days: 30
+          if-no-files-found: error

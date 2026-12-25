@@ -6,7 +6,6 @@ ManageModelTests reads the model lists of MANAGE-WB (OPENGAMS_MANAGE_WB_DIR), wh
 
 from __future__ import annotations
 
-import importlib.util
 import itertools
 import math
 import os
@@ -38,10 +37,11 @@ from opengams.lang.runtime import GAMSRuntime, Match
 from opengams.reporting.listing import generate_listing
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.external import export_cplex_lp, export_mps
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import solve_sparse
 from opengams.solvers.registry import LARGE_MCP, SolverRegistry
 
-HAS_IPOPT = all(importlib.util.find_spec(name) for name in ("numpy", "cyipopt"))
+HAS_IPOPT = IPOPTSolver().is_available()
 SOLVERS = ("mcp", "ipopt") if HAS_IPOPT else ("mcp",)
 MANAGE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 INF = math.inf
@@ -873,7 +873,7 @@ class RoutingTests(unittest.TestCase):
             result = registry.solve(problem(n))
             self.assertEqual(((first.calls, second.calls), result.solver_name, result.is_optimal), (calls, chosen, True))
 
-    @unittest.skipUnless(HAS_IPOPT, "cyipopt not installed")
+    @unittest.skipUnless(HAS_IPOPT, "IPOPT not installed")
     def test_large_model_uses_ipopt(self):
         result = outcome(run(ECONOMY.format(n=400, density=0.01)))
         self.assertEqual((result.solver_name, result.model_status), ("ipopt", ModelStatus.OPTIMAL), result.message)

@@ -30,6 +30,7 @@ from opengams.lang.lhs import parse_input, run_lhs, sample
 from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import Preprocessor, preprocess_gams
 from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import SolverRegistry
 from opengams.studio.server import handle_run_request
 
@@ -38,7 +39,7 @@ def has(*modules):
     return all(importlib.util.find_spec(module) for module in modules)
 
 
-HAS_OPENPYXL, HAS_IPOPT = has("openpyxl"), has("cyipopt", "numpy")
+HAS_OPENPYXL, HAS_IPOPT = has("openpyxl"), IPOPTSolver().is_available()
 
 
 class WorkDir(unittest.TestCase):

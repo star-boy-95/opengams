@@ -1,0 +1,45 @@
+Third-party components in opengams-ipopt
+========================================
+
+The Python wrapper code in ``opengams-ipopt`` is licensed under the MIT License
+(see ``LICENSE``).
+
+Prebuilt binary wheels of ``opengams-ipopt`` bundle compiled native shared
+libraries from upstream open-source projects inside ``opengams_ipopt/_libs/``.
+Full verbatim license texts for every bundled library are shipped inside the
+wheel under ``opengams_ipopt-*.dist-info/licenses/licenses/`` (staged from
+``licenses/`` at wheel build time).
+
+Bundled upstream components typically include:
+
+1. Ipopt (Interior Point Optimizer, COIN-OR)
+   - Upstream & source code: https://github.com/coin-or/Ipopt
+   - License: Eclipse Public License 2.0 (EPL-2.0)
+   - Source availability notice (EPL-2.0 Section 3.2): Complete corresponding
+     source code for the bundled Ipopt release is available from the upstream
+     COIN-OR repository (https://github.com/coin-or/Ipopt) and the corresponding
+     conda-forge feedstock recipe (https://github.com/conda-forge/ipopt-feedstock).
+
+2. MUMPS (MUltifrontal Massively Parallel sparse direct Solver, sequential build)
+   - Upstream: https://mumps-solver.org/
+   - License: CeCILL-C
+
+3. BLAS / LAPACK (Reference Netlib BLAS/LAPACK or OpenBLAS, single-threaded)
+   - Upstream: https://netlib.org/lapack/ and/or https://github.com/OpenMathLib/OpenBLAS
+   - License: BSD-3-Clause
+
+4. METIS / SCOTCH (graph ordering libraries, when linked by MUMPS)
+   - Upstream: https://github.com/KarypisLab/METIS (Apache-2.0)
+   - Upstream: https://gitlab.inria.fr/scotch/scotch (CeCILL-C)
+
+5. Compiler and Fortran/C++ runtime libraries (platform-dependent)
+   - GCC runtime libraries (libgfortran, libquadmath, libgcc_s, libstdc++, libgomp):
+     GPL-3.0-or-later WITH GCC-exception-3.1
+   - LLVM runtime libraries (libomp, libflang, when bundled):
+     Apache-2.0 WITH LLVM-exception
+   - MinGW-w64 runtime libraries (on Windows, when bundled):
+     ZPL-2.1 / MIT
+
+Refer to ``LICENSES_MANIFEST.txt`` and the individual verbatim license files in
+the wheel's ``dist-info/licenses/licenses/`` directory for the exact package
+versions and license texts included in a given wheel build.
