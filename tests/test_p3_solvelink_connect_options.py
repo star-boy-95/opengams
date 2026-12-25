@@ -743,11 +743,15 @@ class Transformations(ConnectCase):
             ("name: [s1, s1], newName: q", "occurs twice"), ("name: [v], newName: q, asParameter: true", "name a suffix"),
             ("name: [v], newName: q, aggregationMethod: sum", "only for parameters"), ("name: [s1], newName: q, asSet: true, asParameter: true", "exclude"),
             ("name: [s1], newName: q(k), asSet: true, text: '{j}'", "refers to {j}"), ("name: i(i), newName: q(i), text: '{k}'", "refers to {k}"),
+            ("name: [zero], newName: q(i), asSet: true, text: '{j}'", "refers to {j}"),  # a zero gives no record, but the text is still wrong
+            ("name: [zero], newName: q(i), asSet: true, text: '{i} {element_text} {j}'", "refers to {j}"),
             ("name: 'p(i,j)', newName: q, asSet: true", "a set needs an index"), ("name: 'nosuch(i)', newName: q(i)", "nosuch is not in"),
         ):
             with self.subTest(options=options):
                 self.refused(f"- GAMSReader:\n- Projection: {{{options}}}", message, head=self.HEAD)
         self.refused("- GAMSReader:\n- Projection: {name: 'p(i,j)', newName: 'q(i,j)', nosuch: 1}", "option nosuch", NotSupportedError, self.HEAD)
+        for symbols, options in (("Set i / a /; Parameter p(i) / a 0 /;", "asSet: true, "), ("Set i / a /, p(i) / /;", "")):  # p has no records
+            self.refused(f"- GAMSReader:\n- Projection: {{name: p(i), newName: q(i), {options}text: '{{k}}'}}", "refers to {k}", head=symbols)
         self.refused("- GAMSReader:\n- Projection: {name: p(i), newName: q, aggregationMethod: sum}", "sum is undefined",
                      head="Set i / a, b /; Parameter p(i) / a inf, b -inf /;")
 

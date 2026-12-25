@@ -469,6 +469,9 @@ def project(db: ConnectDatabase, options: Options) -> None:
         raise OpenGAMSError(f"Connect: {where}: name a suffix, as in {name}.l, to turn {name} into a parameter")
     if text is not None and not as_set and kind != "set":
         raise OpenGAMSError(f"Connect: {where}: text is only for sets")
+    for index in re.findall(r"\{(\w+)\}", text or ""):  # also if there is no record that would get the text
+        if index != "element_text" and index not in indices:
+            raise OpenGAMSError(f"Connect: {where}: text refers to {{{index}}}, which is no index of {given!r}")
 
     places = [indices.index(index) for index in wanted] + [source.dim] * len(extra)
 
@@ -479,8 +482,6 @@ def project(db: ConnectDatabase, options: Options) -> None:
         def insert(match: re.Match[str]) -> str:
             if match[1] == "element_text":
                 return value if kind == "set" else special_name(value) or str(value) if kind == "par" else ""
-            if match[1] not in indices:
-                raise OpenGAMSError(f"Connect: {where}: text refers to {match[0]}, which is no index of {given!r}")
             return key[indices.index(match[1])]
 
         return re.sub(r"\{(\w+)\}", insert, text)
