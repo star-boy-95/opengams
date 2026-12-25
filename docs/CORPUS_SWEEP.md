@@ -259,7 +259,7 @@ docker run --rm -v "$PWD:/work" -w /work python:3.13-trixie bash -euo pipefail -
   apt-get update -qq
   apt-get install -y -qq coinor-libipopt-dev pkg-config glpk-utils
   apt-cache policy coinor-bonmin coinor-libbonmin4t64 coinor-libbonmin-dev || true
-  pip install -e ".[solvers,ipopt,excel]"
+  pip install -e ".[solvers,excel]" "cyipopt>=1.4" "numpy>=1.24"
   python -I scripts/corpus_sweep.py --compare-solvers --builtin
 '
 ```

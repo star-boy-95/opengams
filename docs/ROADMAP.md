@@ -99,7 +99,7 @@ Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py`
 - Core `dependencies = []` (zero mandatory dependencies).
 - Optional extras:
   - `opengams[solvers]`: `scipy>=1.11`, `highspy>=1.7`
-  - `opengams[ipopt]`: `cyipopt>=1.4`, `numpy>=1.24` (EPL-2.0 external dependency; zero code copied)
+  - `opengams[ipopt]`: `opengams-ipopt>=0.4.0` (`cyipopt>=1.4` where no wheel exists), `numpy>=1.24` (EPL-2.0 external dependency; zero code copied)
   - `opengams[excel]`: `openpyxl>=3.1`
   - `opengams[manage]`: combines `solvers`, `ipopt`, `excel`, and binary GDX support.
 

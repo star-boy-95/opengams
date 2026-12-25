@@ -341,7 +341,7 @@ OpenGAMS's built-in `mcp` solver requires zero optional dependencies and is idea
 
 When your CGE or multi-region equilibrium model exceeds **500 equations** (for example, national dynamic CGE models such as MANAGE-WB with ~9,500 equations per year):
 
-1. Install the optional IPOPT extra (alongside the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`):
+1. Install the optional IPOPT extra (on platforms without an `opengams-ipopt` wheel it also needs the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`):
    ```bash
    pip install "opengams[ipopt]"
    ```

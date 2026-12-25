@@ -963,7 +963,8 @@ class TestBuildIpoptWheelsWorkflow(unittest.TestCase):
 
         # All 4 target OSes and wheel platform tags.
         for required in (
-            "macos-14",
+            "macos-15",
+            'CONDA_OVERRIDE_OSX: "14.0"',
             "macosx_14_0_arm64",
             "ubuntu-24.04",
             "manylinux_2_28_x86_64",
@@ -976,6 +977,62 @@ class TestBuildIpoptWheelsWorkflow(unittest.TestCase):
             "bundle_ipopt.py",
         ):
             self.assertIn(required, text, f"Workflow missing expected token {required!r}")
+
+
+class TestPublishIpoptWorkflow(unittest.TestCase):
+    """Static checks for .github/workflows/publish-ipopt.yml."""
+
+    def test_dispatch_only_pinned_scoped_and_checks_the_build_run(self) -> None:
+        workflows = REPO_ROOT / ".github" / "workflows"
+        text = (workflows / "publish-ipopt.yml").read_text(encoding="utf-8")
+        publish_text = (workflows / "publish.yml").read_text(encoding="utf-8")
+
+        triggers = text.split("\non:\n", 1)[1].split("\npermissions: {}\n", 1)[0]
+        self.assertEqual(re.findall(r"^  (\w+):", triggers, re.MULTILINE), ["workflow_dispatch"])
+
+        uses = re.compile(r"uses:\s*(\S+@[0-9a-f]{40} # \S+)")
+        self.assertEqual(len(uses.findall(text)), text.count("uses:"))
+        self.assertLessEqual(set(uses.findall(text)), set(uses.findall(publish_text)))
+
+        verify, publish = text.split("\n  publish:\n")
+        self.assertNotIn("id-token", verify.split("\njobs:\n")[1])
+        self.assertIn("    permissions:\n      id-token: write\n    steps:", publish)
+        self.assertIn("needs: verify", publish)
+        self.assertIn("name: pypi", publish)
+
+        self.assertEqual(text.count("${{ inputs.run_id }}"), 2)  # env + artifact run-id, never shell
+        for required in (
+            "RUN_ID: ${{ inputs.run_id }}",
+            "=~ ^[0-9]+$",
+            ".repository.full_name == $repo",
+            '.path == ".github/workflows/build-ipopt-wheels.yml"',
+            '.conclusion == "success"',
+            '.head_branch == "main"',
+            '.event == "workflow_dispatch" or .event == "push"',
+            "twine check --strict",
+        ):
+            self.assertIn(required, verify)
+
+
+class TestIpoptExtraMarkers(unittest.TestCase):
+    """Every platform gets exactly one of the opengams-ipopt wheel or cyipopt."""
+
+    def test_markers_partition_platforms_in_all_three_extras(self) -> None:
+        text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+        wheels = re.findall(r'"opengams-ipopt>=([^;]+); (.+)",', text)
+        fallbacks = re.findall(r'"cyipopt>=1\.4; (.+)",', text)
+        self.assertEqual((len(wheels), len(fallbacks)), (3, 3))
+        version = (REPO_ROOT / "packages" / "opengams-ipopt" / "opengams_ipopt" / "_version.py").read_text(encoding="utf-8")
+        with_wheel = {("darwin", "arm64"), ("linux", "x86_64"), ("linux", "aarch64"), ("win32", "AMD64")}
+        others = {("darwin", "x86_64"), ("linux", "ppc64le"), ("win32", "ARM64"), ("freebsd14", "amd64")}
+        for (floor, wheel), fallback in zip(wheels, fallbacks):
+            self.assertIn(f'__version__ = "{floor}"', version)
+            for system, machine in with_wheel | others:
+                env = {"sys_platform": system, "platform_machine": machine}
+                # These PEP 508 markers are also valid Python expressions.
+                got = (eval(wheel, {}, env), eval(fallback, {}, env))
+                expected = (system, machine) in with_wheel
+                self.assertEqual(got, (expected, not expected), env)
 
 
 if __name__ == "__main__":

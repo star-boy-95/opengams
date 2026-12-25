@@ -52,7 +52,7 @@ jobs:
           if apt-cache show coinor-bonmin >/dev/null 2>&1; then
             apt-get install -y -qq coinor-bonmin || true
           fi
-          pip install -e ".[solvers,ipopt,excel]"
+          pip install -e ".[solvers,excel]" "cyipopt>=1.4" "numpy>=1.24"
           # Best-effort optional backends if wheels are available for this platform/Python
           pip install pyscipopt clarabel || true
           python -m opengams solvers

@@ -11,7 +11,7 @@ An open-source, MIT-licensed, zero-dependency implementation of the **General Al
 
 - **Run existing `.gms` models with zero core dependencies.** Requires only Python 3.10+ for parsing, preprocessing, sparse execution, binary GDX v7, built-in solvers, `.lst` listings, and Studio.
 - **Zero silent wrong answers.** Every `LP`, `MIP`, `NLP`, `CNS`, `MCP`, and `MINLP` result is verified against the model as written — using exact rational arithmetic and outward-rounded interval arithmetic rather than trusting floating-point solver tolerances.
-- **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `pyscipopt`, `clarabel`, `glpsol`, `ipopt` (`cyipopt`), `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
+- **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `pyscipopt`, `clarabel`, `glpsol`, `ipopt`, `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
 - **Safe by default.** External execution (`$call`, `execute`, embedded Python/Connect) requires explicit `--allow-exec`, and **OpenGAMS Studio** runs sandboxed on loopback with CSRF and DNS-rebinding defenses.
 
 ## Feature Overview
@@ -44,7 +44,7 @@ pip install opengams
 pip install "opengams[solvers]"   # HiGHS (highspy) and SciPy
 pip install "opengams[scip]"      # SCIP global LP/MIP/QCP/NLP/MINLP solver (pyscipopt)
 pip install "opengams[clarabel]"  # Clarabel conic LP/RMIP/convex QCP solver (clarabel + scipy)
-pip install "opengams[ipopt]"     # IPOPT (cyipopt + numpy); requires system IPOPT library
+pip install "opengams[ipopt]"     # IPOPT (bundled opengams-ipopt wheel + numpy; see docs/GETTING_STARTED.md)
 pip install "opengams[excel]"     # Built-in gdxxrw and Excel Connect agents (openpyxl)
 pip install "opengams[manage]"    # MANAGE-WB workflow stack (solvers + ipopt + excel)
 pip install "opengams[all]"       # All optional solver and Excel extras (solvers + scip + clarabel + ipopt + excel)
