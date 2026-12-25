@@ -196,6 +196,16 @@ class QuadPoly:
         total += math.fsum(float(c) * x[i] * x[j] for (i, j), c in self.quad.items())
         return total
 
+    def eval_exact(self, x_frac: Sequence[Fraction]) -> Fraction:
+        total = self.const
+        for col, c in self.lin.items():
+            if c:
+                total += c * x_frac[col]
+        for (i, j), c in self.quad.items():
+            if c:
+                total += c * x_frac[i] * x_frac[j]
+        return total
+
 
 def extract_quadratic_poly(eq: EquationIR) -> QuadPoly:
     """Extract an exact QuadPoly representing (lhs - rhs) of an EquationIR.
@@ -1115,8 +1125,11 @@ def _reconstruct_primal(
         primal[orig_col] = _clean_zero(x_eff[eff_idx])
     if spec.obj_eq_row is not None and spec.obj_eq_poly is not None:
         primal[problem.objective_col] = 0.0
-        rest_val = spec.obj_eq_poly.eval_float(primal)
-        obj_val = -rest_val / spec.obj_eq_az
+        try:
+            rest_exact = spec.obj_eq_poly.eval_exact([Fraction(v) for v in primal])
+            obj_val = float(-rest_exact / as_written(spec.obj_eq_az))
+        except (OverflowError, ZeroDivisionError, ValueError):
+            return []
         if not math.isfinite(obj_val):
             return []
         primal[problem.objective_col] = _clean_zero(obj_val)
@@ -1737,64 +1750,96 @@ def _compute_convex_dual_lower_bound(
     Returns ``(lower_bound, reason, g_vec, lam_lo, lam_up, h_rows)``.
     """
     # 1. Exact value L(x*), gradient g = grad L(x*), term scales, and symmetric PSD Hessian H_L
-    l_terms: list[float] = [obj_poly.eval_float(x_v)]
-    g_terms: list[list[float]] = [[] for _ in range(m)]
+    # Computed in exact Fraction arithmetic and converted to float only after summing so large
+    # expanded quadratic linear-shift terms (2*a*k) cannot round away small linear slopes (-s).
+    x_frac = [Fraction(v) for v in x_v]
+    l_exact = obj_poly.eval_exact(x_frac)
+    g_exact: list[Fraction] = [_ZERO] * m
+    g_abs_exact: list[Fraction] = [_ZERO] * m
+    h_exact: list[dict[int, Fraction]] = [{} for _ in range(m)]
     h_rows: list[dict[int, float]] = [{} for _ in range(m)]
 
-    def _accum_poly(poly: QuadPoly, weight: float) -> None:
-        if weight == 0.0:
+    def _accum_poly(poly: QuadPoly, weight: Fraction) -> None:
+        if not weight:
             return
         for col, c in poly.lin.items():
-            g_terms[col].append(weight * float(c))
-        for (a, b), c in poly.quad.items():
-            wf = weight * float(c)
-            if wf == 0.0:
+            if not c:
                 continue
+            term = weight * c
+            g_exact[col] += term
+            g_abs_exact[col] += abs(term)
+        for (a, b), c in poly.quad.items():
+            if not c:
+                continue
+            wf = weight * c
             if a == b:
-                h_aa = 2.0 * wf
-                h_rows[a][a] = h_rows[a].get(a, 0.0) + h_aa
-                g_terms[a].append(h_aa * x_v[a])
+                h_aa = 2 * wf
+                h_exact[a][a] = h_exact[a].get(a, _ZERO) + h_aa
+                term = h_aa * x_frac[a]
+                g_exact[a] += term
+                g_abs_exact[a] += abs(term)
             else:
-                h_rows[a][b] = h_rows[a].get(b, 0.0) + wf
-                h_rows[b][a] = h_rows[b].get(a, 0.0) + wf
-                g_terms[a].append(wf * x_v[b])
-                g_terms[b].append(wf * x_v[a])
+                h_exact[a][b] = h_exact[a].get(b, _ZERO) + wf
+                h_exact[b][a] = h_exact[b].get(a, _ZERO) + wf
+                t_a = wf * x_frac[b]
+                t_b = wf * x_frac[a]
+                g_exact[a] += t_a
+                g_exact[b] += t_b
+                g_abs_exact[a] += abs(t_a)
+                g_abs_exact[b] += abs(t_b)
 
-    _accum_poly(obj_poly, 1.0)
+    _accum_poly(obj_poly, _ONE)
     for poly, u_val in zip(eq_polys, u_eq):
         if u_val != 0.0:
-            l_terms.append(u_val * poly.eval_float(x_v))
-            _accum_poly(poly, u_val)
+            u_f = Fraction(u_val)
+            l_exact += u_f * poly.eval_exact(x_frac)
+            _accum_poly(poly, u_f)
     for poly, u_val in zip(ineq_polys, u_ineq):
         if u_val > 0.0:
-            l_terms.append(u_val * poly.eval_float(x_v))
-            _accum_poly(poly, u_val)
+            u_f = Fraction(u_val)
+            l_exact += u_f * poly.eval_exact(x_frac)
+            _accum_poly(poly, u_f)
 
-    l_val = math.fsum(l_terms)
-    g_vec = [math.fsum(terms) for terms in g_terms]
-    grad_term_scale = [math.fsum(abs(t) for t in terms) for terms in g_terms]
+    try:
+        l_val = float(l_exact)
+        g_vec = [float(g) for g in g_exact]
+        grad_term_scale = [float(s) for s in g_abs_exact]
+        for j in range(m):
+            for k, hv in h_exact[j].items():
+                if hv:
+                    h_rows[j][k] = float(hv)
+    except OverflowError:
+        return -math.inf, "Lagrangian value/gradient overflow", [0.0] * m, [0.0] * m, [0.0] * m, h_rows
     if not math.isfinite(l_val) or not all(math.isfinite(v) for v in g_vec):
         return -math.inf, "non-finite Lagrangian value or gradient", g_vec, [0.0] * m, [0.0] * m, h_rows
 
     # 2. Active bound multipliers lambda^L >= 0, lambda^U >= 0
     lam_lo = [0.0] * m
     lam_up = [0.0] * m
-    bound_pen_terms: list[float] = []
+    l_tilde_exact = l_exact
+    r_exact: list[Fraction] = [_ZERO] * m
     r_vec = [0.0] * m
     for j in range(m):
+        gj_exact = g_exact[j]
         gj = g_vec[j]
         lo_j, up_j = bounds_v[j]
-        if at_lo[j] and gj > 0.0:
+        if at_lo[j] and gj_exact > 0:
             lam_lo[j] = gj
-            bound_pen_terms.append(-gj * (x_v[j] - lo_j))
+            l_tilde_exact -= gj_exact * (x_frac[j] - Fraction(lo_j))
+            r_exact[j] = _ZERO
             r_vec[j] = 0.0
-        elif at_up[j] and gj < 0.0:
+        elif at_up[j] and gj_exact < 0:
             lam_up[j] = -gj
-            bound_pen_terms.append((-gj) * (x_v[j] - up_j))
+            l_tilde_exact += (-gj_exact) * (x_frac[j] - Fraction(up_j))
+            r_exact[j] = _ZERO
             r_vec[j] = 0.0
         else:
+            r_exact[j] = gj_exact
             r_vec[j] = gj
-    l_tilde = l_val + math.fsum(bound_pen_terms)
+    try:
+        l_tilde = float(l_tilde_exact)
+    except OverflowError:
+        return -math.inf, "bound-augmented Lagrangian overflow", g_vec, lam_lo, lam_up, h_rows
     if not math.isfinite(l_tilde):
         return -math.inf, "non-finite bound-augmented Lagrangian", g_vec, lam_lo, lam_up, h_rows
 
@@ -1835,18 +1880,27 @@ def _compute_convex_dual_lower_bound(
                 return -math.inf, "non-finite Hessian completion step", g_vec, lam_lo, lam_up, h_rows
             delta[j] = dj
 
-    # Compute exact residual r_rem = r + H_L @ delta and quadratic completion term 0.5 * delta^T H_L delta
+    # Compute exact residual r_rem = r + H_L @ delta and quadratic completion term 0.5 * delta^T H_L delta in Fraction
+    delta_frac = [Fraction(d) for d in delta]
     r_rem = [0.0] * m
     delta_term_scale = [0.0] * m
-    quad_terms: list[float] = []
-    for j in range(m):
-        hd_terms = [h_jk * delta[k] for k, h_jk in h_rows[j].items() if delta[k] != 0.0]
-        hd_j = math.fsum(hd_terms)
-        r_rem[j] = r_vec[j] + hd_j
-        delta_term_scale[j] = abs(r_vec[j]) + math.fsum(abs(t) for t in hd_terms)
-        if delta[j] != 0.0:
-            quad_terms.append(delta[j] * hd_j)
-    quad_val = 0.5 * math.fsum(quad_terms)
+    quad_exact = _ZERO
+    try:
+        for j in range(m):
+            hd_exact = _ZERO
+            scale_exact = abs(r_exact[j])
+            for k, h_jk in h_exact[j].items():
+                if delta_frac[k] and h_jk:
+                    prod = h_jk * delta_frac[k]
+                    hd_exact += prod
+                    scale_exact += abs(prod)
+            r_rem[j] = float(r_exact[j] + hd_exact)
+            delta_term_scale[j] = float(scale_exact)
+            if delta_frac[j]:
+                quad_exact += delta_frac[j] * hd_exact
+        quad_val = float(quad_exact / 2)
+    except OverflowError:
+        return -math.inf, "quadratic completion overflow", g_vec, lam_lo, lam_up, h_rows
     if not math.isfinite(quad_val):
         return -math.inf, "non-finite quadratic completion term", g_vec, lam_lo, lam_up, h_rows
     if quad_val < -1e-9 * max(1.0, abs(l_tilde)):
