@@ -1,4 +1,4 @@
-"""MANAGE-WB's baseline run.gms for Ghana, 2015-2050, against the GAMS reference run (#17).
+"""MANAGE-WB's baseline run.gms for Ghana, 2015-2050, against the GAMS reference run.
 
 BaselineTests needs private files that are never part of this repository, and is skipped without them:
   OPENGAMS_MANAGE_WB_DIR   a patched MANAGE-WB checkout (the test works on a copy)
@@ -6,7 +6,7 @@ BaselineTests needs private files that are never part of this repository, and is
                            reference/BaseBridge_GHA_GTAP_9.xlsx from the same GAMS run
 
 The run starts from the bridge file of the reference, because the QCP that balances the SAM is so flat
-that solvers stop at visibly different points (docs/ROADMAP.md, "M5 results"). test_m4_gtapsam.py
+that solvers stop at visibly different points (see docs/ROADMAP.md). test_m4_gtapsam.py
 covers that step. The other classes are synthetic and always run.
 """
 

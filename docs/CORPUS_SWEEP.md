@@ -19,7 +19,7 @@ A sweep takes one to two minutes. The first run also downloads about 25 MB.
 
 ## Results
 
-304 programs; "before" is `main` at `c1f88d1`.
+304 programs; "before" is `main` at `c1f88d1` and "after" is the P2 commit (`c9bd303`), prior to P3 adding `MINLP`/`MIQCP` support in `v0.3.0`.
 
 | Outcome | Before | After |
 |---|---:|---:|

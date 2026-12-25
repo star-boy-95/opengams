@@ -64,7 +64,7 @@ Replace the single-pass 130-line `preprocess_gams()` in `opengams/lang/lexer.py`
   - Benchmark M1 (`qcp.gms`, `cns.gms`) and M4 (`gtapSamV6.gms` full data load + instantiation) before building M5/M6.
   - Target budget: full 36-year baseline (2015–2050, 9,452 eqs/year) in **< 10 minutes** wall-clock time (GAMS reference: ~30s). If pure-Python dictionary/hash-join generation projects > 6 minutes across 36 years, introduce a NumPy/compiled sparse-kernel core before M5.
 
-- **M4 benchmark (December 2026, 8-thread ThinkPad laptop in use by other jobs, Python 3.12; median of three runs):**
+- **M4 benchmark (December 2026, 8-thread laptop, Python 3.12; median of three runs):**
 
   | `gtapSamV6.gms`, Ghana | Seconds |
   |---|---:|
@@ -144,7 +144,7 @@ Also in `v0.3.0`: violations hidden by huge constants ([#34](https://github.com/
 
 ### M5 results (December 2026)
 
-`run.gms` runs for Ghana from 2015 to 2050 without GAMS and meets every M5 target, with the tolerances above. `tests/test_m5_baseline.py` checks it; it needs the private kit and starts from `reference/BaseBridge_GHA_GTAP_9.xlsx`, the bridge file of the GAMS run.
+`run.gms` runs for Ghana from 2015 to 2050 without GAMS and meets every M5 target, with the tolerances above. `tests/test_m5_baseline.py` checks it; it requires external fixture files (`OPENGAMS_MANAGE_KIT_DIR`) and starts from `reference/BaseBridge_GHA_GTAP_9.xlsx`, the bridge file of the GAMS run.
 
 | Worst relative error | Years | Limit | Result |
 |---|---|---:|---:|
@@ -191,14 +191,14 @@ Looser IPOPT tolerances would come closer to the reference in `gdpmp`, but not r
 
 #### Where the remaining 6.6e-5 come from
 
-The reference run read its bridge file with a stand-in for GDXXRW (the kit's `gdxxrw.py`), which leaves out labels that are blank in one header level. That drops 72 records, `actPar(a,"depr","")` and `actPar(a,"physProd","")`: the depreciation rates and the physical output of the sectors. GDXXRW is documented to read such a cell as an empty label, and OpenGAMS does so. As an experiment, the same 72 records were left out in OpenGAMS too. Then `gdpmp` agrees within 4e-9 and `xp` within 6e-8 in all years. Everything else read from the workbook agrees with the GDX file of the GAMS run: 46 symbols, with values within 5e-15.
+The reference run read its bridge file with a stand-in for GDXXRW (an external `gdxxrw.py` script), which leaves out labels that are blank in one header level. That drops 72 records, `actPar(a,"depr","")` and `actPar(a,"physProd","")`: the depreciation rates and the physical output of the sectors. GDXXRW is documented to read such a cell as an empty label, and OpenGAMS does so. As an experiment, the same 72 records were left out in OpenGAMS too. Then `gdpmp` agrees within 4e-9 and `xp` within 6e-8 in all years. Everything else read from the workbook agrees with the GDX file of the GAMS run: 46 symbols, with values within 5e-15.
 
 ---
 
 ## 5. Known Traps, Security & Data-Handling Rules
 
-1. **No GTAP / kit data in git**: `fixtures/qcp.gms`, `fixtures/cns.gms`, `reference/*` (CSV, XLSX and GDX files), and MANAGE-WB `dat/*.gdx` are **never committed** to this repository. Integration tests read `OPENGAMS_MANAGE_KIT_DIR` and `OPENGAMS_MANAGE_WB_DIR` and skip cleanly when unset; CI tests use synthetic models.
-2. **Independent clean-room implementation**: Use public GAMS documentation, open-source `GAMS-dev/gdx`, and the supplied kit only. Never use the project owner's GAMS licence or copy/decompile GAMS files.
+1. **No GTAP / proprietary fixture data in git**: `fixtures/qcp.gms`, `fixtures/cns.gms`, `reference/*` (CSV, XLSX and GDX files), and MANAGE-WB `dat/*.gdx` are **never committed** to this repository. Integration tests read `OPENGAMS_MANAGE_KIT_DIR` and `OPENGAMS_MANAGE_WB_DIR` and skip cleanly when unset; CI tests use synthetic models.
+2. **Independent clean-room implementation**: Use public GAMS documentation and open-source `GAMS-dev/gdx` only. Never copy or decompile proprietary GAMS files.
 3. **Never tune tolerances or reference values to force a pass**: If a target appears inconsistent, stop, report evidence, and consult the owner.
 4. **Known MANAGE-WB behavioral invariants**:
    - `$` on `EPS` is `True`; sum of `EPS`-only terms stays `EPS`; division by `EPS` errors.
@@ -206,4 +206,4 @@ The reference run read its bridge file with a stand-in for GDXXRW (the kit's `gd
    - `m_ghgInv` is infeasible for Ghana in the reference run and the model continues — preserve exact behavior.
    - `solvestat`, `modelstat`, and `walras` control retry loops in `run.gms` — exact GAMS status codes are mandatory.
    - Hard-coded `conopt4` maps to `ipopt` with an explicit log notice.
-5. **PR & Audit Discipline**: Branch from `main`, use Conventional Commits, keep all existing tests green (`57/57`+), update [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md) with every PR, and open focused PRs for owner review (never self-merge).
+5. **PR & Audit Discipline**: Branch from `main`, use Conventional Commits, keep all existing tests green, update [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md) with every PR, and open focused PRs for maintainer review (never self-merge).

@@ -1,4 +1,4 @@
-"""M2 preprocessor tests (#9, #10, #11).
+"""Preprocessor tests.
 
 Expected values follow the GAMS documentation, chapters "Dollar Control Options" and "The GAMS
 Call". The last class runs on a MANAGE-WB checkout and is skipped unless OPENGAMS_MANAGE_WB_DIR

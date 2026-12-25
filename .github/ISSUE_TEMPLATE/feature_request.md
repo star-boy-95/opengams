@@ -1,6 +1,6 @@
 ---
 name: Feature Request
-about: Propose a GAMS language construct, solver backend, API, or Studio enhancement
+about: Propose a GAMS language construct, solver backend, ETL agent, API, or Studio enhancement
 title: "feat: "
 labels: ["enhancement"]
 ---
@@ -11,8 +11,8 @@ labels: ["enhancement"]
 
 ### Proposed Design
 
-<!-- Syntax, API signature, or behavior expected. -->
+<!-- Syntax, CLI flag, Connect agent option, API signature, or expected behavior. -->
 
 ### GAMS Reference (if applicable)
 
-<!-- Link to relevant GAMS documentation or model example. -->
+<!-- Link to public GAMS documentation or open-source model example. Please do not paste proprietary data. -->

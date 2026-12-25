@@ -1,4 +1,4 @@
-"""Milestone 1: deep expression chains, CNS models, smooth NCP functions, sparse derivatives and IPOPT."""
+"""Deep expression chains, CNS models, smooth NCP functions, sparse derivatives and IPOPT."""
 
 from __future__ import annotations
 

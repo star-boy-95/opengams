@@ -1,8 +1,7 @@
-"""Adversarial regression tests and randomized verification gates covering all Opus 5.6 and Astra 6.3 audit findings."""
+"""Adversarial regression tests and randomized verification gates for solvers, language, and I/O."""
 
 from __future__ import annotations
 
-import io
 import itertools
 import json
 import math
@@ -20,7 +19,6 @@ from opengams import (
     Parameter,
     Set,
     SolveStatus,
-    Sum,
     Variable,
     log,
     run_gams,
@@ -28,20 +26,17 @@ from opengams import (
     sqrt,
 )
 from opengams.cli import main as cli_main
-from opengams.errors import EvaluationError, LexError, ModelError, OpenGAMSError, ParseError
-from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx, save_ogdx
-from opengams.ir import EqSense, EquationIR, ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType, verify_primal_feasibility
+from opengams.errors import EvaluationError, ModelError, OpenGAMSError, ParseError
+from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
+from opengams.ir import ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType, verify_primal_feasibility
 from opengams.lang.ad import NLBinOp, NLConst, NLVar
 from opengams.solvers.external import (
-    _extract_scipy_lp_duals,
-    _interpret_highs_result,
     _interpret_scipy_mip_result,
     _parse_glpk_solution,
     export_cplex_lp,
     export_mps,
 )
 from opengams.studio.server import (
-    StudioRequestHandler,
     create_studio_server,
     handle_export_request,
     handle_run_request,
@@ -255,7 +250,7 @@ class TestNLPAuditFixes(unittest.TestCase):
         self.assertAlmostEqual(ctx3.solves[0].result.objective_value, 2000000.0 * math.sqrt(2.0), delta=50.0)
 
     def test_h4_h5_h14_ad_constant_unary_domain_and_deep_sum(self) -> None:
-        # Constant unary function inside equation (previously raised KeyError)
+        # Constant unary function inside equation
         ctx = run_gams("""
         Scalar p / 4 /;
         Variable z;
@@ -387,7 +382,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         self.assertAlmostEqual(ctx.solves[0].result.objective_value, 7.0, places=6)
 
     def test_c10_h1_h2_h6_h7_h8_h9_language_rules(self) -> None:
-        # C10/H7: Uncontrolled index and domain typo raise EvaluationError
+        # Uncontrolled index and domain typo raise EvaluationError
         with self.assertRaises(EvaluationError):
             run_gams("Set i / a, b /; Parameter p(i) / a 1 /; Scalar s; s = p(i);")
         with self.assertRaises(EvaluationError):
@@ -395,7 +390,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         with self.assertRaises(EvaluationError):
             run_gams("Set i / a, b /; Parameter p(i) / a 1 /; p(i) = sum(i, p(i));")
 
-        # H1/H10: .fx can be released by .up / .lo
+        # .fx can be released by .up / .lo
         ctx_fx = run_gams("""
         Variable x, z;
         x.fx = 2;
@@ -407,7 +402,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         """)
         self.assertAlmostEqual(ctx_fx.solves[0].result.objective_value, 5.0, places=6)
 
-        # H2/H6: Parallel RHS-first indexed assignment
+        # Parallel RHS-first indexed assignment
         ctx_par = run_gams("""
         Set i / a, b, c /;
         Parameter p(i) / a 1, b 2, c 3 /;
@@ -417,7 +412,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         self.assertAlmostEqual(ctx_par.params["p"].get(("b",)), 1.0)
         self.assertAlmostEqual(ctx_par.params["p"].get(("c",)), 2.0)
 
-        # H9/H4: a false $ifthen block is skipped (supported since M2); indented $(0) is preserved
+        # False $ifthen block is skipped; indented $(0) is preserved
         self.assertNotIn("a", run_gams("$ifthen 1==2\nScalar a / 1 /;\n$endif\n").params)
         ctx_ind = run_gams("""
         Scalar a / 5 /;
@@ -426,7 +421,7 @@ class TestLanguageSemanticsFixes(unittest.TestCase):
         """)
         self.assertAlmostEqual(ctx_ind.params["a"].get(()), 5.0)
 
-        # H5/H8: Quoted tuples, grouping, and power left-associativity + if/else inside parens
+        # Quoted tuples, grouping, power left-associativity, and if/else inside parens
         ctx_misc = run_gams("""
         Set s / 'v1.0', 'v2.0' /;
         Set a / x, y /;

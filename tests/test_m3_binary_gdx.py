@@ -1,4 +1,4 @@
-"""Binary GDX reader and writer (M3). Set OPENGAMS_MANAGE_WB_DIR to also run on real files."""
+"""Binary GDX reader and writer. Set OPENGAMS_MANAGE_WB_DIR to also run on real files."""
 
 import base64
 import glob

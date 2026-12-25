@@ -1,4 +1,4 @@
-"""M4: statement and data syntax at AST level, and the put writing facility on its own."""
+"""Statement and data syntax at AST level, and the put writing facility on its own."""
 
 import math
 import os

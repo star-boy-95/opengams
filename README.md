@@ -1,56 +1,85 @@
 # OpenGAMS
 
-**OpenGAMS** is an MIT-licensed, zero-dependency, open-source implementation of the **General Algebraic Modeling System (GAMS)** ecosystem — combining a `.gms` algebraic modeling language compiler, built-in LP/MIP/NLP solvers with exact automatic differentiation, external open-source solver adapters, a GAMSPy-style Python API (`opengams.api`), an open data interchange format (`OGDX`), a classic Model Library, and an interactive **Studio & MIRO** web IDE.
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/downloads/)
+[![Zero Core Dependencies](https://img.shields.io/badge/Dependencies-zero%20core-brightgreen.svg)](pyproject.toml)
+[![Release v0.3.0](https://img.shields.io/badge/Release-v0.3.0-orange.svg)](CHANGELOG.md)
 
-## Ecosystem Comparison with GAMS
+An open-source, MIT-licensed, zero-dependency implementation of the **General Algebraic Modeling System (GAMS)** ecosystem — combining a `.gms` compiler and preprocessor, built-in LP/MIP/NLP/MCP/MINLP solvers with exact automatic differentiation, optional high-performance external solver adapters, rational and interval solution verification, binary GDX v7 & Excel/Connect ETL, a Python modeling API (`OpenGAMSPy`), and an interactive **Studio & MIRO** web IDE.
 
-| GAMS Commercial Product | OpenGAMS Open-Source Equivalent |
+## Why OpenGAMS?
+
+- **Run existing `.gms` models with zero core dependencies.** Requires only Python 3.10+ for parsing, preprocessing, sparse execution, binary GDX v7, built-in solvers, `.lst` listings, and Studio.
+- **Zero silent wrong answers.** Every `LP`, `MIP`, `NLP`, `CNS`, `MCP`, and `MINLP` result is verified against the model as written — using exact rational arithmetic and outward-rounded interval arithmetic rather than trusting floating-point solver tolerances.
+- **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `glpsol`, `ipopt` (`cyipopt`), `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
+- **Safe by default.** External execution (`$call`, `execute`, embedded Python/Connect) requires explicit `--allow-exec`, and **OpenGAMS Studio** runs sandboxed on loopback with CSRF and DNS-rebinding defenses.
+
+## Feature Overview
+
+| Capability | OpenGAMS `v0.3.0` |
 | --- | --- |
-| **GAMS Language (`.gms`)** | Full recursive-descent parser & algebraic instantiator (`opengams.lang`) supporting Sets, Aliases, Scalars, Parameters, Tables, Variables, Equations, `$` conditionals, `sum`/`prod`/`smin`/`smax`, lead/lag (`t-1`, `t++1`), `ord`/`card`/`sameas`, `Loop`, `If`, `Display`, and a full `$` preprocessor (includes, macros, scoped variables, tagged conditionals). |
-| **GAMS Solvers** | Solver-independent IR with **built-in zero-dependency solvers**: Two-Phase Simplex (`simplex`, exact primals & duals), Branch-and-Bound (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`, exact reverse-mode AD), a branch and bound for MINLP and MIQCP that only calls proven results optimal (`minlp`), and a semismooth Newton method for complementarity problems (`mcp`) — plus auto-detected external adapters for **HiGHS**, **SciPy**, **GLPK**, and **IPOPT** (NLP/QCP/DNLP/MCP/CNS with exact sparse Jacobian and Hessian), and standard `.lp` / `.mps` export. |
-| **GAMSPy** | Native Python modeling API (`Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum`) with operator overloading and `.to_gams()` export. |
-| **GAMS Studio + MIRO** | Built-in zero-dependency local web IDE (`opengams studio`) with model library, live `.lst` viewer, primal/dual solution tables, charts, and auto-generated MIRO scenario runner. |
-| **GDX (Binary)** | Pure-Python reader and writer for binary **GDX** version 7, and **OGDX**, open, human-readable JSON & CSV (`$load`, `execute_load`, `execute_unload`, `save_ogdx`, `load_ogdx`). |
-| **GDXXRW** | Built-in replacement for `$call gdxxrw` and `execute 'gdxxrw ...'` (`pip install opengams[excel]`, needs `--allow-exec`). |
-| **Embedded Code** | `$onEmbeddedCode Python:` and `embeddedCode Python:` with `gams.get`, `gams.set` and `gams.db`, parts of `gams.transfer`, and GAMS Connect for CSV, GDX, Excel and transformations (needs `--allow-exec`). |
-| **GAMS Listing (`.lst`)** | Authentic `.lst` report generator with equation listing, model statistics, solve summary, equation/variable levels & marginals, and formatted `Display` tables. |
+| **Model Types** | `LP`, `MIP`, `RMIP`, `NLP`, `DNLP`, `QCP`, `CNS`, `MCP`, `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP` |
+| **Built-in Solvers (zero deps)** | Two-Phase Simplex (`simplex`), Branch-and-Bound MIP (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`), Branch-and-Bound MINLP/MIQCP (`minlp`), Semismooth Newton MCP/CNS (`mcp`) |
+| **Optional External Solvers** | **HiGHS** (`highs`), **SciPy** (`scipy`), **GLPK** (`glpk`), **IPOPT** (`ipopt` with exact sparse Jacobian & Hessian), **Bonmin** (`bonmin` executable adapter, solutions verified without claiming global optimality) |
+| **GAMS Language (`.gms`)** | Full `$` preprocessor (macros, includes, tagged conditionals, `$onDelim`, `$onEps`, Windows-1252 fallback), sparse hash-indexed execution, exact `EPS`/`NA`/`UNDF`/`±INF` arithmetic, `Loop`/`If`/`While`/`For`/`Repeat`, `File`/`Put`, `.lst` reporting, `.lp`/`.mps` export |
+| **Data Exchange (GDX & OGDX)** | Pure-Python binary **GDX v7** reader/writer (compressed & uncompressed, acronyms, domains, projections) plus human-readable **OGDX** JSON/CSV |
+| **Excel & Connect ETL** | Built-in `gdxxrw` replacement on `openpyxl` (including in-process evaluation of common formulas without cached values) and **GAMS Connect** agents (`CSVReader`/`Writer`, `GDXReader`/`Writer`, `GAMSReader`/`Writer`, `PandasExcelReader`/`Writer`, `ExcelWriter`, `RawExcelReader`/`Writer`*, `Projection`, `Filter`, `LabelManipulator`, `PythonCode`) |
+| **Asynchronous Solves** | `solveLink` 3/4/6/7, `handleCollect`, `readyCollect`, `handleStatus`, `handleDelete`, `handleSubmit`, `execute_loadhandle`, and `threadsAsync` |
+| **Python API (`OpenGAMSPy`)** | `Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, `Sum` with operator overloading, `MCP` `matches`, domain checks, and `.to_gams()` export |
+| **Web Studio & MIRO** | Built-in local IDE (`opengams studio`) with model library, `.lst` viewer, primal/dual tables, charts, and scenario runner |
 
-## Quickstart (Zero External Dependencies)
+\* `RawExcelWriter`, `Projection.asParameter`, and `LabelManipulator.prefix`/`suffix` are OpenGAMS extensions.
 
-Requires only **Python 3.10+**.
+## Quickstart
+
+Requires **Python 3.10+**.
+
+### Install
 
 ```bash
-# Run the classic Dantzig Transportation Problem from the built-in Model Library
-python3 -m opengams library run trnsport
+# Core engine (zero external dependencies; available on PyPI once published)
+pip install opengams
 
-# List all built-in models (LP, MIP, NLP)
-python3 -m opengams library list
+# Optional extras
+pip install "opengams[solvers]"   # HiGHS (highspy) and SciPy
+pip install "opengams[ipopt]"     # IPOPT (cyipopt + numpy); requires system IPOPT library
+pip install "opengams[excel]"     # Built-in gdxxrw and Excel Connect agents (openpyxl)
+pip install "opengams[manage]"    # All of the above (alias: "opengams[all]")
+```
 
-# Run any .gms file, write a .lst listing and OGDX JSON output
-python3 -m opengams run opengams/models/trnsport.gms --lst trnsport.lst --ogdx trnsport.ogdx.json
+To install from source (including before the first PyPI release):
 
-# Override a parameter from the CLI (MIRO-style sensitivity run)
-python3 -m opengams run opengams/models/trnsport.gms --param f=120
+```bash
+pip install -e .                  # or: pip install -e ".[manage]" / ".[dev]"
+```
 
-# Export any linear/MIP model to CPLEX LP or MPS format
-python3 -m opengams export opengams/models/knapsack.gms --format lp
-python3 -m opengams export opengams/models/knapsack.gms --format mps
+### CLI
+
+```bash
+# Browse and run built-in Model Library examples (LP, MIP, NLP)
+opengams library list
+opengams library run trnsport
+
+# Run a .gms file, save a .lst listing and OGDX JSON output
+opengams run opengams/models/trnsport.gms --lst trnsport.lst --ogdx trnsport.ogdx.json
+
+# Override a parameter for sensitivity runs
+opengams run opengams/models/trnsport.gms --param f=120
+
+# Export linear/MIP models to CPLEX LP or MPS format
+opengams export opengams/models/knapsack.gms --format lp
+opengams export opengams/models/knapsack.gms --format mps
+
+# Check syntax and instantiation without solving
+opengams check opengams/models/portfolio.gms
 
 # List built-in and detected external solvers
-python3 -m opengams solvers
-
-# Launch OpenGAMS Studio & MIRO Web IDE at http://127.0.0.1:8765
-python3 -m opengams studio
+opengams solvers
 ```
 
-Optional high-performance external solvers (auto-detected automatically when installed):
+You can also invoke the CLI via `python3 -m opengams ...`.
 
-```bash
-pip install highspy scipy
-pip install "opengams[ipopt]"   # large NLP/QCP/DNLP/MCP/CNS models; needs the system IPOPT library (e.g. coinor-libipopt-dev >= 3.12)
-```
-
-## Python Modeling API (`OpenGAMSPy`)
+### Python API (`OpenGAMSPy`)
 
 ```python
 from opengams import Container, Set, Parameter, Variable, Equation, Model, Sum
@@ -83,54 +112,44 @@ for jj in j:
 transport = Model(m, "transport", problem="LP", sense="MIN", objective=z)
 res = transport.solve()
 print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
-print(transport.to_gams())  # Export directly to .gms syntax!
+print(transport.to_gams())  # Export directly to .gms syntax
 ```
 
-## Architecture
+### Web Studio
 
+```bash
+# Launch OpenGAMS Studio & MIRO at http://127.0.0.1:8765
+opengams studio
 ```
-opengams/
-├── lang/
-│   ├── preprocessor.py  # Dollar directives, macros, includes, conditionals, source map
-│   ├── lexer.py         # Tokenizer
-│   ├── parser.py        # Recursive-descent GAMS parser (incl. column-aligned Table & /data/)
-│   ├── ast_nodes.py     # Typed AST definitions
-│   ├── lhs.py           # Latin hypercube sampling (replaces lhs.exe)
-│   ├── external.py      # $call and execute: gdxxrw, lhs.exe, nested gams runs, shell
-│   ├── grid.py          # Asynchronous solves and handle functions
-│   ├── ad.py            # Exact Affine expressions + Reverse-mode Automatic Differentiation DAG
-│   └── runtime.py       # Symbol table, domain iterator, symbolic instantiator, executor
-├── solvers/
-│   ├── simplex.py       # Pure-Python Two-Phase Simplex LP solver (exact primals & duals)
-│   ├── duality.py       # Checks in rational arithmetic of what LP & MIP solvers claim
-│   ├── mip.py           # Pure-Python Branch-and-Bound MIP solver
-│   ├── nlp.py           # Pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP solver
-│   ├── minlp.py         # Branch and bound for MINLP & MIQCP, over IPOPT or the NLP solver above
-│   ├── relaxation.py    # Linear bounds of nonlinear equations that prove its results
-│   ├── bonmin.py        # Optional adapter for the Bonmin executable
-│   ├── mcp.py           # Pure-Python semismooth Newton solver for complementarity problems
-│   ├── nlsystem.py      # Compiled sparse Jacobian/Hessian evaluator (numpy)
-│   ├── ipopt.py         # Optional IPOPT adapter for NLP, QCP, DNLP, MCP & CNS
-│   ├── external.py      # HiGHS, SciPy, GLPK adapters + CPLEX LP & MPS exporters
-│   └── registry.py      # Pluggable solver registry & auto-selection
-├── reporting/
-│   └── listing.py       # GAMS-style .lst report generator & JSON serializer
-├── gdx/
-│   ├── binary.py        # Binary GDX reader & writer
-│   ├── excel.py         # Built-in gdxxrw (Excel, optional openpyxl)
-│   ├── connect.py       # GAMS Connect: Excel tables and GAMS, YAML subset
-│   ├── etl.py           # GAMS Connect: CSV, GDX, raw Excel, transformations
-│   ├── transfer.py      # gams.transfer for embedded Python
-│   ├── exchange.py      # Loading and unloading rules ($load, execute_load, ...)
-│   └── ogdx.py          # Open GAMS Data Exchange (JSON & CSV)
-├── studio/
-│   ├── server.py        # Local HTTP server & REST API for Studio + MIRO
-│   └── static/index.html# Single-page OpenGAMS Studio & MIRO web IDE
-├── models/              # Built-in Model Library (trnsport, diet, production, knapsack, facility, portfolio, cobb_douglas)
-├── api.py               # OpenGAMSPy Python modeling API
-└── cli.py               # CLI entrypoint (`opengams` / `python3 -m opengams`)
-```
+
+## Security & Correctness Guarantees
+
+### Execution Safety
+- **`--allow-exec` is opt-in.** By default, `run`, `check`, and `export` refuse `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect code.
+- **Studio is always sandboxed.** `opengams studio` binds to loopback (`127.0.0.1`) by default, requires per-session `X-OpenGAMS-Token` CSRF headers with strict `Host`/`Origin`/`Content-Type` validation, sets `allow_file_io=False`, and permanently disables `allow_exec`.
+- See [SECURITY.md](SECURITY.md) for the full threat model and guidance on running untrusted models.
+
+### Mathematical Verification
+- **Exact rational LP & `bnb` proofs (`opengams/solvers/duality.py`).** For every `LP`/`RMIP` (regardless of backend) and every node of built-in `bnb`, claims of `OPTIMAL`, `INFEASIBLE`, and `UNBOUNDED` must be proven in rational arithmetic — catching near-singular unbounded slopes such as `1000*x - 1000.0000000001*y` that floating-point tolerances treat as zero. Unproven results return `7 Intermediate Nonoptimal` instead of a false status.
+- **Checked external MIP (`highs`, `scipy`, `glpk`).** Because external MIP solvers do not export search trees, their claims are checked against bounds, LP relaxations, and (for small models) a bounded `bnb` check. Tight `optCa`/`optCr` tolerances below defaults that remain unproven are reported as `8 Integer Solution` rather than `1 Optimal`. See [LP and MIP results](docs/FEATURE_SUPPORT.md#lp-and-mip-results) for exact conditions.
+- **MINLP/MIQCP box relaxations (`opengams/solvers/relaxation.py`).** `minlp` reports `1 Optimal` or `10 Integer Infeasible` only when linear bounds of the equations as written (combined in rational arithmetic) prove it; nonconvex models without a proof return `8 Integer Solution` with their gap. `bonmin` results are verified the same way and always reported as `8 Integer Solution`.
+- **Outward-rounded interval verification (`opengams/lang/precise.py`).** `MCP` and `CNS` solutions and constant/huge-coefficient rows across all model types are checked on the equations as written in interval arithmetic with up to 128 digits, preventing huge constants or floating-point cancellation from hiding violations.
+
+## Real-World Proof Points
+
+- **World Bank MANAGE-WB (end-to-end without GAMS).** Runs Ghana's GTAP 9 dataset through `gtapSamV6.gms` (SAM balancing QCP: 922 eqs × 2,512 vars), `SAMest.gms` (Macro SAM estimation), `run_sens.gms` (Latin hypercube sensitivity draws without `lhs.exe`), and the 36-year baseline `run.gms` (2015–2050, 9,452 eqs & vars/year) in under 3 minutes — matching the GAMS 55.2 + IPOPT reference within `< 1e-4` on `rgdpmp`/`gdpmp`/`er` and `< 1e-3` on sector output `xp` (see [ROADMAP.md](docs/ROADMAP.md#m5-results-december-2026)).
+- **Public GAMS corpus sweep.** Tested across **304 programs from 47 permissively licensed repositories** at pinned commits using [`scripts/corpus_sweep.py`](scripts/corpus_sweep.py), increasing fully accepted programs from 100 to 158 during P2 (before `MINLP`/`MIQCP` landed in P3). See [docs/CORPUS_SWEEP.md](docs/CORPUS_SWEEP.md) for methodology, counts, and remaining external-data gaps.
+
+## Documentation
+
+- [Getting Started](docs/GETTING_STARTED.md) — installation modes, CLI flags, Python API, GDX/Excel/Connect, and solver selection
+- [Architecture](docs/ARCHITECTURE.md) — system pipeline diagram, module layout, verification gates, and security boundaries
+- [Feature Support Matrix](docs/FEATURE_SUPPORT.md) — full directive, statement, function, solver, option, and Connect reference
+- [Corpus Sweep](docs/CORPUS_SWEEP.md) — 304-program public GAMS benchmark and gap analysis
+- [Roadmap](docs/ROADMAP.md) — completed milestones (`v0.2.0`–`v0.3.0`) and MANAGE-WB verification results
+- [Changelog](CHANGELOG.md) — detailed release history
+- [Contributing](CONTRIBUTING.md) · [Code of Conduct](CODE_OF_CONDUCT.md) · [Security Policy](SECURITY.md)
 
 ## License
 
-MIT License — see [LICENSE](LICENSE).
+MIT License — see [LICENSE](LICENSE). Third-party format attribution (GAMS-dev/gdx for `opengams/gdx/binary.py`) is listed in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).

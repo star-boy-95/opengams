@@ -1,4 +1,4 @@
-"""LP solvers may only say "optimal", "infeasible" or "unbounded" if rational numbers confirm it, MIP solvers if checks do (#40).
+"""LP solvers may only say "optimal", "infeasible" or "unbounded" if rational numbers confirm it, MIP solvers if checks do.
 
 ``1000*x - 1000.0000000001*y`` with ``x = y`` falls by 1e-10 for each unit, which every solver takes for 0. Each class
 below runs the same models with one solver, if it is installed, so that skipped ones can be seen.

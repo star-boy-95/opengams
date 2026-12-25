@@ -5,9 +5,15 @@ __pycache__/
 dist/
 build/
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .venv/
 venv/
+.env
+.env.local
+*.gdx
 *.lst
+*.log
 *.ogdx.json
 .DS_Store
 .serena/

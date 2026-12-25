@@ -1,4 +1,4 @@
-"""M3 integration tests: GDX, Excel and embedded Python in preprocessor and runtime (#12, #13, #14).
+"""Integration tests: GDX, Excel and embedded Python in preprocessor and runtime.
 
 The last class runs MANAGE-WB's compile phase for real and is skipped unless
 OPENGAMS_MANAGE_WB_DIR is set.
@@ -302,7 +302,7 @@ def snapshot(ctx):
 
 
 class LoadConsistencyTests(DataCase):
-    """Audit of PR #26: one load is one step, whatever the order and the file format."""
+    """One load is one step, whatever the order and the file format."""
 
     FORMATS = ("gdx", "ogdx.json")
 

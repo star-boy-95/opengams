@@ -414,7 +414,7 @@ def _compute_ruiz_scales(
 
     # Pre-normalize single-variable constraint rows (e.g. `1e6 * x <= 1e6`) by their single
     # coefficient BEFORE the column sweep so redundant row multipliers never distort col_scales[x]
-    # and crush `x`'s coefficient in the objective row (fixes C1: `z = x - 1e6*y; 1e6*x <= 1e6`).
+    # and crush `x`'s coefficient in the objective row (e.g. `z = x - 1e6*y; 1e6*x <= 1e6`).
     for r in active_rows:
         if r == obj_eq_row:
             continue

@@ -1,4 +1,4 @@
-"""Workflows of issue #19: macro SAM estimation, sensitivity analysis with random draws, and Excel shock files.
+"""Macro SAM estimation, sensitivity analysis with random draws, and Excel shock files.
 
 Every model and workbook here is synthetic. They use the constructs of MANAGE-WB's SAMest.gms, run_sens.gms and
 fromFrEndExcel.inc, none of its code or data.
@@ -18,7 +18,6 @@ from pathlib import Path
 from statistics import NormalDist, fmean, median
 from unittest import mock
 
-from opengams import run_gams
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.connect import parse_yaml, run_block

@@ -1,0 +1,230 @@
+# Getting Started with OpenGAMS
+
+This guide walks through installing **OpenGAMS (`v0.3.0`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
+
+For exact compatibility notes on every directive, option, and model status code, see [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md).
+
+---
+
+## 1. Installation
+
+OpenGAMS requires **Python 3.10+** and has **zero mandatory dependencies**.
+
+```bash
+# Core engine (pure Python: language, runtime, built-in solvers, binary GDX v7, Studio)
+# Available on PyPI once published; to install from source run `pip install .`
+pip install opengams
+```
+
+Install optional extras when you want faster external solvers, Excel support, or packaging/lint tools:
+
+| Extra | Installs | Best For |
+| --- | --- | --- |
+| `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
+| `opengams[ipopt]` | `cyipopt>=1.4`, `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations (requires the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`) |
+| `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
+| `opengams[manage]` / `opengams[all]` | `solvers` + `ipopt` + `excel` | Full workflow stack (including MANAGE-WB) |
+| `opengams[dev]` | `build>=1.2`, `twine>=5.0`, `ruff>=0.6` | Packaging checks and linting |
+
+```bash
+pip install "opengams[solvers]"
+pip install "opengams[ipopt]"
+pip install "opengams[excel]"
+pip install "opengams[manage]"
+```
+
+OpenGAMS also auto-detects these optional system executables when present on `PATH`:
+- **`glpsol`** (GLPK) — enables `--solver glpk` for LP/RMIP/MIP
+- **`bonmin`** (COIN-OR Bonmin) — enables `--solver bonmin` for MINLP/MIQCP
+
+Verify what is available in your environment:
+
+```bash
+opengams solvers
+```
+
+---
+
+## 2. Running `.gms` Models
+
+### Built-in Model Library
+
+OpenGAMS ships with 7 example models: `trnsport`, `diet`, `production`, `knapsack`, `facility`, `portfolio`, and `cobb_douglas`.
+
+```bash
+opengams library list
+opengams library show trnsport
+opengams library run trnsport
+opengams library run knapsack --solver bnb
+```
+
+### Running Your Own File
+
+```bash
+# Print a classic GAMS-style .lst listing to stdout
+opengams run model.gms
+
+# Write the listing and OGDX JSON results to files
+opengams run model.gms --lst model.lst --ogdx model.ogdx.json
+
+# Print structured JSON results instead of the listing
+opengams run model.gms --json
+
+# Check syntax and instantiation without invoking a solver
+opengams check model.gms
+```
+
+If a run fails and `--lst` is set, the error message is written to the listing file.
+
+---
+
+## 3. CLI Flags Reference
+
+Every subcommand can also be run with `python3 -m opengams ...`.
+
+| Subcommand | Purpose | Key Flags |
+| --- | --- | --- |
+| `run <file>` | Compile, execute, and solve a `.gms` file | `--solver <name>`, `--lst <path>`, `--ogdx <path>`, `--json`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
+| `check <file>` | Parse and instantiate without solving | `--allow-exec`, `--gams-arg name=value` |
+| `export <file>` | Export to CPLEX LP, MPS, or OGDX JSON | `--format {lp,mps,json}`, `-o/--output <path>`, `--solver <name>`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
+| `solvers` | List built-in and detected external solvers | `--json` |
+| `library {list,show,run} [name]` | Browse or run built-in examples | `--solver <name>` (for `run`) |
+| `studio` | Launch the local Web IDE & MIRO runner | `--host`, `--port`, `--no-open`, `--allow-remote`, `--allowed-host` |
+
+### Common Flag Details
+
+- **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `glpk`, `ipopt`, `bonmin`.
+- **`--allow-exec`**: Explicitly permits `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect blocks. Off by default and permanently disabled in Studio. Only enable for sources you trust (see [SECURITY.md](../SECURITY.md)).
+- **`--gams-arg name=value`**: Pass GAMS compile-time options or double-dash parameters (repeatable):
+  ```bash
+  opengams run model.gms --gams-arg curdir=data --gams-arg optdir=opt --gams-arg=--scenario=base
+  ```
+  Note: `--gams-arg curdir=...` sets the working directory used to resolve relative paths.
+- **`--param name=value` / `--param name.idx=value`**: Override scalar or 1-D indexed parameter values for sensitivity runs (repeatable):
+  ```bash
+  opengams run opengams/models/trnsport.gms --param f=120 --param a.seattle=400
+  ```
+- **`--format {lp,mps,json}`** (with `export`): Exports the last `Solve` statement to CPLEX `.lp` or `.mps` (linear/MIP models; linear `CNS` export is rejected), or exports the full context as OGDX JSON.
+
+---
+
+## 4. Python API (`OpenGAMSPy`)
+
+### Solving a Model in Python
+
+```python
+from opengams import Container, Set, Parameter, Variable, Equation, Model, Sum
+
+c = Container()
+i = Set(c, "i", records=["a", "b"])
+p = Parameter(c, "p", [i], records={"a": 3.0, "b": 5.0})
+
+x = Variable(c, "x", type="positive", domain=[i])
+z = Variable(c, "z", type="free")
+
+obj = Equation(c, "obj")
+obj.define(z == Sum(p[k] * x[k] for k in i))
+
+cap = Equation(c, "cap")
+cap.define(Sum(x[k] for k in i) <= 10.0)
+
+m = Model(c, "demo", problem="LP", sense="MAX", objective=z)
+res = m.solve(solver="auto")
+print(res.model_status.name, res.objective_value)
+print(m.to_gams())  # Export directly to .gms syntax
+```
+
+### MCP, MINLP, and RMINLP in Python
+
+```python
+# Mixed Complementarity Problem (MCP): no objective, pair equations with variables
+mcp_model = Model(c, "comp", problem="MCP", matches={eq: x})
+
+# Relaxed MINLP / MIQCP
+relaxed = Model(c, "rel", problem="RMINLP", sense="MIN", objective=z)
+```
+
+For `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP`, and `CNS`, pass the corresponding `problem=` string to `Model(...)`.
+
+### Running `.gms` Source from Python
+
+```python
+from opengams import run_gams
+
+ctx = run_gams(
+    open("model.gms", encoding="utf-8").read(),
+    solver="auto",
+    base_dir=".",
+    param_overrides={"f": 120.0},
+    allow_exec=False,
+    gams_args={"--n": "5"},
+)
+print(ctx.solves[-1].result.objective_value)
+```
+
+---
+
+## 5. OpenGAMS Studio & MIRO Web IDE
+
+```bash
+opengams studio                  # opens http://127.0.0.1:8765
+opengams studio --port 9000 --no-open
+```
+
+Studio provides an editor for `.gms` models, built-in library browser, `.lst` listing viewer, primal/dual solution tables, charts, and a scenario runner.
+
+By default, Studio only accepts loopback connections (`127.0.0.1`, `localhost`, `::1`), enforces per-session CSRF tokens, blocks filesystem I/O (`allow_file_io=False`), and disables `--allow-exec`. Binding to a non-loopback address requires explicit opt-in:
+
+```bash
+opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
+```
+
+---
+
+## 6. Working with GDX, Excel, and GAMS Connect
+
+### Binary GDX v7 and OGDX JSON
+
+- **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
+- **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
+- **Acronyms & special values**: Preserves `EPS`, `+INF`, `-INF`, `NA`, `UNDF`, and matches acronym values by name.
+
+### Built-in `gdxxrw` (requires `opengams[excel]` + `--allow-exec`)
+
+`$call gdxxrw ...` and `execute 'gdxxrw ...'` run in-process on `openpyxl`:
+- Handles label trimming, blank/zero dropping for parameters, `rdim`/`cdim` defaults, and downward/rightward cell clearing on write.
+- Evaluates common Excel formulas that lack cached values (`+ - * / &`, comparisons, cross-sheet references, `IF`, `HLOOKUP` exact match, `MAX`, `SUBSTITUTE`, `ADDRESS`, `COLUMN`). Unsupported formulas read as blank with a warning.
+
+### GAMS Connect (requires `--allow-exec`)
+
+Supports `$onEmbeddedCode Connect:`, `embeddedCode Connect:`, and `ConnectDatabase` in embedded Python with agents for:
+- **I/O**: `CSVReader`, `CSVWriter`, `GDXReader`, `GDXWriter`, `GAMSReader`, `GAMSWriter`, `PandasExcelReader`, `PandasExcelWriter`, `ExcelWriter`, `RawExcelReader`, `RawExcelWriter` (extension)
+- **Transforms**: `Projection` (with extension `asParameter`), `Filter`, `LabelManipulator` (with extensions `prefix`, `suffix`), `PythonCode`
+
+Blocks are transactional: all symbols are stored or none. Full agent option lists live in [GAMS Connect](FEATURE_SUPPORT.md#gams-connect).
+
+---
+
+## 7. Choosing Solvers
+
+| Problem Type | Default Auto Selection | Built-in | Optional External |
+| --- | --- | --- | --- |
+| `LP`, `RMIP` | `highs` → `scipy` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `glpk` |
+| `MIP` | `highs` → `scipy` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `glpk` |
+| `NLP`, `QCP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `auglag` above 500 | `auglag` | `ipopt` |
+| `CNS` | `ipopt` if installed; else `mcp` for ≤ 500 eqs (errors above 500 without IPOPT) | `mcp` | `ipopt` |
+| `MCP` | `ipopt` alone for > 500 eqs; else `mcp` falling back to `ipopt` | `mcp` | `ipopt` |
+| `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `bonmin` (executable on `PATH`) |
+
+### Verification Semantics to Know
+
+- **`LP`/`RMIP` (all solvers) and `bnb` (`MIP`)**: `OPTIMAL`, `INFEASIBLE`, and `UNBOUNDED` are certified in exact rational arithmetic. Unproven results become `7 Intermediate Nonoptimal`.
+- **External `MIP` (`highs`, `scipy`, `glpk`)**: External MIP solvers do not export proof trees, so results are checked against bounds, LP relaxations, and (for small models) a bounded `bnb` check. See [LP and MIP results](FEATURE_SUPPORT.md#lp-and-mip-results) for the exact trust rules.
+- **`MINLP`/`MIQCP`**: `minlp` only reports `1 Optimal` or `10 Integer Infeasible` with a rational box-relaxation proof; otherwise feasible solutions report `8 Integer Solution` with their gap. `bonmin` solutions are always reported as `8 Integer Solution`.
+- **`MCP`/`CNS`**: Solutions are checked on the unscaled equations as written using outward-rounded interval arithmetic (up to 128 digits).
+
+For commercial solver names in existing `.gms` files:
+- `cplex`, `gurobi`, `xpress`, `mosek`, `cbc`, etc. fall back to the default linear solver with a logged notice.
+- `conopt*`, `knitro`, `minos`, `snopt` fall back to `ipopt` with a logged notice (and error if `ipopt` is not installed).
+- `path`, `miles`, `nlpec` fall back to the MCP solver chain with a logged notice.
+- `dicopt`, `sbb`, `baron`, `scip`, `shot`, etc. fall back to `minlp` with a logged notice.

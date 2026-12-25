@@ -15,6 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # NOTE (public repo): `instabox-medium` is the current CI runner used by branch
+  # protection. Before accepting external fork PRs on a public repo, decide
+  # whether to switch PR checks to `ubuntu-latest` or gate self-hosted runners.
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: instabox-medium

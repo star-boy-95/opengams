@@ -1,4 +1,4 @@
-"""Milestone 6: Baseline -> GDX -> Simulation, homogeneity in the exchange rate and the speed gate (#18).
+"""Baseline -> GDX -> Simulation, homogeneity in the exchange rate and the speed gate.
 
 SMALL_ECONOMY is a synthetic CGE with the structure of MANAGE-WB's run.gms: a baseline unloads every
 symbol, and a simulation reads them back, shocks the exchange rate and solves year by year.

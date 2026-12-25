@@ -1,4 +1,4 @@
-"""Mixed complementarity problems: matching rules of the model statement, sign conventions, solvers and certification (#19).
+"""Mixed complementarity problems: matching rules of the model statement, sign conventions, solvers and certification.
 
 The solver tests run with the built-in solver and, where cyipopt is installed, with IPOPT.
 ManageModelTests reads the model lists of MANAGE-WB (OPENGAMS_MANAGE_WB_DIR), which are never part of this repository.

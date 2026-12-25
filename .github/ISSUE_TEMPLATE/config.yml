@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Report
+    url: https://github.com/star-boy-95/opengams/security/advisories
+    about: Please report security vulnerabilities privately — do not open a public issue.
+  - name: Documentation & Feature Matrix
+    url: https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md
+    about: Check current language, solver, option, and Connect support before filing an issue.
