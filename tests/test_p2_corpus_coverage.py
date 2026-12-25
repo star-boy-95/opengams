@@ -581,9 +581,9 @@ class FunctionTests(Case):
                          (NLBinOp("signpower", NLVar(0), NLConst(0.5)), 0.0), (NLUnaryOp("cosh", NLVar(0)), 800.0)):
             with self.subTest(node.op, at=at), self.assertRaises(EvaluationError):
                 node.eval_and_grad([at])
-        for text, message in (("signpower(x,y)", "constant exponent"), ("signpower(x,-1)", "above 0"), ("gamma(x)", "unsupported function"),
-                              ("loggamma(x)", "unsupported function"), ("sign(x)", "unsupported function"), ("round(x)", "unsupported function"),
-                              ("arctan2(x,y)", "unsupported function"), ("binomial(x,2)", "unsupported function"), ("poly(x,1)", "")):
+        for text, message in (("signpower(x,y)", "constant exponent"), ("signpower(x,-1)", "above 0"),
+                              ("sign(x)", "unsupported function"), ("round(x)", "unsupported function"),
+                              ("sllog10(x,y)", "constant"), ("slrec(x,0)", "s > 0"), ("poly(x,1)", "")):
             with self.subTest(text), self.assertRaisesRegex(OpenGAMSError, message):
                 self.node(text)
         # of constants they are fine

@@ -21,6 +21,8 @@ from opengams.gdx.model import EPS, UNDF, Key, is_eps
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
+    SMOOTH_UNARY_DEFAULTS,
+    SMOOTH_UNARY_FUNCS,
     AffineExpr,
     NLBinOp,
     NLConst,
@@ -28,6 +30,7 @@ from opengams.lang.ad import (
     NLNode,
     SymExpr,
     _to_nl,
+    sym_binary_func,
     sym_div,
     sym_minmax,
     sym_mul,
@@ -35,6 +38,7 @@ from opengams.lang.ad import (
     sym_pow,
     sym_signpower,
     sym_smooth_min,
+    sym_smooth_unary,
     sym_unary_func,
 )
 from opengams.lang.arith import (
@@ -67,8 +71,9 @@ REWRITTEN = ("ifthen", "centropy", "edist", "div", "poly")  # by _sym_call
 # Functions of variables: fewest and most arguments
 SYMBOLIC_ARGS = {
     **dict.fromkeys(("exp", "log", "log10", "log2", "sqrt", "abs", "sqr", "sin", "cos", "tan", "arcsin", "arccos",
-                     "arctan", "sigmoid", "sinh", "cosh", "tanh", "errorf", "entropy"), (1, 1)),
-    **dict.fromkeys(("signpower", "power", "rpower", "vcpower"), (2, 2)), "min": (1, 99), "max": (1, 99),
+                     "arctan", "sigmoid", "sinh", "cosh", "tanh", "errorf", "entropy", "gamma", "loggamma"), (1, 1)),
+    **dict.fromkeys(("signpower", "power", "rpower", "vcpower", "arctan2", "binomial"), (2, 2)), "min": (1, 99), "max": (1, 99),
+    **dict.fromkeys(SMOOTH_UNARY_FUNCS, (1, 2)),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
@@ -1588,17 +1593,24 @@ class Evaluator:
         if not low <= len(args) <= high:
             raise EvaluationError(f"{fn}() expects {low if low == high else f'{low} to {high}'} argument(s)", line)
         parts = [self.sym(a, sc) for a in args]
-        if fn in SMOOTH_MIN_FUNCS and self._unfolded is not None:
+        if fn in (*SMOOTH_MIN_FUNCS, *SMOOTH_UNARY_FUNCS) and self._unfolded is not None:
             return lambda f: NLFunction(fn, tuple(_to_nl(part(f)) for part in parts), 0.0)
         if fn in ("min", "max"):
             return lambda f: sym_minmax(fn, [part(f) for part in parts])
         if fn in SMOOTH_MIN_FUNCS:
             return lambda f: sym_smooth_min(
                 fn, parts[0](f), parts[1](f), parts[2](f) if len(parts) > 2 else 0.0)
+        if fn in SMOOTH_UNARY_FUNCS:
+            default_s = SMOOTH_UNARY_DEFAULTS[fn]
+            build = _located(sym_smooth_unary, line)
+            return lambda f: build(fn, parts[0](f), parts[1](f) if len(parts) > 1 else default_s)
         if fn == "signpower":
             if self._unfolded is not None:
                 return lambda f: NLBinOp(fn, _to_nl(parts[0](f)), _to_nl(parts[1](f)))
             return lambda f: sym_signpower(parts[0](f), parts[1](f))
+        if fn in ("arctan2", "binomial"):
+            build = _located(sym_binary_func, line)
+            return lambda f: build(fn, parts[0](f), parts[1](f))
         if len(parts) == 2:
             return lambda f: sym_pow(parts[0](f), parts[1](f))
         only = parts[0]
@@ -2044,9 +2056,9 @@ def _constant(expr: Optional[ast.Expr]) -> Optional[float]:
 def _located(func: Callable[..., Any], line: int) -> Callable[..., Any]:
     """``func`` whose errors carry the source line."""
 
-    def run(a: Any, b: Any) -> Any:
+    def run(*args: Any) -> Any:
         try:
-            return func(a, b)
+            return func(*args)
         except EvaluationError as exc:
             if exc.line:
                 raise

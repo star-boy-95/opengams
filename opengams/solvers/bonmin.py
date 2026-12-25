@@ -16,7 +16,7 @@ from typing import Optional
 
 from opengams.errors import SolverError
 from opengams.ir import EqSense, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VarType
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLSmoothUnary, NLUnaryOp, NLVar
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.minlp import _Search
 
@@ -38,7 +38,7 @@ def _expression(root: NLNode, position: dict[int, int]) -> str:
             lines.append(f"v{position[node.col]}")
         elif isinstance(node, NLUnaryOp) and op == "+":
             stack.append(node.arg)
-        elif isinstance(node, NLUnaryOp) and op in _UNARY:
+        elif isinstance(node, NLUnaryOp) and not isinstance(node, NLSmoothUnary) and op in _UNARY:
             lines.append(_UNARY[op])
             stack.append(node.arg)
         elif isinstance(node, NLUnaryOp) and op == "sqr":

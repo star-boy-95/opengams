@@ -16,7 +16,17 @@ import numpy as np
 
 from opengams.errors import EvaluationError
 from opengams.ir import EqSense, ObjSense, OptimizationProblem
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.lang.ad import (
+    NLBinOp,
+    NLConst,
+    NLNode,
+    NLSmoothMin,
+    NLSmoothUnary,
+    NLUnaryOp,
+    NLVar,
+    digamma,
+    trigamma,
+)
 
 LN2 = np.log(2.0)
 LN10 = np.log(10.0)
@@ -66,6 +76,142 @@ def _errorf_d1(v: Any, f: Any, p: Any) -> Any:
     return np.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
 
 
+def _sllog10(v: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, np.log10(np.where(v >= s, v, 1.0)), np.where(v < s, np.log10(s) + t / LN10, np.nan))
+
+
+def _sllog10_d1(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, 1.0 / (LN10 * v), np.where(v < s, 1.0 / (LN10 * s), np.nan))
+
+
+def _sllog10_d2(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, -(1.0 / v) / (LN10 * v), np.where(v < s, 0.0, np.nan))
+
+
+def _sqlog10(v: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, np.log10(np.where(v >= s, v, 1.0)), np.where(v < s, np.log10(s) + (t - 0.5 * t * t) / LN10, np.nan))
+
+
+def _sqlog10_d1(v: Any, f: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, 1.0 / (LN10 * v), np.where(v < s, (1.0 - t) / (LN10 * s), np.nan))
+
+
+def _sqlog10_d2(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, -(1.0 / v) / (LN10 * v), np.where(v < s, -(1.0 / s) / (LN10 * s), np.nan))
+
+
+def _slrec(v: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, 1.0 / v, np.where(v < s, (1.0 - t) / s, np.nan))
+
+
+def _slrec_d1(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, -(1.0 / v) / v, np.where(v < s, -(1.0 / s) / s, np.nan))
+
+
+def _slrec_d2(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, ((2.0 / v) / v) / v, np.where(v < s, 0.0, np.nan))
+
+
+def _sqrec(v: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, 1.0 / v, np.where(v < s, (1.0 - t + t * t) / s, np.nan))
+
+
+def _sqrec_d1(v: Any, f: Any, s: Any) -> Any:
+    t = (v - s) / s
+    return np.where(v >= s, -(1.0 / v) / v, np.where(v < s, ((-1.0 + 2.0 * t) / s) / s, np.nan))
+
+
+def _sqrec_d2(v: Any, f: Any, s: Any) -> Any:
+    return np.where(v >= s, ((2.0 / v) / v) / v, np.where(v < s, ((2.0 / s) / s) / s, np.nan))
+
+
+def _gamma_scalar(x: float) -> float:
+    if not math.isfinite(x) or (x <= 0.0 and x == math.floor(x)):
+        return math.nan
+    try:
+        return math.gamma(x)
+    except (ValueError, OverflowError):
+        return math.nan
+
+
+def _gamma_d1_scalar(x: float, fx: float) -> float:
+    if not (math.isfinite(x) and math.isfinite(fx)):
+        return math.nan
+    try:
+        res = fx * digamma(x)
+        return res if math.isfinite(res) else math.nan
+    except EvaluationError:
+        return math.nan
+
+
+def _gamma_d2_scalar(x: float, fx: float) -> float:
+    if not (math.isfinite(x) and math.isfinite(fx)):
+        return math.nan
+    try:
+        p = digamma(x)
+        q = trigamma(x)
+        res = fx * (p * p + q)
+        return res if math.isfinite(res) else math.nan
+    except EvaluationError:
+        return math.nan
+
+
+def _loggamma_scalar(x: float) -> float:
+    if not (x > 0.0 and math.isfinite(x)):
+        return math.nan
+    try:
+        return math.lgamma(x)
+    except (ValueError, OverflowError):
+        return math.nan
+
+
+def _loggamma_d1_scalar(x: float) -> float:
+    if not (x > 0.0 and math.isfinite(x)):
+        return math.nan
+    try:
+        return digamma(x)
+    except EvaluationError:
+        return math.nan
+
+
+def _loggamma_d2_scalar(x: float) -> float:
+    if not (x > 0.0 and math.isfinite(x)):
+        return math.nan
+    try:
+        return trigamma(x)
+    except EvaluationError:
+        return math.nan
+
+
+def _gamma(v: Any, p: Any) -> Any:
+    return np.fromiter((_gamma_scalar(float(x)) for x in v), dtype=float, count=len(v))
+
+
+def _gamma_d1(v: Any, f: Any, p: Any) -> Any:
+    return np.fromiter((_gamma_d1_scalar(float(x), float(fv)) for x, fv in zip(v, f)), dtype=float, count=len(v))
+
+
+def _gamma_d2(v: Any, f: Any, p: Any) -> Any:
+    return np.fromiter((_gamma_d2_scalar(float(x), float(fv)) for x, fv in zip(v, f)), dtype=float, count=len(v))
+
+
+def _loggamma(v: Any, p: Any) -> Any:
+    return np.fromiter((_loggamma_scalar(float(x)) for x in v), dtype=float, count=len(v))
+
+
+def _loggamma_d1(v: Any, f: Any, p: Any) -> Any:
+    return np.fromiter((_loggamma_d1_scalar(float(x)) for x in v), dtype=float, count=len(v))
+
+
+def _loggamma_d2(v: Any, f: Any, p: Any) -> Any:
+    return np.fromiter((_loggamma_d2_scalar(float(x)) for x in v), dtype=float, count=len(v))
+
+
 # op -> (f(v, p), f'(v, f, p), f''(v, f, p) or None when identically zero); p is the opcode parameter
 UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "exp": (lambda v, p: np.exp(v), lambda v, f, p: f, lambda v, f, p: f),
@@ -99,6 +245,12 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "tanh": (lambda v, p: np.tanh(v), lambda v, f, p: 1.0 - f * f, lambda v, f, p: -2.0 * f * (1.0 - f * f)),
     "errorf": (lambda v, p: _errorf(v), _errorf_d1, lambda v, f, p: -v * _errorf_d1(v, f, p)),
     "entropy": (_entropy, lambda v, f, p: -1.0 - np.log(v), lambda v, f, p: -1.0 / v),
+    "gamma": (_gamma, _gamma_d1, _gamma_d2),
+    "loggamma": (_loggamma, _loggamma_d1, _loggamma_d2),
+    "sllog10": (_sllog10, _sllog10_d1, _sllog10_d2),
+    "sqlog10": (_sqlog10, _sqlog10_d1, _sqlog10_d2),
+    "slrec": (_slrec, _slrec_d1, _slrec_d2),
+    "sqrec": (_sqrec, _sqrec_d1, _sqrec_d2),
     "signpowc": (lambda v, p: np.sign(v) * np.power(np.abs(v), p), _signpow_d1, _signpow_d2),  # signpower(v, p)
     "powc": (lambda v, p: np.power(v, p), _powc_d1, _powc_d2),  # v ** p with constant p
 }
@@ -138,6 +290,91 @@ def _smooth_kernels(h: Callable, dh: Callable, d2h: Callable) -> tuple:
     return value, first, second
 
 
+def _arctan2(a: Any, b: Any, p: Any) -> Any:
+    return np.where((a == 0.0) & (b == 0.0), np.nan, np.arctan2(a + 0.0, b + 0.0))
+
+
+def _arctan2_d1(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    m = np.maximum(np.abs(a), np.abs(b))
+    u = b / m
+    v = a / m
+    s = u * u + v * v
+    return (u / s) / m, (-v / s) / m
+
+
+def _arctan2_d2(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    m = np.maximum(np.abs(a), np.abs(b))
+    u = b / m
+    v = a / m
+    s2 = (u * u + v * v) ** 2
+    inv_m = 1.0 / m
+    f_yy = ((-2.0 * u * v / s2) * inv_m) * inv_m
+    f_yx = (((v * v - u * u) / s2) * inv_m) * inv_m
+    return f_yy, f_yx, -f_yy
+
+
+def _binomial_val(a: Any, b: Any, p: Any) -> Any:
+    out = np.empty(len(a), dtype=float)
+    for i, (n, k) in enumerate(zip(a, b)):
+        nf, kf = float(n), float(k)
+        if not (math.isfinite(nf) and math.isfinite(kf) and nf > -1.0 and -1.0 < kf < nf + 1.0):
+            out[i] = math.nan
+        elif nf == math.floor(nf) and kf == math.floor(kf) and nf <= 1000.0:
+            out[i] = float(math.comb(int(nf), int(kf)))
+        else:
+            try:
+                res = math.exp(math.lgamma(nf + 1.0) - math.lgamma(kf + 1.0) - math.lgamma(nf - kf + 1.0))
+                out[i] = res if math.isfinite(res) else math.nan
+            except OverflowError:
+                out[i] = math.nan
+    return out
+
+
+def _binomial_d1(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    dn = np.empty(len(a), dtype=float)
+    dk = np.empty(len(a), dtype=float)
+    for i, (n, k, fv) in enumerate(zip(a, b, f)):
+        nf, kf, ff = float(n), float(k), float(fv)
+        if not (math.isfinite(nf) and math.isfinite(kf) and math.isfinite(ff) and nf > -1.0 and -1.0 < kf < nf + 1.0):
+            dn[i] = dk[i] = math.nan
+        else:
+            try:
+                pn = digamma(nf + 1.0)
+                pk = digamma(kf + 1.0)
+                pd = digamma(nf - kf + 1.0)
+                dn[i] = ff * (pn - pd)
+                dk[i] = ff * (pd - pk)
+            except EvaluationError:
+                dn[i] = dk[i] = math.nan
+    return dn, dk
+
+
+def _binomial_d2(a: Any, b: Any, f: Any, p: Any) -> tuple:
+    dnn = np.empty(len(a), dtype=float)
+    dnk = np.empty(len(a), dtype=float)
+    dkk = np.empty(len(a), dtype=float)
+    for i, (n, k, fv) in enumerate(zip(a, b, f)):
+        nf, kf, ff = float(n), float(k), float(fv)
+        if not (math.isfinite(nf) and math.isfinite(kf) and math.isfinite(ff) and nf > -1.0 and -1.0 < kf < nf + 1.0):
+            dnn[i] = dnk[i] = dkk[i] = math.nan
+        else:
+            try:
+                pn = digamma(nf + 1.0)
+                pk = digamma(kf + 1.0)
+                pd = digamma(nf - kf + 1.0)
+                qn = trigamma(nf + 1.0)
+                qk = trigamma(kf + 1.0)
+                qd = trigamma(nf - kf + 1.0)
+                ln = pn - pd
+                lk = pd - pk
+                dnn[i] = ff * (ln * ln + qn - qd)
+                dnk[i] = ff * (ln * lk + qd)
+                dkk[i] = ff * (lk * lk - qk - qd)
+            except EvaluationError:
+                dnn[i] = dnk[i] = dkk[i] = math.nan
+    return dnn, dnk, dkk
+
+
 # op -> (f(a, b, p), (f_a, f_b)(a, b, f, p), (f_aa, f_ab, f_bb)(a, b, f, p) or None when identically zero).
 # A None entry in the second-partial tuple marks a structural zero.
 BINARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
@@ -148,6 +385,8 @@ BINARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
         lambda a, b, f, p: (None, -1.0 / b / b, 2.0 * f / b / b),
     ),
     "**": (lambda a, b, p: np.power(a, b), _pow_d1, _pow_d2),
+    "arctan2": (_arctan2, _arctan2_d1, _arctan2_d2),
+    "binomial": (_binomial_val, _binomial_d1, _binomial_d2),
     "min": (
         lambda a, b, p: np.minimum(a, b),
         lambda a, b, f, p: (np.where(a <= b, 1.0, 0.0), np.where(a <= b, 0.0, 1.0)),
@@ -171,7 +410,10 @@ BINARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
 }
 
 # Structurally nonzero second partials (aa, ab, bb) per binary opcode
-_SECOND = {"*": (1,), "/": (1, 2), "**": (0, 1, 2), "min": (), "max": (), "ncpvupow": (0, 1, 2), "ncpvusin": (0, 1, 2)}
+_SECOND = {
+    "*": (1,), "/": (1, 2), "**": (0, 1, 2), "min": (), "max": (),
+    "ncpvupow": (0, 1, 2), "ncpvusin": (0, 1, 2), "arctan2": (0, 1, 2), "binomial": (0, 1, 2),
+}
 
 
 def _ints(seq: Any) -> Any:
@@ -306,6 +548,8 @@ class CompiledNLSystem:
             elif isinstance(node, NLConst):
                 memo[nid] = self._new_node(0)
                 self._const.append((memo[nid], node.value))
+            elif isinstance(node, NLSmoothUnary):
+                memo[nid] = self._add_op(node.op, memo[id(node.arg)], -1, node.s)
             elif isinstance(node, NLUnaryOp):
                 memo[nid] = self._add_op(node.op, memo[id(node.arg)], -1, 0.0)
             elif isinstance(node, NLBinOp):
