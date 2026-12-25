@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-25
+
+Public open-source launch release expanding the optional solver ecosystem (`SCIP`, `Clarabel`), GAMS language and smooth/special-function AD coverage, in-process Excel formula evaluation, CLI ergonomics, Web Studio accessibility, worked zero-dependency tutorials, automated multi-solver benchmarking, and PyPI packaging readiness.
+
+### Added
+
+- **Optional SCIP and Clarabel solver adapters** ([#50](https://github.com/star-boy-95/opengams/issues/50), `opengams/solvers/scip.py`, `opengams/solvers/clarabel.py`, extras `opengams[scip]`, `opengams[clarabel]`, `opengams[all]`):
+  - **SCIP** (`pyscipopt>=5.0`) supports `LP`, `RMIP`, `MIP`, `QCP`, `RMIQCP`, `MIQCP`, `NLP`, `RMINLP`, and `MINLP` with iterative expression DAG translation, `duality.py` verification on linear/MIP problems, and primal/integrality/`misjudged_rows` certification on nonlinear/MINLP models (reporting at most `2 Locally Optimal` for continuous nonlinear models and `8 Integer Solution` for `MINLP`/`MIQCP`).
+  - **Clarabel** (`clarabel>=0.9`, `scipy>=1.11`) supports `LP`, `RMIP`, and convex `QCP` with exact power-of-2 congruence-scaled PSD convexity proofs, second-order cone (SOC) quadratic constraint lifting, `duality.py` verification for `LP`/`RMIP`, and a two-stage QCP verification gate (equality-reduced LP recession check—proven exactly via `SimplexLPSolver` up to 150 rows/vars and checked via HiGHS above—plus an exact `Fraction` Lagrangian dual lower bound with a `1e9`-radius penalty on free-variable numerical residuals and exact objective reconstruction, capping verified QCPs at `2 Locally Optimal`).
+- **Official GAMS smooth math functions and special-function AD** ([#44](https://github.com/star-boy-95/opengams/issues/44), [#45](https://github.com/star-boy-95/opengams/issues/45)):
+  - Added `sllog10`, `sqlog10`, `slrec`, and `sqrec` with optional constant smoothing parameter `s > 0` (matching GAMS defaults `1e-150` and `1e-10`), exact 1st/2nd derivatives in `ad.py`/`nlsystem.py`, and outward-rounded interval verification in `precise.py`.
+  - Added pure-Python `digamma`/`trigamma` and exact 1st/2nd automatic differentiation plus interval certification for `arctan2`, `gamma`, `loggamma`, and `binomial` inside equations, with explicit domain/pole error checks.
+- **Preprocessor & language completeness** ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)):
+  - Added `$onPut`/`$onPutS`/`$onPutV`/`$offPut` (with `.tag`, enforcing working/scratch directory sandboxing and `allow_file_io=False` in Studio), `$onEnd`/`$offEnd` block syntax (`then`/`do`/`endIf`/`endLoop`/`endWhile`/`endFor`), `abort.noError` and `$abort.noError`, `$onUni`/`$offUni`, `$onDotScale`/`$offDotScale`, and `$onEpsToZero`/`$offEpsToZero` (writing `EPS` as explicit `0.0` records during GDX/OGDX unloads without altering in-memory `EPS`).
+  - Added implicit set definitions (`i<` in declarations, tables, `$load`, and `execute_load`), the matching operator `:` (`(a,b):(1,2)`, `i1*i3:j1*j3`, `#i:#j`), and `option` projection/aggregation/permutation/matching statements (`a < b`, `a <= b`, `a > b`, `a >= b`, `a(i:j)`).
+- **Expanded in-process Excel formula evaluator** ([#51](https://github.com/star-boy-95/opengams/issues/51), `opengams/gdx/excel.py`):
+  - Added 13 Excel functions (`SUM`, `AVERAGE`, `MIN`, `SUMIF`, `SUMIFS`, `INDEX`, `MATCH`, `VLOOKUP`, `ABS`, `ROUND`, `AND`, `OR`, `NOT`) with 1D/2D and cross-sheet ranges, exact/comparison/wildcard `SUMIF`/`SUMIFS` criteria (including text-stored numeric cells), half-away-from-zero `ROUND`, active-stack cycle detection, and fail-safe non-finite/error handling without requiring Excel or LibreOffice.
+- **CLI ergonomics** ([#47](https://github.com/star-boy-95/opengams/issues/47)):
+  - Added top-level `-V` / `--version` flag and `-q` / `--quiet` for `opengams run` (suppressing stdout `.lst` output while still honoring `--lst`, `--ogdx`, `--json`, and stderr errors).
+- **Web Studio accessibility (WAI-ARIA)** ([#54](https://github.com/star-boy-95/opengams/issues/54), `tests/test_studio_a11y.py`):
+  - Added WAI-ARIA `tablist`/`tab`/`tabpanel` semantics with roving `tabindex` and arrow/Home/End keyboard navigation, `:focus-visible` outlines, status/error live regions, explicit labels for all controls and dynamic MIRO inputs, and escaped HTML rendering.
+- **Worked zero-dependency tutorials** ([#46](https://github.com/star-boy-95/opengams/issues/46), `docs/tutorials/`, `tests/test_tutorials.py`):
+  - Added four end-to-end tutorials covering multi-period `.gms` scenarios (LP/MIP/NLP), `OpenGAMSPy`, binary GDX v7/OGDX/GAMS Connect ETL, and MCP economic equilibrium models, with every Python and GAMS snippet executed automatically in CI.
+- **Automated CGE benchmark suite & multi-solver comparison** ([#55](https://github.com/star-boy-95/opengams/issues/55), `scripts/corpus_sweep.py`, `.github/workflows/benchmark.yml`):
+  - Added `--compare-solvers` (built-in 7-model library and 47-repo public corpus) with automatic backend discovery, cross-solver objective agreement checks, exact primal violation reporting, `--compare-baseline` regression gating, isolated per-solver working directories, and process-group timeout cleanup.
+- **Public documentation, community health & packaging readiness** ([#52](https://github.com/star-boy-95/opengams/issues/52), [#53](https://github.com/star-boy-95/opengams/issues/53)):
+  - Added `docs/GETTING_STARTED.md`, `docs/ARCHITECTURE.md`, `.env.example`, `.editorconfig`, `.github/workflows/publish.yml` (PyPI Trusted Publishing dry-run & release workflow with pinned `pypa/gh-action-pypi-publish`), PEP 639 license metadata in `pyproject.toml` (`setuptools>=77`, `license = "MIT"`, `license-files`), CI `Package Check` job (`build` + `twine check --strict` + clean venv installs), and automatic `ubuntu-latest` runner selection for public repositories.
+
+### Fixed
+
+- **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:
+  - Fixed `loses_constants()` float evaluation for unfolded smooth `NLFunction` nodes and prevented exact-zero constant-product folding from dropping `loses_constants()` precision loss on cancelled terms.
+- **Excel lookup error handling & `SUMIF` text-stored numbers (`opengams/gdx/excel.py`)**:
+  - Restored skipping non-matching error cells in `HLOOKUP`/`VLOOKUP`/`MATCH` while still propagating errors in matched/returned cells, and aligned `SUMIF`/`SUMIFS` numeric equality/inequality with Excel text-stored number coercion.
+- **Compile-time `$abort.noError` handling (`opengams/lang/preprocessor.py`, `opengams/lang/runtime.py`)**:
+  - Ensured `$abort.noError` skips execution with normal exit status while still checking syntax on preceding lines, and rejected malformed `$onPut`/`$offPut` tags cleanly.
+
 ## [0.3.0] - 2026-12-25
 
 Runs the wider World Bank workflows (SAM estimation, sensitivity analysis, Excel shock files) and most of what public GAMS models use: `MCP`, `MINLP` and `MIQCP` models, asynchronous solves and GAMS Connect (P1–P3 of the [roadmap](docs/ROADMAP.md)).
@@ -202,7 +239,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/star-boy-95/opengams/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/star-boy-95/opengams/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/star-boy-95/opengams/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/star-boy-95/opengams/compare/v0.1.1...v0.1.2

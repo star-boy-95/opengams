@@ -1,6 +1,6 @@
 # OpenGAMS Architecture
 
-This document describes the architecture of **OpenGAMS (`v0.3.0`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
+This document describes the architecture of **OpenGAMS (`v0.4.0`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
 
 ## High-Level Pipeline
 
@@ -16,7 +16,7 @@ flowchart TD
     AD --> IR
     IR --> REG["Solver Registry (registry.py)"]
     REG --> BUILTIN["Built-in Solvers (simplex / mip / nlp / mcp / minlp)"]
-    REG --> EXT["External Adapters (external / ipopt / bonmin)"]
+    REG --> EXT["External Adapters (external / scip / clarabel / ipopt / bonmin)"]
     BUILTIN --> VER["Exact Verification (precise.py / duality.py / relaxation.py)"]
     EXT --> VER
     VER --> RES["SolveResult & Model Attributes"]
@@ -34,7 +34,7 @@ flowchart TD
 opengams/
 ├── __init__.py          # Public API exports and run_gams() helper
 ├── __main__.py          # Module entrypoint for python3 -m opengams
-├── _version.py          # Single source of truth for __version__ ("0.3.0")
+├── _version.py          # Single source of truth for __version__ ("0.4.0")
 ├── api.py               # OpenGAMSPy: Container, Set, Parameter, Variable, Equation, Model, Sum
 ├── cli.py               # CLI entrypoint (run, check, export, solvers, library, studio)
 ├── errors.py            # OpenGAMSError hierarchy
@@ -67,6 +67,8 @@ opengams/
 │   ├── mcp.py           # Pure-Python semismooth Newton solver (MCP, CNS)
 │   ├── nlsystem.py      # Compiled sparse Jacobian & Lagrangian Hessian tape (numpy)
 │   ├── ipopt.py         # Optional cyipopt adapter (NLP, QCP, DNLP, RMINLP, RMIQCP, MCP, CNS)
+│   ├── scip.py          # Optional PySCIPOpt adapter (LP, MIP, QCP, NLP, MIQCP, MINLP)
+│   ├── clarabel.py      # Optional Clarabel conic adapter (LP, RMIP, convex QCP + exact dual gate)
 │   ├── bonmin.py        # Optional Bonmin executable adapter (.nl / .sol)
 │   ├── external.py      # HiGHS, SciPy, GLPK adapters + CPLEX .lp / .mps exporters
 │   ├── duality.py       # Exact rational arithmetic verification for LP & MIP claims
@@ -111,11 +113,11 @@ opengams/
 ### 4. Solvers & Registry (`opengams/solvers/`)
 - **`registry.py`** validates problems (`validate_problem`), evaluates constant-only rows (`check_constant_rows`), routes commercial solver aliases with logged notices, selects the default backend based on problem type and size, handles auto-mode fallback on ambiguous external results, and enforces post-solve verification gates before returning status codes.
 - **Built-in backends** require zero external packages: `simplex`, `bnb` (`mip.py`), `auglag` (`nlp.py`), `minlp`, and `mcp`.
-- **Optional external backends**: `highs`, `scipy`, `glpk` (`external.py`), `ipopt`, and `bonmin`.
+- **Optional external backends**: `highs`, `scipy`, `glpk` (`external.py`), `scip`, `clarabel`, `ipopt`, and `bonmin`.
 
 ### 5. Exact Verification Pipeline
 OpenGAMS avoids trusting floating-point solver status codes blindly:
-- **`duality.py`** checks every `LP`/`RMIP` result (from any backend) and every `bnb` node in exact rational arithmetic: `OPTIMAL` requires verified dual multipliers with no improving slope toward infinite bounds; `INFEASIBLE` requires proving multipliers; `UNBOUNDED` requires an exact feasible point and improving ray. Small disputed LPs (≤ 250 rows & columns) can be settled by a rational simplex method. For external MIP solvers (`highs`, `scipy`, `glpk`) that emit no search tree, results are cross-checked against bounds, LP relaxations, and bounded `bnb` checks as documented in [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md#lp-and-mip-results).
+- **`duality.py`** checks every `LP`/`RMIP` result (from any backend) and every `bnb` node in exact rational arithmetic: `OPTIMAL` requires verified dual multipliers with no improving slope toward infinite bounds; `INFEASIBLE` requires proving multipliers; `UNBOUNDED` requires an exact feasible point and improving ray. Small disputed LPs (≤ 250 rows & columns) can be settled by a rational simplex method. For external MIP solvers (`highs`, `scipy`, `scip`, `glpk`) that emit no search tree, results are cross-checked against bounds, LP relaxations, and bounded `bnb` checks as documented in [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md#lp-and-mip-results).
 - **`relaxation.py`** derives linear bounds over variable boxes from equations as written with exact rational constants so `minlp` only claims `OPTIMAL` or `INTEGER_INFEASIBLE` when proven globally over the integer variables. `bonmin` results are verified the same way and always reported as `8 Integer Solution`.
 - **`precise.py`** performs outward-rounded interval arithmetic (up to 128 digits) to detect lost constants, huge-coefficient violations, and cancellation in `MCP`/`CNS` residual verification and `misjudged_rows()` checks across all model types.
 

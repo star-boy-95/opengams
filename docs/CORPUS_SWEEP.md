@@ -27,22 +27,25 @@ A full 47-repository sweep takes one to two minutes (the first run also download
 - **Licences.** The corpus has 47 repositories, each with an MIT, BSD, Apache-2.0 or CC0 licence file, at pinned commits ([list](#corpus)). The script downloads them to a folder that must lie outside this repository. No model is copied into OpenGAMS, and this page only holds counts and error messages. A copy of a GAMS Model Library file is not covered by the licence of the repository it was copied to; such files are recognised by the `SEQ=` in their title and left out. MANAGE-WB and GTAP files are not part of the corpus.
 - **Clean room.** No GAMS system is involved. New features follow the public GAMS documentation.
 - **Programs.** Every `.gms` file that no other file includes counts as a program. This heuristic also catches files that only work as a part of another program; they show up as undeclared symbols or undefined `%variables%`.
-- **Limits.** Each program gets 5 seconds, no external commands (`--allow-exec` is off), and the files in its repository up to 500 KB. The numbers below are from Python 3.15 without optional packages. A linear model that `simplex` cannot solve in time may take HiGHS a moment.
+- **Limits.** Each program gets 5 seconds, no external commands (`--allow-exec` is off), and the files in its repository up to 500 KB. The P2 numbers below are from Python 3.15 and the `v0.4.0` numbers from Python 3.14.10, both without optional packages. A linear model that `simplex` cannot solve in time may take HiGHS a moment.
 - **What it does not show.** A program that runs to the end has been accepted and executed. The sweep does not compare its results with GAMS. The results of new features are checked in `tests/test_p2_corpus_coverage.py` against closed-form solutions or a second formulation of the same problem.
 
 ## Results
 
-304 programs; "before" is `main` at `c1f88d1` and "after" is the P2 commit (`c9bd303`), prior to P3 adding `MINLP`/`MIQCP` support in `v0.3.0`.
+304 programs from 47 repositories (4 GAMS Model Library copies excluded):
+- **Before (`c1f88d1`):** baseline prior to P2 (Python 3.15, zero optional packages).
+- **After P2 (`c9bd303`):** P2 checkpoint prior to P3 `MINLP`/`MIQCP` and rational verification (Python 3.15, zero optional packages).
+- **`v0.4.0` (`3dd9917`):** pre-release checkpoint with `MINLP`/`MIQCP`, rational duality verification, smooth/special AD, and `#44`–`#55` (Python 3.14.10, zero optional packages, 5 s per-program timeout).
 
-| Outcome | Before | After |
-|---|---:|---:|
-| runs to the end | 77 | 98 |
-| is accepted; a solve or a later statement needs more time | 23 | 60 |
-| stops in run | 76 | 54 |
-| stops in parse | 39 | 13 |
-| stops in preprocess | 89 | 79 |
+| Outcome | Before (`c1f88d1`) | After P2 (`c9bd303`) | `v0.4.0` (`3dd9917`) |
+|---|---:|---:|---:|
+| runs to the end | 77 | 98 | 95 |
+| is accepted; a solve or a later statement needs more time | 23 | 60 | 60 |
+| stops in run | 76 | 54 | 58 |
+| stops in parse | 39 | 13 | 12 |
+| stops in preprocess | 89 | 79 | 79 |
 
-OpenGAMS accepted the whole program in 100 cases before and in 158 after.
+OpenGAMS accepted the whole program in 100 cases before P2, 158 at P2, and 155 in the `v0.4.0` zero-dependency 5-second run (where `model type minlp` and `model type miqcp` errors dropped from 5 to **0**, `stops in parse` dropped from 13 to **12**, distinct error categories dropped from 22 to **20**, and 9 additional programs reached the 5-second time limit before acceptance—raising total timeouts from 76 to 85 as newly runnable `MINLP`/`MIQCP` models and exact rational/interval checks ran within the 5 s cutoff).
 
 ### Before
 
@@ -76,34 +79,32 @@ The 25 categories in most repositories. One program can be in several.
 | 24 | Cannot read osemosys_dec.gms: … codec can't decode byte …xf… in position …: invalid start byte | 1 | 1 |
 | 25 | Expected IDENT, got PUNCT(…) | 1 | 1 |
 
-### After
+### After (`v0.4.0` at `3dd9917`)
 
 | Rank | Category | Programs | Repositories |
 |---:|---|---:|---:|
 | 1 | input file missing from the repository | 50 | 18 |
-| 2 | time limit of the sweep | 76 | 14 |
+| 2 | time limit of the sweep | 85 | 16 |
 | 3 | needs --allow-exec ($call, execute, embedded code) | 36 | 13 |
 | 4 | undeclared symbol: a part of another program | 19 | 7 |
 | 5 | Unexpected token … at start of statement | 5 | 4 |
 | 6 | undefined %variable%: a part of another program | 5 | 3 |
-| 7 | model type minlp | 4 | 2 |
-| 8 | Unexpected character … | 2 | 2 |
-| 9 | needs the optional IPOPT | 2 | 2 |
-| 10 | $abort: ####### CAN NOT FIND DATA FILE ####### | 1 | 1 |
-| 11 | Domain violation for …: … is not a member of set … | 1 | 1 |
-| 12 | Expected IDENT, got PUNCT(…) | 1 | 1 |
-| 13 | Expected OP(=), got IDENT(…) | 1 | 1 |
-| 14 | Expected PUNCT()), got OP(…) | 1 | 1 |
-| 15 | Invalid compile-time expression …: expected a number, function or … at … | 1 | 1 |
-| 16 | Malformed parameter data entry: missing value after (…,) | 1 | 1 |
-| 17 | Undeclared symbol … | 1 | 1 |
-| 18 | Unterminated string literal | 1 | 1 |
-| 19 | directive $sysinclude | 1 | 1 |
-| 20 | model type miqcp | 1 | 1 |
-| 21 | model type mpec | 1 | 1 |
-| 22 | … is already declared as alias, so it cannot be declared as set | 1 | 1 |
+| 7 | Unexpected character … | 2 | 2 |
+| 8 | $abort: ####### CAN NOT FIND DATA FILE ####### | 1 | 1 |
+| 9 | Domain violation for …: … is not a member of set … | 1 | 1 |
+| 10 | Expected IDENT, got PUNCT(…) | 1 | 1 |
+| 11 | Expected OP(=), got IDENT(…) | 1 | 1 |
+| 12 | Expected PUNCT()), got OP(…) | 1 | 1 |
+| 13 | Invalid compile-time expression …: expected a number, function or … at … | 1 | 1 |
+| 14 | Malformed parameter data entry: missing value after (…,) | 1 | 1 |
+| 15 | Undeclared symbol … | 1 | 1 |
+| 16 | Unterminated string literal | 1 | 1 |
+| 17 | directive $sysinclude | 1 | 1 |
+| 18 | model type mpec | 1 | 1 |
+| 19 | needs the optional IPOPT | 1 | 1 |
+| 20 | … is already declared as alias, so it cannot be declared as set | 1 | 1 |
 
-Most of what is left is not about the language: data that the repository does not contain, external commands, and parts of other programs. The rest is `MINLP`, `MIQCP` and `MPEC` ([#21](https://github.com/star-boy-95/opengams/issues/21)), MPSGE (`$sysInclude mpsgeset`), and programs with syntax errors of their own, such as unclosed quotes.
+Most of what is left is not about the language: data that the repository does not contain, external commands, timeouts under the 5-second zero-dependency limit, and parts of other programs. All `model type minlp` (4) and `model type miqcp` (1) errors from P2 are eliminated; the remaining unsupported features are `MPEC` (1 program), MPSGE (`$sysInclude mpsgeset`, 1 program), and programs with syntax errors of their own, such as unclosed quotes.
 
 ## What was added
 
@@ -123,15 +124,15 @@ Most of what is left is not about the language: data that the repository does no
 
 Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and subsequently implemented: implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError` ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)), and `sllog10`, `slrec`, `sqlog10`, `sqrec` ([#44](https://github.com/star-boy-95/opengams/issues/44)).
 
-## `v0.3.0+` Capability Summary
+## `v0.4.0` Capability Summary
 
-The 304-program corpus numbers above reflect the P2 checkpoint (`c9bd303`), before `v0.3.0` and subsequent post-`v0.3.0` improvements landed on `main`:
+Compared with the P2 checkpoint (`c9bd303`), `v0.3.0` and `v0.4.0` added:
 
 - **P3 (`v0.3.0`, [#21](https://github.com/star-boy-95/opengams/issues/21), [#40](https://github.com/star-boy-95/opengams/issues/40)):** `MINLP` and `MIQCP` solving (`minlp` branch-and-bound + optional `bonmin` adapter), `RMINLP`/`RMIQCP`, asynchronous `solveLink` 3/4/6/7, GAMS Connect ETL agents, rational LP/MIP duality certification, and exact constant-cancellation checks.
-- **Smooth math & special-function AD ([#44](https://github.com/star-boy-95/opengams/issues/44), [#45](https://github.com/star-boy-95/opengams/issues/45)):** `sllog10`, `slrec`, `sqlog10`, `sqrec` and exact first/second derivatives in equations for `arctan2`, `gamma`, `loggamma`, and `binomial`.
-- **Preprocessor & language completeness ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)):** `$onPut`/`$onEnd`, `abort.noError`, remaining `$on`/`$off` switches, implicit sets (`i<`), the matching operator (`:`), and option data operations (`a < b`, `a > b`, `a(i:j)`).
-- **Optional solver ecosystem ([#50](https://github.com/star-boy-95/opengams/issues/50)):** `--compare-solvers` discovers all registered built-in (`simplex`, `bnb`, `auglag`, `mcp`, `minlp`) and optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) directly from `DEFAULT_REGISTRY.list_solvers()`.
-- **In-process Excel formula evaluation ([#51](https://github.com/star-boy-95/opengams/issues/51)):** expanded workbook formula coverage in `gdxxrw` without requiring Excel or LibreOffice.
+- **Smooth math & special-function AD (`v0.4.0`, [#44](https://github.com/star-boy-95/opengams/issues/44), [#45](https://github.com/star-boy-95/opengams/issues/45)):** `sllog10`, `slrec`, `sqlog10`, `sqrec` and exact first/second derivatives in equations for `arctan2`, `gamma`, `loggamma`, and `binomial`.
+- **Preprocessor & language completeness (`v0.4.0`, [#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)):** `$onPut`/`$onEnd`, `abort.noError`, remaining `$on`/`$off` switches, implicit sets (`i<`), the matching operator (`:`), and option data operations (`a < b`, `a > b`, `a(i:j)`).
+- **Optional solver ecosystem (`v0.4.0`, [#50](https://github.com/star-boy-95/opengams/issues/50)):** `--compare-solvers` discovers all registered built-in (`simplex`, `bnb`, `auglag`, `mcp`, `minlp`) and optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) directly from `DEFAULT_REGISTRY.list_solvers()`.
+- **In-process Excel formula evaluation (`v0.4.0`, [#51](https://github.com/star-boy-95/opengams/issues/51)):** expanded workbook formula coverage in `gdxxrw` without requiring Excel or LibreOffice.
 
 To capture a fresh corpus sweep or multi-solver comparison on the current revision (keeping all downloaded repositories strictly outside the git checkout):
 
@@ -140,31 +141,37 @@ python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir /tmp/opengams-c
     --json-out /tmp/corpus-compare.json --markdown-out /tmp/corpus-compare.md
 ```
 
-## Built-in Model Library Baseline (`v0.3.0+`)
+## Built-in Model Library Multi-Solver Baseline (`075aec9` / `v0.4.0` pre-release)
 
-Generated live from `python3 scripts/corpus_sweep.py --compare-solvers --builtin` at `main` (`6bf6bc6`, OpenGAMS `0.3.0`, zero optional packages, Python `3.15.3`). When optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) are installed, `--compare-solvers` automatically includes them and verifies cross-solver objective agreement across every compatible backend.
+Generated live from `.github/workflows/benchmark.yml` ([run `51761081977`](https://github.com/star-boy-95/opengams/actions/runs/51761081977) at `075aec9`, prior to the Clarabel `Fraction` dual-bound refinement in `#66`; `python -I scripts/corpus_sweep.py --compare-solvers --builtin`, Python `3.13.18` in `python:3.13-trixie` with 11 backends available and `bonmin` unavailable). All **34/34** compatible solver runs across the **9 backends applicable to the 7 built-in models** passed with **0 objective mismatches** (max cross-solver objective spread `Δ ≤ 2.04e-7`; `mcp` and `minlp` are available but have no matching model in the 7-model library).
 
-### Solver Summary (Zero-Dependency Built-in Backends)
+### Solver Summary (All Built-in + Optional CI Backends)
 
 | Solver | Kind | Supported Types | Attempted | Passed | Pass Rate | Total Time (s) | Max Residual |
 |---|---|---|---:|---:|---:|---:|---:|
-| `simplex` | built-in | LP, RMIP | 3 | 3 | 100.0% | 0.0098 | 1.42e-14 |
-| `bnb` | built-in | MIP | 2 | 2 | 100.0% | 0.0169 | 7.11e-15 |
-| `auglag` | built-in | NLP, QCP, DNLP, RMINLP, RMIQCP | 2 | 2 | 100.0% | 0.0234 | 1.21e-08 |
+| `simplex` | built-in | LP, RMIP | 3 | 3 | 100.0% | 0.0154 | 1.42e-14 |
+| `bnb` | built-in | MIP | 2 | 2 | 100.0% | 0.0261 | 7.11e-15 |
+| `auglag` | built-in | NLP, QCP, DNLP, RMINLP, RMIQCP | 2 | 2 | 100.0% | 0.0288 | 1.21e-08 |
 | `mcp` | built-in | MCP, CNS | 0 | 0 | — | 0.0000 | — |
 | `minlp` | built-in | MINLP, MIQCP | 0 | 0 | — | 0.0000 | — |
+| `highs` | optional | LP, MIP, RMIP | 5 | 5 | 100.0% | 0.2109 | 4.26e-14 |
+| `scipy` | optional | LP, MIP, RMIP | 5 | 5 | 100.0% | 0.9716 | 7.59e-12 |
+| `glpk` | optional | LP, MIP, RMIP | 5 | 5 | 100.0% | 0.0416 | 1.42e-14 |
+| `scip` | optional | LP, RMIP, MIP, QCP, RMIQCP, MIQCP, NLP, RMINLP, MINLP | 7 | 7 | 100.0% | 0.3130 | 3.56e-08 |
+| `clarabel` | optional | LP, RMIP, QCP | 3 | 3 | 100.0% | 0.2730 | 9.05e-09 |
+| `ipopt` | optional | NLP, QCP, DNLP, RMINLP, RMIQCP, MCP, CNS | 2 | 2 | 100.0% | 0.6951 | 4.44e-16 |
 
-### Model-by-Solver Comparison
+### Model-by-Solver Agreement Summary
 
-| Model | Type | Solver | Result | ModelStatus | SolveStatus | Objective | Max Violation | Time (s) | Obj Agreement |
-|---|---|---|---|---|---|---:|---:|---:|---|
-| `trnsport` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 153.675 | 1.42e-14 | 0.0035 | single |
-| `diet` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 9.25 | 8.88e-16 | 0.0026 | single |
-| `production` | LP | `simplex` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 14800 | 0.00e+00 | 0.0036 | single |
-| `knapsack` | MIP | `bnb` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 43 | 0.00e+00 | 0.0060 | single |
-| `facility` | MIP | `bnb` | PASS | `OPTIMAL` | `NORMAL_COMPLETION` | 1445 | 7.11e-15 | 0.0110 | single |
-| `portfolio` | NLP | `auglag` | PASS | `LOCALLY_OPTIMAL` | `NORMAL_COMPLETION` | 0.0152718 | 1.21e-08 | 0.0190 | single |
-| `cobb_douglas` | NLP | `auglag` | PASS | `LOCALLY_OPTIMAL` | `NORMAL_COMPLETION` | 3.43689 | 0.00e+00 | 0.0044 | single |
+| Model | Type | Passing Solvers | Objective | Max Residual (across solvers) | Cross-Solver Agreement |
+|---|---|---|---:|---:|---|
+| `trnsport` | LP | `simplex`, `highs`, `scipy`, `glpk`, `scip`, `clarabel` (6/6) | 153.675 | 4.26e-14 | agree (`Δ=2.04e-07`) |
+| `diet` | LP | `simplex`, `highs`, `scipy`, `glpk`, `scip`, `clarabel` (6/6) | 9.25 | 3.13e-15 | agree (`Δ=2.31e-10`) |
+| `production` | LP | `simplex`, `highs`, `scipy`, `glpk`, `scip`, `clarabel` (6/6) | 14800 | 9.05e-09 | agree (`Δ=1.03e-07`) |
+| `knapsack` | MIP | `bnb`, `highs`, `scipy`, `glpk`, `scip` (5/5) | 43 | 3.55e-15 | agree (`Δ=0.00e+00`) |
+| `facility` | MIP | `bnb`, `highs`, `scipy`, `glpk`, `scip` (5/5) | 1445 | 7.59e-12 | agree (`Δ=4.77e-12`) |
+| `portfolio` | NLP | `auglag`, `scip`, `ipopt` (3/3) | 0.0152718 | 1.21e-08 | agree (`Δ=1.02e-08`) |
+| `cobb_douglas` | NLP | `auglag`, `scip`, `ipopt` (3/3) | 3.43689 | 3.56e-08 | agree (`Δ=3.76e-09`) |
 
 ## Comparison Table Format, JSON Diff Schema, and Regression Thresholds
 
@@ -193,9 +200,9 @@ Every row in the **Model-by-Solver Comparison** table reports:
   "schema_version": 1,
   "mode": "compare_solvers",
   "scope": "builtin",
-  "opengams_version": "0.3.0",
+  "opengams_version": "0.4.0",
   "python_version": "3.13.x",
-  "git_sha": "6bf6bc6",
+  "git_sha": "3dd9917",
   "timestamp_utc": "2026-12-25T00:00:00Z",
   "limit_seconds": 5.0,
   "obj_tol": 0.0001,

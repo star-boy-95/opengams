@@ -2,7 +2,7 @@
 
 This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
 
-**Release status:** `v0.3.0`. Milestones M1–M6 were completed in `v0.2.0`. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are completed in `v0.3.0`.
+**Release status:** `v0.4.0`. Milestones M1–M6 were completed in `v0.2.0`; Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) shipped in `v0.3.0`; and the public-release ecosystem, language, solver, tutorial, accessibility, and benchmark features ([#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55)) ship in `v0.4.0`.
 
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.
@@ -195,9 +195,9 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 
 ### LP and MIP results
 
-Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So their claims are checked in rational arithmetic. For an `LP` that is a proof, and with it for every node of `bnb`. For a `MIP` solved by `highs`, `scipy` or `glpk` it is not, since their search leaves nothing to check:
+Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So their claims are checked in rational arithmetic. For an `LP` that is a proof, and with it for every node of `bnb`. For a `MIP` solved by `highs`, `scipy`, `scip` or `glpk` it is not, since their search leaves nothing to check:
 
-| Model status | `LP` with any solver, `MIP` with `bnb` | `MIP` with `highs`, `scipy` or `glpk` |
+| Model status | `LP` with any solver, `MIP` with `bnb` | `MIP` with `highs`, `scipy`, `scip` or `glpk` |
 |---|---|---|
 | 1 Optimal | The marginals, corrected for rounding, prove that nothing is better by more than `optCa` or `optCr` allow, at most 1e-6 of the objective's size without its constant | Proven if the LP relaxation or a search by `bnb` (small models, 1 second) gives the same value. Otherwise trusted if neither `optCa` nor `optCr` is below its default (1e-9 and 1e-6) and either all variables stay within 1e4, or no better solution has the same integers and no direction leads to infinity |
 | 8 Integer Solution | `bnb`: a gap remains | Also if `optCa` or `optCr` is below its default and the optimum is neither proven nor refuted |
