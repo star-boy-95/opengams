@@ -28,12 +28,16 @@ from opengams.ir import (
     VarType,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLSmoothMin, NLUnaryOp, NLVar
+from opengams.solvers import clarabel as clarabel_mod
+from opengams.solvers import scip as scip_mod
 from opengams.solvers.clarabel import (
     ClarabelSolver,
     _build_clarabel_cones,
     _configure_clarabel_settings,
     _interpret_clarabel_result,
+    _safe_ldexp,
     _verify_qcp_dual_infeasible,
+    _verify_qcp_kkt,
     build_conic_spec,
     check_psd_and_factor_rows,
     extract_quadratic_poly,
@@ -388,6 +392,7 @@ class TestSCIPUnit(unittest.TestCase):
             def setPresolve(self, val): calls["presolve"] = ("setPresolve", val)
             def setHeuristics(self, val): calls["heuristics"] = ("setHeuristics", val)
             def disablePropagation(self): calls["prop_off"] = ("disablePropagation", True)
+            def setParam(self, k, v): calls[k] = ("setParam", v)
             def setRealParam(self, k, v): calls[k] = ("setRealParam", v)
             def setLongintParam(self, k, v): calls[k] = ("setLongintParam", v)
             def setIntParam(self, k, v): calls[k] = ("setIntParam", v)
@@ -402,10 +407,25 @@ class TestSCIPUnit(unittest.TestCase):
         self.assertEqual(calls["prop_off"], ("disablePropagation", True))
         self.assertEqual(calls["limits/time"], ("setRealParam", 12.5))
         self.assertEqual(calls["limits/nodes"], ("setLongintParam", 500))
-        # lp/iterlim is an int param in SCIP (not longint)
-        self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2500))
+        # setParam is tried FIRST for lp/iterlim (avoids C-level stderr spam across SCIP 8/9 int & SCIP 10 Longint)
+        self.assertEqual(calls["lp/iterlim"], ("setParam", 2500))
         self.assertEqual(calls["parallel/maxnthreads"], ("setIntParam", 2))
         self.assertEqual(calls["limits/gap"], ("setRealParam", 0.0))
+
+        # Fallback order when setParam is absent: setLongintParam, then setIntParam
+        class _FakeModelNoSetParam:
+            def setLongintParam(self, k, v): calls[k] = ("setLongintParam", v)
+            def setIntParam(self, k, v): calls[k] = ("setIntParam", v)
+
+        class _FakeModelIntOnly:
+            def setIntParam(self, k, v): calls[k] = ("setIntParam", v)
+
+        calls.clear()
+        _configure_scip_model(_FakeModelNoSetParam(), _FAKE_SCIP_MOD, prob, is_pure_lp=False)
+        self.assertEqual(calls["lp/iterlim"], ("setLongintParam", 2500))
+        calls.clear()
+        _configure_scip_model(_FakeModelIntOnly(), _FAKE_SCIP_MOD, prob, is_pure_lp=False)
+        self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2500))
 
         # Continuous nonlinear caps optCr/optCa at tight continuous tolerances; huge iterlim clamps to 2**31 - 1
         calls.clear()
@@ -414,7 +434,7 @@ class TestSCIPUnit(unittest.TestCase):
         _configure_scip_model(_FakeModel(), _FAKE_SCIP_MOD, prob, is_pure_lp=False)
         self.assertNotIn("presolve", calls)
         self.assertNotIn("limits/nodes", calls)
-        self.assertEqual(calls["lp/iterlim"], ("setIntParam", 2**31 - 1))
+        self.assertEqual(calls["lp/iterlim"], ("setParam", 2**31 - 1))
         self.assertEqual(calls["limits/gap"], ("setRealParam", 1e-7))
         self.assertEqual(calls["limits/absgap"], ("setRealParam", 1e-8))
 
@@ -427,6 +447,33 @@ class TestSCIPUnit(unittest.TestCase):
         _configure_scip_model(_FakeModel(), _FAKE_SCIP_MOD, mip_prob, is_pure_lp=False)
         self.assertEqual(calls["limits/gap"], ("setRealParam", 0.05))
         self.assertEqual(calls["limits/absgap"], ("setRealParam", 0.1))
+
+    def test_broken_install_is_available_safety(self):
+        # Broken shared library (OSError / ImportError after find_spec succeeds) must return False cleanly & cache
+        orig_scip = scip_mod._PYSCIPOPT_AVAILABLE
+        orig_clar = clarabel_mod._CLARABEL_AVAILABLE
+        real_import = __import__
+
+        def _failing_import(name, *args, **kwargs):
+            if name in ("pyscipopt", "clarabel"):
+                raise OSError(f"broken shared library for {name}")
+            return real_import(name, *args, **kwargs)
+
+        try:
+            scip_mod._PYSCIPOPT_AVAILABLE = None
+            clarabel_mod._CLARABEL_AVAILABLE = None
+            with (
+                mock.patch("importlib.util.find_spec", return_value=object()),
+                mock.patch("builtins.__import__", side_effect=_failing_import),
+            ):
+                self.assertFalse(SCIPSolver().is_available())
+                self.assertFalse(ClarabelSolver().is_available())
+                # Second call uses cached False without re-importing
+                self.assertFalse(SCIPSolver().is_available())
+                self.assertFalse(ClarabelSolver().is_available())
+        finally:
+            scip_mod._PYSCIPOPT_AVAILABLE = orig_scip
+            clarabel_mod._CLARABEL_AVAILABLE = orig_clar
 
     def test_result_interpretation_and_dual_signs(self):
         lp_max = _simple_lp(ObjSense.MAX)
@@ -908,10 +955,154 @@ class TestClarabelUnit(unittest.TestCase):
         with self.assertRaisesRegex(SolverError, "nonconvex"):
             check_psd_and_factor_rows(quad_ill_41, 1, "illcond_41", need_factor=False)
 
-        # 5. Non-dropping guarantee: empty factorization for nonzero poly.quad must raise SolverError
+        # 5. Exact 41-variable nonconvex QCP reproducer (min eigenvalue -5e-13) MUST be rejected with SolverError
+        nonconvex_41_src = """
+            Set i /i1*i41/;
+            Alias (i, j);
+            Variables x(i), z;
+            Equation o;
+            o.. z =e= 0.5*sum(i, sqr(x(i))) - 0.0250000000000125*sum((i,j)$(ord(i) < ord(j)), x(i)*x(j));
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        prob_nc41 = _qcp_from_gams(nonconvex_41_src)
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            build_conic_spec(prob_nc41)
+
+        # Exact 41-variable borderline PSD (-0.025, rank 40, min eigenvalue 0) is proven PSD cleanly
+        psd_41_src = """
+            Set i /i1*i41/;
+            Alias (i, j);
+            Variables x(i), z;
+            Equation o;
+            o.. z =e= 0.5*sum(i, sqr(x(i))) - 0.025*sum((i,j)$(ord(i) < ord(j)), x(i)*x(j));
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        spec_psd41 = build_conic_spec(_qcp_from_gams(psd_41_src))
+        self.assertIsNone(spec_psd41.infeasible_msg)
+
+        # Coupled block exceeding _EXACT_PSD_LIMIT (81 vars) that cannot be proven strictly PD MUST raise SolverError
+        quad_81_nonconvex: dict[tuple[int, int], _F] = {(i, i): _F(1, 2) for i in range(81)}
+        off_81 = _F(-1, 80) - _F(1, 10**14)
+        for i in range(81):
+            for j in range(i + 1, 81):
+                quad_81_nonconvex[(i, j)] = off_81
+        with self.assertRaisesRegex(SolverError, "exact PSD limit|nonconvex"):
+            check_psd_and_factor_rows(quad_81_nonconvex, 1, "nonconvex_81", need_factor=False)
+
+        # Connected-component decomposition proves 100-var block-diagonal rank-deficient PSD (50 disjoint 2x2 blocks)
+        quad_blocks_100: dict[tuple[int, int], _F] = {}
+        for blk in range(50):
+            a, b = 2 * blk, 2 * blk + 1
+            quad_blocks_100[(a, a)] = _F(1)
+            quad_blocks_100[(b, b)] = _F(1)
+            quad_blocks_100[(a, b)] = _F(-2)
+        rows_100 = check_psd_and_factor_rows(quad_blocks_100, 1, "blocks_100", need_factor=True)
+        self.assertEqual(len(rows_100), 50)
+
+        # math.ldexp overflow guard converts OverflowError into SolverError cleanly
+        with self.assertRaisesRegex(SolverError, "extreme quadratic scaling"):
+            _safe_ldexp(1.0, 2000, "overflow_test")
+
+        # 6. Non-dropping guarantee: empty factorization for nonzero poly.quad must raise SolverError
         with mock.patch("opengams.solvers.clarabel.check_psd_and_factor_rows", return_value=[]):
             with self.assertRaisesRegex(SolverError, "refusing to drop quadratic terms"):
                 build_conic_spec(prob_small)
+
+    def test_qcp_kkt_stationarity_gate_and_fixed_var_reduced_costs(self):
+        # 1. All 3 unbounded QCP reproducers must fail KKT gate and demote to INTERMEDIATE_NONOPTIMAL
+        unbounded_cases = [
+            "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; x.lo = 0; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x1, x2, y, z; Equations o, c; o.. z =e= sqr(y) - 1e-11*x1; c.. x1 =e= x2; Model m /all/; Solve m using QCP min z;",
+        ]
+        solver = ClarabelSolver()
+        for src in unbounded_cases:
+            prob = _qcp_from_gams(src)
+            spec = build_conic_spec(prob)
+            # Simulate Clarabel falsely reporting Solved at y = 1 (or 0), x = 0
+            x_eff = [1.0 if prob.variables[orig].full_name == "y" else 0.0 for orig in spec.eff_to_orig]
+            z_fake = [0.0] * spec.A_rows_count
+            fake_sol = SimpleNamespace(status="SolverStatus.Solved", x=x_eff, z=z_fake, iterations=5)
+            raw_res = _interpret_clarabel_result(prob, spec, fake_sol, 0.01, "clarabel")
+            self.assertEqual(raw_res.model_status, ModelStatus.LOCALLY_OPTIMAL)
+            with (
+                mock.patch.object(solver, "is_available", return_value=True),
+                mock.patch.object(solver, "_solve_raw", return_value=raw_res),
+            ):
+                gated = solver.solve(prob)
+            self.assertEqual(gated.model_status, UNDECIDED, f"Expected UNDECIDED for {src}, got {gated}")
+            self.assertEqual(gated.solve_status, SolveStatus.TERMINATED_BY_SOLVER)
+            self.assertIn("KKT", gated.message)
+
+        # 2. Dual sign violation & complementary slackness violation caught by _verify_qcp_kkt
+        prob_ball = _qcp_from_gams(
+            "Variables x, z; Equations o, c; o.. z =e= -x; c.. sqr(x) =l= 4; Model m /all/; Solve m using QCP min z;"
+        )
+        primal_ball = [2.0 if v.full_name == "x" else -2.0 for v in prob_ball.variables]
+        duals_good = [1.0 if eq.full_name == "o" else -0.25 for eq in prob_ball.equations]
+        duals_bad_sign = [1.0 if eq.full_name == "o" else 0.25 for eq in prob_ball.equations]
+        # Valid KKT point: x=2, z=-2, y_o=1, y_c=-0.25
+        good_ball = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, -2.0, primal_ball, duals=duals_good)
+        ok_good, msg_good = _verify_qcp_kkt(prob_ball, good_ball)
+        self.assertTrue(ok_good, msg_good)
+        # Wrong dual sign (y_c = +0.25 on =l= for MIN)
+        bad_sign = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, -2.0, primal_ball, duals=duals_bad_sign)
+        self.assertFalse(_verify_qcp_kkt(prob_ball, bad_sign)[0])
+        # Complementary slackness failure (x=0 -> slack=-4, yet y_c=-0.25 != 0)
+        bad_comp = SolveResult("clarabel", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.0, [0.0, 0.0], duals=duals_good)
+        self.assertFalse(_verify_qcp_kkt(prob_ball, bad_comp)[0])
+
+        # 3. Fixed variables in quadratic objective & constraint receive exact un-substituted reduced costs
+        fixed_cases = [
+            (
+                "Variables x, y, z; x.fx = 3; Equation o; o.. z =e= sqr(x) + sqr(y - 1); Model m /all/; Solve m using QCP min z;",
+                {"x": 3.0, "y": 1.0},
+                6.0,
+            ),
+            (
+                "Variables x, y, z; x.fx = 3; y.lo = -10; y.up = 10; Equation o; o.. z =e= x*y + sqr(y); Model m /all/; Solve m using QCP min z;",
+                {"x": 3.0, "y": -1.5},
+                -1.5,
+            ),
+        ]
+        for src, vals, expected_xm in fixed_cases:
+            prob = _qcp_from_gams(src)
+            spec = build_conic_spec(prob)
+            x_eff = [vals[prob.variables[orig].full_name] for orig in spec.eff_to_orig]
+            fake_sol = SimpleNamespace(status="SolverStatus.Solved", x=x_eff, z=[0.0] * spec.A_rows_count, iterations=3)
+            res = _interpret_clarabel_result(prob, spec, fake_sol, 0.01, "clarabel")
+            self.assertEqual(res.model_status, ModelStatus.LOCALLY_OPTIMAL)
+            x_col = next(v.col for v in prob.variables if v.full_name == "x")
+            self.assertAlmostEqual(res.reduced_costs[x_col], expected_xm, places=6)
+            ok_kkt, kkt_msg = _verify_qcp_kkt(prob, res, spec.orig_polys)
+            self.assertTrue(ok_kkt, kkt_msg)
+
+        # Fixed variable inside a quadratic constraint: x.fx = 2; c.. sqr(x) + sqr(y) =l= 10; o.. z =e= -y
+        qcons_src = (
+            "Variables x, y, z; x.fx = 2; Equations o, c; "
+            "o.. z =e= -y; c.. sqr(x) + sqr(y) =l= 10; Model m /all/; Solve m using QCP min z;"
+        )
+        prob_qc = _qcp_from_gams(qcons_src)
+        spec_qc = build_conic_spec(prob_qc)
+        y_opt = math.sqrt(6.0)
+        x_eff_qc = [2.0 if prob_qc.variables[orig].full_name == "x" else y_opt for orig in spec_qc.eff_to_orig]
+        # Build Clarabel z matching exact dual y_c = -1/(2*sqrt(6)) on the SOC block
+        z_qc = [0.0] * spec_qc.A_rows_count
+        for eq_row, kind, factor, z_start, _ in spec_qc.eq_dual_map:
+            if kind == "soc":
+                y_c = -1.0 / (2.0 * y_opt)
+                z_qc[z_start] = y_c / factor  # z_0 + z_1 = y_c / factor
+        res_qc = _interpret_clarabel_result(
+            prob_qc, spec_qc, SimpleNamespace(status="SolverStatus.Solved", x=x_eff_qc, z=z_qc, iterations=4), 0.01, "clarabel"
+        )
+        x_col_qc = next(v.col for v in prob_qc.variables if v.full_name == "x")
+        self.assertAlmostEqual(res_qc.reduced_costs[x_col_qc], 2.0 / y_opt, places=6)
+        ok_qc, msg_qc = _verify_qcp_kkt(prob_qc, res_qc, spec_qc.orig_polys)
+        self.assertTrue(ok_qc, msg_qc)
 
     def test_constant_power_domain_and_overflow_guards(self):
         for base, exp in ((-2.0, 0.5), (-2.0, 1.4), (0.0, -1.0), (1e200, 10.0)):
@@ -1246,7 +1437,7 @@ class TestClarabelLive(unittest.TestCase):
         """
         r_min = run_gams(min_src, solver="clarabel").solves[-1].result
         r_ref = run_gams(min_src, solver="auglag").solves[-1].result
-        self.assertEqual(r_min.model_status, OPTIMAL, r_min.message)
+        self.assertEqual(r_min.model_status, ModelStatus.LOCALLY_OPTIMAL, r_min.message)
         self.assertAlmostEqual(r_min.objective_value, r_ref.objective_value, places=5)
 
         # MAX concave quadratic objective
@@ -1259,7 +1450,7 @@ class TestClarabelLive(unittest.TestCase):
         """
         ctx = run_gams(max_src, solver="clarabel")
         r_max = ctx.solves[-1].result
-        self.assertEqual(r_max.model_status, OPTIMAL, r_max.message)
+        self.assertEqual(r_max.model_status, ModelStatus.LOCALLY_OPTIMAL, r_max.message)
         self.assertAlmostEqual(r_max.objective_value, 25.0, places=5)
         self.assertAlmostEqual(ctx.vars["x"].level[()], 1.0, places=5)
         self.assertAlmostEqual(ctx.vars["y"].level[()], -2.0, places=5)
@@ -1276,7 +1467,7 @@ class TestClarabelLive(unittest.TestCase):
         """
         ctx1 = run_gams(soc_marginal_src, solver="clarabel")
         r1 = ctx1.solves[-1].result
-        self.assertEqual(r1.model_status, OPTIMAL, r1.message)
+        self.assertEqual(r1.model_status, ModelStatus.LOCALLY_OPTIMAL, r1.message)
         self.assertAlmostEqual(r1.objective_value, -2.0, places=5)
         self.assertAlmostEqual(ctx1.eqs["c1"].marginal[()], -0.25, places=4)
 
@@ -1292,7 +1483,7 @@ class TestClarabelLive(unittest.TestCase):
             Solve m using QCP minimizing z;
         """
         r2 = run_gams(qcp_src, solver="clarabel").solves[-1].result
-        self.assertEqual(r2.model_status, OPTIMAL, r2.message)
+        self.assertEqual(r2.model_status, ModelStatus.LOCALLY_OPTIMAL, r2.message)
         # On disk radius 2, closest point to (3,4) is (1.2, 1.6); x+y = 2.8 => (2.8)^2 = 7.84 <= 8, x^2+xy+y^2 = 5.92 <= 10
         self.assertAlmostEqual(r2.objective_value, 9.0, places=4)
 
@@ -1362,7 +1553,7 @@ class TestClarabelLive(unittest.TestCase):
             Solve m using QCP min z;
         """
         r_small = run_gams(small_src, solver="clarabel").solves[-1].result
-        self.assertIn(r_small.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_small.message)
+        self.assertEqual(r_small.model_status, ModelStatus.LOCALLY_OPTIMAL, r_small.message)
         self.assertAlmostEqual(r_small.objective_value, -2.0 / math.sqrt(3.0), places=4)
 
         # 2. Tiny diagonal SOC 1e-17*sqr(x) <= 1e-17; x >= 0.5 -> feasible optimal x = 0.5 (NOT INFEASIBLE)
@@ -1376,7 +1567,7 @@ class TestClarabelLive(unittest.TestCase):
             Solve m using QCP min z;
         """
         r_tiny = run_gams(tiny_src, solver="clarabel").solves[-1].result
-        self.assertIn(r_tiny.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_tiny.message)
+        self.assertEqual(r_tiny.model_status, ModelStatus.LOCALLY_OPTIMAL, r_tiny.message)
         self.assertAlmostEqual(r_tiny.objective_value, 0.5, places=5)
 
         # 3. Ill-conditioned 1e14*sqr(x) + sqr(y) + 0.01*x*y <= 1 stays bounded in y (never drops y^2)
@@ -1389,10 +1580,10 @@ class TestClarabelLive(unittest.TestCase):
             Solve m using QCP min z;
         """
         r_ill = run_gams(ill_src, solver="clarabel").solves[-1].result
-        self.assertIn(r_ill.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r_ill.message)
+        self.assertEqual(r_ill.model_status, ModelStatus.LOCALLY_OPTIMAL, r_ill.message)
         self.assertAlmostEqual(r_ill.objective_value, -1.0, places=3)
 
-        # 4. k = 41 subnormal indefinite and ill-conditioned indefinite rejected (live numpy eigh path)
+        # 4. k = 41 subnormal indefinite, ill-conditioned indefinite, and exact -5e-13 indefinite rejected live
         from fractions import Fraction as _F
 
         sub_scale = _F(1.7e-162)
@@ -1408,6 +1599,53 @@ class TestClarabelLive(unittest.TestCase):
             quad_ill_41[pair] = _F(-3, 2)
         with self.assertRaisesRegex(SolverError, "nonconvex"):
             check_psd_and_factor_rows(quad_ill_41, 1, "illcond_41_live", need_factor=False)
+
+        nonconvex_41_live = """
+            Set i /i1*i41/;
+            Alias (i, j);
+            Variables x(i), z;
+            Equation o;
+            o.. z =e= 0.5*sum(i, sqr(x(i))) - 0.0250000000000125*sum((i,j)$(ord(i) < ord(j)), x(i)*x(j));
+            Model m /all/;
+            Solve m using QCP min z;
+        """
+        with self.assertRaisesRegex(SolverError, "nonconvex"):
+            run_gams(nonconvex_41_live, solver="clarabel")
+
+    def test_unbounded_small_slope_qcp_and_fixed_var_reduced_costs_live(self):
+        # Unbounded QCPs with tiny linear slopes must NEVER be certified OPTIMAL or LOCALLY_OPTIMAL
+        for src in (
+            "Variables x, y, z; Equation o; o.. z =e= 1e4*sqr(y - 1) - 1e-6*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= 1e6*sqr(y - 1) - 1e-5*x; Model m /all/; Solve m using QCP min z;",
+            "Variables x, y, z; Equation o; o.. z =e= sqr(y) - 1e-11*x; Model m /all/; Solve m using QCP min z;",
+        ):
+            with self.subTest(src=src):
+                r = run_gams(src, solver="clarabel").solves[-1].result
+                self.assertNotIn(r.model_status, (OPTIMAL, ModelStatus.LOCALLY_OPTIMAL), r.message)
+                self.assertIn(r.model_status, (UNBOUNDED, UNDECIDED), r.message)
+
+        # Fixed variables in quadratic objective & quadratic constraint match auglag reduced costs exactly
+        for src, expected_xm in (
+            (
+                "Variables x, y, z; x.fx = 3; Equation o; o.. z =e= sqr(x) + sqr(y - 1); Model m /all/; Solve m using QCP min z;",
+                6.0,
+            ),
+            (
+                "Variables x, y, z; x.fx = 3; y.lo = -10; y.up = 10; Equation o; o.. z =e= x*y + sqr(y); Model m /all/; Solve m using QCP min z;",
+                -1.5,
+            ),
+            (
+                "Variables x, y, z; x.fx = 2; Equations o, c; o.. z =e= -y; c.. sqr(x) + sqr(y) =l= 10; Model m /all/; Solve m using QCP min z;",
+                2.0 / math.sqrt(6.0),
+            ),
+        ):
+            with self.subTest(src=src):
+                ctx_c = run_gams(src, solver="clarabel")
+                ctx_a = run_gams(src, solver="auglag")
+                r_c = ctx_c.solves[-1].result
+                self.assertEqual(r_c.model_status, ModelStatus.LOCALLY_OPTIMAL, r_c.message)
+                self.assertAlmostEqual(ctx_c.vars["x"].marginal[()], expected_xm, places=4)
+                self.assertAlmostEqual(ctx_c.vars["x"].marginal[()], ctx_a.vars["x"].marginal[()], places=4)
 
 
 if __name__ == "__main__":

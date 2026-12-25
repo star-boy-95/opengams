@@ -124,9 +124,9 @@ An attribute `m.x` counts before the option `x`; assigning `NA` returns to the o
 
 | Name | As | Effect |
 |---|---|---|
-| `optCr`, `optCa`, `resLim`, `iterLim` | both | Passed to the solvers. SciPy has no iteration limit for `MIP`, GLPK none at all and no `optCa`; SciPy has no `optCa` either |
+| `optCr`, `optCa`, `resLim`, `iterLim` | both | Passed to the solvers. SciPy has no iteration limit for `MIP`, GLPK none at all and no `optCa`; SciPy has no `optCa` either. For `scip`, `lp/iterlim` is a per-LP limit (not cumulative across nodes) |
 | `nodLim` | both | Limit of nodes for `bnb`, `minlp`, `highs`, `scipy`, `scip`, and `bonmin`; 0 means none was set (10,000 for the built-in solvers). `glpk` and `clarabel` ignore it |
-| `threads` | both | Threads of `highs` and `scip`. The other solvers use one, or choose themselves |
+| `threads` | both | Threads of `highs` and `scip` (`parallel/maxnthreads` applies to SCIP's concurrent mode). The other solvers use one, or choose themselves |
 | `solveLink`, `holdFixed` | both | See [Asynchronous solves](#asynchronous-solves). `holdFixed` as an option is an extension |
 | `threadsAsync`, `holdFixedAsync` | option | The same |
 | `savePoint` | both | 1: `m_p.gdx` with the last solution, 2: `m_p1.gdx`, `m_p2.gdx`, … with that of every solve, 3 and 4: the same in the scratch directory. Levels and marginals, for `execute_loadpoint`. Not in Studio |
@@ -185,7 +185,7 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 | `MIP` (`bnb`, `highs`, `scipy`, `scip`, `glpk`); see [LP and MIP results](#lp-and-mip-results) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py`, `tests/test_linear_proofs.py`, `tests/test_scip_clarabel.py` | [#40](https://github.com/star-boy-95/opengams/issues/40), [#50](https://github.com/star-boy-95/opengams/issues/50) |
 | `NLP`, `QCP`, `DNLP` via built-in `auglag` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` (small/medium problems) | — |
 | `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
-| `LP`, `RMIP`, convex `QCP` via optional `Clarabel` (`clarabel` + `scipy`) with conic SOC lifting & PSD convexity checks | Supported | `tests/test_scip_clarabel.py` (rejects nonconvex objectives, nonconvex quadratic inequalities, and non-eliminable quadratic equalities) | [#50](https://github.com/star-boy-95/opengams/issues/50) |
+| `LP`, `RMIP`, convex `QCP` via optional `Clarabel` (`clarabel` + `scipy`) with conic SOC lifting & exact PSD convexity checks | Supported | `tests/test_scip_clarabel.py` (LP/RMIP verified via `duality.py`; QCP verifies convexity via exact PSD + unscaled KKT stationarity/complementarity and reports at most `2 Locally Optimal`, rejecting nonconvex or unproven forms) | [#50](https://github.com/star-boy-95/opengams/issues/50) |
 | `LP`, `RMIP`, `MIP`, `QCP`, `RMIQCP`, `MIQCP`, `NLP`, `RMINLP`, `MINLP` via optional `SCIP` (`pyscipopt`) | Supported | `tests/test_scip_clarabel.py` (LP/MIP verified via `duality.py`; nonlinear continuous models report `2 Locally Optimal`/`5 Locally Infeasible`, MIQCP/MINLP report `8 Integer Solution`/`5 Locally Infeasible` after feasibility & `misjudged_rows` checks) | [#50](https://github.com/star-boy-95/opengams/issues/50) |
 | `RMINLP`, `RMIQCP`: solved like `NLP` and `QCP`, with binary and integer variables continuous within their bounds | Supported | `tests/test_minlp.py`, `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `CNS` (Constrained Nonlinear Systems) via `ipopt`, or without it via built-in `mcp` up to 500 equations | Supported | `tests/test_m1_nonlinear.py`, `tests/test_p2_corpus_coverage.py` | [#7](https://github.com/star-boy-95/opengams/issues/7) |

@@ -73,6 +73,7 @@ def _tighten_bounds_for_scip(
 
 _LINEAR_TYPES = (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP)
 _SCIP_INF = 1e19
+_PYSCIPOPT_AVAILABLE: Optional[bool] = None
 _DEFINITE_STATUSES = (
     ModelStatus.OPTIMAL,
     ModelStatus.LOCALLY_OPTIMAL,
@@ -82,6 +83,21 @@ _DEFINITE_STATUSES = (
     ModelStatus.INTEGER_INFEASIBLE,
     ModelStatus.UNBOUNDED,
 )
+
+
+def _check_pyscipopt_available() -> bool:
+    global _PYSCIPOPT_AVAILABLE
+    if _PYSCIPOPT_AVAILABLE is None:
+        if importlib.util.find_spec("pyscipopt") is None:
+            _PYSCIPOPT_AVAILABLE = False
+        else:
+            try:
+                import pyscipopt  # type: ignore  # noqa: F401
+
+                _PYSCIPOPT_AVAILABLE = True
+            except (ImportError, OSError):
+                _PYSCIPOPT_AVAILABLE = False
+    return _PYSCIPOPT_AVAILABLE
 
 
 def _is_const(val: Any) -> bool:
@@ -341,8 +357,9 @@ def _configure_scip_model(model: Any, pyscipopt_mod: Any, problem: OptimizationP
         iterlim = int(opts["iterlim"])  # type: ignore[arg-type]
         if iterlim > 0:
             clamped = min(iterlim, 2**31 - 1)
-            if not _set_param_safe(model, "setIntParam", "lp/iterlim", clamped):
-                _set_param_safe(model, "setParam", "lp/iterlim", clamped)
+            if not _set_param_safe(model, "setParam", "lp/iterlim", clamped):
+                if not _set_param_safe(model, "setLongintParam", "lp/iterlim", clamped):
+                    _set_param_safe(model, "setIntParam", "lp/iterlim", clamped)
     if threads := int(opts.get("threads") or 0):  # type: ignore[arg-type]
         cpus = os.cpu_count() or 1
         n_threads = min(threads, cpus) if threads > 0 else max(1, cpus + threads)
@@ -651,7 +668,7 @@ class SCIPSolver(SolverBackend):
         self.prove = prove
 
     def is_available(self) -> bool:
-        return importlib.util.find_spec("pyscipopt") is not None
+        return _check_pyscipopt_available()
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
