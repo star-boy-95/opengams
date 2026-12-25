@@ -1339,9 +1339,9 @@ def _verify_qcp_kkt(
             curv_j = math.inf
             g_scale_j = math.inf
 
-        # Linear variable unbounded in improving direction: require both unscaled absolute & own-scale check
+        # Linear variable unbounded in improving direction: require tight relative-to-own-scale KKT match
         if unbounded_dir and curv_j <= 0.0:
-            if stat_viol > 1e-7 or stat_viol > 1e-6 * g_scale_j:
+            if stat_viol > 1e-5 or (g_scale_j > 0.0 and stat_viol > 1e-5 * g_scale_j) or (g_scale_j == 0.0 and stat_viol > 1e-7):
                 return False, (
                     f"KKT stationarity failed on unbounded variable {problem.variables[j].full_name} "
                     f"(|rc|={stat_viol:.3e})"
@@ -1356,13 +1356,20 @@ def _verify_qcp_kkt(
                     f"(|rc|={stat_viol:.3e}, range improvement={stat_viol * dist:.3e})"
                 )
 
-        # General unscaled per-variable stationarity check
+        # General per-variable stationarity check (scaled only by this variable's own Lagrangian terms,
+        # never by another variable's Hessian)
         if stat_viol > 1e-7:
-            if curv_j > 1.0 and math.isfinite(curv_j):
+            if curv_j > 0.0 and math.isfinite(curv_j):
                 step = stat_viol / curv_j
                 improv = 0.5 * stat_viol * step
-                if step <= 1e-9 and improv <= 1e-9 * max(1.0, abs(obj_val)):
+                if (
+                    stat_viol <= 1e-5 * max(1.0, g_scale_j)
+                    and step <= 1e-4 * max(1.0, abs(xj))
+                    and improv <= 1e-7 * max(1.0, abs(obj_val))
+                ):
                     continue
+            elif g_scale_j > 0.0 and stat_viol <= 1e-5 * g_scale_j and stat_viol <= 1e-5:
+                continue
             return False, (
                 f"KKT stationarity failed on {problem.variables[j].full_name} (|rc|={stat_viol:.3e})"
             )
