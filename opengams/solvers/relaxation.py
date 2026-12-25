@@ -141,8 +141,11 @@ def _power(base: Form, exponent: Form, node: NLNode) -> Form:
 _CURVED = {"exp", "log", "log2", "log10", "sqrt", "abs", "entropy", "cosh"}
 
 
-def form_of(root: NLNode, fixed: dict[int, float]) -> Form:
-    """The expression with exact constants. ``fixed`` gives the values of columns that count as constants."""
+def form_of(root: NLNode, fixed: dict[int, float], number: Callable[[float], Fraction] = Fraction) -> Form:
+    """The expression with exact constants. ``fixed`` gives the values of columns that count as constants.
+
+    ``number`` says what a float in the expression stands for.
+    """
     order: list[NLNode] = []
     seen: set[int] = set()
     stack = [(root, False)]
@@ -160,7 +163,7 @@ def form_of(root: NLNode, fixed: dict[int, float]) -> Form:
         args = [forms[id(child)] for child in node.children()]
         op = getattr(node, "op", "")
         if isinstance(node, NLConst):
-            form = Form(Fraction(node.value))
+            form = Form(number(node.value))
         elif isinstance(node, NLAbsent):
             form = _of_atom(Atom("absent", (), node=node))
         elif isinstance(node, NLVar):

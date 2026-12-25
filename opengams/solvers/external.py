@@ -709,6 +709,7 @@ def _interpret_highs_result(
     k_time = getattr(ms_enum, "kTimeLimit", None)
     k_iter = getattr(ms_enum, "kIterationLimit", None)
     k_nodes = getattr(ms_enum, "kSolutionLimit", None)  # also what a node limit ends with
+    k_unknown = getattr(ms_enum, "kUnknown", None)
 
     col_values = list(getattr(sol, "col_value", ()))
     col_duals = list(getattr(sol, "col_dual", ()))
@@ -741,6 +742,9 @@ def _interpret_highs_result(
         mstat = ModelStatus.UNBOUNDED
     elif status == k_unbnd_inf:
         mstat = ModelStatus.ERROR_UNKNOWN
+    elif k_unknown is not None and status == k_unknown:  # it gave up, perhaps at a point that is feasible
+        solve_status = SolveStatus.TERMINATED_BY_SOLVER
+        mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
     elif k_time is not None and status == k_time:
         solve_status = SolveStatus.RESOURCE_INTERRUPT
         if has_primal:
@@ -762,7 +766,7 @@ def _interpret_highs_result(
     cscales = col_scales if (col_scales is not None and len(col_scales) == problem.num_vars) else [1.0] * problem.num_vars
     keep_primal = (
         mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.INTERMEDIATE_NONOPTIMAL)
-        and len(col_values) == problem.num_vars
+        and len(col_values) == problem.num_vars and (status != k_unknown or has_primal)
     )
     primal = [_clean_zero(float(v)) / cscales[j] for j, v in enumerate(col_values)] if keep_primal else []
     if primal and obj_shift != 0.0:
@@ -886,6 +890,8 @@ def _interpret_scipy_mip_result(
     else:
         sstat = SolveStatus.TERMINATED_BY_SOLVER
         mstat = ModelStatus.NO_SOLUTION if not has_x else ModelStatus.ERROR_UNKNOWN
+        if "model_status is Unknown" in str(getattr(res, "message", "")):  # as for HiGHS itself
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL
 
     keep_primal = mstat in (ModelStatus.OPTIMAL, ModelStatus.INTEGER_SOLUTION) and has_x
     primal = [_clean_zero(float(x)) / cscales[j] for j, x in enumerate(res.x)] if keep_primal else []
@@ -1129,7 +1135,8 @@ class SciPySolver(LinearSolver):
             mstat = ModelStatus.UNBOUNDED
         else:
             sstat = SolveStatus.TERMINATED_BY_SOLVER
-            mstat = ModelStatus.ERROR_UNKNOWN
+            is_unknown = "model_status is Unknown" in str(getattr(res, "message", ""))  # as for HiGHS itself
+            mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_unknown else ModelStatus.ERROR_UNKNOWN
 
         primal = (
             [_clean_zero(float(x)) / col_scales[j] for j, x in enumerate(res.x)]
@@ -1254,7 +1261,7 @@ class GLPKCliSolver(LinearSolver):
             row_order = parsed_rows if parsed_rows is not None else _lp_row_order(problem)
             timed_out = "TIME LIMIT EXCEEDED" in (proc.stdout + "\n" + proc.stderr).upper()
 
-            return _parse_glpk_solution(
+            result = _parse_glpk_solution(
                 problem=problem,
                 sol_text=sol_path.read_text(encoding="utf-8"),
                 elapsed=time.perf_counter() - t0,
@@ -1263,6 +1270,17 @@ class GLPKCliSolver(LinearSolver):
                 row_order=row_order,
                 timed_out=timed_out,
             )
+            # What the presolver finds out is only printed; the solution file calls it undefined
+            if result.model_status == ModelStatus.NO_SOLUTION and not timed_out:
+                for text, status in (
+                    ("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INTEGER_INFEASIBLE if is_mip else ModelStatus.INFEASIBLE),
+                    ("PROBLEM HAS NO INTEGER FEASIBLE SOLUTION", ModelStatus.INTEGER_INFEASIBLE),
+                    ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", ModelStatus.UNBOUNDED),  # if it is feasible, which is checked
+                ):
+                    if text in proc.stdout:
+                        result.model_status = status
+                        break
+            return result
 
 
 def _parse_glpk_solution(

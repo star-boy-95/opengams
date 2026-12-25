@@ -1,4 +1,4 @@
-"""LP and MIP solvers may only say "optimal" or "infeasible" if that can be proven in rational numbers (#40).
+"""LP solvers may only say "optimal", "infeasible" or "unbounded" if rational numbers confirm it, MIP solvers if checks do (#40).
 
 ``1000*x - 1000.0000000001*y`` with ``x = y`` falls by 1e-10 for each unit, which every solver takes for 0. Each class
 below runs the same models with one solver, if it is installed, so that skipped ones can be seen.
@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import math
 import random
+import subprocess
 import time
 import unittest
 from fractions import Fraction
+from pathlib import Path
 from unittest import mock
 
 from opengams import run_gams
@@ -84,6 +86,50 @@ class LinearCase:
                 self.assertEqual(result.model_status, OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, 0.0)
                 self.assertGreater(min(abs(value) for value in result.primal if abs(value) > 1.0), 9e9)
+
+    def test_unbounded_needs_a_ray(self):
+        """x - 0.99999999999999*y bounds x = y, at 1e14. With many rows no rational simplex method settles that."""
+        for rows, sense in ((248, "maximizing"), (249, "maximizing"), (300, "maximizing")):
+            text = (f"Set i / i1*i{rows} /; Positive Variables x, y; Variable z; Equations o, t, e(i); o.. z =e= x; t.. x =e= y; "
+                    "e(i).. x - 0.99999999999999*y =l= 1; Model m /all/; Solve m using LP " + sense + " z;")
+            result = run_gams(text, solver=self.lp or None).solves[-1].result
+            self.assertIn(result.model_status, (OPTIMAL,) if self.settles and rows == 248 else (OPTIMAL, UNDECIDED), result.message)
+
+    def test_unbounded_is_proven(self):
+        """Also for many rows, but not without a feasible point."""
+        many = "Set i / i1*i300 /; Equation g(i); g(i).. x =g= -ord(i); "
+        for declare, rows, sense in (
+            (POSITIVE, "obj.. z =e= x + y; e.. x - y =l= 3;", "maximizing"), (NEGATIVE, "obj.. z =e= 0.1*x + y; e.. x =e= 3*y;", "minimizing"),
+            (FREE, "obj.. z =e= x; e.. x + y =e= 1;", "minimizing"), (POSITIVE + many, "obj.. z =e= x + y; e.. x - y =l= 3;", "maximizing"),
+        ):
+            for result in self.solves([(declare, rows, sense)]):
+                # HiGHS says "unbounded or infeasible" of a MIP, which is no claim
+                allowed = (UNBOUNDED,) if self.settles or "using LP" in result.message else (UNBOUNDED, ModelStatus.ERROR_UNKNOWN)
+                self.assertIn(result.model_status, allowed, result.message)
+        for result in self.solves([(POSITIVE, "obj.. z =e= x + y; e.. x - y =l= 3; f.. x - y =g= 4;", "maximizing")]):
+            self.assertNotEqual(result.model_status, UNBOUNDED, result.message)
+
+    def test_zero_gap(self):
+        """x = y = 1000 is better than x = y = 0, but only by 1e-7."""
+        for kind, declare in (("MIP", "Integer Variables x, y; "), ("LP", "Positive Variables x, y; ")):
+            for sense, objective in (("minimizing", TINY), ("maximizing", f"-({TINY})")):
+                result = run_gams(
+                    f"{declare} Variable z; x.up = 1000; y.up = 1000; Equations o, e; o.. z =e= {objective}; e.. x =e= y; Model m /all/;"
+                    f"m.optCa = 0; m.optCr = 0; Solve m using {kind} {sense} z;",
+                    solver=(self.lp if kind == "LP" else self.mip) or None).solves[-1].result
+                if self.settles or result.model_status == OPTIMAL:
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), 1e-7, delta=2e-9)
+
+    def test_decimal_numbers_are_taken_as_written(self):
+        """0.1 + 0.2 - 0.3 is 5.6e-17 in floats, but 0 as written."""
+        for row, expected in (
+            ("0.1*x + 0.2*x - 0.3*y", OPTIMAL), ("(0.1 + 0.2)*x - 0.3*y", OPTIMAL), ("x/3 + 2*x/3 - y", OPTIMAL), ("1.1*1.1*x - 1.21*y", OPTIMAL),
+            ("sqrt(2)*x - sqrt(2)*y", OPTIMAL), ("0.1*x + 0.2*x - 0.3000000000001*y", UNBOUNDED), (TINY, UNBOUNDED),
+        ):
+            for result in self.solves([(FREE, f"obj.. z =e= {row}; e.. x =e= y;", "minimizing")]):
+                allowed = (expected,) if self.settles or expected == OPTIMAL else (UNBOUNDED, UNDECIDED)
+                self.assertIn(result.model_status, allowed, result.message)
 
     def test_far_bounds_do_not_hide_it(self):
         """Between -1e12 and 1e12 the optimum is about -100, not 0 and not 100."""
@@ -209,8 +255,8 @@ class ProofTests(unittest.TestCase):
         self.assertIsNone(_solve_in_rationals(random_lp(1, 9)[0], time.perf_counter() - 1.0, False))
 
     def test_tolerances_do_not_become_infeasible(self):
-        """0.1 + 0.2 is not 0.3 in floats. No solver minds, so rational numbers must not, either."""
-        ctx = run_gams("Variables x, y, z; Equations o, e, f; o.. z =e= x + y; e.. x + y =e= 0.3; f.. 3*x + 3*y =e= 3*(0.1 + 0.2);"
+        """0.9 is off by 1e-16 in one row. No solver minds, so rational numbers must not, either."""
+        ctx = run_gams("Variables x, y, z; Equations o, e, f; o.. z =e= x + y; e.. x + y =e= 0.3; f.. 3*x + 3*y =e= 0.9000000000000001;"
                        "Model m /all/; Solve m using LP minimizing z;", solver="simplex")
         result = ctx.solves[-1].result
         self.assertEqual(result.model_status, OPTIMAL, result.message)
@@ -276,6 +322,42 @@ class ProofTests(unittest.TestCase):
         with mock.patch("opengams.solvers.simplex.EXACT_SIZE", 1):
             result = run_gams(text, solver="bnb").solves[-1].result
         self.assertNotIn(result.model_status, (OPTIMAL, *CLAIMS_INFEASIBLE), result.message)
+
+    def test_recheck_out_of_time_does_not_confirm(self):
+        """Neither "unbounded" nor anything else, whatever the float simplex method says."""
+        text = source("LP", POSITIVE, "obj.. z =e= x; e.. x =e= y; f.. x - 0.99999999999999*y =l= 1;", "maximizing")
+        problem = run_gams(text, solver="simplex").solves[-1].problem
+        self.assertEqual(SimplexLPSolver(prove=False).solve(problem).model_status, UNBOUNDED)
+        self.assertEqual(SimplexLPSolver().solve(problem).model_status, OPTIMAL)
+        with mock.patch("opengams.solvers.simplex.EXACT_SECONDS", -1.0):
+            self.assertTrue(is_unproven(SimplexLPSolver().solve(problem)))
+
+    def test_large_strict_mip(self):
+        """What an external solver calls optimal is only feasible if a gap of 0 was asked for and nothing confirms it."""
+        def answer(self, problem):
+            point = [0.0, 0.0, 0.0] if problem.has_discrete_vars else [1.0, 1.0, 0.5]
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, point[0], point, duals=[0.0] * problem.num_eqs)
+
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+        text = ("Set i / i1*i{} /; Binary Variable b; Positive Variable x; Variable z; Equations o, e(i); o.. z =e= b + x; "
+                "e(i).. b + 2*x =l= 2; Model m /all/; m.optCa = {gap}; m.optCr = {gap}; Solve m using MIP minimizing z;")
+        with mock.patch.object(highs, "_solve", answer), mock.patch.object(highs, "is_available", lambda self: True):
+            for rows, gap, expected in ((1200, 0, ModelStatus.INTEGER_SOLUTION), (1200, 1e-6, OPTIMAL), (5, 0, OPTIMAL)):
+                result = run_gams(text.format(rows, gap=gap), solver="highs").solves[-1].result
+                self.assertEqual(result.model_status, expected, (rows, gap, result.message))
+
+    def test_verdict_of_the_glpk_presolver(self):
+        """It is only printed. The solution file calls the solution undefined."""
+        glpk = DEFAULT_REGISTRY._solvers["glpk"]
+        problem = run_gams(source("LP", POSITIVE, "obj.. z =e= x; e.. x + y =l= 1; f.. x + 2*y =g= 3;"), solver="simplex").solves[-1].problem
+        for text, expected in (("PROBLEM HAS NO PRIMAL FEASIBLE SOLUTION", ModelStatus.INFEASIBLE), ("PROBLEM HAS NO DUAL FEASIBLE SOLUTION", UNBOUNDED),
+                               ("", ModelStatus.NO_SOLUTION)):
+            def run(cmd, **options):
+                Path(cmd[cmd.index("-w") + 1]).write_text("s bas 3 3 u u 0\ne o f\n")
+                return subprocess.CompletedProcess(cmd, 0, f"GLPK Simplex Optimizer\n{text}\n", "")
+
+            with mock.patch("subprocess.run", run), mock.patch.object(type(glpk), "is_available", lambda self: True):
+                self.assertEqual(glpk._solve(problem).model_status, expected)
 
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""

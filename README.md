@@ -102,7 +102,7 @@ opengams/
 │   └── runtime.py       # Symbol table, domain iterator, symbolic instantiator, executor
 ├── solvers/
 │   ├── simplex.py       # Pure-Python Two-Phase Simplex LP solver (exact primals & duals)
-│   ├── duality.py       # Proofs in rational arithmetic for what LP & MIP solvers claim
+│   ├── duality.py       # Checks in rational arithmetic of what LP & MIP solvers claim
 │   ├── mip.py           # Pure-Python Branch-and-Bound MIP solver
 │   ├── nlp.py           # Pure-Python PHR Augmented Lagrangian + Projected L-BFGS NLP solver
 │   ├── minlp.py         # Branch and bound for MINLP & MIQCP, over IPOPT or the NLP solver above

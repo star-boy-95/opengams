@@ -1,9 +1,14 @@
-"""Proofs in rational arithmetic that an LP or MIP solver is right, for all linear backends.
+"""Checks in rational arithmetic of what LP and MIP solvers claim, for all linear backends.
 
 Solvers work with tolerances. That is harmless as long as the variables are bounded, but ``1000*x - 1000.0000000001*y``
 with ``x = y`` falls without end, if only by 1e-10 for each unit, and the first point where it is below -1 is far out. So
 "optimal" and "infeasible" need multipliers of the rows that leave no slope towards an infinite bound. The solver
-proposes them, and they are corrected in rational numbers, since rounding alone leaves slopes, too.
+proposes them, and they are corrected in rational numbers, since rounding alone leaves slopes, too. "Unbounded" needs a
+feasible point and a direction that improves the objective and violates nothing, however far one goes.
+
+That proves what is said about an LP, and with it every node of the built-in branch and bound. The search of an external
+MIP solver leaves no such proof. Its results are compared with what bounds, LP relaxations and, for small models, the
+built-in search say; see ``_Claim.mip_status`` for when they are trusted.
 """
 
 from __future__ import annotations
@@ -14,7 +19,7 @@ import time
 from abc import abstractmethod
 from dataclasses import replace
 from fractions import Fraction
-from typing import Callable, Iterable, Mapping, Optional, Sequence, Union
+from typing import Callable, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import SolverError
 from opengams.ir import (
@@ -28,18 +33,53 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
-from opengams.solvers.relaxation import Box, Form, Infeasible, Line, Row, tighten
+from opengams.solvers.relaxation import Box, Form, Infeasible, Line, Row, form_of, tighten
 
 INF = math.inf
 CORRECTIONS = 20  # of multipliers, each of which may bring up another column, or a cut that does not fit
-GAP_TOL = 1e-6  # what the multipliers may leave open, relative to the objective without its constant
+GAP_TOL = 1e-6  # the most that may be left open, relative to the objective without its constant; optCa and optCr may ask for less
+AT_BOUND = 1e-11  # relative distance from a bound that is only the rounding of the solver
 ROUNDING = 1e-8, 1e-11  # of the terms that make up a slope; solvers stop at 1e-9 of scaled ones
 NEAR = 1e4  # within this distance the tolerances of a solver, at most 1e-9, do no harm
 PROOF_SECONDS = 20.0  # shortcut: enough for dense cores of 2000 rows; modular elimination would allow larger ones
 
+BRIEF = 1.0  # seconds that they get for it
+
 Cut = tuple[EqSense, Line]
+
+
+def is_small(problem: OptimizationProblem) -> bool:
+    """Whether the built-in solvers can check others."""
+    return problem.num_vars <= 250 and (problem.num_eqs <= 250 or (problem.num_vars <= 50 and problem.num_eqs <= 1000))
+
+
+def as_written(value: float) -> Fraction:
+    """The shortest decimal number that is read as this float: 0.1, not 0.1000000000000000055."""
+    return Fraction(repr(float(value)))
+
+
+def written_row(eq: EquationIR) -> Line:
+    """Constant and coefficients of lhs - rhs of a linear row, computed without rounding from the numbers in the model.
+
+    0.1*x + 0.2*x - 0.3*x is 0, although floats leave 5.6e-17*x. Where the expression has no rational value, such as
+    sqrt(2)*x, its floats are taken.
+    """
+    known: Optional[Line] = vars(eq).get("_written")  # no field, so that a changed copy of the row does not inherit it
+    if known is not None:
+        return known
+    node = eq.exact() if eq.exact is not None else None
+    try:
+        form = form_of(node, {}, as_written) if node is not None else None
+    except (ArithmeticError, ValueError):
+        form = None
+    if form is None or not form.is_affine:
+        return -as_written(eq.rhs), {col: as_written(c) for col, c in eq.linear_coeffs.items() if c}
+    line = form.const, form.lin
+    vars(eq)["_written"] = line
+    return line
 
 
 def _has_valid_sign(sense: EqSense, weight: Union[float, Fraction]) -> bool:
@@ -157,6 +197,30 @@ def corrected(
     return None
 
 
+def candidates(
+    cuts: Sequence[Cut], weights: Mapping[int, Fraction], low: Sequence[float], high: Sequence[float], goal: int, sign: float, deadline: float
+) -> Iterator[tuple[dict[int, Fraction], dict[int, Fraction]]]:
+    """Results of ``corrected`` for the multipliers that a solver found at a vertex, the most likely one first."""
+    size = {col: 0.0 for _, (_, line) in cuts for col in line}  # the largest term in the slope of each column
+    size[goal] = 1.0
+    for n, weight in weights.items():
+        for col, c in cuts[n][1][1].items():
+            size[col] = max(size[col], abs(float(weight * c)))
+    # What is 0 but for rounding is 0 at the vertex. That determines the multipliers
+    for rounding in ROUNDING:
+        zero = {n for n, weight in weights.items() if cuts[n][0] != EqSense.EQ
+                and all(abs(float(weight * c)) <= rounding * size[col] for col, c in cuts[n][1][1].items())}
+        kept = {n: weight for n, weight in weights.items() if n not in zero}
+        slopes = slopes_of(cuts, kept, goal, sign)
+        level = [col for col, largest in size.items() if abs(slopes.get(col, 0)) <= rounding * largest]
+        usable = [n for n, (sense, _) in enumerate(cuts) if n in kept or sense == EqSense.EQ]
+        if (found := corrected(cuts, kept, low, high, goal, sign, deadline, level, usable)) is not None:
+            yield found
+    # Any cut may have to help
+    if (found := corrected(cuts, weights, low, high, goal, sign, deadline)) is not None:
+        yield found
+
+
 def dual_bound(
     cuts: Sequence[Cut], duals: Sequence[float], low: Sequence[float], high: Sequence[float], goal: int, sign: float,
     deadline: float = INF,
@@ -219,8 +283,10 @@ class _Claim:
         self.low = [max(v.lower, low) for v, (low, _) in zip(problem.variables, unit)]
         self.high = [min(v.upper, high) for v, (_, high) in zip(problem.variables, unit)]
         self.used = [eq for eq in problem.equations if eq.sense != EqSense.FREE]
-        self.cuts: list[Cut] = [
-            (eq.sense, (-Fraction(eq.rhs), {col: Fraction(c) for col, c in eq.linear_coeffs.items() if c})) for eq in self.used]
+        self.cuts: list[Cut] = [(eq.sense, written_row(eq)) for eq in self.used]
+        self.optca = float(problem.options.get("optca", 1e-9))  # type: ignore[arg-type]
+        self.optcr = float(problem.options.get("optcr", 1e-6))  # type: ignore[arg-type]
+        self.is_small = is_small(problem)
 
     def narrowed(self, below: Optional[float] = None) -> Box:
         """What single rows leave of the bounds, for points whose objective is not worse than ``below``."""
@@ -232,12 +298,13 @@ class _Claim:
         return box
 
     def tolerance(self) -> float:
-        """The size of the objective does not include a constant in its defining row."""
+        """What optCa and optCr allow, but at most 1e-6 of the objective, not counting a constant in its defining row."""
         value = self.result.primal[self.goal]
+        allowed = max(self.optca, self.optcr * abs(value))
         rows = [eq for eq in self.used if eq.linear_coeffs.get(self.goal)]
         if len(rows) == 1 and rows[0].sense == EqSense.EQ:
             value -= rows[0].rhs / rows[0].linear_coeffs[self.goal]
-        return GAP_TOL * max(1.0, abs(value))
+        return min(allowed, GAP_TOL * max(1.0, abs(value)))
 
     def gaps(self, weights: Mapping[int, Fraction], slopes: Mapping[int, Fraction], box: Box) -> dict[int, float]:
         """How much each column, and all rows together (as column -1), might still improve the objective."""
@@ -245,12 +312,17 @@ class _Claim:
         found = {}
         for col, slope in slopes.items():
             end = box.low[col] if slope > 0 else box.high[col]
-            found[col] = INF if math.isinf(end) else max(0.0, float(slope * (x[col] - Fraction(end))))
+            if math.isinf(end):
+                found[col] = INF
+            elif abs(self.result.primal[col] - end) > AT_BOUND * abs(end):
+                found[col] = max(0.0, float(slope * (x[col] - Fraction(end))))
         slack = Fraction(0)
         for n, weight in weights.items():
             sense, (const, line) = self.cuts[n]
             if sense != EqSense.EQ:  # what an equation is off by is not optimality
-                slack += max(Fraction(0), -weight * (const + sum(c * x[col] for col, c in line.items())))
+                terms = [const, *(c * x[col] for col, c in line.items())]
+                left = max(Fraction(0), -weight * sum(terms))
+                slack += left if left > AT_BOUND * abs(weight) * max(map(abs, terms)) else 0
         found[-1] = float(slack)
         return found
 
@@ -285,26 +357,8 @@ class _Claim:
         self, weights: Mapping[int, Fraction], box: Box, low: Sequence[float], high: Sequence[float], tolerance: float
     ) -> bool:
         """Whether there are multipliers next to the given ones that leave nothing open within the box."""
-        size = {col: 0.0 for _, (_, line) in self.cuts for col in line}  # the largest term in the slope of each column
-        size[self.goal] = 1.0
-        for n, weight in weights.items():
-            for col, c in self.cuts[n][1][1].items():
-                size[col] = max(size[col], abs(float(weight * c)))
-        # What is 0 but for rounding is 0 at the vertex that the solver found. That determines the multipliers
-        for rounding in ROUNDING:
-            zero = {n for n, weight in weights.items() if self.cuts[n][0] != EqSense.EQ
-                    and all(abs(float(weight * c)) <= rounding * size[col] for col, c in self.cuts[n][1][1].items())}
-            kept = {n: weight for n, weight in weights.items() if n not in zero}
-            slopes = slopes_of(self.cuts, kept, self.goal, self.sign)
-            level = [col for col, largest in size.items() if abs(slopes.get(col, 0)) <= rounding * largest]
-            usable = [n for n, (sense, _) in enumerate(self.cuts) if n in kept or sense == EqSense.EQ]
-            if self.is_closed(corrected(self.cuts, kept, low, high, self.goal, self.sign, self.deadline, level, usable), box, tolerance):
-                return True
-        # Any row may have to help
-        return self.is_closed(corrected(self.cuts, weights, low, high, self.goal, self.sign, self.deadline), box, tolerance)
-
-    def is_closed(self, found: Optional[tuple[dict[int, Fraction], dict[int, Fraction]]], box: Box, tolerance: float) -> bool:
-        return found is not None and sum(self.gaps(*found, box).values()) <= tolerance
+        return any(sum(self.gaps(*found, box).values()) <= tolerance
+                   for found in candidates(self.cuts, weights, low, high, self.goal, self.sign, self.deadline))
 
     def is_near(self, box: Box) -> bool:
         return all(max(-low, high) <= NEAR for low, high in zip(box.low, box.high))
@@ -323,27 +377,83 @@ class _Claim:
             return self.sign * result.primal[self.goal]
         return None
 
-    def is_mip_optimal(self) -> bool:
-        """Whether the solution of a MIP is the best one for its integers, and other integers do not lead to infinity.
+    def built_in(self, seconds: float) -> SolveResult:
+        from opengams.solvers.mip import BranchAndBoundMIPSolver
 
-        That the search missed no other integers is not proven.
+        return BranchAndBoundMIPSolver().solve(replace(self.problem, options={**self.problem.options, "reslim": seconds}))
+
+    def mip_status(self) -> ModelStatus:
+        """What can be said of a MIP solution that an external solver calls optimal.
+
+        It is proven if the LP relaxation or the built-in search give the same value. Else it depends on the gap that was
+        asked for. If that is smaller than the default, the solution is only called feasible. If not, the solver is
+        trusted where all variables stay near 0, and elsewhere if nothing is better for the same integers and no
+        direction leads to infinity.
         """
         primal = self.result.primal
         if len(primal) != len(self.low) or not all(map(math.isfinite, primal)):
-            return False
-        value = self.sign * primal[self.goal] + self.tolerance()
+            return ModelStatus.INTERMEDIATE_NONOPTIMAL
+        value = self.sign * primal[self.goal]
+        # The objective itself is only known up to the last digits of its terms
+        terms = [abs(c * primal[col]) for eq in self.used if eq.linear_coeffs.get(self.goal) for col, c in eq.linear_coeffs.items()]
+        tolerance = max(self.tolerance(), 1e-14 * max(terms, default=0.0))
+        is_strict = self.optca < 1e-9 and self.optcr < 1e-6
         try:
-            box = self.narrowed(self.sign * value)
+            box = self.narrowed(self.sign * (value + tolerance))
         except Infeasible:
-            return True
-        if self.is_near(box):
-            return True
+            return ModelStatus.OPTIMAL  # nothing is better
+        if self.is_near(box) and not is_strict:
+            return ModelStatus.OPTIMAL
+        bound = self.lp_is_optimal({})
+        if bound is not None and value - bound <= tolerance:
+            return ModelStatus.OPTIMAL
+        if self.is_small:
+            other = self.built_in(BRIEF)
+            if other.model_status == ModelStatus.UNBOUNDED or (
+                    other.has_feasible_solution and self.sign * other.objective_value < value - tolerance):  # type: ignore[operator]
+                return ModelStatus.INTERMEDIATE_NONOPTIMAL
+            if other.model_status == ModelStatus.OPTIMAL:
+                return ModelStatus.OPTIMAL
+        if is_strict:
+            return ModelStatus.INTEGER_SOLUTION
         best = self.lp_is_optimal({col: float(round(primal[col])) for col in self.integers})
-        if best is None or best < value - 2.0 * self.tolerance():
-            return False
         # Integers within bounds add no direction to infinity
-        bounded = all(math.isfinite(box.low[col]) and math.isfinite(box.high[col]) for col in self.integers)
-        return bounded or self.lp_is_optimal({}) is not None
+        bounded = bound is not None or all(math.isfinite(box.low[col]) and math.isfinite(box.high[col]) for col in self.integers)
+        if best is None or best < value - tolerance or not bounded:
+            return ModelStatus.INTERMEDIATE_NONOPTIMAL
+        return ModelStatus.OPTIMAL
+
+    def is_unbounded(self) -> bool:
+        """Whether there is a feasible point, and a direction from it that improves the objective without end."""
+        size, none = len(self.low), VariableIR(len(self.low), "none", (), lower=0.0, upper=0.0)
+        point = self.solve(replace(
+            self.problem, objective_var="none", objective_col=size, variables=[*self.problem.variables, none])).primal
+        if len(point) != size + 1 or not verify_primal_feasibility(self.problem, point[:size])[0]:
+            return False
+        rows = [(sense, (Fraction(0), line)) for sense, (_, line) in self.cuts]
+        lp = linear_problem(rows, [-1.0 if math.isinf(low) else 0.0 for low in self.low],
+                            [1.0 if math.isinf(high) else 0.0 for high in self.high], self.goal, self.sign)
+        if lp is None:
+            return False
+        lp.options = self.problem.options
+        found = self.solve(lp).primal
+        if len(found) != size or not all(map(math.isfinite, found)):
+            return False
+        # ``corrected`` for the transposed matrix: a step of each column, which its bounds may restrict to one sign, is a
+        # multiplier, and the change of each row is a slope, which must not go beyond the side that the row bounds
+        columns: list[Cut] = [
+            (EqSense.EQ if math.isinf(low) and math.isinf(high) else EqSense.GE if math.isinf(low) else EqSense.LE, (Fraction(0), {}))
+            for low, high in zip(self.low, self.high)]
+        for n, (_, (_, line)) in enumerate(rows):
+            for col, c in line.items():
+                if math.isinf(self.low[col]) or math.isinf(self.high[col]):
+                    columns[col][1][1][n] = c
+        steps = {col: Fraction(step) for col, step in enumerate(found) if step and columns[col][1][1]
+                 and _has_valid_sign(columns[col][0], step)}
+        low = [0.0 if sense == EqSense.GE else -INF for sense, _ in rows] + [0.0]
+        high = [0.0 if sense == EqSense.LE else INF for sense, _ in rows] + [0.0]
+        return any(self.sign * ray.get(self.goal, Fraction(0)) < 0
+                   for ray, _ in candidates(columns, steps, low, high, len(rows), 1.0, self.deadline))
 
     def is_infeasible(self) -> bool:
         if any(low > high for low, high in zip(self.low, self.high)):
@@ -357,13 +467,9 @@ class _Claim:
             box = self.narrowed()
         except Infeasible:
             return True
-        from opengams.solvers.mip import BranchAndBoundMIPSolver
-
-        is_small = max(self.problem.num_vars, self.problem.num_eqs) <= 250
         if self.integers and self.is_near(box):
             # shortcut: the search is trusted there, unless the built-in one finds a solution at once; a proof would take as long
-            brief = replace(self.problem, options={**self.problem.options, "reslim": 1.0})
-            return not (is_small and BranchAndBoundMIPSolver().solve(brief).has_feasible_solution)
+            return not (self.is_small and self.built_in(BRIEF).has_feasible_solution)
         cuts = with_slack(self.cuts, goal)
         low, high = [*self.low, 0.0], [*self.high, INF]
         lp = linear_problem(cuts, low, high, goal, 1.0)
@@ -372,7 +478,8 @@ class _Claim:
             result = self.solve(lp)
             if len(result.duals) == len(cuts) and dual_bound(cuts, result.duals, low, high, goal, 1.0, self.deadline) > 0.0:
                 return True
-        return bool(self.integers) and is_small and BranchAndBoundMIPSolver().solve(self.problem).model_status == ModelStatus.INTEGER_INFEASIBLE
+        return bool(self.integers) and self.is_small and (
+            self.built_in(max(0.0, self.deadline - time.perf_counter())).model_status == ModelStatus.INTEGER_INFEASIBLE)
 
 
 def is_unproven(result: SolveResult) -> bool:
@@ -382,30 +489,35 @@ def is_unproven(result: SolveResult) -> bool:
 def confirm(
     problem: OptimizationProblem, result: SolveResult, solve: Callable[[OptimizationProblem], SolveResult]
 ) -> SolveResult:
-    """Take back "optimal" or "infeasible" if it cannot be proven. ``solve`` solves the LPs that this may need."""
+    """Take back what a solver claims if it cannot be proven. ``solve`` solves the LPs that this may need."""
+    claims = {ModelStatus.OPTIMAL: "optimal", ModelStatus.UNBOUNDED: "unbounded",
+              ModelStatus.INFEASIBLE: "infeasible", ModelStatus.INTEGER_INFEASIBLE: "infeasible"}
     status = result.model_status
-    if status not in (ModelStatus.OPTIMAL, ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE):
+    if status not in claims:
         return result
     claim = _Claim(problem, result, solve)
     try:
-        if status != ModelStatus.OPTIMAL:
-            proven = claim.is_infeasible()
-        else:
-            proven = claim.is_mip_optimal() if claim.integers else claim.is_optimal()
+        if status == ModelStatus.OPTIMAL and claim.integers:
+            result.model_status = claim.mip_status()
+        elif not (claim.is_optimal() if status == ModelStatus.OPTIMAL else
+                  claim.is_unbounded() if status == ModelStatus.UNBOUNDED else claim.is_infeasible()):
+            result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
     except (ArithmeticError, SolverError):  # numbers beyond floats, or a backend that refuses an LP
-        proven = False
+        result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
     if status != ModelStatus.OPTIMAL:
         result.duals = []  # a proof, but no marginals
-    if not proven:
-        result.solve_status, result.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+    if result.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL:
+        result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
         result.message += (
-            f"; the solver calls this {'optimal' if status == ModelStatus.OPTIMAL else 'infeasible'}, but only within its "
-            "tolerances: far out there may be better or feasible points. Give the variables bounds")
+            f"; the solver calls this {claims[status]}, but only within its tolerances, and rational arithmetic does not confirm "
+            "it. Give the variables bounds")
+    elif result.model_status != status:
+        result.message += "; the solver calls this optimal, but that the gap is as small as optCa and optCr ask for is not proven"
     return result
 
 
 class LinearSolver(SolverBackend):
-    """A backend for LP and perhaps MIP that proves what ``_solve`` claims, unless its caller does that itself."""
+    """A backend for LP and perhaps MIP that checks what ``_solve`` claims, unless its caller does that itself."""
 
     def __init__(self, prove: bool = True) -> None:
         self.prove = prove

@@ -27,7 +27,7 @@ from opengams.ir import (
     SolveStatus,
     verify_primal_feasibility,
 )
-from opengams.solvers.duality import LinearSolver, confirm, is_unproven
+from opengams.solvers.duality import LinearSolver, as_written, confirm, is_unproven, written_row
 
 
 TOL = 1e-9
@@ -38,7 +38,6 @@ FEAS_TOL = 1e-7
 # shortcut: disputed LPs beyond this size or time stay undecided; pivots on a factorization would allow larger ones
 EXACT_SIZE = 250
 EXACT_SECONDS = 10.0
-RECHECK_SECONDS = 1.0  # for "unbounded", which degenerate models get by mistake now and then
 
 
 class SimplexLPSolver(LinearSolver):
@@ -54,10 +53,9 @@ class SimplexLPSolver(LinearSolver):
             return result
         claimed_infeasible = result.model_status == ModelStatus.INFEASIBLE
         result = confirm(problem, result, self._solve)
-        limit = EXACT_SECONDS if is_unproven(result) else RECHECK_SECONDS if result.model_status == ModelStatus.UNBOUNDED else 0.0
-        if limit and max(problem.num_vars, problem.num_eqs) <= EXACT_SIZE:
+        if is_unproven(result) and max(problem.num_vars, problem.num_eqs) <= EXACT_SIZE:
             left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)
-            exact = _solve_in_rationals(problem, time.perf_counter() + min(left, limit), claimed_infeasible)
+            exact = _solve_in_rationals(problem, time.perf_counter() + min(left, EXACT_SECONDS), claimed_infeasible)
             if exact is not None:
                 exact.iterations += result.iterations
                 exact.solve_time = time.perf_counter() - started
@@ -714,21 +712,22 @@ def _solve_in_rationals(problem: OptimizationProblem, deadline: float, claimed_i
         if v.lower > v.upper:
             return None
         has_lower = math.isfinite(v.lower)
-        shift.append(Fraction(v.lower if has_lower else v.upper if math.isfinite(v.upper) else 0))
+        shift.append(as_written(v.lower if has_lower else v.upper if math.isfinite(v.upper) else 0))
         if v.lower == v.upper:
             parts.append([])
             continue
         parts.append([(size, 1 if has_lower or math.isinf(v.upper) else -1)])
         if has_lower and math.isfinite(v.upper):
-            rows.append(({size: Fraction(1)}, Fraction(v.upper) - Fraction(v.lower), EqSense.LE, -1))
+            rows.append(({size: Fraction(1)}, as_written(v.upper) - as_written(v.lower), EqSense.LE, -1))
         size += 1
         if math.isinf(v.lower) and math.isinf(v.upper):
             parts[-1].append((size, -1))
             size += 1
     for eq in problem.equations:
         if eq.sense != EqSense.FREE:
-            line = {k: factor * Fraction(c) for col, c in eq.linear_coeffs.items() if c for k, factor in parts[col]}
-            rows.append((line, Fraction(eq.rhs) - sum(Fraction(c) * shift[col] for col, c in eq.linear_coeffs.items()), eq.sense, eq.row))
+            const, coefficients = written_row(eq)
+            line = {k: factor * c for col, c in coefficients.items() for k, factor in parts[col]}
+            rows.append((line, -const - sum(c * shift[col] for col, c in coefficients.items()), eq.sense, eq.row))
 
     # Each row gets a slack, and an artificial column where that cannot be basic. Column -1 is the right side
     tableau: list[dict[int, Fraction]] = []

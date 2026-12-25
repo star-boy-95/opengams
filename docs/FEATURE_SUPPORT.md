@@ -191,18 +191,21 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 
 ### LP and MIP results
 
-Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So what a solver calls optimal or infeasible is checked in rational arithmetic:
+Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So their claims are checked in rational arithmetic. For an `LP` that is a proof, and with it for every node of `bnb`. For a `MIP` solved by `highs`, `scipy` or `glpk` it is not, since their search leaves nothing to check:
 
-| Model status | When |
-|---|---|
-| 1 Optimal | `LP`: the marginals, corrected for rounding, prove that nothing is better by more than 1e-6 of the objective's size, not counting its constant. `MIP`: the same for the continuous variables with the integers of the solution, and no direction leads to infinity. With `bnb`, every node is proven. The search of an external solver is trusted, and if the objective and the bounds keep all variables within 1e4, so is its solution |
-| 4 Infeasible, 10 Integer Infeasible | Proven by multipliers of the rows, or by the bounds. For a `MIP` whose rows and bounds keep all variables within 1e4, the search of an external solver is trusted, unless `bnb` finds a solution within a second |
-| 3 Unbounded | With `simplex` and `bnb`, confirmed without rounding if that takes less than a second. External solvers are trusted |
-| 7 Intermediate Nonoptimal, with solver status 4 | The solver claims a result that could not be proven. Bounds on the variables help |
+| Model status | `LP` with any solver, `MIP` with `bnb` | `MIP` with `highs`, `scipy` or `glpk` |
+|---|---|---|
+| 1 Optimal | The marginals, corrected for rounding, prove that nothing is better by more than `optCa` or `optCr` allow, at most 1e-6 of the objective's size without its constant | Proven if the LP relaxation or a search by `bnb` (small models, 1 second) gives the same value. Otherwise trusted if the gap asked for is not below the default and either all variables stay within 1e4, or no better solution has the same integers and no direction leads to infinity |
+| 8 Integer Solution | `bnb`: a gap remains | Also if `optCa` and `optCr` are below their defaults and the optimum is not proven |
+| 3 Unbounded | A feasible point, and a direction that improves the objective and violates no row or bound, checked without rounding | The same |
+| 4 Infeasible, 10 Integer Infeasible | Multipliers of the rows, or the bounds, prove it | The same for the LP relaxation, or proven by `bnb` (small models). If all variables stay within 1e4, trusted unless `bnb` finds a solution within 1 second |
+| 7 Intermediate Nonoptimal, with solver status 4 | The claim is not confirmed. Bounds on the variables help | The same, or `bnb` contradicts it |
 
-`simplex`, `bnb` and the automatic choice settle a disputed model with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
+The points themselves satisfy rows and bounds within the usual tolerances. Small models have up to 250 rows and columns, or 1000 rows and 50 columns.
 
-Coefficients count as the floats they are. `0.1*x + 0.2*x - 0.3*y` with `x =e= y` is 5.6e-17 for each unit, not 0, so without bounds it is unbounded. The message gives the slope.
+`simplex`, `bnb` and the automatic choice settle a disputed `LP` with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
+
+Numbers count as they are written: `0.1*x + 0.2*x - 0.3*y` with `x =e= y` is 0, although floats leave 5.6e-17 for each unit. Parameters that the program computes are floats, and count with all their digits; if `p = 0.1 + 0.2`, then `p*x - 0.3*y` is unbounded without bounds. The message gives the slope.
 
 ### MINLP results
 

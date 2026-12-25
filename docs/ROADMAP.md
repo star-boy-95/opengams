@@ -130,7 +130,7 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 
 Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
 
-Also in `v0.3.0`: violations hidden by huge constants ([#34](https://github.com/star-boy-95/opengams/issues/34)), data merged at run time ([#37](https://github.com/star-boy-95/opengams/issues/37)), and proofs in rational arithmetic for what `LP` and `MIP` solvers call optimal or infeasible ([#40](https://github.com/star-boy-95/opengams/issues/40)), found while reviewing P3.
+Also in `v0.3.0`: violations hidden by huge constants ([#34](https://github.com/star-boy-95/opengams/issues/34)), data merged at run time ([#37](https://github.com/star-boy-95/opengams/issues/37)), and checks in rational arithmetic of what `LP` and `MIP` solvers claim ([#40](https://github.com/star-boy-95/opengams/issues/40)), found while reviewing P3.
 
 ### Reference Macro Targets (Ghana, GTAP 9 Baseline)
 
