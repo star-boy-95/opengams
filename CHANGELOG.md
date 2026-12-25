@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
-
 ## [0.4.0] - 2026-12-25
 
 Public open-source launch release expanding the optional solver ecosystem (`SCIP`, `Clarabel`), GAMS language and smooth/special-function AD coverage, in-process Excel formula evaluation, CLI ergonomics, Web Studio accessibility, worked zero-dependency tutorials, automated multi-solver benchmarking, and PyPI packaging readiness.
@@ -52,6 +48,7 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 
 ### Fixed
 
+- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
 - **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:
   - Fixed `loses_constants()` float evaluation for unfolded smooth `NLFunction` nodes and prevented exact-zero constant-product folding from dropping `loses_constants()` precision loss on cancelled terms.
 - **Excel lookup error handling & `SUMIF` text-stored numbers (`opengams/gdx/excel.py`)**:
