@@ -1650,6 +1650,8 @@ class ManageWebApp:
 
         badge, checks, caveats = _extract_badge_and_caveats(verification)
         settings = provenance.get("settings") if isinstance(provenance.get("settings"), dict) else {}
+        project_meta = provenance.get("project") if isinstance(provenance.get("project"), dict) else {}
+        totals = provenance.get("totals") if isinstance(provenance.get("totals"), dict) else {}
         country = str(
             provenance.get("country")
             or settings.get("country")
@@ -1670,8 +1672,10 @@ class ManageWebApp:
         )
         started_at = (
             provenance.get("started_at")
+            or provenance.get("created_at")
             or provenance.get("timestamp")
             or state_json.get("started_at")
+            or state_json.get("created_at")
             or datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).isoformat()
         )
         status = str(state_json.get("status") or ("failed" if badge == "FAIL" else "completed")).lower()
@@ -1689,6 +1693,23 @@ class ManageWebApp:
         if isinstance(verification, dict) and isinstance(verification.get("macro_summary"), list):
             macro_rows = verification["macro_summary"]
 
+        elapsed = (
+            provenance.get("elapsed_seconds")
+            or provenance.get("total_seconds")
+            or totals.get("wall_seconds")
+        )
+        pinned_commit = (
+            provenance.get("pinned_commit")
+            or provenance.get("commit")
+            or project_meta.get("pinned_commit")
+            or state_json.get("pinned_commit")
+        )
+        manifest_sha256 = (
+            provenance.get("manifest_sha256")
+            or project_meta.get("manifest_sha256")
+            or state_json.get("manifest_sha256")
+        )
+
         return {
             "run_id": run_id,
             "canonical_run_id": run_id,
@@ -1698,9 +1719,9 @@ class ManageWebApp:
             "to_year": to_year,
             "scenarios": list(scenarios) if isinstance(scenarios, list) else [],
             "started_at": started_at,
-            "elapsed_seconds": provenance.get("elapsed_seconds") or provenance.get("total_seconds"),
-            "pinned_commit": provenance.get("pinned_commit") or provenance.get("commit"),
-            "manifest_sha256": provenance.get("manifest_sha256"),
+            "elapsed_seconds": elapsed,
+            "pinned_commit": pinned_commit,
+            "manifest_sha256": manifest_sha256,
             "checks": checks,
             "caveats": caveats,
             "macro_summary": macro_rows,

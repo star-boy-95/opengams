@@ -258,6 +258,150 @@ def _cmd_studio(args: argparse.Namespace) -> int:
     return 0
 
 
+def _parse_csv_items(raw: str, *, flag: str) -> tuple[str, ...]:
+    items = tuple(part.strip() for part in raw.split(",") if part.strip())
+    if not items:
+        raise OpenGAMSError(f"{flag} must include at least one non-empty item")
+    return items
+
+
+def _cmd_manage_setup(args: argparse.Namespace) -> int:
+    from opengams.manage.setup import setup_project
+
+    scenarios = _parse_csv_items(args.scenarios, flag="--scenarios")
+    cfg = setup_project(
+        args.project_dir,
+        archive_path=args.archive,
+        source_dir=args.source_dir,
+        country=args.country,
+        start_year=args.start_year,
+        end_year=args.to_year,
+        scenarios=scenarios,
+        solver=args.solver,
+        skip_preflight=args.skip_preflight,
+    )
+    print(f"Initialized MANAGE project: {cfg.project_dir}")
+    print(f"  Upstream repo:    {cfg.upstream_repo}")
+    print(f"  Pinned commit:    {cfg.pinned_commit}")
+    print(f"  Manifest SHA-256: {cfg.manifest_sha256}")
+    print(f"  Defaults:         country={cfg.country}, years={cfg.start_year}-{cfg.end_year}, scenarios={','.join(cfg.scenarios)}")
+    print(f"  Next step:        opengams manage run {cfg.project_dir}")
+    return 0
+
+
+def _cmd_manage_run(args: argparse.Namespace) -> int:
+    from opengams.manage.runner import ProgressEvent, run_project
+    from opengams.manage.setup import load_project
+
+    country = args.country
+    to_year = args.to_year
+    scenarios: Optional[tuple[str, ...]] = (
+        _parse_csv_items(args.scenarios, flag="--scenarios") if args.scenarios is not None else None
+    )
+
+    if country is None or to_year is None or scenarios is None:
+        try:
+            cfg = load_project(args.project_dir)
+            if country is None:
+                country = cfg.country
+            if to_year is None:
+                to_year = cfg.end_year
+            if scenarios is None:
+                scenarios = cfg.scenarios
+        except OpenGAMSError:
+            if country is None:
+                country = "GHA"
+            if to_year is None:
+                to_year = 2050
+            if scenarios is None:
+                scenarios = ("none", "numtest")
+
+    def _on_progress(event: ProgressEvent) -> None:
+        if not args.json and event.message:
+            print(f"[{event.pct:5.1f}%] {event.message}", file=sys.stderr)
+
+    result = run_project(
+        args.project_dir,
+        country=country,
+        to_year=to_year,
+        scenarios=scenarios,
+        sam_path=args.sam,
+        reference_dir=args.reference_dir,
+        resume_dir=args.resume,
+        trust_model=args.trust_model,
+        progress_callback=_on_progress,
+        sam_sensitivity=args.sam_sensitivity,
+        skip_preflight=args.skip_preflight,
+    )
+
+    overall_status = getattr(result.checks, "overall_status", None)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+    else:
+        badge = overall_status or result.status.upper()
+        print(f"MANAGE run finished: {result.run_id} ({badge})")
+        print(f"  Run directory: {result.run_dir}")
+        if result.baseline_gdx:
+            print(f"  Baseline GDX:  {result.baseline_gdx}")
+        if result.artifacts is not None:
+            if getattr(result.artifacts, "excel_path", None):
+                print(f"  Excel report:  {result.artifacts.excel_path}")
+            elif getattr(result.artifacts, "csv_dir", None):
+                print(f"  CSV reports:   {result.artifacts.csv_dir}")
+            if getattr(result.artifacts, "markdown_path", None):
+                print(f"  Summary MD:    {result.artifacts.markdown_path}")
+            if getattr(result.artifacts, "html_path", None):
+                print(f"  Summary HTML:  {result.artifacts.html_path}")
+        caveats = getattr(result.checks, "caveats", None) or []
+        if caveats:
+            print(f"  Caveats ({len(caveats)}):")
+            for item in caveats:
+                title = getattr(item, "title", None) or str(item)
+                print(f"    - [{getattr(item, 'severity', 'info').upper()}] {title}")
+
+    if result.status != "completed" or overall_status == "FAIL":
+        return 1
+    return 0
+
+
+def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
+    from opengams.manage.custom_sam import create_sam_template
+
+    sectors = _parse_csv_items(args.sectors, flag="--sectors")
+    out_path = create_sam_template(
+        args.output,
+        country_code=args.country,
+        sectors=sectors,
+    )
+    print(f"Created SAM workbook template: {out_path}")
+    print(f"  Country: {args.country} | Sectors: {', '.join(sectors)}")
+    print(f"  Validate after editing: opengams manage sam-check {out_path}")
+    return 0
+
+
+def _cmd_manage_sam_check(args: argparse.Namespace) -> int:
+    from opengams.manage.custom_sam import validate_sam_workbook
+
+    report = validate_sam_workbook(args.sam_file, balance_tol=args.balance_tol)
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(report.format_text())
+    return 0 if report.valid else 1
+
+
+def _cmd_manage_ui(args: argparse.Namespace) -> int:
+    from opengams.manage.web import serve_manage_ui
+
+    serve_manage_ui(
+        args.project_dir,
+        host=args.host,
+        port=args.port,
+        open_browser=not args.no_open,
+    )
+    return 0
+
+
 def _add_source_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--allow-exec",
@@ -364,6 +508,82 @@ def build_parser() -> argparse.ArgumentParser:
         help="Additional allowed Host header value(s) for remote Studio access (repeatable)",
     )
     p_stu.set_defaults(func=_cmd_studio)
+
+    p_manage = sub.add_parser(
+        "manage",
+        help="Turnkey MANAGE-WB CGE project setup, execution, SAM tools, and local UI",
+    )
+    manage_sub = p_manage.add_subparsers(dest="manage_command", required=True)
+
+    p_m_setup = manage_sub.add_parser("setup", help="Initialize a pinned MANAGE-WB project directory")
+    p_m_setup.add_argument("project_dir", help="Target project directory to create or refresh")
+    p_m_setup.add_argument("--archive", default=None, help="Path to a local pinned MANAGE-WB zip/tar archive")
+    p_m_setup.add_argument("--source-dir", default=None, help="Path to a local MANAGE-WB source checkout")
+    p_m_setup.add_argument("--country", default="GHA", help="Default country/region code (default: GHA)")
+    p_m_setup.add_argument("--start-year", type=int, default=2015, help="Default base simulation year (default: 2015)")
+    p_m_setup.add_argument("--to", dest="to_year", type=int, default=2050, help="Default final simulation year (default: 2050)")
+    p_m_setup.add_argument(
+        "--scenarios",
+        default="none,numtest",
+        help="Comma-separated default scenario list (default: none,numtest)",
+    )
+    p_m_setup.add_argument("--solver", default="ipopt", help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
+    p_m_setup.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
+    p_m_setup.set_defaults(func=_cmd_manage_setup)
+
+    p_m_run = manage_sub.add_parser("run", help="Run a MANAGE-WB project into a fresh immutable run folder")
+    p_m_run.add_argument("project_dir", help="Path to an initialized MANAGE project directory")
+    p_m_run.add_argument("--country", default=None, help="Country/region code (default: from manage.toml or GHA)")
+    p_m_run.add_argument("--to", dest="to_year", type=int, default=None, help="Final simulation year (default: from manage.toml or 2050)")
+    p_m_run.add_argument(
+        "--scenarios",
+        default=None,
+        help="Comma-separated scenario names (default: from manage.toml or none,numtest)",
+    )
+    p_m_run.add_argument("--sam", default=None, help="Path to a custom country SAM (.xlsx or .gdx)")
+    p_m_run.add_argument("--reference-dir", default=None, help="Directory with optional reference macro.csv / sector_output_xp.csv")
+    p_m_run.add_argument("--resume", default=None, help="Resume an interrupted run directory from completed checkpoints")
+    p_m_run.add_argument(
+        "--trust-model",
+        action="store_true",
+        help="Grant execution consent for the current pinned model commit and manifest SHA-256",
+    )
+    p_m_run.add_argument(
+        "--sam-sensitivity",
+        action="store_true",
+        help="Run optional deterministic flat-valley SAM sensitivity diagnostics (informational)",
+    )
+    p_m_run.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
+    p_m_run.add_argument("--json", action="store_true", help="Print structured JSON run result")
+    p_m_run.set_defaults(func=_cmd_manage_run)
+
+    p_m_tpl = manage_sub.add_parser("sam-template", help="Generate a starter Excel SAM workbook template")
+    p_m_tpl.add_argument("output", help="Output .xlsx path")
+    p_m_tpl.add_argument("--country", default="NEW", help="Country/region code for the template (default: NEW)")
+    p_m_tpl.add_argument(
+        "--sectors",
+        default="agr,ind,srv",
+        help="Comma-separated activity/commodity sector codes (default: agr,ind,srv)",
+    )
+    p_m_tpl.set_defaults(func=_cmd_manage_sam_template)
+
+    p_m_chk = manage_sub.add_parser("sam-check", help="Validate a custom country SAM Excel workbook")
+    p_m_chk.add_argument("sam_file", help="Path to the SAM .xlsx workbook to validate")
+    p_m_chk.add_argument(
+        "--balance-tol",
+        type=float,
+        default=1e-4,
+        help="Row-sum vs column-sum balance tolerance (default: 1e-4)",
+    )
+    p_m_chk.add_argument("--json", action="store_true", help="Print structured JSON validation report")
+    p_m_chk.set_defaults(func=_cmd_manage_sam_check)
+
+    p_m_ui = manage_sub.add_parser("ui", help="Launch the dedicated local loopback-only MANAGE runner UI")
+    p_m_ui.add_argument("project_dir", help="Path to an initialized MANAGE project directory")
+    p_m_ui.add_argument("--host", default="127.0.0.1", help="Loopback bind host (default: 127.0.0.1)")
+    p_m_ui.add_argument("--port", type=int, default=8766, help="Port number (default: 8766)")
+    p_m_ui.add_argument("--no-open", action="store_true", help="Do not automatically open browser")
+    p_m_ui.set_defaults(func=_cmd_manage_ui)
 
     return parser
 

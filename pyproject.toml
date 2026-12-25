@@ -100,4 +100,4 @@ include = ["opengams*"]
 version = { attr = "opengams._version.__version__" }
 
 [tool.setuptools.package-data]
-opengams = ["studio/static/*", "models/*.gms"]
+opengams = ["studio/static/*", "manage/static/*", "models/*.gms"]

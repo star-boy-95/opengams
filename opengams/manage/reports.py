@@ -427,6 +427,40 @@ def _load_dataset(
     }
 
 
+def _extract_provenance_summary(
+    provenance: Mapping[str, Any],
+    verification: VerificationReport,
+) -> tuple[str, str, str, str, str, str]:
+    """Extract ``(country, run_id, og_ver, pinned, manifest, ipopt_backend)`` from flat or nested provenance."""
+    settings = provenance.get("settings") if isinstance(provenance.get("settings"), Mapping) else {}
+    project = provenance.get("project") if isinstance(provenance.get("project"), Mapping) else {}
+    ipopt = provenance.get("ipopt") if isinstance(provenance.get("ipopt"), Mapping) else {}
+
+    country = str(
+        provenance.get("country")
+        or provenance.get("country_code")
+        or settings.get("country")
+        or "Unknown"
+    )
+    run_id = str(provenance.get("run_id") or Path(verification.run_dir or ".").name)
+    og_ver = str(provenance.get("opengams_version") or __version__)
+    pinned = str(provenance.get("pinned_commit") or project.get("pinned_commit") or "—")
+    manifest = str(provenance.get("manifest_sha256") or project.get("manifest_sha256") or "—")
+
+    ipopt_backend = provenance.get("ipopt_backend")
+    if not ipopt_backend and ipopt:
+        backend = ipopt.get("backend")
+        version = ipopt.get("version")
+        if backend and version:
+            ipopt_backend = f"{backend} ({version})"
+        elif backend:
+            ipopt_backend = str(backend)
+        elif ipopt.get("available"):
+            ipopt_backend = "available"
+    ipopt_str = str(ipopt_backend or "—")
+    return country, run_id, og_ver, pinned, manifest, ipopt_str
+
+
 def _build_sheet_tables(
     verification: VerificationReport,
     dataset: Mapping[str, Any],
@@ -434,9 +468,7 @@ def _build_sheet_tables(
 ) -> dict[str, list[list[Any]]]:
     """Build 5 logical sheets shared between Excel and CSV fallback writers."""
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    country = provenance.get("country") or provenance.get("country_code") or "Unknown"
-    run_id = provenance.get("run_id") or Path(verification.run_dir or ".").name
-    og_ver = provenance.get("opengams_version") or __version__
+    country, run_id, og_ver, _, _, _ = _extract_provenance_summary(provenance, verification)
     headline = dataset["headline"]
 
     # 1. Overview & Checks
@@ -697,9 +729,9 @@ def _render_markdown(
     dataset: Mapping[str, Any],
     provenance: Mapping[str, Any],
 ) -> str:
-    country = provenance.get("country") or provenance.get("country_code") or "Unknown"
-    run_id = provenance.get("run_id") or Path(verification.run_dir or ".").name
-    og_ver = provenance.get("opengams_version") or __version__
+    country, run_id, og_ver, pinned, manifest, ipopt_backend = _extract_provenance_summary(
+        provenance, verification
+    )
     headline = dataset["headline"]
 
     lines: list[str] = [
@@ -796,9 +828,6 @@ def _render_markdown(
     # Provenance footer
     lines.append("## Provenance")
     lines.append("")
-    pinned = provenance.get("pinned_commit") or "—"
-    manifest = provenance.get("manifest_sha256") or "—"
-    ipopt_backend = provenance.get("ipopt_backend") or "—"
     lines.append(
         f"- **OpenGAMS:** `{og_ver}` | **Pinned Model Commit:** `{pinned}` | "
         f"**Manifest SHA-256:** `{manifest}` | **IPOPT Backend:** `{ipopt_backend}`"
@@ -814,12 +843,9 @@ def _render_html(
     dataset: Mapping[str, Any],
     provenance: Mapping[str, Any],
 ) -> str:
-    country = provenance.get("country") or provenance.get("country_code") or "Unknown"
-    run_id = provenance.get("run_id") or Path(verification.run_dir or ".").name
-    og_ver = provenance.get("opengams_version") or __version__
-    pinned = provenance.get("pinned_commit") or "—"
-    manifest = provenance.get("manifest_sha256") or "—"
-    ipopt_backend = provenance.get("ipopt_backend") or "—"
+    country, run_id, og_ver, pinned, manifest, ipopt_backend = _extract_provenance_summary(
+        provenance, verification
+    )
     headline = dataset["headline"]
 
     status_upper = verification.overall_status.upper()

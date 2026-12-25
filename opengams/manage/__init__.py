@@ -1,10 +1,42 @@
-"""Turnkey MANAGE-WB project setup, XML settings, and workflow support for OpenGAMS.
+"""Turnkey MANAGE-WB project setup, execution, verification, reporting, and local UI for OpenGAMS.
 
 Independent open-source tooling (not affiliated with or endorsed by the World Bank or GAMS).
 """
 
 from __future__ import annotations
 
+from opengams.manage.checks import (
+    CaveatItem,
+    CheckItem,
+    VerificationReport,
+    check_run_results,
+    read_gdx_levels,
+)
+from opengams.manage.custom_sam import (
+    SamIssue,
+    SamValidationReport,
+    create_sam_template,
+    validate_sam_workbook,
+)
+from opengams.manage.provenance import (
+    build_provenance,
+    load_provenance,
+    write_provenance,
+)
+from opengams.manage.reports import (
+    ReportArtifacts,
+    generate_reports,
+)
+from opengams.manage.runner import (
+    FlaggedSector,
+    ProgressEvent,
+    RunnerError,
+    RunResult,
+    SamSensitivityReport,
+    StepResult,
+    run_project,
+    run_sam_sensitivity,
+)
 from opengams.manage.setup import (
     NATIVE_OPENGAMS_CAPABILITIES,
     PINNED_ARCHIVE_SHA256,
@@ -19,6 +51,22 @@ from opengams.manage.setup import (
     load_project,
     setup_project,
     sha256_file,
+)
+from opengams.manage.trust import (
+    TrustError,
+    TrustPrompt,
+    TrustRecord,
+    TrustStatus,
+    check_trust,
+    ensure_trusted,
+    is_trusted,
+    record_trust,
+    revoke_trust,
+)
+from opengams.manage.web import (
+    ManageWebApp,
+    create_manage_server,
+    serve_manage_ui,
 )
 from opengams.manage.xml_settings import (
     ManageSettings,
@@ -48,27 +96,61 @@ __all__ = [
     "PINNED_COMMIT_FULL",
     "PROJECT_DISCLAIMER",
     "UPSTREAM_REPO",
+    "CaveatItem",
+    "CheckItem",
+    "FlaggedSector",
     "ManageSettings",
+    "ManageWebApp",
     "ManageXmlSchema",
+    "ProgressEvent",
     "ProjectConfig",
+    "ReportArtifacts",
+    "RunResult",
+    "RunnerError",
+    "SamIssue",
+    "SamSensitivityReport",
+    "SamValidationReport",
+    "StepResult",
+    "TrustError",
+    "TrustPrompt",
+    "TrustRecord",
+    "TrustStatus",
+    "VerificationReport",
     "XmlControl",
     "XmlTask",
+    "build_provenance",
+    "check_run_results",
+    "check_trust",
     "collect_manifest_files",
     "compute_manifest_sha256",
+    "create_manage_server",
+    "create_sam_template",
     "dumps_manage_toml",
+    "ensure_trusted",
+    "generate_reports",
+    "is_trusted",
     "load_project",
+    "load_provenance",
     "loads_manage_toml",
     "normalize_step",
     "parse_manage_xml",
     "parse_manage_xml_text",
+    "read_gdx_levels",
     "read_manage_toml",
+    "record_trust",
     "render_from_gui_to_run",
     "resolve_step_globals",
+    "revoke_trust",
+    "run_project",
+    "run_sam_sensitivity",
     "sanitize_gams_name",
     "sanitize_gams_value",
+    "serve_manage_ui",
     "setup_project",
     "sha256_file",
     "step_gams_args",
+    "validate_sam_workbook",
     "write_from_gui_to_run",
     "write_manage_toml",
+    "write_provenance",
 ]
