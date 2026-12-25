@@ -85,6 +85,7 @@ class SamValidationReport:
     total_transactions: float = 0.0
     max_imbalance: float = 0.0
     balance_tol: float = 1e-4
+    workbook_type: str = "custom_sam"
     issues: list[SamIssue] = field(default_factory=list)
 
     @property
@@ -96,15 +97,25 @@ class SamValidationReport:
         return [i for i in self.issues if i.severity == "warning"]
 
     def format_text(self) -> str:
-        header = (
-            f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
-            f"(country={self.country_code or 'unknown'}, accounts={self.account_count}, "
-            f"max imbalance={self.max_imbalance:.6g}, tol={self.balance_tol:.1e})"
-        )
-        lines = [header]
-        if not self.issues:
-            lines.append("All checks passed. Every account balances and all entries are valid.")
-            return "\n".join(lines)
+        if self.workbook_type == "manage_bridge":
+            header = (
+                f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
+                f"(type=manage_bridge, country={self.country_code or 'unknown'})"
+            )
+            lines = [header]
+            if not self.issues:
+                lines.append("Valid MANAGE-WB bridge workbook detected (Layout sheet present and non-empty).")
+                return "\n".join(lines)
+        else:
+            header = (
+                f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
+                f"(country={self.country_code or 'unknown'}, accounts={self.account_count}, "
+                f"max imbalance={self.max_imbalance:.6g}, tol={self.balance_tol:.1e})"
+            )
+            lines = [header]
+            if not self.issues:
+                lines.append("All checks passed. Every account balances and all entries are valid.")
+                return "\n".join(lines)
         for idx, issue in enumerate(self.issues, start=1):
             tag = "ERROR" if issue.severity == "error" else "WARNING"
             lines.append(f"  {idx}. [{tag}] {issue.location}: {issue.message}")
@@ -116,6 +127,7 @@ class SamValidationReport:
         return {
             "valid": self.valid,
             "path": self.path,
+            "workbook_type": self.workbook_type,
             "country_code": self.country_code,
             "account_count": self.account_count,
             "accounts": list(self.accounts),
@@ -441,6 +453,37 @@ def validate_sam_workbook(
     try:
         sheet_lookup = {name.strip().lower(): name for name in wb_values.sheetnames}
         missing_sheets = [req for req in REQUIRED_SHEETS if req.lower() not in sheet_lookup]
+
+        # Recognize valid MANAGE-WB bridge workbooks (e.g. BaseBridge_<country>_*.xlsx with a Layout sheet)
+        if "layout" in sheet_lookup and missing_sheets:
+            ws_layout = wb_values[sheet_lookup["layout"]]
+            has_layout_content = any(
+                cell is not None
+                for row in ws_layout.iter_rows(max_row=25, values_only=True)
+                for cell in row
+            )
+            m_ctry = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", path.stem, re.IGNORECASE)
+            inferred_country = m_ctry.group(1) if m_ctry else None
+            if not has_layout_content:
+                issues.append(
+                    SamIssue(
+                        severity="error",
+                        code="empty_layout_sheet",
+                        sheet=sheet_lookup["layout"],
+                        location=f"{sheet_lookup['layout']}!A1:Z25",
+                        message=f"MANAGE-WB bridge workbook '{path.name}' has an empty 'Layout' sheet.",
+                        suggestion="Ensure the 'Layout' index sheet is populated for GDXXRW loading.",
+                    )
+                )
+            return SamValidationReport(
+                valid=not any(i.severity == "error" for i in issues),
+                path=str(path),
+                country_code=inferred_country,
+                balance_tol=balance_tol,
+                workbook_type="manage_bridge",
+                issues=issues,
+            )
+
         for req in missing_sheets:
             issues.append(
                 SamIssue(

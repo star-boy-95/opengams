@@ -684,6 +684,38 @@ def _patch_gms_text(
     return "".join(out), applied_ids
 
 
+def _patch_inc_text(text: str) -> tuple[str, list[str]]:
+    """Apply minimal, idempotent portability guards to a single ``.inc`` file.
+
+    Currently guards undeclared ``allMetaItems`` references in upstream MANAGE-WB
+    ``inc/output/reportDecl.inc`` with ``$$ifi defined allMetaItems``.
+    """
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return text, []
+
+    out: list[str] = []
+    applied_ids: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if (
+            stripped
+            and not stripped.startswith("*")
+            and "allMetaItems" in line
+            and not re.search(r"\$\$?ifi\b.*defined\s+allMetaItems\b", stripped, re.IGNORECASE)
+        ):
+            nl = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+            raw_no_nl = line.rstrip("\r\n")
+            indent = raw_no_nl[: len(raw_no_nl) - len(raw_no_nl.lstrip())]
+            out.append(f"{indent}$$ifi defined allMetaItems {stripped}{nl}")
+            if "guard-undeclared-allmetaitems" not in applied_ids:
+                applied_ids.append("guard-undeclared-allmetaitems")
+            continue
+        out.append(line)
+
+    return "".join(out), applied_ids
+
+
 def _apply_portability_patches(model_dir: Path) -> list[dict[str, Any]]:
     """Apply minimal, idempotent portability patches to ``model_dir`` and return patch records."""
     root = model_dir.resolve()
@@ -734,6 +766,39 @@ def _apply_portability_patches(model_dir: Path) -> list[dict[str, Any]]:
                         "id": pid,
                         "file": rel,
                         "description": f"Added POSIX %system.filesys% guard ({pid})",
+                        "before_sha256": before_sha,
+                        "after_sha256": after_sha,
+                    }
+                )
+
+    # Also patch known upstream .inc portability issues (e.g., undeclared allMetaItems in reportDecl.inc)
+    inc_files = sorted(
+        (p for p in root.rglob("*") if p.is_file() and not p.is_symlink() and p.suffix.lower() == ".inc"),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    for inc_path in inc_files:
+        raw_bytes = inc_path.read_bytes()
+        if b"allMetaItems" not in raw_bytes:
+            continue
+        try:
+            text = raw_bytes.decode("utf-8")
+            encoding = "utf-8"
+        except UnicodeDecodeError:
+            text = raw_bytes.decode("cp1252", errors="replace")
+            encoding = "cp1252"
+        patched_text, patch_ids = _patch_inc_text(text)
+        if patch_ids and patched_text != text:
+            before_sha = hashlib.sha256(raw_bytes).hexdigest()
+            new_bytes = patched_text.encode(encoding, errors="replace")
+            after_sha = hashlib.sha256(new_bytes).hexdigest()
+            inc_path.write_bytes(new_bytes)
+            rel = inc_path.relative_to(root).as_posix()
+            for pid in patch_ids:
+                records.append(
+                    {
+                        "id": pid,
+                        "file": rel,
+                        "description": "Guarded undeclared allMetaItems symbol with $$ifi defined allMetaItems",
                         "before_sha256": before_sha,
                         "after_sha256": after_sha,
                     }
@@ -807,9 +872,17 @@ def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _detect_source_commit(source_dir: Path) -> tuple[str, str]:
-    """Return ``(short_commit, full_commit)`` for a local ``source_dir`` checkout without fabricating upstream pins."""
+def _detect_source_commit(source_dir: Path) -> tuple[str, str, str]:
+    """Return ``(short_commit, full_commit, source_mode)`` for a local ``source_dir`` checkout.
+
+    Only inspects git metadata when ``source_dir/.git`` exists directly (never inherits an
+    enclosing parent git repository), and appends ``-dirty`` / marks ``local-source-dirty``
+    if the checkout has uncommitted changes.
+    """
     import subprocess
+
+    if not (source_dir / ".git").exists():
+        return "local-source", "local-source", "source_dir"
 
     try:
         full = subprocess.run(
@@ -822,10 +895,19 @@ def _detect_source_commit(source_dir: Path) -> tuple[str, str]:
         if full.returncode == 0 and full.stdout.strip():
             full_sha = full.stdout.strip()
             short_sha = full_sha[:7]
-            return short_sha, full_sha
+            dirty = subprocess.run(
+                ["git", "-C", str(source_dir), "status", "--porcelain"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            if dirty.returncode == 0 and dirty.stdout.strip():
+                return f"{short_sha}-dirty", f"{full_sha}-dirty", "local-source-dirty"
+            return short_sha, full_sha, "source_dir"
     except (OSError, subprocess.SubprocessError):
         pass
-    return "local-source", "local-source"
+    return "local-source", "local-source", "source_dir"
 
 
 def setup_project(
@@ -889,8 +971,7 @@ def setup_project(
         recorded_commit_full = PINNED_COMMIT_FULL
         recorded_archive_url: Optional[str] = PINNED_ARCHIVE_URL
         if source_dir is not None:
-            source_mode = "source_dir"
-            recorded_commit, recorded_commit_full = _detect_source_commit(Path(source_dir))
+            recorded_commit, recorded_commit_full, source_mode = _detect_source_commit(Path(source_dir))
             recorded_archive_url = None
             _safe_copy_source_dir(Path(source_dir), staged_model)
         else:

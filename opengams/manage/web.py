@@ -1689,6 +1689,8 @@ class ManageWebApp:
             or datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).isoformat()
         )
         status = str(state_json.get("status") or ("failed" if badge == "FAIL" else "completed")).lower()
+        if badge == "UNKNOWN" and status == "completed":
+            badge = "UNVERIFIED"
         artifacts = self._discover_artifacts(run_dir, run_id)
 
         summary_md = ""

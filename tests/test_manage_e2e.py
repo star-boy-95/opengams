@@ -1004,6 +1004,269 @@ Solve cge using lp minimizing z;
             self.assertIn("setup", buf.getvalue())
             self.assertIn("ui", buf.getvalue())
 
+    def test_inc_allmetaitems_patch_source_dir_git_and_ui_restart_unverified(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Parent git repo with nested non-git source_dir must NOT inherit parent commit
+            parent_git = root / "parent_repo"
+            parent_git.mkdir()
+            subprocess.run(["git", "init", "-q"], cwd=parent_git, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=parent_git, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=parent_git, check=True)
+            (parent_git / "README.md").write_text("hi\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=parent_git, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=parent_git, check=True)
+
+            nested_src = parent_git / "nested_model"
+            _write_synthetic_cge_source(nested_src)
+            (nested_src / "inc" / "output").mkdir(parents=True)
+            (nested_src / "inc" / "output" / "reportDecl.inc").write_text(
+                "  aggH3(allMetaItems) = no;\n  aggH4(allMetaItems) = no;\n",
+                encoding="utf-8",
+            )
+
+            proj1 = root / "proj_nested"
+            cfg1 = setup_project(
+                proj1,
+                source_dir=nested_src,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            self.assertEqual(cfg1.pinned_commit, "local-source")
+            self.assertEqual(cfg1.source_mode, "source_dir")
+            patched_inc = (proj1 / "model" / "inc" / "output" / "reportDecl.inc").read_text(encoding="utf-8")
+            self.assertIn("$$ifi defined allMetaItems aggH3(allMetaItems) = no;", patched_inc)
+            self.assertIn("$$ifi defined allMetaItems aggH4(allMetaItems) = no;", patched_inc)
+            self.assertTrue(
+                any(p.get("id") == "guard-undeclared-allmetaitems" for p in cfg1.applied_patches)
+            )
+            # Re-running setup on already-patched dir is idempotent
+            cfg1_again = setup_project(
+                proj1,
+                source_dir=proj1 / "model",
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            self.assertEqual(
+                (proj1 / "model" / "inc" / "output" / "reportDecl.inc").read_text(encoding="utf-8"),
+                patched_inc,
+            )
+            self.assertFalse(
+                any(p.get("id") == "guard-undeclared-allmetaitems" for p in cfg1_again.applied_patches)
+            )
+
+            # 2. Dirty own git checkout records <sha>-dirty and local-source-dirty
+            dirty_src = root / "dirty_git_src"
+            _write_synthetic_cge_source(dirty_src)
+            subprocess.run(["git", "init", "-q"], cwd=dirty_src, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=dirty_src, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=dirty_src, check=True)
+            subprocess.run(["git", "add", "."], cwd=dirty_src, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=dirty_src, check=True)
+            (dirty_src / "uncommitted.txt").write_text("dirty\n", encoding="utf-8")
+
+            proj2 = root / "proj_dirty"
+            cfg2 = setup_project(proj2, source_dir=dirty_src, solver="auto", skip_preflight=True)
+            self.assertTrue(cfg2.pinned_commit.endswith("-dirty"))
+            self.assertEqual(cfg2.source_mode, "local-source-dirty")
+
+            # 3. After UI restart (fresh ManageWebApp reading disk), completed run without verification -> UNVERIFIED
+            fake_run = proj2 / "runs" / "20261225-120101-GHA-fedcba"
+            fake_run.mkdir(parents=True)
+            (fake_run / "state.json").write_text(
+                json.dumps({"run_id": fake_run.name, "status": "completed", "country": "GHA"}),
+                encoding="utf-8",
+            )
+            fresh_app = ManageWebApp(proj2)
+            code, resp = fresh_app.get_run_summary(fake_run.name)
+            self.assertEqual(code, 200)
+            self.assertEqual(resp["summary"]["badge"], "UNVERIFIED")
+
+    def test_resume_sigkill_txt_nested_bypass_and_partial_solve_preservation(self) -> None:
+        import os
+        import signal
+        import subprocess
+        import sys
+        import time
+        from opengams.manage.trust import TrustError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            proj_dir = root / "proj"
+            _write_synthetic_cge_source(src_dir)
+            (src_dir / "notes.txt").write_text("safe text\n", encoding="utf-8")
+            (src_dir / "sub").mkdir()
+            (src_dir / "sub" / "fromGuiToRun.gms").write_text("* nested file\n", encoding="utf-8")
+
+            cfg = setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none", "numtest"),
+                solver="auto",
+                skip_preflight=True,
+            )
+
+            # 1. Real subprocess SIGKILL during scenario:numtest followed by --resume
+            marker = root / "in_numtest.flag"
+            killer_script = f"""
+import pathlib, time
+from opengams.manage.runner import run_project
+def on_prog(ev):
+    if ev.step == "scenario:numtest" and ev.event == "step_started":
+        pathlib.Path({str(marker)!r}).write_text("ready")
+        time.sleep(30)
+run_project({str(proj_dir)!r}, trust_model=True, skip_preflight=True, progress_callback=on_prog)
+"""
+            env = dict(os.environ)
+            env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+            proc = subprocess.Popen([sys.executable, "-c", killer_script], env=env)
+            try:
+                deadline = time.monotonic() + 15.0
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(marker.exists(), "Subprocess did not reach scenario:numtest")
+                os.kill(proc.pid, signal.SIGKILL)
+            finally:
+                proc.wait(timeout=10)
+
+            run_dirs = [p for p in (proj_dir / "runs").iterdir() if p.is_dir()]
+            self.assertEqual(len(run_dirs), 1)
+            killed_run = run_dirs[0]
+
+            # Resume after SIGKILL must succeed cleanly and complete scenario:numtest!
+            resumed = run_project(proj_dir, resume_dir=killed_run, skip_preflight=True)
+            self.assertEqual(resumed.status, "completed")
+            self.assertTrue(resumed.steps["baseline"].resumed_from_checkpoint)
+            self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
+            self.assertFalse(resumed.steps["scenario:numtest"].resumed_from_checkpoint)
+            self.assertEqual(resumed.checks.overall_status, "PASS")
+            # summary.html must include Source Mode matching summary.md
+            html_text = (killed_run / "summary.html").read_text(encoding="utf-8")
+            self.assertIn("Source Mode:", html_text)
+            self.assertIn("source_dir", html_text)
+
+            # 2. Tampering with a .txt file inside workspace/ must be caught on --resume
+            (killed_run / "workspace" / "notes.txt").write_text("$call touch pwned\n", encoding="utf-8")
+            with self.assertRaises(TrustError):
+                run_project(proj_dir, resume_dir=killed_run, skip_preflight=True)
+            # Restore .txt and re-grant trust; now tamper with nested sub/fromGuiToRun.gms
+            (killed_run / "workspace" / "notes.txt").write_text("safe text\n", encoding="utf-8")
+            ensure_trusted(proj_dir, pinned_commit=cfg.pinned_commit, model_dir=cfg.model_dir, trust_model=True)
+            (killed_run / "workspace" / "sub" / "fromGuiToRun.gms").write_text(
+                "$call touch pwned2\n", encoding="utf-8"
+            )
+            with self.assertRaises(TrustError):
+                run_project(proj_dir, resume_dir=killed_run, skip_preflight=True)
+
+            # 3. Step raising mid-execution preserves solves completed so far + step log in state & provenance
+            abort_src = root / "abort_src"
+            abort_proj = root / "abort_proj"
+            _write_synthetic_cge_source(abort_src)
+            (abort_src / "gtapSamV6.gms").unlink()
+            (abort_src / "run.gms").write_text(
+                """$include fromGuiToRun.gms
+Positive Variable x;
+Variable z;
+Equation e1, obj;
+e1.. x =e= 10;
+obj.. z =e= x;
+Model cge / e1, obj /;
+Solve cge using lp minimizing z;
+abort "deliberate runtime abort after solve";
+""",
+                encoding="utf-8",
+            )
+            setup_project(
+                abort_proj,
+                source_dir=abort_src,
+                country="GHA",
+                start_year=2015,
+                end_year=2015,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            with self.assertRaises(Exception):
+                run_project(abort_proj, trust_model=True, skip_preflight=True)
+            abort_run = next((abort_proj / "runs").iterdir())
+            st = json.loads((abort_run / "state.json").read_text(encoding="utf-8"))
+            pv = json.loads((abort_run / "provenance.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(st["steps"]["baseline"]["solves"]), 1)
+            self.assertEqual(len(pv["steps"]["baseline"]["solves"]), 1)
+            self.assertTrue(Path(st["steps"]["baseline"]["log_path"]).is_file())
+
+    def test_bridge_workbook_validation_and_sam_sensitivity_skip(self) -> None:
+        if not HAS_OPENPYXL:
+            self.skipTest("openpyxl not installed")
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bridge_xlsx = root / "BaseBridge_GHA_GTAP_9.xlsx"
+            wb = openpyxl.Workbook()
+            ws = wb.active
+            assert ws is not None
+            ws.title = "Layout"
+            ws["B4"] = "par=sam rng=SAM!A1"
+            wb.save(bridge_xlsx)
+            wb.close()
+
+            # validate_sam_workbook must recognize valid MANAGE-WB bridge workbooks
+            rep = validate_sam_workbook(bridge_xlsx)
+            self.assertTrue(rep.valid, rep.format_text())
+            self.assertEqual(rep.workbook_type, "manage_bridge")
+            self.assertEqual(rep.country_code, "GHA")
+
+            # Bridge workbook + --sam-sensitivity must skip GTAP sensitivity cleanly (never run GTAP!)
+            src_dir = root / "bridge_src"
+            proj_dir = root / "bridge_proj"
+            _write_synthetic_cge_source(src_dir)
+            run_gms = (src_dir / "run.gms").read_text(encoding="utf-8")
+            (src_dir / "run.gms").write_text(
+                "* Uses %bridgeFile%\n" + run_gms,
+                encoding="utf-8",
+            )
+            setup_project(
+                proj_dir,
+                source_dir=src_dir,
+                country="GHA",
+                start_year=2015,
+                end_year=2017,
+                scenarios=("none",),
+                solver="auto",
+                skip_preflight=True,
+            )
+            res = run_project(
+                proj_dir,
+                country="GHA",
+                to_year=2017,
+                scenarios=("none",),
+                sam_path=bridge_xlsx,
+                sam_sensitivity=True,
+                trust_model=True,
+                skip_preflight=True,
+            )
+            self.assertEqual(res.provenance["settings"]["sam_mode"], "manage_bridge")
+            self.assertNotIn("data", res.steps)
+            self.assertIsNotNone(res.sam_sensitivity)
+            assert res.sam_sensitivity is not None
+            self.assertEqual(res.sam_sensitivity.status, "skipped")
+            self.assertIn("bridge", res.sam_sensitivity.summary.lower())
+
 
 if __name__ == "__main__":
     unittest.main()

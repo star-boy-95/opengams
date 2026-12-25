@@ -552,44 +552,56 @@ def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
 
 
 def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
-    """Hash executable/config source files inside ``run_dir/workspace`` & ``workspace_scenarios``.
+    """Hash all non-output regular files inside ``run_dir/workspace/`` for ``--resume`` integrity.
 
-    Excludes auto-generated ``fromGuiToRun.gms`` and runtime output/temp artifacts
-    (``.gdx``, ``.lst``, ``.log``, ``.xlsx``, ``.csv``, ``.txt``) while rejecting symlinks,
-    so any tampering with ``.gms``/``.inc``/``.xml``/``.py``/``.opt`` files before ``--resume``
-    invalidates the checkpoint.
+    Hashes ONLY ``run_dir/workspace/`` (not transient ``workspace_scenarios/`` copies, which
+    are regenerated from ``workspace/`` on resume) so SIGKILL mid-scenario never invalidates a
+    clean workspace checkpoint. Excludes ONLY:
+      - Exact top-level auto-generated ``fromGuiToRun.gms`` (nested ``sub/fromGuiToRun.gms`` IS hashed)
+      - VCS / bytecode directories (``.git``, ``__pycache__``)
+      - Generated runtime output/scratch top-level directories (``res/``, ``sav/``, ``scr/``, ``htlm/``)
+      - Generated listing/GDX/log artifacts (``*.lst``, ``*.gdx``, ``*.log``)
+    All other files (including ``.txt``, ``.gms``, ``.inc``, ``.xml``, ``.py``, ``.opt``) are hashed
+    and any symlink inside ``workspace/`` is rejected.
     """
     import hashlib
 
-    tracked_exts = {".gms", ".inc", ".xml", ".py", ".opt"}
+    excluded_top_dirs = {"res", "sav", "scr", "htlm"}
+    excluded_any_dirs = {".git", "__pycache__"}
+    excluded_exts = {".lst", ".gdx", ".log"}
+
+    ws_root = run_dir / "workspace"
+    if ws_root.is_symlink():
+        raise TrustError(f"Refusing to resume: symlinked workspace directory {ws_root}")
+    if not ws_root.is_dir():
+        return hashlib.sha256(b"").hexdigest()
+
     entries: list[tuple[str, Path]] = []
-    for sub in ("workspace", "workspace_scenarios"):
-        sub_root = run_dir / sub
-        if sub_root.is_symlink():
-            raise TrustError(f"Refusing to resume: symlinked workspace directory {sub_root}")
-        if not sub_root.is_dir():
-            continue
-        for dirpath, dirnames, filenames in os.walk(sub_root, followlinks=False):
-            cur = Path(dirpath)
-            kept: list[str] = []
-            for d in sorted(dirnames):
-                if d in {".git", "__pycache__"}:
-                    continue
-                dpath = cur / d
-                if dpath.is_symlink():
-                    raise TrustError(f"Refusing to resume: symlinked directory in workspace: {dpath}")
-                kept.append(d)
-            dirnames[:] = kept
-            for fname in sorted(filenames):
-                fpath = cur / fname
-                if fpath.is_symlink():
-                    raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
-                if fname.lower() == "fromguitorun.gms":
-                    continue
-                if fpath.suffix.lower() not in tracked_exts:
-                    continue
-                if fpath.is_file():
-                    entries.append((fpath.relative_to(run_dir).as_posix(), fpath))
+    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+        cur = Path(dirpath)
+        is_top = cur == ws_root
+        kept: list[str] = []
+        for d in sorted(dirnames):
+            low_d = d.lower()
+            if low_d in excluded_any_dirs or (is_top and low_d in excluded_top_dirs):
+                continue
+            dpath = cur / d
+            if dpath.is_symlink():
+                raise TrustError(f"Refusing to resume: symlinked directory in workspace: {dpath}")
+            kept.append(d)
+        dirnames[:] = kept
+        for fname in sorted(filenames):
+            fpath = cur / fname
+            if fpath.is_symlink():
+                raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
+            rel_posix = fpath.relative_to(ws_root).as_posix()
+            # Exclude ONLY exact top-level generated fromGuiToRun.gms (never nested files!)
+            if rel_posix.lower() == "fromguitorun.gms":
+                continue
+            if fpath.suffix.lower() in excluded_exts:
+                continue
+            if fpath.is_file():
+                entries.append((rel_posix, fpath))
 
     entries.sort(key=lambda item: item[0])
     h = hashlib.sha256()
@@ -984,6 +996,8 @@ def _execute_step(
     solve_counter = 0
     year_counter = 0
     seen_years: set[str] = set()
+    collected_solves: list[dict[str, Any]] = []
+    collected_logs: list[str] = []
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
@@ -1041,6 +1055,21 @@ def _execute_step(
         with _single_thread_blas_openmp():
             res = _invoke()
 
+        from opengams.lang.runtime import SolveRecord as _SolveRecord
+
+        collected_solves.append(
+            summarize_solve_record(
+                _SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
+                year=year,
+                step=step_name,
+            )
+        )
+        collected_logs.append(
+            f"[{step_name}] Solved {problem.model_name}"
+            + (f" ({year})" if year else "")
+            + f": {res.model_status.name}"
+        )
+
         done_frac = 0.5
         if expected_years and year_counter > 0:
             done_frac = min(0.99, year_counter / expected_years)
@@ -1079,13 +1108,47 @@ def _execute_step(
         allow_exec=True,
         gams_args=gams_args,
     )
-    source = read_source(str(entry_path))
-    ctx = rt.run_source(source)
-    wall = time.perf_counter() - step_started
-
     logs_dir.mkdir(parents=True, exist_ok=True)
     safe_step_file = step_name.replace(":", "_")
     log_path = logs_dir / f"{safe_step_file}.log"
+
+    source = read_source(str(entry_path))
+    try:
+        ctx = rt.run_source(source)
+    except BaseException as exc:
+        wall = time.perf_counter() - step_started
+        log_lines = [
+            f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
+            *collected_logs,
+            f"ERROR: {exc}",
+        ]
+        with suppress(OSError):
+            log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        years_so_far = [s["year"] for s in collected_solves if s.get("year") is not None]
+        res_vals = [
+            float(s["max_residual"])
+            for s in collected_solves
+            if s.get("max_residual") is not None and math.isfinite(float(s["max_residual"]))
+        ]
+        partial_res = StepResult(
+            step=step_name,
+            status="failed",
+            wall_seconds=wall,
+            resumed_from_checkpoint=False,
+            entry_file=entry_gms,
+            output_gdx=None,
+            log_path=str(log_path),
+            year_solve_count=len(years_so_far),
+            total_solve_count=len(collected_solves),
+            max_residual=max(res_vals) if res_vals else None,
+            solves=list(collected_solves),
+            error=str(exc) or exc.__class__.__name__,
+        )
+        with suppress(Exception):
+            exc.step_result = partial_res  # type: ignore[attr-defined]
+        raise
+    wall = time.perf_counter() - step_started
+
     log_lines = [
         f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s",
         *ctx.log,
@@ -1954,6 +2017,8 @@ def run_project(
             ws_inputs.mkdir(parents=True, exist_ok=True)
             shutil.copy2(snap_sam, ws_inputs / safe_sam_filename)
             staged_sam_name = f"inputs/{safe_sam_filename}"
+            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+            _atomic_write_json(run_dir / STATE_FILENAME, state)
 
     # Collect SHA-256 of every input file (including --sam and reference files)
     extra_input_files: list[Path] = []
@@ -2166,19 +2231,33 @@ def run_project(
     # 6. Optional flat-valley SAM sensitivity (informational finding only)
     sensitivity_report: Optional[SamSensitivityReport] = None
     if sam_sensitivity and baseline_gdx is not None and baseline_gdx.is_file():
-        sensitivity_report = run_sam_sensitivity(
-            proj_path,
-            run_dir,
-            baseline_gdx=baseline_gdx,
-            country=safe_country,
-            to_year=safe_to_year,
-            sam_path=resolved_sam,
-            num_perturbations=sensitivity_perturbations,
-            epsilon=sensitivity_epsilon,
-            threshold=sensitivity_threshold,
-            progress_callback=progress_callback,
-            run_id=run_id,
-        )
+        if sam_mode == "manage_bridge":
+            sensitivity_report = SamSensitivityReport(
+                status="skipped",
+                threshold=float(sensitivity_threshold),
+                epsilon=float(sensitivity_epsilon),
+                num_perturbations=int(sensitivity_perturbations),
+                summary=(
+                    "SAM balancing sensitivity was skipped because a pre-built MANAGE-WB bridge "
+                    "workbook was supplied via --sam (the GTAP SAM balancing step is not executed "
+                    "in bridge mode, so perturbing GTAP data would not reflect the supplied bridge)."
+                ),
+            )
+            _atomic_write_json(run_dir / SENSITIVITY_FILENAME, sensitivity_report.to_dict())
+        else:
+            sensitivity_report = run_sam_sensitivity(
+                proj_path,
+                run_dir,
+                baseline_gdx=baseline_gdx,
+                country=safe_country,
+                to_year=safe_to_year,
+                sam_path=resolved_sam,
+                num_perturbations=sensitivity_perturbations,
+                epsilon=sensitivity_epsilon,
+                threshold=sensitivity_threshold,
+                progress_callback=progress_callback,
+                run_id=run_id,
+            )
 
     # 7. Write full provenance.json
     provenance = build_provenance(

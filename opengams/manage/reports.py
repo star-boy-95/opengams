@@ -1108,7 +1108,7 @@ def _render_html(
     <p class="meta-line">
       OpenGAMS: <code>{_h(og_ver)}</code> &middot;
       Pinned Model Commit: <code>{_h(pinned)}</code> &middot;
-      Manifest SHA-256: <code>{_h(manifest)}</code> &middot;
+      {f"Source Mode: <code>{_h(source_mode)}</code> &middot; " if source_mode else ""}Manifest SHA-256: <code>{_h(manifest)}</code> &middot;
       IPOPT Backend: <code>{_h(ipopt_backend)}</code>
     </p>
   </section>
