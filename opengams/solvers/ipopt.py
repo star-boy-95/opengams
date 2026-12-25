@@ -67,6 +67,9 @@ _FAILURES = {
 # Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
 _SMALL = 500
 
+# How close (relative to the point) a restart may be retried after one that did not converge
+_RETRY_SCALE = 1e-4
+
 
 _OPENMP = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
 _OPENMP_WIN = ("libgomp-1.dll", "libomp.dll", "libiomp5md.dll")
@@ -333,20 +336,23 @@ class _Session:
             )
         )
 
-    def _perturbed_starts(self, x: Any) -> list[Any]:
-        """Two opposite points about 1% away from x, moved closer if the model is undefined there."""
+    def _perturbed_starts(self, x: Any) -> list[Iterator[tuple[float, Any]]]:
+        """For two opposite directions, (scale, point) pairs from about 1% away from x towards it.
+
+        Points where the model is undefined are left out.
+        """
         import numpy as np
 
         rng = np.random.default_rng(0)
         step = rng.uniform(0.5, 1.0, len(x)) * rng.choice([-1.0, 1.0], len(x)) * np.maximum(1.0, np.abs(x))
-        starts = []
-        for sign in (1.0, -1.0):
+
+        def closer(sign: float) -> Iterator[tuple[float, Any]]:
             for scale in (1e-2, 1e-4, 1e-6, 1e-8):
                 point = np.clip(x + sign * scale * step, self.lb, self.ub)
                 if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.raw_jacobian(point))):
-                    starts.append(point)
-                    break
-        return starts
+                    yield scale, point
+
+        return [closer(1.0), closer(-1.0)]
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
         """Rule out saddles and maxima, which also satisfy IPOPT's first-order stopping test.
@@ -370,18 +376,26 @@ class _Session:
             better: Optional[_Run] = None
             returned = 0
             unresolved = False
-            for start in self._perturbed_starts(run.x):
-                trial = self.solve(start, local=True)
-                moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
-                drop = objective - (system.objective(trial.x) + trial.leak)
-                if drop > _OBJ_TOL:
-                    if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
-                        better = trial
+            for direction in self._perturbed_starts(run.x):
+                for attempt, (scale, start) in enumerate(direction):
+                    if attempt and scale < _RETRY_SCALE:
                         break
-                elif moved and drop + rounding > _OBJ_TOL:
-                    unresolved = True  # rounding of a large objective may hide an improvement
-                elif trial.status == _SOLVED:
-                    returned += 1
+                    trial = self.solve(start, local=True)
+                    moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
+                    drop = objective - (system.objective(trial.x) + trial.leak)
+                    if drop > _OBJ_TOL:
+                        if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
+                            better = trial
+                    elif moved and drop + rounding > _OBJ_TOL:
+                        unresolved = True  # rounding of a large objective may hide an improvement
+                    elif trial.status == _SOLVED:
+                        returned += 1
+                    # A restart that neither converged nor got lower says nothing: retry it from closer. One that got
+                    # lower, even to an infeasible point, hints at a descent which a closer start could miss.
+                    if trial.status == _SOLVED or not drop <= _OBJ_TOL:
+                        break
+                if better is not None:
+                    break
             if better is None and unresolved:
                 return run, False, "a different point is equally good within the rounding error of the objective"
             if better is None:
