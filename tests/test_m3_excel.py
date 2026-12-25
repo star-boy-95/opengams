@@ -439,6 +439,12 @@ class WriteTests(_Excel):
             "=T!C3": 5, "='t'!$B$3+1": 3.5, "=T!D1+3": 3, "=+T!B1": "Y", '="3"+4': 7, '=--"3"': 3, "=---2": -2,
             '=IF(T!A1="X",1,1/0)': 1, "=IF(T!A3>=6,1,2)": 2, '=IF(1<>1,5)': "FALSE", "=IF(T!D1=0,4,)": 4,
             "=MAX(T!A3:D3,4)": 5, "=MAX(T!A1:B1,-3)": -3, "=MAX(1-2,0.0000000001)": 1e-10,
+            "=SUM(T!A3:D3)": 12.5, "=AVERAGE(T!A3:D3)": 12.5 / 3, "=MIN(T!A3:D3)": 2.5,
+            '=SUMIF(T!A1:C1,"y",T!A3:C3)': 2.5, '=SUMIFS(T!A3:C3,T!A3:C3,">=2.5",T!A1:C1,"<>x")': 7.5,
+            "=INDEX(T!A1:C3,2,3)": "three", '=MATCH("y",T!A1:C1,0)': 2,
+            '=VLOOKUP("one",T!A2:C3,2,FALSE)': "two",
+            "=ABS(-7.5)": 7.5, "=ROUND(2.675,2)": 2.68, "=ROUND(125,-1)": 130,
+            "=IF(AND(T!A3>0,OR(NOT(FALSE),FALSE)),9,0)": 9,
             '=HLOOKUP("y",T!$A$1:$C$3,2,)': "two", "=HLOOKUP(7,T!A1:C3,3,FALSE)": 5,
             '=SUBSTITUTE(ADDRESS(1,COLUMN(),4),"1","")': "B", "=SUBSTITUTE(ADDRESS(1,COLUMN(T!AB3),4),1,)": "AB",
             "=ADDRESS(2,3)": "$C$2", "=ADDRESS(2,3,2)": "C$2", "=ADDRESS(2,3,3)": "$C2",
@@ -448,8 +454,9 @@ class WriteTests(_Excel):
 
     def test_formulas_beyond_the_subset_stay_blank(self) -> None:
         for formula in (
-            "=SUM(1,2)", "=2^3", "=50%", "=T!A1 T!A2", "=T!A:A", "=T!A1:A2", "={1,2}", "=name", "=[1]T!A1", "=1+", "=(1",
-            '=HLOOKUP("x",T!A1:C2,2)', '=HLOOKUP("x*",T!A1:C2,2,0)', '=IF("a"<"b",1,2)', '="1e3 USD"+1', "=1E20&1",
+            "=STDEV(1,2)", "=2^3", "=50%", "=T!A1 T!A2", "=T!A:A", "=T!A1:A2", "={1,2}", "=name", "=[1]T!A1", "=1+", "=(1",
+            '=HLOOKUP("x",T!A1:C2,2)', '=HLOOKUP("x*",T!A1:C2,2,0)', '=VLOOKUP("x",T!A1:C2,2)', '=MATCH("x",T!A1:C1,1)',
+            '=IF("a"<"b",1,2)', '="1e3 USD"+1', "=1E20&1",
             "=B1", "=T!C1", "=1+T!B2", "=ZZZ1", "=" + "(" * 4000 + "1" + ")" * 4000, "=1E999",
         ):
             with self.subTest(formula[:40]):
@@ -572,6 +579,378 @@ class ManageWorkbookTests(_Excel):
             got = self.gdx("i.gdx")
             self.assertGreater(len(got), 30, name)
         self.assertGreater(len(got["macmap3"]), 100)
+
+
+class FormulaEvaluatorTests(unittest.TestCase):
+    """Zero-dependency unit tests for excel._Formulas using in-memory sheet dicts."""
+
+    @staticmethod
+    def _build_sheets(sheets: dict[str, list[list[object]]]) -> dict[str, tuple[dict, dict]]:
+        built: dict[str, tuple[dict, dict]] = {}
+        for name, rows in sheets.items():
+            values: dict[tuple[int, int], object] = {}
+            formulas: dict[tuple[int, int], object] = {}
+            for r, row in enumerate(rows, 1):
+                for c, cell in enumerate(row, 1):
+                    if cell is None:
+                        continue
+                    if isinstance(cell, str) and cell.startswith("="):
+                        formulas[r, c] = cell
+                    else:
+                        values[r, c] = cell
+            built[name.lower()] = (values, formulas)
+        return built
+
+    def eval_(self, formula: str, sheets: dict[str, list[list[object]]] | None = None) -> object:
+        book = {"S": [[formula]]}
+        if sheets:
+            book.update(sheets)
+        return excel._Formulas(self._build_sheets(book)).compute("S", (1, 1))
+
+    def eval_warns(self, formula: str, sheets: dict[str, list[list[object]]] | None = None,
+                   pattern: str = "") -> object:
+        with self.assertLogs("opengams", "WARNING") as logs:
+            result = self.eval_(formula, sheets)
+        if pattern:
+            self.assertRegex("\n".join(logs.output), pattern)
+        return result
+
+    def test_sum_average_min_max(self) -> None:
+        sheets = {
+            "Data": [
+                [10, 20, "text", True, None],
+                [30, "=A2+10", False, "99", -5],
+            ],
+            "My Sheet": [
+                [2.5, 7.5],
+                [5.0, None],
+            ],
+            "TextOnly": [
+                ["a", "b", True, None],
+            ],
+        }
+        # 1D, 2D, cross-sheet (plain and quoted), scalars, omitted args, blanks/strings/bools in ranges
+        self.assertEqual(self.eval_("=SUM(Data!A1:E1)", sheets), 30.0)
+        self.assertEqual(self.eval_("=SUM(Data!A1:E2)", sheets), 95.0)  # 10+20+30+40+(-5)
+        self.assertEqual(self.eval_("=SUM(Data!A1:B1, 'My Sheet'!A1:B2, 5)", sheets), 50.0)
+        self.assertEqual(self.eval_("=SUM(1,,2,TRUE,\"3\")", sheets), 7.0)
+        self.assertEqual(self.eval_("=SUM(TextOnly!A1:D1)", sheets), 0.0)
+        self.assertEqual(self.eval_("=AVERAGE(Data!A1:E2)", sheets), 19.0)  # 95 / 5 numeric cells
+        self.assertEqual(self.eval_("=AVERAGE('My Sheet'!A1:B2)", sheets), 5.0)
+        self.assertEqual(self.eval_("=AVERAGE(2,,4)", sheets), 2.0)  # omitted arg counts as 0
+        self.assertEqual(self.eval_("=MIN(Data!A1:E2)", sheets), -5.0)
+        self.assertEqual(self.eval_("=MAX(Data!A1:E2)", sheets), 40.0)
+        self.assertEqual(self.eval_("=MIN(TextOnly!A1:D1, -3)", sheets), -3.0)
+        self.assertEqual(self.eval_("=MIN(TextOnly!A1:D1)", sheets), 0.0)
+        self.assertEqual(self.eval_("=MAX(TextOnly!A1:D1)", sheets), 0.0)
+        # Single-cell reference ignores text/blank in SUM/AVERAGE/MIN/MAX
+        self.assertEqual(self.eval_("=AVERAGE(Data!C1, Data!A1)", sheets), 10.0)
+        # Direct invalid text scalar warns and fails safe
+        self.assertIs(self.eval_warns('=SUM("abc", 1)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=AVERAGE("abc", 1)', sheets), excel._Unknown)
+        # AVERAGE over zero numeric cells warns and returns #DIV/0! (never 0)
+        self.assertEqual(self.eval_warns("=AVERAGE(TextOnly!A1:D1)", sheets, r"#DIV/0!"), "#DIV/0!")
+
+    def test_sumif_and_sumifs(self) -> None:
+        sheets = {
+            "T": [
+                ["Apple", 10, "East", 100],
+                ["apricot", 20, "West", 200],
+                ["Banana", 15, "East", 300],
+                ["apple", 30, "East", 400],
+                [None, 5, "East", 50],
+                ["a*b", 12, "North", 60],
+                ["a?b", 8, "North", 70],
+                ["a~b", 4, "North", 80],
+            ],
+            "Grid1": [
+                [1, 5],
+                [10, 2],
+            ],
+            "My Grid": [
+                [100, 200],
+                [300, 400],
+            ],
+            "Params": [[15]],
+        }
+        # Exact string (case-insensitive) & numeric & 2-arg form
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "APPLE", T!D1:D8)', sheets), 500.0)
+        self.assertEqual(self.eval_("=SUMIF(T!B1:B8, 20, T!D1:D8)", sheets), 200.0)
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, ">=15")', sheets), 65.0)
+        # Comparison operators & dynamic criteria expression
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, ">10", T!D1:D8)', sheets), 960.0)  # 200+300+400+60
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, ">="&Params!A1, T!D1:D8)', sheets), 900.0)  # 200+300+400
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, "<10", T!D1:D8)', sheets), 200.0)  # 50+70+80
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, "<=10", T!D1:D8)', sheets), 300.0)  # 100+50+70+80
+        self.assertEqual(self.eval_('=SUMIF(T!C1:C8, "<>east", T!D1:D8)', sheets), 410.0)  # 200+60+70+80
+        self.assertEqual(self.eval_('=SUMIF(T!B1:B8, "=12", T!D1:D8)', sheets), 60.0)
+        # Empty / non-empty criteria
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "", T!D1:D8)', sheets), 50.0)
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "=", T!D1:D8)', sheets), 50.0)
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "<>", T!D1:D8)', sheets), 1210.0)
+        # Wildcards: *, ?, ~*, ~?, ~~, negation
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "ap*", T!D1:D8)', sheets), 700.0)  # 100+200+400
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "a?b", T!D1:D8)', sheets), 210.0)  # a*b, a?b, a~b
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "a~*b", T!D1:D8)', sheets), 60.0)
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "a~?b", T!D1:D8)', sheets), 70.0)
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "a~~b", T!D1:D8)', sheets), 80.0)
+        self.assertEqual(self.eval_('=SUMIF(T!A1:A8, "<>ap*", T!D1:D8)', sheets), 560.0)
+        # 2D & cross-sheet
+        self.assertEqual(self.eval_("=SUMIF(Grid1!A1:B2, \">=5\", 'My Grid'!A1:B2)", sheets), 500.0)
+        # SUMIFS with multiple criteria
+        self.assertEqual(
+            self.eval_('=SUMIFS(T!D1:D8, T!A1:A8, "ap*", T!C1:C8, "east", T!B1:B8, ">15")', sheets),
+            400.0,
+        )
+        self.assertEqual(
+            self.eval_("=SUMIFS('My Grid'!A1:B2, Grid1!A1:B2, \">=2\", Grid1!A1:B2, \"<=5\")", sheets),
+            600.0,
+        )
+        # Mismatched range dimensions warn & fail cleanly (never silently resize or read wrong cells)
+        self.assertIs(self.eval_warns('=SUMIF(T!A1:A3, "apple", T!D1:D5)', sheets), excel._Unknown)
+        self.assertEqual(self.eval_warns('=SUMIFS(T!D1:D5, T!A1:A3, "apple")', sheets, r"#VALUE!"), "#VALUE!")
+        # Unsupported ordered text comparison warns & fails safe
+        self.assertIs(self.eval_warns('=SUMIF(T!A1:A8, ">banana", T!D1:D8)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=SUMIF(T!B1:B8, ">=", T!D1:D8)', sheets), excel._Unknown)
+
+    def test_index_match_vlookup(self) -> None:
+        sheets = {
+            "Tbl": [
+                ["Alpha", 10, "=B1*2"],
+                ["Beta", 20, 40],
+                ["gamma", 30, None],
+                ["ALPHA", 99, 198],
+            ],
+            "Row": [["k1", "k2", "k3", 42]],
+            "My Sheet": [[101, 102], [201, 202]],
+        }
+        # INDEX: 1D column, 1D row, 2D, cross-sheet, formula target, blank target
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:A4, 2)", sheets), "Beta")
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:A4, 2, 1)", sheets), "Beta")
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:A4, 2,)", sheets), "Beta")
+        self.assertEqual(self.eval_("=INDEX(Row!A1:D1, 3)", sheets), "k3")
+        self.assertEqual(self.eval_("=INDEX(Row!A1:D1, 1, 4)", sheets), 42)
+        self.assertEqual(self.eval_("=INDEX(Row!A1:D1, , 2)", sheets), "k2")
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:C4, 1, 3)", sheets), 20.0)
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:C4, 3, 3)", sheets), 0)  # blank cell -> 0 at top level
+        self.assertEqual(self.eval_("=INDEX('My Sheet'!A1:B2, 2, 1)", sheets), 201)
+        self.assertEqual(self.eval_("=INDEX(Tbl!A1:A1, 1)", sheets), "Alpha")
+        # INDEX bounds & negative wraparound guards
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:A4, 0)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:A4, -1)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:C4, 1, -1)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:C4, 0, 1)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:A4, 5)", sheets, r"#REF!"), "#REF!")
+        self.assertEqual(self.eval_warns("=INDEX(Row!A1:D1, 5)", sheets, r"#REF!"), "#REF!")
+        self.assertEqual(self.eval_warns("=INDEX(Tbl!A1:C4, 1, 4)", sheets, r"#REF!"), "#REF!")
+        self.assertIs(self.eval_warns("=INDEX(Tbl!A1:C4, 2)", sheets), excel._Unknown)
+        # MATCH: 1D column & row, case-insensitive, first-match-wins, strict types, INDEX+MATCH
+        self.assertEqual(self.eval_('=MATCH("alpha", Tbl!A1:A4, 0)', sheets), 1.0)
+        self.assertEqual(self.eval_('=MATCH("GAMMA", Tbl!A1:A4, FALSE)', sheets), 3.0)
+        self.assertEqual(self.eval_('=MATCH("K2", Row!A1:D1,)', sheets), 2.0)
+        self.assertEqual(self.eval_("=MATCH(42, Row!A1:D1, 0)", sheets), 4.0)
+        self.assertEqual(self.eval_('=INDEX(Tbl!B1:B4, MATCH("beta", Tbl!A1:A4, 0))', sheets), 20)
+        # MATCH type strictness, not-found, 2D array, unsupported match_type
+        self.assertEqual(self.eval_warns('=MATCH("42", Row!A1:D1, 0)', sheets, r"#N/A"), "#N/A")
+        self.assertEqual(self.eval_warns('=MATCH("missing", Tbl!A1:A4, 0)', sheets, r"#N/A"), "#N/A")
+        self.assertEqual(self.eval_warns('=MATCH("Beta", Tbl!A1:C4, 0)', sheets, r"#N/A"), "#N/A")
+        self.assertIs(self.eval_warns('=MATCH("Beta", Tbl!A1:A4)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=MATCH("Beta", Tbl!A1:A4, 1)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=MATCH("Beta", Tbl!A1:A4, -1)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=MATCH("Beta", Tbl!A1:A4, TRUE)', sheets), excel._Unknown)
+        # VLOOKUP: exact match, formula target, case-insensitive, bounds & approximate-match guard
+        self.assertEqual(self.eval_('=VLOOKUP("alpha", Tbl!A1:C4, 3, FALSE)', sheets), 20.0)
+        self.assertEqual(self.eval_('=VLOOKUP("BETA", Tbl!A1:C4, 2, 0)', sheets), 20)
+        self.assertEqual(self.eval_('=VLOOKUP("beta", Tbl!A1:C4, 3,)', sheets), 40)
+        self.assertEqual(self.eval_warns('=VLOOKUP("missing", Tbl!A1:C4, 2, FALSE)', sheets, r"#N/A"), "#N/A")
+        self.assertEqual(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, 0, FALSE)', sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, -1, FALSE)', sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, 4, FALSE)', sheets, r"#REF!"), "#REF!")
+        self.assertIs(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, 2)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, 2, TRUE)', sheets), excel._Unknown)
+        self.assertIs(self.eval_warns('=VLOOKUP("beta", Tbl!A1:C4, 2, 1)', sheets), excel._Unknown)
+
+    def test_abs_and_round(self) -> None:
+        self.assertEqual(self.eval_("=ABS(-42.5)"), 42.5)
+        self.assertEqual(self.eval_("=ABS(0)"), 0.0)
+        self.assertEqual(self.eval_("=ABS(3-10)"), 7.0)
+        self.assertEqual(self.eval_('=ABS("-12.25")'), 12.25)
+        self.assertIs(self.eval_warns('=ABS("bad")'), excel._Unknown)
+        # Excel half-away-from-zero (NOT Python banker's rounding)
+        for formula, expected in (
+            ("=ROUND(2.5, 0)", 3.0),
+            ("=ROUND(-2.5, 0)", -3.0),
+            ("=ROUND(1.5, 0)", 2.0),
+            ("=ROUND(-1.5, 0)", -2.0),
+            ("=ROUND(0.5, 0)", 1.0),
+            ("=ROUND(-0.5, 0)", -1.0),
+            # Binary float representation edge cases
+            ("=ROUND(2.675, 2)", 2.68),
+            ("=ROUND(-2.675, 2)", -2.68),
+            ("=ROUND(1.005, 2)", 1.01),
+            ("=ROUND(35.855, 2)", 35.86),
+            ("=ROUND(1.15, 1)", 1.2),
+            # Negative num_digits
+            ("=ROUND(125, -1)", 130.0),
+            ("=ROUND(-125, -1)", -130.0),
+            ("=ROUND(1234.56, -2)", 1200.0),
+            ("=ROUND(1250, -2)", 1300.0),
+            ("=ROUND(-1250, -2)", -1300.0),
+            # Truncation of non-integer num_digits & extreme num_digits
+            ("=ROUND(1.239, 2.9)", 1.24),
+            ("=ROUND(125, -1.9)", 130.0),
+            ("=ROUND(1.23, 500)", 1.23),
+            ("=ROUND(1.23, -500)", 0.0),
+            ("=ROUND(-0.1, 0)", 0.0),
+            ("=ROUND(2.5,)", 3.0),
+        ):
+            with self.subTest(formula):
+                got = self.eval_(formula)
+                self.assertEqual(got, expected)
+                if expected == 0.0:
+                    self.assertFalse(math.copysign(1.0, got) < 0)
+        # Overflow on rounding up
+        self.assertEqual(self.eval_warns("=ROUND(1.7e308, -308)", pattern=r"#NUM!"), "#NUM!")
+
+    def test_and_or_not_and_error_propagation(self) -> None:
+        sheets = {
+            "L": [
+                [True, False, 5, 0, "text", None],
+                ["=1/0", "=NOW()", "=L!B2", None, None, None],
+            ],
+        }
+        self.assertIs(self.eval_("=AND(TRUE, 1, 2>1)", sheets), True)
+        self.assertIs(self.eval_("=AND(TRUE, 0, 2>1)", sheets), False)
+        self.assertIs(self.eval_("=AND(L!A1, L!C1, L!E1:F1)", sheets), True)  # ignores text/blank in range
+        self.assertIs(self.eval_("=AND(L!A1:F1)", sheets), False)
+        self.assertIs(self.eval_("=OR(FALSE, 0, 1=2)", sheets), False)
+        self.assertIs(self.eval_("=OR(FALSE, 0, 5)", sheets), True)
+        self.assertIs(self.eval_("=OR(L!B1, L!D1, L!C1)", sheets), True)
+        self.assertIs(self.eval_("=NOT(TRUE)", sheets), False)
+        self.assertIs(self.eval_("=NOT(FALSE)", sheets), True)
+        self.assertIs(self.eval_("=NOT(0)", sheets), True)
+        self.assertIs(self.eval_("=NOT(3)", sheets), False)
+        self.assertIs(self.eval_("=NOT(L!F1)", sheets), True)  # blank -> False -> NOT -> True
+        self.assertEqual(self.eval_("=IF(AND(L!C1>0, OR(L!B1, NOT(L!D1))), 10, 20)", sheets), 10.0)
+        # Empty logical range / non-boolean direct string -> #VALUE!
+        self.assertEqual(self.eval_warns("=AND(L!E1:F1)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns("=OR(L!E1:F1)", sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns('=AND("notabool")', sheets, r"#VALUE!"), "#VALUE!")
+        self.assertEqual(self.eval_warns('=NOT("notabool")', sheets, r"#VALUE!"), "#VALUE!")
+        # Strict error & unevaluable propagation (NEVER silently short-circuit past errors!)
+        self.assertEqual(self.eval_warns("=AND(FALSE, 1/0)", sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns("=OR(TRUE, 1/0)", sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns("=AND(FALSE, L!A2)", sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns("=OR(TRUE, L!A2)", sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertIs(self.eval_warns("=AND(FALSE, L!B2)", sheets), excel._Unknown)
+        self.assertIs(self.eval_warns("=OR(TRUE, L!B2)", sheets), excel._Unknown)
+        self.assertIs(self.eval_warns("=AND(FALSE, L!A1:B2)", sheets), excel._Unknown)
+        self.assertIs(self.eval_warns("=OR(TRUE, L!A1:B2)", sheets), excel._Unknown)
+        self.assertEqual(self.eval_warns("=NOT(L!A2)", sheets, r"#DIV/0!"), "#DIV/0!")
+        self.assertIs(self.eval_warns("=NOT(L!B2)", sheets), excel._Unknown)
+
+    def test_circular_references(self) -> None:
+        # Direct self-cycle: A1 = =A1+1
+        self.assertIs(self.eval_warns("=A1+1", pattern=r"circular reference"), excel._Unknown)
+        # Indirect 3-cell cycle: S!A1 -> S!B1 -> S!C1 -> S!A1
+        book = self._build_sheets({"S": [["=B1+1", "=C1+1", "=A1+1"]]})
+        with self.assertLogs("opengams", "WARNING") as logs:
+            self.assertIs(excel._Formulas(book).compute("S", (1, 1)), excel._Unknown)
+        self.assertRegex("\n".join(logs.output), r"circular reference")
+        # Cross-sheet cycle: S!A1 -> S!B1 -> Sheet2!C1 -> S!A1
+        book = self._build_sheets({
+            "S": [["=B1", "=Sheet2!C1"]],
+            "Sheet2": [[None, None, "=S!A1+5"]],
+        })
+        with self.assertLogs("opengams", "WARNING") as logs:
+            self.assertIs(excel._Formulas(book).compute("S", (1, 1)), excel._Unknown)
+        self.assertRegex("\n".join(logs.output), r"circular reference")
+        # Cycle through SUM range
+        book = self._build_sheets({"S": [["=SUM(A1:C1)", 1, 2]]})
+        with self.assertLogs("opengams", "WARNING") as logs:
+            self.assertIs(excel._Formulas(book).compute("S", (1, 1)), excel._Unknown)
+        self.assertRegex("\n".join(logs.output), r"circular reference")
+        # Cycle through VLOOKUP target
+        book = self._build_sheets({"S": [["k", "=VLOOKUP(\"k\", A1:B1, 2, FALSE)"]]})
+        with self.assertLogs("opengams", "WARNING") as logs:
+            self.assertIs(excel._Formulas(book).compute("S", (1, 2)), excel._Unknown)
+        self.assertRegex("\n".join(logs.output), r"circular reference")
+        # Non-cyclic diamond & sibling dependencies must NOT false-positive as circular
+        book = self._build_sheets({
+            "S": [
+                ["=SUM(B1:C1)", "=D1+1", "=D1+2", "=10"],
+                ["=SUM(B2:C2)", "=C2+1", "=10", None],
+                ["=SUM(B3:C3)", "=10", "=B3+1", None],
+            ],
+        })
+        ev = excel._Formulas(book)
+        self.assertEqual(ev.compute("S", (1, 1)), 23.0)
+        self.assertEqual(ev.compute("S", (2, 1)), 21.0)
+        self.assertEqual(ev.compute("S", (3, 1)), 21.0)
+
+    def test_non_finite_guards_and_failure_propagation(self) -> None:
+        # Division by zero & arithmetic/aggregation overflows
+        self.assertEqual(self.eval_warns("=1/0", pattern=r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns("=0/0", pattern=r"#DIV/0!"), "#DIV/0!")
+        self.assertEqual(self.eval_warns("=SUM(1e308, 1e308)", pattern=r"#NUM!"), "#NUM!")
+        self.assertEqual(self.eval_warns("=AVERAGE(1e308, 1e308)", pattern=r"#NUM!"), "#NUM!")
+        self.assertEqual(
+            self.eval_warns('=SUMIF(T!A1:A2, ">0", T!B1:B2)', {"T": [[1, 1e308], [2, 1e308]]}, r"#NUM!"),
+            "#NUM!",
+        )
+        # Stored NaN / +Inf / -Inf cells must fail safe (never leak nan/inf)
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            raw = {"s": ({(2, 1): bad, (2, 2): 1.0}, {
+                (1, 1): "=A2+1",
+                (1, 2): "=SUM(A2:B2)",
+                (1, 3): "=AVERAGE(A2:B2)",
+                (1, 4): "=MIN(A2:B2)",
+                (1, 5): "=ABS(A2)",
+                (1, 6): "=ROUND(A2, 0)",
+                (1, 7): "=AND(TRUE, A2)",
+            })}
+            ev = excel._Formulas(raw)
+            for col in range(1, 8):
+                with self.subTest((bad, col)):
+                    with self.assertLogs("opengams", "WARNING"):
+                        self.assertIs(ev.compute("s", (1, col)), excel._Unknown)
+        # Propagation of failed cells (div/0, unsupported function, circular ref) through all functions
+        sheets = {
+            "Bad": [
+                ["=1/0", "=NOW()", "=C1+1", "ok", 10],
+            ],
+        }
+        for formula in (
+            "=SUM(Bad!A1:E1)", "=AVERAGE(Bad!A1:E1)", "=MIN(Bad!A1:E1)", "=MAX(Bad!A1:E1)",
+            '=SUMIF(Bad!D1:D1, "ok", Bad!A1:A1)', '=SUMIF(Bad!A1:A1, ">0", Bad!E1:E1)',
+            '=SUMIFS(Bad!A1:A1, Bad!D1:D1, "ok")',
+            "=INDEX(Bad!A1:E1, 1)", '=MATCH("ok", Bad!A1:D1, 0)',
+            '=VLOOKUP("ok", Bad!D1:E1, 1, FALSE)',  # control check below
+            "=ABS(Bad!A1)", "=ROUND(Bad!A1, 0)", "=IF(Bad!A1, 1, 2)",
+        ):
+            if formula == '=VLOOKUP("ok", Bad!D1:E1, 1, FALSE)':
+                continue
+            with self.subTest(formula):
+                self.assertIn(self.eval_warns(formula, sheets), ("#DIV/0!", excel._Unknown))
+        # VLOOKUP referencing div/0 target cell and unsupported formula cell
+        self.assertEqual(
+            self.eval_warns('=VLOOKUP("k", Bad!A1:B1, 2, FALSE)', {"Bad": [["k", "=1/0"]]}, r"#DIV/0!"),
+            "#DIV/0!",
+        )
+        self.assertIs(
+            self.eval_warns('=VLOOKUP("k", Bad!A1:B1, 2, FALSE)', {"Bad": [["k", "=NOW()"]]}),
+            excel._Unknown,
+        )
+        # Propagating unsupported function cell (=NOW()) and circular ref (=C1+1)
+        for bad_cell in ("Bad!B1", "Bad!C1"):
+            for tmpl in (
+                "=SUM({c}, 1)", "=AVERAGE({c}, 1)", "=MIN({c}, 1)", "=MAX({c}, 1)",
+                "=ABS({c})", "=ROUND({c}, 0)", "=IF({c}, 1, 2)", "=AND(FALSE, {c})",
+                "=OR(TRUE, {c})", "=NOT({c})", "=INDEX({c}, 1)",
+            ):
+                formula = tmpl.format(c=bad_cell)
+                with self.subTest(formula):
+                    self.assertIs(self.eval_warns(formula, sheets), excel._Unknown)
 
 
 if __name__ == "__main__":
