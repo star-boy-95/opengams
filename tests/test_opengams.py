@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import itertools
 import json
 import math
+import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +26,7 @@ from opengams import (
     log,
     run_gams,
 )
+from opengams._version import __version__
 from opengams.cli import main as cli_main
 from opengams.errors import ModelError
 from opengams.gdx.ogdx import export_symbol_csv, load_ogdx, save_ogdx
@@ -410,6 +415,114 @@ class TestAPIExportersAndStudio(unittest.TestCase):
         self.assertEqual(cli_main(["solvers"]), 0)
         self.assertEqual(cli_main(["library", "list"]), 0)
         self.assertEqual(cli_main(["library", "run", "trnsport"]), 0)
+
+    def test_cli_version_flag(self) -> None:
+        expected = f"opengams {__version__}"
+        for flag in ("--version", "-V"):
+            with self.subTest(flag=flag):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as cm:
+                        cli_main([flag])
+                self.assertEqual(cm.exception.code, 0)
+                self.assertEqual(out.getvalue().strip(), expected)
+                self.assertEqual(err.getvalue(), "")
+
+                proc = subprocess.run(
+                    [sys.executable, "-m", "opengams", flag],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout.strip(), expected)
+                self.assertEqual(proc.stderr, "")
+
+    def test_cli_run_quiet_flag(self) -> None:
+        trnsport_path = Path(__file__).resolve().parent.parent / "opengams" / "models" / "trnsport.gms"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            for flag in ("-q", "--quiet"):
+                with self.subTest(flag=flag):
+                    lst_path = tmp_path / f"out_{flag.lstrip('-')}.lst"
+                    ogdx_path = tmp_path / f"out_{flag.lstrip('-')}.ogdx.json"
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = cli_main(["run", flag, str(trnsport_path), "--lst", str(lst_path), "--ogdx", str(ogdx_path)])
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertTrue(lst_path.exists())
+                    self.assertIn("1 Optimal", lst_path.read_text(encoding="utf-8"))
+                    self.assertTrue(ogdx_path.exists())
+                    ogdx = json.loads(ogdx_path.read_text(encoding="utf-8"))
+                    self.assertEqual(ogdx["format"], "ogdx")
+                    self.assertIn("x", ogdx["variables"])
+
+            # Quiet without --lst or --ogdx still succeeds with empty stdout.
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main(["run", "-q", str(trnsport_path)])
+            self.assertEqual(rc, 0)
+            self.assertEqual(out.getvalue(), "")
+
+            # Subprocess check for quiet run with --lst and --ogdx.
+            lst_sub = tmp_path / "sub.lst"
+            ogdx_sub = tmp_path / "sub.ogdx.json"
+            proc = subprocess.run(
+                [sys.executable, "-m", "opengams", "run", "-q", str(trnsport_path), "--lst", str(lst_sub), "--ogdx", str(ogdx_sub)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(proc.stdout, "")
+            self.assertIn("1 Optimal", lst_sub.read_text(encoding="utf-8"))
+            self.assertTrue(ogdx_sub.exists())
+
+    def test_cli_run_quiet_errors_and_json(self) -> None:
+        trnsport_path = Path(__file__).resolve().parent.parent / "opengams" / "models" / "trnsport.gms"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            missing_path = tmp_path / "does_not_exist.gms"
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main(["run", "-q", str(missing_path)])
+            self.assertEqual(rc, 1)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("file not found", err.getvalue().lower())
+
+            bad_path = tmp_path / "bad.gms"
+            bad_path.write_text("Variable x;\nEquation e;\ne.. x =e= ;\n", encoding="utf-8")
+            bad_lst = tmp_path / "bad.lst"
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = cli_main(["run", "--quiet", str(bad_path), "--lst", str(bad_lst)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIn("OpenGAMS Error:", err.getvalue())
+            self.assertTrue(bad_lst.exists())
+            self.assertTrue(bad_lst.read_text(encoding="utf-8").startswith("**** "))
+
+            proc_err = subprocess.run(
+                [sys.executable, "-m", "opengams", "run", "--quiet", str(bad_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_err.returncode, 2)
+            self.assertEqual(proc_err.stdout, "")
+            self.assertIn("OpenGAMS Error:", proc_err.stderr)
+
+            # --json still emits structured JSON when combined with -q / --quiet.
+            proc_json = subprocess.run(
+                [sys.executable, "-m", "opengams", "run", "--quiet", "--json", str(trnsport_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc_json.returncode, 0)
+            payload = json.loads(proc_json.stdout)
+            self.assertAlmostEqual(payload["solves"][0]["objective_value"], 153.675, places=5)
 
 
 if __name__ == "__main__":

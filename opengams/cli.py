@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 from typing import Any, Optional
 
+from opengams._version import __version__
 from opengams.errors import OpenGAMSError
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
@@ -111,16 +112,19 @@ def _cmd_run(args: argparse.Namespace) -> int:
         if args.lst:  # a background run has no other place for its error
             Path(args.lst).write_text(f"**** {exc}\n", encoding="utf-8")
         raise
-    listing = generate_listing(ctx)
-
-    if args.lst:
-        Path(args.lst).write_text(listing, encoding="utf-8")
+    need_stdout_listing = not args.json and not args.quiet
+    if args.lst or need_stdout_listing:
+        listing = generate_listing(ctx)
+        if args.lst:
+            Path(args.lst).write_text(listing, encoding="utf-8")
+    else:
+        listing = None
     if args.ogdx:
         save_ogdx(ctx, args.ogdx)
 
     if args.json:
         print(json.dumps(context_to_dict(ctx), indent=2))
-    else:
+    elif need_stdout_listing:
         print(listing)
     return 0
 
@@ -256,6 +260,12 @@ def build_parser() -> argparse.ArgumentParser:
         prog="opengams",
         description="OpenGAMS — Open-Source General Algebraic Modeling System",
     )
+    parser.add_argument(
+        "-V",
+        "--version",
+        action="version",
+        version=f"opengams {__version__}",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_run = sub.add_parser("run", help="Compile and solve a .gms model file")
@@ -264,6 +274,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--lst", default=None, help="Write GAMS-style .lst listing to path")
     p_run.add_argument("--ogdx", default=None, help="Write OGDX JSON results to path")
     p_run.add_argument("--json", action="store_true", help="Print structured JSON output instead of listing")
+    p_run.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress the .lst listing printed to stdout (still writes --lst/--ogdx; --json still emits JSON)",
+    )
     p_run.add_argument("--param", action="append", help="Override scalar/parameter (e.g. --param f=120)")
     _add_source_options(p_run)
     p_run.set_defaults(func=_cmd_run)

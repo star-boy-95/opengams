@@ -63,6 +63,9 @@ opengams library run trnsport
 # Run a .gms file, save a .lst listing and OGDX JSON output
 opengams run opengams/models/trnsport.gms --lst trnsport.lst --ogdx trnsport.ogdx.json
 
+# Suppress stdout listing for scripting (still writes --lst/--ogdx and errors on stderr)
+opengams run opengams/models/trnsport.gms -q --ogdx trnsport.ogdx.json
+
 # Override a parameter for sensitivity runs
 opengams run opengams/models/trnsport.gms --param f=120
 
@@ -75,6 +78,9 @@ opengams check opengams/models/portfolio.gms
 
 # List built-in and detected external solvers
 opengams solvers
+
+# Print the installed OpenGAMS version
+opengams --version
 ```
 
 You can also invoke the CLI via `python3 -m opengams ...`.
