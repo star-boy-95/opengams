@@ -1,0 +1,7 @@
+Third-party license texts for bundled native shared libraries (Ipopt EPL-2.0,
+MUMPS CeCILL-C, BLAS/LAPACK BSD, METIS/SCOTCH, and compiler runtime exceptions)
+are staged into this directory when building platform wheels via
+`scripts/bundle_ipopt.py`.
+
+This placeholder notice does NOT satisfy wheel license validation; real verbatim
+license texts must be present before packaging a platform wheel.
