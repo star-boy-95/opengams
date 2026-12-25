@@ -24,7 +24,7 @@ concurrency:
 jobs:
   build:
     name: Build and validate distributions
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     permissions:
       contents: read
     steps:
@@ -93,7 +93,7 @@ jobs:
     name: Publish to PyPI
     needs: build
     if: github.event_name == 'release'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
     environment:
       name: pypi
       url: https://pypi.org/p/opengams
