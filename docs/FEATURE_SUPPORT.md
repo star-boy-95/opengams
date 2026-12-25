@@ -2,7 +2,7 @@
 
 This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
 
-**Release status:** `v0.2.0` completes milestones M1–M6. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete and not released yet.
+**Release status:** `v0.3.0`. Milestones M1–M6 were completed in `v0.2.0`. Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are completed in `v0.3.0`.
 
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.
@@ -179,8 +179,8 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
-| `LP`, `RMIP` (`simplex`, `highs`, `scipy`, `glpk`) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
-| `MIP` (`bnb`, `highs`, `scipy`, `glpk`) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py` | — |
+| `LP`, `RMIP` (`simplex`, `highs`, `scipy`, `glpk`); see [LP and MIP results](#lp-and-mip-results) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py`, `tests/test_linear_proofs.py` | [#40](https://github.com/star-boy-95/opengams/issues/40) |
+| `MIP` (`bnb`, `highs`, `scipy`, `glpk`); see [LP and MIP results](#lp-and-mip-results) | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py`, `tests/test_reaudit_fixes.py`, `tests/test_linear_proofs.py` | [#40](https://github.com/star-boy-95/opengams/issues/40) |
 | `NLP`, `QCP`, `DNLP` via built-in `auglag` | Supported | `tests/test_opengams.py`, `tests/test_reaudit_fixes.py` (small/medium problems) | — |
 | `NLP`, `QCP`, `DNLP`, `CNS` via optional `IPOPT` (`cyipopt`) + exact sparse Jacobian & Hessian | Supported | `tests/test_m1_nonlinear.py` | [#7](https://github.com/star-boy-95/opengams/issues/7), [#8](https://github.com/star-boy-95/opengams/issues/8) |
 | `RMINLP`, `RMIQCP`: solved like `NLP` and `QCP`, with binary and integer variables continuous within their bounds | Supported | `tests/test_minlp.py`, `tests/test_p2_corpus_coverage.py` | [#20](https://github.com/star-boy-95/opengams/issues/20), [#21](https://github.com/star-boy-95/opengams/issues/21) |
@@ -188,6 +188,21 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 | `MCP` (Mixed Complementarity Problems) via built-in `mcp` or optional `IPOPT`; see [MCP rules](#mcp-rules) | Supported | `tests/test_mcp.py` | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | `MINLP`, `MIQCP` via built-in branch and bound `minlp` (relaxations by `ipopt` if installed, else `auglag`); linear ones as `MIP`; see [MINLP results](#minlp-results) | Supported | `tests/test_minlp.py` (small/medium problems) | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | `MINLP`, `MIQCP` via an optional `bonmin` executable | Partly Supported | `tests/test_minlp.py`, with a stand-in for the executable: not run against Bonmin itself, for which Debian and Ubuntu have no package | [#21](https://github.com/star-boy-95/opengams/issues/21) |
+
+### LP and MIP results
+
+Solvers work with tolerances. `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, but only by 1e-10 for each unit, which a solver takes for 0. So what a solver calls optimal or infeasible is checked in rational arithmetic:
+
+| Model status | When |
+|---|---|
+| 1 Optimal | `LP`: the marginals, corrected for rounding, prove that nothing is better by more than 1e-6 of the objective's size, not counting its constant. `MIP`: the same for the continuous variables with the integers of the solution, and no direction leads to infinity. With `bnb`, every node is proven. The search of an external solver is trusted, and if the objective and the bounds keep all variables within 1e4, so is its solution |
+| 4 Infeasible, 10 Integer Infeasible | Proven by multipliers of the rows, or by the bounds. For a `MIP` whose rows and bounds keep all variables within 1e4, the search of an external solver is trusted, unless `bnb` finds a solution within a second |
+| 3 Unbounded | With `simplex` and `bnb`, confirmed without rounding if that takes less than a second. External solvers are trusted |
+| 7 Intermediate Nonoptimal, with solver status 4 | The solver claims a result that could not be proven. Bounds on the variables help |
+
+`simplex`, `bnb` and the automatic choice settle a disputed model with up to 250 rows and columns by a simplex method in rational arithmetic, for at most 10 seconds. A named external solver reports status 7. A proof takes at most 20 seconds, which is enough for sparse models of any usual kind; models with thousands of free variables that all depend on each other may need more, and then get status 7.
+
+Coefficients count as the floats they are. `0.1*x + 0.2*x - 0.3*y` with `x =e= y` is 5.6e-17 for each unit, not 0, so without bounds it is unbounded. The message gives the slope.
 
 ### MINLP results
 

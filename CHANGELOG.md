@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+Runs the wider World Bank workflows (SAM estimation, sensitivity analysis, Excel shock files) and most of what public GAMS models use: `MCP`, `MINLP` and `MIQCP` models, asynchronous solves and GAMS Connect (P1–P3 of the [roadmap](docs/ROADMAP.md)).
+
 ### Added
 
 - **Asynchronous solves** ([#21](https://github.com/star-boy-95/opengams/issues/21)): with `solveLink` 3 or 6 a solve statement submits the generated model to a thread and goes on; `handleCollect`, `readyCollect`, `handleStatus`, `handleDelete`, `handleSubmit` and `execute_loadhandle` work with the return codes of the GAMS documentation. A model keeps the data it was generated with, and nothing in the program changes before the solution is collected. `solveLink` 4 and 7 do the same and wait. `option threadsAsync` limits how many run at once. HiGHS and GLPK compute in parallel, the solvers in pure Python and IPOPT do not. See [Asynchronous solves](docs/FEATURE_SUPPORT.md#asynchronous-solves).
@@ -44,6 +48,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Unbounded linear models called optimal** ([#40](https://github.com/star-boy-95/opengams/issues/40)): `1000*x - 1000.0000000001*y` with `x =e= y` falls without end, by 1e-10 for each unit, but all `LP` and `MIP` solvers took that for 0 and reported an optimum. They also called models infeasible whose solutions are far out, such as `x = y = 1e10`, and with bounds of ±1e12 some returned a wrong optimum. "Optimal" and "infeasible" now need a proof in rational arithmetic (`opengams/solvers/duality.py`), for `simplex`, `bnb`, `highs`, `scipy` and `glpk`. Without one the model status is 7 (`INTERMEDIATE_NONOPTIMAL`). For models with up to 250 rows and columns, `simplex`, `bnb` and the automatic choice then find the answer with a simplex method without rounding. It also corrects cases in which `simplex` called a degenerate model unbounded. A model that is unbounded only because its coefficients were rounded, such as `0.1*x + 0.2*x - 0.3*y` with `x =e= y`, is unbounded, too; the message says by how much. See [LP and MIP results](docs/FEATURE_SUPPORT.md#lp-and-mip-results).
+- `Projection` in GAMS Connect refuses a `text` such as `'{j}'` that names no index, also if there is no record that would get it.
 - `m.objEst` was always 0. It is the bound on the objective, or `NA` if the solver gives none.
 - `m.numNZ` and the listing count the entries of nonlinear equations, too.
 - `m.nodLim = 0` stopped the search at once. It means that no limit is set.
@@ -189,7 +195,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/star-boy-95/opengams/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/star-boy-95/opengams/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/star-boy-95/opengams/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/star-boy-95/opengams/compare/v0.1.0...v0.1.1

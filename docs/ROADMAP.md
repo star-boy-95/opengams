@@ -2,7 +2,7 @@
 
 > **Master Tracking Issue:** [#22](https://github.com/star-boy-95/opengams/issues/22)
 > **Live Feature Coverage Matrix:** [`docs/FEATURE_SUPPORT.md`](FEATURE_SUPPORT.md)
-> **Status:** M1–M6 are complete and ship in `v0.2.0`. P1 after MANAGE-WB ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete, not released yet.
+> **Status:** M1–M6 are complete and shipped in `v0.2.0`. P1 after MANAGE-WB ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) are complete and ship in `v0.3.0`.
 > **Starting point:** `v0.1.1` (`51610a9`)
 
 ## 1. Goal & Non-Goals
@@ -124,11 +124,13 @@ All 6 decisions in the specification are adopted as-is with **no proposed revers
 | **M4. Language & Data Step** | Complete (`v0.2.0`) | Milestone 4 | [#15](https://github.com/star-boy-95/opengams/issues/15), [#16](https://github.com/star-boy-95/opengams/issues/16) | `gtapSamV6.gms` runs for Ghana; balancing obj matches M1 (`0.0033987966`, `< 1e-5`); both Excel files written; speed benchmark completed. |
 | **M5. Baseline (2015–2050)** | Complete (`v0.2.0`) | Milestone 5 | [#17](https://github.com/star-boy-95/opengams/issues/17) | 2015 single-year then all 36 years solve (9,452 eqs each); `m_ghgInv` infeasibility reproduced; `rgdpmp`/`gdpmp`/`er` `< 1e-4` vs `macro.csv`; `xp` `< 1e-3` (> `1e-6`) vs `sector_output_xp.csv`. |
 | **M6. Scenarios & Speed** | Complete (`v0.2.0`) | Milestone 6 | [#18](https://github.com/star-boy-95/opengams/issues/18) | 2015–2030 `none` reproduces baseline; `numtest` (+10% ER) gives +10% `gdpmp` & unchanged `rgdpmp` (`< 1e-6`); 2050 baseline `< 10 min`. |
-| **Post-MANAGE-WB P1** | Completed, not released | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
-| **Post-MANAGE-WB P2** | Completed, not released | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features; see the [results](CORPUS_SWEEP.md). |
-| **Post-MANAGE-WB P3** | Completed, not released | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP`, asynchronous solves with `solveLink` and handles, GAMS Connect agents for CSV, GDX, raw Excel cells and transformations, and checked options and model attributes. |
+| **Post-MANAGE-WB P1** | Complete (`v0.3.0`) | Milestone 7 | [#19](https://github.com/star-boy-95/opengams/issues/19) | `SAMest.gms`, sensitivity/random draws, Excel shock files, and `MCP` model type. |
+| **Post-MANAGE-WB P2** | Complete (`v0.3.0`) | Milestone 7 | [#20](https://github.com/star-boy-95/opengams/issues/20) | Public GAMS CGE/economic model corpus sweep and ranked top-failure language features; see the [results](CORPUS_SWEEP.md). |
+| **Post-MANAGE-WB P3** | Complete (`v0.3.0`) | Milestone 7 | [#21](https://github.com/star-boy-95/opengams/issues/21) | `MINLP` and `MIQCP`, asynchronous solves with `solveLink` and handles, GAMS Connect agents for CSV, GDX, raw Excel cells and transformations, and checked options and model attributes. |
 
 Also in `v0.2.0`: redeclaring an equation no longer drops its definition ([#30](https://github.com/star-boy-95/opengams/issues/30)), found while reviewing M6.
+
+Also in `v0.3.0`: violations hidden by huge constants ([#34](https://github.com/star-boy-95/opengams/issues/34)), data merged at run time ([#37](https://github.com/star-boy-95/opengams/issues/37)), and proofs in rational arithmetic for what `LP` and `MIP` solvers call optimal or infeasible ([#40](https://github.com/star-boy-95/opengams/issues/40)), found while reviewing P3.
 
 ### Reference Macro Targets (Ghana, GTAP 9 Baseline)
 
