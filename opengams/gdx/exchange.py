@@ -19,12 +19,13 @@ Members = Sequence[Optional[tuple[int, Collection[Key]]]]
 
 
 class LoadItem(NamedTuple):
-    """One entry of ``$load a, b=c, d<e.dim2``: target, operator, source and suffix of the source."""
+    """One entry of ``$load a, b=c, d<e.dim2, p(i<,j<)``: target, operator, source, suffix and implicit domains."""
 
     target: str
     source: str
     op: str = "="
     suffix: str = ""
+    implicit: tuple[Optional[str], ...] = ()
 
 
 class DataFile(Protocol):

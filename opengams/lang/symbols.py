@@ -49,9 +49,10 @@ class SymbolScanner:
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
-        self.delim = self.eps = False  # states of $onDelim and $onEps for the line being fed
+        self.delim = self.eps = self.epstozero = False  # states of $onDelim, $onEps, $onEpsToZero for the line being fed
         self._delim_lines: set[int] = set()  # lines of _raw under these switches
         self._eps_lines: set[int] = set()
+        self._epstozero_lines: set[int] = set()
         self._raw_line = 0
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
@@ -61,6 +62,7 @@ class SymbolScanner:
         self.types: dict[str, str] = {}  # declared variable types, types of equation definitions
         self.loaded_types: dict[str, str] = {}  # of equations without definition
         self.domains: dict[str, list[str]] = {}
+        self.implicit_domains: dict[str, list[int]] = {}  # domain positions declared with '<'
         self.scalars: set[str] = set()
         self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
         self._unsure = False  # some data could not be read, so labels may be missing
@@ -215,6 +217,8 @@ class SymbolScanner:
         records = self._parse_data(raw) if kind in ("set", "par") else None
         if records is None and kind in ("set", "par"):
             self._unsure = True
+        if records and name in self.implicit_domains:
+            self._populate_implicit_domains(name, records)
         if records and kind == "par":  # a zero erases, and is not stored
             zeros = [key for key, value in records.items() if value == 0.0 and not is_eps(value)]
             for key in zeros:
@@ -225,6 +229,19 @@ class SymbolScanner:
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:
             self.store(name, records, replace)
+
+    def _populate_implicit_domains(self, name: str, records: Records) -> None:
+        """Populate sets referenced with '<' in ``name``'s domain from its compile-time records."""
+        doms = self.domains.get(name, ())
+        for pos in self.implicit_domains.get(name, ()):
+            if pos >= len(doms):
+                continue
+            dname = doms[pos]
+            if dname == "*" or dname in self._alias or self.kinds.get(dname) != "set":
+                continue
+            extracted = {(key[pos],): "" for key in records if pos < len(key)}
+            if extracted:
+                self.store(dname, extracted, replace=self._name_multi == "r")
 
     def _parse_data(self, raw: str) -> Optional[Records]:
         from opengams.errors import ParseError
@@ -247,7 +264,9 @@ class SymbolScanner:
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
-        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines))
+        switches = DataSwitches(
+            frozenset(self._delim_lines), frozenset(self._eps_lines), frozenset(self._epstozero_lines)
+        )
         try:
             if self._kind == "set":
                 raw = _undelimited(raw, dim, switches, "set", 0)
@@ -279,12 +298,15 @@ class SymbolScanner:
         self._raw, self._raw_line = "", 0
         self._delim_lines.clear()
         self._eps_lines.clear()
+        self._epstozero_lines.clear()
 
     def _mark_line(self) -> None:
         if self.delim:
             self._delim_lines.add(self._raw_line)
         if self.eps:
             self._eps_lines.add(self._raw_line)
+        if self.epstozero:
+            self._epstozero_lines.add(self._raw_line)
 
     def _begin(self, keyword: str) -> None:
         self._kind = _PREFIXES.get(keyword) or _KINDS[keyword]
@@ -340,6 +362,7 @@ class SymbolScanner:
         """After a declared name: optional (domain), optional text, optional / data /."""
         if self._after_name and token == "(" and self._name and set(self.domains.get(self._name, ())) <= {"*"}:
             self.domains[self._name] = []
+            self.implicit_domains.pop(self._name, None)
             self._in_domain = True
         self._after_name = False
         if token == "(":
@@ -348,8 +371,12 @@ class SymbolScanner:
             self._depth -= 1
             self._in_domain = self._in_domain and self._depth > 0
         elif self._depth > 0:
-            if self._in_domain and self._name and (token == "*" or _IDENT.match(token)):
-                self.domains[self._name].append(low if low != self._name else "*")  # "Set s(s)" occurs
+            if self._in_domain and self._name:
+                if token == "<" and self.domains.get(self._name):
+                    idx = len(self.domains[self._name]) - 1
+                    self.implicit_domains.setdefault(self._name, []).append(idx)
+                elif token == "*" or _IDENT.match(token):
+                    self.domains[self._name].append(low if low != self._name else "*")  # "Set s(s)" occurs
         elif token == "/" and not self._table:
             self._state = "data"
             self._start_data()
@@ -430,6 +457,9 @@ class SymbolScanner:
         elif self._line_start and len(firsts) == 1 and (low in _KINDS or low in _PREFIXES):
             self._begin(low)  # GAMS lets a declaration keyword end an unterminated statement
         elif _IDENT.match(token):
+            if low in ("then", "do", "else", "endif", "endloop", "endwhile", "endfor"):
+                firsts[-1] = None
+                return
             if self._keyword in ("execute_load", "execute_loaddc", "option", "options"):
                 if firsts[-1] is not None or self._keyword.startswith("execute"):
                     self._assign(low)

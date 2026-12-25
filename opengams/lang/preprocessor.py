@@ -32,7 +32,7 @@ from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import EPS, GdxSymbol
+from opengams.gdx.model import EPS, GdxSymbol, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, read_source, run_command
@@ -63,7 +63,7 @@ _UNSUPPORTED = frozenset(
     "calltool clear clearerror clearerrors compress decompress dollar "
     "encrypt escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
     "kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand "
-    "offnestcom offput onexpand onnestcom onput onputs onputv phantom prefixpath "
+    "offnestcom onexpand onnestcom phantom prefixpath "
     "protect purge save scratchfilename setcomps setddlist setnames "
     "slice splitoption sysinclude terminate use205 use225 "
     "version xsave".split()
@@ -110,10 +110,10 @@ _CODE_TOKEN = re.compile(r"""'[^']*'|"[^"]*"|[A-Za-z_]\w*|\d[\w.]*|.""", re.DOTA
 _BODY_TOKEN = re.compile(r"""(&&|&)?([A-Za-z_]\w*)|&&?|'[^']*'|"[^"]*"|\d[\w.]*|.""", re.DOTALL)
 _CODE_BLOCK = re.compile(r"\b(?:continue)?embeddedcode([sv]?)(?:\.\w+)?\b[^;'\"]*:", re.IGNORECASE)
 _CODE_BLOCK_END = re.compile(r"\s*(end|pause)embeddedcode[sv]?(?:\.\w+)?(?=[\s;]|\Z)([^;]*)", re.IGNORECASE)
-_BLOCK_START = re.compile(r"on(text|echo|embeddedcode)[sv]?\Z")
+_BLOCK_START = re.compile(r"on(text|echo|embeddedcode|put)[sv]?\Z")
 _BRANCH = re.compile(r"(?:elseif[ie]?|else|endif)\Z")
 _LOAD_ITEM = re.compile(
-    r"([A-Za-z_]\w*)(?:\.(\w+))?(?:\s*(<=|<|=)\s*(\*|[A-Za-z_]\w*)(?:\.(\w+))?)?(?=[\s,]|\Z)"
+    r"([A-Za-z_]\w*)(?:\(([^()]*)\))?(?:\.(\w+))?(?:\s*(<=|<|=)\s*(\*|[A-Za-z_]\w*)(?:\.(\w+))?)?(?=[\s,]|\Z)"
 )
 
 
@@ -203,6 +203,7 @@ class PreprocessedSource:
     global_vars: dict[str, str] = field(default_factory=dict)
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
+    put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
     # Unique elements the source introduces, in order: lower case -> spelling
     labels: Callable[[], dict[str, str]] = dict
 
@@ -301,7 +302,7 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
+        self._unscanned: list[tuple[str, tuple[Any, bool, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps, $onEpsToZero
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -384,12 +385,19 @@ class Preprocessor:
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
             get = self.modes.get
-            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
+            self._unscanned.append(
+                (text, (get("multi", False), bool(get("delim")), bool(get("eps")), bool(get("epstozero"))))
+            )
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
+        for text, (
+            self._scanner.multi,
+            self._scanner.delim,
+            self._scanner.eps,
+            self._scanner.epstozero,
+        ) in self._unscanned:
             self._scanner.feed(text)
         self._unscanned.clear()
         return self._scanner
@@ -418,6 +426,8 @@ class Preprocessor:
         name, tag = match[4].lower(), match[5][1:].lower()
         if name == "ontext":
             self._read_block("offtext", "", "$ontext")
+        elif name in ("onput", "onputs", "onputv"):
+            self._read_block("offput", tag, f"${name}")
         elif re.fullmatch(r"ifthen[ie]?", name):
             self.frame.ifs.append(_If(tag, self.frame.line, active=False, taken=True))
         elif _BRANCH.match(name):
@@ -492,7 +502,7 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False, False)))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -1147,6 +1157,16 @@ class Preprocessor:
         self._emit("")
 
     def _do_abort(self, name: str, tag: str, text: str, end: int) -> None:
+        if tag == "noerror":
+            msg = _unquote(text[end:])
+            if msg:
+                self.result.log.append(msg)
+                logger.info("%s", msg)
+            for frame in self.frames:
+                frame.pos = len(frame.lines)
+                frame.ifs.clear()
+            self._emit("")
+            return
         self._no_tag(name, tag)
         self._fail(f"$abort: {_unquote(text[end:]) or 'compilation aborted'}")
 
@@ -1270,6 +1290,10 @@ class Preprocessor:
             name, value = "multi", "r" if value else False
         if name == "eolcom":
             self.eolcom = self.eolcom_marker if value else None
+        if name == "dotscale" and value:
+            self._switch("dotl", False)
+        elif name == "dotl" and value:
+            self._switch("dotscale", False)
         self._switch(name, value)
         self._finish(text, end)
 
@@ -1343,6 +1367,27 @@ class Preprocessor:
 
     def _do_offecho(self, name: str, tag: str, text: str, end: int) -> None:
         self._fail("$offecho without matching $onecho")
+
+    def _put_block(self, name: str, tag: str, text: str, end: int) -> None:
+        """``$onPut[S|V][.tag] ... $offPut[.tag]``: writes text lines to the active put file at execution time."""
+        self._require_file_io(f"${name}")
+        rest = text[end:].strip()
+        if rest and rest != ";":
+            self._fail(f"Unexpected text after ${name}: {rest!r}")
+        start_line = len(self.out) + 1
+        self._emit("", is_gams=False)
+        lines, tail = self._read_block("offput", tag, f"${name}")
+        if name == "onputs":
+            lines = [self._substitute(line) for line in lines]
+        self.result.put_blocks[start_line] = lines
+        tail_clean = tail.strip()
+        if tail_clean and tail_clean != ";":
+            self._fail(f"Unexpected text after $offput: {tail_clean!r}")
+
+    _do_onput = _do_onputs = _do_onputv = _put_block
+
+    def _do_offput(self, name: str, tag: str, text: str, end: int) -> None:
+        self._fail("$offput without matching $onput")
 
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
@@ -1421,12 +1466,23 @@ class Preprocessor:
 
     def _unload(self, items: list[LoadItem]) -> None:
         assert self.gdx_out is not None
+        eps_to_zero = bool(self.modes.get("epstozero"))
         names = items or [LoadItem(self.symbols.spelled[n], self.symbols.spelled[n]) for n in self.symbols.kinds
                           if self.symbols.symbol(n, records=False) is not None]
         for item in names:
             symbol = self.symbols.symbol(self.symbols.resolve(item.target) if items else item.target)
             if symbol is None:
                 self._fail(f"$unload: {item.target!r} is not declared")
+            if eps_to_zero and symbol.kind in ("par", "var", "equ"):
+                if symbol.kind == "par":
+                    symbol.records = {
+                        k: v for k, v in symbol.records.items() if not is_eps(v)
+                    }
+                else:
+                    symbol.records = {
+                        k: tuple(0.0 if is_eps(v) else v for v in vals)
+                        for k, vals in symbol.records.items()
+                    }
             symbol.name = item.source
             self.gdx_out[1].append(symbol)
 
@@ -1436,11 +1492,23 @@ class Preprocessor:
     ) -> None:
         """Store the records ``fetch`` gives for each item (symbol, strict, mode of $onMulti): all of them or none."""
         loads = len(self.result.loads)
+        table = self.symbols
+        touched: list[str] = []
+        for item in items:
+            touched.append(item.target)
+            for d in item.implicit:
+                if d:
+                    touched.append(d)
+            troot = table.resolve(item.target)
+            doms = table.domains.get(troot, ())
+            for pos in table.implicit_domains.get(troot, ()):
+                if pos < len(doms):
+                    touched.append(doms[pos])
         try:
-            with self.symbols.all_or_nothing(item.target for item in items):
+            with table.all_or_nothing(touched):
                 for item in self._domains_first(items):
                     symbol, strict, mode = fetch(item, *self._target(item.target))
-                    self._store(item.target, symbol, strict, mode, what)
+                    self._store(item.target, symbol, strict, mode, what, implicit=item.implicit)
         except Exception:
             del self.result.loads[loads:]
             raise
@@ -1456,26 +1524,97 @@ class Preprocessor:
             self._fail(f"{name!r} is not a declared set, parameter, variable or equation")
         return kind, self.symbols.dimension(name)
 
-    def _store(self, name: str, symbol: GdxSymbol, strict: bool, mode: Union[bool, str], what: str) -> None:
+    def _store(
+        self,
+        name: str,
+        symbol: GdxSymbol,
+        strict: bool,
+        mode: Union[bool, str],
+        what: str,
+        implicit: tuple[Optional[str], ...] = (),
+    ) -> None:
         """Add loaded records to a symbol now, and hand them to the runtime."""
         table = self.symbols
         name = table.resolve(name)
         if not mode and table.content(name) != {}:
             self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
+
+        # Implicit domain extraction (either from declaration `p(i<)` or load item `$load p(i<)`).
+        implicit_targets: list[tuple[int, str]] = []
+        if implicit:
+            if len(implicit) != symbol.dim:
+                self._fail(f"{what} {name}: expected {symbol.dim} domain position(s), got {len(implicit)}")
+            implicit_targets = [(pos, d) for pos, d in enumerate(implicit) if d is not None]
+        elif table.implicit_domains.get(name):
+            doms = table.domains.get(name, ())
+            offset = 0
+            offsets: list[int] = []
+            for d in doms:
+                offsets.append(offset)
+                offset += 1 if d == "*" else (table.dimension(d) or 1)
+            for pos in table.implicit_domains[name]:
+                if pos < len(doms):
+                    implicit_targets.append((offsets[pos], doms[pos]))
+        by_target: dict[str, dict[tuple[str, ...], str]] = {}
+        for coord, dname in implicit_targets:
+            dlow = dname.lower()
+            if dlow == "*":
+                self._fail(f"{what}: cannot implicitly define the universal set '*'")
+            if dlow in table._alias:
+                self._fail(f"{what}: implicit domain {dname!r} cannot be an alias")
+            dkind = table.kinds.get(dlow)
+            if dkind is None:
+                self._fail(f"{what}: implicit domain set {dname!r} is not declared")
+            if dkind != "set":
+                self._fail(f"{what}: implicit domain {dname!r} is declared as {dkind}, not a set")
+            ddim = table.dimension(dlow)
+            if ddim is not None and ddim != 1:
+                self._fail(f"{what}: implicit domain set {dname!r} must be 1-dimensional, not {ddim}-dimensional")
+            bucket = by_target.setdefault(dlow, {})
+            for key in symbol.records:
+                if coord < len(key):
+                    bucket.setdefault((key[coord],), "")
+        for dlow, extracted in by_target.items():
+            if not mode and table.content(dlow) != {}:
+                self._fail(f"{what}: implicit set {dlow!r} already has data (use $onMulti to merge or $onMultiR to replace)")
+            parent_members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
+            if not self.modes.get("uni"):
+                for pdom in table.domains.get(dlow, ()):
+                    if pdom == "*":
+                        parent_members.append(None)
+                        continue
+                    pcontent = table.content(pdom)
+                    if pcontent is None:
+                        self._fail(f"{what}: the elements of {pdom!r}, the domain of {dlow!r}, are not known")
+                    parent_members.append((table.dimension(pdom) or 1, {tuple(map(str.lower, k)) for k in pcontent}))
+            dom_sym = GdxSymbol(dlow, "set", 1, domain=["*"], records=extracted)
+            kept_dom, _ = in_domain(dom_sym, dlow, parent_members, strict)
+            table.store(dlow, kept_dom, replace=mode == "r")
+            self.result.loads.append(CompileLoad(dlow, GdxSymbol(dlow, "set", 1, domain=["*"], records=dict(kept_dom)), replace=mode == "r"))
+
         members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
-        for domain in table.domains.get(name, ()):
-            if domain == "*":
-                members.append(None)
-                continue
-            content = table.content(domain)
-            if content is None:
-                self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
-            members.append((table.dimension(domain) or 1, {tuple(map(str.lower, key)) for key in content}))
+        if not self.modes.get("uni"):
+            for domain in table.domains.get(name, ()):
+                if domain == "*":
+                    members.append(None)
+                    continue
+                content = table.content(domain)
+                if content is None:
+                    self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
+                members.append((table.dimension(domain) or 1, {tuple(map(str.lower, key)) for key in content}))
         records, dropped = in_domain(symbol, name, members, strict)
         if dropped:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
             logger.info("%s", self.result.log[-1])
-        if self.modes.get("eps") and symbol.dim:  # $onEps keeps the zeros of the data; scalars are left alone
+        if self.modes.get("epstozero"):
+            if symbol.kind == "par":
+                records = {key: value for key, value in records.items() if not is_eps(value)}
+            elif symbol.kind in ("var", "equ"):
+                records = {
+                    key: tuple(0.0 if is_eps(v) else v for v in value)
+                    for key, value in records.items()
+                }
+        elif self.modes.get("eps") and symbol.dim:  # $onEps keeps the zeros of the data; scalars are left alone
             records = {
                 key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
                 for key, value in records.items()}
@@ -1495,10 +1634,29 @@ class Preprocessor:
             match = _LOAD_ITEM.match(text, pos)
             if not match:
                 self._fail(f"Invalid symbol list for ${directive}: {text[pos:]!r}")
-            target, attribute, op, source, suffix = match.groups()
+            target, dom_text, attribute, op, source, suffix = match.groups()
             if attribute and op:
                 self._fail(f"Invalid symbol list for ${directive}: {match[0]!r}")
-            items.append(LoadItem(target, source or target, op or "=", (suffix or attribute or "").lower()))
+            implicit: tuple[Optional[str], ...] = ()
+            if dom_text is not None:
+                parts = [p.strip() for p in dom_text.split(",")]
+                parsed_dom: list[Optional[str]] = []
+                for part in parts:
+                    if not part:
+                        self._fail(f"Invalid domain list in ${directive}: ({dom_text})")
+                    if part.endswith("<"):
+                        dname = part[:-1].strip()
+                        if dname == "*":
+                            self._fail(f"Cannot implicitly define the universal set '*<' in ${directive}")
+                        if not re.fullmatch(r"[A-Za-z_]\w*", dname):
+                            self._fail(f"Invalid implicit domain {part!r} in ${directive}")
+                        parsed_dom.append(dname.lower())
+                    elif part == "*" or re.fullmatch(r"[A-Za-z_]\w*", part):
+                        parsed_dom.append(None)
+                    else:
+                        self._fail(f"Invalid domain entry {part!r} in ${directive}")
+                implicit = tuple(parsed_dom)
+            items.append(LoadItem(target, source or target, op or "=", (suffix or attribute or "").lower(), implicit))
             pos = re.compile(r"[\s,]*").match(text, match.end()).end()  # type: ignore[union-attr]
         return items
 

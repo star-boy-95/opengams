@@ -47,11 +47,16 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
     n = len(src)
     tokens: list[Token] = []
     brackets: list[int] = []  # token indices of the open ( [ {
+    put_blocks = pre.put_blocks
+    emitted_puts: set[int] = set()
     i = 0
     line = 1
     col = 1
 
     while i < n:
+        if put_blocks and col == 1 and line in put_blocks and line not in emitted_puts:
+            emitted_puts.add(line)
+            tokens.append(Token("PUTBLOCK", str(line), line, 1, i))
         ch = src[i]
 
         # Newline
@@ -187,5 +192,8 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
         i += 1
         col += 1
 
+    if put_blocks and col == 1 and line in put_blocks and line not in emitted_puts:
+        emitted_puts.add(line)
+        tokens.append(Token("PUTBLOCK", str(line), line, 1, n))
     tokens.append(Token("EOF", "", line, col, n))
     return tokens

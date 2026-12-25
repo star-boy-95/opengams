@@ -521,8 +521,7 @@ class MultiAndDotLTests(TreeCase):
         self.assertAlmostEqual(ctx.params["y"].values[()], 2.0)
 
     def test_unimplemented_switches_are_refused(self):
-        for switch in ("onepstozero", "ondotscale", "onend", "onuni",
-                       "onwarning", "onembedded"):
+        for switch in ("onwarning", "onembedded"):
             with self.subTest(switch=switch):
                 with self.assertRaisesRegex(OpenGAMSError, switch[2:]) as ctx:
                     run_gams(f"Scalar a;\n${switch}\na = 1;\n")

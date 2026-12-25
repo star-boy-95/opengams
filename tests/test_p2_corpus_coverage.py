@@ -235,7 +235,10 @@ class LabelTests(Case):
             with self.subTest(data):
                 self.rejects("range|'\\*'", f"Set s / {data} /;", ParseError)
         self.rejects("exceeding maximum", "Set s / 1*2000002 /;", ParseError)
-        self.rejects("matching operator", "Set i / a, b /, j / c, d /, s(i,j) / #i:#j /;", ParseError)
+        self.assertEqual(
+            self.elements("Set i / a, b /, j / c, d /, s(i,j) / #i:#j /;", "s"),
+            ["a.c", "b.d"],
+        )
 
     def test_apostrophes(self):
         ctx = self.run_source("""
