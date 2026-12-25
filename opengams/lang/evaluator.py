@@ -44,7 +44,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
-from opengams.lang.precise import precise_interval
+from opengams.lang.precise import loses_constants, precise_interval
 from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -1486,7 +1486,10 @@ class Evaluator:
             if isinstance(acc, AffineExpr):
                 acc = acc.const
             if isinstance(acc, NLNode) and varying and (
-                acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
+                acc.value == 0.0
+                if isinstance(acc, NLConst)
+                else precise_interval(acc, ()) == (0.0, 0.0)
+                and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
             ):
                 return 0.0
             if not acc:

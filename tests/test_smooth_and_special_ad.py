@@ -789,6 +789,35 @@ class IntervalSoundnessTests(BaseCase):
         )
         self.assertTrue(loses_constants(zero_s, lambda _: (-10.0, 10.0), 1e-9, 1e-6))
 
+        # Exact-zero product factors (ncpvupow/ncpvusin, mu-cancel, slrec/sqrec - 1) must not fold away
+        # when float evaluation is nonzero
+        zero_factor_cases = [
+            ("ncpvupow_3arg", f"- (x - 1) * ncpvupow(-0.5 + {lost_half}, 1, 0.2)"),
+            ("ncpvusin_3arg", f"- (x - 1) * ncpvusin(-0.5 + {lost_half}, 1, 0.2)"),
+            ("ncpvupow_2arg", f"- (x - 1) * ncpvupow(-0.5 + {lost_half}, 1)"),
+            ("ncpvupow_mu_cancel", f"+ 2 * (x - 1) * ncpvupow(0.1875, 0.1875, 0.5 + {lost_half})"),
+            ("slrec_minus_1", f"+ (x - 1) * (slrec(0.5 + {lost_half}, 0.5) - 1)"),
+            ("sqrec_minus_1", f"+ (x - 1) * (sqrec(0.5 + {lost_half}, 0.5) - 1)"),
+        ]
+        for label, term in zero_factor_cases:
+            for mtype in ("nlp", "qcp"):
+                source = f"""
+                    Variable x, z; x.lo = 1; x.up = 2; x.l = 1;
+                    Equation obj;
+                    obj.. z =e= -0.1 * (x - 1) {term} + sqr(x - 1);
+                    Model m /all/; Solve m using {mtype} minimizing z;
+                """
+                solvers = NLP_SOLVERS if mtype == "nlp" else (None,)
+                for solver in solvers:
+                    with self.subTest(case=label, mtype=mtype, solver=solver):
+                        ctx = self.run_source(source, solver)
+                        status = ctx.solves[-1].result.model_status
+                        self.assertEqual(
+                            status,
+                            ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                            f"{label} ({mtype}/{solver}) got {status}: {ctx.solves[-1].result.message}",
+                        )
+
     def test_clean_constant_smooth_calls_certify_optimal(self):
         # Failure Mode B: clean constant smooth calls must not trigger spurious INTERMEDIATE_NONOPTIMAL
         eq_cases = [
