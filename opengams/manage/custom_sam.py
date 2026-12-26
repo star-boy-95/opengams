@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -227,7 +228,7 @@ def create_sam_template(
     from openpyxl.styles import Alignment, Font, PatternFill
 
     out_path = Path(output_path)
-    if not overwrite and out_path.exists():  # it may hold the user's own SAM
+    if not overwrite and os.path.lexists(out_path):  # it may hold the user's own SAM
         raise OpenGAMSError(f"{out_path} already exists; pass --force to overwrite it")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 

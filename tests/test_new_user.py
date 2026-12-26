@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import contextlib
+import errno
 import importlib.util
 import io
+import os
+import shutil
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -14,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from opengams.cli import main
+from opengams.cli import _is_closed_pipe, main
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import is_gdx
 from opengams.manage import setup as setup_mod
@@ -71,6 +76,40 @@ class OutputTests(TempDirTest):
                 self.assertIn(f"Port {port} is already in use", err)
 
 
+class ClosedPipeTests(TempDirTest):
+    def run_closed(self, *argv: str, stderr_too: bool = False) -> tuple[int, str]:
+        """Run the CLI with an output pipe that nobody reads."""
+        read_end, write_end = os.pipe()
+        os.close(read_end)
+        try:
+            done = subprocess.run(
+                [sys.executable, "-m", "opengams", *argv],
+                stdout=write_end,
+                stderr=write_end if stderr_too else subprocess.PIPE,
+                cwd=Path(__file__).resolve().parents[1],
+                timeout=120,
+            )
+        finally:
+            os.close(write_end)
+        return done.returncode, (done.stderr or b"").decode()
+
+    def test_closed_output_is_quiet(self) -> None:
+        big = self.root / "big.gms"
+        big.write_text("Set i / 1*20000 /;\nParameter p(i);\np(i) = ord(i);\nDisplay p;\n", encoding="utf-8")
+        # more than one buffer, less than one buffer (written at exit), and argparse's own output
+        for argv in (["run", str(big)], ["library", "list"], ["--help"]):
+            self.assertEqual(self.run_closed(*argv), (1, ""), argv)
+
+    def test_closed_stderr_keeps_the_exit_code(self) -> None:
+        self.assertEqual(self.run_closed("run", str(self.root / "missing.gms"), stderr_too=True)[0], 1)
+
+    def test_other_errors_are_not_taken_for_a_closed_pipe(self) -> None:
+        self.assertFalse(_is_closed_pipe(OSError(errno.ENOSPC, "No space left on device")))
+        with mock.patch.object(sys, "platform", "win32"):
+            self.assertTrue(_is_closed_pipe(OSError(errno.EINVAL, "Invalid argument")))
+            self.assertFalse(_is_closed_pipe(OSError(errno.EINVAL, "Invalid argument", "bad?.gms")))
+
+
 class OverwriteTests(TempDirTest):
     @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
     def test_sam_template_keeps_an_existing_workbook(self) -> None:
@@ -82,12 +121,128 @@ class OverwriteTests(TempDirTest):
         self.assertEqual(run_cli("manage", "sam-template", str(book), "--force")[0], 0)
         self.assertNotEqual(book.read_bytes(), b"my edits")
 
-    def test_setup_keeps_edited_model_files(self) -> None:
+    def link(self, link: Path, target: Path) -> None:
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlinks unavailable on this platform")
+
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
+    def test_sam_template_does_not_follow_a_dangling_link(self) -> None:
+        book, target = self.root / "sam.xlsx", self.root / "target.xlsx"
+        self.link(book, target)
+        code, err = run_cli("manage", "sam-template", str(book))
+        self.assertEqual((code, target.exists()), (2, False))
+        self.assertIn("--force", err)
+
+    def make_project(self) -> tuple[Path, list[str]]:
+        """A project folder that setup has not touched yet, and the setup command for it."""
         source = self.root / "source"
         source.mkdir()
         (source / "run.gms").write_text("Scalar a / 1 /;\n", encoding="utf-8")
         project = self.root / "project"
-        argv = ["manage", "setup", str(project), "--source-dir", str(source), "--skip-preflight"]
+        project.mkdir()
+        return project, ["manage", "setup", str(project), "--source-dir", str(source), "--skip-preflight"]
+
+    def test_setup_keeps_a_git_repository_in_model(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        for folder in (project / "model", project / "model" / "sub"):
+            head = folder / ".git" / "HEAD"
+            head.parent.mkdir(parents=True)
+            head.write_text("ref: refs/heads/main\n", encoding="utf-8")
+            code, err = run_cli(*argv)
+            self.assertEqual((code, head.is_file()), (2, True))
+            self.assertIn(".git", err)
+            self.assertIn("--force", err)
+            shutil.rmtree(head.parent)
+
+    def test_setup_ignores_files_that_nobody_made_on_purpose(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        (project / "model" / "__pycache__").mkdir()
+        (project / "model" / "__pycache__" / "a.pyc").write_bytes(b"x")
+        (project / "model" / ".DS_Store").write_bytes(b"x")
+        self.assertEqual(run_cli(*argv)[0], 0)
+        # Finder also leaves one in the checkout, and rewrites the copy when the user opens model/
+        (self.root / "source" / ".DS_Store").write_bytes(b"x")
+        self.assertEqual(run_cli(*argv)[0], 0)
+        (project / "model" / ".DS_Store").write_bytes(b"y")
+        self.assertEqual(run_cli(*argv)[0], 0)
+
+    def test_setup_keeps_a_file_named_model(self) -> None:
+        project, argv = self.make_project()
+        model = project / "model"
+        model.write_text("my notes", encoding="utf-8")
+        code, err = run_cli(*argv)
+        self.assertEqual((code, [p.name for p in project.iterdir()]), (2, ["model"]))
+        self.assertEqual(model.read_text(encoding="utf-8"), "my notes")
+        self.assertIn("--force", err)
+        self.assertEqual(run_cli(*argv, "--force")[0], 0)
+        self.assertTrue((model / "run.gms").is_file())
+        self.assertEqual(list(project.glob(".model_backup_*")), [])
+
+    def test_setup_keeps_a_link_named_model(self) -> None:
+        project, argv = self.make_project()
+        elsewhere = self.root / "elsewhere"
+        self.link(project / "model", elsewhere)
+        for _ in range(2):  # dangling, then a folder
+            self.assertEqual(run_cli(*argv)[0], 2)
+            self.assertTrue((project / "model").is_symlink())
+            elsewhere.mkdir(exist_ok=True)
+        (elsewhere / "mine.gms").write_text("mine", encoding="utf-8")
+        self.assertEqual(run_cli(*argv, "--force")[0], 0)
+        self.assertFalse((project / "model").is_symlink())
+        self.assertTrue((elsewhere / "mine.gms").is_file())  # only the link is replaced
+
+    def test_interrupted_swap_restores_the_model(self) -> None:
+        project, argv = self.make_project()
+
+        def interrupted(src: str, dst: str) -> None:
+            Path(dst).mkdir()
+            (Path(dst) / "half.gms").write_text("half", encoding="utf-8")
+            raise KeyboardInterrupt
+
+        for before in ([], ["run.gms"]):
+            with mock.patch.object(setup_mod.shutil, "move", interrupted), self.assertRaises(KeyboardInterrupt):
+                run_cli(*argv)
+            self.assertEqual([p.name for p in project.glob("model/*")], before)
+            self.assertEqual(list(project.glob(".model_backup_*")), [])
+            self.assertEqual(run_cli(*argv)[0], 0)
+
+    def test_interrupt_right_after_the_backup_restores_the_model(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        real = Path.rename
+
+        def interrupted(path: Path, target: Path) -> None:
+            real(path, target)
+            if path == project.resolve() / "model":
+                raise KeyboardInterrupt
+
+        with mock.patch.object(Path, "rename", interrupted), self.assertRaises(KeyboardInterrupt):
+            run_cli(*argv)
+        self.assertEqual([p.name for p in project.glob("model/*")], ["run.gms"])
+
+    def test_failed_rollback_keeps_the_backup(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        real = Path.rename
+
+        def stuck(path: Path, target: Path) -> None:
+            if Path(target) == project.resolve() / "model":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path), None, str(target))
+            real(path, target)
+
+        with mock.patch.object(setup_mod.shutil, "move", side_effect=OSError("disk")):
+            with mock.patch.object(Path, "rename", stuck):
+                code, err = run_cli(*argv)
+        self.assertEqual(code, 2)
+        self.assertIn(".model_backup_", err)
+        self.assertEqual(len(list(project.glob(".model_backup_*/**/run.gms"))), 1)
+
+    def test_setup_keeps_edited_model_files(self) -> None:
+        project, argv = self.make_project()
         self.assertEqual(run_cli(*argv)[0], 0)
         self.assertEqual(run_cli(*argv)[0], 0)  # an untouched model is refreshed as before
         edited = project / "model" / "run.gms"
@@ -140,6 +295,23 @@ class DownloadTests(TempDirTest):
             self.assertIn("IncompleteRead", message)
             self.assertIn("--archive", message)
             self.assertNotIn("\n", message)
+
+    def test_full_disk_is_not_a_network_error(self) -> None:
+        class FullDisk(io.FileIO):
+            def write(self, data: object) -> int:
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def open_full(path: Path, mode: str) -> io.BufferedWriter:
+            return io.BufferedWriter(FullDisk(path, mode))
+
+        # a small body fails when the file is closed, a large one when it is written
+        for body in (b"x" * 10, b"x" * 300_000):
+            with mock.patch.object(setup_mod, "open", open_full, create=True):
+                count, message = self.download(("Content-Length", str(len(body))), body)
+            self.assertEqual(count, 1)
+            self.assertIn("No space left on device", message)
+            self.assertIn(str(self.root), message)
+            self.assertNotIn("--archive", message)
 
 
 if __name__ == "__main__":

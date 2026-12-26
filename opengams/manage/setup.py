@@ -28,7 +28,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.manage.xml_settings import (
@@ -164,8 +164,12 @@ def compute_manifest_sha256(model_dir: str | Path) -> str:
     symlinks are rejected). Framing per file (sorted by POSIX relative path):
     ``f"{len(rel)}:".encode("ascii") + rel + b"\\0" + f"{len(data)}:".encode("ascii") + data + b"\\n"``
     """
+    return _hash_manifest_files(_iter_manifest_files(model_dir))
+
+
+def _hash_manifest_files(files: Sequence[tuple[str, Path]]) -> str:
     h = hashlib.sha256()
-    for rel_posix, path in _iter_manifest_files(model_dir):
+    for rel_posix, path in files:
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
         h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
@@ -355,6 +359,21 @@ def _run_preflight(
 # ---------------------------------------------------------------------------
 
 
+class _NetworkError(Exception):
+    """Wraps what went wrong on the connection, which a retry may fix, unlike a local write error."""
+
+
+def _response_chunks(req: urllib.request.Request) -> Iterator[bytes]:
+    try:
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+            while chunk := resp.read(65536):
+                yield chunk
+            if getattr(resp, "length", None):  # read(n) does not raise when the server hangs up early
+                raise http.client.IncompleteRead(b"", resp.length)
+    except (OSError, http.client.HTTPException) as exc:
+        raise _NetworkError(str(exc)) from exc
+
+
 def _download_archive(url: str, dest_path: Path) -> Path:
     if not url.startswith("https://"):
         raise OpenGAMSError(f"Refusing non-HTTPS archive URL: {url!r}")
@@ -367,26 +386,25 @@ def _download_archive(url: str, dest_path: Path) -> Path:
         try:
             total = 0
             shown = time.monotonic()
-            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
-                with open(dest_path, "wb") as out:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > MAX_DOWNLOAD_BYTES:
-                            raise OpenGAMSError(
-                                f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
-                            )
-                        out.write(chunk)
-                        if time.monotonic() - shown >= 5:
-                            shown = time.monotonic()
-                            logger.info("  %.1f MB downloaded", total / 1e6)
-                if getattr(resp, "length", None):  # read(n) does not raise when the server hangs up early
-                    raise http.client.IncompleteRead(b"", resp.length)
+            with open(dest_path, "wb") as out:
+                for chunk in _response_chunks(req):
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise OpenGAMSError(
+                            f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
+                        )
+                    out.write(chunk)
+                    if time.monotonic() - shown >= 5:
+                        shown = time.monotonic()
+                        logger.info("  %.1f MB downloaded", total / 1e6)
             return dest_path
-        except (OSError, http.client.HTTPException) as exc:
-            if attempt < DOWNLOAD_ATTEMPTS and not isinstance(exc, urllib.error.HTTPError):
+        except OSError as exc:
+            raise OpenGAMSError(
+                f"Cannot save the download in the temporary folder {dest_path.parent}: {exc}. "
+                "Fix that, or set TMPDIR to a folder on another disk."
+            ) from exc
+        except _NetworkError as exc:
+            if attempt < DOWNLOAD_ATTEMPTS and not isinstance(exc.__cause__, urllib.error.HTTPError):
                 logger.info("Download interrupted (%s); retrying (%d of %d)", exc, attempt + 1, DOWNLOAD_ATTEMPTS)
                 continue
             raise OpenGAMSError(
@@ -536,7 +554,7 @@ def _safe_extract_tarball(archive_path: Path, target_dir: Path) -> None:
                     pass
             except OSError as exc:
                 raise OpenGAMSError(
-                    f"Archive contains conflicting or invalid path {member.name!r}: {exc}"
+                    f"Cannot extract {member.name!r} from the archive: {exc}"
                 ) from exc
 
 
@@ -569,6 +587,8 @@ def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
             src_file = cur / fname
             if src_file.is_symlink():
                 raise OpenGAMSError(f"Disallowed symlink file in source_dir: {src_file}")
+            if fname == ".DS_Store":  # Finder rewrites it, which would look like an edited model
+                continue
             dest_file = (out_dir / fname).resolve()
             if not dest_file.is_relative_to(dst_root):
                 raise OpenGAMSError(f"Source file escaped destination root: {src_file}")
@@ -867,37 +887,48 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
 
 def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
     """Install ``staged_model`` into ``target_model`` cleanly, preserving idempotency."""
-    backup: Optional[Path] = None
-    if target_model.exists():
-        backup = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(target_model.parent)))
-        backup.rmdir()
-        target_model.rename(backup)
+    had_model = os.path.lexists(target_model)
+    holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(target_model.parent)))
+    backup = holder / "model"
     try:
+        if had_model:
+            target_model.rename(backup)
         shutil.move(str(staged_model), str(target_model))
-    except Exception:
-        if target_model.exists():
-            shutil.rmtree(target_model, ignore_errors=True)
-        if backup is not None and backup.exists():
-            backup.rename(target_model)
+    except BaseException:  # Ctrl-C too: the user's model/ must not stay in the hidden folder
+        moved = os.path.lexists(backup)
+        if (moved or not had_model) and os.path.lexists(target_model):
+            target_model.rename(holder / "incomplete")
+        if moved:
+            backup.rename(target_model)  # if this fails, the backup stays and the error names it
+        shutil.rmtree(holder, ignore_errors=True)
         raise
-    else:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
+    shutil.rmtree(holder, ignore_errors=True)
 
 
 def _refuse_edited_model(project_path: Path) -> None:
     model = project_path / "model"
-    if not model.is_dir() or not any(model.iterdir()):
+    if not os.path.lexists(model):
+        return
+    if model.is_symlink() or not model.is_dir():
+        raise OpenGAMSError(
+            f"{model} is a file or a link, not a folder that setup made; setup would delete it. "
+            "Move or rename it, or pass --force."
+        )
+    if not any(model.iterdir()):
         return
     try:
         meta = json.loads((project_path / "project.json").read_text(encoding="utf-8"))
         recorded = meta["manifest_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         recorded = None
-    if recorded != compute_manifest_sha256(model):
+    files = _iter_manifest_files(model)
+    without_finder = [item for item in files if item[1].name != ".DS_Store"]
+    git = next(model.rglob(".git"), None)  # the manifest leaves it out
+    if git or recorded not in (_hash_manifest_files(files), _hash_manifest_files(without_finder)):
         raise OpenGAMSError(
-            f"{model} has files that setup did not write or that changed since; "
-            "setup would replace them. Copy what you need elsewhere, then pass --force."
+            f"{model} has files that setup did not write or that changed since"
+            f"{f' (a git repository: {git})' if git else ''}; "
+            "setup would delete them. Copy what you need elsewhere, then pass --force."
         )
 
 
