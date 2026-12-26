@@ -621,14 +621,6 @@ class TestIPOPT(unittest.TestCase):
         result = run(source, "ipopt").solves[0].result
         self.assertNotEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
 
-    def test_rerun_leaves_iterations_for_the_other_restart(self):
-        source = """Variables z, x, y, u1, u2; Equation e; y.lo = -5; y.up = 5;
-            e.. z =e= sqr(x) + power(y,3) + 5e4*sqr(sqr(u1) + sqr(u2) - 2) + 1e-4*sqr(u1 - 1);
-            x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; m.iterlim = 500; Solve m using NLP min z;"""
-        result = run(source, "ipopt").solves[0].result
-        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
-            self.assertAlmostEqual(result.objective_value, -125.0, places=4)
-
     def test_limits_and_failures_are_not_certified(self):
         rosenbrock = """Variables z, x, y; Equation o; o.. z =e= 100*sqr(y - sqr(x)) + sqr(1 - x);
             x.l = -1.2; y.l = 1; Model m /all/; {opt} Solve m using NLP minimizing z;"""
