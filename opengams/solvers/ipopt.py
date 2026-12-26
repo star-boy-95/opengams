@@ -68,6 +68,10 @@ _FAILURES = {
 # Below this size, extra local solves and auglag's unboundedness proof cost milliseconds
 _SMALL = 500
 
+# shortcut: the dense curvature test takes seconds and 8*n**2 bytes per matrix at this size. Above it only diagonally
+# dominant curvature is confirmed; a sparse inertia count would remove the limit.
+_DENSE = 2000
+
 # Iteration caps of a perturbed restart, and of its one rerun if it stops there without having got lower
 _LOCAL_ITERS = 200
 _LONG_ITERS = 1000
@@ -392,7 +396,7 @@ class _Session:
         if not free.any():
             return True
         if max(t.n, t.m) > _SMALL:
-            # Avoid dense work on large problems. Strict diagonal dominance on all free columns suffices.
+            # Avoid dense work where possible: strict diagonal dominance on all free columns suffices.
             diag = t.hess_rows == t.hess_cols
             margin = np.zeros(t.n)
             margin[t.hess_rows[diag]] = h[diag]
@@ -403,8 +407,11 @@ class _Session:
             obj = t.obj_col
             if (margin[obj] == 0 and not np.any(off & ((t.hess_rows == obj) | (t.hess_cols == obj)))
                     and np.any((t.jac_cols == obj) & (self.cl[t.jac_rows] == self.cu[t.jac_rows]) & (jac != 0))):
-                free[obj] = False
-            return bool(np.all(margin[free] > 0))
+                margin[obj] = math.inf
+            if np.all(margin[free] > 0):
+                return True
+            if max(t.n, t.m) > _DENSE:
+                return False
 
         a = np.zeros((t.m, t.n))
         a[t.jac_rows, t.jac_cols] = jac

@@ -707,6 +707,13 @@ class TestIPOPT(unittest.TestCase):
         if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
             self.assertAlmostEqual(result.objective_value, -125.0, places=4)
 
+    def test_curvature_without_diagonal_dominance_is_confirmed_in_larger_models(self):
+        source = """Set i /i1*i600/; Variables z, x(i); Equation o;
+            o.. z =e= sum(i, sqr(x(i) - 1)) + sum(i$(ord(i) > 1), sqr(sqr(x(i)) - x(i-1)));
+            x.l(i) = 0.9; Model m /all/; Solve m using NLP min z;"""
+        result = run(source, "ipopt").solves[0].result
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+
     def test_limits_and_failures_are_not_certified(self):
         rosenbrock = """Variables z, x, y; Equation o; o.. z =e= 100*sqr(y - sqr(x)) + sqr(1 - x);
             x.l = -1.2; y.l = 1; Model m /all/; {opt} Solve m using NLP minimizing z;"""
