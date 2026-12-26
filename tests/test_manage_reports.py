@@ -309,7 +309,7 @@ class VerificationChecksTests(unittest.TestCase):
         record = summarize_solve_record(solved)
         self.assertEqual(record["max_residual"], 0.0)
         self.assertTrue(_evaluate_record(record)[0], record)
-        self.assertEqual(compute_max_residual(solved.problem, [-1.0]), 4.0)
+        self.assertEqual(compute_max_residual(solved.problem, [2.0]), 2.0)
         source = "Variable x; Equation e; e.. exp(x) - exp(x) + 1e-10 =n= 0; x.l = 700; Model m / e.x /; Solve m using MCP;"
         self.assertIsNone(compute_max_residual(run_gams(source, solver="mcp").solves[0].problem, [700.0]))
 
