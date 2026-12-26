@@ -42,6 +42,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install system solver libraries and optional Python backends
@@ -68,6 +69,26 @@ jobs:
             --json-out "${BENCH_OUT_DIR}/builtin-comparison.json" \
             --markdown-out "${BENCH_OUT_DIR}/builtin-comparison.md"
           cat "${BENCH_OUT_DIR}/builtin-comparison.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Profile built-in models
+        run: |
+          PYTHONPATH="${GITHUB_WORKSPACE}" python scripts/profile_run.py --builtin \
+            --json-out "${BENCH_OUT_DIR}/builtin-profile.json" \
+            --markdown-out "${BENCH_OUT_DIR}/builtin-profile.md"
+          cat "${BENCH_OUT_DIR}/builtin-profile.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Check synthetic timing against the v0.4.x baseline
+        shell: bash
+        env:
+          BASELINE_SHA: a521b80854e18c787e9ff3ee86378f460e5b6194 # v0.4.x after #105
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+        run: |
+          baseline="$(mktemp -d "${RUNNER_TEMP}/opengams-baseline.XXXXXX")"
+          git archive "${BASELINE_SHA}" opengams | tar -x -C "${baseline}"
+          python scripts/check_benchmark.py "${baseline}" "${GITHUB_WORKSPACE}" "${BENCH_OUT_DIR}" \
+            | tee "${BENCH_OUT_DIR}/synthetic-gate.md" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Run 47-repo public corpus sweep and solver comparison
         if: env.BENCH_SCOPE == 'corpus'
