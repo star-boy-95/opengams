@@ -485,14 +485,17 @@ def is_defined(eq: EquationIR, x: Sequence[float]) -> bool:
     return residual_interval(eq, x) != (-INF, INF)  # floats may miss a point that the equation as written allows
 
 
-def misjudged_rows(problem: OptimizationProblem, x: Sequence[float], rounding: bool = True) -> list[str]:
+def misjudged_rows(
+    problem: OptimizationProblem, x: Sequence[float], rounding: bool = True, local: bool = False
+) -> list[str]:
     """Equations whose constants cancel or are rounded away, so that floats solve another problem than the written one.
 
     (1e16 + 1) - 1e16 is 0 in floats. Linear rows are compared by their constant and coefficients. In the others,
     the constants and coefficients inside are compared, and their value at the start and at x, if a solver found it.
     What counts is a difference above the tolerance for a violation. ``rounding`` includes coefficients that are only
     rounded, such as 1/3, where terms of a nonlinear row may cancel. That matters for a verdict on all points, but not
-    if the equations as written confirm a solution.
+    if the equations as written confirm a solution. ``local`` is for a verdict on the neighborhood of x only: there,
+    rounded numbers count within half the size of each variable. Lost ones still count for all points.
     """
     solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
@@ -508,22 +511,35 @@ def misjudged_rows(problem: OptimizationProblem, x: Sequence[float], rounding: b
         if eq.nl_node is None and eq.nl_eval is None:
             if _linear_row_differs(eq, problem.variables, fixed, x if solved else start):
                 found.append(eq.full_name)
-        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding):
+        elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved):
             found.append(eq.full_name)
     return found
 
 
 def _nonlinear_row_differs(
     eq: EquationIR, variables: Sequence[VariableIR], points: Sequence[Sequence[float]],
-    results: Container[int] = (), rounding: bool = True,
+    results: Container[int] = (), rounding: bool = True, local: bool = False,
 ) -> bool:
     slacks = [_slack_unless_different(eq, point) for point in points]
     if None in slacks:
         return True
     node = eq.exact() if eq.exact is not None else None
-    return node is not None and loses_constants(
-        node, lambda col: (variables[col].lower, variables[col].upper), 1e-3 * min(STRICT_TOLERANCE, *slacks),  # type: ignore[type-var]
-        min(STRICT_TOLERANCE, max(slacks)) if rounding else INF, results)  # type: ignore[type-var]
+    if node is None:
+        return False
+
+    def bounds(col: int) -> Interval:
+        return variables[col].lower, variables[col].upper
+
+    def nearby(col: int) -> Interval:
+        value, (low, high) = points[-1][col], bounds(col)
+        reach = 0.5 * abs(value) or 1e-3
+        return min(value, max(low, value - reach)), max(value, min(high, value + reach))
+
+    lost = 1e-3 * min(STRICT_TOLERANCE, *slacks)  # type: ignore[type-var]
+    if local and rounding:
+        return (loses_constants(node, bounds, lost, INF, results)
+                or loses_constants(node, nearby, INF, min(STRICT_TOLERANCE, slacks[-1]), results))  # type: ignore[type-var]
+    return loses_constants(node, bounds, lost, min(STRICT_TOLERANCE, max(slacks)) if rounding else INF, results)  # type: ignore[type-var]
 
 
 def _slack_unless_different(eq: EquationIR, point: Sequence[float]) -> Optional[float]:

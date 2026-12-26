@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Local optima of models with rounded constants**: with `1 - 0.3` or `1/3` in a nonlinear equation and variables without upper bounds, as in most CES and Cobb-Douglas models, a correct local optimum was reported as `7 Intermediate Nonoptimal` ("constants cancel or are rounded away"). A local verdict now asks whether the rounding matters near the solution. Constants that are lost completely still count everywhere, and global verdicts are checked as before.
+- **Automatic solver choice for small nonlinear models**: if the built-in `auglag` confirms no solution and IPOPT is installed, IPOPT gets the remaining time.
+- **IPOPT on objectives that grow forever**, such as `max log(x)`: the point at x = 1e15 where the slope vanishes is no longer reported as a local optimum.
+
 ## [0.4.0] - 2026-12-26
 
 Public open-source launch release expanding the optional solver ecosystem (`SCIP`, `Clarabel`), GAMS language and smooth/special-function AD coverage, in-process Excel formula evaluation, CLI ergonomics, Web Studio accessibility, worked zero-dependency tutorials, automated multi-solver benchmarking, and PyPI packaging readiness.

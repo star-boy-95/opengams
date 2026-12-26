@@ -67,6 +67,9 @@ _DEFINITE = (
     ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
+_UNSETTLED = (
+    ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
+)
 
 
 class SolverRegistry:
@@ -219,12 +222,23 @@ class SolverRegistry:
         return results[0]
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+        started = time.perf_counter()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
         result = self._solve(problem, solver_name)
+        if (
+            result.solver_name == "auglag" and (not solver_name or solver_name.lower() == "auto")
+            and result.model_status in _UNSETTLED and self._solvers["ipopt"].is_available()
+        ):  # the built-in solver is the default for small models, but IPOPT converges on more of them
+            left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
+            if left > 0.0:
+                second = self._solve(replace(problem, options={**problem.options, "reslim": left}), "ipopt")
+                if second.is_optimal:
+                    second.message = f"auglag did not confirm a solution; using 'ipopt' instead; {second.message}"
+                    result = second
         if (
             problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
             and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
@@ -234,7 +248,9 @@ class SolverRegistry:
             result = exact if exact.is_optimal else result
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
-        if result.model_status in _DEFINITE and not certified and (rows := misjudged_rows(problem, result.primal)):
+        if result.model_status in _DEFINITE and not certified and (
+            rows := misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)
+        ):
             result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
             result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
             result.message += (

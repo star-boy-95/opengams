@@ -224,8 +224,8 @@ Blocks are transactional: all symbols are stored or none. Full agent option list
 | --- | --- | --- | --- |
 | `LP`, `RMIP` | `highs` → `scipy` → `scip` → `clarabel` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `scip`, `clarabel`, `glpk` |
 | `MIP` | `highs` → `scipy` → `scip` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `scip`, `glpk` |
-| `QCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `scip` → `clarabel` → `auglag` above 500 | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
-| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs; `ipopt` → `scip` → `auglag` above 500 (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
+| `QCP` | `auglag` for ≤ 500 vars & eqs, then `ipopt` if that confirms no solution; `ipopt` → `scip` → `clarabel` → `auglag` above 500 | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
+| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs, then `ipopt` if that confirms no solution; `ipopt` → `scip` → `auglag` above 500 (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
 | `CNS` | `ipopt` if installed; else `mcp` for ≤ 500 eqs (errors above 500 without IPOPT) | `mcp` | `ipopt` |
 | `MCP` | `ipopt` alone for > 500 eqs; else `mcp` falling back to `ipopt` | `mcp` | `ipopt` |
 | `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `scip`, `bonmin` (executable on `PATH`) |
