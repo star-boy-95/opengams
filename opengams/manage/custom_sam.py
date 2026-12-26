@@ -7,7 +7,6 @@ import io
 import math
 import os
 import re
-from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -402,15 +401,8 @@ def create_sam_template(
         out = open(out_path, "xb")  # the check above can miss a file, or one that was made since
     except FileExistsError as exc:
         raise OpenGAMSError(exists_message) from exc
-    created = os.fstat(out.fileno())
-    try:
-        with out:
-            out.write(data.getvalue())
-    except BaseException:
-        with suppress(OSError):
-            if os.path.samestat(created, os.lstat(out_path)):  # someone may have put another file there
-                out_path.unlink()
-        raise
+    with out:  # no cleanup on failure: by then the path may hold someone else's file
+        out.write(data.getvalue())
     return out_path
 
 

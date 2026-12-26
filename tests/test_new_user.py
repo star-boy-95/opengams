@@ -284,14 +284,21 @@ class OverwriteTests(TempDirTest):
                         wanted = path.name.startswith(".model_backup_") if last_arg is None else path.name == last_arg
                         if armed and wanted:
                             armed.clear()
-                            step(real, *args, **kwargs)
+                            try:
+                                step(real, *args, **kwargs)
+                            finally:
+                                if model_after == "old" and name != "shutil.move":
+                                    (project / "model" / "mine.gms").write_text("mine", encoding="utf-8")
                         return real(*args, **kwargs)
 
                     with mock.patch(name, inject), self.assertRaises(KeyboardInterrupt):
                         run_cli(*argv)
                     if model_after == "old":
                         self.assertEqual(model.read_bytes() if model.exists() else None, before)
-                        self.assertEqual(list(project.glob(".model_backup_*")), [])
+                        self.assertEqual(list(project.glob(".model_backup_*/old")), [])
+                        # The new model was visible for a moment, and a file saved in it then is kept
+                        saved = list(project.glob(".model_backup_*/new/mine.gms"))
+                        self.assertEqual(len(saved), 0 if name == "shutil.move" else 1)
                     else:
                         self.assertIn(b"Scalar b", model.read_bytes())
                     self.assertEqual(run_cli(*argv), (0, ""))
@@ -427,12 +434,13 @@ class OverwriteTests(TempDirTest):
         self.assertIn("No space left", err)
 
     @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
-    def test_failed_write_deletes_only_its_own_sam_template(self) -> None:
+    def test_failed_write_of_a_sam_template_deletes_nothing(self) -> None:
         book, theirs = self.root / "sam.xlsx", self.root / "theirs.xlsx"
+        theirs.write_bytes(b"theirs")
 
         class FullDisk(io.FileIO):
             def write(self, data: object) -> int:
-                if theirs.exists():
+                if sys.platform != "win32":  # an open file cannot be replaced there
                     os.replace(theirs, book)
                 raise OSError(errno.ENOSPC, "No space left on device")
 
@@ -441,12 +449,9 @@ class OverwriteTests(TempDirTest):
 
         with mock.patch.object(custom_sam, "open", open_full, create=True):
             code, err = run_cli("manage", "sam-template", str(book))
-            self.assertEqual((code, book.exists()), (2, False))
-            self.assertIn("No space left", err)
-            if sys.platform != "win32":  # an open file cannot be replaced there
-                theirs.write_bytes(b"theirs")
-                self.assertEqual(run_cli("manage", "sam-template", str(book))[0], 2)
-                self.assertEqual(book.read_bytes(), b"theirs")
+        self.assertEqual(code, 2)
+        self.assertIn("No space left", err)
+        self.assertEqual((theirs if theirs.exists() else book).read_bytes(), b"theirs")
 
     def test_setup_keeps_edited_model_files(self) -> None:
         project, argv = self.make_project()

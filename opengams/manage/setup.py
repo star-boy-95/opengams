@@ -900,7 +900,7 @@ def _swap_model_dir(staged_model: Path, project_path: Path, force: bool, metadat
     model = project_path / "model"
     holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(project_path)))
     old, new = holder / "old", holder / "new"
-    placing = False
+    placing = was_visible = False
     try:
         shutil.move(str(staged_model), str(new))
         with suppress(FileNotFoundError):  # a first setup
@@ -916,11 +916,13 @@ def _swap_model_dir(staged_model: Path, project_path: Path, force: bool, metadat
                 os.lstat(new)
             except FileNotFoundError:  # the new model is in place already
                 os.rename(model, new)
+                was_visible = True
             except OSError:  # unknown: if it is in place, the next rename fails and nothing is deleted
                 pass
         with suppress(FileNotFoundError):  # nothing was moved aside
             os.rename(old, model)  # if this fails, the error names the folder that still has the old model
-        shutil.rmtree(new, ignore_errors=True)
+        if not was_visible:  # otherwise someone may have saved a file in it already: leave it in the holder
+            shutil.rmtree(new, ignore_errors=True)
         with suppress(OSError):
             holder.rmdir()  # never rmtree: it must not delete an old model that is still there
         raise
