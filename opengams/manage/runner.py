@@ -2286,10 +2286,15 @@ def run_project(
         resolved_settings["jobs"] = jobs
 
     parallel_pct = 0.0
+    contributions: dict[str, float] = {}
 
     def parallel_progress(event: ProgressEvent) -> None:
         nonlocal parallel_pct
-        parallel_pct = max(parallel_pct, event.pct)
+        # Each worker reports a percentage offset by its position in the serial plan.
+        span = 100.0 / total_steps
+        own = event.pct - (event.step_index - 1) * span
+        contributions[event.step] = max(contributions.get(event.step, 0.0), own)
+        parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
     futures: dict[str, Future] = {}
