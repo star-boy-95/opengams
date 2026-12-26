@@ -128,7 +128,7 @@ Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
 | Code | Meaning |
 | --- | --- |
 | `0` | The command completed. As in GAMS, an infeasible or unbounded solve also exits `0`: read the model status in the listing or `--json` output. |
-| `1` | The model file was not found (`run`, `check`, `export`); `export` to LP/MPS of a file without `Solve`; `library show`/`run` without a name; `doctor` found the environment not ready; `manage sam-check` rejected the workbook; `manage run` did not complete or its checks failed. |
+| `1` | The model file was not found (`run`, `check`, `export`); `export` to LP/MPS of a file without `Solve`; `library show`/`run` without a name; `doctor` found the environment not ready; `manage sam-check` rejected the workbook; `manage run` did not complete or its checks failed; the reader of the output closed the pipe (`opengams run big.gms \| head`). |
 | `2` | Any other error, such as a compile or execution error, a missing solver, a port in use, or wrong command-line arguments. |
 
 ---

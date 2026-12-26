@@ -545,7 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m_setup.add_argument("--solver", default="ipopt", help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
     p_m_setup.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
-    p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if its files were edited")
+    p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if it was edited; deletes all of it, also a .git folder")
     p_m_setup.set_defaults(func=_cmd_manage_setup)
 
     p_m_run = manage_sub.add_parser("run", help="Run a MANAGE-WB project into a fresh immutable run folder")
@@ -606,7 +606,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_closed_pipe(exc: OSError) -> bool:
+    # Windows reports it as EINVAL (python/cpython#79935); a bad file name also gives EINVAL, but has a filename
+    return isinstance(exc, BrokenPipeError) or (
+        sys.platform == "win32" and exc.errno == errno.EINVAL and exc.filename is None
+    )
+
+
+def _discard_unwritten_output() -> None:
+    """Point closed streams at devnull, or Python fails again when it flushes them at exit."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.flush()
+        except OSError:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            os.dup2(devnull, stream.fileno())
+            os.close(devnull)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
+    try:
+        try:
+            return _run_command(argv)
+        finally:
+            if sys.stdout is not None:
+                sys.stdout.flush()  # a closed pipe can be handled here, but not at interpreter exit
+    except OSError as exc:
+        if _is_closed_pipe(exc):  # as in `opengams run big.gms | head`
+            _discard_unwritten_output()
+            return 1
+        print(f"OpenGAMS Error: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_command(argv: Optional[list[str]]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     # Show what put_utility, execute and solver notices log while a program runs
@@ -615,6 +649,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         return args.func(args)
     except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        if isinstance(exc, OSError) and _is_closed_pipe(exc):
+            raise
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
         return 2
 
