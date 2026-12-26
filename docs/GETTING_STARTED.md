@@ -12,7 +12,7 @@ OpenGAMS requires **Python 3.10+** and has **zero mandatory dependencies**.
 
 ```bash
 # Core engine (pure Python: language, runtime, built-in solvers, binary GDX v7, Studio)
-# Available on PyPI once published; to install from source run `pip install .`
+# To install from source instead, run `pip install .` in a checkout
 pip install opengams
 ```
 

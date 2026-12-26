@@ -3,7 +3,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](https://www.python.org/downloads/)
 [![Zero Core Dependencies](https://img.shields.io/badge/Dependencies-zero%20core-brightgreen.svg)](pyproject.toml)
-[![Release v0.4.0](https://img.shields.io/badge/Release-v0.4.0-orange.svg)](CHANGELOG.md)
+[![PyPI](https://img.shields.io/pypi/v/opengams)](https://pypi.org/project/opengams/)
 
 An open-source, MIT-licensed, zero-dependency implementation of the **General Algebraic Modeling System (GAMS)** ecosystem — combining a `.gms` compiler and preprocessor, built-in LP/MIP/NLP/MCP/MINLP solvers with exact automatic differentiation, optional high-performance external solver adapters, rational and interval solution verification, binary GDX v7 & Excel/Connect ETL, a Python modeling API (`OpenGAMSPy`), and an interactive **Studio & MIRO** web IDE.
 
@@ -37,7 +37,7 @@ Requires **Python 3.10+**.
 ### Install
 
 ```bash
-# Core engine (zero external dependencies; available on PyPI once published)
+# Core engine (zero external dependencies)
 pip install opengams
 
 # Optional extras
@@ -50,7 +50,7 @@ pip install "opengams[manage]"    # MANAGE-WB workflow stack (solvers + ipopt + 
 pip install "opengams[all]"       # All optional solver and Excel extras (solvers + scip + clarabel + ipopt + excel)
 ```
 
-To install from source (including before the first PyPI release):
+To install from source:
 
 ```bash
 pip install -e .                  # or: pip install -e ".[manage]" / ".[dev]"
