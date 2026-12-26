@@ -17,16 +17,23 @@ import ctypes
 import importlib
 import json
 import math
+import multiprocessing
 import os
+import queue
 import random
 import re
 import secrets
 import shutil
+import signal
+import sys
 import tempfile
+import threading
 import time
-from contextlib import contextmanager, suppress
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
@@ -346,6 +353,93 @@ def _single_thread_blas_openmp() -> Iterator[None]:
                 os.environ.pop(var, None)
             else:
                 os.environ[var] = prev_val
+
+
+def default_jobs() -> int:
+    """Use two workers only when the host has sufficient CPU and memory."""
+    cpu_count = getattr(os, "process_cpu_count", os.cpu_count)()
+    if (cpu_count or 1) < 2:
+        return 1
+    try:
+        memory = max(0, os.sysconf("SC_PAGE_SIZE")) * max(0, os.sysconf("SC_PHYS_PAGES"))
+    except (AttributeError, OSError, ValueError):
+        memory = 0
+    if not memory and sys.platform == "darwin":
+        size = ctypes.c_size_t(8)
+        capacity = ctypes.c_uint64()
+        with suppress(OSError, AttributeError):
+            sysctl = ctypes.CDLL(None).sysctlbyname
+            if sysctl(b"hw.memsize", ctypes.byref(capacity), ctypes.byref(size), None, 0) == 0:
+                memory = capacity.value
+    # A container can have a tighter limit than the host.
+    for limit_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        with suppress(OSError, ValueError):
+            memory = min(memory, int(Path(limit_path).read_text()))
+    return 2 if memory >= 16 * 1024**3 else 1
+
+
+def _validate_jobs(jobs: int) -> None:
+    if type(jobs) is not int or jobs < 1:
+        raise RunnerError("--jobs must be a positive integer")
+
+
+_worker_events: Any = None
+
+
+def _initialize_worker(events: Any) -> None:
+    global _worker_events
+    _worker_events = events
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    for var in _SINGLE_THREAD_ENV_VARS:
+        os.environ[var] = "1"
+
+
+@contextmanager
+def _worker_pool(jobs: int) -> Iterator[tuple[ProcessPoolExecutor, Any]]:
+    context = multiprocessing.get_context("spawn")
+    events = context.Queue()
+    try:
+        pool = ProcessPoolExecutor(
+            max_workers=jobs, mp_context=context, initializer=_initialize_worker, initargs=(events,)
+        )
+        try:
+            yield pool, events
+        finally:
+            # Keep draining while the child queue feeders and executor shut down.
+            # Unread events can otherwise block worker exit.
+            def drain() -> None:
+                while events.get() is not None:
+                    pass
+
+            drainer = threading.Thread(target=drain)
+            drainer.start()
+            try:
+                pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                events.put(None)
+                drainer.join()
+    finally:
+        events.close()
+
+
+def _await_scenario(
+    future: Future, events: Any, on_progress: Callable[[ProgressEvent], Any],
+    step_name: str, delivered: set[str],
+) -> tuple[StepResult, Optional[ProgressEvent]]:
+    # A result can arrive before its progress events on the separate queue.
+    while step_name not in delivered:
+        if future.done():
+            future.result()  # Surface executor failures even if no marker was sent.
+        try:
+            event = events.get(timeout=0.1)
+        except queue.Empty:
+            continue
+        if isinstance(event, str):
+            delivered.add(event)
+        else:
+            on_progress(event)
+    delivered.remove(step_name)
+    return future.result()
 
 
 def _validate_safe_identifier(value: str, label: str) -> str:
@@ -1243,6 +1337,46 @@ def _execute_step(
     return result, ctx, canonical_gdx
 
 
+def _run_scenario_worker(
+    source: Path, staging: Path, step_args: dict[str, Any]
+) -> tuple[StepResult, Optional[ProgressEvent]]:
+    completed = None
+
+    def progress(event: ProgressEvent) -> None:
+        nonlocal completed
+        if event.event == "step_completed":
+            completed = event
+        else:
+            _worker_events.put(event)
+
+    try:
+        _copy_clean_workspace(source, staging / "workspace")
+        result, _, _ = _execute_step(
+            **step_args, workdir=staging / "workspace", logs_dir=staging / "logs",
+            outputs_dir=staging / "outputs", progress_callback=progress,
+        )
+    except Exception as exc:
+        # Exceptions may carry runtime objects that cannot cross a process boundary.
+        result = getattr(exc, "step_result", None)
+        if result is None:
+            result = StepResult(step=step_args["step_name"], status="failed", wall_seconds=0.0,
+                                error=str(exc) or type(exc).__name__)
+    finally:
+        _worker_events.put(step_args["step_name"])
+    return result, completed
+
+
+def _publish_worker_file(path: Optional[str], directory: Path) -> Optional[str]:
+    if path is None:
+        return None
+    source = Path(path)
+    target = directory / source.name
+    if not source.is_file():
+        return None
+    source.replace(target)
+    return str(target)
+
+
 # ---------------------------------------------------------------------------
 # Item 6: Near-optimal SAM flat-valley sensitivity probing
 # ---------------------------------------------------------------------------
@@ -1393,6 +1527,158 @@ def _extract_sector_outputs(
         data.close()
 
 
+def _run_sensitivity_draw(
+    k: int, *, seed: int, sens_root: Path, proj_info: _ResolvedProject,
+    sam_path: Optional[Union[Path, str]], sam_file_arg: Optional[str],
+    country: str, to_year: int, run_id: str, started: float,
+    epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str],
+) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+    pert_seed = int(seed) + k * 997
+    rng = random.Random(pert_seed)
+    pert_dir = sens_root / f"pert_{k}"
+    pert_ws = pert_dir / "workspace"
+    pert_logs = pert_dir / "logs"
+    pert_out = pert_dir / "outputs"
+    _copy_clean_workspace(proj_info.model_dir, pert_ws)
+
+    if sam_path is not None:
+        spath = Path(sam_path).resolve()
+        if spath.is_file():
+            (pert_ws / "inputs").mkdir(parents=True, exist_ok=True)
+            shutil.copy2(spath, pert_ws / "inputs" / spath.name)
+
+    sam_obj_delta_rel: Optional[float] = None
+    applied_eta: Optional[float] = None
+    balanced_feasible = True
+
+    def _pert_solve(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
+        nonlocal sam_obj_delta_rel, applied_eta, balanced_feasible
+        if not _is_sam_balancing_problem("data", problem):
+            return solve_problem(problem, solver_name=solver_pref)
+
+        obj_eq_idx = _find_objective_equation_index(problem)
+        # First get nominal optimum cleanly under single-threaded deterministic tolerances
+        tight_prob = _with_tight_sam_options(
+            problem,
+            sam_tol=proj_info.sam_tol,
+            sam_constr_viol_tol=proj_info.sam_constr_viol_tol,
+        )
+        with _single_thread_blas_openmp():
+            nom_res = solve_problem(tight_prob, solver_name=solver_pref)
+        if not nom_res.has_feasible_solution or obj_eq_idx is None:
+            return nom_res
+
+        nom_obj = _evaluate_original_objective(problem, obj_eq_idx, nom_res.primal)
+        if nom_obj is None:
+            nom_obj = nom_res.objective_value
+
+        # Build deterministic perturbation direction over free non-objective variables
+        free_cols = [
+            v.col
+            for v in problem.variables
+            if v.col != problem.objective_col and v.lower < v.upper
+        ]
+        if not free_cols:
+            return nom_res
+
+        # k=0: positive uniform scale tilt; k=1: negative uniform scale tilt;
+        # k>=2: deterministic signed Rademacher/uniform direction
+        direction: dict[int, float] = {}
+        for col in free_cols:
+            scale = max(1.0, abs(nom_res.primal[col]))
+            if k == 0:
+                direction[col] = 1.0 / scale
+            elif k == 1:
+                direction[col] = -1.0 / scale
+            else:
+                direction[col] = rng.choice((-1.0, 1.0)) * rng.uniform(0.5, 1.0) / scale
+
+        # Adaptive damping guarantees perturbed point stays feasible & inside near-optimal envelope
+        obj_scale = max(abs(nom_obj) if nom_obj is not None else 0.0, 1e-6)
+        eta = float(epsilon) * obj_scale
+        for _ in range(6):
+            tilted = _build_tilted_problem(
+                tight_prob,
+                obj_eq_idx=obj_eq_idx,
+                direction=direction,
+                eta=eta,
+                start_x=nom_res.primal,
+            )
+            with _single_thread_blas_openmp():
+                cand = solve_problem(tilted, solver_name=solver_pref)
+            if cand.has_feasible_solution and cand.primal and nom_obj is not None:
+                # The runtime records the original model. Restore its objective before checking every row.
+                cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
+                if cand_obj is not None:
+                    primal = list(cand.primal)
+                    primal[problem.objective_col] = cand_obj
+                    rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
+                    if rel_delta <= obj_rel_tol and verify_primal_feasibility(problem, primal, feas_tol=1e-6)[0]:
+                        sam_obj_delta_rel = rel_delta
+                        applied_eta = eta
+                        return replace(cand, primal=primal, objective_value=cand_obj)
+            eta *= 0.25
+
+        balanced_feasible = False
+        raise RunnerError("No tilted SAM solve verified against the original model within the objective tolerance")
+
+    pert_outputs: dict[tuple[str, str], float] = {}
+    solved_ok = False
+    pert_err: Optional[str] = None
+    try:
+        _execute_step(
+            run_id=run_id,
+            step_name="data",
+            step_kind="data",
+            step_index=1,
+            total_steps=2,
+            workdir=pert_ws,
+            logs_dir=pert_logs,
+            outputs_dir=pert_out,
+            project=proj_info,
+            country=country,
+            to_year=to_year,
+            scenario=None,
+            sam_file=sam_file_arg,
+            progress_callback=None,
+            run_started_perf=started,
+            custom_solve_wrapper=_pert_solve,
+        )
+        _, _, pert_bau_gdx = _execute_step(
+            run_id=run_id,
+            step_name="baseline",
+            step_kind="baseline",
+            step_index=2,
+            total_steps=2,
+            workdir=pert_ws,
+            logs_dir=pert_logs,
+            outputs_dir=pert_out,
+            project=proj_info,
+            country=country,
+            to_year=to_year,
+            scenario=None,
+            sam_file=sam_file_arg,
+            progress_callback=None,
+            run_started_perf=started,
+        )
+        if pert_bau_gdx is not None and pert_bau_gdx.is_file():
+            pert_outputs = _extract_sector_outputs(pert_bau_gdx, symbol_candidates=sector_symbols)
+            solved_ok = bool(pert_outputs)
+    except Exception as exc:
+        pert_err = str(exc)
+
+    return {
+        "index": k,
+        "seed": pert_seed,
+        "eta": applied_eta,
+        "sam_obj_delta_rel": sam_obj_delta_rel,
+        "balanced_feasible": balanced_feasible,
+        "solved": solved_ok,
+        "max_sector_shift": 0.0,
+        "error": pert_err,
+    }, pert_outputs
+
+
 def run_sam_sensitivity(
     project_dir: Union[Path, str],
     run_dir: Union[Path, str],
@@ -1410,6 +1696,7 @@ def run_sam_sensitivity(
     min_level: float = 1e-6,
     progress_callback: Optional[Callable[[ProgressEvent], Any]] = None,
     run_id: str = "",
+    jobs: int = 1,
 ) -> SamSensitivityReport:
     """Probe flat-valley SAM sensitivity with deterministic near-optimal perturbations.
 
@@ -1419,6 +1706,7 @@ def run_sam_sensitivity(
     perturbed balanced SAM, and flags sectors whose baseline output shifts beyond
     ``threshold`` (default 5%) as an informational data-flatness finding (never an error).
     """
+    _validate_jobs(jobs)
     proj_info = _resolve_project_info(project_dir)
     rdir = Path(run_dir).resolve()
     base_gdx_path = Path(baseline_gdx).resolve()
@@ -1480,165 +1768,59 @@ def run_sam_sensitivity(
     all_sectors = sorted({sec for sec, _ in nominal_outputs})
     sector_shifts: dict[str, float] = {sec: 0.0 for sec in all_sectors}
 
-    for k in range(int(num_perturbations)):
-        pert_seed = int(seed) + k * 997
-        rng = random.Random(pert_seed)
-        pert_dir = sens_root / f"pert_{k}"
-        pert_ws = pert_dir / "workspace"
-        pert_logs = pert_dir / "logs"
-        pert_out = pert_dir / "outputs"
-        _copy_clean_workspace(proj_info.model_dir, pert_ws)
+    draw = partial(
+        _run_sensitivity_draw, seed=seed, sens_root=sens_root, proj_info=proj_info,
+        sam_path=sam_path, sam_file_arg=sam_file_arg, country=country, to_year=to_year,
+        run_id=run_id or rdir.name, started=started, epsilon=epsilon, obj_rel_tol=obj_rel_tol,
+        sector_symbols=tuple(sector_symbols),
+    )
+    count = int(num_perturbations)
+    with ExitStack() as stack:
+        parallel = jobs > 1 and count > 1
+        if parallel:
+            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".draws-", dir=sens_root)))
+            pool, _ = stack.enter_context(_worker_pool(min(jobs, count)))
+            parallel_draw = partial(draw, sens_root=staging)
+            futures = [pool.submit(parallel_draw, k) for k in range(count)]
 
-        if sam_path is not None:
-            spath = Path(sam_path).resolve()
-            if spath.is_file():
-                (pert_ws / "inputs").mkdir(parents=True, exist_ok=True)
-                shutil.copy2(spath, pert_ws / "inputs" / spath.name)
-
-        sam_obj_delta_rel: Optional[float] = None
-        applied_eta: Optional[float] = None
-        balanced_feasible = True
-
-        def _pert_solve(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
-            nonlocal sam_obj_delta_rel, applied_eta, balanced_feasible
-            if not _is_sam_balancing_problem("data", problem):
-                return solve_problem(problem, solver_name=solver_pref)
-
-            obj_eq_idx = _find_objective_equation_index(problem)
-            # First get nominal optimum cleanly under single-threaded deterministic tolerances
-            tight_prob = _with_tight_sam_options(
-                problem,
-                sam_tol=proj_info.sam_tol,
-                sam_constr_viol_tol=proj_info.sam_constr_viol_tol,
-            )
-            with _single_thread_blas_openmp():
-                nom_res = solve_problem(tight_prob, solver_name=solver_pref)
-            if not nom_res.has_feasible_solution or obj_eq_idx is None:
-                return nom_res
-
-            nom_obj = _evaluate_original_objective(problem, obj_eq_idx, nom_res.primal)
-            if nom_obj is None:
-                nom_obj = nom_res.objective_value
-
-            # Build deterministic perturbation direction over free non-objective variables
-            free_cols = [
-                v.col
-                for v in problem.variables
-                if v.col != problem.objective_col and v.lower < v.upper
-            ]
-            if not free_cols:
-                return nom_res
-
-            # k=0: positive uniform scale tilt; k=1: negative uniform scale tilt;
-            # k>=2: deterministic signed Rademacher/uniform direction
-            direction: dict[int, float] = {}
-            for col in free_cols:
-                scale = max(1.0, abs(nom_res.primal[col]))
-                if k == 0:
-                    direction[col] = 1.0 / scale
-                elif k == 1:
-                    direction[col] = -1.0 / scale
-                else:
-                    direction[col] = rng.choice((-1.0, 1.0)) * rng.uniform(0.5, 1.0) / scale
-
-            # Adaptive damping guarantees perturbed point stays feasible & inside near-optimal envelope
-            obj_scale = max(abs(nom_obj) if nom_obj is not None else 0.0, 1e-6)
-            eta = float(epsilon) * obj_scale
-            for _ in range(6):
-                tilted = _build_tilted_problem(
-                    tight_prob,
-                    obj_eq_idx=obj_eq_idx,
-                    direction=direction,
-                    eta=eta,
-                    start_x=nom_res.primal,
+        for k in range(count):
+            if parallel:
+                record, pert_outputs = futures[k].result()
+                target = sens_root / f"pert_{k}"
+                if target.exists():
+                    shutil.rmtree(target)
+                (staging / target.name).replace(target)
+            else:
+                record, pert_outputs = draw(k)
+            pert_max_shift = 0.0
+            for (sec, yr), nom_val in nominal_outputs.items():
+                if abs(nom_val) < min_level:
+                    continue
+                pval = pert_outputs.get((sec, yr))
+                if pval is None:
+                    continue
+                rel_shift = abs(pval - nom_val) / abs(nom_val)
+                pert_max_shift = max(pert_max_shift, rel_shift)
+                if rel_shift > sector_shifts.get(sec, 0.0):
+                    sector_shifts[sec] = rel_shift
+                    worst_per_sector[sec] = (rel_shift, yr or None, nom_val, pval, k)
+            record["max_sector_shift"] = round(float(pert_max_shift), 6)
+            pert_records.append(record)
+            if parallel:
+                _emit_progress(
+                    progress_callback,
+                    ProgressEvent(
+                        event="sensitivity_draw_completed",
+                        run_id=run_id or rdir.name,
+                        step="sam_sensitivity",
+                        step_index=1,
+                        total_steps=1,
+                        pct=100.0 * (k + 1) / count,
+                        message=f"Finished SAM sensitivity draw {k + 1} of {count}",
+                        status="completed" if record["solved"] else "failed",
+                        elapsed_seconds=time.perf_counter() - started,
+                    ),
                 )
-                with _single_thread_blas_openmp():
-                    cand = solve_problem(tilted, solver_name=solver_pref)
-                if cand.has_feasible_solution and cand.primal and nom_obj is not None:
-                    # The runtime records the original model. Restore its objective before checking every row.
-                    cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
-                    if cand_obj is not None:
-                        primal = list(cand.primal)
-                        primal[problem.objective_col] = cand_obj
-                        rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
-                        if rel_delta <= obj_rel_tol and verify_primal_feasibility(problem, primal, feas_tol=1e-6)[0]:
-                            sam_obj_delta_rel = rel_delta
-                            applied_eta = eta
-                            return replace(cand, primal=primal, objective_value=cand_obj)
-                eta *= 0.25
-
-            balanced_feasible = False
-            raise RunnerError("No tilted SAM solve verified against the original model within the objective tolerance")
-
-        pert_max_shift = 0.0
-        solved_ok = False
-        pert_err: Optional[str] = None
-        try:
-            _execute_step(
-                run_id=run_id or rdir.name,
-                step_name="data",
-                step_kind="data",
-                step_index=1,
-                total_steps=2,
-                workdir=pert_ws,
-                logs_dir=pert_logs,
-                outputs_dir=pert_out,
-                project=proj_info,
-                country=country,
-                to_year=to_year,
-                scenario=None,
-                sam_file=sam_file_arg,
-                progress_callback=None,
-                run_started_perf=started,
-                custom_solve_wrapper=_pert_solve,
-            )
-            _, _, pert_bau_gdx = _execute_step(
-                run_id=run_id or rdir.name,
-                step_name="baseline",
-                step_kind="baseline",
-                step_index=2,
-                total_steps=2,
-                workdir=pert_ws,
-                logs_dir=pert_logs,
-                outputs_dir=pert_out,
-                project=proj_info,
-                country=country,
-                to_year=to_year,
-                scenario=None,
-                sam_file=sam_file_arg,
-                progress_callback=None,
-                run_started_perf=started,
-            )
-            if pert_bau_gdx is not None and pert_bau_gdx.is_file():
-                pert_outputs = _extract_sector_outputs(pert_bau_gdx, symbol_candidates=sector_symbols)
-                solved_ok = bool(pert_outputs)
-                for (sec, yr), nom_val in nominal_outputs.items():
-                    if abs(nom_val) < min_level:
-                        continue
-                    pval = pert_outputs.get((sec, yr))
-                    if pval is None:
-                        continue
-                    rel_shift = abs(pval - nom_val) / abs(nom_val)
-                    if rel_shift > pert_max_shift:
-                        pert_max_shift = rel_shift
-                    if rel_shift > sector_shifts.get(sec, 0.0):
-                        sector_shifts[sec] = rel_shift
-                        worst_per_sector[sec] = (rel_shift, yr or None, nom_val, pval, k)
-        except Exception as exc:
-            pert_err = str(exc)
-
-        pert_records.append(
-            {
-                "index": k,
-                "seed": pert_seed,
-                "eta": applied_eta,
-                "sam_obj_delta_rel": sam_obj_delta_rel,
-                "balanced_feasible": balanced_feasible,
-                "solved": solved_ok,
-                "max_sector_shift": round(float(pert_max_shift), 6),
-                "error": pert_err,
-            }
-        )
 
     flagged: list[FlaggedSector] = []
     for sec in sorted(sector_shifts, key=lambda s: sector_shifts[s], reverse=True):
@@ -1802,6 +1984,7 @@ def run_project(
     trust_callback: Optional[Callable[[TrustPrompt], bool]] = None,
     progress_callback: Optional[Callable[[ProgressEvent], Any]] = None,
     sam_sensitivity: bool = False,
+    jobs: int = 1,
     skip_preflight: bool = False,
     preflight_fn: Optional[Callable[..., Any]] = None,
     reports_fn: Optional[Callable[..., Any]] = None,
@@ -1810,6 +1993,7 @@ def run_project(
     sensitivity_epsilon: float = DEFAULT_SENSITIVITY_EPSILON,
 ) -> RunResult:
     """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one)."""
+    _validate_jobs(jobs)
     proj_path = Path(project_dir).resolve()
 
     # 1. Fail-fast preflight BEFORE touching any files
@@ -2081,16 +2265,46 @@ def run_project(
     )
 
     state_steps: dict[str, Any] = state.setdefault("steps", {})
-    for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
+
+    def completed_checkpoint(step_name: str) -> Optional[Mapping[str, Any]]:
         prior = state_steps.get(step_name)
-        if (
-            resume_dir is not None
-            and isinstance(prior, Mapping)
-            and prior.get("status") == "completed"
-        ):
-            prior_gdx_raw = prior.get("output_gdx")
-            prior_gdx = Path(prior_gdx_raw) if prior_gdx_raw else None
-            if prior_gdx is None or prior_gdx.is_file():
+        if resume_dir is not None and isinstance(prior, Mapping) and prior.get("status") == "completed":
+            output = prior.get("output_gdx")
+            if not output or Path(output).is_file():
+                return prior
+        return None
+
+    parallel_scenarios = []
+    # Scenario names share filesystem paths on case-insensitive hosts.
+    if jobs > 1 and len({sc.casefold() for sc in safe_scenarios}) == len(safe_scenarios):
+        parallel_scenarios = [
+            (idx, name, scenario)
+            for idx, (name, kind, scenario) in enumerate(step_plan, start=1)
+            if kind == "scenario" and completed_checkpoint(name) is None
+        ]
+    if jobs > 1:
+        resolved_settings["jobs"] = jobs
+
+    parallel_pct = 0.0
+    contributions: dict[str, float] = {}
+
+    def parallel_progress(event: ProgressEvent) -> None:
+        nonlocal parallel_pct
+        # Each worker reports a percentage offset by its position in the serial plan.
+        span = 100.0 / total_steps
+        own = event.pct - (event.step_index - 1) * span
+        contributions[event.step] = max(contributions.get(event.step, 0.0), own)
+        parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
+        _emit_progress(progress_callback, replace(event, pct=parallel_pct))
+
+    futures: dict[str, Future] = {}
+    delivered: set[str] = set()
+    with ExitStack() as stack:
+        for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
+            prior = completed_checkpoint(step_name)
+            if prior is not None:
+                prior_gdx_raw = prior.get("output_gdx")
+                prior_gdx = Path(prior_gdx_raw) if prior_gdx_raw else None
                 restored = StepResult.from_dict(prior)
                 restored.resumed_from_checkpoint = True
                 step_results[step_name] = restored
@@ -2106,7 +2320,7 @@ def run_project(
                         step=step_name,
                         step_index=idx,
                         total_steps=total_steps,
-                        pct=(idx / max(1, total_steps)) * 100.0,
+                        pct=max(parallel_pct, (idx / max(1, total_steps)) * 100.0),
                         message=f"Skipping completed step {step_name} (resumed from checkpoint)",
                         status="skipped",
                         elapsed_seconds=time.perf_counter() - run_started_perf,
@@ -2114,120 +2328,150 @@ def run_project(
                 )
                 continue
 
-        # Mark step running in state.json atomically before execution
-        state_steps[step_name] = {
-            "step": step_name,
-            "status": "running",
-            "started_at": _utc_now_iso(),
-        }
-        state["status"] = "running"
-        state["updated_at"] = _utc_now_iso()
-        _atomic_write_json(run_dir / STATE_FILENAME, state)
-
-        # Isolate each scenario inside its own workspace copy of the post-baseline workspace;
-        # if resuming an incomplete 'data' step, start from a fresh clean model/ copy.
-        if step_kind == "scenario" and scenario_name is not None:
-            step_workdir = run_dir / "workspace_scenarios" / scenario_name
-            _copy_clean_workspace(workspace_dir, step_workdir)
-        else:
-            if step_kind == "data" and resume_dir is not None:
-                _copy_clean_workspace(project.model_dir, workspace_dir)
-                if resolved_sam is not None:
-                    ws_inputs = workspace_dir / "inputs"
-                    ws_inputs.mkdir(parents=True, exist_ok=True)
-                    snap_sam = run_dir / "inputs" / resolved_sam.name
-                    if snap_sam.is_file():
-                        shutil.copy2(snap_sam, ws_inputs / snap_sam.name)
-            step_workdir = workspace_dir
-
-        try:
-            sres, _, out_gdx = _execute_step(
-                run_id=run_id,
-                step_name=step_name,
-                step_kind=step_kind,
-                step_index=idx,
-                total_steps=total_steps,
-                workdir=step_workdir,
-                logs_dir=logs_dir,
-                outputs_dir=outputs_dir,
-                project=project,
-                country=safe_country,
-                to_year=safe_to_year,
-                scenario=scenario_name,
-                sam_file=staged_sam_name,
-                bridge_file=bridge_stem,
-                progress_callback=progress_callback,
-                run_started_perf=run_started_perf,
-            )
-            step_results[step_name] = sres
-            if step_kind == "baseline" and out_gdx is not None:
-                baseline_gdx = out_gdx
-            elif step_kind == "scenario" and scenario_name and out_gdx is not None:
-                scenario_gdxs[scenario_name] = out_gdx
-
+            # Mark step running in state.json atomically before execution
             state_steps[step_name] = {
-                **sres.to_dict(),
-                "completed_at": _utc_now_iso(),
+                "step": step_name,
+                "status": "running",
+                "started_at": _utc_now_iso(),
             }
-            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+            state["status"] = "running"
             state["updated_at"] = _utc_now_iso()
             _atomic_write_json(run_dir / STATE_FILENAME, state)
-        except BaseException as exc:
-            is_interrupt = isinstance(exc, KeyboardInterrupt)
-            final_status = "interrupted" if is_interrupt else "failed"
-            run_error = str(exc) or exc.__class__.__name__
-            attached_res = getattr(exc, "step_result", None)
-            if isinstance(attached_res, StepResult):
-                failed_rec = attached_res
+
+            parallel_step = step_kind == "scenario" and len(parallel_scenarios) > 1
+
+            # Isolate each scenario inside its own workspace copy of the post-baseline workspace;
+            # if resuming an incomplete 'data' step, start from a fresh clean model/ copy.
+            if step_kind == "scenario" and scenario_name is not None:
+                step_workdir = run_dir / "workspace_scenarios" / scenario_name
+                if not parallel_step:
+                    _copy_clean_workspace(workspace_dir, step_workdir)
             else:
-                failed_rec = StepResult(
-                    step=step_name,
-                    status="failed",
-                    wall_seconds=0.0,
-                    error=run_error,
-                )
-            step_results[step_name] = failed_rec
-            state_steps[step_name] = {
-                **failed_rec.to_dict(),
-                "failed_at": _utc_now_iso(),
-            }
-            state["status"] = final_status
-            state["error"] = run_error
-            with suppress(Exception):
-                state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
-            state["updated_at"] = _utc_now_iso()
-            _atomic_write_json(run_dir / STATE_FILENAME, state)
+                if step_kind == "data" and resume_dir is not None:
+                    _copy_clean_workspace(project.model_dir, workspace_dir)
+                    if resolved_sam is not None:
+                        ws_inputs = workspace_dir / "inputs"
+                        ws_inputs.mkdir(parents=True, exist_ok=True)
+                        snap_sam = run_dir / "inputs" / resolved_sam.name
+                        if snap_sam.is_file():
+                            shutil.copy2(snap_sam, ws_inputs / snap_sam.name)
+                step_workdir = workspace_dir
 
-            # Persist partial provenance even on failure / interruption (preserving solve records!)
-            partial_prov = build_provenance(
-                run_id=run_id,
-                project_dir=proj_path,
-                pinned_commit=project.pinned_commit,
-                manifest_sha256=live_manifest_sha256,
-                input_hashes=input_hashes,
-                settings=resolved_settings,
-                steps={k: v.to_dict() for k, v in step_results.items()},
-                created_at=created_at,
-                applied_patches=project.applied_patches,
-                source_mode=project.source_mode,
-                ipopt_info=ipopt_info,
-            )
-            write_provenance(run_dir, partial_prov)
-            _emit_progress(
-                progress_callback,
-                ProgressEvent(
-                    event="step_failed",
+            try:
+                step_args = dict(
                     run_id=run_id,
-                    step=step_name,
+                    step_name=step_name,
+                    step_kind=step_kind,
                     step_index=idx,
                     total_steps=total_steps,
-                    pct=((idx - 1) / max(1, total_steps)) * 100.0,
-                    message=f"Step {step_name} {final_status}: {run_error}",
-                    status=final_status,
-                    elapsed_seconds=time.perf_counter() - run_started_perf,
-                ),
-            )
-            raise
+                    project=project,
+                    country=safe_country,
+                    to_year=safe_to_year,
+                    scenario=scenario_name,
+                    sam_file=staged_sam_name,
+                    bridge_file=bridge_stem,
+                    run_started_perf=run_started_perf,
+                )
+                completed_event = None
+                if parallel_step:
+                    if not futures:
+                        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".scenarios-", dir=run_dir)))
+                        pool, events = stack.enter_context(_worker_pool(min(jobs, len(parallel_scenarios))))
+                        for planned_index, name, scenario in parallel_scenarios:
+                            args = dict(step_args, step_index=planned_index, step_name=name, scenario=scenario)
+                            futures[name] = pool.submit(_run_scenario_worker, workspace_dir, staging / str(planned_index), args)
+                    sres, completed_event = _await_scenario(
+                        futures[step_name], events, parallel_progress, step_name, delivered
+                    )
+                    staged_workspace = staging / str(idx) / "workspace"
+                    if staged_workspace.exists():
+                        step_workdir.parent.mkdir(parents=True, exist_ok=True)
+                        if step_workdir.exists():
+                            shutil.rmtree(step_workdir)
+                        staged_workspace.replace(step_workdir)
+                    sres.log_path = _publish_worker_file(sres.log_path, logs_dir)
+                    sres.output_gdx = _publish_worker_file(sres.output_gdx, outputs_dir)
+                    if sres.status == "failed":
+                        error = RunnerError(sres.error or f"Step {step_name} failed")
+                        error.step_result = sres
+                        raise error
+                    out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
+                else:
+                    sres, _, out_gdx = _execute_step(
+                        **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
+                        progress_callback=progress_callback,
+                    )
+                step_results[step_name] = sres
+                if step_kind == "baseline" and out_gdx is not None:
+                    baseline_gdx = out_gdx
+                elif step_kind == "scenario" and scenario_name and out_gdx is not None:
+                    scenario_gdxs[scenario_name] = out_gdx
+
+                state_steps[step_name] = {
+                    **sres.to_dict(),
+                    "completed_at": _utc_now_iso(),
+                }
+                state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+                state["updated_at"] = _utc_now_iso()
+                _atomic_write_json(run_dir / STATE_FILENAME, state)
+                if completed_event is not None:
+                    parallel_progress(completed_event)
+            except BaseException as exc:
+                is_interrupt = isinstance(exc, KeyboardInterrupt)
+                final_status = "interrupted" if is_interrupt else "failed"
+                run_error = str(exc) or exc.__class__.__name__
+                attached_res = getattr(exc, "step_result", None)
+                if isinstance(attached_res, StepResult):
+                    failed_rec = attached_res
+                else:
+                    failed_rec = StepResult(
+                        step=step_name,
+                        status="failed",
+                        wall_seconds=0.0,
+                        error=run_error,
+                    )
+                step_results[step_name] = failed_rec
+                state_steps[step_name] = {
+                    **failed_rec.to_dict(),
+                    "failed_at": _utc_now_iso(),
+                }
+                state["status"] = final_status
+                state["error"] = run_error
+                with suppress(Exception):
+                    state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+                state["updated_at"] = _utc_now_iso()
+                _atomic_write_json(run_dir / STATE_FILENAME, state)
+
+                # Persist partial provenance even on failure / interruption (preserving solve records!)
+                partial_prov = build_provenance(
+                    run_id=run_id,
+                    project_dir=proj_path,
+                    pinned_commit=project.pinned_commit,
+                    manifest_sha256=live_manifest_sha256,
+                    input_hashes=input_hashes,
+                    settings=resolved_settings,
+                    steps={k: v.to_dict() for k, v in step_results.items()},
+                    created_at=created_at,
+                    applied_patches=project.applied_patches,
+                    source_mode=project.source_mode,
+                    ipopt_info=ipopt_info,
+                )
+                write_provenance(run_dir, partial_prov)
+                _emit_progress(
+                    progress_callback,
+                    ProgressEvent(
+                        event="step_failed",
+                        run_id=run_id,
+                        step=step_name,
+                        step_index=idx,
+                        total_steps=total_steps,
+                        pct=max(parallel_pct, ((idx - 1) / max(1, total_steps)) * 100.0),
+                        message=f"Step {step_name} {final_status}: {run_error}",
+                        status=final_status,
+                        elapsed_seconds=time.perf_counter() - run_started_perf,
+                    ),
+                )
+                raise
 
     # 6. Optional flat-valley SAM sensitivity (informational finding only)
     sensitivity_report: Optional[SamSensitivityReport] = None
@@ -2258,6 +2502,7 @@ def run_project(
                 threshold=sensitivity_threshold,
                 progress_callback=progress_callback,
                 run_id=run_id,
+                jobs=jobs,
             )
 
     # 7. Write full provenance.json

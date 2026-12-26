@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import tempfile
 import unittest
+from concurrent.futures import Future
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -639,6 +642,117 @@ class TestImmutableRunsAndProgress(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 4. Interruption & --resume checkpointing tests
 # ---------------------------------------------------------------------------
+
+
+class TestParallelManage(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.project = _build_synthetic_project(Path(tmp.name), flat_curv="1e-4")
+        self.options = dict(country="SYN", to_year=2016, trust_model=True, skip_preflight=True)
+
+    def test_mock_pool_commits_in_order_and_resumes_after_failure(self) -> None:
+        from opengams.manage import runner
+
+        events = queue.Queue()
+        submissions = []
+        execution_order = []
+        real_execute = runner._execute_step
+
+        class ReversePool:
+            def submit(self, fn, *args):
+                future = Future()
+                submissions.append((future, fn, args))
+                if len(submissions) == 3:
+                    for pending, work, worker_args in reversed(submissions):
+                        execution_order.append(worker_args[-1]["step_name"])
+                        pending.set_result(work(*worker_args))
+                return future
+
+        @contextmanager
+        def pool(jobs):
+            self.assertEqual(jobs, 2)
+            run_dir = next((self.project / "runs").iterdir())
+            state = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertEqual(state["steps"]["baseline"]["status"], "completed")
+            with mock.patch.object(runner, "_worker_events", events):
+                yield ReversePool(), events
+
+        def fail_middle(**kwargs):
+            if kwargs["step_name"] == "scenario:numtest":
+                raise RunnerError("synthetic scenario failure")
+            return real_execute(**kwargs)
+
+        with (
+            mock.patch.object(runner, "_worker_pool", pool),
+            mock.patch.object(runner, "_execute_step", side_effect=fail_middle),
+            self.assertRaisesRegex(RunnerError, "synthetic scenario failure"),
+        ):
+            run_project(self.project, scenarios=("none", "numtest", "extra"), jobs=2, **self.options)
+
+        self.assertEqual(execution_order, ["scenario:extra", "scenario:numtest", "scenario:none"])
+        run_dir = next((self.project / "runs").iterdir())
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:none"]["status"], "completed")
+        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
+        self.assertFalse((run_dir / "outputs" / "scenario_extra.gdx").exists())
+        self.assertFalse(list(run_dir.glob(".scenarios-*")))
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        self.assertEqual(provenance["settings"]["jobs"], 2)
+        self.assertNotIn("scenario:extra", provenance["steps"])
+
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=1, **self.options)
+        self.assertEqual(list(resumed.scenario_gdxs), ["none", "numtest", "extra"])
+        self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
+        self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
+
+    def test_real_spawn_matches_serial_scenarios_and_sensitivity(self) -> None:
+        events = []
+        options = dict(
+            **self.options,
+            scenarios=("numtest", "none"),
+            sam_sensitivity=True,
+            sensitivity_epsilon=0.05,
+        )
+        serial = run_project(self.project, jobs=1, **options)
+        parallel = run_project(self.project, jobs=2, progress_callback=events.append, **options)
+        self.assertEqual(list(parallel.steps), list(serial.steps))
+        self.assertEqual(list(parallel.scenario_gdxs), ["numtest", "none"])
+        self.assertEqual(
+            [e.step for e in events if e.event == "step_completed"], list(serial.steps)
+        )
+        scenario_events = [e for e in events if e.step.startswith("scenario:")]
+        self.assertEqual(scenario_events[0].pct, 50.0)
+        self.assertEqual(scenario_events[-1].pct, 100.0)
+        self.assertEqual([e.pct for e in scenario_events], sorted(e.pct for e in scenario_events))
+        for name, parallel_gdx in parallel.scenario_gdxs.items():
+            serial_gdx = serial.scenario_gdxs[name]
+            self.assertEqual(
+                _read_gdx_levels(parallel_gdx, "xp", "er", "rgdpmp"),
+                _read_gdx_levels(serial_gdx, "xp", "er", "rgdpmp"),
+            )
+            self.assertTrue((parallel.run_dir / "workspace_scenarios" / name / "fromGuiToRun.gms").is_file())
+        for step, record in serial.steps.items():
+            # Solve summaries can include wall-clock durations.
+            p_record = parallel.steps[step]
+            self.assertEqual(record.status, p_record.status)
+            self.assertEqual(record.max_residual, p_record.max_residual)
+            self.assertEqual(record.total_solve_count, p_record.total_solve_count)
+        self.assertIsNotNone(serial.sam_sensitivity)
+        self.assertIsNotNone(parallel.sam_sensitivity)
+        self.assertEqual(parallel.sam_sensitivity.to_dict(), serial.sam_sensitivity.to_dict())
+
+    def test_jobs_option_and_validation(self) -> None:
+        from opengams.cli import build_parser
+
+        parser = build_parser()
+        for flag in ("-j", "--jobs"):
+            self.assertEqual(parser.parse_args(["manage", "run", ".", flag, "1"]).jobs, 1)
+        with self.assertRaisesRegex(RunnerError, "positive integer"):
+            run_project(self.project, jobs=0, **self.options)
+        self.assertFalse((self.project / "runs").exists())
 
 
 class TestResumeCheckpointing(unittest.TestCase):
