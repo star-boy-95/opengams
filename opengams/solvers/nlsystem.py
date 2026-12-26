@@ -623,14 +623,23 @@ class CompiledNLSystem:
         adj_edges: dict[int, tuple[list, list, list]] = defaultdict(lambda: ([], [], []))  # parent, factor, child
         pair: tuple[list, ...] = ([], [], [], [], [], [])  # node, second-partial index, slots, row, col
 
+        # Degrees above two (including non-polynomials) need the local curvature check.
+        degree = [1] * self.n + [0] * (size - self.n)
         for node in range(self.n, size):  # children always precede parents
             if node in self._sums:
                 edges = []
                 for child, coef in self._sums[node][1].items():
+                    degree[node] = max(degree[node], degree[child])
                     edges.append((child, 2 * size + len(coefs)))
                     coefs.append(coef)
             elif node in self._ops:
-                op, a, b, _ = self._ops[node]
+                op, a, b, param = self._ops[node]
+                if op == "*":
+                    degree[node] = min(3, degree[a] + degree[b])
+                elif op == "sqr" or (op == "powc" and param == 2):
+                    degree[node] = min(3, 2 * degree[a])
+                else:
+                    degree[node] = 3
                 edges = [(a, node)] if b < 0 else [(a, node), (b, size + node)]
             else:
                 continue
@@ -676,6 +685,7 @@ class CompiledNLSystem:
                 self._grad_steps.append((target[perm][starts], starts, factor[perm], source[perm]))
         self._adj_steps = [tuple(map(_ints, adj_edges[lvl])) for lvl in sorted(adj_edges, reverse=True)]
 
+        self._quadratic = max(degree, default=0) <= 2
         self.jac_rows = _ints([i for i, r in enumerate(self._roots) for _ in slots[r]])
         self.jac_cols = _ints([c for r in self._roots for c in slots[r]])
         self._jac_slots = _ints([s for r in self._roots for s in slots[r].values()])
@@ -690,13 +700,9 @@ class CompiledNLSystem:
 
         Sufficient, not necessary. A KKT point of such a problem is a global minimum.
         """
-        if not {op for op, *_ in self._forward} <= {"sum", "sqr", "*", "powc"}:
+        if not self._quadratic:
             return False
         vals = self.raw_hessian(x, lam)
-        # A polynomial's Hessian is constant iff it agrees at a random second point
-        other = np.asarray(x) + np.random.default_rng(1).uniform(1.0, 2.0, self.n)
-        if not np.array_equal(vals, self.raw_hessian(other, lam)):
-            return False
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
         margin[self.hess_rows[diag]] = vals[diag]
