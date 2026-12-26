@@ -102,6 +102,10 @@ class BuiltinStoppingTests(unittest.TestCase):
                 self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
 
     def test_exact_optima_are_confirmed(self):
+        # The multiplier found is off by 2e-4 here
+        _, result = solve("Variables x, y, u; Equations util, bud; util.. u =e= 0.4*log(x) + 0.6*log(y); bud.. 10*x + 20*y =l= 1000; "
+                          "x.lo = 0.1; y.lo = 0.1; x.l = 0.1; y.l = 0.1; Model m /all/; Solve m using nlp maximizing u;", "auglag")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
         for objective, best in (("sqr(log(1-x) - log(0.05))", 0.95), ("sqr(sqrt(1-x) - 0.2)", 0.96)):
             for other in ("", " + sqr(log(y) - log(0.05))"):  # leaves its domain on the other side
                 with self.subTest(objective=objective + other):
@@ -166,6 +170,13 @@ class IPOPTUnitTests(unittest.TestCase):
                                       f"x.l = {start}; w.l = 1; Model m /all/; Solve m using nlp minimizing z;", solver)
                     self.assertFalse(result.is_optimal, result.message)
 
+    def test_the_worst_point_of_a_tiny_objective_is_no_optimum(self):
+        context, result = solve(
+            "Positive Variables a, b; Variable z; Equations e, g; e.. z =e= 1e-9*(log(a) + log(b)); g.. a + b =e= 2e6; "
+            "a.lo = 1e3; b.lo = 1e3; a.l = 1e6; b.l = 1e6; Model m /all/; Solve m using nlp min z;")
+        if result.is_optimal:
+            self.assertAlmostEqual(min(level(context, result, name) for name in "ab"), 1e3, delta=1.0)
+
     def check_marginals(self, context, result):
         """c - A'y - rc = 0 in the model's own units, relative to the largest term of each variable."""
         problem = context.solves[-1].problem
@@ -191,15 +202,24 @@ class IPOPTUnitTests(unittest.TestCase):
                         self.check_marginals(context, result)
 
     def test_marginals_with_variables_in_other_units(self):
-        rescaled = 0
+        real, attempts = IPOPTSolver._solve, []
+
+        def tiny_steps_first(solver, problem):
+            attempt = real(solver, problem)
+            attempts.append(attempt)
+            if len(attempts) == 1:  # which IPOPT does here on its own, but not in every version
+                attempt.tiny_steps, attempt.result.model_status = True, ModelStatus.ERROR_UNKNOWN
+            return attempt
+
         for sense, sign in (("min", "1"), ("max", "(-1)")):
             for cap in (24500, 25000, 26000):
                 with self.subTest(sense=sense, cap=cap):
-                    context, result = solve(SAM % {"sense": sense, "sign": sign, "cap": cap}, "ipopt")
-                    if result.is_optimal:
-                        rescaled += "variables counted" in result.message
-                        self.check_marginals(context, result)
-        self.assertGreater(rescaled, 0)
+                    attempts.clear()
+                    with patch.object(IPOPTSolver, "_solve", tiny_steps_first):
+                        context, result = solve(SAM % {"sense": sense, "sign": sign, "cap": cap}, "ipopt")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertIn("variables counted", result.message)
+                    self.check_marginals(context, result)
 
     def test_equation_levels_after_a_change_of_units(self):
         # .l, .lo and .up are those of the row as written, with its constants on the right

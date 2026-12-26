@@ -959,13 +959,19 @@ def recheck_minimum(
     left = remaining(problem, started, first.iterations)
     if left is None:
         return False, False
+    sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+    x, duals, cost = np.array(result.primal), np.array(result.duals), sign * np.array(result.reduced_costs)
+    scaled = _scaled_objective(left, result.primal)
+    if scaled is not None:  # a descent of a tiny objective is below the tolerances
+        left, row, factor = scaled
+        col = problem.objective_col
+        x[col], duals[row], cost[col] = x[col] * factor, duals[row] / factor, cost[col] / factor
+        duals, cost = duals * factor, cost * factor
     with _LOCK:
         session = _Session(left, time.perf_counter() + float(left.options["reslim"]))  # type: ignore[arg-type]
-        sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
-        cost = sign * np.array(result.reduced_costs)
-        info = {"status": _SOLVED, "mult_g": np.array([-sign * result.duals[eq.row] for eq in session.system.rows]),
+        info = {"status": _SOLVED, "mult_g": np.array([-sign * duals[eq.row] for eq in session.system.rows]),
                 "mult_x_L": np.maximum(cost, 0.0), "mult_x_U": np.maximum(-cost, 0.0)}
-        run = _Run(np.array(result.primal), info, 0, 0.0)  # 0 iterations: no inertia evidence
+        run = _Run(x, info, 0, 0.0)  # 0 iterations: no inertia evidence
         run.leak = session._objective_leak(run)
         best, confirmed, _ = session.confirm_minimum(run, found_elsewhere=True)
     first.iterations += session.iterations
