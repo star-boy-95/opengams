@@ -221,37 +221,37 @@ def _infer_year_from_record(rec: Mapping[str, Any]) -> Optional[str]:
     return None
 
 
+def _count(value: Any) -> int:
+    """Malformed counts cannot establish that a solve was clean."""
+    try:
+        count = int(value)
+        if count >= 0 and (isinstance(value, str) or value == count):
+            return count
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return 1
+
+
 def _extract_violations_count(rec: Mapping[str, Any]) -> int:
     for key in ("primal_violations", "row_violations", "num_violations", "violations"):
-        if key in rec and rec[key] is not None:
-            val = rec[key]
-            if isinstance(val, (list, tuple, set)):
-                return len(val)
+        val = rec.get(key)
+        if val is not None:
+            count = len(val) if isinstance(val, (list, tuple, set)) else _count(val)
+            if count:
+                return count
+    for key in ("max_primal_violation", "max_residual"):
+        if rec.get(key) is not None:
             try:
-                return max(0, int(val))
-            except (TypeError, ValueError):
+                if not 0 <= float(rec[key]) <= 1e-6:
+                    return 1
+            except (TypeError, ValueError, OverflowError):
                 return 1
-    max_viol = rec.get("max_primal_violation")
-    if max_viol is None:
-        max_viol = rec.get("max_residual")
-    if max_viol is not None:
-        try:
-            fval = float(max_viol)
-            if not math.isfinite(fval) or fval > 1e-6:
-                return 1
-        except (TypeError, ValueError):
-            return 1
     return 0
 
 
 def _extract_num_infes(rec: Mapping[str, Any]) -> int:
-    for key in ("num_infes", "numinfes", "infeasibilities"):
-        if key in rec and rec[key] is not None:
-            try:
-                return max(0, int(rec[key]))
-            except (TypeError, ValueError):
-                return 1
-    return 0
+    return max((_count(rec[k]) for k in ("num_infes", "numinfes", "infeasibilities")
+                if rec.get(k) is not None), default=0)
 
 
 def _evaluate_record(rec: Mapping[str, Any]) -> tuple[bool, str, int, int, Optional[int]]:
@@ -266,8 +266,8 @@ def _evaluate_record(rec: Mapping[str, Any]) -> tuple[bool, str, int, int, Optio
     reasons: list[str] = []
     if m_code is None or m_code not in _CLEAN_MODEL_STATUSES:
         reasons.append(f"model status {_format_status_label(m_code, m_raw)}")
-    if s_code is not None and s_code != SolveStatus.NORMAL_COMPLETION.value:
-        reasons.append(f"solve status {s_code}")
+    if s_raw is not None and s_code != SolveStatus.NORMAL_COMPLETION.value:
+        reasons.append(f"solve status {s_code if s_code is not None else s_raw}")
     if feasible is False:
         reasons.append("no feasible solution")
     if viols > 0:

@@ -407,6 +407,8 @@ def validate_sam_workbook(
          from invalid negative production, consumption, or factor entries).
       7. Empty / zero-sum orphan accounts.
     """
+    if not math.isfinite(balance_tol) or balance_tol < 0:
+        raise OpenGAMSError("SAM balance tolerance must be finite and nonnegative")
     openpyxl = _require_openpyxl()
     path = Path(sam_path)
     issues: list[SamIssue] = []
@@ -817,8 +819,8 @@ def validate_sam_workbook(
                             )
 
                 # Scan matrix cells for numeric validity, unexpected negatives, sums, and orphans
-                row_sums: dict[str, float] = {low: 0.0 for low in row_map}
-                col_sums: dict[str, float] = {low: 0.0 for low in col_map}
+                rows: dict[str, list[float]] = {low: [] for low in row_map}
+                cols: dict[str, list[float]] = {low: [] for low in col_map}
                 row_nonzero: dict[str, bool] = {low: False for low in row_map}
                 col_nonzero: dict[str, bool] = {low: False for low in col_map}
 
@@ -949,9 +951,11 @@ def validate_sam_workbook(
                         if num != 0.0:
                             row_nonzero[r_low] = True
                             col_nonzero[c_low] = True
-                        row_sums[r_low] += num
-                        col_sums[c_low] += num
+                            rows[r_low].append(num)
+                            cols[c_low].append(num)
                         total_transactions += abs(num)
+                        if not math.isfinite(total_transactions):
+                            raise OpenGAMSError("SAM transaction total overflow")
 
                         # Unexpected negative entry check
                         if num < 0.0:
@@ -990,12 +994,16 @@ def validate_sam_workbook(
                 for r, disp, low in unique_rows:
                     if low not in col_map:
                         continue
-                    r_tot = row_sums[low]
-                    c_tot = col_sums[low]
-                    imbalance = r_tot - c_tot
+                    # A small net flow can disappear if the two totals are rounded separately.
+                    try:
+                        imbalance = math.fsum(rows[low] + [-v for v in cols[low]])
+                    except OverflowError as exc:
+                        raise OpenGAMSError(f"SAM totals overflow for account {disp!r}") from exc
                     max_imbalance = max(max_imbalance, abs(imbalance))
 
                     if abs(imbalance) > balance_tol:
+                        r_tot = math.fsum(rows[low])
+                        c_tot = math.fsum(cols[low])
                         issues.append(
                             SamIssue(
                                 severity="error",

@@ -15,6 +15,7 @@ import unittest
 import unittest.mock
 from pathlib import Path
 
+from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
@@ -314,6 +315,10 @@ class VerificationChecksTests(unittest.TestCase):
             ("retry solves", [solve(), solve(True)], True),
             ("chain solves", [solve(), solve(), solve(True)], True),
             ("no retry", [solve()], False),
+            ("unrecognized status", [solve(), solve(True, solve_status="unknown")], False),
+            ("interrupted incumbent", [solve(True, solve_status=3)], False),
+            ("contradictory counts", [solve(), solve(True, primal_violations=0, max_residual=1.0)], False),
+            ("nonfinite count", [solve(), solve(True, num_infes=math.inf)], False),
             ("retry fails", [solve(), solve()], False),
             ("retry only feasible", [solve(), solve(has_feasible_solution=True)], False),
             ("other model between", [solve(), solve(True, "cge_"), solve(True)], False),
@@ -689,6 +694,25 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
         report = validate_sam_workbook(sam_path)
         self.assertTrue(report.valid, report.format_text())
         self.assertEqual(report.errors, [])
+
+    def test_small_net_flows_survive_large_balanced_totals(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        wb = openpyxl.load_workbook(path)
+        ws = wb["SAM"]
+        for r in range(2, ws.max_row + 1):
+            for c in range(2, ws.max_column + 1):
+                ws.cell(r, c).value = 1e20 if r == c else 0
+        ws.cell(2, 3).value = 1
+        wb.save(path)
+        wb.close()
+        report = validate_sam_workbook(path)
+        self.assertFalse(report.valid)
+        self.assertEqual(report.max_imbalance, 1.0)
+        for tol in (math.nan, math.inf, -1):
+            with self.assertRaises(OpenGAMSError):
+                validate_sam_workbook(path, balance_tol=tol)
 
     def test_detects_unbalanced_accounts_with_exact_totals(self) -> None:
         import openpyxl
