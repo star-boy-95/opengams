@@ -45,7 +45,7 @@ from opengams.lang.ad import (
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
 from opengams.lang.evaluator import (
-    LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
+    DERIVED_ATTRS, LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
 )
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
@@ -103,7 +103,9 @@ UNUSED_ATTRS = {
 MODEL_RESULT_ATTRS = {
     "solvestat", "modelstat", "objval", "objest", "absgap", "relgap", "resusd", "resgen", "iterusd", "numvar", "numdvar",
     "numequ", "numnz", "numinfes", "suminfes", "maxinfes", "meaninfes", "numnopt", "nodusd", "numredef", "marginals", "line",
-    "procused", "linkused", "etsolve", "etsolver", "number", "handle",
+    "procused", "linkused", "etsolve", "etsolver", "number", "handle", "domusd", "etalg", "numdepnd", "numvarproj",
+    "numnlnz", "numnlins", "rescalc", "resderiv", "resin", "resout", "robj", "sysident", "sysver",
+    "rngbndmax", "rngbndmin", "rngmatmax", "rngmatmin", "rngrhsmax", "rngrhsmin",
 }
 # The values of m.procUsed
 MODEL_TYPE_NUMBERS = dict(zip(
@@ -2366,6 +2368,15 @@ class GAMSRuntime:
                 val = self._eval_numeric(item, env)
                 self.ctx.displays.append(DisplayRecord(stmt.line, "expr", val, dim=0))
 
+    def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> Mapping[Key, float]:
+        """What ``display`` shows for an attribute of a variable or equation."""
+        if attr in DERIVED_ATTRS:
+            keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
+            return {k: value for k in keys if (value := symbol.derived(attr, k)) or not symbol.domain}
+        if (attr or "l") not in FIELD_OPTIONS:
+            raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
+        return getattr(symbol, FIELD_OPTIONS[attr or "l"])
+
     def _format_symbol_for_display(self, ref: ast.SymbolRef, line: int) -> DisplayRecord:
         name = ref.name
         attr = ref.attr
@@ -2381,21 +2392,15 @@ class GAMSRuntime:
                     if k in v.upper and v.upper[k] == lo
                 }
             else:
-                table = {
-                    "l": v.level,
-                    "m": v.marginal,
-                    "lo": v.lower,
-                    "up": v.upper,
-                    "scale": v.scale,
-                    None: v.level,
-                }.get(attr, v.level)
+                table = self._attribute_table(v, attr, line)
             if not v.domain:
                 return DisplayRecord(line, label, table.get((), 0.0), dim=0)
             return DisplayRecord(line, label, dict(table), dim=self._domain_expanded_dim(v.domain, line))
 
         if name in self.ctx.eqs:
             eq = self.ctx.eqs[name]
-            table = {"l": eq.level, "m": eq.marginal, "scale": eq.scale, None: eq.level}.get(attr, eq.level)
+            eq.expand(self.ctx.members)
+            table = self._attribute_table(eq, attr, line)
             if not eq.domain:
                 return DisplayRecord(line, label, table.get((), 0.0), dim=0)
             return DisplayRecord(line, label, dict(table), dim=self._domain_expanded_dim(eq.domain, line))
@@ -2818,6 +2823,9 @@ class GAMSRuntime:
             elif eq.sense == EqSense.GE:
                 esym.lower[eq.indices] = eq.rhs
                 esym.upper[eq.indices] = INF
+            else:  # =n=
+                esym.lower[eq.indices] = -INF
+                esym.upper[eq.indices] = INF
 
         savepoint = self._model_option(msym, "savepoint")
         if savepoint:
@@ -2882,6 +2890,12 @@ class GAMSRuntime:
             "marginals": float(bool(result.duals or result.reduced_costs)), "line": float(job.line),
             "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
             "number": float(job.number), "handle": job.handle,
+            # no domain violations are counted, no bounds projected and no dependencies looked for
+            "domusd": 0.0, "numdepnd": 0.0, "numvarproj": 0.0, "etalg": result.solve_time,
+            "rescalc": 0.0, "resderiv": 0.0, "resin": 0.0, "resout": 0.0,
+            **dict.fromkeys(("numnlnz", "numnlins"), NA if any(not e.is_linear for e in problem.equations) else 0.0),
+            **dict.fromkeys(("robj", "sysident", "sysver", "rngbndmax", "rngbndmin", "rngmatmax", "rngmatmin",
+                             "rngrhsmax", "rngrhsmin"), NA),
         }
 
     # ------------------------------------------------------------------

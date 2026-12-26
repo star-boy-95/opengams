@@ -7,13 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Equation and variable attributes `.slacklo`, `.slackup`, `.slack`, `.infeas` (and `.range` for both), the model attributes `domUsd`, `etAlg`, `numDepnd`, `numNLIns`, `numNLNZ`, `numVarProj`, `rObj`, `rng*`, `res*`, `sysIdent`, `sysVer`, and `i.local` in sums and loops.
+
 ### Changed
 
+- **A missing `;` is a compile error**: a declaration, `option` or `abort` that runs into an assignment or equation definition (`Scalar demand` / `demand = 500;`) was accepted and the assignment silently lost. GAMS rejects it too.
+- Parser errors name tokens in words: `expected ')' but found ';'`.
 - `opengams manage sam-template` no longer overwrites an existing workbook, and `opengams manage setup` no longer replaces a `model/` folder with edited files; both take `--force`. `create_sam_template` takes `overwrite=True`.
 - `opengams run --ogdx file.gdx` writes binary GDX (it wrote JSON into the file); `export --format json` rejects a `.gdx` name.
 
 ### Fixed
 
+- **Python API: changed data reaches the next solve.** After `p["a"] = 7.0` (or a change of `x.up["a"]`, `x.l["a"]`), `solve()` and `to_gams()` returned the old model. A value that Python used as a plain number while an equation was built (`float()`, `math.sqrt`, an `if`; use `opengams.api.sqrt`, `exp`, `log`, `sqr`) and a changed set cannot be followed: the solve raises `ModelError` until the equation is defined again.
+- `display` of `c.lo`, `c.up`, `x.range` or an unknown attribute showed the level.
 - **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.
 - A busy `studio` or `manage ui` port, `run` on a directory and other file system errors are one-line errors.
 - `run` and `export` refuse to write their output over the model file.

@@ -113,7 +113,9 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 | Feature | Status | Test Coverage | Tracking Issue |
 |---|---|---|---|
 | Variable/equation `.l`, `.lo`, `.up`, `.fx`, `.m` | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
-| Variable/equation `.scale`, variable `.range` | Supported | `tests/test_m3_integration.py`, `tests/test_m4_semantics.py`. `.scale` can be read, assigned, killed and exchanged by GDX (not OGDX JSON). With `scaleOpt` set it is not passed to the solvers, which scale the model themselves; a notice says so | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Variable/equation `.range`, `.slacklo`, `.slackup`, `.slack`, `.infeas` | Supported | `tests/test_language_and_api.py`. Read only, as the GAMS User's Guide defines them, from `.l` and the bounds; `display` shows them. Equation bounds are known after a solve. `.stage` and `.prior` are not supported | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| `i.local` in the domain of `sum`, `prod`, `smin`, `smax` and `loop` | Supported | `tests/test_language_and_api.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
+| Variable/equation `.scale` | Supported | `tests/test_m3_integration.py`, `tests/test_m4_semantics.py`. `.scale` can be read, assigned, killed and exchanged by GDX (not OGDX JSON). With `scaleOpt` set it is not passed to the solvers, which scale the model themselves; a notice says so | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Set `.tl`, `.te`, `.val`, `.pos`, `.ord`, `.off`, `.len`, `.first`, `.last`, `.rev`; `x.ts` | Supported | `tests/test_m4_semantics.py` | [#15](https://github.com/star-boy-95/opengams/issues/15) |
 | Load domain projections `.dim1`–`.dim20` | Supported | `tests/test_m3_integration.py` | [#12](https://github.com/star-boy-95/opengams/issues/12) |
 | Model attributes, before and after a solve | Partly Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_m4_semantics.py`, `tests/test_m1_nonlinear.py`; listed below, any other raises an error | [#7](https://github.com/star-boy-95/opengams/issues/7), [#15](https://github.com/star-boy-95/opengams/issues/15), [#21](https://github.com/star-boy-95/opengams/issues/21) |
@@ -144,9 +146,9 @@ An attribute `m.x` counts before the option `x`; assigning `NA` returns to the o
 | `optFile`, `scaleOpt`, `cheat`, `cutOff`, `defPoint`, `priorOpt`, `tolInfeas`, `tolProj`, `tryInt` | attribute | Stored; the log says that they have no effect |
 | `tolInfRep`, `tolOpt`, `tryLinear`, `dictFile` | attribute | Stored, without effect |
 
-After a solve (all can be overwritten): `modelStat`, `solveStat`, `objVal`, `objEst`, `absGap`, `relGap`, `resUsd`, `resGen`, `etSolve`, `etSolver`, `iterUsd`, `nodUsd`, `numEqu`, `numVar`, `numDVar`, `numNZ`, `numInfes`, `sumInfes`, `maxInfes`, `meanInfes`, `numNOpt`, `numRedef`, `marginals`, `line`, `linkUsed`, `procUsed`, `number` and `handle`. `objEst`, `absGap` and `relGap` are `NA` if the solver gives no bound, as for every model without discrete variables, and `numNOpt` is `NA` unless the solution is optimal.
+After a solve (all can be overwritten): `modelStat`, `solveStat`, `objVal`, `objEst`, `absGap`, `relGap`, `resUsd`, `resGen`, `etSolve`, `etSolver`, `iterUsd`, `nodUsd`, `numEqu`, `numVar`, `numDVar`, `numNZ`, `numInfes`, `sumInfes`, `maxInfes`, `meanInfes`, `numNOpt`, `numRedef`, `marginals`, `line`, `linkUsed`, `procUsed`, `number`, `handle`, `domUsd`, `etAlg`, `numDepnd`, `numVarProj`, `numNLIns`, `numNLNZ`, `resCalc`, `resDeriv`, `resIn`, `resOut`, `rObj`, `rngBnd*`, `rngMat*`, `rngRhs*`, `sysIdent` and `sysVer`. No domain violations are counted, dependencies looked for or bounds projected, so `domUsd`, `numDepnd` and `numVarProj` are 0; `etAlg` is the solver's time and the four deprecated `res*` are 0. `numNLIns` and `numNLNZ` are 0 for a linear model and `NA` otherwise; `rObj`, `rng*`, `sysIdent` and `sysVer` are `NA`. `objEst`, `absGap` and `relGap` are `NA` if the solver gives no bound, as for every model without discrete variables, and `numNOpt` is `NA` unless the solution is optimal.
 
-Not supported, with an error: `zeroToEps`, `epsToZero`, `gdxUels`, `ECImplicitLoad`, `sys10`, `sys12`, `sys18`, `shuffle`; the attributes `domUsd`, `etAlg`, `numDepnd`, `numNLIns`, `numNLNZ`, `numVarProj`, `rObj`, `rng*`, `sysIdent` and `sysVer`.
+Not supported, with an error: `zeroToEps`, `epsToZero`, `gdxUels`, `ECImplicitLoad`, `sys10`, `sys12`, `sys18`, `shuffle`.
 
 ### Asynchronous solves
 

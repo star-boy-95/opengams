@@ -102,6 +102,14 @@ def _reject_unsupported(pre: PreprocessedSource) -> None:
             )
 
 
+def _describe(tok: Token) -> str:
+    """A token as an error message names it."""
+    if tok.kind in ("EOF", "NEWLINE"):
+        return "the end of the file" if tok.kind == "EOF" else "the end of the line"
+    return {"STRING": "the quoted string " + repr(tok.value), "CODE": "embedded code", "PUTBLOCK": "a put block"}.get(
+        tok.kind, repr(tok.value))
+
+
 class GAMSParser:
     def __init__(self, tokens: list[Token], pre: PreprocessedSource) -> None:
         self.tokens = tokens
@@ -189,8 +197,8 @@ class GAMSParser:
         tok = self.match(kind, value, skip_nl=skip_nl)
         if tok is None:
             got = self.peek()
-            exp = f"{kind}({value})" if value else kind
-            raise ParseError(f"Expected {exp}, got {got.kind}({got.value!r})", got.line, got.col)
+            exp = repr(value) if value else {"IDENT": "a name", "NUMBER": "a number", "STRING": "a quoted string"}[kind]
+            raise ParseError(f"expected {exp} but found {_describe(got)}", got.line, got.col)
         return tok
 
     def consume_optional_semicolon(self) -> None:
@@ -239,7 +247,7 @@ class GAMSParser:
             self.consume_optional_semicolon()
             return ast.PutBlockStmt(line=tok.line, lines=self.pre.put_blocks[tok.line])
         if tok.kind != "IDENT":
-            raise ParseError(f"Unexpected token {tok.value!r} at start of statement", tok.line, tok.col)
+            raise ParseError(f"Unexpected {_describe(tok)} at start of statement", tok.line, tok.col)
 
         kw = tok.value.lower()
 
@@ -513,9 +521,60 @@ class GAMSParser:
 
     def _expect_name(self) -> Token:
         """The name of a symbol being declared."""
+        self._reject_statement()
         tok = self.expect("IDENT")
         self.declared.add(tok.value.lower())
         return tok
+
+    def _reject_statement(self, at: Optional[int] = None, runs: str = "a declaration") -> None:
+        """Refuse an assignment or equation definition where a declaration goes on.
+
+        Without this it is read as a name with explanatory text and silently lost. Unquoted
+        text cannot start with "=" or ".." (GAMS User's Guide, "Explanatory text").
+        """
+        tokens = self.tokens
+        i = self.pos if at is None else at
+        name = tokens[i]
+        if name.kind != "IDENT":
+            return
+
+        def skip_group(i: int) -> int:
+            depth = 0
+            while tokens[i].kind != "EOF":
+                if tokens[i].kind == "PUNCT":
+                    depth += {"(": 1, ")": -1}.get(tokens[i].value, 0)
+                    if not depth:
+                        return i + 1
+                i += 1
+            return i
+
+        def skip_suffixes(i: int) -> int:  # .attr, (indices), .attr
+            while True:
+                if tokens[i].value == "." and tokens[i + 1].kind == "IDENT":
+                    i += 2
+                elif tokens[i].kind == "PUNCT" and tokens[i].value == "(":
+                    i = skip_group(i)
+                else:
+                    return i
+
+        i = skip_suffixes(i + 1)
+        while tokens[i].kind == "OP" and tokens[i].value == "$":
+            i += 1
+            while tokens[i].kind in ("IDENT", "NUMBER") or tokens[i].kind == "PUNCT" and tokens[i].value == "(":
+                i = skip_suffixes(i if tokens[i].kind == "PUNCT" else i + 1)
+        if tokens[i].kind == "NEWLINE":
+            i += 1
+        if tokens[i].kind != "OP" or tokens[i].value not in ("=", ".."):
+            return
+        if tokens[i].value == "..":  # "..." in a text is tolerated: an equation definition has a relation
+            for tok in itertools.islice(tokens, i, None):
+                if tok.value in ("=e=", "=l=", "=g=", "=n="):
+                    break
+                if tok.value == ";" or tok.kind == "EOF":
+                    return
+        what = "assignment" if tokens[i].value == "=" else "equation definition"
+        raise ParseError(
+            f"missing ';' before {name.value!r}: {runs} runs into an {what}", name.line, name.col)
 
     def parse_alias_decl(self) -> ast.AliasDecl:
         first = self.advance()
@@ -534,6 +593,8 @@ class GAMSParser:
             self.expect("PUNCT", ")")
             groups.append(names)
             self.match("PUNCT", ",")  # optional between groups
+        self.skip_newlines()
+        self._reject_statement()
         self.consume_optional_semicolon()
         return ast.AliasDecl(line=first.line, groups=groups)
 
@@ -708,6 +769,10 @@ class GAMSParser:
 
         if semi_tok is None:
             raise ParseError(f"Unterminated Table {name_tok.value!r} (missing ';')", name_tok.line, name_tok.col)
+
+        for at in range(raw_start_pos + 1, self.pos):
+            if self.tokens[at - 1].kind == "NEWLINE":  # "s=5" alone on a row would pass for blank cells
+                self._reject_statement(at)
 
         # Extract the exact source slice for the table body
         start_off = self.tokens[raw_start_pos].raw_offset
@@ -990,7 +1055,11 @@ class GAMSParser:
                 continue
             if self._ends_statement() or (items and self._at_keyword()):
                 break
-            key = self.expect("IDENT").value.lower()
+            new_line = items and self.tokens[self.pos - 1].kind == "NEWLINE"
+            key_tok = self.expect("IDENT")
+            key = key_tok.value.lower()
+            if new_line and key in self.declared:  # "s = 2" would pass for an option
+                self._reject_statement(self.pos - 1, "an option statement")
             val: Any = True
             kind = "flag"
             if self.match("OP", "="):
@@ -1011,7 +1080,7 @@ class GAMSParser:
                     if t.kind == "IDENT" and self.match("OP", ".", skip_nl=False):  # kill=x.l
                         val += "." + self.expect("IDENT", skip_nl=False).value.lower()
                 else:
-                    raise ParseError(f"Invalid option value {t.value!r}", t.line, t.col)
+                    raise ParseError(f"Invalid option value: {_describe(t)}", t.line, t.col)
             elif self.peek().kind == "OP" and self.peek().value in ("<", "<=", ">", ">="):
                 # GAMS projection / aggregation / permutation: option a < b; option a <= b; option a > b; option a >= b;
                 op = self.advance().value
@@ -1404,6 +1473,8 @@ class GAMSParser:
             self.skip_newlines()
             if self._ends_statement() or (not comma and self._at_keyword()):
                 break
+            if not comma and self.tokens[self.pos - 1].kind == "NEWLINE":  # "x = 1" would pass for a comparison
+                self._reject_statement(runs="an abort statement")
             items.append(self.parse_expr())
         self.consume_optional_semicolon()
         return ast.AbortStmt(line=kw.line, cond=_all_of(conds), message=msg, items=items, no_error=no_error)
@@ -1776,7 +1847,7 @@ class GAMSParser:
 
             return self._parse_symbol_ref()
 
-        raise ParseError(f"Unexpected token {tok.value!r} in expression", tok.line, tok.col)
+        raise ParseError(f"Unexpected {_describe(tok)} in expression", tok.line, tok.col)
 
     def _parse_aggregate(self) -> ast.AggregateExpr:
         fn_tok = self.advance()
@@ -1812,6 +1883,9 @@ class GAMSParser:
                 item = self._parse_index_arg()
                 if item.is_literal or item.lag_expr is not None:
                     raise ParseError("Expected a set or index in the domain of a loop or aggregation", item.line)
+                if self._at(".") and self.peek(1).value.lower() == "local":
+                    self.pos += 2
+                    item.local = True
                 items.append(item)
             self._parse_conditions(conds)
             if not (grouped and self.match("PUNCT", ",")):
@@ -1943,7 +2017,7 @@ class GAMSParser:
                 is_literal=True,
             )
 
-        raise ParseError(f"Invalid index argument {tok.value!r}", tok.line, tok.col)
+        raise ParseError(f"Invalid index argument: {_describe(tok)}", tok.line, tok.col)
 
 
 BUILTIN_FUNCTIONS = {

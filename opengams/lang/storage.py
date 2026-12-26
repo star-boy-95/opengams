@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterable, Optional
 from opengams.gdx.model import EPS, Key, is_eps
 from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
+from opengams.lang.arith import sub
 
 def subkey(positions: tuple[int, ...]) -> Callable[[Key], Key]:
     """Function that takes the labels at ``positions`` out of a key, always as a tuple."""
@@ -358,6 +359,29 @@ class _Levels:
         for values in self.fields():
             values.clear()
 
+    def bounds(self, key: Key) -> tuple[float, float]:
+        return self.lower[key], self.upper[key]  # type: ignore[attr-defined]
+
+    def derived(self, attr: str, key: Key) -> float:
+        """.range, .slacklo, .slackup, .slack or .infeas, as the GAMS User's Guide defines them."""
+        low, up = self.bounds(key)
+        if attr == "range":
+            return sub(up, low)
+        level = self.level[key]  # type: ignore[attr-defined]
+
+        def excess(a: float, b: float) -> float:
+            d = sub(a, b)
+            return d if d != d or d > 0 else 0.0  # NA and UNDF pass through
+
+        if attr == "slacklo":
+            return excess(level, low)
+        if attr == "slackup":
+            return excess(up, level)
+        a, b = (excess(level, low), excess(up, level)) if attr == "slack" else (excess(low, level), excess(level, up))
+        if a != a or b != b:
+            return a if a != a else b
+        return min(a, b) if attr == "slack" else max(a, b)
+
     def expand(self, members: Callable[[str], list[Key]]) -> None:
         """Make blanket defaults explicit, for output and card; ``members`` gives the elements of a domain set."""
         blanket = [values for values in self.fields() if values.blanket]
@@ -402,6 +426,9 @@ class VarSymbol(_Levels):
         low, up = self.default_bounds()
         self.lower.rebase(low)  # type: ignore[attr-defined]
         self.upper.rebase(up)  # type: ignore[attr-defined]
+
+    def bounds(self, key: Key) -> tuple[float, float]:
+        return self.effective_bounds(key)
 
     def effective_bounds(self, key: Key) -> tuple[float, float]:
         lo, up = self.lower[key], self.upper[key]
