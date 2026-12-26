@@ -289,7 +289,6 @@ class _Session:
         if local:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
-            options["max_iter"] = min(options["max_iter"], _LOCAL_ITERS)
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
@@ -301,7 +300,11 @@ class _Session:
                     continue
                 options[key_str] = val
 
+        cap = self.iterlim - self.iterations
+        if local:
+            cap = min(cap, _LOCAL_ITERS)
         try:
+            options["max_iter"] = max(0, min(int(options["max_iter"]), cap))
             for key, val in options.items():
                 nlp.add_option(key, val)
             with _one_thread():
@@ -420,12 +423,13 @@ class _Session:
         weak = values <= floor
         vectors = (basis.T @ tangent) * scale
         flat, positive = vectors[weak], vectors[~weak]
+
         # The positive coordinates can bend quadratically with the flat ones (Peano saddle).
         def corrected(d: Any) -> Any:
             if not len(positive):
                 return d, 0.0
             step = 1e-3
-            delta = t.raw_jacobian(x + step*d) + t.raw_jacobian(x - step*d) - 2*t.raw_jacobian(x)
+            delta = t.raw_jacobian(x + step * d) + t.raw_jacobian(x - step * d) - 2 * t.raw_jacobian(x)
             grad = np.bincount(t.jac_cols, weights=delta * lam[t.jac_rows], minlength=t.n)
             bend = -((positive @ grad) / (2 * step**2 * values[~weak])) @ positive
             return d, bend
@@ -439,7 +443,7 @@ class _Session:
         if len(flat) > 8:
             yield corrected(np.cos(np.arange(len(flat))) @ flat)
 
-    def _restore(self, point: Any, scale: Any, active: Any, fixed: Any) -> Any:
+    def _restore(self, point: Any, scale: Any, active: Any, fixed: Any, objective: Any) -> Any:
         """Damped minimum-norm steps onto binding and violated rows, respecting the box."""
         import numpy as np
 
@@ -450,7 +454,12 @@ class _Session:
             if not np.all(np.isfinite(g)):
                 return None
             rows = active | (g < self.cl) | (g > self.cu)
-            if not np.any(rows & (np.abs(g) > 1e-11)):
+            if objective is not None:
+                row, coef = objective
+                rows[row] = False
+            if not np.any(rows & (g != 0)):
+                if objective is not None:
+                    point[t.obj_col] -= g[row] / coef
                 return point
             count = np.count_nonzero(rows)
             if count > _DENSE or count * t.n > _DENSE**2:
@@ -465,6 +474,8 @@ class _Session:
                 return None
             error = g[rows] / norm
             if np.max(np.abs(error)) < 1e-12 and np.max(np.abs(g[rows])) < 1e-7:
+                if objective is not None:
+                    point[t.obj_col] -= g[row] / coef
                 return point
             delta = np.linalg.lstsq(a / norm[:, None], error, rcond=None)[0] * scale
             for damping in (1.0, 0.5, 0.25):
@@ -488,23 +499,44 @@ class _Session:
         active = (self.cl == self.cu) | (sign & (slack <= 1e-7 * norm) & (np.abs(lam) * norm > 1e-4))
         fixed = ((self.lb == self.ub) | ((x - self.lb <= 1e-7) & (run.info["mult_x_L"] > 1e-4))
                  | ((self.ub - x <= 1e-7) & (run.info["mult_x_U"] > 1e-4)))
+        # Restore an explicit objective last. Minimum-norm projection of z=f(x) alone
+        # can undo almost the entire step when f is steep.
+        objective = None
+        j = t.obj_col
+        slots = np.flatnonzero(t.jac_cols == j)
+        if (len(slots) == 1 and not np.isfinite(self.lb[j]) and not np.isfinite(self.ub[j])
+                and j not in t.hess_rows and j not in t.hess_cols):
+            row = t.jac_rows[slots[0]]
+            coef = t.raw_jacobian(x)[slots[0]]
+            if self.cl[row] == self.cu[row] and coef:
+                objective = row, coef
         start = t.objective(x)
+        # At a nearly active inequality the descending arc can follow the boundary
+        # even when a straight tangent step into the interior goes uphill.
+        near = active | (sign & (slack <= 1e-2 * norm) & (np.abs(lam) * norm > _OBJ_TOL))
+        paths = [active] if np.array_equal(active, near) else [active, near]
         for d, bend in self._directions(run, scale, active, fixed):
-            for sign in (1, -1):
-                previous = start
-                for power in range(-10, 5):
-                    if time.perf_counter() >= self.deadline:
-                        raise TimeoutError
-                    step = sign * 2.0**power
-                    point = self._restore(x + step*d + step**2*bend, scale, active, fixed)
-                    if point is None:
-                        break
-                    value = t.objective(point)
-                    if value > previous + 1e-9:
-                        break
-                    if start - value > _OBJ_TOL and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
-                        return point
-                    previous = min(previous, value)
+            for rows in paths:
+                for sign in (1, -1):
+                    previous = start
+                    best = None
+                    for power in range(-16, 5):
+                        if time.perf_counter() >= self.deadline:
+                            raise TimeoutError
+                        step = sign * 2.0**power
+                        trial = x + step * d + step**2 * bend
+                        point = self._restore(trial, scale, rows, fixed, objective)
+                        if point is None:
+                            break
+                        value = t.objective(point)
+                        if value > previous + 1e-9:
+                            break
+                        if value < previous and start - value > _OBJ_TOL:
+                            if verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
+                                best = point
+                        previous = min(previous, value)
+                    if best is not None:
+                        return best
         return None
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
@@ -540,15 +572,16 @@ class _Session:
             rounding = 64.0 * math.ulp(objective)
             better: Optional[_Run] = None
             unresolved = False
-            starts = self._perturbed_starts(run.x)
-            trials = [] if descent is None else [self.solve(descent)]
-            for i in range(3):
-                if i >= len(trials):
-                    start = next(starts, None)
-                    if start is None or self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
-                        break
-                    trials.append(self.solve(start, local=True))
-                trial = trials[i]
+            starts = list(self._perturbed_starts(run.x))
+            if descent is not None:
+                starts.insert(0, descent)
+            converged = len(starts) == 2
+            for start in starts:
+                if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
+                    converged = False
+                    break
+                trial = self.solve(start, local=True)
+                converged &= trial.status == _SOLVED
                 moved = np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x))))
                 drop = objective - (system.objective(trial.x) + trial.leak)
                 if drop > _OBJ_TOL:
@@ -562,7 +595,7 @@ class _Session:
                     return run, False, "found a feasible descent from the stationary point"
                 if unresolved:
                     return run, False, "a different point is equally good within the rounding error of the objective"
-                if large and not run.has_curvature_evidence and (len(trials) < 2 or any(t.status != _SOLVED for t in trials)):
+                if large and not run.has_curvature_evidence and not converged:
                     return run, False, "could not confirm that the stationary point is a local minimum"
                 return run, True, ""
             run = better
