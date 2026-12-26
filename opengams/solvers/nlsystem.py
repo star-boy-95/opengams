@@ -696,7 +696,7 @@ class CompiledNLSystem:
         self.hess_rows, self.hess_cols = np.divmod(keys, max(self.n, 1))
 
     def is_convex_quadratic(self, x: Any, lam: Any) -> bool:
-        """True only if the Lagrangian is proven convex: quadratic, with a diagonally dominant Hessian.
+        """Check convexity by diagonal dominance or nonnegative weights on squared affine terms.
 
         Sufficient, not necessary. A KKT point of such a problem is a global minimum.
         """
@@ -709,7 +709,15 @@ class CompiledNLSystem:
         off = np.abs(vals[~diag])
         margin -= np.bincount(self.hess_rows[~diag], weights=off, minlength=self.n)
         margin -= np.bincount(self.hess_cols[~diag], weights=off, minlength=self.n)
-        return bool(np.all(margin >= 0.0))
+        if np.all(margin >= 0.0):
+            return True
+        if not np.any(off):
+            return False
+        # A sum of squares can be rank deficient and far from diagonally dominant.
+        # The degree check above ensures the operands of these squares are affine.
+        adj = self._adjoints(lam)
+        return all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= 0))
+                   for op, out, *_ in self._forward)
 
     # ------------------------------------------------------------------
     # Evaluation (results are cached for the most recent x)
@@ -797,15 +805,20 @@ class CompiledNLSystem:
     def raw_jacobian(self, x: Any) -> Any:
         return self._gradients(x)[self._jac_slots]
 
+    def _adjoints(self, lam: Any) -> Any:
+        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=self._num_nodes)
+        with np.errstate(all="ignore"):
+            for parent, factor, child in self._adj_steps:
+                np.add.at(adj, child, adj[parent] * self._d[factor])
+        return adj
+
     def raw_hessian(self, x: Any, lam: Any) -> Any:
         """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
         g = self._gradients(x)
-        v, d, size = self._v, self._d, self._num_nodes
-        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=size)
+        v, size = self._v, self._num_nodes
+        adj = self._adjoints(lam)
         d2 = np.zeros(3 * size)
         with np.errstate(all="ignore"):
-            for parent, factor, child in self._adj_steps:
-                np.add.at(adj, child, adj[parent] * d[factor])
             for op, out, *args in self._forward:
                 if op == "sum":
                     continue

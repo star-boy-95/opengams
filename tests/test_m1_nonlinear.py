@@ -688,6 +688,13 @@ class TestIPOPTCertification(unittest.TestCase):
             setattr(session, limit, 0)
             self.assertFalse(session.confirm_minimum(session.solve(start))[1])
 
+    def test_signed_weights_of_non_diagonally_dominant_squares(self):
+        source = """Variables z,x,y; Equation e; e.. z =e= {sign}sqr(x+2*y);
+            Model m /all/; Solve m using NLP min z;"""
+        for sign, convex in (("", True), ("-", False)):
+            session, start = self.session(source.format(sign=sign), lambda *_: ([0.] * 3, [-1.]))
+            self.assertEqual(session._dual_bound(session.solve(start), start + 1) == 0, convex)
+
     def test_convex_bound_includes_row_bound_and_stationarity_errors(self):
         source = """Variables z, x; Equations e, c; e.. z =e= x; c.. x =g= 0; x.lo=0;
             Model m /all/; Solve m using NLP min z;"""
