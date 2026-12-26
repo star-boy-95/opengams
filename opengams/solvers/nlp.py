@@ -995,7 +995,38 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
         comp_tol = 1e-4 * max(1.0, obj_grad_norm)
-        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
+        # With income in currency units every gradient is tiny and passes the test above at any point. So stationarity
+        # must also hold per relative change of a variable, against the largest term that has to cancel. The gradient a
+        # step away gives the size where it vanishes, as in least squares.
+        size = [max(1.0, abs(v)) for v in x]
+        terms = [0.0] * n
+        scaled_rc = [1.0 if j == obj_col else 0.0 for j in range(n)]
+        nearby = [min(max(v + 0.1 * s, a), b) for v, s, a, b in zip(x, size, lo, up)]
+        for eq in problem.equations:
+            for point in (x, nearby):
+                try:
+                    slopes = eq.all_slopes(point)
+                except (EvaluationError, OverflowError, ValueError):
+                    continue
+                for j, g in slopes.items():
+                    terms[j] = max(terms[j], abs(duals[eq.row] * g))
+                    if point is x:
+                        scaled_rc[j] -= duals[eq.row] * g
+        scaled_inf = 0.0
+        for j in range(n):
+            if j == obj_col or lo[j] >= up[j]:  # the objective's row has a term of 1 in any unit, hiding all others
+                continue
+            viol = sense_sign * scaled_rc[j]
+            if x[j] <= lo[j] + min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = min(viol, 0.0)
+            if x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = max(viol, 0.0)
+            scaled_inf = max(scaled_inf, abs(viol) * size[j])
+        magnitude = max((t * s for j, (t, s) in enumerate(zip(terms, size)) if j != obj_col), default=0.0)
+        kkt_ok = (
+            (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
+            and scaled_inf <= 1e-4 * magnitude and comp_viol <= 1e-4 * magnitude
+        )
         inner_converged = (
             converged
             or last_lbfgs_status == "converged"

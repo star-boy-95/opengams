@@ -32,7 +32,7 @@ from opengams.ir import (
     without_large_offsets,
     zero_tolerance,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, remap_columns
 from opengams.solvers._ipopt_capi import (
     IpoptCProblem,
     IpoptLibraryError,
@@ -41,7 +41,7 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.mcp import mcp_result, start_point
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
 
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
@@ -49,6 +49,7 @@ __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 _MAX_ITERATIONS = -1
 _SOLVED = 0
 _ACCEPTABLE = 1
+_TINY_STEP = 3  # "search direction becomes too small"
 _DIVERGING = 4
 _SQUARE_FEASIBLE = 6  # "feasible point for square problem found"
 
@@ -860,6 +861,78 @@ def _reduced_problem(
     return reduced, frozenset(at_bound)
 
 
+# An objective whose terms are all below this is too small for IPOPT's absolute tolerances to tell points apart
+_TINY_OBJECTIVE = 1e-2
+
+
+def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[tuple[OptimizationProblem, int, float]]:
+    """The model with a tiny objective counted in smaller units, the row that defines it and the factor. Else None.
+
+    The size is the largest objective gradient per relative change of a variable, at the start, at x and near x. A
+    least squares objective is small at x only, a constant or dummy one has no size at all; both stay as they are.
+    """
+    col = problem.objective_col
+    free = [replace(v, lower=-math.inf, upper=math.inf) if v.col == col else v for v in problem.variables]
+    row, coef, rest = _find_eliminable_obj_eq(replace(problem, variables=free))
+    if row is None:
+        return None
+    eq = problem.equations[row]
+    size = 0.0
+    # A step away shows the size where the gradient vanishes, as at a minimum that the start already is
+    nearby = [min(max(value + 0.01 * max(1.0, abs(value)), v.lower), v.upper) for value, v in zip(x, problem.variables)]
+    for point in ([v.initial for v in problem.variables], x, nearby):
+        try:
+            grad = eq.all_slopes(point)
+        except (EvaluationError, OverflowError, ValueError):
+            continue
+        size = max(size, max((abs(g / coef) * max(1.0, abs(point[j])) for j, g in grad.items() if j != col), default=0.0))
+    if not 1e-100 < size < _TINY_OBJECTIVE:
+        return None
+    factor = 1.0 / size
+    if rest is None:
+        coeffs = {j: c if j == col else c * factor for j, c in eq.linear_coeffs.items()}
+        eq = replace(eq, linear_coeffs=coeffs, rhs=eq.rhs * factor, exact=None)
+    else:
+        node = NLBinOp("+", NLBinOp("*", NLConst(factor), rest), NLBinOp("*", NLConst(coef), NLVar(col)))
+        eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
+    variables = [
+        replace(v, lower=v.lower * factor, upper=v.upper * factor, initial=x[col] * factor) if v.col == col
+        else replace(v, initial=x[v.col])
+        for v in problem.variables
+    ]
+    rows = [eq if other.row == row else other for other in problem.equations]
+    return replace(problem, variables=variables, equations=rows), row, factor
+
+
+def _variable_sizes(problem: OptimizationProblem, x: list[float]) -> dict[int, float]:
+    """The size of each variable that is large enough for another unit to help. The objective keeps its own."""
+    sizes = {v.col: max(abs(x[v.col]), abs(v.initial)) for v in problem.variables if v.col != problem.objective_col}
+    if any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
+        return {}  # a row without its expression cannot be rewritten
+    return {col: size for col, size in sizes.items() if 100.0 < size < math.inf}
+
+
+def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, float]) -> OptimizationProblem:
+    """The same model with x[col] = sizes[col] * u[col], starting at x. Rows, and so their marginals, are unchanged."""
+    written = {col: NLBinOp("*", NLConst(size), NLVar(col)) for col, size in sizes.items()}
+    rows: list[EquationIR] = []
+    for eq in problem.equations:
+        if eq.nl_node is not None:
+            used = eq.nl_node.referenced_vars()
+            if used & sizes.keys():
+                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
+                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
+        elif eq.linear_coeffs.keys() & sizes.keys():
+            eq = replace(eq, linear_coeffs={col: c * sizes.get(col, 1.0) for col, c in eq.linear_coeffs.items()}, exact=None)
+        rows.append(eq)
+    variables = [
+        replace(v, lower=v.lower / sizes.get(v.col, 1.0), upper=v.upper / sizes.get(v.col, 1.0),
+                initial=x[v.col] / sizes.get(v.col, 1.0))
+        for v in problem.variables
+    ]
+    return replace(problem, variables=variables, equations=rows)
+
+
 class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
@@ -874,8 +947,90 @@ class IPOPTSolver(SolverBackend):
     def solve(self, problem: OptimizationProblem) -> SolveResult:
         with _LOCK:
             if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
-                return self._solve(problem)
-            return without_large_offsets(problem, self._solve)
+                return self._solve_in_units(problem)
+            return without_large_offsets(problem, self._solve_in_scale)
+
+    def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
+        """Solve again with a tiny objective scaled up: what IPOPT reported for it as it was proves nothing."""
+        started = time.perf_counter()
+        first = self._solve_in_units(problem)
+        if problem.problem_type == ProblemType.MCP or not first.primal or first.model_status == ModelStatus.UNBOUNDED:
+            return first
+        scaled = _scaled_objective(problem, first.primal)
+        if scaled is None:
+            return first
+        model, row, factor = scaled
+        left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
+        iterations = max(0, int(problem.options.get("iterlim", 100000)) - first.iterations)  # type: ignore[call-overload]
+        result = self._solve_in_units(replace(model, options={**problem.options, "reslim": max(left, 0.0), "iterlim": iterations}))
+        result.iterations += first.iterations
+        result.solve_time = time.perf_counter() - started
+        result.message += f"; objective scaled by {factor:.0e}"
+        if result.primal:
+            col = problem.objective_col
+            result.primal[col] /= factor
+            result.objective_value = result.primal[col]
+            result.equation_levels = [_equation_level(eq, result.primal) for eq in problem.equations]
+            result.duals = [lam if i == row else lam / factor for i, lam in enumerate(result.duals)]
+            result.reduced_costs = [rc / factor for rc in result.reduced_costs]
+            return result
+        if first.is_optimal:
+            first.solve_status, first.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+        first.message += f"; the objective is too small for the solver tolerances, and solving it scaled failed: {result.message}"
+        return first
+
+    def _solve_in_units(self, problem: OptimizationProblem) -> SolveResult:
+        """After IPOPT's steps became too small, as with values in units of 1e6, solve once more counted by their size.
+
+        Only after that: a point that the descent check declined must not get a second chance to pass it.
+        """
+        started = time.perf_counter()
+        first = self._solve(problem)
+        if problem.problem_type == ProblemType.MCP or "; the values differ by many" not in first.message:
+            return first
+        sizes = _variable_sizes(problem, first.primal)
+        if not sizes:
+            return first
+        left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
+        iterations = max(0, int(problem.options.get("iterlim", 100000)) - first.iterations)  # type: ignore[call-overload]
+        model = _in_units(problem, first.primal, sizes)
+        result = self._solve(replace(model, options={**problem.options, "reslim": max(left, 0.0), "iterlim": iterations}))
+        if result.is_optimal and result.primal:
+            x = [min(max(value * sizes.get(v.col, 1.0), v.lower), v.upper)
+                 for value, v in zip(result.primal, problem.variables)]
+            result.reduced_costs = [rc / sizes.get(col, 1.0) for col, rc in enumerate(result.reduced_costs)]
+            if verify_primal_feasibility(problem, x, feas_tol=1e-6)[0] and (  # as written, not as rewritten
+                problem.problem_type == ProblemType.CNS or problem.num_vars <= _SMALL
+                or self._no_descent(problem, x, result, started + float(problem.options.get("reslim", 60.0)))  # type: ignore[arg-type]
+            ):
+                result.primal = x
+                result.equation_levels = [_equation_level(eq, x) for eq in problem.equations]
+                if problem.problem_type != ProblemType.CNS:
+                    result.objective_value = x[problem.objective_col]
+                result.iterations += first.iterations
+                result.solve_time = time.perf_counter() - started
+                result.message += "; variables counted in units of their size"
+                return result
+        return first
+
+    @staticmethod
+    def _no_descent(problem: OptimizationProblem, x: list[float], result: SolveResult, deadline: float) -> bool:
+        """The descent check in the model's own variables, for large models.
+
+        Those are confirmed without restarts, on inertia evidence which a solve in other units cannot be trusted for:
+        it passes inflections. Small models are confirmed by restarts anyway.
+        """
+        import numpy as np
+
+        session = _Session(problem, deadline)
+        sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
+        cost = sign * np.array(result.reduced_costs)
+        info = {"status": _SOLVED, "mult_g": np.array([-sign * result.duals[eq.row] for eq in session.system.rows]),
+                "mult_x_L": np.maximum(cost, 0.0), "mult_x_U": np.maximum(-cost, 0.0)}
+        run = _Run(np.array(x), info, 1, 1.0)  # no inertia evidence, so the restarts must back it up
+        run.leak = session._objective_leak(run)
+        best, confirmed, _ = session.confirm_minimum(run)
+        return confirmed and best is run
 
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         import numpy as np
@@ -949,6 +1104,8 @@ class IPOPTSolver(SolverBackend):
                     result.duals[eq.row] = -sign * lam
                 result.reduced_costs = (sign * (run.info["mult_x_L"] - run.info["mult_x_U"])).tolist()
         result.solve_time = time.perf_counter() - t0
+        if run.status == _TINY_STEP and not certified:
+            result.message += "; the values differ by many orders of magnitude: set .scale or state the model in other units"
         return result
 
     def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:

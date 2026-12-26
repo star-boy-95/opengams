@@ -250,11 +250,15 @@ Blocks are transactional: all symbols are stored or none. Full agent option list
 | --- | --- | --- | --- |
 | `LP`, `RMIP` | `highs` → `scipy` → `scip` → `clarabel` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `scip`, `clarabel`, `glpk` |
 | `MIP` | `highs` → `scipy` → `scip` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `scip`, `glpk` |
-| `QCP` | `auglag` for ≤ 500 vars & eqs, then `ipopt` if that confirms no solution; `ipopt` → `scip` → `clarabel` → `auglag` above 500 | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
-| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `auglag` for ≤ 500 vars & eqs, then `ipopt` if that confirms no solution; `ipopt` → `scip` → `auglag` above 500 (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
-| `CNS` | `ipopt` if installed; else `mcp` for ≤ 500 eqs (errors above 500 without IPOPT) | `mcp` | `ipopt` |
+| `QCP` | `ipopt`; if not installed, `auglag` for ≤ 500 vars & eqs, else `scip` → `clarabel` → `auglag` | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
+| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `ipopt`; if not installed, `auglag` for ≤ 500 vars & eqs, else `scip` → `auglag` (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
+| `CNS` | `ipopt` if installed, then `mcp` if that fails on ≤ 500 eqs; else `mcp` (errors above 500 without IPOPT) | `mcp` | `ipopt` |
 | `MCP` | `ipopt` alone for > 500 eqs; else `mcp` falling back to `ipopt` | `mcp` | `ipopt` |
 | `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `scip`, `bonmin` (executable on `PATH`) |
+
+On a nonlinear model of up to 500 variables and equations, IPOPT first gets at most 3000 iterations (its own default). If it confirms no solution, `auglag` gets the remaining `reslim`, and its result is used only if it is optimal.
+
+**Units.** IPOPT's tolerances are absolute, so OpenGAMS changes units where that matters and reports results in yours: an objective whose gradient per relative change of a variable is below 0.01 is solved again scaled up (marginal utilities of 1e-8 are normal with income in currency units), and after a failure, variables above 100 are solved again counted in units of their size. A model whose values differ by many orders of magnitude can still be refused: set `.scale` or state it in other units. The built-in `auglag` also judges stationarity per relative change of a variable. It does not converge on many models in large units and then reports `7 Intermediate Nonoptimal`; install IPOPT for those.
 
 ### Verification Semantics to Know
 

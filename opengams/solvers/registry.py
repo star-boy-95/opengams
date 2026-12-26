@@ -67,6 +67,9 @@ _DEFINITE = (
     ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
+SMALL_NLP = 500  # the built-in NLP solver is impractical beyond this many rows or columns
+IPOPT_FIRST_ITERS = 3000
+
 _UNSETTLED = (
     ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
 )
@@ -178,12 +181,11 @@ class SolverRegistry:
         elif ptype in (ProblemType.MINLP, ProblemType.MIQCP):
             return self._solvers["minlp"]
         elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP):
-            # auglag's dense pure-Python iterations are impractical beyond a few hundred rows or columns
-            is_large = problem.num_vars > 500 or problem.num_eqs > 500
-            if is_large:
-                prefs = ("ipopt", "scip", "clarabel", "auglag") if ptype == ProblemType.QCP else ("ipopt", "scip", "auglag")
+            # IPOPT is faster and converges on more models; auglag's dense pure-Python iterations suit small ones only
+            if problem.num_vars <= SMALL_NLP and problem.num_eqs <= SMALL_NLP:
+                prefs = ("ipopt", "auglag")
             else:
-                prefs = ("auglag",)
+                prefs = ("ipopt", "scip", "clarabel", "auglag") if ptype == ProblemType.QCP else ("ipopt", "scip", "auglag")
             for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
@@ -228,23 +230,41 @@ class SolverRegistry:
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
-        result = self._solve(problem, solver_name)
-        if (
-            result.solver_name == "auglag" and (not solver_name or solver_name.lower() == "auto")
-            and result.model_status in _UNSETTLED and self._solvers["ipopt"].is_available()
-        ):  # the built-in solver is the default for small models, but IPOPT converges on more of them
+        # A small NLP has a second solver, so IPOPT gets its own default iteration limit before that one has a turn
+        is_auto = not solver_name or solver_name.lower() == "auto"
+        second_chance = (
+            is_auto and problem.problem_type not in NO_OBJECTIVE_TYPES and problem.problem_type != ProblemType.MCP
+            and problem.num_vars <= SMALL_NLP and problem.num_eqs <= SMALL_NLP
+        )
+        capped = (
+            second_chance and problem.problem_type in NONLINEAR_TYPES and self._solvers["ipopt"].is_available()
+            and int(problem.options.get("iterlim", 100000)) > IPOPT_FIRST_ITERS  # type: ignore[call-overload]
+        )
+        first = replace(problem, options={**problem.options, "iterlim": IPOPT_FIRST_ITERS}) if capped else problem
+        result = self._solve(first, solver_name)
+
+        def again(name: str) -> Optional[SolveResult]:
             left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
-            if left > 0.0:
-                second = self._solve(replace(problem, options={**problem.options, "reslim": left}), "ipopt")
-                if second.is_optimal:
-                    second.message = f"auglag did not confirm a solution; using 'ipopt' instead; {second.message}"
-                    result = second
+            return self._solve(replace(problem, options={**problem.options, "reslim": left}), name) if left > 0.0 else None
+
+        if (
+            second_chance and result.solver_name == "ipopt"
+            and result.model_status in (*_UNSETTLED, ModelStatus.NO_SOLUTION)  # more equations than free variables
+            and result.solve_status != SolveStatus.RESOURCE_INTERRUPT
+        ):  # the built-in solver sometimes settles a small model that IPOPT cannot
+            second = again("auglag")
+            if second and second.is_optimal:
+                second.message = f"ipopt did not confirm a solution; using 'auglag' instead; {second.message}"
+                result = second
+            elif capped and result.iterations >= IPOPT_FIRST_ITERS:
+                result = again("ipopt") or result
         if (
             problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
             and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
-            and misjudged_rows(problem, result.primal, rounding=False)
+            and result.solve_status != SolveStatus.RESOURCE_INTERRUPT
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
-            exact = self._solve(problem, "mcp")
+            left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
+            exact = self._solve(replace(problem, options={**problem.options, "reslim": max(left, 0.0)}), "mcp")
             result = exact if exact.is_optimal else result
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
