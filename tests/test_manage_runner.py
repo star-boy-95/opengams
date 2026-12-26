@@ -785,12 +785,25 @@ class TestProvenance(unittest.TestCase):
         """
         with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
             project = _build_synthetic_project(self.root / "changes")
-        with mock.patch.object(provenance, "compute_max_residual", wraps=provenance.compute_max_residual) as check:
+        import gc
+        import weakref
+
+        checked = []
+        compute = provenance.compute_max_residual
+
+        def count(problem, primal):
+            if problem.model_name == "other":
+                gc.collect()
+                self.assertIsNone(checked[-4](), "the first probe's equation graph is still retained")
+            checked.append(weakref.ref(problem))
+            return compute(problem, primal)
+
+        with mock.patch.object(provenance, "compute_max_residual", count):
             result = run_project(project, country="SYN", to_year=2015, scenarios=(),
                                  trust_model=True, skip_preflight=True)
         records = result.steps["baseline"].solves
         self.assertEqual([s["objective_value"] for s in records[-5:]], [1, 4, 5, 7, 8])
-        self.assertEqual(check.call_count, sum(len(step.solves) for step in result.steps.values()))
+        self.assertEqual(len(checked), sum(len(step.solves) for step in result.steps.values()))
 
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
         custom_sam = self.root / "custom_syn_sam.gdx"
