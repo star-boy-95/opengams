@@ -1147,6 +1147,19 @@ class IndexedLevels(unittest.TestCase):
         self.assertEqual(ctx.params["after"].values, {("b",): 1})
         self.assertEqual(ctx.params["cleared"].values, {})
 
+    def test_bulk_updates_refresh_an_existing_level_guard(self):
+        ctx = run_gams("""
+            Set i /a,b/; Variable x(i); Parameters before(i), after(i);
+            before(i)$x.l(i) = 1;
+            x.l(i) = ord(i);
+            after(i)$x.l(i) = 1;
+        """)
+        self.assertEqual(ctx.params["before"].values, {})
+        self.assertEqual(ctx.params["after"].values, {("a",): 1, ("b",): 1})
+        field = ctx.vars["x"].level
+        field.update({("a",): 0.0, ("b",): -0.0})
+        self.assertEqual(field.active.values, {("b",)})
+
     def test_cached_guard_through_blankets_and_fixes(self):
         with mock.patch.object(evaluator, "BLANKET_SIZE", 1):
             ctx = run_gams("""

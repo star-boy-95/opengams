@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterable, Optional
 from opengams.gdx.model import EPS, Key, is_eps
 from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
+from opengams.lang.arith import is_true
 
 def subkey(positions: tuple[int, ...]) -> Callable[[Key], Key]:
     """Function that takes the labels at ``positions`` out of a key, always as a tuple."""
@@ -272,7 +273,7 @@ class ActiveKeys:
     """Explicit keys of a level field whose values satisfy a dollar condition."""
 
     def __init__(self, values: Field) -> None:
-        self.values = {key for key, value in values.items() if value or is_eps(value)}
+        self.values = {key for key, value in values.items() if is_true(value)}
         self.keys = Keys()
 
     def update(self, key: Key, active: bool) -> None:
@@ -317,7 +318,7 @@ class Field(dict[Key, float]):
         if value - value != 0.0:
             self.special = True
         if (active := getattr(self, "_active", None)) is not None:
-            active.update(key, bool(value) or is_eps(value))
+            active.update(key, is_true(value))
 
     def __delitem__(self, key: Key) -> None:
         super().__delitem__(key)
@@ -342,6 +343,9 @@ class Field(dict[Key, float]):
         return self[key]
 
     def update(self, *args: Any, **kwargs: float) -> None:
+        if self._active is None:
+            super().update(*args, **kwargs)
+            return
         for key, value in dict(*args, **kwargs).items():
             self[key] = value
 
