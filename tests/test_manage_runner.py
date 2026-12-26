@@ -765,6 +765,33 @@ class TestProvenance(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.proj = _build_synthetic_project(self.root)
 
+    def test_one_fresh_summary_per_solve(self) -> None:
+        from opengams.manage import provenance
+
+        # Reuse the same names after changing a level, bound, parameter and equation.
+        extra = """
+            scalar shift /1/; variables inputLevel, cost; equations first, second;
+            first.. cost =g= inputLevel.l + shift;
+            second.. cost =g= inputLevel.l + shift + 1;
+            model probe /first/, other /second/;
+            solve probe using lp minimizing cost;
+            inputLevel.l = 3;
+            solve probe using lp minimizing cost;
+            cost.lo = 5;
+            solve probe using lp minimizing cost;
+            shift = 4;
+            solve probe using lp minimizing cost;
+            solve other using lp minimizing cost;
+        """
+        with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
+            project = _build_synthetic_project(self.root / "changes")
+        with mock.patch.object(provenance, "compute_max_residual", wraps=provenance.compute_max_residual) as check:
+            result = run_project(project, country="SYN", to_year=2015, scenarios=(),
+                                 trust_model=True, skip_preflight=True)
+        records = result.steps["baseline"].solves
+        self.assertEqual([s["objective_value"] for s in records[-5:]], [1, 4, 5, 7, 8])
+        self.assertEqual(check.call_count, sum(len(step.solves) for step in result.steps.values()))
+
     def test_provenance_json_completeness_including_custom_sam_hash(self) -> None:
         custom_sam = self.root / "custom_syn_sam.gdx"
         custom_sam.write_bytes(b"GAMSGDX-SYNTHETIC-CUSTOM-SAM")
