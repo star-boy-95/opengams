@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Equation and variable attributes `.slacklo`, `.slackup`, `.slack`, `.infeas` (and `.range` for both), the model attributes `domUsd`, `etAlg`, `numDepnd`, `numNLIns`, `numNLNZ`, `numVarProj`, `rObj`, `rng*`, `res*`, `sysIdent`, `sysVer`, and `i.local` in sums and loops.
+
 ### Changed
 
+- **A missing `;` is a compile error** where a declaration, table or `abort` runs into an assignment or equation definition (`Scalar demand` / `demand = 500;`): the statement was silently lost. Explanatory text cannot start with `=` or `..`, as in GAMS.
+- Parser errors name tokens in words: `expected ')' but found ';'`.
 - `opengams manage sam-template` no longer overwrites an existing workbook, and `opengams manage setup` no longer replaces a `model/` folder with edited files; both take `--force`. `create_sam_template` takes `overwrite=True`.
 - **Default nonlinear solver**: IPOPT, when installed, now solves `NLP`, `QCP`, `DNLP`, `RMINLP` and `RMIQCP` models of every size; `auglag` used to take those of up to 500 variables and equations, and was slower. On such a model IPOPT first gets at most 3000 iterations; if it confirms no solution, `auglag` gets what is left of `iterlim` and `reslim`, and an optimum of `auglag` counts only if IPOPT's descent check finds no better point next to it.
 - `opengams run --ogdx file.gdx` writes binary GDX (it wrote JSON into the file); `export --format json` rejects a `.gdx` name.
 
 ### Fixed
 
+- `display` of `c.lo`, `c.up`, `x.range` or an unknown attribute showed the level. The default bounds of a scalar variable showed as 0.
+- Nonlinear equations with constant terms: `.l`, `.lo` and `.up` now put all constants of the sum on the right, as GAMS does (`e.. sqr(x) + 1 =l= 20 + y;` showed `.l = x**2 - y - 19`, `.up = 0`; now `x**2 - y` and `19`).
+- Python API: building a large `Sum` takes linear instead of quadratic time.
 - **`manage setup` run again** no longer deletes a `.git` in `model/`, moves away a file named `model`, or loses `model/` on Ctrl-C; a full disk is reported as such, without retries.
 - `opengams run big.gms | head` ends quietly with exit code 1. `manage sam-template` does not write through a dangling link.
 - **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.

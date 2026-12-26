@@ -34,6 +34,7 @@ from opengams.lang.ad import (
     NLUnaryOp,
     SymExpr,
     _to_nl,
+    additive_constant,
     format_affine_equation,
     remap_columns,
     sym_add,
@@ -165,11 +166,27 @@ class ConstraintSpec:
 
 def Sum(iterable: Iterable[Any]) -> PyExpr:
     """Sum an iterable of OpenGAMSPy expressions (e.g. `Sum(c[i,j]*x[i,j] for i in I for j in J)`)."""
-    acc: Optional[PyExpr] = None
-    for item in iterable:
-        expr = PyExpr.wrap(item)
-        acc = expr if acc is None else (acc + expr)
-    return acc if acc is not None else PyExpr(sym_const(0.0), "0")
+    terms = [PyExpr.wrap(item) for item in iterable]
+    if len(terms) < 2:
+        return terms[0] if terms else PyExpr(sym_const(0.0), "0")
+    # As the chain t0 + t1 + ... gives it, without copying the partial sums
+    total = terms[0].inner
+    if isinstance(total, AffineExpr):
+        total = total.copy()
+    exact = terms[0].exact
+    for term in terms[1:]:
+        exact = NLBinOp("+", exact, term.exact)
+        inner = term.inner
+        if isinstance(total, AffineExpr) and isinstance(inner, AffineExpr):
+            total.const += inner.const
+            for col, c in inner.coeffs.items():
+                total.coeffs[col] = total.coeffs.get(col, 0.0) + c
+                if total.coeffs[col] == 0.0:
+                    del total.coeffs[col]  # a variable that comes back goes to the end
+        else:
+            total = sym_add(total.prune() if isinstance(total, AffineExpr) else total, inner)
+    text = "(" * (len(terms) - 1) + terms[0].gams_text + "".join(f" + {t.gams_text})" for t in terms[1:])
+    return PyExpr(total.prune() if isinstance(total, AffineExpr) else total, text, exact)
 
 
 def exp(e: Any) -> PyExpr:
@@ -721,6 +738,7 @@ class Model:
                         indices=key,
                         sense=spec.sense,
                         rhs=rhs_const,
+                        level_shift=additive_constant(remapped_node, rhs_const),
                         is_linear=False,
                         nl_node=remapped_node,
                         nl_eval=lambda xv, n=remapped_node: n.eval_and_grad(xv),
@@ -790,7 +808,7 @@ class Model:
         for eq in prob.equations:
             esym = self.container.equations[eq.symbol]
             if eq.row < len(res.equation_levels):
-                esym.l[eq.indices] = res.equation_levels[eq.row]
+                esym.l[eq.indices] = res.equation_levels[eq.row] - eq.level_shift
             else:
                 esym.l.pop(eq.indices, None)
             if eq.row < len(res.duals):

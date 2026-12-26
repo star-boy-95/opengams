@@ -61,6 +61,7 @@ class IndexArg(Node):
     lag_expr: Optional[Expr] = None
     circular: bool = False
     is_literal: bool = False
+    local: bool = False  # i.local: controlled anew even where i already is
 
 
 @dataclass
