@@ -999,8 +999,8 @@ class IPOPTSolver(SolverBackend):
         started = time.perf_counter()
         attempt = self._solve_in_units(problem)
         first = attempt.result
-        if (problem.problem_type == ProblemType.MCP or not first.primal or attempt.rejected
-                or first.model_status in (ModelStatus.UNBOUNDED, ModelStatus.LOCALLY_INFEASIBLE)):
+        definite = first.model_status in (ModelStatus.UNBOUNDED, ModelStatus.LOCALLY_INFEASIBLE)
+        if definite or attempt.rejected or not first.primal:
             return first
         scaled = _scaled_objective(problem, first.primal)
         if scaled is None:

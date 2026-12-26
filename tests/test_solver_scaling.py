@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import unittest
 
 from unittest.mock import patch
@@ -199,6 +200,23 @@ class IPOPTUnitTests(unittest.TestCase):
                         rescaled += "variables counted" in result.message
                         self.check_marginals(context, result)
         self.assertGreater(rescaled, 0)
+
+    def test_equation_levels_after_a_change_of_units(self):
+        # .l, .lo and .up are those of the row as written, with its constants on the right
+        for source, old, new, note, expected in (
+            (CURVED % {"budget": "1e6"}, "Model m /all/;",
+             "Equation row; row.. sqr(c1/1e5) + 5 =l= 3*c1/1e5 + 30; Model m /all/;", "objective scaled", (10.0, -math.inf, 25.0)),
+            (CGE % {"how": "cns", "obj": ""}, "eqx(i).. x(i) =e= ", "eqx(i).. x(i) + 5 =e= 6 + ", "variables counted", (1.0, 1.0, 1.0)),
+        ):
+            with self.subTest(note=note):
+                self.assertIn(old, source)
+                row = "row" if "Equation row" in new else "eqx.%s('agr')"
+                read = "".join(f" Scalar {key}; {key} = {row % key if '%' in row else f'{row}.{key}'};" for key in ("l", "lo", "up"))
+                context, result = solve(source.replace(old, new) + read, "ipopt")
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertIn(note, result.message)
+                for key, value in zip(("l", "lo", "up"), expected):
+                    self.assertAlmostEqual(context.params[key].get(()), value, places=4, msg=key)
 
     def test_definite_verdicts_are_kept(self):
         for source, solver, status in (
