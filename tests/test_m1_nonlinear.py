@@ -593,7 +593,7 @@ class TestIPOPTCertification(unittest.TestCase):
     def test_incomplete_probes_require_returning_restarts(self):
         from unittest.mock import patch
 
-        for n in (1, 501):
+        for n in (1, 501, 2001):
             source = f"""Set i /1*{n}/; Variables z,x(i); Equation e;
                 e.. z =e= power(x('1'),4) + sum(i$(ord(i)>1),sqr(x(i)));
                 Model m /all/; Solve m using NLP min z;"""
@@ -601,12 +601,27 @@ class TestIPOPTCertification(unittest.TestCase):
             initial = session.solve(start)
             with patch.object(session, "_restore", return_value=None):
                 self.assertTrue(session.confirm_minimum(initial)[1])
+                moved = session.solve(start)
+                moved.x[1] = 1e-3
+                with patch.object(session, "solve", return_value=moved):
+                    self.assertFalse(session.confirm_minimum(initial)[1])
                 for status in (-1, 2, -13):
                     trial = session.solve(start)
                     trial.info["status"] = status
                     with patch.object(session, "solve", return_value=trial) as solve:
                         self.assertFalse(session.confirm_minimum(initial)[1])
                         self.assertEqual(solve.call_count, 2)
+
+    def test_restart_on_flat_face_with_dependent_active_rows(self):
+        source = """Variables z,x,y; Equations e,c,d;
+            e.. z =e= x*y; c.. x*y =e= 0; d.. x =g= 0;
+            x.lo=0; y.lo=-1; y.up=1; Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([0., 1e-10, 0.5], [-1., 0., -0.25]))
+        initial = session.solve(start)
+        initial.info["mult_x_L"] = start.copy()
+        initial.info["mult_x_L"][1] = 0.25
+        probe = session._probe(initial, start + 1)
+        self.assertEqual(probe.face_start.tolist(), [0., 1e-10, -1.])
 
     def test_negative_curvature_survives_a_failed_probe_and_two_returns(self):
         from unittest.mock import patch

@@ -207,6 +207,7 @@ class _Probe:
     """A completed search with no descent is distinct from a broken path."""
 
     descent: Any = None
+    face_start: Any = None
     weak: bool = False
     incomplete: bool = False
     negative: bool = False
@@ -430,6 +431,17 @@ class _Session:
         rank = np.count_nonzero(s > math.sqrt(eps) * max(s, default=0.0))
         tangent = vt[rank:]
         if not len(tangent):
+            # Dependent rows can pin a coordinate only through roundoff in a
+            # bound variable. If the rows are affine on this face, a feasible
+            # endpoint gives a whole flat segment for a restart.
+            if rank < len(a) and np.any(fixed) and not np.any(free[r] & free[c]):
+                for bound in (self.lb, self.ub):
+                    point = np.where(free & np.isfinite(bound), bound, x)
+                    if t.obj_col >= 0:
+                        point[t.obj_col] = x[t.obj_col]
+                    if np.any(point != x) and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
+                        result.face_start = point
+                        break
             return
         # Bound each uncertain row contribution from below for any multiplier between zero
         # and IPOPT's. Gershgorin gives a diagonal lower bound without a per-row eigensolve.
@@ -687,7 +699,7 @@ class _Session:
             if time.perf_counter() >= self.deadline:
                 return run, False, "time limit reached while checking for descent"
             large = max(system.n, system.m) > _DENSE
-            need_return = not large and probe.incomplete
+            need_return = probe.incomplete
             if (system.n > _SMALL and descent is None and not probe.negative
                     and (run.has_curvature_evidence if large else not probe.weak)):
                 return run, True, ""
@@ -696,6 +708,8 @@ class _Session:
             better: Optional[_Run] = None
             unresolved = False
             starts = list(self._perturbed_starts(run.x))
+            if starts and probe.face_start is not None:
+                starts[-1] = probe.face_start
             if descent is not None:
                 starts.insert(0, descent)
             converged = len(starts) == 2
