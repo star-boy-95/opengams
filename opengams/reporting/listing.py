@@ -109,7 +109,9 @@ def _format_solve_record(
     prob = sr.problem
     res = sr.result
     lines: list[str] = []
-    var_names = [v.full_name for v in prob.variables]
+    if prob.options.get("limrow") == 0:
+        max_eq_preview = 0
+    var_names = [v.full_name for v in prob.variables] if max_eq_preview else []
 
     lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line})")
     lines.append("")
