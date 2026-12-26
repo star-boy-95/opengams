@@ -10,17 +10,20 @@ import dataclasses
 import importlib.util
 import json
 import math
+import sys
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
 
+from opengams import run_gams
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
-from opengams.manage.checks import CaveatItem, check_run_results
+from opengams.manage.checks import CaveatItem, _evaluate_record, check_run_results
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
+from opengams.manage.provenance import summarize_solve_record
 from opengams.manage.reports import generate_reports
 from opengams.manage.runner import _step_has_failure
 
@@ -299,6 +302,12 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(codes["sam_high_sensitivity"].severity, "warn")
         self.assertIn("agr", codes["sam_high_sensitivity"].message)
         self.assertIn("8.2%", codes["sam_high_sensitivity"].message)
+
+    def test_mcp_with_a_variable_at_its_bound_is_a_clean_solve(self) -> None:
+        source = "Positive Variable x; Equation e; e.. x + 5 =n= 0; Model m / e.x /; Solve m using MCP;"
+        record = summarize_solve_record(run_gams(source, solver="mcp").solves[0])
+        self.assertEqual(record["max_residual"], 0.0)
+        self.assertTrue(_evaluate_record(record)[0], record)
 
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
@@ -713,6 +722,23 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
         for tol in (math.nan, math.inf, -1):
             with self.assertRaises(OpenGAMSError):
                 validate_sam_workbook(path, balance_tol=tol)
+
+    def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        wb = openpyxl.load_workbook(path)
+        ws = wb["SAM"]
+        for r in range(2, ws.max_row + 1):
+            for c in range(2, ws.max_column + 1):
+                ws.cell(r, c).value = 0
+        for r, value in enumerate((sys.float_info.max / 2, sys.float_info.max / 2, 6e291, 6e291), 2):
+            ws.cell(r, 6).value = value
+        ws.cell(6, 2).value = 9e291
+        wb.save(path)
+        wb.close()
+        with self.assertRaises(OpenGAMSError):
+            validate_sam_workbook(path)
 
     def test_detects_unbalanced_accounts_with_exact_totals(self) -> None:
         import openpyxl

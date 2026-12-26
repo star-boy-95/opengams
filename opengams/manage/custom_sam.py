@@ -997,13 +997,12 @@ def validate_sam_workbook(
                     # A small net flow can disappear if the two totals are rounded separately.
                     try:
                         imbalance = math.fsum(rows[low] + [-v for v in cols[low]])
+                        r_tot, c_tot = math.fsum(rows[low]), math.fsum(cols[low])
                     except OverflowError as exc:
                         raise OpenGAMSError(f"SAM totals overflow for account {disp!r}") from exc
                     max_imbalance = max(max_imbalance, abs(imbalance))
 
                     if abs(imbalance) > balance_tol:
-                        r_tot = math.fsum(rows[low])
-                        c_tot = math.fsum(cols[low])
                         issues.append(
                             SamIssue(
                                 severity="error",

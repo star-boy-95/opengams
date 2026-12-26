@@ -16,6 +16,7 @@ import unittest
 from decimal import Decimal
 from pathlib import Path
 
+from opengams import run_gams
 from opengams.api import Container, Equation, Model, Set, Sum, Variable
 from opengams.errors import EvaluationError, ModelError, OpenGAMSError, ParseError, SolverError
 from opengams.ir import (
@@ -434,6 +435,15 @@ class SolutionTests(unittest.TestCase):
         ):
             with self.subTest(body):
                 self.check(f"Variable x; Equation e; e.. {body}; {bounds} Model m / e.x /; Solve m using MCP;", x=x)
+
+    def test_starts_where_the_slope_all_but_vanishes(self):
+        for body, start, x in (("exp(x) - 1", -720, 0), ("tanh(x) - 0.5", 360, math.atanh(0.5)), ("tanh(x) - 0.5", -30, math.atanh(0.5))):
+            with self.subTest(body, start=start):
+                result = run_gams(f"Variable x; Equation e; e.. {body} =n= 0; x.l = {start}; Model m / e.x /; Solve m using MCP;",
+                                  solver="mcp").solves[0].result
+                self.assertEqual(result.model_status, ModelStatus.OPTIMAL, result.message)
+                self.assertAlmostEqual(result.primal[0], x, places=6)
+        run_gams("Variable x; Equation e; e.. 1e-313*x =n= 1; Model m / e.x /; Solve m using MCP;", solver="mcp")  # no crash
 
     def test_intervals_narrower_than_the_tolerance_of_a_residual(self):
         for body, width, start, x in (
