@@ -33,6 +33,10 @@ def profile(tree: Path, output: Path) -> float:
     seconds = data.get("wall_seconds") if isinstance(data, dict) else None
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
         raise ValueError(f"{report}: wall_seconds must be a finite positive number")
+    if data.get("opengams_path") != str(tree.resolve() / "opengams" / "__init__.py"):
+        raise ValueError(f"{report}: expected OpenGAMS from {tree}, got {data.get('opengams_path')}")
+    if data.get("solvers") != {"ipopt": 3}:
+        raise ValueError(f"{report}: expected three IPOPT solves, got {data.get('solvers')}")
     return seconds
 
 

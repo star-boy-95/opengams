@@ -38,9 +38,10 @@ class ProfileTests(unittest.TestCase):
             path = Path(folder) / "one.gms"
             path.write_text("scalar x /1/; execute_unload 'out.gdx', x;", encoding="utf-8")
             report, table = path.with_suffix(".json"), path.with_suffix(".md")
-            args = [str(path), "--json-out", str(report), "--markdown-out", str(table)]
+            args = ["--solver", "simplex", str(path), "--json-out", str(report), "--markdown-out", str(table)]
             self.assertEqual(profile_run.main(args), 0)
             row = json.loads(report.read_text(encoding="utf-8"))
+            self.assertEqual(row["name"], "one.gms")
             self.assertGreater(row["calls"]["gdx_io"], 0)
             self.assertTrue((path.parent / "out.gdx").is_file())
             self.assertIn(f"{row['wall_seconds']:.6f}", table.read_text(encoding="utf-8"))
@@ -49,6 +50,15 @@ class ProfileTests(unittest.TestCase):
             with patch("sys.stderr"):
                 self.assertNotEqual(profile_run.main(args), 0)
             self.assertNotEqual(json.loads(report.read_text(encoding="utf-8"))["exit_code"], 0)
+
+    def test_failed_manage_step_is_timed(self):
+        profile = profile_run.Profile()
+        with patch.object(profile_run.runner, "_execute_step", side_effect=RuntimeError("failed")):
+            with self.assertRaisesRegex(RuntimeError, "failed"):
+                profile.measure("manage", lambda: profile_run.runner._execute_step(step_name="baseline"))
+        step, = profile.steps
+        self.assertEqual(step["name"], "baseline")
+        self.assertAlmostEqual(sum(step["seconds"].values()), step["wall_seconds"])
 
     def test_builtin(self):
         report = profile_run.builtin()

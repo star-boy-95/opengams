@@ -1,4 +1,5 @@
 import io
+import json
 from contextlib import redirect_stdout
 from pathlib import Path
 from subprocess import CalledProcessError
@@ -50,6 +51,22 @@ class BenchmarkGateTests(unittest.TestCase):
                     )
                     with self.assertRaises(ValueError):
                         check_benchmark.profile(Path(directory), output)
+
+    def test_wrong_checkout_and_solver_are_rejected(self):
+        with TemporaryDirectory() as directory, patch.object(check_benchmark.subprocess, "run") as run:
+            tree = Path(directory).resolve()
+            output = tree / "trial"
+            row = {"wall_seconds": 1, "opengams_path": str(tree / "opengams" / "__init__.py"),
+                   "solvers": {"ipopt": 3}}
+            run.side_effect = lambda *args, **kwargs: output.with_suffix(".json").write_text(
+                json.dumps(row), encoding="utf-8"
+            )
+            self.assertEqual(check_benchmark.profile(tree, output), 1)
+            with self.assertRaisesRegex(ValueError, "expected OpenGAMS"):
+                check_benchmark.profile(tree / "empty", output)
+            row["solvers"] = {"ipopt": 2, "auglag": 1}
+            with self.assertRaisesRegex(ValueError, "three IPOPT"):
+                check_benchmark.profile(tree, output)
 
     def test_failed_profile_is_not_retried(self):
         with TemporaryDirectory() as directory, patch.object(check_benchmark, "profile") as profile:
