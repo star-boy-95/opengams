@@ -21,12 +21,12 @@ from opengams.ir import (
     validate_problem,
     verify_primal_feasibility,
 )
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
-from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.ipopt import IPOPTSolver, recheck_minimum
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
@@ -67,6 +67,9 @@ _DEFINITE = (
     ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
+SMALL_NLP = 500  # the built-in NLP solver is impractical beyond this many rows or columns
+IPOPT_FIRST_ITERS = 3000
+
 _UNSETTLED = (
     ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
 )
@@ -178,12 +181,11 @@ class SolverRegistry:
         elif ptype in (ProblemType.MINLP, ProblemType.MIQCP):
             return self._solvers["minlp"]
         elif ptype in (ProblemType.NLP, ProblemType.QCP, ProblemType.DNLP, ProblemType.RMINLP, ProblemType.RMIQCP):
-            # auglag's dense pure-Python iterations are impractical beyond a few hundred rows or columns
-            is_large = problem.num_vars > 500 or problem.num_eqs > 500
-            if is_large:
-                prefs = ("ipopt", "scip", "clarabel", "auglag") if ptype == ProblemType.QCP else ("ipopt", "scip", "auglag")
+            # IPOPT is faster and converges on more models; auglag's dense pure-Python iterations suit small ones only
+            if problem.num_vars <= SMALL_NLP and problem.num_eqs <= SMALL_NLP:
+                prefs = ("ipopt", "auglag")
             else:
-                prefs = ("auglag",)
+                prefs = ("ipopt", "scip", "clarabel", "auglag") if ptype == ProblemType.QCP else ("ipopt", "scip", "auglag")
             for pref in prefs:
                 b = self._solvers.get(pref)
                 if b and b.is_available() and b.supports(ptype):
@@ -209,16 +211,23 @@ class SolverRegistry:
         return [self._solvers[name] for name in names if self._solvers[name].is_available()]
 
     def _solve_mcp(self, problem: OptimizationProblem) -> SolveResult:
-        deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+        started = time.perf_counter()
         results: list[SolveResult] = []
         for backend in self._mcp_solvers(problem):
-            left = max(0.0, deadline - time.perf_counter())
-            result = self.solve(replace(problem, options={**problem.options, "reslim": left}), backend.name)
+            used = results[-1].iterations if results else 0
+            left = remaining(problem, started, used) if results else problem
+            if left is None:
+                break
+            result = self.solve(left, backend.name)
+            result.iterations += used
+            result.solve_time = time.perf_counter() - started
             interrupted = result.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
             if result.is_optimal or interrupted:
                 return result
             results.append(result)
         results[0].message = "; ".join(f"{result.solver_name}: {result.message}" for result in results)
+        results[0].iterations = results[-1].iterations
+        results[0].solve_time = time.perf_counter() - started
         return results[0]
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
@@ -228,24 +237,52 @@ class SolverRegistry:
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
-        result = self._solve(problem, solver_name)
+        # A small NLP has a second solver, so IPOPT gets its own default iteration limit before that one has a turn
+        is_auto = not solver_name or solver_name.lower() == "auto"
+        second_chance = (
+            is_auto and problem.problem_type not in NO_OBJECTIVE_TYPES and problem.problem_type != ProblemType.MCP
+            and problem.num_vars <= SMALL_NLP and problem.num_eqs <= SMALL_NLP
+        )
+        capped = (
+            second_chance and problem.problem_type in NONLINEAR_TYPES and self._solvers["ipopt"].is_available()
+            and int(problem.options.get("iterlim", 100000)) > IPOPT_FIRST_ITERS  # type: ignore[call-overload]
+        )
+        first = replace(problem, options={**problem.options, "iterlim": IPOPT_FIRST_ITERS}) if capped else problem
+        result = self._solve(first, solver_name)
+
+        def again(name: str) -> Optional[SolveResult]:
+            left = remaining(problem, started, result.iterations)
+            if left is None:
+                return None
+            other = self._solve(left, name)
+            other.iterations = result.iterations = result.iterations + other.iterations
+            return other
+
         if (
-            result.solver_name == "auglag" and (not solver_name or solver_name.lower() == "auto")
-            and result.model_status in _UNSETTLED and self._solvers["ipopt"].is_available()
-        ):  # the built-in solver is the default for small models, but IPOPT converges on more of them
-            left = float(problem.options.get("reslim", 60.0)) - (time.perf_counter() - started)  # type: ignore[arg-type]
-            if left > 0.0:
-                second = self._solve(replace(problem, options={**problem.options, "reslim": left}), "ipopt")
-                if second.is_optimal:
-                    second.message = f"auglag did not confirm a solution; using 'ipopt' instead; {second.message}"
-                    result = second
+            second_chance and result.solver_name == "ipopt"
+            and result.model_status in (*_UNSETTLED, ModelStatus.NO_SOLUTION)  # more equations than free variables
+            and result.solve_status != SolveStatus.RESOURCE_INTERRUPT
+        ):  # the built-in solver sometimes settles a small model that IPOPT cannot
+            stopped = capped and result.iterations >= IPOPT_FIRST_ITERS and result.model_status != ModelStatus.LOCALLY_INFEASIBLE
+            second = again("auglag")
+            if second and second.is_optimal and recheck_minimum(problem, result, second, started)[1]:
+                second = None  # auglag does not look for descent, so it accepts saddles
+            if second and (second.is_optimal or second.model_status == ModelStatus.UNBOUNDED):  # it proves the latter
+                second.iterations = result.iterations
+                second.message = f"ipopt did not confirm a solution; using 'auglag' instead; {second.message}"
+                result = second
+            elif stopped and (third := again("ipopt")) and (
+                third.model_status in _DEFINITE or result.solve_status == SolveStatus.ITERATION_INTERRUPT
+            ):
+                result = third
         if (
             problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
             and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
-            and misjudged_rows(problem, result.primal, rounding=False)
+            and result.solve_status != SolveStatus.RESOURCE_INTERRUPT
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
-            exact = self._solve(problem, "mcp")
-            result = exact if exact.is_optimal else result
+            exact = again("mcp")
+            result = exact if exact and exact.is_optimal else result
+        result.solve_time = time.perf_counter() - started
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
         if result.model_status in _DEFINITE and not certified and (

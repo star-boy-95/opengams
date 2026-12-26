@@ -184,6 +184,12 @@ class EquationIR:
             val += coef * x[col]
         return val, dict(self.linear_coeffs)
 
+    def all_slopes(self, x: list[float]) -> dict[int, float]:
+        """The gradient with the slopes that eval_residual takes for flat: in some units every slope is that small."""
+        if self.nl_node is not None:
+            return self.nl_node.eval_and_grad(x, flat=0.0)[1]
+        return self.eval_residual(x)[1]
+
 
 @dataclass
 class OptimizationProblem:

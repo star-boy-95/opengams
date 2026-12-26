@@ -1224,7 +1224,7 @@ class CertificationTests(Case):
 
         registry = SolverRegistry()
         registry.register(FloatsOnly())
-        for text, expected in ((self.LOST, "mcp"), ("1", "ipopt")):  # only where floats are to blame
+        for text, expected in ((self.LOST, "mcp"), ("1", "mcp")):  # any failure of IPOPT, not only where floats are to blame
             problem = GAMSRuntime(check_only=True).run_source(
                 f"Variable x; Equation e; e.. x =e= {text}; Model m /all/; Solve m using cns;").solves[0].problem
             self.assertEqual(registry.solve(problem).solver_name, expected)
