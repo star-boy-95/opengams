@@ -708,6 +708,8 @@ class CompiledNLSystem:
         if not self._quadratic:
             return None
         vals = self.raw_hessian(x, lam)
+        if not np.all(np.isfinite(vals)):
+            return None
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
         margin[self.hess_rows[diag]] = vals[diag]

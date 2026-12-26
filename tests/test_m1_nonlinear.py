@@ -601,6 +601,13 @@ class TestIPOPTCertification(unittest.TestCase):
         self.assertGreater(float(np.abs(session.system.raw_jacobian(run.x)).sum() - 1.0) * 4e6, 1e-6)
         self.assertLess(session._dual_bound(run, np.maximum(1.0, np.abs(run.x))), 1e-11)
 
+    def test_convex_bound_at_the_limits_of_floats(self):
+        for body, x in (("5e307*sqr(x)", 5e-155), ("1e308*sqr(x)", 5e-155), ("sqr(1.2e-162*x)", 4e161)):
+            with self.subTest(body=body):
+                source = f"Variables z,x; Equation e; e.. z =e= {body}; Model m /all/; Solve m using NLP min z;"
+                session, start = self.session(source, lambda *_: ([0.2, x], [-1.]))
+                self.assertGreater(session._dual_bound(session.solve(start), start + max(1.0, x)), 1e-6)
+
     def test_convex_bound_looks_beyond_the_unit_box(self):
         source = """Variables z,x,y; Equation e; e.. z =e= sqr(x+2*y) + 1e-7*x;
             Model m /all/; Solve m using NLP min z;"""

@@ -394,8 +394,8 @@ class _Session:
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
         slope = np.abs(residual)
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
-        with np.errstate(divide="ignore", invalid="ignore"):
-            floor = np.where(curvature > 0.0, slope**2 / (2.0 * curvature), math.inf)
+        with np.errstate(all="ignore"):
+            floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
         return float(gap + np.minimum(slope * np.maximum(reach, 0.0), floor).sum())
 
     def _directions(self, run: _Run, scale: Any, active: Any, fixed: Any, result: _Probe) -> Iterator[Any]:
