@@ -51,6 +51,11 @@ class ProfileTests(unittest.TestCase):
                 self.assertNotEqual(profile_run.main(args), 0)
             self.assertNotEqual(json.loads(report.read_text(encoding="utf-8"))["exit_code"], 0)
 
+    def test_parallel_profiling_rejects_incomplete_phase_counts(self):
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as error:
+            profile_run.main(["--manage", "proj", "--jobs", "2"])
+        self.assertEqual(error.exception.code, 2)
+
     def test_failed_manage_step_is_timed(self):
         profile = profile_run.Profile()
         with patch.object(profile_run.runner, "_execute_step", side_effect=RuntimeError("failed")):
@@ -68,7 +73,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_manage_steps_are_separate_and_consent_is_explicit(self):
         def command(args):
-            self.assertEqual(args, ["manage", "run", "proj", "--to", "2050"])
+            self.assertEqual(args, ["manage", "run", "proj", "-j", "1", "--to", "2050"])
             for name in ("data", "baseline"):
                 profile_run.runner._execute_step(step_name=name)
             return 0

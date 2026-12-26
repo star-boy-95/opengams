@@ -68,11 +68,23 @@ Common options:
 - `--country GHA` — override default country/region code
 - `--to 2050` — override final simulation year
 - `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
+- `--jobs 2` or `-j 2` — limit concurrent worker processes for scenarios and sensitivity draws
 - `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
 - `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
 - `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints (resumes cleanly after interruption during scenarios or failed steps; if a run was hard-killed with `SIGKILL` mid-`data` or mid-`baseline` leaving partial workspace outputs, `--resume` refuses and revokes stored consent, so start a fresh run and re-confirm consent)
 - `--sam-sensitivity` — run optional deterministic flat-valley SAM perturbation diagnostics (informational)
 - `--json` — emit structured JSON output for automation
+
+Data preparation and the main baseline run sequentially. The CLI defaults to two
+workers on hosts with at least two available CPUs and 16 GiB of detected memory,
+and one worker otherwise. Use `-j 1` for serial execution or when profiling
+phases in the parent process. Workers use one BLAS/OpenMP thread each.
+
+The parent publishes scenario artifacts and checkpoints in the requested order.
+If a scenario fails or the run is interrupted, resume reuses the committed steps
+and reruns unpublished scenarios. On a normal interruption, shutdown waits for
+workers that have already started. Sensitivity draws are reported in their
+original seed order and are rerun together on resume.
 
 ### Pinned Execution Consent (`--trust-model`)
 

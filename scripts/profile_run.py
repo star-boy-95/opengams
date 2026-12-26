@@ -217,8 +217,11 @@ def main(argv=None):
         path = Path(__file__).resolve().parent / "benchmarks" / "synthetic.gms"
         report = benchmark("synthetic", read_source(str(path)), "ipopt")
     else:
-        command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
-        name = "manage" if args.manage else Path(cli.build_parser().parse_args(command + extra).file).name
+        command = ["manage", "run", args.manage, "-j", "1"] if args.manage else ["run", "--quiet"]
+        options = cli.build_parser().parse_args(command + extra)
+        if args.manage and options.jobs != 1:
+            parser.error("MANAGE phase profiling requires -j 1 because workers run in separate processes")
+        name = "manage" if args.manage else Path(options.file).name
         report, status = Profile().measure(name, lambda: cli.main(command + extra))
 
     report.update(
