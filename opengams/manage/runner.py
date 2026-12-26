@@ -43,7 +43,7 @@ from opengams.ir import (
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
-from opengams.lang.runtime import ExecutionContext, GAMSRuntime
+from opengams.lang.runtime import ExecutionContext, GAMSRuntime, SolveRecord
 from opengams.manage.checks import _evaluate_record, superseded_solves
 from opengams.manage.provenance import (
     build_provenance,
@@ -1015,7 +1015,9 @@ def _execute_step(
     solve_counter = 0
     year_counter = 0
     seen_years: set[str] = set()
-    completed: list[tuple[OptimizationProblem, SolveResult, dict[str, Any]]] = []
+    collected_solves: list[dict[str, Any]] = []
+    solve_summaries: list[dict[str, Any]] = []
+    pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
@@ -1074,15 +1076,14 @@ def _execute_step(
         with _single_thread_blas_openmp():
             res = _invoke()
 
-        from opengams.lang.runtime import SolveRecord as _SolveRecord
-
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
-            _SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
+            SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
             year=year,
             step=step_name,
         )
-        completed.append((problem, res, summary))
+        collected_solves.append(summary)
+        pending[id(problem), id(res)] = summary
         collected_logs.append(
             f"[{step_name}] Solved {problem.model_name}"
             + (f" ({year})" if year else "")
@@ -1117,9 +1118,14 @@ def _execute_step(
         )
         return res
 
+    def record_solve(rec: SolveRecord) -> None:
+        # Async results can be collected out of order or left uncollected. Retain only summaries.
+        solve_summaries.append(pending.pop((id(rec.problem), id(rec.result))))
+
     forced_solver = project.solver if project.solver and project.solver.lower() != "auto" else None
     rt = GAMSRuntime(
         solve_callback=_solve_hook,
+        record_solve=record_solve,
         forced_solver=forced_solver,
         base_dir=str(workdir),
         filename=entry_gms,
@@ -1143,7 +1149,6 @@ def _execute_step(
         ]
         with suppress(OSError):
             log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
-        collected_solves = [summary for _, _, summary in completed]
         years_so_far = [s["year"] for s in collected_solves if s.get("year") is not None]
         res_vals = [
             float(s["max_residual"])
@@ -1175,12 +1180,6 @@ def _execute_step(
     ]
     log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
-    # Async solves can be collected out of order or left uncollected.
-    by_solve = {(id(p), id(r)): summary for p, r, summary in completed}
-    solve_summaries = [
-        by_solve.get((id(rec.problem), id(rec.result))) or summarize_solve_record(rec, step=step_name)
-        for rec in ctx.solves
-    ]
     years_solved = [s["year"] for s in solve_summaries if s.get("year") is not None]
     residuals = [
         float(s["max_residual"])
