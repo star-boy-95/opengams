@@ -902,13 +902,13 @@ def _swap_model_dir(staged_model: Path, project_path: Path, force: bool) -> None
     try:
         shutil.move(str(staged_model), str(new))
         with suppress(FileNotFoundError):  # a first setup
-            model.rename(old)
+            os.rename(model, old)
         if not force:
             _refuse_edited_model(old, project_path)
-        new.rename(model)
+        os.rename(new, model)
     except BaseException:
         with suppress(FileNotFoundError):  # nothing was moved aside
-            old.rename(model)  # if this fails, the error names the folder that still has the old model
+            os.rename(old, model)  # if this fails, the error names the folder that still has the old model
         shutil.rmtree(new, ignore_errors=True)
         with suppress(OSError):
             holder.rmdir()  # never rmtree: it must not delete an old model that is still there

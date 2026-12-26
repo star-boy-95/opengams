@@ -255,28 +255,28 @@ class OverwriteTests(TempDirTest):
     def test_interrupt_right_after_the_backup_restores_the_model(self) -> None:
         project, argv = self.make_project()
         self.assertEqual(run_cli(*argv)[0], 0)
-        real = Path.rename
+        real = os.rename
 
-        def interrupted(path: Path, target: Path) -> None:
+        def interrupted(path: object, target: object) -> None:
             real(path, target)
-            if path == project.resolve() / "model":
+            if Path(str(path)) == project.resolve() / "model":
                 raise KeyboardInterrupt
 
-        with mock.patch.object(Path, "rename", interrupted), self.assertRaises(KeyboardInterrupt):
+        with mock.patch("os.rename", interrupted), self.assertRaises(KeyboardInterrupt):
             run_cli(*argv)
         self.assertEqual([p.name for p in project.glob("model/*")], ["run.gms"])
 
     def test_failed_rollback_keeps_the_backup(self) -> None:
         project, argv = self.make_project()
         self.assertEqual(run_cli(*argv)[0], 0)
-        real = Path.rename
+        real = os.rename
 
-        def stuck(path: Path, target: Path) -> None:
-            if Path(target) == project.resolve() / "model":
+        def stuck(path: object, target: object) -> None:
+            if Path(str(target)) == project.resolve() / "model":
                 raise PermissionError(errno.EACCES, "Permission denied", str(path), None, str(target))
             real(path, target)
 
-        with mock.patch.object(Path, "rename", stuck):
+        with mock.patch("os.rename", stuck):
             code, err = run_cli(*argv)
         self.assertEqual(code, 2)
         self.assertIn(".model_backup_", err)
