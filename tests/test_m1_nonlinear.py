@@ -550,7 +550,7 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertEqual(result.model_status, expected)
             self.assertTrue(solve.call_args.kwargs["local"])
 
-    def test_capped_restarts_are_inconclusive(self):
+    def test_one_capped_restart_is_inconclusive_but_two_prevent_confirmation(self):
         from dataclasses import replace
 
         source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
@@ -563,10 +563,38 @@ class TestIPOPTCertification(unittest.TestCase):
             return replace(initial, iterations=200, info={**initial.info, "status": -1})
 
         session.solve = capped
-        _, ok, why = session.confirm_minimum(initial)
-        self.assertTrue(ok, why)
+        self.assertFalse(session.confirm_minimum(initial)[1])
         self.assertEqual(len(starts), 2)
         self.assertLess(starts[0] * starts[1], 0)
+        session.solve = lambda x, local: capped(x, local) if x[1] > 0 else initial
+        _, ok, why = session.confirm_minimum(initial)
+        self.assertTrue(ok, why)
+
+    def test_missed_descents_need_a_restart_that_converged(self):
+        from dataclasses import replace
+
+        pad = "Set i /1*500/; Variables z, x, y, u(i); Equations e, c;"
+        for body, more, x, lam in (
+            ("1e8*(y-1) - 1e7*sqr(x) + power(x,3)", "c.. y - 1 - 0.1*sqr(x) =e= 0;", (0., 0., 1.), (-1., -1e8)),
+            ("10*sqr(y-power(x,3)) - power(x,6)", "c.. y =l= 10;", (0., 0., 0.), (-1., 0.)),
+            ("power(x,5) + 0*y", "c.. y =l= 10;", (1e-10, 0.01, 0.), (-1., 0.)),
+        ):
+            for prefix, extra in (("Variables z, x, y; Equations e, c;", ""), (pad, " + sum(i, sqr(u(i)))")):
+                with self.subTest(body=body, padded=bool(extra)):
+                    source = f"{prefix} e.. z =e= {body}{extra}; {more} x.lo=-2; x.up=2; Model m /all/; Solve m using NLP min z;"
+                    session, start = self.session(source, lambda _, x0: (x0, lam))
+                    start = start.copy()
+                    for name, value in zip("zxy", x):
+                        start[[v.symbol.lower() for v in session.problem.variables].index(name)] = value
+                    initial = replace(session.solve(start), regularization=1.0)
+                    session.solve = lambda *_, **__: replace(initial, info={**initial.info, "status": -1})
+                    self.assertFalse(session.confirm_minimum(initial)[1])
+
+    def test_convex_bound_looks_beyond_the_unit_box(self):
+        source = """Variables z,x,y; Equation e; e.. z =e= sqr(x+2*y) + 1e-7*x;
+            Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([0., 0., 0.], [-1.]))
+        self.assertFalse(session.confirm_minimum(session.solve(start))[1])
 
     def test_descent_outweighs_inertia_and_higher_restarts(self):
         for body in ("power(x,4)-power(y,4)", "(y-sqr(x))*(y-3*sqr(x))", "power(x,4)+power(y,4)-3*sqr(x)*sqr(y)"):
@@ -717,7 +745,7 @@ class TestIPOPTCertification(unittest.TestCase):
         initial = session.solve(start)
         initial.info["mult_x_L"] = start.copy()
         initial.info["mult_x_L"][1] = 0.25
-        self.assertEqual(session._dual_bound(initial, start + 2), 1.25)
+        self.assertEqual(session._dual_bound(initial, start + 2), 0.75 + 0.25*2000)
         initial.info["mult_g"][1] = 0.5
         self.assertEqual(session._dual_bound(initial, start + 2), math.inf)
 

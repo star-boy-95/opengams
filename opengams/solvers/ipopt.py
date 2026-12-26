@@ -374,7 +374,7 @@ class _Session:
                     break
 
     def _dual_bound(self, run: _Run, scale: Any) -> float:
-        """Bound improvement in a scaled unit box by convexity and weak duality."""
+        """Bound improvement within 1000 times the scale by convexity and weak duality."""
         import numpy as np
 
         t, x = self.system, run.x
@@ -388,7 +388,8 @@ class _Session:
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
         residual = t.gradient(x) - lo + up
         np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
-        return float(gap + np.dot(np.abs(residual), scale))
+        reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
+        return float(gap + np.dot(np.abs(residual), np.maximum(reach, 0.0)))
 
     def _directions(self, run: _Run, scale: Any, active: Any, fixed: Any, result: _Probe) -> Iterator[Any]:
         """Weak tangent directions and their quadratic corrections into the positive subspace."""
@@ -490,6 +491,7 @@ class _Session:
             delta = ((positive @ gradient) / values[~weak]) @ positive
             if np.any(delta):
                 test = np.clip(x - 4 * delta, self.lb, self.ub)
+                h[:] = 0
                 h[r, c] = h[c, r] = t.raw_hessian(test, lam)[keep]
                 positive = positive[:, free]
                 if np.all(np.isfinite(h)):
@@ -517,6 +519,7 @@ class _Session:
                 if len(flat) <= 32:
                     delta = t.raw_hessian(x + 0.01 * mix, lam) - t.raw_hessian(x, lam)
                     if np.all(np.isfinite(delta)):
+                        h[:] = 0
                         h[r, c] = h[c, r] = delta[keep]
                         interaction = flat[:, free] @ h @ flat[:, free].T
                         np.fill_diagonal(interaction, 0)
@@ -701,7 +704,7 @@ class _Session:
             large = max(system.n, system.m) > _DENSE
             need_return = probe.incomplete
             if (system.n > _SMALL and descent is None and not probe.negative
-                    and (run.has_curvature_evidence if large else not probe.weak)):
+                    and run.has_curvature_evidence and (large or not probe.weak)):
                 return run, True, ""
             objective = system.objective(run.x)
             rounding = 64.0 * math.ulp(objective)
@@ -713,12 +716,14 @@ class _Session:
             if descent is not None:
                 starts.insert(0, descent)
             converged = len(starts) == 2
+            solved = False
             for start in starts:
                 if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                     converged = False
                     break
                 trial = self.solve(start, local=True)
                 converged &= trial.status == _SOLVED
+                solved |= trial.status == _SOLVED
                 moved = np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x))))
                 if need_return and moved and not (
                     abs(objective - system.objective(trial.x)) <= _OBJ_TOL
@@ -742,6 +747,8 @@ class _Session:
                     return run, False, "negative curvature along a tangent direction"
                 if need_return and not converged:
                     return run, False, "incomplete descent check without two returning restarts"
+                if not solved and (probe.weak or not run.has_curvature_evidence):
+                    return run, False, "no restart converged to back up the descent check"
                 if large and not run.has_curvature_evidence and not converged:
                     return run, False, "could not confirm that the stationary point is a local minimum"
                 return run, True, ""
