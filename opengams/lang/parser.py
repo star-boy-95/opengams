@@ -116,6 +116,7 @@ class GAMSParser:
         self.pre = pre
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
+        self.without_value: set[str] = set()  # the variables and equations among them
         self.dims: dict[str, int] = {}  # of the sets and parameters declared so far, as far as the source tells
         self.files: set[str] = set()
         self.functions: dict[str, str] = {}  # declared name -> library.function
@@ -525,7 +526,9 @@ class GAMSParser:
 
     def _expect_name(self) -> Token:
         """The name of a symbol being declared."""
-        if self.peek_non_nl().value.lower() in self.declared:  # "x.up(i) = 5" would pass for x and its text
+        before = next((t.value.lower() for t in reversed(self.tokens[max(0, self.pos - 50):self.pos]) if t.kind != "NEWLINE"), "")
+        # "x.up(i) = 5" would pass for x and its text. A keyword or comma asks for a name: "Positive Variable x $1990 = 100"
+        if self.peek_non_nl().value.lower() in self.declared and before != "," and before not in DECL_KEYWORDS:
             self._reject_statement()
         tok = self.expect("IDENT")
         self.declared.add(tok.value.lower())
@@ -538,8 +541,10 @@ class GAMSParser:
         try:
             self.skip_newlines()
             first = self.peek()
-            (self.parse_eq_def if self._looks_like_eq_def() else self.parse_assign_stmt)()
+            stmt = self.parse_eq_def() if self._looks_like_eq_def() else self.parse_assign_stmt()
             complete = self.tokens[self.pos - 1].value in (";", "\n") or self._ends_statement() or self._at_keyword()
+            if isinstance(stmt, ast.AssignStmt) and stmt.target.attr is None and stmt.target.name in self.without_value:
+                complete = False  # text: a variable or equation is only assigned by attribute
         except SourceError:
             complete = False
         self.pos = start
@@ -801,6 +806,7 @@ class GAMSParser:
                 break
 
             name_tok = self._expect_name()
+            self.without_value.add(name_tok.value.lower())
             domain, implicit_domains = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
             initial_attrs: list[tuple[tuple[str, ...], str, float]] = []
@@ -844,6 +850,7 @@ class GAMSParser:
                 break
 
             name_tok = self._expect_name()
+            self.without_value.add(name_tok.value.lower())
             domain, implicit_domains = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=False)
             items.append(

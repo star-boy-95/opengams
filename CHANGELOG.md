@@ -14,7 +14,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - **A missing `;` is a compile error** where a declaration, table or `abort` runs into an assignment or equation definition (`Scalar demand` / `demand = 500;`): the statement was silently lost. Explanatory text cannot start with `=` or `..`, as in GAMS.
-- **Python API: a warning when data changed after an equation was defined.** An equation holds the numbers read when it was defined. If a parameter or set read for it has changed since, `solve()`, `build_ir()` and `to_gams()` say so once per symbol; results do not change. Define the equation again to use the new data.
 - Parser errors name tokens in words: `expected ')' but found ';'`.
 - `opengams manage sam-template` no longer overwrites an existing workbook, and `opengams manage setup` no longer replaces a `model/` folder with edited files; both take `--force`. `create_sam_template` takes `overwrite=True`.
 - `opengams run --ogdx file.gdx` writes binary GDX (it wrote JSON into the file); `export --format json` rejects a `.gdx` name.
@@ -24,7 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `display` of `c.lo`, `c.up`, `x.range` or an unknown attribute showed the level. The default bounds of a scalar variable showed as 0.
 - Nonlinear equations with constant terms: `.l`, `.lo` and `.up` now put all constants of the sum on the right, as GAMS does (`e.. sqr(x) + 1 =l= 20 + y;` showed `.l = x**2 - y - 19`, `.up = 0`; now `x**2 - y` and `19`).
 - Python API: building a large `Sum` takes linear instead of quadratic time.
-- Python API: `x.up["NY"] = 4` after `x.set_upper("NY", 2)`, and `x.l["NY"] = 1` after a solve, were ignored. Bounds, levels and marginals now have one entry per key in any spelling, stored as `("ny",)`.
 - **`manage setup` run again** no longer deletes a `.git` in `model/`, moves away a file named `model`, or loses `model/` on Ctrl-C; a full disk is reported as such, without retries.
 - `opengams run big.gms | head` ends quietly with exit code 1. `manage sam-template` does not write through a dangling link.
 - **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.

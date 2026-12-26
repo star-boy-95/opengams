@@ -159,7 +159,7 @@ print(res.model_status.name, res.objective_value)
 print(m.to_gams())  # Export directly to .gms syntax
 ```
 
-An equation holds the numbers that its data had when it was defined. After changing a parameter or set, define the equations that use it again: `p["a"] = 7.0` alone does not change `obj`, and the next `solve()` warns about it. `p[...]` is a plain number and `p.records` is not watched. Bounds and levels (`x.up`, `x.lo`, `x.l`) are read at each solve.
+An equation holds the numbers that its data had when it was defined. After changing a parameter or set, define the equations that use it again: `p["a"] = 7.0` alone does not change `obj`, and nothing tells you so. Bounds and levels (`x.up`, `x.lo`, `x.l`) are read at each solve.
 
 ### MCP, MINLP, and RMINLP in Python
 

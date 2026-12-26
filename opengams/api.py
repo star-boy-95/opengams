@@ -9,9 +9,7 @@ from __future__ import annotations
 
 import functools
 import math
-import sys
-import warnings
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError
@@ -94,7 +92,8 @@ class PyExpr:
         if isinstance(val, Variable) and not val.domain:
             return val[()]
         if isinstance(val, Parameter) and not val.domain:
-            return PyExpr(sym_const(val[()]), val.name)
+            v = val.records.get((), 0.0)
+            return PyExpr(sym_const(v), val.name)
         raise TypeError(f"Unsupported operand type in OpenGAMSPy expression: {type(val).__name__}")
 
     def __neg__(self) -> PyExpr:
@@ -158,9 +157,6 @@ class ConstraintSpec:
     lhs: PyExpr
     sense: EqSense
     rhs: PyExpr
-    # The data read for it: ((parameter, key), value) and ((set, None), elements). Tuples, which the
-    # garbage collector stops looking at, as large models have many
-    reads: tuple[tuple[tuple[str, Any], Any], ...] = field(default=(), repr=False, compare=False)
 
     def __bool__(self) -> bool:
         raise TypeError(
@@ -226,39 +222,6 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     return (str(key).lower(),)
 
 
-class _KeyedValues(dict):
-    """Values by key, where ``x.up["NY"]`` and ``x.up[("ny",)]`` are one entry, so that the last one written counts."""
-
-    def __getitem__(self, key: Any) -> Any:
-        return super().__getitem__(_norm_key(key))
-
-    def __setitem__(self, key: Any, value: Any) -> None:
-        super().__setitem__(_norm_key(key), value)
-
-    def __delitem__(self, key: Any) -> None:
-        super().__delitem__(_norm_key(key))
-
-    def __contains__(self, key: Any) -> bool:
-        return super().__contains__(_norm_key(key))
-
-    def get(self, key: Any, default: Any = None) -> Any:
-        return super().get(_norm_key(key), default)
-
-    def pop(self, key: Any, *default: Any) -> Any:
-        return super().pop(_norm_key(key), *default)
-
-    def setdefault(self, key: Any, default: Any = None) -> Any:
-        return super().setdefault(_norm_key(key), default)
-
-    def update(self, other: Any = (), /, **named: Any) -> None:
-        for key, value in dict(other, **named).items():
-            self[key] = value
-
-    def __ior__(self, other: Any) -> Any:
-        self.update(other)
-        return self
-
-
 _SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
 
 
@@ -319,8 +282,6 @@ class Container:
         self._col_counter = 0
         self._col_to_var: list[VariableIR] = []
         self._var_key_to_col: dict[tuple[str, tuple[str, ...]], int] = {}
-        # Data read since the last equation was defined or model built, each with the first value seen since it was set
-        self._reads: dict[tuple[str, Any], Any] = {}
 
     def _alloc_var_col(self, var: Variable, key: tuple[str, ...]) -> int:
         vk = (var.name, key)
@@ -374,8 +335,6 @@ class Set:
         container.sets[self.name] = self
 
     def __iter__(self):
-        if (self.name, None) not in self.container._reads:
-            self.container._reads[self.name, None] = tuple(self.records)
         return iter(self.records)
 
     def __len__(self) -> int:
@@ -412,16 +371,12 @@ class Parameter:
     def __getitem__(self, key: Any) -> float:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
-        value = self.records.get(nk, 0.0)
-        self.container._reads.setdefault((self.name, nk), value)
-        return value
+        return self.records.get(nk, 0.0)
 
     def __setitem__(self, key: Any, value: float) -> None:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
         self.records[nk] = float(value)
-        # Read before this, as in p["a"] = 2 * p["a"]: for the data, not for the next equation
-        self.container._reads.pop((self.name, nk), None)
 
     def _as_scalar_expr(self) -> PyExpr:
         if self.domain:
@@ -431,7 +386,7 @@ class Parameter:
     def __float__(self) -> float:
         if self.domain:
             raise TypeError(f"Cannot convert indexed parameter {self.name!r} to float")
-        return float(self[()])
+        return float(self.records.get((), 0.0))
 
     def __neg__(self) -> PyExpr:
         return -self._as_scalar_expr()
@@ -484,10 +439,10 @@ class Variable:
         self.var_type = VarType(type.lower())
         self.domain = list(domain or [])
         self.description = description
-        self.lo: dict[tuple[str, ...], float] = _KeyedValues()
-        self.up: dict[tuple[str, ...], float] = _KeyedValues()
-        self.l: dict[tuple[str, ...], float] = _KeyedValues()
-        self.m: dict[tuple[str, ...], float] = _KeyedValues()
+        self.lo: dict[tuple[str, ...], float] = {}
+        self.up: dict[tuple[str, ...], float] = {}
+        self.l: dict[tuple[str, ...], float] = {}
+        self.m: dict[tuple[str, ...], float] = {}
         container.variables[self.name] = self
 
     @staticmethod
@@ -641,8 +596,6 @@ class Equation:
             raise ModelError("Equation assignment expects a comparison (==, <=, >=)")
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
-        spec.reads = tuple((self.container._reads | dict(spec.reads)).items())
-        self.container._reads = {}
         self.instances[k] = spec
 
     def define(self, spec: ConstraintSpec) -> None:
@@ -685,28 +638,6 @@ class Model:
         self._col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
         container.models[self.name] = self
 
-    def _warn_of_changed_data(self, equations: Sequence[Equation]) -> None:
-        """Equations hold the numbers of their definition: tell once per symbol if its data differ now."""
-        self.container._reads = {}  # read since the last definition, so part of no equation
-        told: set[tuple[str, bool]] = set()
-        for eq in equations:
-            for spec in eq.instances.values():
-                for (name, key), value in spec.reads:
-                    symbol: Any = (eq.container.sets if key is None else eq.container.parameters).get(name)
-                    if symbol is None or (name, key is None) in told:
-                        continue
-                    now = tuple(symbol.records) if key is None else symbol.records.get(key, 0.0)
-                    if now is value or now == value:
-                        continue
-                    told.add((name, key is None))
-                    what = f"The elements of set {name!r} changed" if key is None else (
-                        f"{name}{list(key) if key else ''} changed from {value} to {now}")
-                    frame = sys._getframe(2)  # build_ir, called directly or by a method of this module
-                    warnings.warn(
-                        f"{what} after being read for equation {eq.name!r}. An equation keeps the numbers it was defined "
-                        "with: if it was built from the old data, it still uses them; define it again.",
-                        stacklevel=4 if frame.f_globals is globals() else 3)
-
     def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
         no_objective = self.problem_type in NO_OBJECTIVE_TYPES
         if self.objective is None and not no_objective:
@@ -721,7 +652,6 @@ class Model:
             else list(self.equations_spec)  # type: ignore[arg-type]
         )
         eq_objs += [eq for eq in self.matches if eq not in eq_objs]
-        self._warn_of_changed_data(eq_objs)
 
         # Evaluate equation expressions and collect the exact set of referenced variable columns
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
