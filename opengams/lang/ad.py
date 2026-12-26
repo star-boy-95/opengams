@@ -936,18 +936,24 @@ def sym_var(col: int) -> AffineExpr:
     return AffineExpr(const=0.0, coeffs={col: 1.0})
 
 
-def additive_constant(node: NLNode) -> float:
-    """The constant terms of a sum, which GAMS moves to the right hand side of an equation."""
-    total, stack = 0.0, [(node, 1.0)]
-    while stack:
-        n, sign = stack.pop()
+def additive_constant(node: NLNode, rhs: float) -> float:
+    """``rhs`` plus the constant terms of a sum, which GAMS moves to the right hand side of an equation."""
+    terms, weights = [rhs], {id(node): 1.0}
+    for n in reversed(node._post_order()):  # each node once: a graph may share its sums
+        w = weights.get(id(n))
+        if w is None:
+            continue
         if isinstance(n, NLConst):
-            total += sign * n.value
+            terms.append(w * n.value)
         elif type(n) is NLBinOp and n.op in ("+", "-"):
-            stack += [(n.left, sign), (n.right, sign if n.op == "+" else -sign)]
+            for child, sign in ((n.left, w), (n.right, w if n.op == "+" else -w)):
+                weights[id(child)] = weights.get(id(child), 0.0) + sign
         elif type(n) is NLUnaryOp and n.op == "-":
-            stack.append((n.arg, -sign))
-    return total
+            weights[id(n.arg)] = weights.get(id(n.arg), 0.0) - w
+    try:
+        return math.fsum(terms)
+    except (OverflowError, ValueError):  # infinite terms
+        return sum(terms)
 
 
 def _to_nl(e: SymExpr) -> NLNode:

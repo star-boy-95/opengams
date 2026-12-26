@@ -1018,9 +1018,9 @@ class Evaluator:
                     filters.append(expr)
                     continue
                 name = expr.name
-                if sc.controls(name) and not arg.local:  # not: a singleton used without control
+                known = any(name == other for other, _ in free)
+                if sc.controls(name) and (known or not arg.local):  # not: a singleton used without control
                     if top and strict:
-                        known = any(name == other for other, _ in free)
                         raise EvaluationError(
                             f"Duplicate controlling index {name!r}"
                             + ("" if known else " (already controlled in outer scope)"), arg.line or line)

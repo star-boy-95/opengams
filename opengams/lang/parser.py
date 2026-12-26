@@ -9,7 +9,7 @@ import math
 import re
 from typing import Any, Mapping, NamedTuple, Optional
 
-from opengams.errors import LexError, NotSupportedError, ParseError
+from opengams.errors import LexError, NotSupportedError, ParseError, SourceError
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import EPS, NA, UNDF
 from opengams.lang import ast_nodes as ast
@@ -400,6 +400,10 @@ class GAMSParser:
         if tok.kind == "STRING":
             self.advance()
             return tok.value
+        dots = tok.value == ".." and self.tokens[self.pos + 1].value not in (".", "..")  # "..." is seen in texts
+        if tok.kind == "OP" and (tok.value == "=" or dots):  # GAMS User's Guide, "Text"
+            raise ParseError(
+                f"explanatory text cannot start with {tok.value!r}; is a ';' missing before this statement?", tok.line, tok.col)
 
         parts: list[str] = []
         while self.pos < len(self.tokens):
@@ -521,60 +525,26 @@ class GAMSParser:
 
     def _expect_name(self) -> Token:
         """The name of a symbol being declared."""
-        self._reject_statement()
+        if self.peek_non_nl().value.lower() in self.declared:  # "x.up(i) = 5" would pass for x and its text
+            self._reject_statement()
         tok = self.expect("IDENT")
         self.declared.add(tok.value.lower())
         return tok
 
-    def _reject_statement(self, at: Optional[int] = None, runs: str = "a declaration") -> None:
-        """Refuse an assignment or equation definition where a declaration goes on.
-
-        Without this it is read as a name with explanatory text and silently lost. Unquoted
-        text cannot start with "=" or ".." (GAMS User's Guide, "Explanatory text").
-        """
-        tokens = self.tokens
-        i = self.pos if at is None else at
-        name = tokens[i]
-        if name.kind != "IDENT":
-            return
-
-        def skip_group(i: int) -> int:
-            depth = 0
-            while tokens[i].kind != "EOF":
-                if tokens[i].kind == "PUNCT":
-                    depth += {"(": 1, ")": -1}.get(tokens[i].value, 0)
-                    if not depth:
-                        return i + 1
-                i += 1
-            return i
-
-        def skip_suffixes(i: int) -> int:  # .attr, (indices), .attr
-            while True:
-                if tokens[i].value == "." and tokens[i + 1].kind == "IDENT":
-                    i += 2
-                elif tokens[i].kind == "PUNCT" and tokens[i].value == "(":
-                    i = skip_group(i)
-                else:
-                    return i
-
-        i = skip_suffixes(i + 1)
-        while tokens[i].kind == "OP" and tokens[i].value == "$":
-            i += 1
-            while tokens[i].kind in ("IDENT", "NUMBER") or tokens[i].kind == "PUNCT" and tokens[i].value == "(":
-                i = skip_suffixes(i if tokens[i].kind == "PUNCT" else i + 1)
-        if tokens[i].kind == "NEWLINE":
-            i += 1
-        if tokens[i].kind != "OP" or tokens[i].value not in ("=", ".."):
-            return
-        if tokens[i].value == "..":  # "..." in a text is tolerated: an equation definition has a relation
-            for tok in itertools.islice(tokens, i, None):
-                if tok.value in ("=e=", "=l=", "=g=", "=n="):
-                    break
-                if tok.value == ";" or tok.kind == "EOF":
-                    return
-        what = "assignment" if tokens[i].value == "=" else "equation definition"
-        raise ParseError(
-            f"missing ';' before {name.value!r}: {runs} runs into an {what}", name.line, name.col)
+    def _reject_statement(self, at: Optional[int] = None) -> None:
+        """Refuse a complete assignment or equation definition where a list goes on: it would be lost."""
+        start = self.pos
+        self.pos = start if at is None else at
+        try:
+            self.skip_newlines()
+            first = self.peek()
+            (self.parse_eq_def if self._looks_like_eq_def() else self.parse_assign_stmt)()
+            complete = self.tokens[self.pos - 1].value in (";", "\n") or self._ends_statement() or self._at_keyword()
+        except SourceError:
+            complete = False
+        self.pos = start
+        if complete:
+            raise ParseError(f"missing ';' before {first.value!r}", first.line, first.col)
 
     def parse_alias_decl(self) -> ast.AliasDecl:
         first = self.advance()
@@ -593,8 +563,6 @@ class GAMSParser:
             self.expect("PUNCT", ")")
             groups.append(names)
             self.match("PUNCT", ",")  # optional between groups
-        self.skip_newlines()
-        self._reject_statement()
         self.consume_optional_semicolon()
         return ast.AliasDecl(line=first.line, groups=groups)
 
@@ -757,6 +725,7 @@ class GAMSParser:
         header_line_idx = name_tok.line  # 1-indexed; lines[header_line_idx] is next line
         raw_start_pos = self.pos
         semi_tok: Optional[Token] = None
+        row = 0
         while self.pos < len(self.tokens):
             t = self.tokens[self.pos]
             if t.kind == "PUNCT" and t.value == ";":
@@ -766,13 +735,13 @@ class GAMSParser:
             if t.kind == "EOF":
                 break
             self.pos += 1
+            if t.kind == "NEWLINE":
+                row = self.pos
+            elif t.kind == "OP" and t.value in ("=", "..") and row:  # the row "s=5" would pass for blank cells
+                self._reject_statement(row)
 
         if semi_tok is None:
             raise ParseError(f"Unterminated Table {name_tok.value!r} (missing ';')", name_tok.line, name_tok.col)
-
-        for at in range(raw_start_pos + 1, self.pos):
-            if self.tokens[at - 1].kind == "NEWLINE":  # "s=5" alone on a row would pass for blank cells
-                self._reject_statement(at)
 
         # Extract the exact source slice for the table body
         start_off = self.tokens[raw_start_pos].raw_offset
@@ -1055,11 +1024,7 @@ class GAMSParser:
                 continue
             if self._ends_statement() or (items and self._at_keyword()):
                 break
-            new_line = items and self.tokens[self.pos - 1].kind == "NEWLINE"
-            key_tok = self.expect("IDENT")
-            key = key_tok.value.lower()
-            if new_line and key in self.declared:  # "s = 2" would pass for an option
-                self._reject_statement(self.pos - 1, "an option statement")
+            key = self.expect("IDENT").value.lower()
             val: Any = True
             kind = "flag"
             if self.match("OP", "="):
@@ -1473,8 +1438,8 @@ class GAMSParser:
             self.skip_newlines()
             if self._ends_statement() or (not comma and self._at_keyword()):
                 break
-            if not comma and self.tokens[self.pos - 1].kind == "NEWLINE":  # "x = 1" would pass for a comparison
-                self._reject_statement(runs="an abort statement")
+            if not comma:  # "s = 2" would pass for a comparison
+                self._reject_statement()
             items.append(self.parse_expr())
         self.consume_optional_semicolon()
         return ast.AbortStmt(line=kw.line, cond=_all_of(conds), message=msg, items=items, no_error=no_error)
@@ -1883,7 +1848,7 @@ class GAMSParser:
                 item = self._parse_index_arg()
                 if item.is_literal or item.lag_expr is not None:
                     raise ParseError("Expected a set or index in the domain of a loop or aggregation", item.line)
-                if self._at(".") and self.peek(1).value.lower() == "local":
+                if self._at(".") and self.peek(1).kind == "IDENT" and self.peek(1).value.lower() == "local":
                     self.pos += 2
                     item.local = True
                 items.append(item)

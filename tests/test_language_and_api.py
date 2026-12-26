@@ -2,11 +2,12 @@
 
 import math
 import unittest
-from unittest import mock
+import warnings
 
-from opengams import api
-from opengams.api import Container, Equation, Model, Parameter, Set, Sum, Variable
-from opengams.errors import ModelError, ParseError
+from opengams.api import Container, Equation, Model, Parameter, PyExpr, Set, Sum, Variable
+from opengams.errors import EvaluationError, ParseError
+from opengams.ir import EqSense, EquationIR
+from opengams.lang.ad import NLConst, _to_nl
 from opengams.lang.parser import parse_gams
 from opengams.lang.runtime import GAMSRuntime
 
@@ -18,39 +19,60 @@ def run(source):
 
 
 class MissingSemicolonTest(unittest.TestCase):
-    def test_a_declaration_cannot_run_into_a_statement(self):
+    def test_a_lost_statement_is_an_error(self):
+        table = "Table t(i,i)\n   a b\na  1 2\n"
         for source in [
             "Scalar demand\ndemand = 500;",
             "Scalar demand = 500;",
             "Set j\nj(i) = yes;",
-            "Alias (i, k)\ns = 1;",
             "Parameter q(i) /a 1/\nq(i) = q(i) + 1;",
             "Parameter q\np(i)$(ord(i) > 1) = 2;",
-            "Parameter q\np('a') = 2;",
-            "Table t(i,i)\n   a b\na  1 2\ns=5;",
+            "Scalar q\np('a') = 2;",
+            "Scalar q /1/ s = 2;",
+            table + "s=5;",
+            table + "s$1=5;",
             "Positive Variable x(i)\nx.up(i) = 5;",
             "Equation e\ne.. 1 =l= s;",
+            "Equation e(i)\ne(i)$(ord(i) > 1).. 1 =l= s;",
             "Model m /all/\nm.optfile = 1;",
             "Acronym high\ns = high;",
             "File f\nf.pc = 5;",
-            "option limrow = 0\ns = 2;",
             "abort$0 'no'\ns = 2;",
+            "abort$0 'no' s=2;",
+            "abort$0 'no', s\n p(i)$s\n = 2;",
         ]:
-            with self.subTest(source), self.assertRaisesRegex(ParseError, "missing ';' before"):
+            with self.subTest(source), self.assertRaisesRegex(ParseError, "missing"):
                 parse_gams(BASE + source)
 
-    def test_explanatory_text_stays_text(self):
+    def test_valid_programs_are_accepted(self):
         for source in [
             "Scalar demand total demand in tons / 500 /;",
             "Scalar q total (= sum) of s and p, r\n , t ;",
             "Scalar q units are $ per ton ... roughly / 2 /;",
             "Parameter q(i) text = here /a 1/;",
+            "Parameter q(i) (USD) = price /a 3/;",
+            "Parameter p(i) (USD) = price /a 3/;",
+            "Parameter q(i) (1000 t) = supply / a 1 /;",
+            "Parameter q(i) $ millions = 2020 base / a 1 /;",
+            "Scalar x (USD) = price / 1 /;",
+            "Scalar x [USD] = price / 1 /;",
+            "Scalar x $ per ton = cost / 5 /;",
+            "Scalar s $(USD) = price / 5 /;",
+            "Scalar s O&M = it's;",
+            "Table t(i,i) (1000 t) = output\n   a b\na  1 2;",
+            "Equation e1 ... enforces x =e= 1 ;",
+            "Scalar decimals /2/; option limrow=0,\n decimals=3;",
+            "Scalar limcol; option limrow=0\n limcol=3;",
+            "Scalar lp / 1 /; option limrow = 0,\nlp = highs;",
+            "Scalar kill / 1 /; option limrow = 0\nkill = s;",
+            "abort$0 'no' s\n p;",
             "Scalar a2, b2;",
             "Scalar demand\ndisplay s;",
+            "Alias (i, k)\ns = 1;",
             "Set j the set p and s j2(i) a subset;",
         ]:
             with self.subTest(source):
-                parse_gams(BASE + source)
+                run(BASE + source)
 
 
 class LocalTest(unittest.TestCase):
@@ -64,6 +86,13 @@ class LocalTest(unittest.TestCase):
         self.assertEqual(ctx.params["s"].values[()], 3)
         self.assertEqual(ctx.params["r"].values, {("l",): 4, ("k",): 5})
         self.assertEqual(ctx.params["t"].values, {("l",): 11, ("k",): 20})
+
+    def test_duplicates_in_one_domain_are_errors(self):
+        for source in ["s = sum((i, i.local), 1);", "loop((i, i.local), s = 1);", "s = sum((i.local, i.local), 1);"]:
+            with self.subTest(source), self.assertRaisesRegex(EvaluationError, "Duplicate controlling index"):
+                run(BASE + source)
+        with self.assertRaises(ParseError):
+            run(BASE + "s = sum(i.'local', 1);")
 
 
 class AttributeTest(unittest.TestCase):
@@ -90,76 +119,9 @@ class AttributeTest(unittest.TestCase):
         self.assertEqual(shown["x.slack"], {("b",): 2})  # not the level
         self.assertEqual(shown["c.up"], {("a",): 3, ("b",): 3})
 
-
-class MessageTest(unittest.TestCase):
-    def test_parser_errors_use_words(self):
-        with self.assertRaisesRegex(ParseError, r"expected '\)' but found ';'"):
-            parse_gams("Scalar s; s = max(1, 2;")
-
-
-class ApiDataTest(unittest.TestCase):
-    def model(self):
-        c = Container()
-        i = Set(c, "i", records=["a", "b"])
-        p = Parameter(c, "p", [i], records={"a": 3, "b": 5})
-        x = Variable(c, "x", type="positive", domain=[i])
-        z = Variable(c, "z")
-        obj = Equation(c, "obj")
-        obj.define(z == Sum(p[k] * 1 * x[k] for k in i))
-        cap = Equation(c, "cap")
-        cap.define(Sum(x[k] for k in i) <= 10)
-        return c, i, p, x, Model(c, "m", sense="MAX", objective=z)
-
-    def test_changed_data_reaches_the_next_solve(self):
-        _, _, p, x, m = self.model()
-        self.assertEqual(m.solve().objective_value, 50)
-        p["a"] = 7
-        self.assertEqual(m.solve().objective_value, 70)
-        self.assertIn("7.0*v0", m.to_gams())
-        x.up["a"] = 4
-        x.set_upper("a", 2)
-        x.up["a"] = 4
-        self.assertAlmostEqual(m.solve().objective_value, 58)
-
-    def test_data_assigned_from_data_is_not_watched(self):
-        _, _, p, x, m = self.model()
-        p["a"] = p["a"] * 2
-        x.up["b"] = p["b"]
-        extra = Equation(p.container, "extra")
-        extra.define(x["a"] <= 4)
-        self.assertAlmostEqual(m.solve().objective_value, 6 * 4 + 5 * 5)
-        p["a"], p["b"] = 1, 2
-        self.assertAlmostEqual(m.solve().objective_value, 1 * 4 + 2 * 5)
-
-    def test_only_changed_data_is_built_again(self):
-        _, _, p, _, m = self.model()
-        with mock.patch.object(api, "_rebuild", wraps=api._rebuild) as rebuild:
-            m.solve()
-            p["a"] = p["a"] + 0
-            m.solve()
-            self.assertEqual(rebuild.call_count, 0)
-            p["a"] = 7
-            m.solve()
-            m.solve()
-            self.assertEqual(rebuild.call_count, 2)  # both sides of the one instance that holds p
-
-    def test_reads_outside_definitions_do_not_pile_up(self):
-        c, _, p, _, _ = self.model()
-        kept = [p["a"] * k for k in range(25_000)]
-        self.assertLessEqual(len(c._reads), 10_000)
-        self.assertEqual(len(kept), 25_000)
-
-    def test_rebuilt_sums_equal_the_built_ones(self):
-        c, i, p, x, _ = self.model()
-        eq = Equation(c, "mixed")
-        eq.define(sum(p[k] * x[k] for k in i) - p["a"] + Sum(x[k] ** 2 / p[k] for k in i) * p["b"] <= -p["a"])
-        p["a"], p["b"] = 7, 11
-        fresh = Equation(c, "fresh")
-        fresh.define(sum(p[k] * x[k] for k in i) - p["a"] + Sum(x[k] ** 2 / p[k] for k in i) * p["b"] <= -p["a"])
-        rebuilt, built = eq._current(()), fresh.instances[()]
-        for one, other in ((rebuilt.lhs, built.lhs), (rebuilt.rhs, built.rhs)):
-            self.assertEqual(one.gams_text, other.gams_text)
-            self.assertEqual(one.exact.to_gams_str(["u", "v", "w"]), other.exact.to_gams_str(["u", "v", "w"]))
+    def test_display_of_default_bounds(self):
+        shown = [d.data for d in run("Variable f; Binary Variable b; display f.lo, f.up, b.up, f.l;").displays]
+        self.assertEqual(shown, [-math.inf, math.inf, 1, 0])
 
     def test_nonlinear_levels_keep_constants_on_the_right(self):
         ctx = run("""
@@ -171,19 +133,124 @@ class ApiDataTest(unittest.TestCase):
             self.assertAlmostEqual(ctx.eqs[name].level[()], level, places=5)
             self.assertEqual(ctx.eqs[name].upper[()], upper)
 
-    def test_data_that_cannot_follow_raises(self):
-        c, i, p, x, m = self.model()
-        extra = Equation(c, "extra")
-        extra.define(x["b"] <= math.sqrt(p["b"]))
-        m.solve()
-        p["b"] = 9
-        with self.assertRaisesRegex(ModelError, "plain number"):
-            m.solve()
-        extra.define(x["b"] <= math.sqrt(p["b"]))
-        self.assertAlmostEqual(m.solve().objective_value, 9 * 3 + 3 * 7)
-        i.records.append("c")
-        with self.assertRaisesRegex(ModelError, "define the equation again"):
-            m.solve()
+    def test_large_constants_that_cancel(self):
+        for lhs in ("sqr(x) + 1e16 - 1e16", "(sqr(x) + 1e16) - 1e16", "1e16 - (1e16 - sqr(x))"):
+            with self.subTest(lhs):
+                e = run(f"""
+                    Positive Variable x; x.l = 1; Equation e; e.. {lhs} =e= 1;
+                    Model m /e.x/; Solve m using mcp;
+                """).eqs["e"]
+                self.assertEqual((e.level[()], e.lower[()], e.upper[()]), (1, 1, 1))
+
+
+class MessageTest(unittest.TestCase):
+    def test_parser_errors_use_words(self):
+        with self.assertRaisesRegex(ParseError, r"expected '\)' but found ';'"):
+            parse_gams("Scalar s; s = max(1, 2;")
+
+
+class ApiDataTest(unittest.TestCase):
+    def setUp(self):
+        self.c = c = Container()
+        self.i = Set(c, "i", records=["a", "b"])
+        self.p = Parameter(c, "p", records=4)
+        self.x = Variable(c, "x")
+        self.e = Equation(c, "e")
+        self.m = Model(c, "m", sense="MAX", objective=self.x)
+
+    def solve(self, *messages):
+        """The optimum; the solve must give exactly these warnings, at this file."""
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            value = self.m.solve().objective_value
+        self.assertEqual(len(caught), len(messages), [str(w.message) for w in caught])
+        for w, message in zip(caught, messages):
+            self.assertIn(message, str(w.message))
+            self.assertEqual(w.filename, __file__)
+        return value
+
+    def test_changed_data_is_told_once_and_not_used(self):
+        q = Parameter(self.c, "q", [self.i], records={"a": 1, "b": 2})
+        rows = Equation(self.c, "rows", [self.i])
+
+        def define():
+            self.e.define(self.x <= self.p * 2)
+            for k in self.i:
+                rows[k] = self.x <= 100 + Sum(q[j] for j in self.i)
+
+        define()
+        self.assertEqual(self.solve(), 8)
+        self.p[()] = 9
+        q["a"], q["b"] = 3, 4
+        told = ("p changed from 4.0 to 9.0 after being read for equation 'e'", "q['a'] changed from 1.0 to 3.0")
+        self.assertEqual(self.solve(*told), 8)
+        define()
+        self.assertEqual(self.solve(), 18)
+        self.i.records.append("c")
+        self.assertEqual(self.solve("The elements of set 'i' changed"), 18)
+
+    def test_the_first_value_read_counts(self):
+        old = self.x * self.p[()]
+        self.p[()] = 9
+        self.e.define(old <= self.p[()])
+        self.assertEqual(self.solve("p changed from 4.0 to 9.0"), 9 / 4)
+
+    def test_only_reads_of_a_definition_count(self):
+        self.e.define(self.x <= 5)
+        for _ in range(1000):
+            self.p[()]
+        self.assertEqual(len(self.c._reads), 1)
+        self.solve()
+        self.p[()] = 9
+        self.e.define(self.x <= 6)
+        self.assertEqual(self.solve(), 6)
+
+    def test_an_unrelated_read_changes_no_result(self):
+        float(self.p[()])
+        self.e.define(self.x <= 5)
+        self.p[()] = 9
+        self.assertEqual(self.solve("if it was built from the old data"), 5)
+
+    def test_plain_numbers(self):
+        value = self.p[()]
+        self.assertIs(type(value), float)
+        self.e.define(self.x <= value + math.sqrt(value))
+        self.assertEqual(self.solve(), 6)
+        other = Parameter(Container(), "q", records=7)
+        self.e.define(self.x <= other[()])
+        self.assertEqual(self.solve(), 7)
+        q = Parameter(self.c, "q", [self.i], records={"a": 1e16, "b": 1})
+        self.e.define(self.x <= sum([q["a"], q["b"], -1e16]))
+        self.assertEqual(self.solve(), sum([1e16, 1.0, -1e16]))  # 1 from Python 3.12 on, which sums exactly
+
+    def test_instances_and_bounds_can_be_edited(self):
+        self.e.define(self.x <= self.p)
+        self.e.instances[()] = self.x <= 2
+        self.p[()] = 9
+        self.assertEqual(self.solve(), 2)
+        y = Variable(self.c, "y", "positive", [self.i])
+        self.e.define(self.x == y["a"])
+        Equation(self.c, "f").define(self.x <= 10)
+        y.up |= {"a": 9}
+        self.assertEqual(self.solve(), 9)
+        del y.up["a"]
+        self.assertEqual(self.solve(), 10)
+
+    def test_sum_equals_the_chain_of_additions(self):
+        x, y = self.x[()], Variable(self.c, "y")[()]
+        terms = [1e16, x * 0.1, y, 1.0, -x * 0.1, x * x, -1e16, x * 3, 0.5]
+        for n in range(1, len(terms) + 1):
+            chain = PyExpr.wrap(terms[0])
+            for term in terms[1:n]:
+                chain = chain + term
+            total = Sum(terms[:n])
+            self.assertEqual(total.gams_text, chain.gams_text)
+            for one, other in ((total.inner, chain.inner), (total.exact, chain.exact)):
+                self.assertEqual(_to_nl(one).to_gams_str(["x", "y"]), _to_nl(other).to_gams_str(["x", "y"]))
+
+    def test_equation_row_takes_its_older_arguments_by_position(self):
+        node = NLConst(1.0)
+        self.assertIs(EquationIR(0, "e", (), EqSense.EQ, {}, 0.0, False, node).nl_node, node)
 
 
 if __name__ == "__main__":

@@ -40,8 +40,8 @@ from opengams.ir import (
 )
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
-    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, additive_constant, format_affine_equation,
-    sym_neg, sym_sub,
+    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, additive_constant,
+    format_affine_equation, sym_neg, sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
 from opengams.lang.evaluator import (
@@ -2368,14 +2368,17 @@ class GAMSRuntime:
                 val = self._eval_numeric(item, env)
                 self.ctx.displays.append(DisplayRecord(stmt.line, "expr", val, dim=0))
 
-    def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> Mapping[Key, float]:
+    def _attribute_table(self, symbol: Any, attr: Optional[str], line: int) -> dict[Key, float]:
         """What ``display`` shows for an attribute of a variable or equation."""
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
             return {k: value for k in keys if (value := symbol.derived(attr, k)) or not symbol.domain}
         if (attr or "l") not in FIELD_OPTIONS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
-        return getattr(symbol, FIELD_OPTIONS[attr or "l"])
+        values = getattr(symbol, FIELD_OPTIONS[attr or "l"])
+        if symbol.domain:
+            return values
+        return {(): symbol.bounds(())[attr == "up"] if attr in ("lo", "up") else values[()]}
 
     def _format_symbol_for_display(self, ref: ast.SymbolRef, line: int) -> DisplayRecord:
         name = ref.name
@@ -2622,7 +2625,7 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.level_shift = row.rhs + additive_constant(diff)
+                    row.level_shift = additive_constant(diff, row.rhs)
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:
