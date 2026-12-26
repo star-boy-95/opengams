@@ -10,8 +10,9 @@ from fractions import Fraction
 from functools import partial
 from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
+from opengams.lang import ad
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, format_affine_equation, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLVar, remap_columns
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
@@ -133,11 +134,11 @@ class VariableIR:
         return f"v{self.col}"
 
 
-def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
+def _nl_preview_stats(root: ad.NLNode, max_nodes: int = 250) -> tuple[int, int]:
     """Count distinct referenced vars and visited DAG nodes (capped at max_nodes) iteratively."""
     ref_vars: set[int] = set()
     seen: set[int] = set()
-    stack: list[NLNode] = [root]
+    stack: list[ad.NLNode] = [root]
     nodes = 0
     while stack:
         node = stack.pop()
@@ -155,7 +156,7 @@ def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
     return len(ref_vars), nodes
 
 
-def _render_nonlinear(node: NLNode, sense: str, var_names: list[str]) -> str:
+def _render_nonlinear(node: ad.NLNode, sense: str, var_names: list[str]) -> str:
     n_vars, n_nodes = _nl_preview_stats(node)
     if n_vars <= 50 and n_nodes <= 250:
         return f"{node.to_gams_str(var_names)} {sense} 0"
@@ -216,7 +217,7 @@ class EquationIR:
 
     def defer_expr_text(self, var_names: list[str]) -> None:
         if self.is_linear:
-            self._expr_text = partial(format_affine_equation, self.linear_coeffs, self.rhs, self.sense.value, var_names)
+            self._expr_text = partial(ad.format_affine_equation, self.linear_coeffs, self.rhs, self.sense.value, var_names)
         elif self.nl_node is not None:
             self._expr_text = partial(_render_nonlinear, self.nl_node, self.sense.value, var_names)
 
