@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from opengams.cli import _is_closed_pipe, main
+from opengams.cli import main
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import is_gdx
 from opengams.manage import setup as setup_mod
@@ -77,37 +77,54 @@ class OutputTests(TempDirTest):
 
 
 class ClosedPipeTests(TempDirTest):
-    def run_closed(self, *argv: str, stderr_too: bool = False) -> tuple[int, str]:
-        """Run the CLI with an output pipe that nobody reads."""
+    def run_closed(self, *args: str, unbuffered: str = "") -> tuple[int, str]:
+        """Run Python with a stdout pipe that nobody reads."""
         read_end, write_end = os.pipe()
         os.close(read_end)
         try:
             done = subprocess.run(
-                [sys.executable, "-m", "opengams", *argv],
+                [sys.executable, *args],
                 stdout=write_end,
-                stderr=write_end if stderr_too else subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 cwd=Path(__file__).resolve().parents[1],
+                env={**os.environ, "PYTHONUNBUFFERED": unbuffered},
                 timeout=120,
             )
         finally:
             os.close(write_end)
-        return done.returncode, (done.stderr or b"").decode()
+        return done.returncode, done.stderr.decode()
 
     def test_closed_output_is_quiet(self) -> None:
         big = self.root / "big.gms"
         big.write_text("Set i / 1*20000 /;\nParameter p(i);\np(i) = ord(i);\nDisplay p;\n", encoding="utf-8")
-        # more than one buffer, less than one buffer (written at exit), and argparse's own output
-        for argv in (["run", str(big)], ["library", "list"], ["--help"]):
-            self.assertEqual(self.run_closed(*argv), (1, ""), argv)
+        for unbuffered in ("", "1"):
+            for argv in (["run", str(big)], ["library", "show", "trnsport"]):
+                self.assertEqual(self.run_closed("-m", "opengams", *argv, unbuffered=unbuffered), (1, ""), argv)
+        # several short lines, which stay in the buffer until the command ends
+        self.assertEqual(self.run_closed("-m", "opengams", "library", "list"), (1, ""))
 
-    def test_closed_stderr_keeps_the_exit_code(self) -> None:
-        self.assertEqual(self.run_closed("run", str(self.root / "missing.gms"), stderr_too=True)[0], 1)
+    def test_another_closed_pipe_is_an_error(self) -> None:
+        for platform, exc in (
+            (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe")),
+            ("win32", OSError(errno.EINVAL, "Invalid argument")),
+        ):
+            with mock.patch("opengams.cli._cmd_solvers", side_effect=exc), mock.patch.object(sys, "platform", platform):
+                code, err = run_cli("solvers")
+            self.assertEqual(code, 2)
+            self.assertIn(str(exc), err)
 
-    def test_other_errors_are_not_taken_for_a_closed_pipe(self) -> None:
-        self.assertFalse(_is_closed_pipe(OSError(errno.ENOSPC, "No space left on device")))
-        with mock.patch.object(sys, "platform", "win32"):
-            self.assertTrue(_is_closed_pipe(OSError(errno.EINVAL, "Invalid argument")))
-            self.assertFalse(_is_closed_pipe(OSError(errno.EINVAL, "Invalid argument", "bad?.gms")))
+    def test_closed_output_does_not_hide_a_failure(self) -> None:
+        script = (
+            "import sys; from opengams import cli; from opengams.errors import OpenGAMSError\n"
+            "def fail(args):\n    print('partial output')\n    {}\n"
+            "cli._cmd_solvers = fail; sys.exit(cli.main(['solvers']))"
+        )
+        self.assertEqual(
+            self.run_closed("-c", script.format("raise OpenGAMSError('boom')")), (2, f"OpenGAMS Error: boom{os.linesep}")
+        )
+        self.assertEqual(self.run_closed("-c", script.format("return 3")), (3, ""))
+        for exc in ("RuntimeError('boom')", "KeyboardInterrupt"):
+            self.assertIn(exc.split("(")[0], self.run_closed("-c", script.format(f"raise {exc}"))[1])
 
 
 class OverwriteTests(TempDirTest):
