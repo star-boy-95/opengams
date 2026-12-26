@@ -443,7 +443,12 @@ class SolutionTests(unittest.TestCase):
                                   solver="mcp").solves[0].result
                 self.assertEqual(result.model_status, ModelStatus.OPTIMAL, result.message)
                 self.assertAlmostEqual(result.primal[0], x, places=6)
-        run_gams("Variable x; Equation e; e.. 1e-313*x =n= 1; Model m / e.x /; Solve m using MCP;", solver="mcp")  # no crash
+        for source in (  # must not crash
+            "Variable x; Equation e; e.. 1e-313*x =n= 1; Model m / e.x /; Solve m using MCP;",
+            "Variables x, y; x.lo = 0; x.up = 1e-315; Equations e, f; e.. 1e10*x =n= 1; f.. sqr(y) + 1 =n= 0;"
+            "Model m / e.x, f.y /; Solve m using MCP;",
+        ):
+            run_gams(source, solver="mcp")
 
     def test_intervals_narrower_than_the_tolerance_of_a_residual(self):
         for body, width, start, x in (

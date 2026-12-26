@@ -249,9 +249,7 @@ class _Newton:
                 if not (math.isfinite(value) and all(map(math.isfinite, grad.values()))):
                     return None
                 values.append(value)
-                # A nonlinear row this flat gives no direction: scaling it up would only lead far away
-                flat = 0.0 if eq.nl_node is None else 1e-18
-                grads.append({self.place[col]: g for col, g in grad.items() if col in self.place and abs(g) > flat})
+                grads.append({self.place[col]: g for col, g in grad.items() if col in self.place and g != 0.0})
         except _EVALUATION_ERRORS:
             return None
         return values, grads
@@ -271,7 +269,7 @@ class _Newton:
                 largest = [0.0] * self.n
                 for scale, row in zip(self.row_scale, grads):
                     for j, g in row.items():
-                        largest[j] = max(largest[j], abs(g) * scale * self.col_scale[j])
+                        largest[j] = max(largest[j], abs(g) * self.col_scale[j] * scale)
                 self.col_scale = [s / math.sqrt(m) if m > 0.0 else s for s, m in zip(self.col_scale, largest)]
         return True
 

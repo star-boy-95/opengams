@@ -112,7 +112,8 @@ class NLNode:
                 continue
             node._backward(adj, values, adjoints, grad)
 
-        grad = {k: v for k, v in grad.items() if v != 0.0}
+        # The solvers scale by these slopes and take a missing one for flat; the compiled tape keeps them all
+        grad = {k: v for k, v in grad.items() if abs(v) > 1e-18}
         for k, v in grad.items():
             if not math.isfinite(v):
                 raise EvaluationError(f"Non-finite derivative ({v}) during nonlinear evaluation")

@@ -23,7 +23,7 @@ from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
 from opengams.manage.checks import CaveatItem, _evaluate_record, check_run_results
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
-from opengams.manage.provenance import summarize_solve_record
+from opengams.manage.provenance import compute_max_residual, summarize_solve_record
 from opengams.manage.reports import generate_reports
 from opengams.manage.runner import _step_has_failure
 
@@ -304,10 +304,14 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertIn("8.2%", codes["sam_high_sensitivity"].message)
 
     def test_mcp_with_a_variable_at_its_bound_is_a_clean_solve(self) -> None:
-        source = "Positive Variable x; Equation e; e.. x + 5 =n= 0; Model m / e.x /; Solve m using MCP;"
-        record = summarize_solve_record(run_gams(source, solver="mcp").solves[0])
+        source = "Positive Variable x; Equation e; e.. x + 5 =e= 0; Model m / e.x /; Solve m using MCP;"
+        solved = run_gams(source, solver="mcp").solves[0]
+        record = summarize_solve_record(solved)
         self.assertEqual(record["max_residual"], 0.0)
         self.assertTrue(_evaluate_record(record)[0], record)
+        self.assertEqual(compute_max_residual(solved.problem, [-1.0]), 4.0)
+        source = "Variable x; Equation e; e.. exp(x) - exp(x) + 1e-10 =n= 0; x.l = 700; Model m / e.x /; Solve m using MCP;"
+        self.assertIsNone(compute_max_residual(run_gams(source, solver="mcp").solves[0].problem, [700.0]))
 
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
