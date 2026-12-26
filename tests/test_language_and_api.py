@@ -2,7 +2,9 @@
 
 import math
 import unittest
+from unittest import mock
 
+from opengams import api
 from opengams.api import Container, Equation, Model, Parameter, Set, Sum, Variable
 from opengams.errors import ModelError, ParseError
 from opengams.lang.parser import parse_gams
@@ -128,6 +130,46 @@ class ApiDataTest(unittest.TestCase):
         self.assertAlmostEqual(m.solve().objective_value, 6 * 4 + 5 * 5)
         p["a"], p["b"] = 1, 2
         self.assertAlmostEqual(m.solve().objective_value, 1 * 4 + 2 * 5)
+
+    def test_only_changed_data_is_built_again(self):
+        _, _, p, _, m = self.model()
+        with mock.patch.object(api, "_rebuild", wraps=api._rebuild) as rebuild:
+            m.solve()
+            p["a"] = p["a"] + 0
+            m.solve()
+            self.assertEqual(rebuild.call_count, 0)
+            p["a"] = 7
+            m.solve()
+            m.solve()
+            self.assertEqual(rebuild.call_count, 2)  # both sides of the one instance that holds p
+
+    def test_reads_outside_definitions_do_not_pile_up(self):
+        c, _, p, _, _ = self.model()
+        kept = [p["a"] * k for k in range(25_000)]
+        self.assertLessEqual(len(c._reads), 10_000)
+        self.assertEqual(len(kept), 25_000)
+
+    def test_rebuilt_sums_equal_the_built_ones(self):
+        c, i, p, x, _ = self.model()
+        eq = Equation(c, "mixed")
+        eq.define(sum(p[k] * x[k] for k in i) - p["a"] + Sum(x[k] ** 2 / p[k] for k in i) * p["b"] <= -p["a"])
+        p["a"], p["b"] = 7, 11
+        fresh = Equation(c, "fresh")
+        fresh.define(sum(p[k] * x[k] for k in i) - p["a"] + Sum(x[k] ** 2 / p[k] for k in i) * p["b"] <= -p["a"])
+        rebuilt, built = eq._current(()), fresh.instances[()]
+        for one, other in ((rebuilt.lhs, built.lhs), (rebuilt.rhs, built.rhs)):
+            self.assertEqual(one.gams_text, other.gams_text)
+            self.assertEqual(one.exact.to_gams_str(["u", "v", "w"]), other.exact.to_gams_str(["u", "v", "w"]))
+
+    def test_nonlinear_levels_keep_constants_on_the_right(self):
+        ctx = run("""
+            Positive Variable x, y; Variable z; Equation o, e, f; x.up = 3; y.up = 0;
+            o.. z =e= x; e.. sqr(x) + 1 =l= 5; f.. sqr(x) + 1 =l= 20 + y;
+            Model m /all/; Solve m using nlp maximizing z;
+        """)
+        for name, level, upper in (("e", 4, 4), ("f", 4, 19)):
+            self.assertAlmostEqual(ctx.eqs[name].level[()], level, places=5)
+            self.assertEqual(ctx.eqs[name].upper[()], upper)
 
     def test_data_that_cannot_follow_raises(self):
         c, i, p, x, m = self.model()

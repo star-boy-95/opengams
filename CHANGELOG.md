@@ -22,6 +22,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Python API: changed data reaches the next solve.** After `p["a"] = 7.0` (or a change of `x.up["a"]`, `x.l["a"]`), `solve()` and `to_gams()` returned the old model. A value that Python used as a plain number while an equation was built (`float()`, `math.sqrt`, an `if`; use `opengams.api.sqrt`, `exp`, `log`, `sqr`) and a changed set cannot be followed: the solve raises `ModelError` until the equation is defined again.
 - `display` of `c.lo`, `c.up`, `x.range` or an unknown attribute showed the level.
+- Nonlinear equations with constant terms: `.l`, `.lo` and `.up` now put all constants of the sum on the right, as GAMS does (`e.. sqr(x) + 1 =l= 20 + y;` showed `.l = x**2 - y - 19`, `.up = 0`; now `x**2 - y` and `19`).
+- Python API: building a large `Sum` takes linear instead of quadratic time.
 - **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.
 - A busy `studio` or `manage ui` port, `run` on a directory and other file system errors are one-line errors.
 - `run` and `export` refuse to write their output over the model file.

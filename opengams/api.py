@@ -8,6 +8,7 @@ independence, and direct export to .gms GAMS source code.
 from __future__ import annotations
 
 import functools
+import itertools
 import math
 import operator
 from dataclasses import dataclass
@@ -28,13 +29,17 @@ from opengams.ir import (
     validate_problem,
 )
 from opengams.lang.ad import (
+    EPS_COEFF,
     AffineExpr,
     NLAbsent,
     NLBinOp,
+    NLConst,
     NLNode,
     NLUnaryOp,
+    NLVar,
     SymExpr,
     _to_nl,
+    additive_constant,
     format_affine_equation,
     remap_columns,
     sym_add,
@@ -78,63 +83,42 @@ def _default_var_bounds(var_type: VarType) -> tuple[float, float]:
 class PyExpr:
     """Operator-overloaded symbolic expression for OpenGAMSPy.
 
-    A node that depends on parameter data keeps how it was built (``fn``, ``args``), so that
-    ``current()`` can build it again with the data of the next solve.
+    One that depends on parameter data keeps a ``recipe``, so that it can be built again with other
+    data: ``(how, *operands)``, with leaves ``("param", number, key, text, value)``, ``("var", col,
+    text)`` and ``("const", value, text)``. Tuples of plain values: they keep no partial results alive,
+    and the garbage collector stops tracking them, so large models do not solve more slowly.
     """
 
     def __init__(
-        self,
-        inner: SymExpr,
-        gams_text: str = "",
-        exact: Optional[NLNode] = None,
-        fn: Optional[Callable[..., PyExpr]] = None,
-        args: tuple[PyExpr, ...] = (),
-        ref: Optional[tuple[Parameter, tuple[str, ...]]] = None,
+        self, inner: SymExpr, gams_text: str = "", exact: Optional[NLNode] = None, recipe: Optional[tuple] = None,
     ) -> None:
         self.inner = inner
         self.gams_text = gams_text
         self.exact = exact or _to_nl(inner)  # all operations as written, where ``inner`` folds constants
-        self.fn = fn
-        self.args = args
-        self.ref = ref  # the parameter record a leaf reads
-        self.live = ref is not None or any(a.live for a in args)
+        self.recipe = recipe
+
+    def _operand(self) -> Any:
+        """What a recipe keeps of this expression."""
+        if self.recipe:
+            return self.recipe
+        inner, exact = self.inner, self.exact
+        if type(exact) is NLVar and isinstance(inner, AffineExpr) and inner.coeffs == {exact.col: 1.0}:
+            return "var", exact.col, self.gams_text
+        if type(exact) is NLConst and isinstance(inner, AffineExpr) and not inner.coeffs:
+            return "const", inner.const, self.gams_text
+        return self
 
     @staticmethod
-    def _apply(fn: Callable[..., PyExpr], *args: PyExpr) -> PyExpr:
-        out = fn(*args)
-        out.fn, out.args, out.live = fn, args, any(a.live for a in args)
+    def _apply(how: Any, *args: PyExpr) -> PyExpr:
+        out = _combine(how, args)
+        if any(a.recipe for a in args):
+            out.recipe = (how, *[a._operand() for a in args])
         return out
 
     @staticmethod
     def _record(param: Parameter, key: tuple[str, ...], text: str) -> PyExpr:
-        def read() -> PyExpr:
-            return PyExpr(sym_const(param.records.get(key, 0.0)), text)
-
-        out = read()
-        out.fn, out.ref, out.live = read, (param, key), True
-        return out
-
-    def _walk(self) -> Iterable[PyExpr]:
-        """Live nodes, operands first; not recursive, since a ``Sum`` is a very deep chain."""
-        stack, seen = [(self, False)], set()
-        while stack:
-            node, ready = stack.pop()
-            if not node.live or id(node) in seen:
-                continue
-            if ready:
-                seen.add(id(node))
-                yield node
-            else:
-                stack.append((node, True))
-                stack.extend((a, False) for a in node.args)
-
-    def current(self) -> PyExpr:
-        """This expression with the parameter values of now."""
-        built: dict[int, PyExpr] = {}
-        for node in self._walk():
-            assert node.fn is not None
-            built[id(node)] = node.fn(*[built.get(id(a), a) for a in node.args])
-        return built.get(id(self), self)
+        value = param.records.get(key, 0.0)
+        return PyExpr(sym_const(value), text, recipe=("param", param._number, key, text, value))
 
     @staticmethod
     def wrap(val: Any) -> PyExpr:
@@ -151,44 +135,40 @@ class PyExpr:
         raise TypeError(f"Unsupported operand type in OpenGAMSPy expression: {type(val).__name__}")
 
     def __neg__(self) -> PyExpr:
-        return PyExpr._apply(
-            lambda a: PyExpr(sym_neg(a.inner), f"-({a.gams_text})", NLUnaryOp("-", a.exact)), self)
+        return PyExpr._apply("neg", self)
 
     def __pos__(self) -> PyExpr:
         return self
 
-    def _binary(self, other: Any, combine: Callable[[SymExpr, SymExpr], SymExpr], op: str) -> PyExpr:
-        return PyExpr._apply(
-            lambda a, b: PyExpr(
-                combine(a.inner, b.inner), f"({a.gams_text} {op} {b.gams_text})", NLBinOp(op, a.exact, b.exact)),
-            self, PyExpr.wrap(other))
+    def _binary(self, other: Any, op: str) -> PyExpr:
+        return PyExpr._apply(op, self, PyExpr.wrap(other))
 
     def __add__(self, other: Any) -> PyExpr:
-        return self._binary(other, sym_add, "+")
+        return self._binary(other, "+")
 
     def __radd__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__add__(self)
 
     def __sub__(self, other: Any) -> PyExpr:
-        return self._binary(other, sym_sub, "-")
+        return self._binary(other, "-")
 
     def __rsub__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__sub__(self)
 
     def __mul__(self, other: Any) -> PyExpr:
-        return self._binary(other, sym_mul, "*")
+        return self._binary(other, "*")
 
     def __rmul__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__mul__(self)
 
     def __truediv__(self, other: Any) -> PyExpr:
-        return self._binary(other, sym_div, "/")
+        return self._binary(other, "/")
 
     def __rtruediv__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__truediv__(self)
 
     def __pow__(self, other: Any) -> PyExpr:
-        return self._binary(other, sym_pow, "**")
+        return self._binary(other, "**")
 
     def __rpow__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__pow__(self)
@@ -215,19 +195,128 @@ class ConstraintSpec:
         )
 
 
+def _add_up(terms: list[tuple[str, PyExpr]]) -> PyExpr:
+    """``t0 + t1 - t2 ...`` as the chain of operators gives it, in time linear in the number of terms."""
+    first = terms[0][1]
+    total, exact = first.inner, first.exact
+    affine = isinstance(total, AffineExpr)
+    if affine:
+        const, coeffs = total.const, dict(total.coeffs)  # type: ignore[union-attr]
+    for op, term in terms[1:]:
+        exact = NLBinOp(op, exact, term.exact)
+        inner = term.inner
+        if affine and isinstance(inner, AffineExpr):
+            sign = 1.0 if op == "+" else -1.0
+            const += sign * inner.const
+            for col, c in inner.coeffs.items():
+                new = coeffs.get(col, 0.0) + sign * c
+                if abs(new) <= EPS_COEFF:
+                    coeffs.pop(col, None)
+                else:
+                    coeffs[col] = new
+        else:
+            if affine:
+                total, affine = AffineExpr(const, coeffs).prune(), False
+            total = (sym_add if op == "+" else sym_sub)(total, inner)
+    if affine:
+        total = AffineExpr(const, coeffs).prune()
+    text = "(" * (len(terms) - 1) + first.gams_text + "".join(f" {op} {t.gams_text})" for op, t in terms[1:])
+    return PyExpr(total, text, exact)
+
+
+_BINARY = {"+": sym_add, "-": sym_sub, "*": sym_mul, "/": sym_div, "**": sym_pow}
+
+
+def _combine(how: Any, args: Sequence[PyExpr]) -> PyExpr:
+    """One operation: an operator, "neg", a function of ``args[0]``, or arithmetic on parameter values."""
+    if callable(how):
+        value = how(*[a.inner.const for a in args])  # type: ignore[union-attr]
+        return PyExpr(sym_const(value), _fmt_gams_float(value))
+    a = args[0]
+    if how == "neg":
+        return PyExpr(sym_neg(a.inner), f"-({a.gams_text})", NLUnaryOp("-", a.exact))
+    if how not in _BINARY:
+        return PyExpr(sym_unary_func(how, a.inner), f"{how}({a.gams_text})", NLUnaryOp(how, a.exact))
+    b = args[1]
+    return PyExpr(
+        _BINARY[how](a.inner, b.inner), f"({a.gams_text} {how} {b.gams_text})", NLBinOp(how, a.exact, b.exact))
+
+
+def _chain(recipe: tuple) -> list[tuple[str, Any]]:
+    """The terms of a chain of additions and subtractions, the first one first."""
+    terms: list[tuple[str, Any]] = []
+    while type(recipe) is tuple and recipe[0] in ("+", "-", "sum"):
+        if recipe[0] == "sum":
+            terms.extend(("+", a) for a in reversed(recipe[2:]))
+        else:
+            terms.append((recipe[0], recipe[2]))
+        recipe = recipe[1]
+    terms.append(("+", recipe))
+    return terms[::-1]
+
+
+def _rebuild(expr: PyExpr, params: Sequence[Parameter]) -> PyExpr:
+    """``expr`` with the parameter values of now. Not recursive, since chains may be very long."""
+    if not expr.recipe:
+        return expr
+    built: dict[int, PyExpr] = {}
+    stack = [expr.recipe]
+    while stack:
+        node = stack[-1]
+        how = node[0]
+        if how == "param":
+            built[id(node)] = PyExpr._record(params[node[1]], node[2], node[3])
+        elif how == "var":
+            built[id(node)] = PyExpr(sym_var(node[1]), node[2])
+        elif how == "const":
+            built[id(node)] = PyExpr(sym_const(node[1]), node[2])
+        else:
+            additive = how in ("+", "-", "sum")
+            terms = _chain(node) if additive else [("", a) for a in node[1:]]
+            missing = [a for _, a in terms if type(a) is tuple and id(a) not in built]
+            if missing:
+                stack.extend(missing)
+                continue
+            operands = [(op, built[id(a)] if type(a) is tuple else a) for op, a in terms]
+            built[id(node)] = _add_up(operands) if additive else _combine(how, [a for _, a in operands])
+        stack.pop()
+    return built[id(expr.recipe)]
+
+
+def _records_read(recipes: Iterable[Any], params: Sequence[Parameter]) -> list[tuple[Parameter, list, list]]:
+    """The parameter records that went into the recipes: for each parameter, the keys and the values read."""
+    found: dict[Parameter, dict[tuple[str, ...], float]] = {}
+    seen: set[int] = set()
+    stack = [r for r in recipes if type(r) is tuple]
+    while stack:
+        node = stack.pop()
+        if id(node) in seen:
+            continue
+        seen.add(id(node))
+        if node[0] == "param":
+            found.setdefault(params[node[1]], {})[node[2]] = node[4]
+        else:
+            stack.extend(a for a in node[1:] if type(a) is tuple)
+    return [(param, list(values), list(values.values())) for param, values in found.items()]
+
+
+def _now(param: Parameter, keys: list) -> list[float]:
+    return list(map(param.records.get, keys, itertools.repeat(0.0)))
+
+
 def Sum(iterable: Iterable[Any]) -> PyExpr:
     """Sum an iterable of OpenGAMSPy expressions (e.g. `Sum(c[i,j]*x[i,j] for i in I for j in J)`)."""
-    acc: Optional[PyExpr] = None
-    for item in iterable:
-        expr = PyExpr.wrap(item)
-        acc = expr if acc is None else (acc + expr)
-    return acc if acc is not None else PyExpr(sym_const(0.0), "0")
+    terms = [PyExpr.wrap(item) for item in iterable]
+    if len(terms) < 2:
+        return terms[0] if terms else PyExpr(sym_const(0.0), "0")
+    out = _add_up([("+", t) for t in terms])
+    if any(t.recipe for t in terms):
+        out.recipe = ("sum", *[t._operand() for t in terms])
+    return out
 
 
 def _function(name: str, e: Any) -> PyExpr:
-    return PyExpr._apply(
-        lambda p: PyExpr(sym_unary_func(name, p.inner), f"{name}({p.gams_text})", NLUnaryOp(name, p.exact)),
-        PyExpr.wrap(e))
+    return PyExpr._apply(name, PyExpr.wrap(e))
 
 
 def exp(e: Any) -> PyExpr:
@@ -246,6 +335,9 @@ def sqr(e: Any) -> PyExpr:
     return _function("sqr", e)
 
 
+_MAX_PENDING_READS = 10_000  # more are folded into one entry per parameter record
+
+
 class ParamValue(float):
     """The number that ``p[key]`` gives: a float that remembers where it came from.
 
@@ -255,29 +347,29 @@ class ParamValue(float):
     """
 
     _expr: PyExpr
-    _reads: dict[int, ParamValue]
+    _container: Container
 
     @staticmethod
-    def make(expr: PyExpr, reads: dict[int, ParamValue]) -> ParamValue:
+    def make(expr: PyExpr, container: Container) -> ParamValue:
         out = ParamValue(expr.inner.const)  # type: ignore[union-attr]
-        out._expr, out._reads = expr, reads
-        reads[id(out)] = out
+        out._expr, out._container = expr, container
+        container._reads[id(out)] = out
+        if len(container._reads) > _MAX_PENDING_READS:
+            container._fold_reads()
         return out
 
     def _consume(self) -> PyExpr:
-        self._reads.pop(id(self), None)
+        self._container._reads.pop(id(self), None)
         return self._expr
 
     def _op(self, fn: Callable[..., float], *others: Any) -> Any:
         if not all(isinstance(o, (int, float)) for o in others):
             return NotImplemented  # the expression on the other side takes over
         args = [self._consume(), *map(PyExpr.wrap, others)]
+        return ParamValue.make(PyExpr._apply(fn, *args), self._container)
 
-        def combine(*nodes: PyExpr) -> PyExpr:
-            value = fn(*[n.inner.const for n in nodes])  # type: ignore[union-attr]
-            return PyExpr(sym_const(value), _fmt_gams_float(value))
-
-        return ParamValue.make(PyExpr._apply(combine, *args), self._reads)
+    def __neg__(self) -> Any:
+        return self._op(operator.neg)
 
     def __pos__(self) -> Any:
         return self
@@ -354,8 +446,8 @@ class _KeyedValues(dict):
     def __getitem__(self, key: Any) -> float:
         return super().__getitem__(_norm_key(key))
 
-    def __contains__(self, key: object) -> bool:
-        return super().__contains__(_norm_key(key))
+    def __contains__(self, key: object) -> bool:  # asked for every column of every solve
+        return bool(self) and (super().__contains__(key) or super().__contains__(_norm_key(key)))
 
     def get(self, key: Any, default: Any = None) -> Any:
         return super().get(_norm_key(key), default)
@@ -434,8 +526,25 @@ class Container:
         self._col_counter = 0
         self._col_to_var: list[VariableIR] = []
         self._var_key_to_col: dict[tuple[str, tuple[str, ...]], int] = {}
-        self._reads: dict[int, ParamValue] = {}  # parameter values read since the last equation definition
+        # Parameter values read since the last equation definition and not (yet) part of an expression
+        self._reads: dict[int, ParamValue] = {}
+        self._folded: dict[tuple[Parameter, tuple[str, ...]], float] = {}
         self._version = 0  # counts changes of set elements
+        self._numbered: list[Parameter] = []  # every parameter ever declared, as recipes refer to them
+
+    def _fold_reads(self) -> None:
+        reads = (v._expr.recipe for v in self._reads.values())
+        for param, keys, values in _records_read(reads, self._numbered):
+            self._folded.update(zip(((param, key) for key in keys), values))
+        self._reads.clear()
+
+    def _take_reads(self) -> list[tuple[Parameter, list, list]]:
+        self._fold_reads()
+        found: dict[Parameter, dict[tuple[str, ...], float]] = {}
+        for (param, key), value in self._folded.items():
+            found.setdefault(param, {})[key] = value
+        self._folded.clear()
+        return [(param, list(values), list(values.values())) for param, values in found.items()]
 
     def _alloc_var_col(self, var: Variable, key: tuple[str, ...]) -> int:
         vk = (var.name, key)
@@ -535,12 +644,14 @@ class Parameter:
                     _validate_domain_key(self.name, self.domain, nk)
                     self.records[nk] = _data(v)
         container.parameters[self.name] = self
+        self._number = len(container._numbered)
+        container._numbered.append(self)
 
     def __getitem__(self, key: Any) -> float:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
         text = f"{self.name}({','.join(nk)})" if nk else self.name
-        return ParamValue.make(PyExpr._record(self, nk, text), self.container._reads)
+        return ParamValue.make(PyExpr._record(self, nk, text), self.container)
 
     def __setitem__(self, key: Any, value: float) -> None:
         nk = _norm_key(key)
@@ -758,8 +869,9 @@ class Equation:
         self.instances: dict[tuple[str, ...], ConstraintSpec] = {}
         self.l: dict[tuple[str, ...], float] = {}
         self.m: dict[tuple[str, ...], float] = {}
-        # Per instance: when it was defined, and the parameter values it may hold as plain numbers
-        self._defined: dict[tuple[str, ...], tuple[int, list[tuple[Parameter, tuple[str, ...], float]]]] = {}
+        # Per instance: when it was defined, the parameter values it may hold as plain numbers, the
+        # ones its expressions were built from, and those expressions
+        self._state: dict[tuple[str, ...], tuple[int, list, list, ConstraintSpec]] = {}
         container.equations[self.name] = self
 
     def __setitem__(self, key: Any, spec: ConstraintSpec) -> None:
@@ -768,27 +880,32 @@ class Equation:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
         self.instances[k] = spec
-        frozen = [
-            (*node.ref, node.ref[0].records.get(node.ref[1], 0.0))
-            for value in self.container._reads.values()
-            for node in value._expr._walk() if node.ref is not None
-        ]
-        self.container._reads.clear()
-        self._defined[k] = (self.container._version, frozen)
+        read = _records_read((spec.lhs.recipe, spec.rhs.recipe), self.container._numbered)
+        self._state[k] = (self.container._version, self.container._take_reads(), read, spec)
 
-    def _check_current(self, key: tuple[str, ...]) -> None:
-        """Refuse an instance that was built from data which has changed and cannot be read again."""
-        version, frozen = self._defined.get(key, (self.container._version, []))
+    def _current(self, key: tuple[str, ...]) -> ConstraintSpec:
+        """An instance with the data of now, built again only if a value in it has changed."""
+        version, frozen, read, spec = self._state[key]
         for s in self.container.sets.values():
             if s._changed > version:
                 raise ModelError(
-                    f"Set {s.name!r} changed after equation {self.name!r} was defined; define the equation again")
-        for param, index, value in frozen:
-            if param.records.get(index, 0.0) != value:
-                where = f"[{', '.join(map(repr, index))}]" if index else ""
-                raise ModelError(
-                    f"{param.name}{where} changed after equation {self.name!r} was defined with its value as a plain "
-                    "number (float(), math functions, a condition); define the equation again")
+                    f"Set {s.name!r} changed after equation {self.name!r} was defined; which sets an equation "
+                    "was built from is not recorded, so define the equation again")
+        for param, keys, values in frozen:
+            for index, value, now in zip(keys, values, _now(param, keys)):
+                if now != value:
+                    where = f"[{', '.join(map(repr, index))}]" if index else ""
+                    raise ModelError(
+                        f"{param.name}{where} changed after equation {self.name!r} was defined with its value as a "
+                        "plain number (float(), math functions, a condition); define the equation again")
+        if any(_now(param, keys) != values for param, keys, values in read):
+            original = self.instances[key]
+            params = self.container._numbered
+            spec = ConstraintSpec(
+                _rebuild(original.lhs, params), original.sense, _rebuild(original.rhs, params))
+            read = [(param, keys, _now(param, keys)) for param, keys, _ in read]
+            self._state[key] = (version, frozen, read, spec)
+        return spec
 
     def define(self, spec: ConstraintSpec) -> None:
         """Define a scalar (unindexed) equation."""
@@ -836,7 +953,7 @@ class Model:
             raise ModelError(f"Model {self.name!r} has no objective variable set")
         if self.objective is not None and no_objective:
             raise ModelError(f"{self.problem_type.value.upper()} model {self.name!r} cannot have an objective variable")
-        self.container._reads.clear()  # read since the last definition: part of no equation
+        self.container._take_reads()  # read since the last definition: part of no equation
         obj_col = -1 if self.objective is None else self.container._alloc_var_col(self.objective, ())
 
         eq_objs = (
@@ -850,9 +967,8 @@ class Model:
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
         referenced_cols: set[int] = set() if no_objective else {obj_col}
         for eq in eq_objs:
-            for key, spec in eq.instances.items():
-                eq._check_current(key)
-                spec = ConstraintSpec(spec.lhs.current(), spec.sense, spec.rhs.current())
+            for key in eq.instances:
+                spec = eq._current(key)
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
                 if isinstance(diff, AffineExpr):
                     diff.prune()
@@ -933,6 +1049,7 @@ class Model:
                         indices=key,
                         sense=spec.sense,
                         rhs=rhs_const,
+                        level_shift=rhs_const + additive_constant(remapped_node),
                         is_linear=False,
                         nl_node=remapped_node,
                         nl_eval=lambda xv, n=remapped_node: n.eval_and_grad(xv),
@@ -1002,7 +1119,7 @@ class Model:
         for eq in prob.equations:
             esym = self.container.equations[eq.symbol]
             if eq.row < len(res.equation_levels):
-                esym.l[eq.indices] = res.equation_levels[eq.row]
+                esym.l[eq.indices] = res.equation_levels[eq.row] - eq.level_shift
             else:
                 esym.l.pop(eq.indices, None)
             if eq.row < len(res.duals):

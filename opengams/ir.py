@@ -148,6 +148,8 @@ class EquationIR:
     linear_coeffs: dict[int, float] = field(default_factory=dict)
     rhs: float = 0.0
     is_linear: bool = True
+    # GAMS states a nonlinear row with all constant terms on the right: its .l, .lo and .up are less by this
+    level_shift: float = 0.0
     # Optional structural NLNode for symbolic analysis (objective elimination, .to_gams export)
     nl_node: Any = None
     # Callable taking vector x -> (residual_value, gradient_dict) for (lhs - rhs)

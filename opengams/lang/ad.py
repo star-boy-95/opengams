@@ -936,6 +936,20 @@ def sym_var(col: int) -> AffineExpr:
     return AffineExpr(const=0.0, coeffs={col: 1.0})
 
 
+def additive_constant(node: NLNode) -> float:
+    """The constant terms of a sum, which GAMS moves to the right hand side of an equation."""
+    total, stack = 0.0, [(node, 1.0)]
+    while stack:
+        n, sign = stack.pop()
+        if isinstance(n, NLConst):
+            total += sign * n.value
+        elif type(n) is NLBinOp and n.op in ("+", "-"):
+            stack += [(n.left, sign), (n.right, sign if n.op == "+" else -sign)]
+        elif type(n) is NLUnaryOp and n.op == "-":
+            stack.append((n.arg, -sign))
+    return total
+
+
 def _to_nl(e: SymExpr) -> NLNode:
     if isinstance(e, NLNode):
         return e

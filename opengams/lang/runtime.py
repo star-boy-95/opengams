@@ -40,8 +40,8 @@ from opengams.ir import (
 )
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
-    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg,
-    sym_sub,
+    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, additive_constant, format_affine_equation,
+    sym_neg, sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
 from opengams.lang.evaluator import (
@@ -2622,6 +2622,7 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
+                    row.level_shift = row.rhs + additive_constant(diff)
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:
@@ -2793,7 +2794,7 @@ class GAMSRuntime:
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
                 if result.equation_levels and eq.row < len(result.equation_levels):
-                    esym.level[eq.indices] = result.equation_levels[eq.row] + 0.0
+                    esym.level[eq.indices] = result.equation_levels[eq.row] - eq.level_shift + 0.0
                 else:
                     esym.level.reset(eq.indices)
                 if result.duals and eq.row < len(result.duals):
@@ -2814,14 +2815,15 @@ class GAMSRuntime:
         for eq in problem.equations:
             esym = self.ctx.eqs[eq.symbol]
             # Record equation bounds for reporting
+            rhs = eq.rhs - eq.level_shift
             if eq.sense == EqSense.EQ:
-                esym.lower[eq.indices] = eq.rhs
-                esym.upper[eq.indices] = eq.rhs
+                esym.lower[eq.indices] = rhs
+                esym.upper[eq.indices] = rhs
             elif eq.sense == EqSense.LE:
                 esym.lower[eq.indices] = -INF
-                esym.upper[eq.indices] = eq.rhs
+                esym.upper[eq.indices] = rhs
             elif eq.sense == EqSense.GE:
-                esym.lower[eq.indices] = eq.rhs
+                esym.lower[eq.indices] = rhs
                 esym.upper[eq.indices] = INF
             else:  # =n=
                 esym.lower[eq.indices] = -INF
