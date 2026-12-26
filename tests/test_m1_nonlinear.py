@@ -590,6 +590,17 @@ class TestIPOPTCertification(unittest.TestCase):
                     session.solve = lambda *_, **__: replace(initial, info={**initial.info, "status": -1})
                     self.assertFalse(session.confirm_minimum(initial)[1])
 
+    def test_convex_bound_uses_curvature_for_large_variables(self):
+        import numpy as np
+
+        # The weighted least squares of a SAM balancing step: reach times the residual alone would exceed the tolerance
+        source = """Variables z,x,y; Equation e; e.. z =e= sqr((x-4000)/4000) + sqr((y-4000)/4000);
+            Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([0., 4000. + 4e-3, 4000.], [-1.]))
+        run = session.solve(start)
+        self.assertGreater(float(np.abs(session.system.raw_jacobian(run.x)).sum() - 1.0) * 4e6, 1e-6)
+        self.assertLess(session._dual_bound(run, np.maximum(1.0, np.abs(run.x))), 1e-11)
+
     def test_convex_bound_looks_beyond_the_unit_box(self):
         source = """Variables z,x,y; Equation e; e.. z =e= sqr(x+2*y) + 1e-7*x;
             Model m /all/; Solve m using NLP min z;"""

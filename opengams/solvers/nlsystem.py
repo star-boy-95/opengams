@@ -696,12 +696,17 @@ class CompiledNLSystem:
         self.hess_rows, self.hess_cols = np.divmod(keys, max(self.n, 1))
 
     def is_convex_quadratic(self, x: Any, lam: Any) -> bool:
-        """Check convexity by diagonal dominance or nonnegative weights on squared affine terms.
+        """Whether convex_curvature can show convexity. Sufficient, not necessary."""
+        return self.convex_curvature(x, lam) is not None
 
-        Sufficient, not necessary. A KKT point of such a problem is a global minimum.
+    def convex_curvature(self, x: Any, lam: Any) -> Any:
+        """A nonnegative diagonal matrix below the constant Hessian of the Lagrangian, or None if not shown convex.
+
+        Uses diagonal dominance, or nonnegative weights on squared affine terms (then all zeros).
+        A KKT point of such a problem is a global minimum.
         """
         if not self._quadratic:
-            return False
+            return None
         vals = self.raw_hessian(x, lam)
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
@@ -710,14 +715,15 @@ class CompiledNLSystem:
         margin -= np.bincount(self.hess_rows[~diag], weights=off, minlength=self.n)
         margin -= np.bincount(self.hess_cols[~diag], weights=off, minlength=self.n)
         if np.all(margin >= 0.0):
-            return True
+            return margin
         if not np.any(off):
-            return False
+            return None
         # A sum of squares can be rank deficient and far from diagonally dominant.
         # The degree check above ensures the operands of these squares are affine.
         adj = self._adjoints(lam)
-        return all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= 0))
-                   for op, out, *_ in self._forward)
+        convex = all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= 0))
+                     for op, out, *_ in self._forward)
+        return np.zeros(self.n) if convex else None
 
     # ------------------------------------------------------------------
     # Evaluation (results are cached for the most recent x)

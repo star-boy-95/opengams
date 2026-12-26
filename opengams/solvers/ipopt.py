@@ -380,7 +380,10 @@ class _Session:
         t, x = self.system, run.x
         lam, lo, up = (run.info[k] for k in ("mult_g", "mult_x_L", "mult_x_U"))
         if (np.any(lam[np.isinf(self.cu)] > 0) or np.any(lam[np.isinf(self.cl)] < 0)
-                or np.any(lo < 0) or np.any(up < 0) or not t.is_convex_quadratic(x, lam)):
+                or np.any(lo < 0) or np.any(up < 0)):
+            return math.inf
+        curvature = t.convex_curvature(x, lam)
+        if curvature is None:
             return math.inf
         gap = np.abs(lam * t.constraints(x)).sum()
         for mult, bound in ((lo, self.lb), (up, self.ub)):
@@ -389,7 +392,11 @@ class _Session:
         residual = t.gradient(x) - lo + up
         np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
-        return float(gap + np.dot(np.abs(residual), np.maximum(reach, 0.0)))
+        slope = np.abs(residual)
+        # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
+        with np.errstate(divide="ignore", invalid="ignore"):
+            floor = np.where(curvature > 0.0, slope**2 / (2.0 * curvature), math.inf)
+        return float(gap + np.minimum(slope * np.maximum(reach, 0.0), floor).sum())
 
     def _directions(self, run: _Run, scale: Any, active: Any, fixed: Any, result: _Probe) -> Iterator[Any]:
         """Weak tangent directions and their quadratic corrections into the positive subspace."""
