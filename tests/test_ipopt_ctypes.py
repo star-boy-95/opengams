@@ -1244,7 +1244,7 @@ class TestIpoptDiscoveryAndDoctorIntegration(_BaseIpoptTestCase):
 
 
 @unittest.skipIf(np is None or not ipopt_backend_info()["available"], "No real IPOPT backend installed")
-class TestLiveIpopt(_BaseIpoptTestCase):
+class TestLiveIpopt(unittest.TestCase):
     def test_live_ipopt_nlp_and_cns(self) -> None:
         ctx_nlp = GAMSRuntime(forced_solver="ipopt").run_source(
             """

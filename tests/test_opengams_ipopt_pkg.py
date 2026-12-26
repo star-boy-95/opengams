@@ -21,10 +21,11 @@ PKG_ROOT = REPO_ROOT / "packages" / "opengams-ipopt"
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "build-ipopt-wheels.yml"
 
 # Load opengams_ipopt and bundle_ipopt cleanly without mutating global install state.
-if str(PKG_ROOT) not in sys.path:
-    sys.path.insert(0, str(PKG_ROOT))
+with mock.patch.object(sys, "path", [str(PKG_ROOT), *sys.path]), mock.patch.dict(sys.modules):
+    sys.modules.pop("opengams_ipopt", None)
+    sys.modules.pop("opengams_ipopt._version", None)
+    import opengams_ipopt
 
-import opengams_ipopt  # noqa: E402
 from opengams._version import __version__ as ROOT_VERSION  # noqa: E402
 
 
