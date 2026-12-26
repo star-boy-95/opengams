@@ -41,7 +41,8 @@ loading the harness and writing the profile itself.
 - `gdx_io` covers runtime GDX statements and binary open, load and write calls,
   including those nested in preprocessing or reporting. `other` includes CLI,
   project setup and checkpoint work outside these hooks. A MANAGE step includes
-  the second residual summary and output handling after its own logged timer stops.
+  output handling after its own logged timer stops. The original baseline also
+  included a second residual summary at this point.
   The suite also includes work outside steps. Asynchronous grid workers overlap the
   caller, so only the calling thread's wall time is attributed.
 

@@ -1081,6 +1081,37 @@ class Regressions(unittest.TestCase):
         for value in ("eps", "-0"):
             self.both(f"Set i /a,b/; Variable x(i); Parameter r(i); x.l(i) = {value}; x.l('a') = 0; r(i)$x.l(i) = 1;")
 
+    def test_staged_field_assignment_keeps_order_and_special_values(self):
+        ctx = self.run_source("""
+            Set i /a,b,c/; Alias (i,j); Variable x(i);
+            x.l(i) = ord(i);
+            x.l(i) = sum(j, x.l(j)) - x.l(i);
+        """)
+        self.assertEqual(list(ctx.vars["x"].level.items()), [(("a",), 5), (("b",), 4), (("c",), 3)])
+
+        ctx = self.run_source("""
+            Set i /a,b,c/; Variable x(i);
+            x.l(i) = ord(i);
+            Parameter p(i) /b eps, c inf/;
+            x.l(i) = p(i);
+        """)
+        level = ctx.vars["x"].level
+        self.assertEqual(list(level), [("b",), ("c",)])
+        self.assertEqual(canon(level), {("b",): "eps", ("c",): float("inf")})
+        self.assertTrue(level.special)
+
+    def test_staged_field_error_leaves_finite_prefix_unwritten(self):
+        from opengams.lang.runtime import GAMSRuntime
+
+        runtime = GAMSRuntime()
+        with self.assertRaisesRegex(EvaluationError, r"NaN is not allowed for x\.l"):
+            runtime.run_source("""
+                Set i /a,b/; Parameter p(i) /a 4, b na/; Variable x(i);
+                x.l(i) = ord(i);
+                x.l(i) = p(i);
+            """)
+        self.assertEqual(list(runtime.ctx.vars["x"].level.items()), [(("a",), 1), (("b",), 2)])
+
     def test_blanket_card(self):
         self.both("Set i /a,b/; Variable x(i); Parameter r; x.fx(i) = 5; r = card(x);")
 

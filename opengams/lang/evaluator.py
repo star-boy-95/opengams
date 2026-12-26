@@ -1236,6 +1236,16 @@ class Evaluator:
                     values.cover(blanket[0], keys)
                 return
             records = staged(f)
+            if attr != "fx":
+                values = targets[0]
+                default = values.default
+                # Finite, non-default records need neither deletion nor special-value tracking.
+                for _, v in records:
+                    if v == default or not math.isfinite(v):
+                        break
+                else:
+                    values.update(records)
+                    return
             for _, v in records:
                 if v != v:
                     raise EvaluationError(f"NaN is not allowed for {name}.{attr}", line)
