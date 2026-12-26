@@ -264,12 +264,12 @@ class _Newton:
             min(abs(v) if 1e-6 < abs(v) else 1.0, 1e9, up - lo) for v, lo, up in zip(x, self.low, self.up)]
         for _ in range(10 if balance else 1):
             self.row_scale = [
-                1.0 / max((abs(g) * self.col_scale[j] for j, g in row.items()), default=1.0) for row in grads]
+                1.0 / max(max((abs(g) * self.col_scale[j] for j, g in row.items()), default=1.0), 1e-300) for row in grads]
             if balance:
                 largest = [0.0] * self.n
                 for scale, row in zip(self.row_scale, grads):
                     for j, g in row.items():
-                        largest[j] = max(largest[j], abs(g) * scale * self.col_scale[j])
+                        largest[j] = max(largest[j], abs(g) * self.col_scale[j] * scale)
                 self.col_scale = [s / math.sqrt(m) if m > 0.0 else s for s, m in zip(self.col_scale, largest)]
         return True
 
@@ -281,7 +281,7 @@ class _Newton:
         p = _Point()
         p.x = x
         p.f = [v * s for v, s in zip(values, self.row_scale)]
-        p.jac = [{j: g * s * self.col_scale[j] for j, g in row.items()} for row, s in zip(grads, self.row_scale)]
+        p.jac = [{j: g * self.col_scale[j] * s for j, g in row.items()} for row, s in zip(grads, self.row_scale)]
         if self.weight:
             for k, eq in enumerate(self.rows):
                 if eq.pair_col >= 0:

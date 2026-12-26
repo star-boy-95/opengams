@@ -22,7 +22,14 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
 
 from opengams._version import __version__
-from opengams.ir import EqSense, OptimizationProblem, accurate_residual, row_violations
+from opengams.ir import (
+    EqSense,
+    OptimizationProblem,
+    ProblemType,
+    accurate_residual,
+    complementarity_failures,
+    row_violations,
+)
 from opengams.lang.runtime import SolveRecord
 
 PROVENANCE_FILENAME = "provenance.json"
@@ -205,6 +212,12 @@ def compute_max_residual(problem: OptimizationProblem, primal: Sequence[float]) 
     x = [float(v) for v in primal]
     if not all(math.isfinite(v) for v in x):
         return None
+    if problem.problem_type == ProblemType.MCP:  # a row may be nonzero where its variable is at a bound
+        failures = complementarity_failures(problem, x)
+        if failures is None:
+            return None
+        worst = max((amount for amount, _ in failures), default=0.0)
+        return worst if worst > 0.0 or not failures else None  # a failure of 0 is a row that is not settled
 
     max_viol = 0.0
     for v in problem.variables:

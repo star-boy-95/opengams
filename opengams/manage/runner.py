@@ -44,7 +44,7 @@ from opengams.ir import (
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
-from opengams.manage.checks import superseded_solves
+from opengams.manage.checks import _evaluate_record, superseded_solves
 from opengams.manage.provenance import (
     build_provenance,
     collect_input_hashes,
@@ -942,10 +942,11 @@ def _step_has_failure(step_kind: str, solves: Sequence[Mapping[str, Any]]) -> Op
         # reports/checks surface them prominently as Do-Not-Use caveats.
         if s.get("auxiliary"):
             continue
-        if not s.get("has_feasible_solution", False):
+        clean, reason, *_ = _evaluate_record(s)
+        if not clean or not s.get("has_feasible_solution", False):
             return (
                 f"Primary model {s.get('model_name')!r} (year={s.get('year')}) failed in step "
-                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')}"
+                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})"
             )
     return None
 
@@ -1543,9 +1544,6 @@ def run_sam_sensitivity(
             # Adaptive damping guarantees perturbed point stays feasible & inside near-optimal envelope
             obj_scale = max(abs(nom_obj) if nom_obj is not None else 0.0, 1e-6)
             eta = float(epsilon) * obj_scale
-            chosen_res = nom_res
-            chosen_delta = 0.0
-
             for _ in range(6):
                 tilted = _build_tilted_problem(
                     tight_prob,
@@ -1556,36 +1554,21 @@ def run_sam_sensitivity(
                 )
                 with _single_thread_blas_openmp():
                     cand = solve_problem(tilted, solver_name=solver_pref)
-                if cand.has_feasible_solution and cand.primal:
-                    # Verify feasibility against the ORIGINAL unperturbed balancing constraints
-                    orig_constraints = replace(
-                        problem,
-                        problem_type=ProblemType.CNS,
-                        objective_col=-1,
-                        equations=[
-                            replace(eq, row=i)
-                            for i, eq in enumerate(
-                                eq for j, eq in enumerate(problem.equations) if j != obj_eq_idx
-                            )
-                        ],
-                    )
-                    feas, _, _ = verify_primal_feasibility(orig_constraints, cand.primal, feas_tol=1e-5)
-                    if feas:
-                        cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
-                        if cand_obj is not None and nom_obj is not None:
-                            rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
-                        else:
-                            rel_delta = 0.0
-                        if rel_delta <= obj_rel_tol:
-                            chosen_res = cand
-                            chosen_delta = rel_delta
+                if cand.has_feasible_solution and cand.primal and nom_obj is not None:
+                    # The runtime records the original model. Restore its objective before checking every row.
+                    cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
+                    if cand_obj is not None:
+                        primal = list(cand.primal)
+                        primal[problem.objective_col] = cand_obj
+                        rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
+                        if rel_delta <= obj_rel_tol and verify_primal_feasibility(problem, primal, feas_tol=1e-6)[0]:
+                            sam_obj_delta_rel = rel_delta
                             applied_eta = eta
-                            break
+                            return replace(cand, primal=primal, objective_value=cand_obj)
                 eta *= 0.25
 
-            sam_obj_delta_rel = chosen_delta
-            balanced_feasible = chosen_res.has_feasible_solution
-            return chosen_res
+            balanced_feasible = False
+            raise RunnerError("No tilted SAM solve verified against the original model within the objective tolerance")
 
         pert_max_shift = 0.0
         solved_ok = False

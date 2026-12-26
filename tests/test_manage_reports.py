@@ -10,16 +10,20 @@ import dataclasses
 import importlib.util
 import json
 import math
+import sys
 import tempfile
 import unittest
 import unittest.mock
 from pathlib import Path
 
+from opengams import run_gams
+from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
-from opengams.manage.checks import CaveatItem, check_run_results
+from opengams.manage.checks import CaveatItem, _evaluate_record, check_run_results
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
+from opengams.manage.provenance import compute_max_residual, summarize_solve_record
 from opengams.manage.reports import generate_reports
 from opengams.manage.runner import _step_has_failure
 
@@ -299,6 +303,21 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertIn("agr", codes["sam_high_sensitivity"].message)
         self.assertIn("8.2%", codes["sam_high_sensitivity"].message)
 
+    def test_mcp_with_a_variable_at_its_bound_is_a_clean_solve(self) -> None:
+        source = "Positive Variable x; Equation e; e.. x + 5 =e= 0; Model m / e.x /; Solve m using MCP;"
+        solved = run_gams(source, solver="mcp").solves[0]
+        record = summarize_solve_record(solved)
+        self.assertEqual(record["max_residual"], 0.0)
+        self.assertTrue(_evaluate_record(record)[0], record)
+        self.assertEqual(compute_max_residual(solved.problem, [2.0]), 2.0)
+        source = "Variable x; Equation e; e.. exp(x) - exp(x) + 1e-10 =n= 0; x.l = 700; Model m / e.x /; Solve m using MCP;"
+        self.assertIsNone(compute_max_residual(run_gams(source, solver="mcp").solves[0].problem, [700.0]))
+        source = ("Variables x, y; Equations e, f; e.. sin(x) - 0.5 =e= 0; f.. y - 1000 =e= 0;"
+                  "Model m / e.x, f.y /; Solve m using MCP;")
+        solved = run_gams(source, solver="mcp").solves[0]
+        self.assertEqual(compute_max_residual(solved.problem, solved.result.primal), 0.0)
+        self.assertEqual(compute_max_residual(solved.problem, [math.asin(0.5), 0.0]), 1000.0)
+
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
             status = ModelStatus.LOCALLY_OPTIMAL if ok else ModelStatus.INTERMEDIATE_NONOPTIMAL
@@ -314,6 +333,10 @@ class VerificationChecksTests(unittest.TestCase):
             ("retry solves", [solve(), solve(True)], True),
             ("chain solves", [solve(), solve(), solve(True)], True),
             ("no retry", [solve()], False),
+            ("unrecognized status", [solve(), solve(True, solve_status="unknown")], False),
+            ("interrupted incumbent", [solve(True, solve_status=3)], False),
+            ("contradictory counts", [solve(), solve(True, primal_violations=0, max_residual=1.0)], False),
+            ("nonfinite count", [solve(), solve(True, num_infes=math.inf)], False),
             ("retry fails", [solve(), solve()], False),
             ("retry only feasible", [solve(), solve(has_feasible_solution=True)], False),
             ("other model between", [solve(), solve(True, "cge_"), solve(True)], False),
@@ -689,6 +712,42 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
         report = validate_sam_workbook(sam_path)
         self.assertTrue(report.valid, report.format_text())
         self.assertEqual(report.errors, [])
+
+    def test_small_net_flows_survive_large_balanced_totals(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        wb = openpyxl.load_workbook(path)
+        ws = wb["SAM"]
+        for r in range(2, ws.max_row + 1):
+            for c in range(2, ws.max_column + 1):
+                ws.cell(r, c).value = 1e20 if r == c else 0
+        ws.cell(2, 3).value = 1
+        wb.save(path)
+        wb.close()
+        report = validate_sam_workbook(path)
+        self.assertFalse(report.valid)
+        self.assertEqual(report.max_imbalance, 1.0)
+        for tol in (math.nan, math.inf, -1):
+            with self.assertRaises(OpenGAMSError):
+                validate_sam_workbook(path, balance_tol=tol)
+
+    def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        wb = openpyxl.load_workbook(path)
+        ws = wb["SAM"]
+        for r in range(2, ws.max_row + 1):
+            for c in range(2, ws.max_column + 1):
+                ws.cell(r, c).value = 0
+        for r, value in enumerate((sys.float_info.max / 2, sys.float_info.max / 2, 6e291, 6e291), 2):
+            ws.cell(r, 6).value = value
+        ws.cell(6, 2).value = 9e291
+        wb.save(path)
+        wb.close()
+        with self.assertRaises(OpenGAMSError):
+            validate_sam_workbook(path)
 
     def test_detects_unbalanced_accounts_with_exact_totals(self) -> None:
         import openpyxl

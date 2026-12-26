@@ -161,6 +161,13 @@ class TestReAuditSolvers(unittest.TestCase):
         """)
         self.assertEqual(c2.solves[0].result.model_status, ModelStatus.INTEGER_INFEASIBLE)
 
+    def test_auglag_finds_descent_between_diagonal_probes(self) -> None:
+        for body in ("sqr(y - 2*x) - 0.1*sqr(x)", "(y - sqr(x))*(y - 3*sqr(x))"):
+            source = f"""Variables z,x,y; Equation e; e.. z =e= {body};
+                x.lo=-1; x.up=1; y.lo=-1; y.up=1; Model m /all/; Solve m using NLP min z;"""
+            result = run_gams(source, solver="auglag").solves[-1].result
+            self.assertLess(result.objective_value, -1e-6, result.message)
+
     def test_nlp_steep_starts_unbounded_saddle_and_infeasible(self) -> None:
         # Steep starting points converge accurately
         for start in (20, 50):

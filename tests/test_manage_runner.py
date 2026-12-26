@@ -964,6 +964,15 @@ class TestSamBalancingAndSensitivity(unittest.TestCase):
         self.assertIn("sam_sensitivity", prov)
         self.assertTrue(prov["sam_sensitivity"]["informational"])
 
+    def test_rejected_tilts_do_not_count_as_completed_perturbations(self) -> None:
+        proj = _build_synthetic_project(self.root, flat_curv="2.0")
+        res = run_project(proj, country="SYN", to_year=2016, scenarios=(), trust_model=True, skip_preflight=True)
+        with mock.patch("opengams.manage.runner._evaluate_original_objective", return_value=None):
+            report = run_sam_sensitivity(proj, res.run_dir, baseline_gdx=res.baseline_gdx,
+                                         country="SYN", to_year=2016, num_perturbations=1)
+        self.assertEqual(report.status, "failed")
+        self.assertFalse(report.perturbations[0]["solved"])
+
     def test_sam_sensitivity_reports_ok_when_no_flat_valley(self) -> None:
         # Steep curvature on BOTH sectors -> neither shifts > 5%
         proj = _build_synthetic_project(self.root, flat_curv="2.0")
