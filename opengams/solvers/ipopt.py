@@ -501,8 +501,11 @@ class _Session:
                 h[:] = 0
                 h[r, c] = h[c, r] = t.raw_hessian(test, lam)[keep]
                 positive = positive[:, free]
+                # A slope that is tiny beside a huge variable, as of log(x) at 1e15, still promises an improvement
+                promising = (vectors[~weak] @ gradient) ** 2 / (2 * values[~weak]) > _OBJ_TOL
                 if np.all(np.isfinite(h)):
-                    weak[~weak] = np.sum((positive @ h) * positive, axis=1) <= 0
+                    promising |= np.sum((positive @ h) * positive, axis=1) <= 0
+                weak[~weak] = promising
         flat, positive = vectors[weak], vectors[~weak]
 
         # The positive coordinates can bend quadratically with the flat ones (Peano saddle).

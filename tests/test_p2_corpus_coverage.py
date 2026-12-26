@@ -17,7 +17,10 @@ from pathlib import Path
 
 from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGAMSError, ParseError
 from opengams.gdx.model import is_eps
-from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, misjudged_rows
+from opengams.ir import (
+    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR,
+    exact_residual, misjudged_rows,
+)
 from opengams.lang.ad import NLBinOp, NLConst, NLFunction, NLUnaryOp, NLVar
 from opengams.lang.arith import FUNCTIONS
 from opengams.lang.precise import _amplified, affine_intervals, loses_constants, precise_interval, precise_value
@@ -990,14 +993,15 @@ class CertificationTests(Case):
         self.assertGreater(min(cleared, unbounded), 200)
 
     def test_rounded_coefficients_of_terms_that_cancel(self):
+        # A local verdict may stand where y is small, since it says nothing about y = 1e9.
         # (1 + 1e-16)*sqr(y) is only rounded, but the other terms cancel sqr(y): 1e-16*1e18 = 100 decides at y = 1e9
         other = "(sqr(y + 1) - 2*y - 1)"
         base = f"(1 + 1e-16)*sqr(y) - {other}"
         for row in (f"2 - ({base})", f"2 - 10*({base})*max(0, 0.5 - x)", f"2 - ({base}) + w", f"2 - abs({base})",
                     f"2 - (abs((1 + 1e-16)*sqr(y)) - {other})", "2 - (power(y + (1 + 1e-16), 3) - power(y + 1, 3))"):
             for bound, upper, kind in itertools.product(("1e9", "inf"), (1, 4), ("nlp", "qcp")):
-                self.refused(f"Positive Variables x, y, w; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= {row}; "
-                             f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+                self.never_global(f"Positive Variables x, y, w; x.up = {upper}; y.up = {bound}; Equation e; e.. sqr(x) =g= {row}; "
+                             f"Model m /all/; Solve m using {kind} min x;", self.NL_SOLVERS)
         # Nor may other terms, bounds or equations hide it
         inner = "((1 + 1e-16)*sqr(y) - 1)", "(sqr(y) - 1)"
         for bounds, row, more in (("z.lo = 1; z.up = 2;", "sqr(x) =g= 2 - ({}/z - {}/z)".format(*inner), ""),
@@ -1008,10 +1012,47 @@ class CertificationTests(Case):
                                   ("z.up = 1; y.up = 1e9;", f"sqr(x) =g= 2 - ((1 + 1e-16)*sqr(y)*z - {other})", ""),
                                   ("", f"sqr(x) =g= 2 - (z - {other})", "Equation f; f.. z =e= (1 + 1e-16)*sqr(y);")):
             for upper, kind in itertools.product((4,) if more else (1, 4), ("nlp", "qcp")):  # the solver is slow on the other
-                self.refused(f"Positive Variables x, y, z; x.up = {upper}; {bounds} Equation e; e.. {row}; {more} Model m /all/; "
-                             f"Solve m using {kind} min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
-        self.refused(f"Variable o; Positive Variables x, y; Equation e; e.. o =e= sqr(x) + 2 - ({base}); Model m /all/; Solve m using nlp min o;",
-                     self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+                self.never_global(f"Positive Variables x, y, z; x.up = {upper}; {bounds} Equation e; e.. {row}; {more} Model m /all/; "
+                             f"Solve m using {kind} min x;", self.NL_SOLVERS)
+        self.never_global(f"Variable o; Positive Variables x, y; Equation e; e.. o =e= sqr(x) + 2 - ({base}); Model m /all/; Solve m using nlp min o;",
+                     self.NL_SOLVERS)
+
+    def never_global(self, source, solvers):
+        for ctx in self.verdicts(source, solvers):
+            solve = ctx.solves[-1]
+            if solve.result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                self.assertTrue(misjudged_rows(solve.problem, solve.result.primal))
+                for scale in (0.5, 1.0, 1.5):  # floats and the equations as written agree around the point
+                    point = [min(max(scale * value, v.lower), v.upper)
+                             for value, v in zip(solve.result.primal, solve.problem.variables)]
+                    for eq in solve.problem.equations:
+                        self.assertAlmostEqual(eq.eval_residual(point)[0], exact_residual(eq, point), delta=1e-5)
+            else:
+                self.assertIn(solve.result.model_status, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN), solve.result.message)
+
+    def test_rounding_that_matters_near_the_solution(self):
+        base = "(1 + 1e-16)*sqr(y) - (sqr(y + 1) - 2*y - 1)"
+        self.refused(f"Positive Variables x, y; x.up = 4; y.lo = 5e8; Equation e; e.. sqr(x) =g= 2 - ({base}); Model m /all/; "
+                     "Solve m using nlp min x;", self.NL_SOLVERS, (*UNDECIDED, ModelStatus.ERROR_UNKNOWN))
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_ipopt_follows_where_auglag_confirms_nothing(self):
+        source = """Set i / a, b, c /; Parameters alpha(i) / a 0.4, b 0.25, c 0.35 /, beta(i) / a 0.3, b 0.5, c 0.2 /;
+            Positive Variables p(i), y(i), k(i), l(i), r; Variables m, z; Equations out(i), cap(i), lab(i), mkt(i), sum_k, inc, obj;
+            out(i).. y(i) =e= k(i)**beta(i)*l(i)**(1 - beta(i)); cap(i).. r*k(i) =e= beta(i)*p(i)*y(i);
+            lab(i).. l(i) =e= (1 - beta(i))*p(i)*y(i); mkt(i).. p(i)*y(i) =e= alpha(i)*m; sum_k.. sum(i, k(i)) =e= 100000;
+            inc.. m =e= r*100000 + 200000; obj.. z =e= 0; p.lo(i) = 0.01; y.lo(i) = 0.01; k.lo(i) = 0.01; l.lo(i) = 0.01; r.lo = 0.01;
+            p.l(i) = 1; y.l(i) = 50000; k.l(i) = 33000; l.l(i) = 66000; r.l = 1; m.l = 300000; Model eco / all /; Solve eco using nlp min z;"""
+        self.assertIn(self.run_source(source, "auglag").solves[-1].result.model_status, UNDECIDED)
+        result = self.run_source(source, None).solves[-1].result
+        self.assertEqual((result.solver_name, result.model_status), ("ipopt", ModelStatus.LOCALLY_OPTIMAL), result.message)
+
+    def test_shares_in_equations_without_upper_bounds(self):
+        # 1 - 0.3 is rounded, and prices and quantities have no upper bound: the usual form of a CES or Cobb-Douglas model
+        for row in ("y =e= x**(1 - b)", "y =e= (1 - b)*sqr(x)", "y =e= (1 - b)*x*y + b", "y =e= (b*x**(-0.5) + (1 - b)*x**(-0.5))**(-2)"):
+            self.accepted(f"Scalar b / 0.3 /; Positive Variables x, y; Variable z; x.lo = 0.01; y.lo = 0.01; x.l = 1; y.l = 1; "
+                          f"Equations e, o; e.. {row}; o.. z =e= sqr(x - 1.25); Model m /all/; Solve m using nlp min z;",
+                          1.25, self.NL_SOLVERS, 3)
 
     def test_rounding_does_not_matter_for_a_verified_solution(self):
         # Prices and quantities on both sides, without bounds; a solution of a square system is checked itself

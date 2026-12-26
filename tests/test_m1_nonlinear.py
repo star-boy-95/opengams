@@ -962,6 +962,15 @@ class TestIPOPT(unittest.TestCase):
             self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
             self.assertAlmostEqual(result.objective_value, 0, delta=1e-6)
 
+    def test_objectives_that_grow_forever(self):
+        # IPOPT stops where the slope of log(x) is small, at x = 1e15
+        self.goal = "using NLP maximizing z;"
+        for body in ("log(x)", "0.01*log(x)", "1e3*log(x)", "sqrt(x)"):
+            result = self.solve_one(f"Variables z, x; Equation e; e.. z =e= {body}; x.lo = 1e-3; x.l = 1;")
+            self.assertIn(result.model_status, (ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.UNBOUNDED), result.message)
+        result = self.solve_one("Variables z, x; Equation e; e.. z =e= log(x) - 1e-9*x; x.lo = 1e-3; x.l = 1;")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+
     def test_unbounded_from_stationary_start(self):
         self.goal = "using NLP minimizing z;"
         for body in ("sqr(x) - sqr(y)", "-sqr(x) + sqr(y)", "-sqr(x) - sqr(y)"):
