@@ -962,7 +962,7 @@ class TestManageUIFunctionalFlows(unittest.TestCase):
 
         def _fake_validate(path: Path) -> dict[str, Any]:
             validated_paths.append(path)
-            if "bad" in path.name:
+            if "bad_syn" in path.name:  # an upload gets a random hex suffix
                 return {
                     "valid": False,
                     "country_code": "SYN",

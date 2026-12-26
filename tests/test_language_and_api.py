@@ -32,6 +32,9 @@ class MissingSemicolonTest(unittest.TestCase):
             table + "s$1=5;",
             "Positive Variable x(i)\nx.up(i) = 5;",
             "Variable v; Positive Variable w\nv.up = 5;",
+            "Variable v; Positive Variable w 'variable'\nv.up = 5;",
+            "Variable v(i) output of the model\nv.up(i) = 5;",
+            "Scalar q value of a set\np(i) = 2;",
             "Equation e\ne.. 1 =l= s;",
             "Equation e(i)\ne(i)$(ord(i) > 1).. 1 =l= s;",
             "Model m /all/\nm.optfile = 1;",
@@ -73,6 +76,8 @@ class MissingSemicolonTest(unittest.TestCase):
             "Variable v; Positive Variables w,\n v $2010 = 100;",
             "Variable v; Positive Variables w\n v $2010 = 100;",
             "Parameter q(i); Parameter q(i) $2010 = 100 /a 1/;",
+            "Parameters q(i)\n p(i) $2010 = 100;",
+            "Scalars q\n s $2010 = 100;",
             "Alias (i, k)\ns = 1;",
             "Set j the set p and s j2(i) a subset;",
         ]:

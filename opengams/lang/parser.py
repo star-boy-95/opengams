@@ -116,6 +116,7 @@ class GAMSParser:
         self.pre = pre
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
+        self.statement = 0  # position of the statement being parsed
         self.without_value: set[str] = set()  # the variables and equations among them
         self.dims: dict[str, int] = {}  # of the sets and parameters declared so far, as far as the source tells
         self.files: set[str] = set()
@@ -238,6 +239,7 @@ class GAMSParser:
 
     def parse_statement(self) -> ast.Statement:
         self.skip_newlines()
+        self.statement = self.pos
         tok = self.peek()
         if tok.kind == "CODE":
             self.advance()
@@ -526,10 +528,13 @@ class GAMSParser:
 
     def _expect_name(self) -> Token:
         """The name of a symbol being declared."""
-        before = next((t.value.lower() for t in reversed(self.tokens[max(0, self.pos - 50):self.pos]) if t.kind != "NEWLINE"), "")
-        # "x.up(i) = 5" would pass for x and its text. A keyword or comma asks for a name: "Positive Variable x $1990 = 100"
-        if self.peek_non_nl().value.lower() in self.declared and before != "," and before not in DECL_KEYWORDS:
-            self._reject_statement()
+        if self.peek_non_nl().value.lower() in self.declared:
+            # "x.up(i) = 5" would pass for x and its text; the first name and one after a comma cannot start a statement
+            before = (self.tokens[k] for k in range(self.statement, self.pos))
+            first = all(t.kind == "NEWLINE" or t.value.lower() in DECL_KEYWORDS for t in before)
+            last = next(t for k in range(self.pos - 1, -1, -1) if (t := self.tokens[k]).kind != "NEWLINE")
+            if not first and last.value != ",":
+                self._reject_statement()
         tok = self.expect("IDENT")
         self.declared.add(tok.value.lower())
         return tok
@@ -543,8 +548,11 @@ class GAMSParser:
             first = self.peek()
             stmt = self.parse_eq_def() if self._looks_like_eq_def() else self.parse_assign_stmt()
             complete = self.tokens[self.pos - 1].value in (";", "\n") or self._ends_statement() or self._at_keyword()
-            if isinstance(stmt, ast.AssignStmt) and stmt.target.attr is None and stmt.target.name in self.without_value:
-                complete = False  # text: a variable or equation is only assigned by attribute
+            if isinstance(stmt, ast.AssignStmt) and at is None and (
+                stmt.target.attr is None and stmt.target.name in self.without_value  # those are assigned by attribute
+                or isinstance(stmt.cond, ast.NumberLit)  # "price $2010 = 100"
+            ):
+                complete = False  # it is a name with its text
         except SourceError:
             complete = False
         self.pos = start
