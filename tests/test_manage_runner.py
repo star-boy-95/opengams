@@ -723,6 +723,10 @@ class TestParallelManage(unittest.TestCase):
         self.assertEqual(
             [e.step for e in events if e.event == "step_completed"], list(serial.steps)
         )
+        scenario_events = [e for e in events if e.step.startswith("scenario:")]
+        self.assertEqual(scenario_events[0].pct, 50.0)
+        self.assertEqual(scenario_events[-1].pct, 100.0)
+        self.assertEqual([e.pct for e in scenario_events], sorted(e.pct for e in scenario_events))
         for name, parallel_gdx in parallel.scenario_gdxs.items():
             serial_gdx = serial.scenario_gdxs[name]
             self.assertEqual(
