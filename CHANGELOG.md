@@ -50,6 +50,7 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 ### Fixed
 
 - IPOPT now checks projected Lagrangian curvature or an attained objective bound and searches for descent from deterministic starts. A regularization-free step or two returning restarts alone cannot establish a minimum. Some degenerate minima remain unconfirmed.
+- The built-in NLP solver probes between diagonal directions for descent at narrow saddles.
 - Preserved small derivatives in scalar and compiled evaluation, including saturated hyperbolic tangents and large logarithm arguments.
 - MANAGE now checks status and residuals together, verifies tilted SAM solutions against the original equations and detects small net flows beside large account totals.
 - **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:

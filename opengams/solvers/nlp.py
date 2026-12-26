@@ -1184,18 +1184,18 @@ def _try_escape_saddle(
     best_f = f0 - 1e-15 * max(1.0, abs(f0))
     best_grad_drop = 0.0
 
-    def _test(cand: list[float]) -> None:
+    def _test(cand: list[float]) -> Optional[list[float]]:
         nonlocal best_cand, best_f, best_grad_drop
         try:
             fc, gc = func(cand)
         except (EvaluationError, OverflowError, ValueError):
-            return
+            return None
         if not math.isfinite(fc):
-            return
+            return None
         if fc < best_f:
             best_f = fc
             best_cand = cand
-            return
+            return None
         # Gradient-based saddle detection (immune to float64 offset cancellation like max 1e13 + x*y!):
         # If cand moves along a direction where f does not increase and grad(cand) points further along (cand - x),
         # we have found a strict negative-curvature escape direction!
@@ -1206,6 +1206,7 @@ def _try_escape_saddle(
                 best_grad_drop = -dx_g
                 if best_cand is None or fc <= best_f + 1e-12 * max(1.0, abs(f0)):
                     best_cand = cand
+        return gc
 
     def _step_for(j: int, eps: float) -> float:
         if math.isfinite(lo[j]) and math.isfinite(up[j]):
@@ -1247,6 +1248,7 @@ def _try_escape_saddle(
                 eb = _step_for(ib, 0.05)
                 if eb <= 0.0:
                     continue
+                corners = {}
                 for sa in (1.0, -1.0):
                     na = x[ia] + sa * ea
                     if not (lo[ia] <= na <= up[ia]):
@@ -1258,7 +1260,19 @@ def _try_escape_saddle(
                         cand = list(x)
                         cand[ia] = na
                         cand[ib] = nb
-                        _test(cand)
+                        grad = _test(cand)
+                        if grad is None:
+                            continue
+                        # A narrow valley may cross a side between the corners. Interpolate its zero slope.
+                        for j, sign, other in ((ia, sa, sb), (ib, sb, sa)):
+                            if sign > 0:
+                                corners[j, other] = grad[j]
+                            elif grad[j] < 0 < corners.get((j, other), 0.0):
+                                high = corners[j, other]
+                                trial = list(cand)
+                                trial[j] += 2 * (x[j] - cand[j]) * (-grad[j] / (high - grad[j]))
+                                if lo[j] <= trial[j] <= up[j]:
+                                    _test(trial)
         if best_cand is not None:
             return best_cand
 
