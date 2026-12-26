@@ -13,6 +13,7 @@ from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
 
+import opengams
 from opengams import __version__, cli, run_gams
 from opengams.gdx import binary
 from opengams.lang import parser, runtime
@@ -99,15 +100,16 @@ class Profile:
             before = self.seconds.copy()
             calls = self.calls.copy()
             solvers = self.solvers.copy()
-            result = func(**kwargs)
-            self.switch(self.phase)
-            self.steps.append({
-                "name": kwargs["step_name"], "solvers": self.solvers - solvers,
-                "wall_seconds": self.since - start,
-                "seconds": {k: self.seconds[k] - before[k] for k in PHASES},
-                "calls": {k: self.calls[k] - calls[k] for k in PHASES},
-            })
-            return result
+            try:
+                return func(**kwargs)
+            finally:
+                self.switch(self.phase)
+                self.steps.append({
+                    "name": kwargs["step_name"], "solvers": self.solvers - solvers,
+                    "wall_seconds": self.since - start,
+                    "seconds": {k: self.seconds[k] - before[k] for k in PHASES},
+                    "calls": {k: self.calls[k] - calls[k] for k in PHASES},
+                })
 
         return timed
 
@@ -216,11 +218,12 @@ def main(argv=None):
         report = benchmark("synthetic", read_source(str(path)), "ipopt")
     else:
         command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
-        name = "manage" if args.manage else Path(extra[0]).name
+        name = "manage" if args.manage else Path(cli.build_parser().parse_args(command + extra).file).name
         report, status = Profile().measure(name, lambda: cli.main(command + extra))
 
     report.update(
         version=__version__, python=platform.python_version(),
+        opengams_path=str(Path(opengams.__file__).resolve()),
         platform=platform.system() + " " + platform.machine(), exit_code=status,
     )
     args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
