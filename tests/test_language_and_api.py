@@ -42,6 +42,9 @@ class MissingSemicolonTest(unittest.TestCase):
             "File f\nf.pc = 5;",
             "abort$0 'no'\ns = 2;",
             "abort$0 'no' s=2;",
+            "abort$0 'no'\ns$1=2;",
+            "Parameter q(j<) /a 1/; Scalar r\nj('a') = no;",
+            "Parameter q(j<) /a 1/, q2(j); Scalar r\nq2(j) = 1;",
             "abort$0 'no', s\n p(i)$s\n = 2;",
         ]:
             with self.subTest(source), self.assertRaisesRegex(ParseError, "missing"):
@@ -78,6 +81,7 @@ class MissingSemicolonTest(unittest.TestCase):
             "Parameter q(i); Parameter q(i) $2010 = 100 /a 1/;",
             "Parameters q(i)\n p(i) $2010 = 100;",
             "Scalars q\n s $2010 = 100;",
+            "Scalars q output of the model\n s (USD) = cost;",
             "Alias (i, k)\ns = 1;",
             "Set j the set p and s j2(i) a subset;",
         ]:

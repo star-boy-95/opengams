@@ -385,6 +385,7 @@ class GAMSParser:
                     t = self.expect("IDENT")
                     if self.match("OP", "<", skip_nl=False):
                         implicit.append(len(dom))
+                        self.declared.add(t.value.lower())
                     dom.append(t.value.lower())
                 self.skip_newlines()
                 if self.peek().kind == "PUNCT" and self.peek().value == ",":
@@ -534,13 +535,16 @@ class GAMSParser:
             first = all(t.kind == "NEWLINE" or t.value.lower() in DECL_KEYWORDS for t in before)
             last = next(t for k in range(self.pos - 1, -1, -1) if (t := self.tokens[k]).kind != "NEWLINE")
             if not first and last.value != ",":
-                self._reject_statement()
+                self._reject_statement(in_list=True)
         tok = self.expect("IDENT")
         self.declared.add(tok.value.lower())
         return tok
 
-    def _reject_statement(self, at: Optional[int] = None) -> None:
-        """Refuse a complete assignment or equation definition where a list goes on: it would be lost."""
+    def _reject_statement(self, at: Optional[int] = None, in_list: bool = False) -> None:
+        """Refuse a complete assignment or equation definition where a list goes on: it would be lost.
+
+        ``in_list``: of declarations, where what cannot be meant as an assignment is a name with its text.
+        """
         start = self.pos
         self.pos = start if at is None else at
         try:
@@ -548,11 +552,13 @@ class GAMSParser:
             first = self.peek()
             stmt = self.parse_eq_def() if self._looks_like_eq_def() else self.parse_assign_stmt()
             complete = self.tokens[self.pos - 1].value in (";", "\n") or self._ends_statement() or self._at_keyword()
-            if isinstance(stmt, ast.AssignStmt) and at is None and (
+            if in_list and isinstance(stmt, ast.AssignStmt) and (
                 stmt.target.attr is None and stmt.target.name in self.without_value  # those are assigned by attribute
                 or isinstance(stmt.cond, ast.NumberLit)  # "price $2010 = 100"
+                or any(isinstance(a.expr, ast.SymbolRef) and a.expr.name not in self.declared  # "price (USD) = cost"
+                       for a in stmt.target.indices)
             ):
-                complete = False  # it is a name with its text
+                complete = False
         except SourceError:
             complete = False
         self.pos = start
