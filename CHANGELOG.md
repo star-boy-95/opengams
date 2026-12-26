@@ -24,6 +24,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `display` of `c.lo`, `c.up`, `x.range` or an unknown attribute showed the level. The default bounds of a scalar variable showed as 0.
 - Nonlinear equations with constant terms: `.l`, `.lo` and `.up` now put all constants of the sum on the right, as GAMS does (`e.. sqr(x) + 1 =l= 20 + y;` showed `.l = x**2 - y - 19`, `.up = 0`; now `x**2 - y` and `19`).
 - Python API: building a large `Sum` takes linear instead of quadratic time.
+- **`manage setup` run again** no longer deletes a `.git` in `model/`, moves away a file named `model`, or loses `model/` on Ctrl-C; a full disk is reported as such, without retries.
+- `opengams run big.gms | head` ends quietly with exit code 1. `manage sam-template` does not write through a dangling link.
 - **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.
 - A busy `studio` or `manage ui` port, `run` on a directory and other file system errors are one-line errors.
 - `run` and `export` refuse to write their output over the model file.

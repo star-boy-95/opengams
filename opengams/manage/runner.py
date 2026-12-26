@@ -58,6 +58,7 @@ from opengams.manage.trust import (
     TrustPrompt,
     compute_manifest_sha256,
     ensure_trusted,
+    raise_unreadable,
     revoke_trust,
 )
 from opengams.solvers.registry import solve_problem
@@ -586,7 +587,7 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
         return hashlib.sha256(b"").hexdigest()
 
     entries: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(ws_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(ws_root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
         rel_dir_parts = cur.relative_to(ws_root).parts
         in_output_top_dir = bool(rel_dir_parts) and rel_dir_parts[0].lower() in output_top_dirs

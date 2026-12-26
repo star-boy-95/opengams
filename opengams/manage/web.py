@@ -40,6 +40,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
+from opengams.manage.trust import raise_unreadable
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -253,7 +254,7 @@ def _compute_manifest_sha256_fallback(model_dir: Path) -> str:
         return hasher.hexdigest()
 
     files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
         current = Path(dirpath)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):

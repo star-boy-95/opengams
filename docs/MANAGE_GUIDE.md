@@ -50,7 +50,7 @@ opengams manage setup ./my-manage-project --archive /path/to/MANAGE-WB.tar.gz
 opengams manage setup ./my-manage-project --source-dir /path/to/MANAGE-WB
 ```
 
-Running `setup` again on the same folder refreshes `model/` and keeps `manage.toml`, `inputs/` and `runs/`. If you edited files in `model/`, it stops; add `--force` to replace them.
+Running `setup` again on the same folder refreshes `model/` and keeps `manage.toml`, `inputs/` and `runs/`. If you edited files in `model/` or made it a git repository, it stops. With `--force` it deletes everything in `model/`, including `.git`.
 
 This creates:
 - `model/` — clean pinned model sources (never mutated during runs)
