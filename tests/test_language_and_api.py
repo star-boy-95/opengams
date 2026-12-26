@@ -1,5 +1,6 @@
 """Silent wrong results and missing GAMS features in the language and the Python API."""
 
+import copy
 import math
 import unittest
 import warnings
@@ -189,11 +190,36 @@ class ApiDataTest(unittest.TestCase):
         self.i.records.append("c")
         self.assertEqual(self.solve("The elements of set 'i' changed"), 18)
 
-    def test_the_first_value_read_counts(self):
-        old = self.x * self.p[()]
+    def test_data_computed_from_itself_is_no_change(self):
+        q = Parameter(self.c, "q", [self.i], records={"a": 1, "b": 2})
+        for k in self.i:
+            q[k] = 2 * q[k]
+        for bound in (8, 16):
+            self.p[()] = 2 * self.p[()]
+            self.e.define(self.x <= self.p)
+            self.assertEqual(self.solve(), bound)
         self.p[()] = 9
-        self.e.define(old <= self.p[()])
-        self.assertEqual(self.solve("p changed from 4.0 to 9.0"), 9 / 4)
+        self.assertEqual(self.solve("p changed from 16.0 to 9.0"), 16)
+
+    def test_the_last_bound_or_level_written_counts(self):
+        i = Set(self.c, "k", records=["NY", 2020])
+        y = Variable(self.c, "y", "positive", [i])
+        self.e.define(self.x == Sum(y[k] for k in i))
+        for key in ("NY", 2020):
+            y.set_upper(key, 2)
+            y.up[key] = 4
+        self.assertEqual(self.solve(), 8)
+        self.assertEqual(y.l["NY"], 4)
+        y.l["NY"] = 1
+        self.assertEqual([v.initial for v in self.m.build_ir().variables if v.symbol == "y"], [1, 4])
+        y.up["NY"] = 5
+        y.set_upper("NY", 3)
+        self.assertEqual(self.solve(), 7)
+        y.fix("NY", 1)
+        self.assertEqual(self.solve(), 5)
+        y.up.update({"NY": 6}, extra=1)
+        self.assertEqual((y.up.pop("NY"), y.up.pop("NY", None), "extra" in y.up, y.up.setdefault("Extra", 2)), (6, None, True, 1))
+        self.assertEqual(copy.deepcopy(y.up), y.up)
 
     def test_only_reads_of_a_definition_count(self):
         self.e.define(self.x <= 5)

@@ -226,6 +226,39 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     return (str(key).lower(),)
 
 
+class _KeyedValues(dict):
+    """Values by key, where ``x.up["NY"]`` and ``x.up[("ny",)]`` are one entry, so that the last one written counts."""
+
+    def __getitem__(self, key: Any) -> Any:
+        return super().__getitem__(_norm_key(key))
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        super().__setitem__(_norm_key(key), value)
+
+    def __delitem__(self, key: Any) -> None:
+        super().__delitem__(_norm_key(key))
+
+    def __contains__(self, key: Any) -> bool:
+        return super().__contains__(_norm_key(key))
+
+    def get(self, key: Any, default: Any = None) -> Any:
+        return super().get(_norm_key(key), default)
+
+    def pop(self, key: Any, *default: Any) -> Any:
+        return super().pop(_norm_key(key), *default)
+
+    def setdefault(self, key: Any, default: Any = None) -> Any:
+        return super().setdefault(_norm_key(key), default)
+
+    def update(self, other: Any = (), /, **named: Any) -> None:
+        for key, value in dict(other, **named).items():
+            self[key] = value
+
+    def __ior__(self, other: Any) -> Any:
+        self.update(other)
+        return self
+
+
 _SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
 
 
@@ -286,7 +319,7 @@ class Container:
         self._col_counter = 0
         self._col_to_var: list[VariableIR] = []
         self._var_key_to_col: dict[tuple[str, tuple[str, ...]], int] = {}
-        # Data read since the last equation was defined or model built, each with the first value seen
+        # Data read since the last equation was defined or model built, each with the first value seen since it was set
         self._reads: dict[tuple[str, Any], Any] = {}
 
     def _alloc_var_col(self, var: Variable, key: tuple[str, ...]) -> int:
@@ -387,6 +420,8 @@ class Parameter:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
         self.records[nk] = float(value)
+        # Read before this, as in p["a"] = 2 * p["a"]: for the data, not for the next equation
+        self.container._reads.pop((self.name, nk), None)
 
     def _as_scalar_expr(self) -> PyExpr:
         if self.domain:
@@ -449,10 +484,10 @@ class Variable:
         self.var_type = VarType(type.lower())
         self.domain = list(domain or [])
         self.description = description
-        self.lo: dict[tuple[str, ...], float] = {}
-        self.up: dict[tuple[str, ...], float] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.lo: dict[tuple[str, ...], float] = _KeyedValues()
+        self.up: dict[tuple[str, ...], float] = _KeyedValues()
+        self.l: dict[tuple[str, ...], float] = _KeyedValues()
+        self.m: dict[tuple[str, ...], float] = _KeyedValues()
         container.variables[self.name] = self
 
     @staticmethod
