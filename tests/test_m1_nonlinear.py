@@ -304,6 +304,24 @@ class TestCompiledDerivatives(unittest.TestCase):
         np.testing.assert_allclose(hess, fd, atol=2e-6, rtol=2e-6)
         return system
 
+    def test_derivatives_survive_small_slopes_and_large_intermediates(self):
+        from opengams.solvers.nlsystem import CompiledNLSystem
+
+        for op, x, first, second in (
+            ("tanh", 20.0, 4 * math.exp(-40), -8 * math.exp(-40)),
+            ("arctan", 1e100, 1e-200, -2e-300),
+            ("log", 1e155, 1e-155, -1e-310),
+            ("sqrt", 1e206, 5e-104, -2.5e-310),
+        ):
+            with self.subTest(op=op):
+                node = NLUnaryOp(op, NLVar(0))
+                problem = instantiate(f"Variables x,z; Equation e; e.. {op}(x) =e= z; Model m /all/; Solve m using NLP min z;")
+                system = CompiledNLSystem(problem)
+                point = [x if v.full_name == "x" else 0.0 for v in problem.variables]
+                self.assertAlmostEqual(node.eval_and_grad([x])[1].get(0, 0) / first, 1.0, places=12)
+                self.assertAlmostEqual(system.jacobian(point)[point.index(x)] / first, 1.0, places=12)
+                self.assertAlmostEqual(system.hessian(point, [1.0])[0] / second, 1.0, places=12)
+
     def test_random_graphs(self):
         for seed in range(12):
             rng = random.Random(seed)

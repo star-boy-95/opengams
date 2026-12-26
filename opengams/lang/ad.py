@@ -112,7 +112,7 @@ class NLNode:
                 continue
             node._backward(adj, values, adjoints, grad)
 
-        grad = {k: v for k, v in grad.items() if abs(v) > 1e-18}
+        grad = {k: v for k, v in grad.items() if v != 0.0}
         for k, v in grad.items():
             if not math.isfinite(v):
                 raise EvaluationError(f"Non-finite derivative ({v}) during nonlinear evaluation")
@@ -367,12 +367,12 @@ def smooth_unary_deriv1(name: str, x: float, s: float) -> float:
     if not (s > 0.0 and math.isfinite(s)):
         raise EvaluationError(f"{name}() requires a finite smoothing parameter s > 0, got {s}")
     if x >= s:
-        return 1.0 / (x * _LN10) if name in ("sllog10", "sqlog10") else -(1.0 / x) / x
+        return 1.0 / _LN10 / x if name in ("sllog10", "sqlog10") else -(1.0 / x) / x
     t = (x - s) / s
     if name == "sllog10":
-        return 1.0 / (s * _LN10)
+        return 1.0 / _LN10 / s
     if name == "sqlog10":
-        return (1.0 - t) / (s * _LN10)
+        return (1.0 - t) / _LN10 / s
     if name == "slrec":
         return -(1.0 / s) / s
     if name == "sqrec":
@@ -520,11 +520,11 @@ class NLUnaryOp(NLNode):
         elif op == "log10":
             if v <= 0.0:
                 raise EvaluationError(f"Domain error in d/dx log10({v})")
-            d = 1.0 / (v * math.log(10.0))
+            d = (1.0 / math.log(10.0)) / v
         elif op == "log2":
             if v <= 0.0:
                 raise EvaluationError(f"Domain error in d/dx log2({v})")
-            d = 1.0 / (v * math.log(2.0))
+            d = (1.0 / math.log(2.0)) / v
         elif op == "sqrt":
             if v <= 0.0:
                 raise EvaluationError(f"Singular derivative in sqrt({v}) at 0")
@@ -543,7 +543,7 @@ class NLUnaryOp(NLNode):
                 raise EvaluationError(f"Singular derivative in tan({v})")
             d = 1.0 / (c * c)
         elif op == "arctan":
-            d = 1.0 / (1.0 + v * v)
+            d = (1.0 / v) / v if abs(v) > 1e154 else 1.0 / (1.0 + v * v)
         elif op == "arcsin":
             rem = 1.0 - v * v
             if rem <= 0.0:
@@ -561,7 +561,8 @@ class NLUnaryOp(NLNode):
         elif op == "cosh":
             d = math.sinh(v)
         elif op == "tanh":
-            d = 1.0 - values[id(self)] ** 2
+            e = math.exp(-2.0 * abs(v))
+            d = 4.0 * e / (1.0 + e) ** 2
         elif op == "errorf":
             d = math.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
         elif op == "entropy":
