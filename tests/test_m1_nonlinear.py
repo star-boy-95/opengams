@@ -355,7 +355,7 @@ class TestCompiledDerivatives(unittest.TestCase):
 
         for body, expected in (
             ("sqr(x) + 3*sqr(y - 1) + x*y", True), ("x + y", True), ("sqr(x) - sqr(y)", False), ("x*y", False),
-            ("power(x, 3)", False), ("-abs(x) + sqr(y)", False), ("exp(x) + sqr(y)", False),
+            ("power(x, 3)", False), ("power(x - 1e20, 4)", False), ("-abs(x) + sqr(y)", False), ("exp(x) + sqr(y)", False),
         ):
             prob = instantiate(f"Variables z, x, y; Equation e; e.. {body} - z =e= 0; Model m /all/; Solve m using NLP min z;")
             self.assertEqual(CompiledNLSystem(prob).is_convex_quadratic([0.0] * prob.num_vars, [1.0]), expected, body)
@@ -414,6 +414,35 @@ class TestIPOPTCertification(unittest.TestCase):
 
         session._run = fake_run
         return session, zeros
+
+    def test_restart_agreement_and_last_step_do_not_prove_minimality(self):
+        for f, bounds in (("1e-6*(sqr(x)-sqr(y))", ""), ("-power(x,6)+sqr(y)", ""),
+                          ("power(x,3)", ""), ("-sqr(x)", "x.lo=0;"), ("-power(x,4)", "")):
+            source = f"Variables z, x, y; Equation e; e.. z =e= {f}; {bounds} Model m /all/; Solve m using NLP min z;"
+            session, start = self.session(source, lambda _, x: (start, [-1.0]))
+            point = session.solve(start)
+            point.iterations = 1
+            for starts in ([], [start, start]):
+                session._perturbed_starts = lambda x: starts
+                self.assertFalse(session.confirm_minimum(point)[1], f)
+
+    def test_slack_row_barrier_cannot_supply_curvature(self):
+        for f in ("1e-10*power(x,3)", "-1e-14*sqr(x)"):
+            for scale in (1.0, 1e-9):
+                source = f"""Variables x,z; Equations e,c; e.. z =e= {f};
+                    c.. {scale}*sqr(x) =l= {scale}; Model m /all/; Solve m using NLP min z;"""
+                session, start = self.session(source, lambda _, x: (start, [-1.0, 1e-10 / scale]))
+                self.assertFalse(session.confirm_minimum(session.solve(start))[1], source)
+
+    def test_dependent_rows_and_scaling_do_not_hide_a_saddle(self):
+        for sign in (1, -1):
+            for scale in ("1e-9", "1e9"):
+                sense = "min" if sign == 1 else "max"
+                source = f"""Variables z,x,y; Equations e,c,d;
+                    e.. z =e= {-sign}*sqr(x); c.. {scale}*(x-y) =e= 0; d.. y =e= x;
+                    Model m /all/; Solve m using NLP {sense} z;"""
+                session, start = self.session(source, lambda _, x: (start, [-sign, 0, 0]))
+                self.assertFalse(session.confirm_minimum(session.solve(start))[1])
 
     def test_large_offset_does_not_hide_a_better_point(self):
         for offset in (0.0, 1e7, -1e7, 1e9):
@@ -503,6 +532,24 @@ class TestIPOPTCertification(unittest.TestCase):
             _, ok, why = session.confirm_minimum(session.solve(start))
             self.assertEqual(ok, certified, why)
             self.assertEqual(relaxations[:2], [1e-10, 0.0])
+
+    def test_a_capped_feasible_return_needs_a_solved_restart_and_curvature(self):
+        for body, accepted in (("exp(x - 1) - x", True), ("-power(x - 1, 4)", False)):
+            source = f"Variables z,x; Equation e; e.. z =e= {body}; Model m /all/; Solve m using NLP min z;"
+            for other in (0, -1):
+                session, start = self.session(source, lambda _, x: ([0.0, 1.0], [-1.0]))
+                point = session.solve(start)
+                statuses = iter([-1, other, -1, -1])
+                solve = session.solve
+
+                def capped(x, local):
+                    run = solve(x, local)
+                    run.info["status"] = next(statuses)
+                    run.iterations = local
+                    return run
+
+                session.solve = capped
+                self.assertEqual(session.confirm_minimum(point)[1], accepted and other == 0)
 
     def test_capped_restart_is_rerun_from_the_same_start_unless_it_got_lower(self):
         """Never from closer (that certified saddles), nor before the other start ran, nor if it may drift back."""
@@ -620,6 +667,14 @@ class TestIPOPT(unittest.TestCase):
             x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; Solve m using NLP min z;"""
         result = run(source, "ipopt").solves[0].result
         self.assertNotEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+
+    def test_barrier_curvature_does_not_certify_a_cubic(self):
+        source = """Variables z, x, y, u1, u2; Equation e; y.lo = -5; y.up = 5;
+            e.. z =e= sqr(x) + power(y,3) + 5e4*sqr(sqr(u1) + sqr(u2) - 2) + 1e-4*sqr(u1 - 1);
+            x.l = 0.5; u1.l = 1; u2.l = 1; Model m /all/; Solve m using NLP min z;"""
+        result = run(source, "ipopt").solves[0].result
+        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(result.objective_value, -125.0, places=4)
 
     def test_limits_and_failures_are_not_certified(self):
         rosenbrock = """Variables z, x, y; Equation o; o.. z =e= 100*sqr(y - sqr(x)) + sqr(1 - x);

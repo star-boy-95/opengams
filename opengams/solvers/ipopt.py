@@ -195,11 +195,6 @@ class _Run:
     def status(self) -> int:
         return int(self.info["status"])
 
-    @property
-    def has_curvature_evidence(self) -> bool:
-        """True if the last KKT system had the inertia of a strict local minimum without correction."""
-        return self.iterations > 0 and self.regularization == 0.0
-
 
 class _Session:
     """Repeated IPOPT solves of one compiled problem under a shared time and iteration budget."""
@@ -345,8 +340,8 @@ class _Session:
         """Two opposite points about 1% away from x, moved closer if the model is undefined there."""
         import numpy as np
 
-        rng = np.random.default_rng(0)
-        step = rng.uniform(0.5, 1.0, len(x)) * rng.choice([-1.0, 1.0], len(x)) * np.maximum(1.0, np.abs(x))
+        step = np.linspace(0.5, 1.0, len(x)) * np.maximum(1.0, np.abs(x))
+        step[1::2] *= -1
         starts = []
         for sign in (1.0, -1.0):
             for scale in (1e-2, 1e-4, 1e-6, 1e-8):
@@ -355,6 +350,97 @@ class _Session:
                     starts.append(point)
                     break
         return starts
+
+    def _curvature_rows(self, run: _Run) -> tuple[Any, Any]:
+        """Discard barrier multipliers on slack rows before either Hessian test."""
+        import numpy as np
+
+        t, x, lam = self.system, run.x, run.info["mult_g"]
+        eq = self.cl == self.cu
+        if eq.all():
+            return lam, eq
+        # Check both the original slack and its size in variable units after row scaling.
+        scale = np.zeros(t.m)
+        np.maximum.at(scale, t.jac_rows, np.abs(t.raw_jacobian(x)))
+        g = t.constraints(x)
+        near = 1e-7 * np.minimum(1.0, scale)
+        binding = ((g - self.cl <= near) & (lam < 0)) | ((self.cu - g <= near) & (lam > 0))
+        lam = np.where(eq | binding, lam, 0.0)
+        return lam, eq | (np.abs(lam) * scale > 1e-4)
+
+    def _positive_curvature(self, run: _Run, lam: Any, active: Any) -> bool:
+        """Numerical second-order sufficiency screen at IPOPT's approximate KKT point.
+
+        Test a superset of the critical cone: weak inequalities remain free. A small singular
+        value must enlarge the tangent space, never remove a potential descent direction.
+        """
+        import numpy as np
+
+        t, x = self.system, run.x
+        jac = t.raw_jacobian(x)
+        h = t.raw_hessian(x, lam)
+        if not (np.isfinite(jac).all() and np.isfinite(h).all()):
+            return False
+        # Recover signed bound forces from stationarity (also works for eliminated fixed columns).
+        force = t.gradient(x) + np.bincount(t.jac_cols, weights=jac * lam[t.jac_rows], minlength=t.n)
+        near = np.minimum(1e-6, 1e-4 * (self.ub - self.lb))
+        fixed = ((self.lb == self.ub) | ((x - self.lb <= near) & (force > 1e-4))
+                 | ((self.ub - x <= near) & (force < -1e-4)))
+        free = t.used & ~fixed
+        if not np.isfinite(force).all() or np.any(np.abs(force[free]) > 1e-4):
+            return False
+        if not free.any():
+            return True
+        if max(t.n, t.m) > _SMALL:
+            # Avoid dense work on large problems. Strict diagonal dominance on all free columns suffices.
+            diag = t.hess_rows == t.hess_cols
+            margin = np.zeros(t.n)
+            margin[t.hess_rows[diag]] = h[diag]
+            off = ~diag & free[t.hess_rows] & free[t.hess_cols]
+            np.add.at(margin, t.hess_rows[off], -np.abs(h[off]))
+            np.add.at(margin, t.hess_cols[off], -np.abs(h[off]))
+            # An equality with a nonzero objective coefficient rules out motion in that column alone.
+            obj = t.obj_col
+            if (margin[obj] == 0 and not np.any(off & ((t.hess_rows == obj) | (t.hess_cols == obj)))
+                    and np.any((t.jac_cols == obj) & (self.cl[t.jac_rows] == self.cu[t.jac_rows]) & (jac != 0))):
+                free[obj] = False
+            return bool(np.all(margin[free] > 0))
+
+        a = np.zeros((t.m, t.n))
+        a[t.jac_rows, t.jac_cols] = jac
+        a = a[active][:, free]
+        a /= np.max(np.abs(a), axis=1, keepdims=True, initial=np.finfo(float).tiny)
+        H = np.zeros((t.n, t.n))
+        H[t.hess_rows, t.hess_cols] = h
+        H = H[free][:, free]
+        H += np.tril(H, -1).T
+        # Allow for matrix-product and SVD roundoff, amplified by the inverse singular gap.
+        eps = 16 * np.finfo(float).eps * max(t.n, t.m)
+        try:
+            _, sigma, vt = np.linalg.svd(a)
+            scale = max(sigma, default=0.0)
+            rank = int(np.count_nonzero(sigma > math.sqrt(eps) * scale))
+            z = vt[rank:]
+            if not len(z):
+                return True
+            condition = scale / sigma[rank - 1] if rank else 1.0
+            floor = eps * condition * np.linalg.norm(H, ord=np.inf)
+            return bool(np.linalg.eigvalsh(z @ H @ z.T)[0] > floor)
+        except np.linalg.LinAlgError:
+            return False
+
+    def _attains_bound(self, run: _Run) -> bool:
+        """Flat minima can still attain an interval bound on an explicit objective (e.g. x**4)."""
+        from opengams.lang.precise import precise_interval
+        from opengams.solvers.nlp import _find_eliminable_obj_eq
+
+        _, coef, rest = _find_eliminable_obj_eq(self.problem)
+        if rest is None or abs(coef) != 1.0:
+            return False
+        box = [(max(lo, x - 1), min(up, x + 1)) for lo, up, x in zip(self.lb, self.ub, run.x)]
+        lo, hi = precise_interval(rest, box)
+        factor = -self.system.obj_sign * coef
+        return self.system.objective(run.x) == factor * (lo if factor > 0 else hi)
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
         """Rule out saddles and maxima, which also satisfy IPOPT's first-order stopping test.
@@ -366,18 +452,19 @@ class _Session:
         system = self.system
         # Movement below this is solver noise. It must not scale with |x|: an offset in x says nothing about distance.
         same_point = np.minimum(1e-6, 1e-4 * (self.ub - self.lb))
-        reran = False
         for _ in range(5):
             if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
-            if system.is_convex_quadratic(run.x, run.info["mult_g"]):
+            lam, active = self._curvature_rows(run)
+            if system.is_convex_quadratic(run.x, lam):
                 return run, True, ""
-            if run.has_curvature_evidence and system.n > _SMALL:
+            if system.n > _SMALL and self._positive_curvature(run, lam, active):
                 return run, True, ""
             objective = system.objective(run.x)
             rounding = 64.0 * math.ulp(objective)
             better: Optional[_Run] = None
             returned = 0
+            corroborated = False
             unresolved = False
             # Reruns are appended, so that they never use up the shared limits before every start had its first run
             restarts = [(start, _LOCAL_ITERS) for start in self._perturbed_starts(run.x)]
@@ -397,16 +484,19 @@ class _Session:
                     # Stopping at the cap no lower says nothing: give the same start more room. One that got lower, even
                     # to an infeasible point or within rounding, stays evidence, although it might drift back.
                     restarts.append((start, _LONG_ITERS))
+                elif trial.status == _MAX_ITERATIONS and abs(drop) <= _OBJ_TOL:
+                    # A feasible point at the same objective corroborates a successful return, never replaces both.
+                    corroborated = verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]
             if better is None and unresolved:
                 return run, False, "a different point is equally good within the rounding error of the objective"
             if better is None:
-                # Curvature evidence needs restarts that could run: earlier reruns may have used up the limits
-                starved = reran and (self.iterations >= self.iterlim or time.perf_counter() >= self.deadline)
-                if returned == 2 or (run.has_curvature_evidence and not starved):
+                if (returned == 2 or (returned == 1 and corroborated)) and self._positive_curvature(run, lam, active):
+                    return run, True, ""
+                if (system.n <= _SMALL and self.iterations < self.iterlim
+                        and time.perf_counter() < self.deadline and self._attains_bound(run)):
                     return run, True, ""
                 return run, False, "could not confirm that the stationary point is a local minimum"
             run = better
-            reran = reran or restarts[-1][1] == _LONG_ITERS
             if run.status != _SOLVED:
                 return run, False, "the stationary point found first is not a local minimum"
         return run, False, "kept finding better points near stationary points"
