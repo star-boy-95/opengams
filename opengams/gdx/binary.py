@@ -19,6 +19,7 @@ import struct
 import zlib
 from bisect import bisect_right
 from contextlib import contextmanager
+from itertools import pairwise
 from typing import Any, Iterable, Iterator, Sequence
 
 from opengams._version import __version__
@@ -50,6 +51,8 @@ _MAX_UELS = 1 << 24
 _I32 = struct.Struct("<i")
 _I64 = struct.Struct("<q")
 _F64 = struct.Struct("<d")
+_TAGGED_F64 = struct.Struct("<Bd")
+_SMALL_VALUE_TAG = {1.0: 6, -1.0: 7, 0.5: 8, 2.0: 9, math.inf: 2, -math.inf: 3}
 
 
 def is_gdx(path: str | os.PathLike) -> bool:
@@ -357,6 +360,7 @@ class GdxFile:
         unpack_f64, unpack_i32 = _F64.unpack_from, _I32.unpack_from
         inf, acronym = math.inf, _ACRONYM
         is_set, one_value, five = code == 0, nvals == 1, range(5)
+        values = [0.0] * 5
         # element numbers so far; len(labels) is out of range, so a bogus first record fails
         numbers = [len(labels)] * dim
         last = len(labels) if dim else 0
@@ -415,8 +419,7 @@ class GdxFile:
                         value = ""
                 records[key] = value
             else:
-                values = []
-                for _ in five:
+                for field in five:
                     sv = buf[pos]
                     if sv == 10:
                         value = unpack_f64(buf, pos + 1)[0]
@@ -426,7 +429,7 @@ class GdxFile:
                     else:
                         value = special[sv]
                         pos += 1
-                    values.append(value)
+                    values[field] = value
                 records[key] = tuple(values)
 
         if len(records) != count:
@@ -456,8 +459,9 @@ def _pack(data: bytes | bytearray, packed: bool) -> bytes | bytearray:
     if not packed:
         return data
     out = bytearray()
+    view = memoryview(data)
     for start in range(0, len(data), _BLOCK):
-        chunk = data[start:start + _BLOCK]
+        chunk = view[start:start + _BLOCK]
         small = zlib.compress(chunk)
         kind, body = (1, small) if len(small) < len(chunk) else (0, chunk)
         out += struct.pack(">BH", kind, len(body))
@@ -489,41 +493,32 @@ class _Uels:
 
 
 def _put_value(out: bytearray, value: float, what: str, acronyms: int) -> None:
-    if value == 0.0:
+    tag = _SMALL_VALUE_TAG.get(value)
+    if tag is not None:
+        out.append(tag)
+    elif value == 0.0:
         out.append(4 if math.copysign(1.0, value) < 0 else 5)
-    elif value == 1.0:
-        out.append(6)
-    elif value == -1.0:
-        out.append(7)
-    elif value == 0.5:
-        out.append(8)
-    elif value == 2.0:
-        out.append(9)
     elif value != value:
         out.append(1 if is_na(value) else 0)
-    elif value == math.inf:
-        out.append(2)
-    elif value == -math.inf:
-        out.append(3)
     elif value >= _ACRONYM and value not in [_ACRONYM * (n + 1) for n in range(acronyms)]:
         raise OpenGAMSError(f"{what}: {value!r} is in the range GDX reserves for acronyms")
     else:
-        out.append(10)
-        out += _F64.pack(value)
+        out += _TAGGED_F64.pack(10, value)
 
 
 def _records(symbol: GdxSymbol, uels: _Uels, texts: dict[str, int]) -> list[tuple[tuple, Any]]:
     """Records as (element numbers, values), sorted the way the file needs them."""
     what = f"symbol {symbol.name}"
-    number = uels.number
+    number = uels.number.__getitem__
+    kind = symbol.kind
     rows = []
     for key, value in symbol.records.items():
         try:
-            if symbol.kind == "set":
+            if kind == "set":
                 if not isinstance(value, str):
                     raise TypeError
                 values: Any = (float(texts.setdefault(value, len(texts))),)
-            elif symbol.kind == "par":
+            elif kind == "par":
                 values = (float(value),)
             else:
                 values = tuple(map(float, value))
@@ -531,9 +526,9 @@ def _records(symbol: GdxSymbol, uels: _Uels, texts: dict[str, int]) -> list[tupl
                     raise TypeError
         except (TypeError, ValueError) as e:
             raise OpenGAMSError(f"{what}: bad value {value!r} for record {key!r}") from e
-        rows.append((tuple(map(number.__getitem__, key)), values))
+        rows.append((tuple(map(number, key)), values))
     rows.sort(key=lambda row: row[0])
-    for before, after in zip(rows, rows[1:]):
+    for before, after in pairwise(rows):
         if before[0] == after[0]:
             raise OpenGAMSError(f"{what}: two records differ only in case or trailing blanks")
     return rows
@@ -545,18 +540,21 @@ def _data(what: str, dim: int, rows: list[tuple[tuple, Any]], acronyms: int) -> 
     out += _I32.pack(len(rows))
     bounds = []
     for d in range(dim):
-        column = [row[0][d] for row in rows]
-        low, high = (min(column), max(column)) if column else (_INT_MAX, 0)
+        if not rows:
+            low, high = _INT_MAX, 0
+        elif d == 0:  # rows are sorted lexicographically
+            low, high = rows[0][0][0], rows[-1][0][0]
+        else:
+            column = [row[0][d] for row in rows]
+            low, high = min(column), max(column)
         out += struct.pack("<ii", low, high)
         span = high - low + 1
         bounds.append((low, struct.Struct("<B" if 0 < span <= 255 else "<H" if 0 < span <= 65535 else "<i")))
     previous: tuple = ()
     max_step = 254 - dim
     for key, values in rows:
-        if not previous:
-            first = 0
-        else:
-            first = 0
+        first = 0
+        if previous:
             while key[first] == previous[first]:  # keys are unique, so this stops
                 first += 1
         if not dim:

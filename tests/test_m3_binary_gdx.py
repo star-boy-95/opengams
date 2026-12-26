@@ -112,6 +112,30 @@ class Temp(unittest.TestCase):
 
 
 class RoundTripTest(Temp):
+    def test_multidimensional_record_bytes(self):
+        records = {
+            ("b", "a"): (2.0, -1.0, 0.5, 7.25, -7.25),
+            ("a", "b"): (1.0, 0.0, EPS, NA, UNDF),
+            ("a", "a"): (INF, -INF, 0.0, EPS, 1.0),
+        }
+        symbol = sym("x", "var", 2, records, subtype="free")
+        for compress in (False, True):
+            g = self.write([symbol], uels=["a", "b"], compress=compress)
+            self.assertEqual(
+                [((a, b), bits(records[a, b])) for a, b in sorted(records)],
+                [(key, bits(value)) for key, value in g.symbols["x"].records.items()],
+            )
+            with GdxFile(self.path) as g:
+                position, _, packed, _ = g._info["x"]
+                self.assertEqual(
+                    b"\x06_DATA_\x02" + struct.pack("<5i", 3, 1, 2, 1, 2)
+                    + b"\x01\x00\x00\x02\x03\x05\x04\x06"
+                    + b"\x03\x06\x05\x04\x01\x00"
+                    + b"\x01\x01\x00\x09\x07\x08" + struct.pack("<BdBd", 10, 7.25, 10, -7.25)
+                    + b"\xff",
+                    g._region(position, packed, 128),
+                )
+
     def test_every_feature_both_compressions(self):
         for compress in (False, True):
             symbols = sample()
