@@ -69,7 +69,7 @@ opengams library run knapsack --solver bnb
 # Print a classic GAMS-style .lst listing to stdout
 opengams run model.gms
 
-# Write the listing and OGDX JSON results to files
+# Write the listing and OGDX JSON results to files (--ogdx results.gdx writes binary GDX)
 opengams run model.gms --lst model.lst --ogdx model.ogdx.json
 
 # Print structured JSON results instead of the listing
@@ -107,6 +107,7 @@ Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
 
 - **`-q` / `--quiet`** (with `run`): Suppresses the `.lst` listing printed to stdout while still writing `--lst` and `--ogdx` files and reporting errors on stderr. If `--json` is also passed, structured JSON is still emitted on stdout.
 - **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `scip`, `clarabel`, `glpk`, `ipopt`, `bonmin`.
+- **A solver that is not installed**: a solver you name must be installed, so `--solver clarabel` or `glpk` without it is an error. The exception is names that existing `.gms` files use for GAMS solvers, `scip` among them: for LP, MIP and MINLP models OpenGAMS solves with another solver and prints a notice (see section 7).
 - **`--allow-exec`**: Explicitly permits `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect blocks. Off by default and permanently disabled in Studio. Only enable for sources you trust (see [SECURITY.md](../SECURITY.md)).
 - **`--gams-arg name=value`**: Pass GAMS compile-time options or double-dash parameters (repeatable):
   ```bash
@@ -115,9 +116,20 @@ Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
   Note: `--gams-arg curdir=...` sets the working directory used to resolve relative paths.
 - **`--param name=value` / `--param name.idx=value`**: Override scalar or 1-D indexed parameter values for sensitivity runs (repeatable):
   ```bash
-  opengams run opengams/models/trnsport.gms --param f=120 --param a.seattle=400
+  opengams library show trnsport > trnsport.gms
+  opengams run trnsport.gms --param f=120 --param a.seattle=400
   ```
 - **`--format {lp,mps,json}`** (with `export`): Exports the last `Solve` statement to CPLEX `.lp` or `.mps` (linear/MIP models; linear `CNS` export is rejected), or exports the full context as OGDX JSON.
+
+---
+
+### Exit Codes
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The command completed. As in GAMS, an infeasible or unbounded solve also exits `0`: read the model status in the listing or `--json` output. |
+| `1` | The model file was not found (`run`, `check`, `export`); `export` to LP/MPS of a file without `Solve`; `library show`/`run` without a name; `doctor` found the environment not ready; `manage sam-check` rejected the workbook; `manage run` did not complete or its checks failed. |
+| `2` | Any other error, such as a compile or execution error, a missing solver, a port in use, or wrong command-line arguments. |
 
 ---
 
@@ -150,11 +162,24 @@ print(m.to_gams())  # Export directly to .gms syntax
 ### MCP, MINLP, and RMINLP in Python
 
 ```python
+from opengams import Container, Variable, Equation, Model
+
+c = Container()
+
 # Mixed Complementarity Problem (MCP): no objective, pair equations with variables
-mcp_model = Model(c, "comp", problem="MCP", matches={eq: x})
+x = Variable(c, "x", type="positive")
+eq = Equation(c, "eq")
+eq.define(x - 2 >= 0)
+comp = Model(c, "comp", problem="MCP", matches={eq: x})
+print(comp.solve().model_status.name, x.l[()])
 
 # Relaxed MINLP / MIQCP
+n = Variable(c, "n", type="integer")
+z = Variable(c, "z", type="free")
+obj = Equation(c, "obj")
+obj.define(z == (n - 1.5) * (n - 1.5))
 relaxed = Model(c, "rel", problem="RMINLP", sense="MIN", objective=z)
+print(relaxed.solve().objective_value, n.l[()])
 ```
 
 For `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP`, and `CNS`, pass the corresponding `problem=` string to `Model(...)`.
@@ -163,9 +188,10 @@ For `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP`, and `CNS`, pass the corresponding `pro
 
 ```python
 from opengams import run_gams
+from opengams.models import get_library_model_source
 
 ctx = run_gams(
-    open("model.gms", encoding="utf-8").read(),
+    get_library_model_source("trnsport"),  # or open("model.gms", encoding="utf-8").read()
     solver="auto",
     base_dir=".",
     param_overrides={"f": 120.0},
