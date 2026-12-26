@@ -9,8 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- MANAGE can run independent scenarios and sensitivity draws in separate processes with `--jobs`. Use `-j 1` for serial runs. Refs #91.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
+- MANAGE can run independent scenarios and sensitivity draws in separate processes with `--jobs`. Use `-j 1` for serial runs. Refs #91.
 
 ### Fixed
 
