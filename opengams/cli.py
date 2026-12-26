@@ -32,16 +32,19 @@ class _OutputClosed(Exception):
 
 
 def _print_result(text: str, end: str = "\n") -> None:
-    """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's."""
+    """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's.
+
+    On Windows a closed pipe can also give EINVAL, which stays an error.
+    """
     try:
         print(text, end=end, flush=True)
     except OSError as exc:
-        # Windows reports a closed pipe as EINVAL (python/cpython#79935)
-        if not isinstance(exc, BrokenPipeError) and not (sys.platform == "win32" and exc.errno == errno.EINVAL):
-            raise
-        with suppress(OSError), open(os.devnull, "wb") as devnull:  # or Python fails again when it flushes at exit
+        # Drop what could not be written, or Python fails again when it flushes at exit
+        with suppress(Exception), open(os.devnull, "wb") as devnull:  # stdout may have no file descriptor
             os.dup2(devnull.fileno(), sys.stdout.fileno())
-        raise _OutputClosed from exc
+        if isinstance(exc, BrokenPipeError):
+            raise _OutputClosed from exc
+        raise
 
 
 def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
@@ -234,7 +237,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 def _cmd_solvers(args: argparse.Namespace) -> int:
     solvers = DEFAULT_REGISTRY.list_solvers()
     if args.json:
-        print(json.dumps(solvers, indent=2))
+        _print_result(json.dumps(solvers, indent=2))
         return 0
     print(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
     print("-" * 80)
@@ -629,21 +632,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Show what put_utility, execute and solver notices log while a program runs
     logging.basicConfig(format="%(message)s", stream=sys.stderr)
     logging.getLogger("opengams").setLevel(logging.INFO)
+    code = 0
     try:
         code = args.func(args)
-    except _OutputClosed:
-        return 1
-    except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        print(f"OpenGAMS Error: {exc}", file=sys.stderr)
-        code = 2
-    try:
         _print_result("", end="")  # flush now: at interpreter exit a closed pipe gives a message and code 120
+        return code
     except _OutputClosed:
         return code or 1
-    except OSError as exc:
+    except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
-        return code or 2
-    return code
+    with suppress(_OutputClosed, OSError):  # one error is enough
+        _print_result("", end="")
+    return 2
 
 
 if __name__ == "__main__":

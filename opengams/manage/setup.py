@@ -19,18 +19,21 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
+from opengams.manage.trust import raise_unreadable
 from opengams.manage.xml_settings import (
     ManageSettings,
     ManageXmlSchema,
@@ -125,7 +128,7 @@ def _iter_manifest_files(model_dir: str | Path) -> list[tuple[str, Path]]:
         raise OpenGAMSError(f"Model directory does not exist: {model_dir}")
 
     files: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
@@ -564,7 +567,7 @@ def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
     dst_root = target_dir.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
 
-    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(src_root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
         rel_dir = cur.relative_to(src_root)
         # Prune .git, __pycache__, and bundled Windows JRE directories; reject symlinks
@@ -885,33 +888,44 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
-    """Install ``staged_model`` into ``target_model`` cleanly, preserving idempotency."""
-    had_model = os.path.lexists(target_model)
-    holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(target_model.parent)))
-    backup = holder / "model"
+def _swap_model_dir(staged_model: Path, project_path: Path, force: bool) -> None:
+    """Replace ``model/`` by ``staged_model``; on any failure or Ctrl-C the old ``model/`` stays."""
+    # The order makes this safe, and each step on model/ is one rename:
+    # 1. copy the new model next to model/ (slow; model/ is untouched)
+    # 2. move model/ aside
+    # 3. check what was moved aside: it may have been edited since the check before the download
+    # 4. move the new model in
+    # 5. delete the old one, only now that the new one is in place
+    model = project_path / "model"
+    holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(project_path)))
+    old, new = holder / "old", holder / "new"
     try:
-        if had_model:
-            target_model.rename(backup)
-        shutil.move(str(staged_model), str(target_model))
-    except BaseException:  # Ctrl-C too: the user's model/ must not stay in the hidden folder
-        moved = os.path.lexists(backup)
-        if (moved or not had_model) and os.path.lexists(target_model):
-            target_model.rename(holder / "incomplete")
-        if moved:
-            backup.rename(target_model)  # if this fails, the backup stays and the error names it
-        shutil.rmtree(holder, ignore_errors=True)
+        shutil.move(str(staged_model), str(new))
+        with suppress(FileNotFoundError):  # a first setup
+            model.rename(old)
+        if not force:
+            _refuse_edited_model(old, project_path)
+        new.rename(model)
+    except BaseException:
+        with suppress(FileNotFoundError):  # nothing was moved aside
+            old.rename(model)  # if this fails, the error names the folder that still has the old model
+        shutil.rmtree(new, ignore_errors=True)
+        with suppress(OSError):
+            holder.rmdir()  # never rmtree: it must not delete an old model that is still there
         raise
     shutil.rmtree(holder, ignore_errors=True)
 
 
-def _refuse_edited_model(project_path: Path) -> None:
-    model = project_path / "model"
-    if not os.path.lexists(model):
+def _refuse_edited_model(model: Path, project_path: Path) -> None:
+    """Raise if ``model``, the project's ``model/`` or what the swap moved aside, is not as setup left it."""
+    name = project_path / "model"
+    try:
+        mode = os.lstat(model).st_mode
+    except (FileNotFoundError, NotADirectoryError):  # any other error does not mean that it is absent
         return
-    if model.is_symlink() or not model.is_dir():
+    if not stat.S_ISDIR(mode):
         raise OpenGAMSError(
-            f"{model} is a file or a link, not a folder that setup made; setup would delete it. "
+            f"{name} is a file or a link, not a folder that setup made; setup would delete it. "
             "Move or rename it, or pass --force."
         )
     if not any(model.iterdir()):
@@ -921,13 +935,16 @@ def _refuse_edited_model(project_path: Path) -> None:
         recorded = meta["manifest_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         recorded = None
+    # The manifest leaves .git out
+    git = any(".git" in dirnames for _, dirnames, _ in os.walk(model, onerror=raise_unreadable))
     files = _iter_manifest_files(model)
-    without_finder = [item for item in files if item[1].name != ".DS_Store"]
-    git = next((p for p in model.rglob(".git") if p.is_dir()), None)  # the manifest leaves it out
-    if git or recorded not in (_hash_manifest_files(files), _hash_manifest_files(without_finder)):
+    if git or (
+        recorded != _hash_manifest_files(files)
+        and recorded != _hash_manifest_files([item for item in files if item[1].name != ".DS_Store"])
+    ):
         raise OpenGAMSError(
-            f"{model} has files that setup did not write or that changed since"
-            f"{f' (a git repository: {git})' if git else ''}; "
+            f"{name} has files that setup did not write or that changed since"
+            f"{' (a .git repository)' if git else ''}; "
             "setup would delete them. Copy what you need elsewhere, then pass --force."
         )
 
@@ -1048,7 +1065,7 @@ def setup_project(
 
     # A refresh replaces model/, which users edit (shock files, run.gms): check before the long download
     if not force:
-        _refuse_edited_model(project_path)
+        _refuse_edited_model(project_path / "model", project_path)
 
     # 1. Fail-fast preflight check BEFORE creating or modifying any files in project_dir
     if not skip_preflight:
@@ -1104,7 +1121,7 @@ def setup_project(
         (project_path / "runs").mkdir(exist_ok=True)
         (project_path / "inputs").mkdir(exist_ok=True)
 
-        _swap_model_dir(staged_model, project_path / "model")
+        _swap_model_dir(staged_model, project_path, force)
 
         toml_path = project_path / "manage.toml"
         if not toml_path.exists():

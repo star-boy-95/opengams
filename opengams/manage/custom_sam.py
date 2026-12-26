@@ -228,8 +228,9 @@ def create_sam_template(
     from openpyxl.styles import Alignment, Font, PatternFill
 
     out_path = Path(output_path)
+    exists_message = f"{out_path} already exists; pass --force to overwrite it"
     if not overwrite and os.path.lexists(out_path):  # it may hold the user's own SAM
-        raise OpenGAMSError(f"{out_path} already exists; pass --force to overwrite it")
+        raise OpenGAMSError(exists_message)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Build account list: activities, commodities, factors, institutions, taxes, savings, stock, ROW
@@ -390,7 +391,19 @@ def create_sam_template(
     for idx in range(2, len(acct_codes) + 2):
         ws_sam.column_dimensions[_col_letter(idx)].width = 12
 
-    wb.save(out_path)
+    if overwrite:
+        wb.save(out_path)
+        return out_path
+    try:
+        out = open(out_path, "xb")  # the check above can miss a file, or one that was made since
+    except FileExistsError as exc:
+        raise OpenGAMSError(exists_message) from exc
+    try:
+        with out:
+            wb.save(out)
+    except BaseException:
+        out_path.unlink(missing_ok=True)
+        raise
     return out_path
 
 

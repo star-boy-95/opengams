@@ -23,6 +23,7 @@ from opengams.cli import main
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import is_gdx
 from opengams.manage import setup as setup_mod
+from opengams.manage import trust, web
 from opengams.models import get_library_model_source
 
 
@@ -98,20 +99,42 @@ class ClosedPipeTests(TempDirTest):
         big = self.root / "big.gms"
         big.write_text("Set i / 1*20000 /;\nParameter p(i);\np(i) = ord(i);\nDisplay p;\n", encoding="utf-8")
         for unbuffered in ("", "1"):
-            for argv in (["run", str(big)], ["library", "show", "trnsport"]):
+            for argv in (["run", str(big)], ["library", "show", "trnsport"], ["solvers", "--json"]):
                 self.assertEqual(self.run_closed("-m", "opengams", *argv, unbuffered=unbuffered), (1, ""), argv)
         # several short lines, which stay in the buffer until the command ends
         self.assertEqual(self.run_closed("-m", "opengams", "library", "list"), (1, ""))
 
     def test_another_closed_pipe_is_an_error(self) -> None:
-        for platform, exc in (
-            (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe")),
-            ("win32", OSError(errno.EINVAL, "Invalid argument")),
+        for exc in (BrokenPipeError(errno.EPIPE, "Broken pipe"), OSError(errno.EINVAL, "Invalid argument")):
+            with mock.patch("opengams.cli._cmd_solvers", side_effect=exc):
+                self.assertEqual(run_cli("solvers"), (2, f"OpenGAMS Error: {exc}\n"))
+
+    def test_failed_write_is_reported_once(self) -> None:
+        class Broken(io.StringIO):
+            def write(self, text: str) -> int:
+                raise self.error
+
+            def flush(self) -> None:
+                raise self.error
+
+        class NoFileno(Broken):
+            fileno = None
+
+        for platform, error, expected in (
+            (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
+            (sys.platform, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
+            ("win32", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
         ):
-            with mock.patch("opengams.cli._cmd_solvers", side_effect=exc), mock.patch.object(sys, "platform", platform):
-                code, err = run_cli("solvers")
-            self.assertEqual(code, 2)
-            self.assertIn(str(exc), err)
+            for stream in (Broken(), NoFileno()):
+                stream.error = error
+                err = io.StringIO()
+                with (
+                    mock.patch.object(sys, "platform", platform),
+                    contextlib.redirect_stdout(stream),
+                    contextlib.redirect_stderr(err),
+                ):
+                    code = main(["library", "show", "trnsport"])
+                self.assertEqual((code, err.getvalue()), expected)
 
     def test_closed_output_does_not_hide_a_failure(self) -> None:
         script = (
@@ -253,12 +276,110 @@ class OverwriteTests(TempDirTest):
                 raise PermissionError(errno.EACCES, "Permission denied", str(path), None, str(target))
             real(path, target)
 
-        with mock.patch.object(setup_mod.shutil, "move", side_effect=OSError("disk")):
-            with mock.patch.object(Path, "rename", stuck):
-                code, err = run_cli(*argv)
+        with mock.patch.object(Path, "rename", stuck):
+            code, err = run_cli(*argv)
         self.assertEqual(code, 2)
         self.assertIn(".model_backup_", err)
-        self.assertEqual(len(list(project.glob(".model_backup_*/**/run.gms"))), 1)
+        self.assertEqual(len(list(project.glob(".model_backup_*/old/run.gms"))), 1)
+
+    def edited_project(self) -> tuple[Path, list[str]]:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        edited = project.resolve() / "model" / "run.gms"
+        edited.write_text("Scalar a / 2 /;\n", encoding="utf-8")
+        return edited, argv
+
+    def test_failed_lookup_does_not_mean_that_there_is_no_model(self) -> None:
+        edited, argv = self.edited_project()
+        real, failures = os.lstat, [OSError(errno.EIO, "Input/output error")]
+
+        def lstat(path: object, **kwargs: object) -> os.stat_result:
+            if path in (edited.parent, str(edited.parent)) and failures:
+                raise failures.pop()
+            return real(path, **kwargs)
+
+        with mock.patch("os.lstat", lstat):
+            self.assertEqual(run_cli(*argv)[0], 2)
+        self.assertEqual(edited.read_text(encoding="utf-8"), "Scalar a / 2 /;\n")
+
+    def test_failed_lookup_during_the_rollback_keeps_the_model(self) -> None:
+        edited, argv = self.edited_project()
+        real_lstat, real_rename, interrupts = os.lstat, os.rename, [KeyboardInterrupt()]
+
+        def lstat(path: object, **kwargs: object) -> os.stat_result:
+            if Path(str(path)).parent.name.startswith(".model_backup_"):
+                raise OSError(errno.EIO, "Input/output error")
+            return real_lstat(path, **kwargs)
+
+        def rename(src: object, dst: object, **kwargs: object) -> None:
+            if Path(str(dst)) == edited.parent and interrupts:
+                raise interrupts.pop()
+            real_rename(src, dst, **kwargs)
+
+        with mock.patch("os.lstat", lstat), mock.patch("os.rename", rename), self.assertRaises(KeyboardInterrupt):
+            run_cli(*argv, "--force")
+        self.assertEqual(edited.read_text(encoding="utf-8"), "Scalar a / 2 /;\n")
+
+    def test_edit_during_the_download_is_kept(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        edited = project / "model" / "run.gms"
+
+        def edit(**kwargs: object) -> None:  # runs after the first check
+            edited.write_text("Scalar a / 2 /;\n", encoding="utf-8")
+
+        with self.assertRaisesRegex(OpenGAMSError, "--force"):
+            setup_mod.setup_project(project, source_dir=self.root / "source", preflight_fn=edit)
+        self.assertEqual(edited.read_text(encoding="utf-8"), "Scalar a / 2 /;\n")
+        self.assertEqual(list(project.glob(".model_backup_*")), [])
+        setup_mod.setup_project(project, source_dir=self.root / "source", preflight_fn=edit, force=True)
+        self.assertEqual(edited.read_text(encoding="utf-8"), "Scalar a / 1 /;\n")
+
+    def test_unreadable_folder_is_not_skipped(self) -> None:
+        project, argv = self.make_project()
+        self.assertEqual(run_cli(*argv)[0], 0)
+        mine = project / "model" / "locked" / "mine.gms"
+        mine.parent.mkdir()
+        mine.write_text("mine", encoding="utf-8")
+        real = os.scandir
+
+        def scandir(path: object = ".") -> object:
+            if Path(str(path)).name == "locked":
+                raise PermissionError(errno.EACCES, "Permission denied", str(path))
+            return real(path)
+
+        with mock.patch("os.scandir", scandir):
+            code, err = run_cli(*argv)
+            for compute in (
+                setup_mod.compute_manifest_sha256,
+                trust.compute_manifest_sha256,
+                web._compute_manifest_sha256_fallback,
+            ):
+                with self.assertRaisesRegex(OpenGAMSError, "locked"):
+                    compute(project / "model")
+        self.assertEqual((code, mine.is_file()), (2, True))
+        self.assertIn("locked", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
+    def test_sam_template_keeps_a_file_that_its_check_missed(self) -> None:
+        book = self.root / "sam.xlsx"
+        book.write_bytes(b"my edits")
+        with mock.patch("os.path.lexists", return_value=False), mock.patch("os.path.exists", return_value=False):
+            code, err = run_cli("manage", "sam-template", str(book))
+        self.assertEqual((code, book.read_bytes()), (2, b"my edits"))
+        self.assertIn("--force", err)
+
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
+    def test_failed_save_leaves_no_broken_sam_template(self) -> None:
+        def save(book: object, target: object) -> None:
+            with contextlib.nullcontext(target) if hasattr(target, "write") else open(target, "wb") as out:
+                out.write(b"half")
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with mock.patch("openpyxl.workbook.workbook.Workbook.save", save):
+            code, err = run_cli("manage", "sam-template", str(self.root / "sam.xlsx"))
+        self.assertEqual((code, list(self.root.iterdir())), (2, []))
+        self.assertIn("No space left", err)
 
     def test_setup_keeps_edited_model_files(self) -> None:
         project, argv = self.make_project()
