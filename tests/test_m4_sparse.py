@@ -1217,7 +1217,7 @@ class IndexedLevels(unittest.TestCase):
             solve m using cns;
         """
         format_nl = NLNode.to_gams_str
-        with mock.patch.object(ir, "format_affine_equation", wraps=ir.format_affine_equation) as affine, \
+        with mock.patch.object(ir.ad, "format_affine_equation", wraps=ir.ad.format_affine_equation) as affine, \
                 mock.patch.object(NLNode, "to_gams_str", autospec=True, side_effect=format_nl) as nonlinear:
             ctx = GAMSRuntime(solve_callback=lambda problem, name: result).run_source(source)
             rows = ctx.solves[0].problem.equations
