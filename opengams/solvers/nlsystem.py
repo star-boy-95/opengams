@@ -758,6 +758,17 @@ class CompiledNLSystem:
         self._d, self._g = d, g
         return g
 
+    def same_nonlinear_inputs(self, x: Any, y: Any) -> bool:
+        """Whether the segment between two points leaves every nonlinear operand unchanged."""
+        a, b = self._values(x), self._values(y)
+        for op, _, left, right, *_ in self._forward:
+            if op == "sum":
+                continue
+            for slots in (left,) if op in UNARY else (left, right):
+                if not np.allclose(a[slots], b[slots], rtol=0, atol=1e-10):
+                    return False
+        return True
+
     def objective(self, x: Any) -> float:
         """Objective to minimize: the signed objective variable, or 0.0 for CNS."""
         return self.obj_sign * float(x[self.obj_col]) if self.obj_col >= 0 else 0.0
