@@ -315,14 +315,21 @@ class _Session:
         return last
 
     def solve(self, x0: Any, local: bool = False) -> _Run:
-        """Solve with GAMS/IPOPT's bound relaxation (1e-10), or strictly if that visibly moves the objective."""
+        """Retry strictly if relaxation distorts the objective or leaves a restart infeasible."""
         for bound_relax in (1e-10, 0.0):
             run = self._run(x0, bound_relax, local)
             if run.status != _SOLVED:
                 break
             run.leak = self._objective_leak(run)
-            if not self._leaks(run):
+            if not bound_relax or self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                 break
+            if self._leaks(run):
+                continue
+            # Even a small objective leak can put a restart far outside a poorly scaled inequality.
+            if local and run.leak and (self.cl != self.cu).any():
+                if not verify_primal_feasibility(self.problem, run.x.tolist(), feas_tol=1e-6)[0]:
+                    continue
+            break
         return run
 
     def _leaks(self, run: _Run) -> bool:

@@ -749,6 +749,13 @@ class TestIPOPT(unittest.TestCase):
         self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
         self.assertAlmostEqual(result.objective_value, -0.001, delta=1e-6)
 
+    def test_lower_restart_outside_a_scaled_inequality(self):
+        self.goal = "using NLP minimizing z;"
+        result = self.solve_one("""Variables z,x; Equations e,c; e.. z =e= 1e-3*power(x,3);
+            c.. 1e-6*sqr(x) =l= 1e-6; x.l=0.5;""")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, -0.001, delta=1e-6)
+
     def test_flat_saddles_beside_stiff_variables(self):
         self.goal = "using NLP minimizing z;"
         for weak in ("power(x,4)-power(y,4)", "power(y,3)"):
