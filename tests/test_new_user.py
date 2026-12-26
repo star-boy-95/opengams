@@ -159,6 +159,8 @@ class OverwriteTests(TempDirTest):
 
     def test_setup_ignores_files_that_nobody_made_on_purpose(self) -> None:
         project, argv = self.make_project()
+        # a worktree or submodule has a .git file, which setup itself copies
+        (self.root / "source" / ".git").write_text("gitdir: /elsewhere\n", encoding="utf-8")
         self.assertEqual(run_cli(*argv)[0], 0)
         (project / "model" / "__pycache__").mkdir()
         (project / "model" / "__pycache__" / "a.pyc").write_bytes(b"x")

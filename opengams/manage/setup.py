@@ -923,7 +923,7 @@ def _refuse_edited_model(project_path: Path) -> None:
         recorded = None
     files = _iter_manifest_files(model)
     without_finder = [item for item in files if item[1].name != ".DS_Store"]
-    git = next(model.rglob(".git"), None)  # the manifest leaves it out
+    git = next((p for p in model.rglob(".git") if p.is_dir()), None)  # the manifest leaves it out
     if git or recorded not in (_hash_manifest_files(files), _hash_manifest_files(without_finder)):
         raise OpenGAMSError(
             f"{model} has files that setup did not write or that changed since"
