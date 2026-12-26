@@ -7,9 +7,47 @@ from unittest.mock import patch
 from opengams import ir
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import PRECISIONS, _post_order, _Rules, precise_interval
+from opengams.lang.runtime import GAMSRuntime
 
 
 class CNSEnclosureTests(unittest.TestCase):
+    def test_original_compilation_reuses_code_only(self):
+        rt = GAMSRuntime()
+        rt.run_source("Scalar p / 2 /; Variables x,y; Equation e; e.. p*x =e= y.l; y.l = 1;")
+
+        def check(expected, column=1):
+            row = rt.original_rows("e", {("x", ()): column}, None)[()]
+            self.assertEqual(precise_interval(row, [9.0, 5.0]), (expected, expected))
+
+        check(9)
+        with patch.object(rt.ev, "sym", wraps=rt.ev.sym) as compile_part:
+            check(17, column=0)
+            rt.run_source("p = 3;")
+            check(14)
+            rt.run_source("y.l = 4;")
+            check(11)
+            rt.run_source("x.fx = 6;")
+            check(14)
+            compile_part.assert_not_called()
+            self.assertEqual(rt.original_rows("e", {}, None, set()), {})
+            rt.run_source("x.lo = -inf; x.up = inf;")
+            check(11)
+        rt.run_source("$onMultiR\ne.. x =e= 7;")
+        check(-2)
+
+    def test_only_proven_nonzero_factors_skip_decimal(self):
+        factor = NLBinOp("/", NLConst(1), NLConst(3))
+        with patch.object(ir, "precise_interval", wraps=precise_interval) as decimal:
+            self.assertFalse(ir.vanishing_factor(factor))
+            decimal.assert_not_called()
+
+        for node in (NLBinOp("-", NLConst(1), NLConst(1)),
+                     NLBinOp("-", NLBinOp("+", NLConst(1e16), NLConst(1)), NLConst(1e16)),
+                     NLBinOp("/", NLConst(1), NLConst(0))):
+            with patch.object(ir, "precise_interval", wraps=precise_interval) as decimal:
+                self.assertEqual(ir.vanishing_factor(node), precise_interval(node, ()) == (0.0, 0.0))
+                decimal.assert_called_once_with(node, ())
+
     def test_random_graphs_enclose_decimal_endpoints(self):
         rng = random.Random(935)
 
