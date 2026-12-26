@@ -536,49 +536,52 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertEqual(ok, certified, why)
             self.assertEqual(relaxations[:2], [1e-10, 0.0])
 
-    def test_unconverged_restart_is_retried_once_from_closer(self):
-        """A capped restart that got no lower says nothing either way; one that got lower warns of a descent."""
-        import numpy as np
+    def test_capped_restarts_are_inconclusive(self):
+        source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
+        session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
+        initial = session.solve(start)
+        starts = []
 
-        source = "Variables z, x; Equation e; e.. z =e= sqr(sqr(x) - 1); Model m /all/; Solve m using NLP min z;"
-        # objective and iterations of the first restart (the point has 1e-3), then the outcome of its retry
-        for capped, iterations, retry, certified, x_end in (
-            (2e-3, 200, (0, 0.0, 1.0), True, 1.0),  # converges back
-            (2e-3, 200, (-1, 1e-3, 1.0), False, 1.0),  # capped again
-            (2e-3, 200, (0, -1e-3, -1.0), True, -1.0),  # finds a better point
-            (-1.0, 200, (0, 0.0, 1.0), False, 1.0),  # lower, although infeasible: no retry
-            (2e-3, 30, (0, 0.0, 1.0), False, 1.0),  # stopped short of the cap: no retry
-        ):
-            with self.subTest(capped=capped, iterations=iterations, retry=retry):
-                session, zeros = self.session(source, None)
-                distances = []
+        def capped(x, local):
+            starts.append(x[1])
+            return replace(initial, iterations=200, info={**initial.info, "status": -1})
 
-                def fake_run(x0, bound_relax, local):
-                    status, z, x, used = 0, 1e-3, 1.0, 200
-                    if local and abs(x0[1] - 1.0) < 0.5:  # restarts around the first point
-                        distances.append(x0[1] - 1.0)
-                        if len(distances) == 1:
-                            status, z, used = -1, capped, iterations
-                        elif len(distances) == 2:
-                            status, gain, x = retry
-                            z += gain
-                    elif local:
-                        z, x = 0.0, x0[1] if abs(x0[1] + 1.0) > 0.5 else -1.0  # restarts around the better point
-                    info = {"status": status, "mult_g": np.array([-1.0]), "mult_x_L": zeros, "mult_x_U": zeros}
-                    return _Run(np.array([z, x]), info, used, 1.0)  # no curvature evidence
+        from dataclasses import replace
 
-                from opengams.solvers.ipopt import _Run
+        session.solve = capped
+        _, ok, why = session.confirm_minimum(initial)
+        self.assertTrue(ok, why)
+        self.assertEqual(len(starts), 2)
+        self.assertLess(starts[0] * starts[1], 0)
 
-                session._run = fake_run
-                run_, ok, why = session.confirm_minimum(fake_run(np.zeros(2), 0.0, False))
-                self.assertEqual((ok, run_.x[1]), (certified, x_end), why)
-                scales = [round(math.log10(abs(d)) + 0.5) for d in distances]
-                if capped < 0.0 or iterations < 200:
-                    self.assertEqual(scales, [-2, -2])  # only the other direction follows
-                elif not certified:
-                    self.assertEqual(scales, [-2, -4, -2])  # one retry, never closer than that
-                else:
-                    self.assertEqual(scales[:2], [-2, -4])
+    def test_descent_outweighs_inertia_and_higher_restarts(self):
+        for body in ("power(x,4)-power(y,4)", "(y-sqr(x))*(y-3*sqr(x))", "power(x,4)+power(y,4)-3*sqr(x)*sqr(y)"):
+            source = f"Variables z, x, y; Equation e; e.. z =e= {body}; Model m /all/; Solve m using NLP min z;"
+            session, start = self.session(source, lambda *_: ([1., 1., 0.], [-1.]))
+            initial = session.solve(start)
+            initial.x = start
+            initial.iterations = 1
+            _, ok, why = session.confirm_minimum(initial)
+            self.assertFalse(ok, body)
+            self.assertIn("descent", why)
+
+    def test_limits_cannot_replace_probes(self):
+        source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
+        for limit in ("iterlim", "deadline"):
+            session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
+            setattr(session, limit, 0)
+            self.assertFalse(session.confirm_minimum(session.solve(start))[1])
+
+    def test_convex_bound_includes_row_bound_and_stationarity_errors(self):
+        source = """Variables z, x; Equations e, c; e.. z =e= x; c.. x =g= 0; x.lo=0;
+            Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([1., 1.], [-1., -0.5]))
+        initial = session.solve(start)
+        initial.info["mult_x_L"] = start.copy()
+        initial.info["mult_x_L"][1] = 0.25
+        self.assertEqual(session._dual_bound(initial, start + 2), 1.25)
+        initial.info["mult_g"][1] = 0.5
+        self.assertEqual(session._dual_bound(initial, start + 2), math.inf)
 
     def test_large_offset_does_not_hide_relaxation(self):
         source = """Variables z, x; Equation e; e.. z =e= 1e9 + 1e9*x + sqr(x); x.lo = 0;
@@ -707,6 +710,54 @@ class TestIPOPT(unittest.TestCase):
                 result = self.solve_one("Variables z, x, y; Equations e" + (", c; " if "c.." in body else "; ") + body)
                 self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_scaled_active_rows_and_tiny_objectives(self):
+        self.goal = "using NLP minimizing z;"
+        for n in (2, 501):
+            result = self.solve_one(f"""Set i /1*{n}/; Variables z, x(i); Equations e, c;
+                e.. z =e= sum(i, (1-0.5$(ord(i)=2))*sqr(x(i)));
+                c.. 1e4*sum(i, sqr(x(i))) =g= 1e4; x.l("1")=1;""")
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+            self.assertAlmostEqual(result.objective_value, 0.5, delta=1e-6)
+        result = self.solve_one("""Variables z,x; Equations e,c; e.. z =e= 1e-6*power(x,3);
+            c.. sqr(x) =l= 100; x.lo=-10; x.up=10; x.l=0.5;""")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, -0.001, delta=1e-6)
+
+    def test_flat_saddles_beside_stiff_variables(self):
+        self.goal = "using NLP minimizing z;"
+        for weak in ("power(x,4)-power(y,4)", "power(y,3)"):
+            result = self.solve_one(f"""Variables z,x,y,u,v; Equation e;
+                e.. z =e= {weak} + 1e6*sqr(v-sqr(u)) + sqr(1-u);
+                u.l=1; v.l=1; x.lo=-1; x.up=1; y.lo=-1; y.up=1;""")
+            if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                self.assertAlmostEqual(result.objective_value, -1, delta=1e-6)
+            else:
+                self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_degenerate_and_weakly_active_minima(self):
+        self.goal = "using NLP minimizing z;"
+        for equation, extra, expected in (
+            ("z =e= sqr(x)+power(y,4)", "x.l=0.5;", 0),
+            ("z =e= exp(x+y)-x-y", "", 1),
+            ("z =e= 5e-5*x-1e-6*sqr(x)+sqr(y)", "x.lo=0; x.up=1;", 0),
+            ("z =e= -1e-3*sqr(x)", "Equation c; c.. sqr(x) =l= 1; x.l=0.5;", -1e-3),
+            ("2*z =e= power(x-1,4)", "x.l=1;", 0),
+        ):
+            with self.subTest(equation=equation):
+                result = self.solve_one(f"Variables z,x,y; Equation e; e.. {equation}; {extra}")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, expected, delta=1e-6)
+
+    def test_chain_and_large_coupled_minima(self):
+        self.goal = "using NLP minimizing z;"
+        for n, body in (
+            (100, "sum(i$(ord(i)<card(i)), 100*sqr(x(i+1)-sqr(x(i))) + sqr(1-x(i)))"),
+            (2001, "sum(i,sqr(x(i)-1)) + 4*sqr(sum(i$(ord(i)<=3), x(i)-1))"),
+        ):
+            result = self.solve_one(f"Set i /1*{n}/; Variables z,x(i); Equation e; e.. z =e= {body}; x.l(i)=1;")
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+            self.assertAlmostEqual(result.objective_value, 0, delta=1e-6)
 
     def test_unbounded_from_stationary_start(self):
         self.goal = "using NLP minimizing z;"
