@@ -71,8 +71,7 @@ _SMALL = 500
 # Iteration cap of a local solve
 _LOCAL_ITERS = 200
 
-# How close (relative to the point) a restart may be retried after one that used up that cap
-_RETRY_SCALE = 1e-4
+_DENSE = 2000
 
 
 _OPENMP = ("libgomp.so.1", "libgomp.1.dylib", "libomp.so", "libiomp5.so", "libomp.dylib")
@@ -203,6 +202,17 @@ class _Run:
         return self.iterations > 0 and self.regularization == 0.0
 
 
+@dataclass
+class _Probe:
+    """A completed search with no descent is distinct from a broken path."""
+
+    descent: Any = None
+    face_start: Any = None
+    weak: bool = False
+    incomplete: bool = False
+    negative: bool = False
+
+
 class _Session:
     """Repeated IPOPT solves of one compiled problem under a shared time and iteration budget."""
 
@@ -277,7 +287,6 @@ class _Session:
         options: dict[str, Any] = {
             "print_level": 0,
             "sb": "yes",
-            "max_iter": max(0, self.iterlim - self.iterations),
             "tol": 1e-9,
             # The next three apply to the original, unscaled problem
             "constr_viol_tol": 1e-7,
@@ -290,7 +299,8 @@ class _Session:
         if local:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
-            options["max_iter"] = min(options["max_iter"], _LOCAL_ITERS)
+        cap = max(0, self.iterlim - self.iterations)
+        options["max_iter"] = min(cap, _LOCAL_ITERS) if local else cap
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
@@ -299,6 +309,9 @@ class _Session:
                     if bound_relax == 0.0:
                         continue  # never defeat strict bound-relaxation leak retry
                     options["bound_relax_factor"] = val
+                    continue
+                if key_str.lower() == "max_iter" and isinstance(val, int):
+                    options["max_iter"] = min(options["max_iter"], val)
                     continue
                 options[key_str] = val
 
@@ -313,14 +326,21 @@ class _Session:
         return last
 
     def solve(self, x0: Any, local: bool = False) -> _Run:
-        """Solve with GAMS/IPOPT's bound relaxation (1e-10), or strictly if that visibly moves the objective."""
+        """Retry strictly if relaxation distorts the objective or leaves a restart infeasible."""
         for bound_relax in (1e-10, 0.0):
             run = self._run(x0, bound_relax, local)
             if run.status != _SOLVED:
                 break
             run.leak = self._objective_leak(run)
-            if not self._leaks(run):
+            if not bound_relax or self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                 break
+            if self._leaks(run):
+                continue
+            # Even a small objective leak can put a restart far outside a poorly scaled inequality.
+            if local and run.leak and (self.cl != self.cu).any():
+                if not verify_primal_feasibility(self.problem, run.x.tolist(), feas_tol=1e-6)[0]:
+                    continue
+            break
         return run
 
     def _leaks(self, run: _Run) -> bool:
@@ -340,74 +360,405 @@ class _Session:
             )
         )
 
-    def _perturbed_starts(self, x: Any) -> list[Iterator[tuple[float, Any]]]:
-        """For two opposite directions, (scale, point) pairs from about 1% away from x towards it.
-
-        Points where the model is undefined are left out.
-        """
+    def _perturbed_starts(self, x: Any) -> Iterator[Any]:
+        """Two opposite, deterministic starts. Back off only to stay in the model's domain."""
         import numpy as np
 
-        rng = np.random.default_rng(0)
-        step = rng.uniform(0.5, 1.0, len(x)) * rng.choice([-1.0, 1.0], len(x)) * np.maximum(1.0, np.abs(x))
-
-        def closer(sign: float) -> Iterator[tuple[float, Any]]:
+        phase = np.arange(1, len(x) + 1) * math.sqrt(2.0)
+        step = np.copysign(0.5 + 0.5 * (phase % 1.0), np.sin(phase)) * np.maximum(1.0, np.abs(x))
+        for sign in (1.0, -1.0):
             for scale in (1e-2, 1e-4, 1e-6, 1e-8):
                 point = np.clip(x + sign * scale * step, self.lb, self.ub)
                 if np.all(np.isfinite(self.system.constraints(point))) and np.all(np.isfinite(self.system.raw_jacobian(point))):
-                    yield scale, point
+                    yield point
+                    break
 
-        return [closer(1.0), closer(-1.0)]
+    def _dual_bound(self, run: _Run, scale: Any) -> float:
+        """Bound improvement within 1000 times the scale by convexity and weak duality."""
+        import numpy as np
+
+        t, x = self.system, run.x
+        lam, lo, up = (run.info[k] for k in ("mult_g", "mult_x_L", "mult_x_U"))
+        if (np.any(lam[np.isinf(self.cu)] > 0) or np.any(lam[np.isinf(self.cl)] < 0)
+                or np.any(lo < 0) or np.any(up < 0)):
+            return math.inf
+        curvature = t.convex_curvature(x, lam)
+        if curvature is None:
+            return math.inf
+        gap = np.abs(lam * t.constraints(x)).sum()
+        for mult, bound in ((lo, self.lb), (up, self.ub)):
+            used = mult != 0
+            gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
+        residual = t.gradient(x) - lo + up
+        np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
+        reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
+        slope = np.abs(residual)
+        # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
+        with np.errstate(all="ignore"):
+            floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
+        return float(gap + np.minimum(slope * np.maximum(reach, 0.0), floor).sum())
+
+    def _directions(self, run: _Run, scale: Any, active: Any, fixed: Any, result: _Probe) -> Iterator[Any]:
+        """Weak tangent directions and their quadratic corrections into the positive subspace."""
+        import numpy as np
+
+        t, x, lam = self.system, run.x, run.info["mult_g"]
+        r, c = t.hess_rows, t.hess_cols
+        free = ~fixed
+        jac = t.raw_jacobian(x)
+        if max(t.m, t.n) > _DENSE or (t.n > _SMALL and np.all(active)):
+            # A large problem can still have a small coupled part. Hold isolated,
+            # positively curved coordinates with zero Jacobian fixed for the probes.
+            diagonal = np.zeros(t.n)
+            diagonal[r[r == c]] = t.raw_hessian(x, lam)[r == c]
+            isolated = diagonal * scale**2 > 2 * _OBJ_TOL
+            isolated[r[r != c]] = isolated[c[r != c]] = False
+            isolated[t.jac_cols[(jac != 0) | ~active[t.jac_rows]]] = False
+            free &= ~isolated
+            if max(t.m, free.sum()) > _DENSE or free.sum() * t.n > _DENSE**2:
+                diagonal[fixed] = math.inf
+                if t.obj_col >= 0:
+                    diagonal[t.obj_col] = math.inf
+                if np.any(np.isfinite(diagonal)):
+                    d = np.zeros(t.n)
+                    d[np.argmin(diagonal)] = 1
+                    yield d * scale, 0.0
+                    yield np.where(np.isfinite(diagonal), np.cos(np.arange(t.n)) * scale, 0), 0.0
+                return
+
+        column = free.cumsum() - 1
+        keep = free[t.jac_cols]
+        a = np.zeros((t.m, free.sum()))
+        a[t.jac_rows[keep], column[t.jac_cols[keep]]] = jac[keep]
+        a = a[active] * scale[free]
+        if not a.shape[1]:
+            return
+        a /= np.maximum(np.abs(a).max(axis=1, keepdims=True), 1e-300)
+        _, s, vt = np.linalg.svd(a)
+        eps = np.finfo(float).eps * max(t.m, t.n)
+        rank = np.count_nonzero(s > math.sqrt(eps) * max(s, default=0.0))
+        tangent = vt[rank:]
+        if not len(tangent):
+            # Dependent rows can pin a coordinate only through roundoff in a
+            # bound variable. If the rows are affine on this face, a feasible
+            # endpoint gives a whole flat segment for a restart.
+            if rank < len(a) and np.any(fixed) and not np.any(free[r] & free[c]):
+                for bound in (self.lb, self.ub):
+                    point = np.where(free & np.isfinite(bound), bound, x)
+                    if t.obj_col >= 0:
+                        point[t.obj_col] = x[t.obj_col]
+                    if np.any(point != x) and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
+                        result.face_start = point
+                        break
+            return
+        # Bound each uncertain row contribution from below for any multiplier between zero
+        # and IPOPT's. Gershgorin gives a diagonal lower bound without a per-row eigensolve.
+        keep = free[r] & free[c]
+        r, c = column[r[keep]], column[c[keep]]
+        h = np.zeros((free.sum(), free.sum()))
+        h[r, c] = h[c, r] = t.raw_hessian(x, np.where(active, lam, 0.0))[keep]
+        off = r != c
+        for i in np.flatnonzero(~active & (lam != 0)):
+            if time.perf_counter() >= self.deadline:
+                raise TimeoutError
+            if t.rows[i].is_linear:
+                continue
+            one = np.zeros(t.m)
+            one[i] = lam[i]
+            values = t.raw_hessian(x, one)[keep]
+            np.add.at(h, (r[off], r[off]), -np.abs(values[off]))
+            np.add.at(h, (c[off], c[off]), -np.abs(values[off]))
+            np.add.at(h, (r[~off], r[~off]), np.minimum(values[~off], 0))
+        h *= scale[free, None] * scale[free]
+        if not np.all(np.isfinite(h)):
+            raise np.linalg.LinAlgError
+        if time.perf_counter() >= self.deadline:
+            raise TimeoutError
+        values, basis = np.linalg.eigh(tangent @ h @ tangent.T)
+        floor = max(2 * _OBJ_TOL, eps * np.linalg.norm(h, ord=np.inf))
+        # A lower bound can be negative even where the actual curvature is positive.
+        # Only rule out a minimum with independent active constraints, and along
+        # a direction tangent to all tight faces (including weakly active ones).
+        if values[0] < -floor and rank == len(a):
+            d = (basis[:, 0] @ tangent) * scale[free]
+            products = d[r] * d[c] * np.where(off, 2, 1)
+            curvature = products @ t.raw_hessian(x, lam)[keep]
+            tight = np.minimum(x - self.lb, self.ub - x) <= 1e-7
+            result.negative = bool(curvature < -floor and not np.any(tight & ~fixed))
+        weak = values <= floor
+        vectors = np.zeros((len(values), t.n))
+        vectors[:, free] = (basis.T @ tangent) * scale[free]
+        # Just short of an inflection, IPOPT can report a tiny gradient and
+        # positive curvature. Check whether that curvature survives a few
+        # Newton lengths in the direction of the stationarity error.
+        if np.any(~weak):
+            gradient = t.gradient(x)
+            np.add.at(gradient, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
+            positive = vectors[~weak]
+            delta = ((positive @ gradient) / values[~weak]) @ positive
+            if np.any(delta):
+                test = np.clip(x - 4 * delta, self.lb, self.ub)
+                h[:] = 0
+                h[r, c] = h[c, r] = t.raw_hessian(test, lam)[keep]
+                positive = positive[:, free]
+                if np.all(np.isfinite(h)):
+                    weak[~weak] = np.sum((positive @ h) * positive, axis=1) <= 0
+        flat, positive = vectors[weak], vectors[~weak]
+
+        # The positive coordinates can bend quadratically with the flat ones (Peano saddle).
+        def corrected(d: Any) -> Any:
+            if not len(positive):
+                return d, 0.0
+            step = 1e-3
+            delta = t.raw_jacobian(x + step * d) + t.raw_jacobian(x - step * d) - 2 * t.raw_jacobian(x)
+            grad = np.bincount(t.jac_cols, weights=delta * lam[t.jac_rows], minlength=t.n)
+            bend = -((positive @ grad) / (2 * step**2 * values[~weak])) @ positive
+            return d, bend if np.all(np.isfinite(bend)) else 0.0
+
+        # At a mixed higher-order saddle even all coordinate pairs can rise.
+        # Sample the change in curvature off the diagonal to find interacting
+        # directions, without enumerating exponentially many sign patterns.
+        if len(flat) >= 2:
+            yield corrected(flat.sum(axis=0))
+            if len(flat) > 2:
+                mix = np.cos(np.arange(len(flat))) @ flat
+                yield corrected(mix)
+                if len(flat) <= 32:
+                    delta = t.raw_hessian(x + 0.01 * mix, lam) - t.raw_hessian(x, lam)
+                    if np.all(np.isfinite(delta)):
+                        h[:] = 0
+                        h[r, c] = h[c, r] = delta[keep]
+                        interaction = flat[:, free] @ h @ flat[:, free].T
+                        np.fill_diagonal(interaction, 0)
+                        if np.any(interaction):
+                            _, modes = np.linalg.eigh(interaction)
+                            yield corrected(modes[:, 0] @ flat)
+                            yield corrected(np.sign(modes[:, 0]) @ flat)
+                else:
+                    result.incomplete = True
+        for d in flat:
+            yield corrected(d)
+        if len(flat) <= 32:
+            for i, d in enumerate(flat):
+                for other in flat[:i]:
+                    if len(flat) > 2:
+                        yield corrected(d + other)
+                    yield corrected(d - other)
+
+    def _restore(
+        self, point: Any, scale: Any, active: Any, fixed: Any, objective: Any, lam: Any
+    ) -> Any:
+        """Damped minimum-norm steps onto binding and violated rows, respecting the box."""
+        import numpy as np
+
+        t = self.system
+        point = np.clip(point, self.lb, self.ub)
+        for _ in range(8):
+            if time.perf_counter() >= self.deadline:
+                raise TimeoutError
+            g = t.constraints(point)
+            if not np.all(np.isfinite(g)):
+                return None
+            rows = active | (g < self.cl) | (g > self.cu)
+            if objective is not None:
+                row, coef = objective
+                rows[row] = False
+            if not np.any(rows & (g != 0)):
+                break
+            count = np.count_nonzero(rows)
+            if count > _DENSE or count * t.n > _DENSE**2:
+                return None
+            a = np.zeros((count, t.n))
+            mask = rows[t.jac_rows]
+            a[rows.cumsum()[t.jac_rows[mask]] - 1, t.jac_cols[mask]] = t.raw_jacobian(point)[mask]
+            a *= scale
+            a[:, fixed] = 0
+            norm = np.max(np.abs(a), axis=1)
+            if not np.all(np.isfinite(norm)) or np.any((norm == 0) & (g[rows] != 0)):
+                return None
+            norm[norm == 0] = 1  # satisfied rows on fixed variables need no correction
+            # If several inequalities are violated, projecting to their
+            # intersection can undo the whole step. Correct the worst first.
+            loose = ~active[rows]
+            if np.count_nonzero(loose) > 1:
+                use = ~loose
+                use[np.argmax(np.abs(g[rows] / norm) * loose)] = True
+                rows[rows] = use
+                a, norm = a[use], norm[use]
+            error = g[rows] / norm
+            # In steep rows even a small variable error can mask the start of
+            # descent. Stop at the rounding floor in scaled coordinates.
+            distance = np.max(np.abs(error))
+            if distance <= 8 * np.finfo(float).eps or (distance < 1e-12 and np.abs(lam[rows] * g[rows]).sum() < 1e-10):
+                break
+            delta = np.linalg.lstsq(a / norm[:, None], error, rcond=None)[0] * scale
+            for damping in (1.0, 0.5, 0.25):
+                trial = np.clip(point - damping * delta, self.lb, self.ub)
+                if np.linalg.norm(t.constraints(trial)[rows] / norm) < np.linalg.norm(error):
+                    point = trial
+                    break
+            else:
+                return None
+        else:
+            return None
+        if objective is not None:
+            point[t.obj_col] -= g[row] / coef
+        return point
+
+    def _probe(self, run: _Run, scale: Any) -> _Probe:
+        """Follow sampled downhill paths until an improvement exceeds solver noise."""
+        import numpy as np
+
+        t, x, lam = self.system, run.x, run.info["mult_g"]
+        result = _Probe()
+        # Use the span of a finite box as a natural step length, including at zero.
+        span = (self.ub - self.lb) / 2
+        scale = np.where((span > 0) & np.isfinite(span), np.minimum(span, scale * 1e6), scale)
+        norm = np.zeros(t.m)
+        np.maximum.at(norm, t.jac_rows, np.abs(t.raw_jacobian(x)))
+        slack = t.constraints(x) * np.where(np.isfinite(self.cl), 1, -1)
+        sign = np.where(np.isfinite(self.cl), lam < 0, lam > 0)
+        active = (self.cl == self.cu) | (sign & (slack <= 1e-7 * norm) & (np.abs(lam) * norm > 1e-4))
+        fixed = ((self.lb == self.ub) | ((x - self.lb <= 1e-7) & (run.info["mult_x_L"] > 1e-4))
+                 | ((self.ub - x <= 1e-7) & (run.info["mult_x_U"] > 1e-4)))
+        # Restore an explicit objective last. Minimum-norm projection of z=f(x) alone
+        # can undo almost the entire step when f is steep.
+        objective = None
+        j = t.obj_col
+        slots = np.flatnonzero(t.jac_cols == j)
+        if (len(slots) == 1 and not np.isfinite(self.lb[j]) and not np.isfinite(self.ub[j])
+                and j not in t.hess_rows and j not in t.hess_cols):
+            row = t.jac_rows[slots[0]]
+            coef = t.raw_jacobian(x)[slots[0]]
+            if self.cl[row] == self.cu[row] and coef:
+                objective = row, coef
+        start = t.objective(x)
+        equal = self.cl == self.cu
+        allowance = run.leak + np.abs(lam[equal] * slack[equal]).sum()
+        noise = max(1e-9, 2 * math.ulp(start))
+        near = active | (sign & (slack <= 1e-2 * norm) & (np.abs(lam) * norm > _OBJ_TOL))
+        paths = [(active, fixed)]
+        if not np.array_equal(active, near):
+            paths.append((near, fixed))
+        # Coincident constraints can separate at second order. Let a path leave
+        # a binding face or bound and restore only equalities and violations.
+        if np.any(active & ~equal) or np.any(fixed & (self.lb != self.ub)):
+            paths.append((equal, self.lb == self.ub))
+        for d, bend in self._directions(run, scale, active, fixed, result):
+            result.weak = True
+            for side in (1, -1):
+                complete = False
+                for rows, pinned in paths:
+                    previous = start + allowance
+                    best = None
+                    # Begin inside narrow basins. If a direction is still flat at
+                    # unit scale, continue outward to resolve poorly scaled variables.
+                    for power in range(-20, 21):
+                        step = side * 2.0**power
+                        trial = x + step * d + step**2 * bend
+                        point = self._restore(trial, scale, rows, pinned, objective, lam)
+                        if point is None:
+                            break
+                        value = t.objective(point)
+                        if value > previous + noise:
+                            complete |= power > -20
+                            break
+                        if value < previous and start - value > _OBJ_TOL:
+                            if verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
+                                best = point
+                        previous = min(previous, value)
+                        if power >= 4 and (best is not None or np.all(np.abs(point - x) < 1e-12)):
+                            complete = True
+                            break
+                    else:
+                        complete = True
+                    if best is not None:
+                        result.descent = best
+                        return result
+                if not complete:
+                    result.incomplete = True
+        result.negative &= np.array_equal(near, active)
+        return result
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
-        """Rule out saddles and maxima, which also satisfy IPOPT's first-order stopping test.
+        """No feasible point with an objective lower by more than _OBJ_TOL was found
+        along a continuous descent path from here.
 
-        Returns the best run found, whether it is confirmed as a local minimum, and the reason if not.
+        Convex duality bounds local improvement. Otherwise test weak curvature by sampling
+        paths, not a proof at degenerate points. Above the dense limit also require IPOPT
+        inertia evidence or successful restarts.
         """
         import numpy as np
 
         system = self.system
-        # Movement below this is solver noise. It must not scale with |x|: an offset in x says nothing about distance.
         same_point = np.minimum(1e-6, 1e-4 * (self.ub - self.lb))
         for _ in range(5):
             if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
-            if system.is_convex_quadratic(run.x, run.info["mult_g"]):
+            scale = np.maximum(1.0, np.abs(run.x))
+            if self._dual_bound(run, scale) <= _OBJ_TOL:
                 return run, True, ""
-            if run.has_curvature_evidence and system.n > _SMALL:
+            if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
+                return run, False, "limit reached before checking for descent"
+            try:
+                with _one_thread():
+                    probe = self._probe(run, scale)
+                    descent = probe.descent
+            except (np.linalg.LinAlgError, TimeoutError):
+                return run, False, "could not complete the local descent check"
+            if time.perf_counter() >= self.deadline:
+                return run, False, "time limit reached while checking for descent"
+            large = max(system.n, system.m) > _DENSE
+            need_return = probe.incomplete
+            if (system.n > _SMALL and descent is None and not probe.negative
+                    and run.has_curvature_evidence and (large or not probe.weak)):
                 return run, True, ""
             objective = system.objective(run.x)
             rounding = 64.0 * math.ulp(objective)
             better: Optional[_Run] = None
-            returned = 0
             unresolved = False
-            for direction in self._perturbed_starts(run.x):
-                for attempt, (scale, start) in enumerate(direction):
-                    if attempt and scale < _RETRY_SCALE:
-                        break
-                    trial = self.solve(start, local=True)
-                    moved = bool(np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x)))))
-                    drop = objective - (system.objective(trial.x) + trial.leak)
-                    if drop > _OBJ_TOL:
-                        if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
-                            better = trial
-                    elif moved and drop + rounding > _OBJ_TOL:
-                        unresolved = True  # rounding of a large objective may hide an improvement
-                    elif trial.status == _SOLVED:
-                        returned += 1
-                    # A restart that used its full budget without converging or getting lower says nothing: retry it from
-                    # closer. One that got lower, even to an infeasible point, hints at a descent a closer start could miss;
-                    # one that stopped early for any other reason never had a fair try.
-                    capped = trial.status == _MAX_ITERATIONS and trial.iterations >= _LOCAL_ITERS
-                    if not capped or not drop <= _OBJ_TOL:
-                        break
-                if better is not None:
+            starts = list(self._perturbed_starts(run.x))
+            if starts and probe.face_start is not None:
+                starts[-1] = probe.face_start
+            if descent is not None:
+                starts.insert(0, descent)
+            converged = len(starts) == 2
+            solved = False
+            for start in starts:
+                if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
+                    converged = False
                     break
-            if better is None and unresolved:
-                return run, False, "a different point is equally good within the rounding error of the objective"
+                trial = self.solve(start, local=True)
+                converged &= trial.status == _SOLVED
+                solved |= trial.status == _SOLVED
+                moved = np.any(np.abs(trial.x - run.x) > np.maximum(same_point, 64.0 * np.spacing(np.abs(run.x))))
+                if need_return and moved and not (
+                    abs(objective - system.objective(trial.x)) <= _OBJ_TOL
+                    and system.same_nonlinear_inputs(run.x, trial.x)
+                    and verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]
+                ):
+                    converged = False
+                drop = objective - (system.objective(trial.x) + trial.leak)
+                if drop > _OBJ_TOL:
+                    if verify_primal_feasibility(self.problem, trial.x.tolist(), feas_tol=1e-6)[0]:
+                        better = trial
+                        break
+                elif moved and drop + rounding > _OBJ_TOL:
+                    unresolved = True
             if better is None:
-                if run.has_curvature_evidence or returned == 2:
-                    return run, True, ""
-                return run, False, "could not confirm that the stationary point is a local minimum"
+                if descent is not None:
+                    return run, False, "found a feasible descent from the stationary point"
+                if unresolved:
+                    return run, False, "a different point is equally good within the rounding error of the objective"
+                if probe.negative:
+                    return run, False, "negative curvature along a tangent direction"
+                if need_return and not converged:
+                    return run, False, "incomplete descent check without two returning restarts"
+                if not solved and (probe.weak or not run.has_curvature_evidence):
+                    return run, False, "no restart converged to back up the descent check"
+                if large and not run.has_curvature_evidence and not converged:
+                    return run, False, "could not confirm that the stationary point is a local minimum"
+                return run, True, ""
             run = better
             if run.status != _SOLVED:
                 return run, False, "the stationary point found first is not a local minimum"
@@ -542,6 +893,11 @@ class IPOPTSolver(SolverBackend):
         deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         session = _Session(problem, deadline)
         run = session.solve(np.array([v.initial for v in problem.variables]))
+        # "Acceptable" can still be polished to full convergence. Never certify that status itself.
+        if not is_cns and run.status == _ACCEPTABLE and session.iterations < session.iterlim and time.perf_counter() < deadline:
+            polished = session.solve(run.x.copy(), local=True)
+            if polished.status == _SOLVED:
+                run = polished
         certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
         doubt = ""
         if certified and not is_cns:

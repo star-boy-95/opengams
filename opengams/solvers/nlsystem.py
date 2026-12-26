@@ -623,14 +623,23 @@ class CompiledNLSystem:
         adj_edges: dict[int, tuple[list, list, list]] = defaultdict(lambda: ([], [], []))  # parent, factor, child
         pair: tuple[list, ...] = ([], [], [], [], [], [])  # node, second-partial index, slots, row, col
 
+        # Degrees above two (including non-polynomials) need the local curvature check.
+        degree = [1] * self.n + [0] * (size - self.n)
         for node in range(self.n, size):  # children always precede parents
             if node in self._sums:
                 edges = []
                 for child, coef in self._sums[node][1].items():
+                    degree[node] = max(degree[node], degree[child])
                     edges.append((child, 2 * size + len(coefs)))
                     coefs.append(coef)
             elif node in self._ops:
-                op, a, b, _ = self._ops[node]
+                op, a, b, param = self._ops[node]
+                if op == "*":
+                    degree[node] = min(3, degree[a] + degree[b])
+                elif op == "sqr" or (op == "powc" and param == 2):
+                    degree[node] = min(3, 2 * degree[a])
+                else:
+                    degree[node] = 3
                 edges = [(a, node)] if b < 0 else [(a, node), (b, size + node)]
             else:
                 continue
@@ -676,6 +685,7 @@ class CompiledNLSystem:
                 self._grad_steps.append((target[perm][starts], starts, factor[perm], source[perm]))
         self._adj_steps = [tuple(map(_ints, adj_edges[lvl])) for lvl in sorted(adj_edges, reverse=True)]
 
+        self._quadratic = max(degree, default=0) <= 2
         self.jac_rows = _ints([i for i, r in enumerate(self._roots) for _ in slots[r]])
         self.jac_cols = _ints([c for r in self._roots for c in slots[r]])
         self._jac_slots = _ints([s for r in self._roots for s in slots[r].values()])
@@ -686,24 +696,36 @@ class CompiledNLSystem:
         self.hess_rows, self.hess_cols = np.divmod(keys, max(self.n, 1))
 
     def is_convex_quadratic(self, x: Any, lam: Any) -> bool:
-        """True only if the Lagrangian is proven convex: quadratic, with a diagonally dominant Hessian.
+        """Whether convex_curvature can show convexity. Sufficient, not necessary."""
+        return self.convex_curvature(x, lam) is not None
 
-        Sufficient, not necessary. A KKT point of such a problem is a global minimum.
+    def convex_curvature(self, x: Any, lam: Any) -> Any:
+        """A nonnegative diagonal matrix below the constant Hessian of the Lagrangian, or None if not shown convex.
+
+        Uses diagonal dominance, or nonnegative weights on squared affine terms (then all zeros).
+        A KKT point of such a problem is a global minimum.
         """
-        if not {op for op, *_ in self._forward} <= {"sum", "sqr", "*", "powc"}:
-            return False
+        if not self._quadratic:
+            return None
         vals = self.raw_hessian(x, lam)
-        # A polynomial's Hessian is constant iff it agrees at a random second point
-        other = np.asarray(x) + np.random.default_rng(1).uniform(1.0, 2.0, self.n)
-        if not np.array_equal(vals, self.raw_hessian(other, lam)):
-            return False
+        if not np.all(np.isfinite(vals)):
+            return None
         diag = self.hess_rows == self.hess_cols
         margin = np.zeros(self.n)
         margin[self.hess_rows[diag]] = vals[diag]
         off = np.abs(vals[~diag])
         margin -= np.bincount(self.hess_rows[~diag], weights=off, minlength=self.n)
         margin -= np.bincount(self.hess_cols[~diag], weights=off, minlength=self.n)
-        return bool(np.all(margin >= 0.0))
+        if np.all(margin >= 0.0):
+            return margin
+        if not np.any(off):
+            return None
+        # A sum of squares can be rank deficient and far from diagonally dominant.
+        # The degree check above ensures the operands of these squares are affine.
+        adj = self._adjoints(lam)
+        convex = all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= 0))
+                     for op, out, *_ in self._forward)
+        return np.zeros(self.n) if convex else None
 
     # ------------------------------------------------------------------
     # Evaluation (results are cached for the most recent x)
@@ -752,6 +774,17 @@ class CompiledNLSystem:
         self._d, self._g = d, g
         return g
 
+    def same_nonlinear_inputs(self, x: Any, y: Any) -> bool:
+        """Whether the segment between two points leaves every nonlinear operand unchanged."""
+        a, b = self._values(x), self._values(y)
+        for op, _, left, right, *_ in self._forward:
+            if op == "sum":
+                continue
+            for slots in (left,) if op in UNARY else (left, right):
+                if not np.allclose(a[slots], b[slots], rtol=0, atol=1e-10):
+                    return False
+        return True
+
     def objective(self, x: Any) -> float:
         """Objective to minimize: the signed objective variable, or 0.0 for CNS."""
         return self.obj_sign * float(x[self.obj_col]) if self.obj_col >= 0 else 0.0
@@ -780,15 +813,20 @@ class CompiledNLSystem:
     def raw_jacobian(self, x: Any) -> Any:
         return self._gradients(x)[self._jac_slots]
 
+    def _adjoints(self, lam: Any) -> Any:
+        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=self._num_nodes)
+        with np.errstate(all="ignore"):
+            for parent, factor, child in self._adj_steps:
+                np.add.at(adj, child, adj[parent] * self._d[factor])
+        return adj
+
     def raw_hessian(self, x: Any, lam: Any) -> Any:
         """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
         g = self._gradients(x)
-        v, d, size = self._v, self._d, self._num_nodes
-        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=size)
+        v, size = self._v, self._num_nodes
+        adj = self._adjoints(lam)
         d2 = np.zeros(3 * size)
         with np.errstate(all="ignore"):
-            for parent, factor, child in self._adj_steps:
-                np.add.at(adj, child, adj[parent] * d[factor])
             for op, out, *args in self._forward:
                 if op == "sum":
                     continue
