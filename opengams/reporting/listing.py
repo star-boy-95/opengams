@@ -171,14 +171,14 @@ def _format_solve_record(
     lines.append("-" * 78)
     for eq in prob.equations:
         if eq.sense == EqSense.EQ:
-            lo, up = eq.rhs, eq.rhs
+            lo, up = eq.rhs - eq.level_shift, eq.rhs - eq.level_shift
         elif eq.sense == EqSense.LE:
-            lo, up = float("-inf"), eq.rhs
+            lo, up = float("-inf"), eq.rhs - eq.level_shift
         elif eq.sense == EqSense.GE:
-            lo, up = eq.rhs, float("inf")
+            lo, up = eq.rhs - eq.level_shift, float("inf")
         else:
             lo, up = float("-inf"), float("inf")
-        lvl = res.equation_levels[eq.row] if eq.row < len(res.equation_levels) else 0.0
+        lvl = res.equation_levels[eq.row] - eq.level_shift if eq.row < len(res.equation_levels) else 0.0
         mrg = res.duals[eq.row] if eq.row < len(res.duals) else 0.0
         lines.append(
             f"{eq.full_name:<28} {_fmt_num(lo, decimals):>12} {_fmt_num(lvl, decimals):>12} "
@@ -324,11 +324,11 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         eq_rows = []
         for eq in prob.equations:
             if eq.sense == EqSense.EQ:
-                lo, up = eq.rhs, eq.rhs
+                lo, up = eq.rhs - eq.level_shift, eq.rhs - eq.level_shift
             elif eq.sense == EqSense.LE:
-                lo, up = float("-inf"), eq.rhs
+                lo, up = float("-inf"), eq.rhs - eq.level_shift
             elif eq.sense == EqSense.GE:
-                lo, up = eq.rhs, float("inf")
+                lo, up = eq.rhs - eq.level_shift, float("inf")
             else:
                 lo, up = float("-inf"), float("inf")
             eq_rows.append({
@@ -337,7 +337,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
                 "indices": list(eq.indices),
                 "sense": eq.sense.value,
                 "lower": _safe_float(lo),
-                "level": _safe_float(res.equation_levels[eq.row]) if eq.row < len(res.equation_levels) else 0.0,
+                "level": _safe_float(res.equation_levels[eq.row] - eq.level_shift) if eq.row < len(res.equation_levels) else 0.0,
                 "upper": _safe_float(up),
                 "marginal": _safe_float(res.duals[eq.row]) if eq.row < len(res.duals) else 0.0,
                 "expr": _format_eq_expr(eq, var_names),

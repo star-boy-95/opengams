@@ -280,7 +280,7 @@ $offEnd
             ("$onEnd\nScalar x;\nif 1 then\n  x = 1;\n", "Unclosed 'if'"),
             ("$onEnd\nSet i / a /; Scalar x;\nloop i do\n  x = 1;\n", "Unclosed 'loop'"),
             ("$onEnd\nendif;\n", "Unexpected 'endif'"),
-            ("Scalar x;\nif 1 then\n  x = 1;\nendif;\n", "Expected"),
+            ("Scalar x;\nif 1 then\n  x = 1;\nendif;\n", "expected"),
         ]
         for src, pattern in cases:
             with self.subTest(pattern=pattern):

@@ -78,7 +78,7 @@ SYMBOLIC_ARGS = {
 }
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
 TEXT_ATTRS = {"tl", "te", "ts"}
-# "range" (upper minus lower bound) can only be read
+DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
 FIELD_NAMES = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
 MAX_DIRECT_CHAIN = 4  # longer operator chains are evaluated in a loop, so recursion stays bounded
@@ -573,12 +573,11 @@ class Evaluator:
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
-        if attr not in FIELD_NAMES and attr != "range":
+        if attr not in FIELD_NAMES and attr not in DERIVED_ATTRS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {kind} {name!r}", line)
         build = self.record_key(ref, symbol, sc)
-        if attr == "range":
-            lower, upper = symbol.lower, symbol.upper
-            return lambda f: upper[key] - lower[key] if None not in (key := build(f)) else 0.0
+        if attr in DERIVED_ATTRS:
+            return lambda f: symbol.derived(attr, key) if None not in (key := build(f)) else 0.0
         if attr in ("lo", "up") and kind == "variable":
             which = attr == "up"
             return lambda f: symbol.effective_bounds(key)[which] if None not in (key := build(f)) else 0.0
@@ -1019,9 +1018,9 @@ class Evaluator:
                     filters.append(expr)
                     continue
                 name = expr.name
-                if sc.controls(name):  # not: a singleton used without control
+                known = any(name == other for other, _ in free)
+                if sc.controls(name) and (known or not arg.local):  # not: a singleton used without control
                     if top and strict:
-                        known = any(name == other for other, _ in free)
                         raise EvaluationError(
                             f"Duplicate controlling index {name!r}"
                             + ("" if known else " (already controlled in outer scope)"), arg.line or line)
@@ -1665,7 +1664,7 @@ def _computes(expr: ast.Expr) -> bool:
     if _counts(expr):
         return False
     if isinstance(expr, ast.SymbolRef):
-        return expr.attr == "range"
+        return expr.attr in DERIVED_ATTRS
     if isinstance(expr, ast.BinaryOp):
         return expr.op in ARITHMETIC or _computes(expr.left) or _computes(expr.right)
     if isinstance(expr, ast.UnaryOp):

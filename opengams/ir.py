@@ -158,6 +158,8 @@ class EquationIR:
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
     # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
+    # GAMS states a nonlinear row with all constant terms on the right: its .l, .lo and .up are less by this
+    level_shift: float = 0.0
 
     @property
     def full_name(self) -> str:
