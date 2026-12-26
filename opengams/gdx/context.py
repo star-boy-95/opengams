@@ -55,7 +55,7 @@ def store(
     folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
     for label, low in folded.items():
         labels.setdefault(low, label)
-    if symbol.dim:
+    if any(label != low for label, low in folded.items()):
         keys = zip(*[map(folded.__getitem__, map(itemgetter(n), records)) for n in range(symbol.dim)])
     else:
         keys = iter(records)
@@ -158,10 +158,11 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         if records:
             variable.expand(ctx.members)
             fields = variable.fields()
-            defaults = (0.0, 0.0, low, up, 1.0)
-            for key in dict.fromkeys(key for values in fields for key in values):
-                out.records[spell(key)] = tuple(
-                    [values.get(key, default) for values, default in zip(fields, defaults)]
+            level, marginal, lower, upper, scale = fields
+            for key in dict.fromkeys(chain.from_iterable(fields)):
+                out.records[spell(key)] = (
+                    level.get(key, 0.0), marginal.get(key, 0.0), lower.get(key, low),
+                    upper.get(key, up), scale.get(key, 1.0),
                 )
     else:
         return None
