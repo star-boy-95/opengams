@@ -45,7 +45,7 @@ from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
 from opengams.lang.precise import loses_constants, precise_interval
-from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
+from opengams.lang.storage import ActiveKeys, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
@@ -148,9 +148,9 @@ class KeyPlan:
 
 @dataclass(eq=False)
 class Atom:
-    """A set or parameter whose records restrict a domain."""
+    """Indexed records that restrict a domain."""
 
-    symbol: Union[SetSymbol, ParamSymbol]
+    symbol: Union[SetSymbol, ParamSymbol, ActiveKeys]
     parts: list[KeyPart]
 
     @property
@@ -347,13 +347,13 @@ class Evaluator:
         return lagged
 
     def check(self, name: str, domain: list[str], plan: KeyPlan, line: int, scalar: bool = False,
-              ) -> Callable[[Frame], Key]:
+              *, build: Optional[Callable[[Frame], Key]] = None) -> Callable[[Frame], Key]:
         """Validate the number of indices and their domain; returns the key builder.
 
         Indices whose set is a declared subset of the domain need no test. Others are tested when
         the key is built, and literals right here.
         """
-        build = self.getter(plan)
+        build = self.getter(plan) if build is None else build
         parts = plan.parts
         if scalar or not domain:
             if parts:
@@ -1001,6 +1001,22 @@ class Evaluator:
             return None
         return Atom(symbol, self.key(ref.indices, sc).parts)
 
+    def _level_atom(self, ref: ast.Expr, sc: Scope) -> Optional[tuple[Atom, Field]]:
+        """Index a level guard only when building its key cannot fail for a domain member."""
+        if not isinstance(ref, ast.SymbolRef) or ref.attr != "l" or not ref.indices:
+            return None
+        variable = self.ctx.vars.get(ref.name)
+        if variable is None:
+            return None
+        plan = self.key(ref.indices, sc)
+        if plan.lags or any(not p.index and p.literal is None for p in plan.parts):
+            return None
+        build = self.getter(plan)
+        if self.check(ref.name, variable.domain, plan, ref.line, build=build) is not build:
+            return None
+        levels: Field = variable.level
+        return Atom(levels.active, plan.parts), levels
+
     def _control(self, items: Sequence[ast.IndexArg], sc: Scope, line: int, strict: bool = True,
                  ) -> tuple[list[tuple[str, Bind]], list[ast.SymbolRef]]:
         """Put the free indices of a domain under control; returns them and the set filters."""
@@ -1058,17 +1074,25 @@ class Evaluator:
         params: list[Records] = []
         for cond in conds:
             test, atom = self.cond(cond, sc), self._atom(cond, sc)
+            # Do not skip an earlier residual test to apply a level guard.
+            level = self._level_atom(cond, sc) if safe and not out.tests else None
+            if level is not None:
+                atom, values = level
+                out.later.append(atom)
+                out.level = values
+                out.tests.append(test)
+                continue
             exact = atom is not None  # the atom says all that the condition says
             atom = atom or self._atom(_implied(cond), sc)
             if atom is not None and safe:
-                if params:
+                if params or out.level is not None:
                     out.later.append(atom)
                     out.finite = list(params)
                 else:
                     atoms.append(atom)
             if not (exact and safe):
                 out.rest.append(test)
-            if not (exact and safe and not params):
+            if not (exact and safe and not params and out.level is None):
                 out.tests.append(test)
             safe = safe and self.is_safe_condition(cond, params)
         out.filters = atoms[:filters_only]
@@ -1772,6 +1796,7 @@ class Domain:
     finite: list[Records] = field(default_factory=list)
     rest: list[Test] = field(default_factory=list)  # conditions to test besides atoms and later
     tests: list[Test] = field(default_factory=list)  # conditions to test besides atoms alone
+    level: Optional[Field] = None  # a truthy blanket cannot use explicit keys
 
     def walk(self, drivers: Sequence[Atom] = (), finite: Sequence[Records] = (), ordered: bool = False) -> Step:
         """Compile an iterator that fills the slots of the indices, tuple by tuple.
@@ -1787,12 +1812,13 @@ class Domain:
 
         sparse = join([*self.later, *drivers], self.rest)
         params = [*self.finite, *(finite if drivers else ())]
-        if not params:
+        level = self.level
+        if not params and level is None:
             return sparse
         dense = join([], self.tests)
 
         def choose(f: Frame) -> Iterator[None]:
-            return dense(f) if special(params) else sparse(f)
+            return dense(f) if special(params) or (level is not None and is_true(level.default)) else sparse(f)
 
         return choose
 
@@ -1849,7 +1875,9 @@ class _Plan:
             chosen += bound
             steps.append(_filtered(step, self._ready(open_atoms, unbound)))
         # Sets and matching records are both visited in label order
-        self.in_order = chosen == [name for name, _ in self.free]
+        self.in_order = chosen == [name for name, _ in self.free] and not any(
+            isinstance(atom.symbol, ActiveKeys) for atom in self.atoms
+        )
         return _nest(steps, [*before, *checks])
 
     @staticmethod

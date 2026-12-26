@@ -11,6 +11,7 @@ from typing import Any, Callable, Iterable, Optional
 from opengams.gdx.model import EPS, Key, is_eps
 from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
+from opengams.lang.arith import is_true
 
 def subkey(positions: tuple[int, ...]) -> Callable[[Key], Key]:
     """Function that takes the labels at ``positions`` out of a key, always as a tuple."""
@@ -268,6 +269,27 @@ class ParamSymbol:
         return copy
 
 
+class ActiveKeys:
+    """Explicit keys of a level field whose values satisfy a dollar condition."""
+
+    def __init__(self, values: Field) -> None:
+        self.values = {key for key, value in values.items() if is_true(value)}
+        self.keys = Keys()
+
+    def update(self, key: Key, active: bool) -> None:
+        if active:
+            if key not in self.values:
+                self.values.add(key)
+                self.keys.add(key)
+        elif key in self.values:
+            self.values.remove(key)
+            self.keys.remove(key)
+
+    def clear(self) -> None:
+        self.values.clear()
+        self.keys = Keys()
+
+
 class Field(dict[Key, float]):
     """One attribute of a variable or equation: explicit values and ``default`` for all other keys.
 
@@ -276,18 +298,60 @@ class Field(dict[Key, float]):
     ``special`` is as in ParamSymbol.
     """
 
-    __slots__ = ("base", "default", "blanket", "special")
+    __slots__ = ("base", "default", "blanket", "special", "_active")
 
     def __init__(self, base: float, values: Iterable[Any] = ()) -> None:
         super().__init__(values)
         self.base = self.default = base
         self.blanket = False
         self.special = not all(map(math.isfinite, (base, *self.values())))
+        self._active: Optional[ActiveKeys] = None
+
+    @property
+    def active(self) -> ActiveKeys:
+        if self._active is None:
+            self._active = ActiveKeys(self)
+        return self._active
 
     def __setitem__(self, key: Key, value: float) -> None:
         super().__setitem__(key, value)
         if value - value != 0.0:
             self.special = True
+        if (active := getattr(self, "_active", None)) is not None:
+            active.update(key, is_true(value))
+
+    def __delitem__(self, key: Key) -> None:
+        super().__delitem__(key)
+        if self._active is not None:
+            self._active.update(key, False)
+
+    def pop(self, key: Key, *default: Any) -> Any:
+        value = super().pop(key, *default)
+        if self._active is not None:
+            self._active.update(key, False)
+        return value
+
+    def popitem(self) -> tuple[Key, float]:
+        key, value = super().popitem()
+        if self._active is not None:
+            self._active.update(key, False)
+        return key, value
+
+    def setdefault(self, key: Key, default: float = 0.0) -> float:
+        if key not in self:
+            self[key] = default
+        return self[key]
+
+    def update(self, *args: Any, **kwargs: float) -> None:
+        if self._active is None:
+            super().update(*args, **kwargs)
+            return
+        for key, value in dict(*args, **kwargs).items():
+            self[key] = value
+
+    def __ior__(self, other: Any) -> Field:
+        self.update(other)
+        return self
 
     def __missing__(self, key: Key) -> float:
         return self.default
@@ -300,6 +364,8 @@ class Field(dict[Key, float]):
 
     def clear(self) -> None:
         super().clear()
+        if self._active is not None:
+            self._active.clear()
         self.default = self.base
         self.blanket = False
         self.special = not math.isfinite(self.base)
@@ -318,6 +384,8 @@ class Field(dict[Key, float]):
         """Give every key the value, except for ``exceptions``, which keep theirs."""
         kept = {key: self[key] for key in exceptions}
         super().clear()
+        if self._active is not None:
+            self._active.clear()
         self.update(kept)
         self.default = value
         self.blanket = not self.is_base(value)
