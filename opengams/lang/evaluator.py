@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, U
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, UNDF, Key, is_eps
+from opengams.ir import vanishing_factor
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
@@ -44,7 +45,7 @@ from opengams.lang.ad import (
 from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
-from opengams.lang.precise import loses_constants, precise_interval
+from opengams.lang.precise import precise_interval
 from opengams.lang.storage import ActiveKeys, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
@@ -1437,8 +1438,13 @@ class Evaluator:
             symbol = self.ctx.vars[expr.name]
             build = self.record_key(expr, symbol, sc)
             columns = symbol.columns
-            if (unfolded := self._unfolded) is not None:
-                return lambda f: 0.0 if None in (key := build(f)) else unfolded(symbol, key)
+            if self._unfolded is not None:
+                def original(f: Frame) -> SymExpr:
+                    # The compiled unit outlives the column map of this solve.
+                    assert self._unfolded is not None
+                    return 0.0 if None in (key := build(f)) else self._unfolded(symbol, key)
+
+                return original
 
             def variable(f: Frame) -> SymExpr:
                 key = build(f)
@@ -1512,12 +1518,7 @@ class Evaluator:
                 acc = part if type(acc) is float and op == "*" and isinstance(part, NLNode) else combine(acc, part)
             if isinstance(acc, AffineExpr):
                 acc = acc.const
-            if isinstance(acc, NLNode) and varying and (
-                acc.value == 0.0
-                if isinstance(acc, NLConst)
-                else precise_interval(acc, ()) == (0.0, 0.0)
-                and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
-            ):
+            if isinstance(acc, NLNode) and varying and vanishing_factor(acc):
                 return 0.0
             if not acc:
                 for check, safe, params in checks:
@@ -1744,8 +1745,10 @@ class _Total:
         if self.in_order and (self.node is not None or isinstance(term, NLNode)):
             if type(term) is float and not term:
                 return
-            before = self.result()
-            self.const, self.coeffs = 0.0, {}
+            # After the first nonlinear term there is no affine part left to collect.
+            before: SymExpr = self.node if self.node is not None else self.result()
+            if self.node is None:
+                self.const, self.coeffs = 0.0, {}
             if type(before) is float and before and sign > 0.0:
                 rest = _without(term, -before)
                 if rest is not None:
@@ -1769,7 +1772,7 @@ class _Total:
 
     def result(self) -> SymExpr:
         coeffs = self.coeffs
-        if 0.0 in coeffs.values():
+        if coeffs and 0.0 in coeffs.values():
             coeffs = {col: c for col, c in coeffs.items() if c != 0.0}
         if self.node is None:
             return AffineExpr(self.const, coeffs) if coeffs else self.const

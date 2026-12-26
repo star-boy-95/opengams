@@ -573,6 +573,19 @@ def _cns_decimal_context() -> bool:
     )
 
 
+def vanishing_factor(node: NLNode) -> bool:
+    """Whether a constant factor of an original equation cancels its variable terms."""
+    if isinstance(node, NLConst):
+        return node.value == 0.0
+    try:
+        low, high = _cns_enclosure(node, ())
+        if (low > 0.0 or high < 0.0) and _cns_decimal_context():
+            return False
+    except _NeedsDecimal:
+        pass
+    return precise_interval(node, ()) == (0.0, 0.0) and not loses_constants(node, lambda _: (0.0, 0.0), 0.0, 0.0)
+
+
 def residual_interval(
     eq: EquationIR, x: Sequence[Union[float, Interval]], *, accept: Optional[Interval] = None,
 ) -> Interval:

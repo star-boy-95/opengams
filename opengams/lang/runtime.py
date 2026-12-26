@@ -2660,13 +2660,18 @@ class GAMSRuntime:
             return NLVar(col) if col is not None else absent.setdefault(
                 (symbol.name, key), NLAbsent(-1 - len(absent), low, up))
 
-        scope = Scope(Unit(), {}, {}, in_equation=True)
-        with self.ev.unfolded(variable):
-            generate = self._equation_rows(self.ctx.eqs[equation], keys)(scope)
+        esym = self.ctx.eqs[equation]
+        compile_rows = self._equation_rows(esym, keys)
         rows: dict[Key, NLNode] = {}
-        for key, lhs, rhs, _ in generate(scope.unit.start({})):
-            node: NLNode = NLBinOp("-", _to_nl(lhs), _to_nl(rhs))
-            rows[key] = NLUnaryOp("-", node) if match is not None and match.flipped else node
+        with self.ev.unfolded(variable):
+            if keys is None:
+                generate = self.ev.unit(esym.definition, "original", {}, compile_rows, in_equation=True)({})
+            else:  # The subset of fixed rows belongs to this solve alone.
+                scope = Scope(Unit(), {}, {}, in_equation=True)
+                generate = compile_rows(scope)(scope.unit.start({}))
+            for key, lhs, rhs, _ in generate:
+                node: NLNode = NLBinOp("-", _to_nl(lhs), _to_nl(rhs))
+                rows[key] = NLUnaryOp("-", node) if match is not None and match.flipped else node
         return rows
 
     def _exec_solve(self, stmt: ast.SolveStmt) -> None:
