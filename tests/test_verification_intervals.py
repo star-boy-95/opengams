@@ -84,7 +84,7 @@ class VerificationIntervalTests(unittest.TestCase):
 
         def compare(last_digit=False):
             failures = list(_square_failures(problem, x, last_digit))
-            with patch("opengams.ir.precise_interval", _reference):
+            with patch("opengams.ir.precise_interval", _reference), patch("opengams.ir._cns_decimal_context", return_value=False):
                 self.assertEqual(list(_square_failures(problem, x, last_digit)), failures)
             return failures
 
