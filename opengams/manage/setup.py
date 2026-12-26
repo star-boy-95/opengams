@@ -888,25 +888,36 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _swap_model_dir(staged_model: Path, project_path: Path, force: bool) -> None:
-    """Replace ``model/`` by ``staged_model``; on any failure or Ctrl-C the old ``model/`` stays."""
+def _swap_model_dir(staged_model: Path, project_path: Path, force: bool, metadata: dict[str, Any]) -> None:
+    """Replace ``model/`` by ``staged_model`` and write ``project.json``; a failure puts the old ``model/`` back."""
     # The order makes this safe, and each step on model/ is one rename:
     # 1. copy the new model next to model/ (slow; model/ is untouched)
     # 2. move model/ aside
     # 3. check what was moved aside: it may have been edited since the check before the download
-    # 4. move the new model in
+    #    (an edit saved after this, through a file that is still open, is not seen)
+    # 4. move the new model in and record it in project.json
     # 5. delete the old one, only now that the new one is in place
     model = project_path / "model"
     holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(project_path)))
     old, new = holder / "old", holder / "new"
+    placing = False
     try:
         shutil.move(str(staged_model), str(new))
         with suppress(FileNotFoundError):  # a first setup
             os.rename(model, old)
         if not force:
             _refuse_edited_model(old, project_path)
+        placing = True
         os.rename(new, model)
+        _write_json_atomic(project_path / "project.json", metadata)
     except BaseException:
+        if placing:  # before that, model/ is still the user's, also when there is no new one
+            try:
+                os.lstat(new)
+            except FileNotFoundError:  # the new model is in place already
+                os.rename(model, new)
+            except OSError:  # unknown: if it is in place, the next rename fails and nothing is deleted
+                pass
         with suppress(FileNotFoundError):  # nothing was moved aside
             os.rename(old, model)  # if this fails, the error names the folder that still has the old model
         shutil.rmtree(new, ignore_errors=True)
@@ -1121,12 +1132,6 @@ def setup_project(
         (project_path / "runs").mkdir(exist_ok=True)
         (project_path / "inputs").mkdir(exist_ok=True)
 
-        _swap_model_dir(staged_model, project_path, force)
-
-        toml_path = project_path / "manage.toml"
-        if not toml_path.exists():
-            write_manage_toml(toml_path, default_settings)
-
         project_json_path = project_path / "project.json"
         now_iso = _utc_now_iso()
         created_at = now_iso
@@ -1154,7 +1159,11 @@ def setup_project(
             "created_at": created_at,
             "updated_at": now_iso,
         }
-        _write_json_atomic(project_json_path, metadata)
+        _swap_model_dir(staged_model, project_path, force, metadata)
+
+        toml_path = project_path / "manage.toml"
+        if not toml_path.exists():
+            write_manage_toml(toml_path, default_settings)
 
     return load_project(project_path)
 

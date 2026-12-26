@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import math
 import os
 import re
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -394,15 +396,20 @@ def create_sam_template(
     if overwrite:
         wb.save(out_path)
         return out_path
+    data = io.BytesIO()
+    wb.save(data)
     try:
         out = open(out_path, "xb")  # the check above can miss a file, or one that was made since
     except FileExistsError as exc:
         raise OpenGAMSError(exists_message) from exc
+    created = os.fstat(out.fileno())
     try:
         with out:
-            wb.save(out)
+            out.write(data.getvalue())
     except BaseException:
-        out_path.unlink(missing_ok=True)
+        with suppress(OSError):
+            if os.path.samestat(created, os.lstat(out_path)):  # someone may have put another file there
+                out_path.unlink()
         raise
     return out_path
 

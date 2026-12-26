@@ -22,8 +22,8 @@ from unittest import mock
 from opengams.cli import main
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import is_gdx
+from opengams.manage import custom_sam, trust, web
 from opengams.manage import setup as setup_mod
-from opengams.manage import trust, web
 from opengams.models import get_library_model_source
 
 
@@ -252,6 +252,51 @@ class OverwriteTests(TempDirTest):
             self.assertEqual(list(project.glob(".model_backup_*")), [])
             self.assertEqual(run_cli(*argv)[0], 0)
 
+    def test_interrupt_at_any_later_step_is_harmless(self) -> None:
+        def at_start(real, *args, **kwargs):
+            raise KeyboardInterrupt
+
+        def when_done(real, *args, **kwargs):
+            real(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        for first_setup in (True, False):
+            for name, step, last_arg, model_after in (
+                ("shutil.move", at_start, "new", "old"),
+                ("os.rename", when_done, "model", "old"),
+                ("os.replace", at_start, "project.json", "old"),
+                ("shutil.rmtree", at_start, None, "new"),
+            ):
+                with self.subTest(name, first_setup=first_setup), tempfile.TemporaryDirectory() as tmp:
+                    self.root = Path(tmp)
+                    project, argv = self.make_project()
+                    model = project / "model" / "run.gms"
+                    if not first_setup:
+                        self.assertEqual(run_cli(*argv)[0], 0)
+                    before = model.read_bytes() if model.exists() else None
+                    (self.root / "source" / "run.gms").write_text("Scalar b / 2 /;\n", encoding="utf-8")
+                    module, function = name.split(".")
+                    real = getattr({"os": os, "shutil": shutil}[module], function)
+                    armed = [True]
+
+                    def inject(*args, **kwargs):
+                        path = Path(str(args[0] if last_arg is None else args[1]))
+                        wanted = path.name.startswith(".model_backup_") if last_arg is None else path.name == last_arg
+                        if armed and wanted:
+                            armed.clear()
+                            step(real, *args, **kwargs)
+                        return real(*args, **kwargs)
+
+                    with mock.patch(name, inject), self.assertRaises(KeyboardInterrupt):
+                        run_cli(*argv)
+                    if model_after == "old":
+                        self.assertEqual(model.read_bytes() if model.exists() else None, before)
+                        self.assertEqual(list(project.glob(".model_backup_*")), [])
+                    else:
+                        self.assertIn(b"Scalar b", model.read_bytes())
+                    self.assertEqual(run_cli(*argv), (0, ""))
+                    self.assertIn(b"Scalar b", model.read_bytes())
+
     def test_interrupt_right_after_the_backup_restores_the_model(self) -> None:
         project, argv = self.make_project()
         self.assertEqual(run_cli(*argv)[0], 0)
@@ -381,6 +426,28 @@ class OverwriteTests(TempDirTest):
         self.assertEqual((code, list(self.root.iterdir())), (2, []))
         self.assertIn("No space left", err)
 
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "needs openpyxl")
+    def test_failed_write_deletes_only_its_own_sam_template(self) -> None:
+        book, theirs = self.root / "sam.xlsx", self.root / "theirs.xlsx"
+
+        class FullDisk(io.FileIO):
+            def write(self, data: object) -> int:
+                if theirs.exists():
+                    os.replace(theirs, book)
+                raise OSError(errno.ENOSPC, "No space left on device")
+
+        def open_full(path: Path, mode: str) -> io.BufferedWriter:
+            return io.BufferedWriter(FullDisk(path, mode))
+
+        with mock.patch.object(custom_sam, "open", open_full, create=True):
+            code, err = run_cli("manage", "sam-template", str(book))
+            self.assertEqual((code, book.exists()), (2, False))
+            self.assertIn("No space left", err)
+            if sys.platform != "win32":  # an open file cannot be replaced there
+                theirs.write_bytes(b"theirs")
+                self.assertEqual(run_cli("manage", "sam-template", str(book))[0], 2)
+                self.assertEqual(book.read_bytes(), b"theirs")
+
     def test_setup_keeps_edited_model_files(self) -> None:
         project, argv = self.make_project()
         self.assertEqual(run_cli(*argv)[0], 0)
@@ -408,7 +475,8 @@ class DownloadTests(TempDirTest):
                 self.send_header(*header)
                 self.send_header("Connection", "close")
                 self.end_headers()
-                self.wfile.write(body)
+                with contextlib.suppress(ConnectionError):  # the full disk test hangs up first
+                    self.wfile.write(body)
 
             def log_message(self, *args: object) -> None:
                 pass
