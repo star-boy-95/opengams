@@ -999,33 +999,45 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         # must also hold per relative change of a variable, against the largest term that has to cancel. The gradient a
         # step away gives the size where it vanishes, as in least squares.
         size = [max(1.0, abs(v)) for v in x]
-        terms = [0.0] * n
-        scaled_rc = [1.0 if j == obj_col else 0.0 for j in range(n)]
-        nearby = [min(max(v + 0.1 * s, a), b) for v, s, a, b in zip(x, size, lo, up)]
+        largest = [1.0 if j == obj_col else 0.0 for j in range(n)]
+        balance = list(largest)
         for eq in problem.equations:
-            for point in (x, nearby):
+            for step in (0.0, 0.1, -0.1, 0.01, -0.01, 1e-3, -1e-3):  # a step may leave the function's domain
                 try:
-                    slopes = eq.all_slopes(point)
+                    slopes = eq.all_slopes([min(max(v + step * s, a), b) for v, s, a, b in zip(x, size, lo, up)])
                 except (EvaluationError, OverflowError, ValueError):
                     continue
                 for j, g in slopes.items():
-                    terms[j] = max(terms[j], abs(duals[eq.row] * g))
-                    if point is x:
-                        scaled_rc[j] -= duals[eq.row] * g
-        scaled_inf = 0.0
+                    largest[j] = max(largest[j], abs(duals[eq.row] * g) * size[j])
+                    if step == 0.0:
+                        balance[j] -= duals[eq.row] * g
+                if step != 0.0:
+                    break
+        # Terms compare only among variables that constraints connect: a steep term of another variable, or of a fixed
+        # one, says nothing about these. The objective's row connects all variables, so it does not count.
+        rows = {eq.row: [j for j in eq_grads[eq.row] if lo[j] < up[j]] for eq in problem.equations}
+        links = [cols for cols in rows.values() if len(cols) > 1 and obj_col not in cols]
+        spreading = True
+        while spreading:
+            spreading = False
+            for cols in links:
+                top = max(largest[j] for j in cols)
+                if any(largest[j] < top for j in cols):
+                    spreading = True
+                    for j in cols:
+                        largest[j] = top
         for j in range(n):
-            if j == obj_col or lo[j] >= up[j]:  # the objective's row has a term of 1 in any unit, hiding all others
-                continue
-            viol = sense_sign * scaled_rc[j]
+            viol = sense_sign * balance[j]
             if x[j] <= lo[j] + min(1e-5, 0.25 * (up[j] - lo[j])):
                 viol = min(viol, 0.0)
             if x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
                 viol = max(viol, 0.0)
-            scaled_inf = max(scaled_inf, abs(viol) * size[j])
-        magnitude = max((t * s for j, (t, s) in enumerate(zip(terms, size)) if j != obj_col), default=0.0)
+            balance[j] = abs(viol) * size[j]
         kkt_ok = (
             (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
-            and scaled_inf <= 1e-4 * magnitude and comp_viol <= 1e-4 * magnitude
+            and all(balance[j] <= 1e-4 * largest[j] for j in range(n) if lo[j] < up[j])
+            and all(abs(duals[eq.row] * eq.eval_residual(x)[0]) <= 1e-4 * max((largest[j] for j in rows[eq.row]), default=0.0)
+                    for eq, _ in ineq_constraints)
         )
         inner_converged = (
             converged

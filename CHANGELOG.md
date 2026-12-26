@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `opengams manage sam-template` no longer overwrites an existing workbook, and `opengams manage setup` no longer replaces a `model/` folder with edited files; both take `--force`. `create_sam_template` takes `overwrite=True`.
-- **Default nonlinear solver**: IPOPT, when installed, now solves `NLP`, `QCP`, `DNLP`, `RMINLP` and `RMIQCP` models of every size; `auglag` used to take those of up to 500 variables and equations, and was slower. On such a model IPOPT first gets at most 3000 iterations; if it confirms no solution, `auglag` gets the remaining `reslim`.
+- **Default nonlinear solver**: IPOPT, when installed, now solves `NLP`, `QCP`, `DNLP`, `RMINLP` and `RMIQCP` models of every size; `auglag` used to take those of up to 500 variables and equations, and was slower. On such a model IPOPT first gets at most 3000 iterations; if it confirms no solution, `auglag` gets what is left of `iterlim` and `reslim`, and an optimum of `auglag` counts only if IPOPT's descent check finds no better point next to it.
 - `opengams run --ogdx file.gdx` writes binary GDX (it wrote JSON into the file); `export --format json` rejects a `.gdx` name.
 
 ### Fixed
@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documentation: commands that work after `pip install`, `manage run --trust-model`, exit codes, links on PyPI.
 - **Local optima of models with rounded constants**: with `1 - 0.3` or `1/3` in a nonlinear equation and variables without upper bounds, as in most CES and Cobb-Douglas models, a correct local optimum was reported as `7 Intermediate Nonoptimal` ("constants cancel or are rounded away"). A local verdict now asks whether the rounding matters near the solution. Constants that are lost completely still count everywhere, and global verdicts are checked as before.
 - **Wrong optima with tiny marginal utilities** (income in currency units, CRRA utility): `auglag` accepted any point, and IPOPT stopped far from the optimum, both as `2 Locally Optimal`. `auglag` now measures stationarity per relative change of each variable, and IPOPT solves a tiny objective again scaled up. Without IPOPT, more such models are reported `7 Intermediate Nonoptimal`.
-- **Models in units of a million**: after "Search direction becomes too small", IPOPT solves again with the variables counted in units of their size (on models above 500 variables a minimum found so must also pass the descent check in the model's own units), and a CNS that IPOPT cannot solve goes to the built-in `mcp`.
+- **Models in units of a million**: after "Search direction becomes too small", IPOPT solves again with the variables counted in units of their size (a minimum found so must also pass the descent check in the model's own units, by a convexity bound or two restarts that converge), and a CNS that IPOPT cannot solve goes to the built-in `mcp`.
+- **Limits**: all attempts of a solve together stay within `iterlim` and `reslim`, and the iterations and time reported are their sum.
 - **IPOPT on objectives that grow forever**, such as `max log(x)`: the point at x = 1e15 where the slope vanishes is no longer reported as a local optimum.
 
 ## [0.4.0] - 2026-12-26
