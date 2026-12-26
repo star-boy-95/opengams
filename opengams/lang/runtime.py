@@ -40,7 +40,7 @@ from opengams.ir import (
 )
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
-    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, format_affine_equation, sym_neg,
+    AffineExpr, NLAbsent, NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, SymExpr, _to_nl, sym_neg,
     sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
@@ -127,28 +127,6 @@ def check_number(name: str, value: Any, limits: tuple[bool, float, float], what:
 
 
 FIELD_OPTIONS = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
-
-
-def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
-    """Count distinct referenced vars and visited DAG nodes (capped at max_nodes) iteratively."""
-    ref_vars: set[int] = set()
-    seen: set[int] = set()
-    stack: list[NLNode] = [root]
-    nodes = 0
-    while stack:
-        node = stack.pop()
-        nid = id(node)
-        if nid in seen:
-            continue
-        seen.add(nid)
-        nodes += 1
-        if nodes > max_nodes:
-            return len(ref_vars), nodes
-        if isinstance(node, NLVar):
-            ref_vars.add(node.col)
-        else:
-            stack.extend(node.children())
-    return len(ref_vars), nodes
 
 
 # ---------------------------------------------------------------------------
@@ -2530,17 +2508,9 @@ class GAMSRuntime:
                 m.name, var_list, equations_ir, {en: match.variables for en, match in pairs.items()}, is_fixed)
         originals.columns.update({(v.symbol, v.indices): v.col for v in var_list})
 
-        # Populate human-readable equation text (skip expensive rendering for huge nonlinear DAGs)
         var_names = [v.full_name for v in var_list]
         for eq in equations_ir:
-            if eq.is_linear:
-                eq.expr_text = format_affine_equation(eq.linear_coeffs, eq.rhs, eq.sense.value, var_names)
-            elif eq.nl_node is not None:
-                n_vars, n_nodes = _nl_preview_stats(eq.nl_node, max_nodes=250)
-                if n_vars <= 50 and n_nodes <= 250:
-                    eq.expr_text = f"{eq.nl_node.to_gams_str(var_names)} {eq.sense.value} 0"
-                else:
-                    eq.expr_text = "<nonlinear expression>"
+            eq.defer_expr_text(var_names)
 
         try:
             ptype = ProblemType(problem_type_str.lower())
@@ -2617,7 +2587,6 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:
                 for key, node in self.original_rows(esym.name, {}, match, set(constant)).items():

@@ -7,8 +7,10 @@ from collections import Counter
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
+from functools import partial
 from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
+from opengams.lang import ad
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLVar, remap_columns
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
@@ -132,7 +134,36 @@ class VariableIR:
         return f"v{self.col}"
 
 
-@dataclass
+def _nl_preview_stats(root: ad.NLNode, max_nodes: int = 250) -> tuple[int, int]:
+    """Count distinct referenced vars and visited DAG nodes (capped at max_nodes) iteratively."""
+    ref_vars: set[int] = set()
+    seen: set[int] = set()
+    stack: list[ad.NLNode] = [root]
+    nodes = 0
+    while stack:
+        node = stack.pop()
+        nid = id(node)
+        if nid in seen:
+            continue
+        seen.add(nid)
+        nodes += 1
+        if nodes > max_nodes:
+            return len(ref_vars), nodes
+        if isinstance(node, NLVar):
+            ref_vars.add(node.col)
+        else:
+            stack.extend(node.children())
+    return len(ref_vars), nodes
+
+
+def _render_nonlinear(node: ad.NLNode, sense: str, var_names: list[str]) -> str:
+    n_vars, n_nodes = _nl_preview_stats(node)
+    if n_vars <= 50 and n_nodes <= 250:
+        return f"{node.to_gams_str(var_names)} {sense} 0"
+    return "<nonlinear expression>"
+
+
+@dataclass(init=False)
 class EquationIR:
     """Single scalar equation instance: lhs_expr (sense) rhs_const.
 
@@ -153,11 +184,42 @@ class EquationIR:
     # Callable taking vector x -> (residual_value, gradient_dict) for (lhs - rhs)
     nl_eval: Optional[Callable[[list[float]], tuple[float, dict[int, float]]]] = None
     description: str = ""
-    expr_text: str = ""
+    _expr_text: Union[str, Callable[[], str]] = field(default="", repr=False, compare=False)
     scale: float = 1.0
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
     # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
     exact: Optional[Callable[[], Any]] = field(default=None, repr=False, compare=False)
+
+    def __init__(
+        self, row: int, symbol: str, indices: tuple[str, ...], sense: EqSense,
+        linear_coeffs: Optional[dict[int, float]] = None, rhs: float = 0.0, is_linear: bool = True,
+        nl_node: Any = None, nl_eval: Optional[Callable[[list[float]], tuple[float, dict[int, float]]]] = None,
+        description: str = "", expr_text: Optional[str] = None, scale: float = 1.0, pair_col: int = -1,
+        exact: Optional[Callable[[], Any]] = None, *, _expr_text: Union[str, Callable[[], str]] = "",
+    ) -> None:
+        # replace() copies the backing field without requesting the rendered text.
+        self.row, self.symbol, self.indices, self.sense = row, symbol, indices, sense
+        self.linear_coeffs = {} if linear_coeffs is None else linear_coeffs
+        self.rhs, self.is_linear, self.nl_node, self.nl_eval = rhs, is_linear, nl_node, nl_eval
+        self.description, self.scale, self.pair_col, self.exact = description, scale, pair_col, exact
+        self._expr_text = _expr_text if expr_text is None else expr_text
+
+    @property
+    def expr_text(self) -> str:
+        text = self._expr_text
+        if callable(text):
+            text = self._expr_text = text()
+        return text
+
+    @expr_text.setter
+    def expr_text(self, text: str) -> None:
+        self._expr_text = text
+
+    def defer_expr_text(self, var_names: list[str]) -> None:
+        if self.is_linear:
+            self._expr_text = partial(ad.format_affine_equation, self.linear_coeffs, self.rhs, self.sense.value, var_names)
+        elif self.nl_node is not None:
+            self._expr_text = partial(_render_nonlinear, self.nl_node, self.sense.value, var_names)
 
     @property
     def full_name(self) -> str:
