@@ -664,18 +664,23 @@ class _Session:
                 complete = False
                 for rows, pinned in paths:
                     previous = start + allowance
-                    best = None
+                    best = valley = None
+
+                    def at(power: float) -> Any:
+                        step = side * 2.0**power
+                        return self._restore(x + step * d + step**2 * bend, scale, rows, pinned, objective, lam)
+
                     # Begin inside narrow basins. If a direction is still flat at
                     # unit scale, continue outward to resolve poorly scaled variables.
                     for power in range(-20, 21):
-                        step = side * 2.0**power
-                        trial = x + step * d + step**2 * bend
-                        point = self._restore(trial, scale, rows, pinned, objective, lam)
+                        point = at(power)
                         if point is None:
                             break
                         value = t.objective(point)
                         if value > previous + noise:
                             complete |= power > -20
+                            if best is None and previous < start:
+                                valley = power
                             break
                         if value < previous and start - value > _OBJ_TOL:
                             if verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
@@ -686,6 +691,13 @@ class _Session:
                             break
                     else:
                         complete = True
+                    # Down, then up: the bottom may lie between the last three samples
+                    for k in range(1, 16) if valley is not None else ():
+                        point = at(valley - k / 8)
+                        if (point is not None and start - t.objective(point) > _OBJ_TOL
+                                and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]):
+                            best = point
+                            break
                     if best is not None:
                         result.descent = best
                         return result

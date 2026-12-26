@@ -96,6 +96,10 @@ class BuiltinStoppingTests(unittest.TestCase):
             "Variables c1, c2, u, y; Equations util, bud; util.. u =e= 1e-8*c1 - 1e6*sqr(y); bud.. c1 + c2 =e= 1e6; "
             "c1.lo = 100; c2.lo = 100; c1.l = 2e5; c2.l = 8e5; y.l = 1; option iterlim = 500; "
             "Model m /all/; Solve m using nlp maximizing u;",
+            # A row that is far from binding does not connect the two
+            "Variables c1, c2, u, y; Equations util, bud, slack; util.. u =e= 1e-8*c1 - 1e6*sqr(y); bud.. c1 + c2 =e= 1e6; "
+            "slack.. c1 + y =l= 1e8; c1.lo = 100; c2.lo = 100; c1.l = 2e5; c2.l = 8e5; y.l = 1; option iterlim = 500; "
+            "Model m /all/; Solve m using nlp maximizing u;",
         ):
             with self.subTest(source=source):
                 _, result = solve(source, "auglag")
@@ -161,6 +165,14 @@ class IPOPTUnitTests(unittest.TestCase):
                             f"+ {steep}" + " + sum(i, sqr(y(i) - 0.5))" * (fill > 0) + f"; {y} "
                             "Model m /all/; Solve m using nlp minimizing z;", solver)
                         self.assertFalse(result.is_optimal, result.message)
+
+    def test_a_valley_between_two_samples_of_the_descent_check(self):
+        for objective, best in (("power(8*x, 24)*(sqr(8*x) - 1) + sqr(y)", -0.0294382082), ("5e-5*power(x, 6)*(sqr(x) - 1) + sqr(y)", -5.2734375e-6)):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(objective=objective, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}({objective}); Model m /all/; Solve m using nlp {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), -best, places=8)
 
     def test_tiny_objectives_without_a_minimum(self):
         for objective, start in (("power(x - 3, 3)", 3), ("-sqr(x - 2)", 2), ("sqr(w) - sqr(x)", 0), ("x - sin(x)", 0)):

@@ -1014,9 +1014,13 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 if step != 0.0:
                     break
         # Terms compare only among variables that constraints connect: a steep term of another variable, or of a fixed
-        # one, says nothing about these. The objective's row connects all variables, so it does not count.
+        # one, says nothing about these. The objective's row connects all variables, so it does not count, nor does a
+        # row without a multiplier.
         rows = {eq.row: [j for j in eq_grads[eq.row] if lo[j] < up[j]] for eq in problem.equations}
-        links = [cols for cols in rows.values() if len(cols) > 1 and obj_col not in cols]
+        links = [
+            rows[eq.row] for eq in problem.equations
+            if len(rows[eq.row]) > 1 and obj_col not in rows[eq.row] and (eq.sense == EqSense.EQ or duals[eq.row])
+        ]
         spreading = True
         while spreading:
             spreading = False
