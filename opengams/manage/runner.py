@@ -1015,7 +1015,7 @@ def _execute_step(
     solve_counter = 0
     year_counter = 0
     seen_years: set[str] = set()
-    collected_solves: list[dict[str, Any]] = []
+    completed: list[tuple[OptimizationProblem, SolveResult, dict[str, Any]]] = []
     collected_logs: list[str] = []
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
@@ -1076,13 +1076,13 @@ def _execute_step(
 
         from opengams.lang.runtime import SolveRecord as _SolveRecord
 
-        collected_solves.append(
-            summarize_solve_record(
-                _SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
-                year=year,
-                step=step_name,
-            )
+        # Capture the original rows before the runtime closes them and changes parameter values.
+        summary = summarize_solve_record(
+            _SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
+            year=year,
+            step=step_name,
         )
+        completed.append((problem, res, summary))
         collected_logs.append(
             f"[{step_name}] Solved {problem.model_name}"
             + (f" ({year})" if year else "")
@@ -1143,6 +1143,7 @@ def _execute_step(
         ]
         with suppress(OSError):
             log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+        collected_solves = [summary for _, _, summary in completed]
         years_so_far = [s["year"] for s in collected_solves if s.get("year") is not None]
         res_vals = [
             float(s["max_residual"])
@@ -1160,7 +1161,7 @@ def _execute_step(
             year_solve_count=len(years_so_far),
             total_solve_count=len(collected_solves),
             max_residual=max(res_vals) if res_vals else None,
-            solves=list(collected_solves),
+            solves=collected_solves,
             error=str(exc) or exc.__class__.__name__,
         )
         with suppress(Exception):
@@ -1174,8 +1175,10 @@ def _execute_step(
     ]
     log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
+    # Async solves can be collected out of order or left uncollected.
+    by_solve = {(id(p), id(r)): summary for p, r, summary in completed}
     solve_summaries = [
-        summarize_solve_record(rec, step=step_name)
+        by_solve.get((id(rec.problem), id(rec.result))) or summarize_solve_record(rec, step=step_name)
         for rec in ctx.solves
     ]
     years_solved = [s["year"] for s in solve_summaries if s.get("year") is not None]
