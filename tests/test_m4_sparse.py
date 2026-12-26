@@ -1120,6 +1120,109 @@ class Regressions(unittest.TestCase):
         self.assertEqual(ctx.params["r"].values, {})
 
 
+class IndexedLevels(unittest.TestCase):
+    def test_eps_aliases_and_solve_writeback(self):
+        from opengams.ir import ModelStatus, SolveResult, SolveStatus
+        from opengams.lang.runtime import GAMSRuntime
+
+        results = iter([
+            SolveResult("stub", SolveStatus.NORMAL_COMPLETION, ModelStatus.SOLVED, primal=[0.0, 3.0]),
+            SolveResult("stub", SolveStatus.NORMAL_COMPLETION, ModelStatus.NO_SOLUTION),
+        ])
+        rt = GAMSRuntime(solve_callback=lambda problem, name: next(results))
+        ctx = rt.run_source("""
+            Set i /a,b/; Alias(i,j);
+            Variable x(i); Equation e(i);
+            Parameters before(i), after(i), cleared(i);
+            x.l('a') = eps;
+            before(j)$x.l(j) = 1;
+            e(i).. x(i) =e= 0;
+            Model m /e/;
+            solve m using cns;
+            after(j)$x.l(j) = 1;
+            solve m using cns;
+            cleared(j)$x.l(j) = 1;
+        """)
+        self.assertEqual(ctx.params["before"].values, {("a",): 1})
+        self.assertEqual(ctx.params["after"].values, {("b",): 1})
+        self.assertEqual(ctx.params["cleared"].values, {})
+
+    def test_cached_guard_through_blankets_and_fixes(self):
+        with mock.patch.object(evaluator, "BLANKET_SIZE", 1):
+            ctx = run_gams("""
+                Set i /a,b/, t /one,two,three/;
+                Variable x(i);
+                Parameter found(t,i);
+                x.l('a') = eps;
+                loop(t,
+                    found(t,i)$x.l(i) = 1;
+                    if(ord(t) = 1, x.l(i) = eps; x.fx('a') = 0;);
+                    if(ord(t) = 2, x.l(i) = 0; x.l('a') = 2;);
+                );
+            """)
+        self.assertEqual(ctx.params["found"].values, {
+            ("one", "a"): 1, ("two", "b"): 1, ("three", "a"): 1,
+        })
+
+    def test_partial_index_tracks_insertions_and_deletions(self):
+        ctx = run_gams("""
+            Sets i /a,b/, t /one,two/; Alias(i,j);
+            Variable x(i,j); Parameter found(t,i);
+            x.l('b','a') = eps;
+            loop(t,
+                found(t,i) = sum(j$x.l(i,j), 1);
+                x.l('b','a') = 0; x.l('a','b') = -2;
+            );
+        """)
+        self.assertEqual(ctx.params["found"].values, {("one", "b"): 1, ("two", "a"): 1})
+
+    def test_dynamic_domain_violation_is_still_checked(self):
+        with self.assertRaisesRegex(EvaluationError, "Domain violation for 'x'"):
+            run_gams("""
+                Sets i /a,b/, j /a,c/; Variable x(i); Parameter p(j);
+                p(j)$x.l(j) = 1;
+            """)
+
+    def test_lazy_generated_text_in_listing_studio_and_dataclass_copies(self):
+        from copy import deepcopy
+        from dataclasses import replace
+
+        from opengams import context_to_dict, generate_listing
+        from opengams import ir
+        from opengams.lang.ad import NLNode
+        from opengams.lang.runtime import GAMSRuntime
+
+        result = ir.SolveResult("stub", ir.SolveStatus.NORMAL_COMPLETION, ir.ModelStatus.SOLVED)
+        source = """
+            Set i /a,b,c/; Alias(i,j); Variable x(i,j), y(i,j), z, w;
+            Equation e(i,j) 'guarded', n;
+            x.l('c','a') = 1; x.l('a','b') = eps;
+            e.scale('a','c') = 2;
+            e(i,j)$x.l(j,i).. w + y(i,j) - w =e= 2;
+            n.. sqr(z) =e= 4;
+            Model m /all/; Option limrow=0;
+            solve m using cns;
+        """
+        format_nl = NLNode.to_gams_str
+        with mock.patch.object(ir, "format_affine_equation", wraps=ir.format_affine_equation) as affine, \
+                mock.patch.object(NLNode, "to_gams_str", autospec=True, side_effect=format_nl) as nonlinear:
+            ctx = GAMSRuntime(solve_callback=lambda problem, name: result).run_source(source)
+            rows = ctx.solves[0].problem.equations
+            self.assertEqual([row.indices for row in rows], [("a", "c"), ("b", "a"), ()])
+            self.assertEqual((rows[0].description, rows[0].scale), ("guarded", 2))
+            copied = deepcopy(replace(rows[0], row=10))
+            self.assertEqual(copied.row, 10)
+            self.assertEqual(replace(copied, expr_text="override").expr_text, "override")
+            self.assertNotIn("e(a,c)..", generate_listing(ctx))
+            affine.assert_not_called()
+            nonlinear.assert_not_called()
+            self.assertEqual(copied.expr_text, "y(a,c) =e= 2")
+            inspected = context_to_dict(ctx)["solves"][0]["equations"]
+            self.assertEqual(inspected[0]["expr"], copied.expr_text)
+            self.assertIn("z", inspected[-1]["expr"])
+            self.assertEqual(nonlinear.call_count, 1)
+
+
 class Speed(unittest.TestCase):
     """Each program takes about 0.1 s; walking the Cartesian products would take minutes to hours."""
 

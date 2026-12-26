@@ -741,7 +741,7 @@ class Model:
         var_names = [v.full_name for v in model_vars]
         for eir in eq_irs:
             if eir.is_linear:
-                eir.expr_text = format_affine_equation(eir.linear_coeffs, eir.rhs, eir.sense.value, var_names)
+                eir.defer_expr_text(var_names)
 
         merged_options: dict[str, object] = dict(self.options)
         if options:
