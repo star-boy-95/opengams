@@ -4,6 +4,8 @@ This table tracks every GAMS language feature, preprocessor directive, data form
 
 **Release status:** `v0.4.0`. Milestones M1–M6 were completed in `v0.2.0`; Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) shipped in `v0.3.0`; and the public-release ecosystem, language, solver, tutorial, accessibility, and benchmark features ([#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55)) ship in `v0.4.0`.
 
+[Phase timings and synthetic CNS benchmark](PROFILING.md) cover the execution and verification pipeline separately from the solver comparisons.
+
 **Status Legend:**
 - **Supported**: Implemented and verified by automated tests.
 - **Partly Supported**: Subset implemented; unsupported forms raise explicit errors.
