@@ -588,7 +588,98 @@ class TestIPOPTCertification(unittest.TestCase):
         initial.info["mult_x_U"] = start.copy()
         initial.info["mult_x_U"][1] = 2
         initial.leak = session._objective_leak(initial)
-        self.assertIsNotNone(session._probe(initial, start + 1))
+        self.assertIsNotNone(session._probe(initial, start + 1).descent)
+
+    def test_incomplete_probes_require_returning_restarts(self):
+        from unittest.mock import patch
+
+        for n in (1, 501):
+            source = f"""Set i /1*{n}/; Variables z,x(i); Equation e;
+                e.. z =e= power(x('1'),4) + sum(i$(ord(i)>1),sqr(x(i)));
+                Model m /all/; Solve m using NLP min z;"""
+            session, start = self.session(source, lambda *_: ([0.] * (n + 1), [-1.]))
+            initial = session.solve(start)
+            with patch.object(session, "_restore", return_value=None):
+                self.assertTrue(session.confirm_minimum(initial)[1])
+                for status in (-1, 2, -13):
+                    trial = session.solve(start)
+                    trial.info["status"] = status
+                    with patch.object(session, "solve", return_value=trial) as solve:
+                        self.assertFalse(session.confirm_minimum(initial)[1])
+                        self.assertEqual(solve.call_count, 2)
+
+    def test_negative_curvature_survives_a_failed_probe_and_two_returns(self):
+        from unittest.mock import patch
+
+        source = "Variables z,x; Equation e; e.. z =e= -sqr(x); Model m /all/; Solve m using NLP min z;"
+        session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
+        with patch.object(session, "_restore", return_value=None):
+            _, ok, why = session.confirm_minimum(session.solve(start))
+            self.assertFalse(ok)
+            self.assertIn("negative curvature", why)
+
+    def test_redundant_fixed_row_and_scaled_circle(self):
+        source = """Variables z,x,y,p; p.fx=1; Equations e,c,f;
+            e.. z =e= sqr(x)+2*sqr(y); c.. 1e10*(sqr(x)+sqr(y)) =e= 3e10; f.. p =e= 1;
+            Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([6., 0., 3.0**0.5, 1.], [-1., -2e-10, 0.]))
+        point = session._probe(session.solve(start), start + 1).descent
+        self.assertLess(point[0], 6 - 1e-6)
+
+    def test_restoring_equality_noise_does_not_end_a_downhill_path(self):
+        source = """Variables z,x,w; Equations e,c; e.. z =e= {k}*w+power(x,3);
+            c.. sqr(w) =e= 1; x.lo=-1; x.up=1; Model m /all/; Solve m using NLP min z;"""
+        for k, w in ((10., 1 - 2e-10), (1e9, 1 - 1e-16)):
+            session, start = self.session(source.format(k=k), lambda *_: ([k * w, w, 0.], [-1., -k / 2]))
+            point = session._probe(session.solve(start), start + 1).descent
+            self.assertLess(point[0], k - 1e-6)
+
+    def test_coincident_inequalities_can_separate(self):
+        for bound in (False, True):
+            other = "y.lo=0;" if bound else "Equation d; d.. y =g= sqr(x);"
+            source = f"""Variables z,x,y; Equations e,c; e.. z =e= y-3*sqr(x);
+                c.. y =g= 2*sqr(x); {other} x.lo=-1; x.up=1; Model m /all/; Solve m using NLP min z;"""
+            session, start = self.session(source, lambda *_: ([0.] * 3, [-1.] + [-0.5] * (1 if bound else 2)))
+            initial = session.solve(start)
+            if bound:
+                initial.info["mult_x_L"][1] = 0.5
+            self.assertLess(session._probe(initial, start + 1).descent[0], -1e-6)
+
+    def test_probe_steps_fit_the_box_and_the_basin(self):
+        for body, bounds in (
+            ("-1e7*sqr(x)+1e18*power(x,4)", "x.lo=-5e-6; x.up=5e-6;"),
+            ("-1e6*sqr(x)+1e16*power(x,4)", ""),
+            ("power(x/1e6,3)", ""),
+        ):
+            source = f"Variables z,x; Equation e; e.. z =e= {body}; {bounds} Model m /all/; Solve m using NLP min z;"
+            session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
+            self.assertLess(session._probe(session.solve(start), start + 1).descent[0], -1e-6)
+
+    def test_mixed_flat_directions(self):
+        for term in ("3*sqr(x('9'))*sqr(x('10'))", "x('1')*x('5')*x('9')"):
+            source = f"""Set i /1*10/; Variables z,x(i); Equation e;
+                e.. z =e= sum(i,power(x(i),4)) - {term}; Model m /all/; Solve m using NLP min z;"""
+            session, start = self.session(source, lambda *_: ([0.] * 11, [-1.]))
+            self.assertLess(session._probe(session.solve(start), start + 1).descent[0], -1e-6)
+
+    def test_positive_curvature_just_before_inflection(self):
+        source = """Variables z,x; Equation e; e.. z =e= power(x,3);
+            x.lo=-1; x.up=1; Model m /all/; Solve m using NLP min z;"""
+        session, start = self.session(source, lambda *_: ([1e-15, 1e-5], [-1.]))
+        self.assertLess(session._probe(session.solve(start), start + 1).descent[0], -1e-6)
+
+    def test_restart_along_an_invariant_line(self):
+        from unittest.mock import patch
+
+        source = """Variables z,x,y; Equation e; e.. z =e= exp(x+y)-x-y;
+            Model m /all/; Solve m using NLP min z;"""
+        for y, expected in ((-1., True), (1., False)):
+            session, start = self.session(source, lambda *_: ([1., 1., y], [-1.]))
+            initial = session.solve(start)
+            initial.x = start.copy()
+            initial.x[0] = 1
+            with patch.object(session, "_restore", return_value=None):
+                self.assertEqual(session.confirm_minimum(initial)[1], expected)
 
     def test_limits_cannot_replace_probes(self):
         source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
@@ -764,6 +855,18 @@ class TestIPOPT(unittest.TestCase):
                 u.l=1; v.l=1; x.lo=-1; x.up=1; y.lo=-1; y.up=1;""")
             if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
                 self.assertAlmostEqual(result.objective_value, -1, delta=1e-6)
+            else:
+                self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_rotated_flat_saddle_beside_isolated_variables(self):
+        self.goal = "using NLP minimizing z;"
+        for n in (1, 501, 2001):
+            result = self.solve_one(f"""Set i /1*{n}/; Variables z,a,b,c,x(i); Equation e;
+                e.. z =e= power(a,4)+power(b,4)+power(c,4)-power((a-b+c)/sqrt(3),4)*0.6
+                    + sum(i,sqr(x(i)));
+                a.lo=-1; a.up=1; b.lo=-1; b.up=1; c.lo=-1; c.up=1;""")
+            if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+                self.assertAlmostEqual(result.objective_value, -2.4, delta=1e-6)
             else:
                 self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
 

@@ -555,6 +555,14 @@ class _Session:
             if not np.all(np.isfinite(norm)) or np.any((norm == 0) & (g[rows] != 0)):
                 return None
             norm[norm == 0] = 1  # satisfied rows on fixed variables need no correction
+            # If several inequalities are violated, projecting to their
+            # intersection can undo the whole step. Correct the worst first.
+            loose = ~active[rows]
+            if np.count_nonzero(loose) > 1:
+                use = ~loose
+                use[np.argmax(np.abs(g[rows] / norm) * loose)] = True
+                rows[rows] = use
+                a, norm = a[use], norm[use]
             error = g[rows] / norm
             # In steep rows even a small variable error can mask the start of
             # descent. Stop at the rounding floor in scaled coordinates.
