@@ -82,7 +82,7 @@ def _sllog10(v: Any, s: Any) -> Any:
 
 
 def _sllog10_d1(v: Any, f: Any, s: Any) -> Any:
-    return np.where(v >= s, 1.0 / (LN10 * v), np.where(v < s, 1.0 / (LN10 * s), np.nan))
+    return np.where(v >= s, 1.0 / LN10 / v, np.where(v < s, 1.0 / LN10 / s, np.nan))
 
 
 def _sllog10_d2(v: Any, f: Any, s: Any) -> Any:
@@ -96,11 +96,11 @@ def _sqlog10(v: Any, s: Any) -> Any:
 
 def _sqlog10_d1(v: Any, f: Any, s: Any) -> Any:
     t = (v - s) / s
-    return np.where(v >= s, 1.0 / (LN10 * v), np.where(v < s, (1.0 - t) / (LN10 * s), np.nan))
+    return np.where(v >= s, 1.0 / LN10 / v, np.where(v < s, (1.0 - t) / LN10 / s, np.nan))
 
 
 def _sqlog10_d2(v: Any, f: Any, s: Any) -> Any:
-    return np.where(v >= s, -(1.0 / v) / (LN10 * v), np.where(v < s, -(1.0 / s) / (LN10 * s), np.nan))
+    return np.where(v >= s, -(1.0 / v) / (LN10 * v), np.where(v < s, -(1.0 / s) / LN10 / s, np.nan))
 
 
 def _slrec(v: Any, s: Any) -> Any:
@@ -215,10 +215,10 @@ def _loggamma_d2(v: Any, f: Any, p: Any) -> Any:
 # op -> (f(v, p), f'(v, f, p), f''(v, f, p) or None when identically zero); p is the opcode parameter
 UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "exp": (lambda v, p: np.exp(v), lambda v, f, p: f, lambda v, f, p: f),
-    "log": (lambda v, p: np.log(v), lambda v, f, p: 1.0 / v, lambda v, f, p: -1.0 / v**2),
-    "log10": (lambda v, p: np.log10(v), lambda v, f, p: 1.0 / (LN10 * v), lambda v, f, p: -1.0 / (LN10 * v**2)),
-    "log2": (lambda v, p: np.log2(v), lambda v, f, p: 1.0 / (LN2 * v), lambda v, f, p: -1.0 / (LN2 * v**2)),
-    "sqrt": (lambda v, p: np.sqrt(v), lambda v, f, p: 0.5 / f, lambda v, f, p: -0.25 / (v * f)),
+    "log": (lambda v, p: np.log(v), lambda v, f, p: 1.0 / v, lambda v, f, p: -1.0 / v / v),
+    "log10": (lambda v, p: np.log10(v), lambda v, f, p: 1.0 / LN10 / v, lambda v, f, p: -1.0 / LN10 / v / v),
+    "log2": (lambda v, p: np.log2(v), lambda v, f, p: 1.0 / LN2 / v, lambda v, f, p: -1.0 / LN2 / v / v),
+    "sqrt": (lambda v, p: np.sqrt(v), lambda v, f, p: 0.5 / f, lambda v, f, p: -0.25 / f / v),
     "sqr": (lambda v, p: v * v, lambda v, f, p: 2.0 * v, lambda v, f, p: np.full_like(v, 2.0)),
     "abs": (lambda v, p: np.abs(v), lambda v, f, p: np.where(v >= 0.0, 1.0, -1.0), None),
     "sin": (lambda v, p: np.sin(v), lambda v, f, p: np.cos(v), lambda v, f, p: -f),
@@ -226,8 +226,8 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "tan": (lambda v, p: np.tan(v), lambda v, f, p: 1.0 + f * f, lambda v, f, p: 2.0 * f * (1.0 + f * f)),
     "arctan": (
         lambda v, p: np.arctan(v),
-        lambda v, f, p: 1.0 / (1.0 + v * v),
-        lambda v, f, p: -2.0 * v / (1.0 + v * v) ** 2,
+        lambda v, f, p: np.where(np.abs(v) > 1e154, 1.0 / v / v, 1.0 / (1.0 + v * v)),
+        lambda v, f, p: -2.0 * (v / (1.0 + v * v)) / (1.0 + v * v),
     ),
     "arcsin": (
         lambda v, p: np.arcsin(v),
@@ -242,7 +242,7 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "sigmoid": (_sigmoid, _sigmoid_d1, lambda v, f, p: _sigmoid_d1(v, f, p) * -np.tanh(0.5 * v)),
     "sinh": (lambda v, p: np.sinh(v), lambda v, f, p: np.cosh(v), lambda v, f, p: f),
     "cosh": (lambda v, p: np.cosh(v), lambda v, f, p: np.sinh(v), lambda v, f, p: f),
-    "tanh": (lambda v, p: np.tanh(v), lambda v, f, p: 1.0 - f * f, lambda v, f, p: -2.0 * f * (1.0 - f * f)),
+    "tanh": (lambda v, p: np.tanh(v), lambda v, f, p: 4 * _sigmoid_d1(2 * v, f, p), lambda v, f, p: -8 * f * _sigmoid_d1(2 * v, f, p)),
     "errorf": (lambda v, p: _errorf(v), _errorf_d1, lambda v, f, p: -v * _errorf_d1(v, f, p)),
     "entropy": (_entropy, lambda v, f, p: -1.0 - np.log(v), lambda v, f, p: -1.0 / v),
     "gamma": (_gamma, _gamma_d1, _gamma_d2),
