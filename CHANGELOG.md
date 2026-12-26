@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- CNS verification now uses outward intervals for supported arithmetic and retains directed Decimal checks for inconclusive rows. MANAGE avoids duplicate solve summaries and reduces GDX and assignment overhead. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 
 ### Fixed

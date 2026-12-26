@@ -5,12 +5,13 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass, field, replace
+from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
 from enum import Enum
 from fractions import Fraction
 from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
-from opengams.lang.ad import NLBinOp, NLConst, NLVar, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
 from opengams.lang.precise import Interval, absent_bounds, affine_intervals, loses_constants, middle, precise_interval
 
 
@@ -444,14 +445,89 @@ def _is_constant(eq: EquationIR, variables: Sequence[VariableIR]) -> bool:
     return True
 
 
-def residual_interval(eq: EquationIR, x: Sequence[Union[float, Interval]]) -> Interval:
-    """An interval that contains lhs - rhs of the equation as written; infinite where nothing can be said."""
+class _NeedsDecimal(Exception):
+    """The fast enclosure does not cover this graph."""
+
+
+def _cns_enclosure(node: NLNode, x: Sequence[Union[float, Interval]], depth: int = 8) -> Interval:
+    """Enclose the directed Decimal endpoints at both 40 and 128 digits."""
+    if type(node) is NLVar or type(node) is NLConst:
+        value = x[node.col] if type(node) is NLVar else node.value
+        if type(value) is float and (value == 0 or 2.0**-400 <= abs(value) <= 2.0**400):
+            return value, value
+        raise _NeedsDecimal
+    # shortcut: bound recursive work on shared graphs, use an iterative DAG pass if deep rows dominate.
+    if not depth:
+        raise _NeedsDecimal
+    if type(node) is NLUnaryOp and node.op in ("sqr", "+", "-"):
+        a, b = _cns_enclosure(node.arg, x, depth - 1)
+        if node.op != "sqr":
+            return (a, b) if node.op == "+" else (-b, -a)
+        low, high = (0.0 if a <= 0 <= b else min(a * a, b * b)), max(a * a, b * b)
+    elif type(node) is NLBinOp and node.op in ("+", "-", "*", "/"):
+        a, b = _cns_enclosure(node.left, x, depth - 1)
+        c, d = _cns_enclosure(node.right, x, depth - 1)
+        if node.op == "+":
+            low, high = a + c, b + d
+        elif node.op == "-":
+            low, high = a - d, b - c
+        elif node.op == "*":
+            corners = a * c, a * d, b * c, b * d
+            low, high = min(corners), max(corners)
+        elif node.op == "/" and not c <= 0 <= d:
+            corners = a / c, a / d, b / c, b / d
+            low, high = min(corners), max(corners)
+        else:
+            raise _NeedsDecimal
+    else:
+        raise _NeedsDecimal
+
+    # Range extrema bound the unrounded Decimal operations by monotonicity
+    # (or by the four corners for products and quotients). Inputs in our
+    # exponent band give products/quotients in [2**-800, 2**800] in
+    # magnitude, and nonzero sums at least 2**-452. Thus zero is exact.
+    # One binary step covers float rounding and a second leaves at least
+    # 2**-54 relative room, more than the 1e-39 directed Decimal error.
+    # Outward conversion of the Decimal result cannot cross a float bound.
+    low = math.nextafter(math.nextafter(low, -INF), -INF) if low else low
+    high = math.nextafter(math.nextafter(high, INF), INF) if high else high
+    if ((low and not 2.0**-400 <= abs(low) <= 2.0**400)
+            or (high and not 2.0**-400 <= abs(high) <= 2.0**400)):
+        raise _NeedsDecimal
+    return low, high
+
+
+_CNS_DECIMAL_TRAPS = {DivisionByZero, InvalidOperation, Overflow}
+
+
+def _cns_decimal_context() -> bool:
+    # Both the directed contexts and the ambient width check need their usual
+    # exponent range. Additional ambient traps can interrupt conversion or subtraction.
+    context = getcontext()
+    return (
+        min(context.Emax, DefaultContext.Emax) >= 999999
+        and max(context.Emin, DefaultContext.Emin) <= -999999
+        and all(not enabled or signal in _CNS_DECIMAL_TRAPS for signal, enabled in context.traps.items())
+    )
+
+
+def residual_interval(
+    eq: EquationIR, x: Sequence[Union[float, Interval]], *, accept: Optional[Interval] = None,
+) -> Interval:
+    """Enclose lhs - rhs as written. If given, accept permits a wider interval inside those limits."""
     node = eq.exact() if eq.exact is not None else None
     if node is None and eq.nl_node is None:
         if eq.nl_eval is not None:
             return (eq.nl_eval(x)[0],) * 2  # type: ignore[arg-type]
         value = float(sum((Fraction(c) * Fraction(x[col]) for col, c in eq.linear_coeffs.items()), -Fraction(eq.rhs)))
         return value, value
+    if accept is not None and node is not None:
+        try:
+            low, high = _cns_enclosure(node, x)
+            if accept[0] <= low and high <= accept[1] and _cns_decimal_context():
+                return low, high
+        except _NeedsDecimal:
+            pass
     return precise_interval(node or eq.nl_node, x)
 
 
@@ -656,8 +732,9 @@ def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digi
         if last_digit:
             allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                            if problem.variables[col].lower < problem.variables[col].upper)
-        low, high = residual_interval(eq, x)
-        verdict = _settle((low, high), (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed))
+        limits = (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed)
+        low, high = residual_interval(eq, x, accept=limits)
+        verdict = _settle((low, high), limits)
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
         elif not verdict:
