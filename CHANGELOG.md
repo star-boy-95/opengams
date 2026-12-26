@@ -49,7 +49,7 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 
 ### Fixed
 
-- **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
+- **IPOPT local-minimum confirmation** now checks a convex quadratic improvement bound with all multipliers or probes weak and negative curvature for feasible descent. Flat minima no longer require two restarts to return. Deterministic restarts and continuation share the solve limits. Above 2,000 rows or variables, limited probes supplement IPOPT inertia or restart evidence. See [IPOPT local minima](docs/FEATURE_SUPPORT.md#ipopt-local-minima) for the numerical limits.
 - The built-in NLP solver probes between diagonal directions for descent at narrow saddles.
 - More accurate small derivatives, including saturated hyperbolic tangents and large logarithm arguments.
 - MANAGE now checks status and residuals together, verifies tilted SAM solutions against the original equations and detects small net flows beside large account totals.

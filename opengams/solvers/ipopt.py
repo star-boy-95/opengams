@@ -276,7 +276,6 @@ class _Session:
         options: dict[str, Any] = {
             "print_level": 0,
             "sb": "yes",
-            "max_iter": max(0, self.iterlim - self.iterations),
             "tol": 1e-9,
             # The next three apply to the original, unscaled problem
             "constr_viol_tol": 1e-7,
@@ -289,6 +288,8 @@ class _Session:
         if local:
             # Stay near the given point instead of moving to the center of the feasible region
             options.update(mu_init=1e-6, bound_push=1e-6, bound_frac=1e-6)
+        cap = max(0, self.iterlim - self.iterations)
+        options["max_iter"] = min(cap, _LOCAL_ITERS) if local else cap
         extra_opts = self.problem.options.get("ipopt_options")
         if isinstance(extra_opts, Mapping):
             for key, val in extra_opts.items():
@@ -298,13 +299,12 @@ class _Session:
                         continue  # never defeat strict bound-relaxation leak retry
                     options["bound_relax_factor"] = val
                     continue
+                if key_str.lower() == "max_iter" and isinstance(val, int):
+                    options["max_iter"] = min(options["max_iter"], val)
+                    continue
                 options[key_str] = val
 
-        cap = self.iterlim - self.iterations
-        if local:
-            cap = min(cap, _LOCAL_ITERS)
         try:
-            options["max_iter"] = max(0, min(int(options["max_iter"]), cap))
             for key, val in options.items():
                 nlp.add_option(key, val)
             with _one_thread():
@@ -409,15 +409,21 @@ class _Session:
         # and IPOPT's. Gershgorin gives a diagonal lower bound without a per-row eigensolve.
         h = np.zeros((t.n, t.n))
         h[r, c] = h[c, r] = t.raw_hessian(x, np.where(active, lam, 0.0))
+        off = r != c
         for i in np.flatnonzero(~active & (lam != 0)):
+            if time.perf_counter() >= self.deadline:
+                raise TimeoutError
+            if t.rows[i].is_linear:
+                continue
             one = np.zeros(t.m)
             one[i] = lam[i]
             values = t.raw_hessian(x, one)
-            off = r != c
             np.add.at(h, (r[off], r[off]), -np.abs(values[off]))
             np.add.at(h, (c[off], c[off]), -np.abs(values[off]))
             np.add.at(h, (r[~off], r[~off]), np.minimum(values[~off], 0))
         h *= scale[:, None] * scale
+        if not np.all(np.isfinite(h)):
+            raise np.linalg.LinAlgError
         values, basis = np.linalg.eigh(tangent @ h @ tangent.T)
         floor = max(2 * _OBJ_TOL, eps * np.linalg.norm(h, ord=np.inf))
         weak = values <= floor
@@ -432,7 +438,7 @@ class _Session:
             delta = t.raw_jacobian(x + step * d) + t.raw_jacobian(x - step * d) - 2 * t.raw_jacobian(x)
             grad = np.bincount(t.jac_cols, weights=delta * lam[t.jac_rows], minlength=t.n)
             bend = -((positive @ grad) / (2 * step**2 * values[~weak])) @ positive
-            return d, bend
+            return d, bend if np.all(np.isfinite(bend)) else 0.0
 
         for d in flat:
             yield corrected(d)
@@ -450,6 +456,8 @@ class _Session:
         t = self.system
         point = np.clip(point, self.lb, self.ub)
         for _ in range(8):
+            if time.perf_counter() >= self.deadline:
+                raise TimeoutError
             g = t.constraints(point)
             if not np.all(np.isfinite(g)):
                 return None
@@ -458,9 +466,7 @@ class _Session:
                 row, coef = objective
                 rows[row] = False
             if not np.any(rows & (g != 0)):
-                if objective is not None:
-                    point[t.obj_col] -= g[row] / coef
-                return point
+                break
             count = np.count_nonzero(rows)
             if count > _DENSE or count * t.n > _DENSE**2:
                 return None
@@ -474,9 +480,7 @@ class _Session:
                 return None
             error = g[rows] / norm
             if np.max(np.abs(error)) < 1e-12 and np.max(np.abs(g[rows])) < 1e-7:
-                if objective is not None:
-                    point[t.obj_col] -= g[row] / coef
-                return point
+                break
             delta = np.linalg.lstsq(a / norm[:, None], error, rcond=None)[0] * scale
             for damping in (1.0, 0.5, 0.25):
                 trial = np.clip(point - damping * delta, self.lb, self.ub)
@@ -485,7 +489,11 @@ class _Session:
                     break
             else:
                 return None
-        return None
+        else:
+            return None
+        if objective is not None:
+            point[t.obj_col] -= g[row] / coef
+        return point
 
     def _probe(self, run: _Run, scale: Any) -> Any:
         """Follow sampled downhill paths until an improvement exceeds solver noise."""
@@ -540,7 +548,8 @@ class _Session:
         return None
 
     def confirm_minimum(self, run: _Run) -> tuple[_Run, bool, str]:
-        """No feasible point lower by more than _OBJ_TOL was found along a continuous descent path.
+        """No feasible point with an objective lower by more than _OBJ_TOL was found
+        along a continuous descent path from here.
 
         Convex duality bounds local improvement. Otherwise test weak curvature by sampling
         paths, not a proof at degenerate points. Above the dense limit also require IPOPT
@@ -732,6 +741,11 @@ class IPOPTSolver(SolverBackend):
         deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         session = _Session(problem, deadline)
         run = session.solve(np.array([v.initial for v in problem.variables]))
+        # "Acceptable" can still be polished to full convergence. Never certify that status itself.
+        if not is_cns and run.status == _ACCEPTABLE and session.iterations < session.iterlim and time.perf_counter() < deadline:
+            polished = session.solve(run.x.copy(), local=True)
+            if polished.status == _SOLVED:
+                run = polished
         certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
         doubt = ""
         if certified and not is_cns:

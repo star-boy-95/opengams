@@ -536,7 +536,23 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertEqual(ok, certified, why)
             self.assertEqual(relaxations[:2], [1e-10, 0.0])
 
+    def test_acceptable_needs_full_convergence(self):
+        from unittest.mock import patch
+
+        source = "Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;"
+        for final, expected in ((0, ModelStatus.LOCALLY_OPTIMAL), (1, ModelStatus.INTERMEDIATE_NONOPTIMAL)):
+            session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
+            first, second = session.solve(start), session.solve(start)
+            first.info.update(status=1, status_msg="acceptable")
+            second.info.update(status=final, status_msg="continued")
+            with patch("opengams.solvers.ipopt._Session.solve", side_effect=[first, second]) as solve:
+                result = IPOPTSolver().solve(session.problem)
+            self.assertEqual(result.model_status, expected)
+            self.assertTrue(solve.call_args.kwargs["local"])
+
     def test_capped_restarts_are_inconclusive(self):
+        from dataclasses import replace
+
         source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
         session, start = self.session(source, lambda *_: ([0., 0.], [-1.]))
         initial = session.solve(start)
@@ -545,8 +561,6 @@ class TestIPOPTCertification(unittest.TestCase):
         def capped(x, local):
             starts.append(x[1])
             return replace(initial, iterations=200, info={**initial.info, "status": -1})
-
-        from dataclasses import replace
 
         session.solve = capped
         _, ok, why = session.confirm_minimum(initial)
