@@ -44,7 +44,7 @@ from opengams.ir import (
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
-from opengams.manage.checks import superseded_solves
+from opengams.manage.checks import _evaluate_record, superseded_solves
 from opengams.manage.provenance import (
     build_provenance,
     collect_input_hashes,
@@ -942,10 +942,11 @@ def _step_has_failure(step_kind: str, solves: Sequence[Mapping[str, Any]]) -> Op
         # reports/checks surface them prominently as Do-Not-Use caveats.
         if s.get("auxiliary"):
             continue
-        if not s.get("has_feasible_solution", False):
+        clean, reason, *_ = _evaluate_record(s)
+        if not clean or not s.get("has_feasible_solution", False):
             return (
                 f"Primary model {s.get('model_name')!r} (year={s.get('year')}) failed in step "
-                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')}"
+                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})"
             )
     return None
 
