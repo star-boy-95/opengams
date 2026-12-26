@@ -12,14 +12,17 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import importlib.util
 import json
+import logging
 import os
 import re
 import shutil
 import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -35,6 +38,8 @@ from opengams.manage.xml_settings import (
     read_manage_toml,
     write_manage_toml,
 )
+
+logger = logging.getLogger(__name__)
 
 # Pinned upstream World Bank MANAGE-WB source (never bundled in OpenGAMS).
 UPSTREAM_REPO = "worldbank/MANAGE-WB"
@@ -68,6 +73,7 @@ MAX_MEMBER_BYTES = 256 * 1024 * 1024  # 256 MiB per file
 MAX_TOTAL_EXTRACT_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB total extracted
 MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024  # 1 GiB download cap
 DOWNLOAD_TIMEOUT_SECONDS = 120
+DOWNLOAD_ATTEMPTS = 3
 
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -356,25 +362,37 @@ def _download_archive(url: str, dest_path: Path) -> Path:
         url,
         headers={"User-Agent": "opengams-manage-setup"},
     )
-    total = 0
-    try:
-        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
-            with open(dest_path, "wb") as out:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    total += len(chunk)
-                    if total > MAX_DOWNLOAD_BYTES:
-                        raise OpenGAMSError(
-                            f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
-                        )
-                    out.write(chunk)
-    except urllib.error.URLError as exc:
-        raise OpenGAMSError(
-            f"Failed to download pinned MANAGE-WB archive from {url}: {exc}. "
-            "For offline setup, pass --archive <tarball> or --source-dir <checkout>."
-        ) from exc
+    logger.info("Downloading MANAGE-WB from %s", url)
+    for attempt in range(1, DOWNLOAD_ATTEMPTS + 1):
+        try:
+            total = 0
+            shown = time.monotonic()
+            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+                with open(dest_path, "wb") as out:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > MAX_DOWNLOAD_BYTES:
+                            raise OpenGAMSError(
+                                f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
+                            )
+                        out.write(chunk)
+                        if time.monotonic() - shown >= 5:
+                            shown = time.monotonic()
+                            logger.info("  %.1f MB downloaded", total / 1e6)
+                if getattr(resp, "length", None):  # read(n) does not raise when the server hangs up early
+                    raise http.client.IncompleteRead(b"", resp.length)
+            return dest_path
+        except (OSError, http.client.HTTPException) as exc:
+            if attempt < DOWNLOAD_ATTEMPTS and not isinstance(exc, urllib.error.HTTPError):
+                logger.info("Download interrupted (%s); retrying (%d of %d)", exc, attempt + 1, DOWNLOAD_ATTEMPTS)
+                continue
+            raise OpenGAMSError(
+                f"Failed to download pinned MANAGE-WB archive from {url}: {exc}. "
+                "For offline setup, pass --archive <tarball> or --source-dir <checkout>."
+            ) from exc
     return dest_path
 
 
@@ -867,6 +885,22 @@ def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
             shutil.rmtree(backup, ignore_errors=True)
 
 
+def _refuse_edited_model(project_path: Path) -> None:
+    model = project_path / "model"
+    if not model.is_dir() or not any(model.iterdir()):
+        return
+    try:
+        meta = json.loads((project_path / "project.json").read_text(encoding="utf-8"))
+        recorded = meta["manifest_sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        recorded = None
+    if recorded != compute_manifest_sha256(model):
+        raise OpenGAMSError(
+            f"{model} has files that setup did not write or that changed since; "
+            "setup would replace them. Copy what you need elsewhere, then pass --force."
+        )
+
+
 # ---------------------------------------------------------------------------
 # Public API: setup_project & load_project
 # ---------------------------------------------------------------------------
@@ -948,6 +982,7 @@ def setup_project(
     end_year: int = 2050,
     scenarios: Sequence[str] = ("none", "numtest"),
     solver: str = "ipopt",
+    force: bool = False,
 ) -> ProjectConfig:
     """Initialize a pinned MANAGE-WB project directory cleanly and idempotently.
 
@@ -979,6 +1014,10 @@ def setup_project(
         src = Path(source_dir)
         if not src.is_dir():
             raise OpenGAMSError(f"Source directory not found: {src}")
+
+    # A refresh replaces model/, which users edit (shock files, run.gms): check before the long download
+    if not force:
+        _refuse_edited_model(project_path)
 
     # 1. Fail-fast preflight check BEFORE creating or modifying any files in project_dir
     if not skip_preflight:

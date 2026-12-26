@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import logging
 import math
 import os
 import sys
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError
+from opengams.gdx.context import unload
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
 from opengams.lang.parser import parse_gams
@@ -93,12 +96,29 @@ def _validate_param_overrides(overrides: dict[str, Any], ctx: ExecutionContext) 
         )
 
 
+def _check_output(output: Optional[str], model: Path) -> None:
+    if output and os.path.exists(output) and os.path.samefile(output, model):
+        raise OpenGAMSError(f"Refusing to overwrite the model file with output: {output}")
+
+
+@contextmanager
+def _port_errors(port: int) -> Iterator[None]:
+    try:
+        yield
+    except OSError as exc:
+        if exc.errno != errno.EADDRINUSE:
+            raise
+        raise OpenGAMSError(f"Port {port} is already in use; choose another with --port") from exc
+
+
 def _cmd_run(args: argparse.Namespace) -> int:
     path = Path(args.file)
     if not path.exists():
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
+    _check_output(args.lst, path)
+    _check_output(args.ogdx, path)
     overrides = _parse_param_overrides(args.param or [])
     rt = GAMSRuntime(
         forced_solver=args.solver,
@@ -120,7 +140,10 @@ def _cmd_run(args: argparse.Namespace) -> int:
     else:
         listing = None
     if args.ogdx:
-        save_ogdx(ctx, args.ogdx)
+        if args.ogdx.lower().endswith(".gdx"):
+            unload(ctx, args.ogdx, rt._labels)
+        else:
+            save_ogdx(ctx, args.ogdx)
 
     if args.json:
         print(json.dumps(context_to_dict(ctx), indent=2))
@@ -155,6 +178,9 @@ def _cmd_export(args: argparse.Namespace) -> int:
         print(f"Error: file not found: {path}", file=sys.stderr)
         return 1
 
+    _check_output(args.output, path)
+    if args.format == "json" and str(args.output).lower().endswith(".gdx"):
+        raise OpenGAMSError("export writes OGDX JSON, not binary GDX: use `opengams run --ogdx file.gdx`, or a .json name")
     overrides = _parse_param_overrides(args.param or [])
     options = _source_options(args, path)
     program = parse_gams(read_source(str(path)), **options)
@@ -248,13 +274,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 def _cmd_studio(args: argparse.Namespace) -> int:
     from opengams.studio.server import run_studio_server
 
-    run_studio_server(
-        host=args.host,
-        port=args.port,
-        open_browser=not args.no_open,
-        allow_remote=args.allow_remote,
-        allowed_hosts=args.allowed_host,
-    )
+    with _port_errors(args.port):
+        run_studio_server(
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+            allow_remote=args.allow_remote,
+            allowed_hosts=args.allowed_host,
+        )
     return 0
 
 
@@ -279,6 +306,7 @@ def _cmd_manage_setup(args: argparse.Namespace) -> int:
         scenarios=scenarios,
         solver=args.solver,
         skip_preflight=args.skip_preflight,
+        force=args.force,
     )
     print(f"Initialized MANAGE project: {cfg.project_dir}")
     print(f"  Upstream repo:    {cfg.upstream_repo}")
@@ -354,6 +382,7 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
         args.output,
         country_code=args.country,
         sectors=sectors,
+        overwrite=args.force,
     )
     print(f"Created SAM workbook template: {out_path}")
     print(f"  Country: {args.country} | Sectors: {', '.join(sectors)}")
@@ -375,12 +404,13 @@ def _cmd_manage_sam_check(args: argparse.Namespace) -> int:
 def _cmd_manage_ui(args: argparse.Namespace) -> int:
     from opengams.manage.web import serve_manage_ui
 
-    serve_manage_ui(
-        args.project_dir,
-        host=args.host,
-        port=args.port,
-        open_browser=not args.no_open,
-    )
+    with _port_errors(args.port):
+        serve_manage_ui(
+            args.project_dir,
+            host=args.host,
+            port=args.port,
+            open_browser=not args.no_open,
+        )
     return 0
 
 
@@ -415,7 +445,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("file", help="Path to .gms model file")
     p_run.add_argument("--solver", default=None, help="Solver backend (auto, simplex, bnb, auglag, minlp, mcp, highs, scipy, scip, clarabel, glpk, ipopt, bonmin)")
     p_run.add_argument("--lst", default=None, help="Write GAMS-style .lst listing to path")
-    p_run.add_argument("--ogdx", default=None, help="Write OGDX JSON results to path")
+    p_run.add_argument("--ogdx", default=None, help="Write results to path: binary GDX for .gdx, else OGDX JSON")
     p_run.add_argument("--json", action="store_true", help="Print structured JSON output instead of listing")
     p_run.add_argument(
         "-q",
@@ -515,6 +545,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m_setup.add_argument("--solver", default="ipopt", help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
     p_m_setup.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
+    p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if its files were edited")
     p_m_setup.set_defaults(func=_cmd_manage_setup)
 
     p_m_run = manage_sub.add_parser("run", help="Run a MANAGE-WB project into a fresh immutable run folder")
@@ -551,6 +582,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="agr,ind,srv",
         help="Comma-separated activity/commodity sector codes (default: agr,ind,srv)",
     )
+    p_m_tpl.add_argument("--force", action="store_true", help="Overwrite the workbook if it exists")
     p_m_tpl.set_defaults(func=_cmd_manage_sam_template)
 
     p_m_chk = manage_sub.add_parser("sam-check", help="Validate a custom country SAM Excel workbook")
@@ -582,7 +614,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.getLogger("opengams").setLevel(logging.INFO)
     try:
         return args.func(args)
-    except (OpenGAMSError, FileNotFoundError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
         return 2
 
