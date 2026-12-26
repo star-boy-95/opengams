@@ -54,13 +54,13 @@ ff('cap') = 1.1*ff('cap');
 Model cge / eqx, eqf, eqd, eqm, eqy %(obj)s /;
 Solve cge using %(how)s;"""
 
-# A social accounting matrix balanced by least squares, in thousands
+# A social accounting matrix balanced by least squares
 SAM = """Set i / a, b, c /; Alias (i, j);
 Table s0(i,j)
-       a      b      c
-a  22623  37005  83899
-b  84589  52769  84985
-c  87214  67922  59977;
+     a    b    c
+a  226  370  839
+b  846  528  850
+c  872  679  600;
 Positive Variable s(i,j); Variable z; Equations obj, bal(i), tot;
 obj.. z =e= %(sign)s*sum((i,j), sqr(s(i,j) - s0(i,j)));
 bal(i)$(ord(i) < 3).. sum(j, s(i,j)) =e= sum(j, s(j,i));
@@ -212,7 +212,7 @@ class IPOPTUnitTests(unittest.TestCase):
             return attempt
 
         for sense, sign in (("min", "1"), ("max", "(-1)")):
-            for cap in (24500, 25000, 26000):
+            for cap in (245, 250, 260):
                 with self.subTest(sense=sense, cap=cap):
                     attempts.clear()
                     with patch.object(IPOPTSolver, "_solve", tiny_steps_first):
