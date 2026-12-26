@@ -7,8 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `opengams manage sam-template` no longer overwrites an existing workbook, and `opengams manage setup` no longer replaces a `model/` folder with edited files; both take `--force`. `create_sam_template` takes `overwrite=True`.
+- `opengams run --ogdx file.gdx` writes binary GDX (it wrote JSON into the file); `export --format json` rejects a `.gdx` name.
+
 ### Fixed
 
+- **`manage setup` on a slow or broken connection**: shows progress, tries three times and ends in a one-line error with the offline options instead of a traceback.
+- A busy `studio` or `manage ui` port, `run` on a directory and other file system errors are one-line errors.
+- `run` and `export` refuse to write their output over the model file.
+- Documentation: commands that work after `pip install`, `manage run --trust-model`, exit codes, links on PyPI.
 - **Local optima of models with rounded constants**: with `1 - 0.3` or `1/3` in a nonlinear equation and variables without upper bounds, as in most CES and Cobb-Douglas models, a correct local optimum was reported as `7 Intermediate Nonoptimal` ("constants cancel or are rounded away"). A local verdict now asks whether the rounding matters near the solution. Constants that are lost completely still count everywhere, and global verdicts are checked as before.
 - **Automatic solver choice for small nonlinear models**: if the built-in `auglag` confirms no solution and IPOPT is installed, IPOPT gets the remaining time.
 - **IPOPT on objectives that grow forever**, such as `max log(x)`: the point at x = 1e15 where the slope vanishes is no longer reported as a local optimum.

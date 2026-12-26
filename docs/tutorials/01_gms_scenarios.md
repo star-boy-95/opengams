@@ -20,7 +20,7 @@ We also add three real-world GAMS workflow features:
 - **Dynamic subset (`route(i,j)`)**: restrict eligible lanes inside the scenario loop (for example, simulating a long-haul corridor closure in a disruption scenario).
 - **`File` / `Put` CSV export (`pc = 5`)**: write a clean `scenario_summary.csv` table alongside `Display` summaries in the `.lst` listing.
 
-Save or run the following `.gms` model:
+Save the following model as `scenario_model.gms` (the commands below use that name):
 
 ```gams
 $title Multi-Period Supply Chain Scenario Model (LP)

@@ -50,6 +50,8 @@ opengams manage setup ./my-manage-project --archive /path/to/MANAGE-WB.tar.gz
 opengams manage setup ./my-manage-project --source-dir /path/to/MANAGE-WB
 ```
 
+Running `setup` again on the same folder refreshes `model/` and keeps `manage.toml`, `inputs/` and `runs/`. If you edited files in `model/`, it stops; add `--force` to replace them.
+
 This creates:
 - `model/` — clean pinned model sources (never mutated during runs)
 - `manage.toml` — human-readable project defaults (`country`, `start_year`, `end_year`, `scenarios`, `solver`)
@@ -98,13 +100,15 @@ Inspect the **Do Not Use / Caveats** section at the top of `summary.html` / `sum
 
 ## 6. Bring Your Own Country SAM (`sam-template`, `sam-check`, `--sam`)
 
-Generate a starter Excel workbook with the required sheets (`Metadata`, `Accounts`, `SAM`):
+Generate a starter Excel workbook with the required sheets (`Macro Metadata`, `Accounts`, `SAM`):
 
 ```bash
 opengams manage sam-template ./inputs/my_country_sam.xlsx \
   --country NEW \
   --sectors agr,ind,srv
 ```
+
+An existing file is not overwritten unless you add `--force`.
 
 Edit the workbook in Excel, then validate row/column balances, missing/duplicate accounts, non-numeric entries, and unexpected negative values:
 

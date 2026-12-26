@@ -145,7 +145,7 @@ assert abs(res.objective_value - 8995.0) < 1e-6
 
 Look closely at the duals (`balance.m` and `flow.m`):
 - `balance.m[(n,)]` is the **Locational Marginal Price (LMP)** at node `n` — the marginal system cost of serving one additional MW of demand at that node.
-- When a transmission line hits its upper limit (`flow.l[(u, v)] == line_cap[u, v]`), its reduced cost `flow.m[(u, v)]` can become negative (`<= 0`), quantifying the marginal savings from expanding that line by 1 MW. When an upstream generator is simultaneously at capacity (as with `south -> central` at 35/35 MW here), expanding the line alone yields zero additional savings (`flow.m == 0.00`).
+- When a transmission line hits its upper limit (`flow.l[(u, v)] == line_cap[u, v]`), its reduced cost `flow.m[(u, v)]` can become negative (`<= 0`), quantifying the marginal savings from expanding that line by 1 MW. When an upstream generator is simultaneously at capacity (as with `south -> central` at 35/35 MW here), expanding the line alone yields zero additional savings. The marginals are then degenerate: more than one set is valid, and which one you see depends on the solver (`flow.m` on that line is `0.00` with the built-in `simplex` and `-4.00` with HiGHS).
 
 ---
 

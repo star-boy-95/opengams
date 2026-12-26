@@ -193,6 +193,7 @@ def create_sam_template(
     base_year: int = 2020,
     currency_unit: str = "Millions of local currency",
     sectors: Sequence[str] = ("agr", "ind", "srv"),
+    overwrite: bool = False,
 ) -> Path:
     """Generate a clean, balanced, well-documented starter `.xlsx` SAM workbook.
 
@@ -226,6 +227,8 @@ def create_sam_template(
     from openpyxl.styles import Alignment, Font, PatternFill
 
     out_path = Path(output_path)
+    if not overwrite and out_path.exists():  # it may hold the user's own SAM
+        raise OpenGAMSError(f"{out_path} already exists; pass --force to overwrite it")
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Build account list: activities, commodities, factors, institutions, taxes, savings, stock, ROW
