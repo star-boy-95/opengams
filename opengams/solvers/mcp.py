@@ -281,7 +281,7 @@ class _Newton:
         p = _Point()
         p.x = x
         p.f = [v * s for v, s in zip(values, self.row_scale)]
-        p.jac = [{j: g * s * self.col_scale[j] for j, g in row.items()} for row, s in zip(grads, self.row_scale)]
+        p.jac = [{j: g * self.col_scale[j] * s for j, g in row.items()} for row, s in zip(grads, self.row_scale)]
         if self.weight:
             for k, eq in enumerate(self.rows):
                 if eq.pair_col >= 0:

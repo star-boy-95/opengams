@@ -312,6 +312,11 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(compute_max_residual(solved.problem, [2.0]), 2.0)
         source = "Variable x; Equation e; e.. exp(x) - exp(x) + 1e-10 =n= 0; x.l = 700; Model m / e.x /; Solve m using MCP;"
         self.assertIsNone(compute_max_residual(run_gams(source, solver="mcp").solves[0].problem, [700.0]))
+        source = ("Variables x, y; Equations e, f; e.. sin(x) - 0.5 =e= 0; f.. y - 1000 =e= 0;"
+                  "Model m / e.x, f.y /; Solve m using MCP;")
+        solved = run_gams(source, solver="mcp").solves[0]
+        self.assertEqual(compute_max_residual(solved.problem, solved.result.primal), 0.0)
+        self.assertEqual(compute_max_residual(solved.problem, [math.asin(0.5), 0.0]), 1000.0)
 
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:

@@ -213,10 +213,11 @@ def compute_max_residual(problem: OptimizationProblem, primal: Sequence[float]) 
     if not all(math.isfinite(v) for v in x):
         return None
     if problem.problem_type == ProblemType.MCP:  # a row may be nonzero where its variable is at a bound
-        failures = complementarity_failures(problem, x, 0.0)
-        if failures is None or any(amount == 0.0 for amount, _ in failures):  # 0 stands for a row that is not settled
+        failures = complementarity_failures(problem, x)
+        if failures is None:
             return None
-        return max((amount for amount, _ in failures), default=0.0)
+        worst = max((amount for amount, _ in failures), default=0.0)
+        return worst if worst > 0.0 or not failures else None  # a failure of 0 is a row that is not settled
 
     max_viol = 0.0
     for v in problem.variables:
