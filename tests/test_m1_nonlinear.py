@@ -579,6 +579,17 @@ class TestIPOPTCertification(unittest.TestCase):
             self.assertFalse(ok, body)
             self.assertIn("descent", why)
 
+    def test_clipping_one_bound_does_not_hide_descent_in_another_variable(self):
+        source = """Variables z,x,y; Equation e; e.. z =e= -0.01*(sqr(x)+sqr(y)); x.up=100;
+            Model m /all/; Solve m using NLP min z;"""
+        x = 100.0000000095
+        session, start = self.session(source, lambda *_: ([-0.01*x*x, x, 0.], [-1.]))
+        initial = session.solve(start)
+        initial.info["mult_x_U"] = start.copy()
+        initial.info["mult_x_U"][1] = 2
+        initial.leak = session._objective_leak(initial)
+        self.assertIsNotNone(session._probe(initial, start + 1))
+
     def test_limits_cannot_replace_probes(self):
         source = "Variables z, x; Equation e; e.. z =e= power(x,4); Model m /all/; Solve m using NLP min z;"
         for limit in ("iterlim", "deadline"):

@@ -526,7 +526,7 @@ class _Session:
         for d, bend in self._directions(run, scale, active, fixed):
             for rows in paths:
                 for sign in (1, -1):
-                    previous = start
+                    previous = start + run.leak  # restoration first gives back any gain from relaxed bounds
                     best = None
                     for power in range(-16, 5):
                         if time.perf_counter() >= self.deadline:
