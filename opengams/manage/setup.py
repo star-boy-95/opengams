@@ -19,18 +19,21 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Iterator, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
+from opengams.manage.trust import raise_unreadable
 from opengams.manage.xml_settings import (
     ManageSettings,
     ManageXmlSchema,
@@ -125,7 +128,7 @@ def _iter_manifest_files(model_dir: str | Path) -> list[tuple[str, Path]]:
         raise OpenGAMSError(f"Model directory does not exist: {model_dir}")
 
     files: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
         kept_dirs: list[str] = []
         for d in sorted(dirnames):
@@ -164,8 +167,12 @@ def compute_manifest_sha256(model_dir: str | Path) -> str:
     symlinks are rejected). Framing per file (sorted by POSIX relative path):
     ``f"{len(rel)}:".encode("ascii") + rel + b"\\0" + f"{len(data)}:".encode("ascii") + data + b"\\n"``
     """
+    return _hash_manifest_files(_iter_manifest_files(model_dir))
+
+
+def _hash_manifest_files(files: Sequence[tuple[str, Path]]) -> str:
     h = hashlib.sha256()
-    for rel_posix, path in _iter_manifest_files(model_dir):
+    for rel_posix, path in files:
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
         h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
@@ -355,6 +362,21 @@ def _run_preflight(
 # ---------------------------------------------------------------------------
 
 
+class _NetworkError(Exception):
+    """Wraps what went wrong on the connection, which a retry may fix, unlike a local write error."""
+
+
+def _response_chunks(req: urllib.request.Request) -> Iterator[bytes]:
+    try:
+        with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
+            while chunk := resp.read(65536):
+                yield chunk
+            if getattr(resp, "length", None):  # read(n) does not raise when the server hangs up early
+                raise http.client.IncompleteRead(b"", resp.length)
+    except (OSError, http.client.HTTPException) as exc:
+        raise _NetworkError(str(exc)) from exc
+
+
 def _download_archive(url: str, dest_path: Path) -> Path:
     if not url.startswith("https://"):
         raise OpenGAMSError(f"Refusing non-HTTPS archive URL: {url!r}")
@@ -367,26 +389,25 @@ def _download_archive(url: str, dest_path: Path) -> Path:
         try:
             total = 0
             shown = time.monotonic()
-            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_SECONDS) as resp:
-                with open(dest_path, "wb") as out:
-                    while True:
-                        chunk = resp.read(65536)
-                        if not chunk:
-                            break
-                        total += len(chunk)
-                        if total > MAX_DOWNLOAD_BYTES:
-                            raise OpenGAMSError(
-                                f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
-                            )
-                        out.write(chunk)
-                        if time.monotonic() - shown >= 5:
-                            shown = time.monotonic()
-                            logger.info("  %.1f MB downloaded", total / 1e6)
-                if getattr(resp, "length", None):  # read(n) does not raise when the server hangs up early
-                    raise http.client.IncompleteRead(b"", resp.length)
+            with open(dest_path, "wb") as out:
+                for chunk in _response_chunks(req):
+                    total += len(chunk)
+                    if total > MAX_DOWNLOAD_BYTES:
+                        raise OpenGAMSError(
+                            f"Downloaded archive exceeded safety limit ({MAX_DOWNLOAD_BYTES} bytes)"
+                        )
+                    out.write(chunk)
+                    if time.monotonic() - shown >= 5:
+                        shown = time.monotonic()
+                        logger.info("  %.1f MB downloaded", total / 1e6)
             return dest_path
-        except (OSError, http.client.HTTPException) as exc:
-            if attempt < DOWNLOAD_ATTEMPTS and not isinstance(exc, urllib.error.HTTPError):
+        except OSError as exc:
+            raise OpenGAMSError(
+                f"Cannot save the download in the temporary folder {dest_path.parent}: {exc}. "
+                "Fix that, or set TMPDIR to a folder on another disk."
+            ) from exc
+        except _NetworkError as exc:
+            if attempt < DOWNLOAD_ATTEMPTS and not isinstance(exc.__cause__, urllib.error.HTTPError):
                 logger.info("Download interrupted (%s); retrying (%d of %d)", exc, attempt + 1, DOWNLOAD_ATTEMPTS)
                 continue
             raise OpenGAMSError(
@@ -536,7 +557,7 @@ def _safe_extract_tarball(archive_path: Path, target_dir: Path) -> None:
                     pass
             except OSError as exc:
                 raise OpenGAMSError(
-                    f"Archive contains conflicting or invalid path {member.name!r}: {exc}"
+                    f"Cannot extract {member.name!r} from the archive: {exc}"
                 ) from exc
 
 
@@ -546,7 +567,7 @@ def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
     dst_root = target_dir.resolve()
     dst_root.mkdir(parents=True, exist_ok=True)
 
-    for dirpath, dirnames, filenames in os.walk(src_root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(src_root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
         rel_dir = cur.relative_to(src_root)
         # Prune .git, __pycache__, and bundled Windows JRE directories; reject symlinks
@@ -569,6 +590,8 @@ def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
             src_file = cur / fname
             if src_file.is_symlink():
                 raise OpenGAMSError(f"Disallowed symlink file in source_dir: {src_file}")
+            if fname == ".DS_Store":  # Finder rewrites it, which would look like an edited model
+                continue
             dest_file = (out_dir / fname).resolve()
             if not dest_file.is_relative_to(dst_root):
                 raise OpenGAMSError(f"Source file escaped destination root: {src_file}")
@@ -865,39 +888,77 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _swap_model_dir(staged_model: Path, target_model: Path) -> None:
-    """Install ``staged_model`` into ``target_model`` cleanly, preserving idempotency."""
-    backup: Optional[Path] = None
-    if target_model.exists():
-        backup = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(target_model.parent)))
-        backup.rmdir()
-        target_model.rename(backup)
-    try:
-        shutil.move(str(staged_model), str(target_model))
-    except Exception:
-        if target_model.exists():
-            shutil.rmtree(target_model, ignore_errors=True)
-        if backup is not None and backup.exists():
-            backup.rename(target_model)
-        raise
-    else:
-        if backup is not None and backup.exists():
-            shutil.rmtree(backup, ignore_errors=True)
-
-
-def _refuse_edited_model(project_path: Path) -> None:
+def _swap_model_dir(staged_model: Path, project_path: Path, force: bool, metadata: dict[str, Any]) -> None:
+    """Replace ``model/`` by ``staged_model`` and write ``project.json``; a failure puts the old ``model/`` back."""
+    # The order makes this safe, and each step on model/ is one rename:
+    # 1. copy the new model next to model/ (slow; model/ is untouched)
+    # 2. move model/ aside
+    # 3. check what was moved aside: it may have been edited since the check before the download
+    #    (an edit saved after this, through a file that is still open, is not seen)
+    # 4. move the new model in and record it in project.json
+    # 5. delete the old one, only now that the new one is in place
     model = project_path / "model"
-    if not model.is_dir() or not any(model.iterdir()):
+    holder = Path(tempfile.mkdtemp(prefix=".model_backup_", dir=str(project_path)))
+    old, new = holder / "old", holder / "new"
+    placing = was_visible = False
+    try:
+        shutil.move(str(staged_model), str(new))
+        with suppress(FileNotFoundError):  # a first setup
+            os.rename(model, old)
+        if not force:
+            _refuse_edited_model(old, project_path)
+        placing = True
+        os.rename(new, model)
+        _write_json_atomic(project_path / "project.json", metadata)
+    except BaseException:
+        if placing:  # before that, model/ is still the user's, also when there is no new one
+            try:
+                os.lstat(new)
+            except FileNotFoundError:  # the new model is in place already
+                os.rename(model, new)
+                was_visible = True
+            except OSError:  # unknown: if it is in place, the next rename fails and nothing is deleted
+                pass
+        with suppress(FileNotFoundError):  # nothing was moved aside
+            os.rename(old, model)  # if this fails, the error names the folder that still has the old model
+        if not was_visible:  # otherwise someone may have saved a file in it already: leave it in the holder
+            shutil.rmtree(new, ignore_errors=True)
+        with suppress(OSError):
+            holder.rmdir()  # never rmtree: it must not delete an old model that is still there
+        raise
+    shutil.rmtree(holder, ignore_errors=True)
+
+
+def _refuse_edited_model(model: Path, project_path: Path) -> None:
+    """Raise if ``model``, the project's ``model/`` or what the swap moved aside, is not as setup left it."""
+    name = project_path / "model"
+    try:
+        mode = os.lstat(model).st_mode
+    except (FileNotFoundError, NotADirectoryError):  # any other error does not mean that it is absent
+        return
+    if not stat.S_ISDIR(mode):
+        raise OpenGAMSError(
+            f"{name} is a file or a link, not a folder that setup made; setup would delete it. "
+            "Move or rename it, or pass --force."
+        )
+    if not any(model.iterdir()):
         return
     try:
         meta = json.loads((project_path / "project.json").read_text(encoding="utf-8"))
         recorded = meta["manifest_sha256"]
     except (OSError, ValueError, KeyError, TypeError):
         recorded = None
-    if recorded != compute_manifest_sha256(model):
+    # The manifest leaves .git out
+    git = any(".git" in dirnames for _, dirnames, _ in os.walk(model, onerror=raise_unreadable))
+    files = _iter_manifest_files(model)
+    if git or (
+        recorded != _hash_manifest_files(files)
+        and recorded != _hash_manifest_files([item for item in files if item[1].name != ".DS_Store"])
+    ):
         raise OpenGAMSError(
-            f"{model} has files that setup did not write or that changed since; "
-            "setup would replace them. Copy what you need elsewhere, then pass --force."
+            f"{name} has files that setup did not write or that changed since"
+            f"{' (a .git repository)' if git else ''}; "
+            "setup would delete them. Copy what you need elsewhere, then pass --force."
         )
 
 
@@ -1017,7 +1078,7 @@ def setup_project(
 
     # A refresh replaces model/, which users edit (shock files, run.gms): check before the long download
     if not force:
-        _refuse_edited_model(project_path)
+        _refuse_edited_model(project_path / "model", project_path)
 
     # 1. Fail-fast preflight check BEFORE creating or modifying any files in project_dir
     if not skip_preflight:
@@ -1073,12 +1134,6 @@ def setup_project(
         (project_path / "runs").mkdir(exist_ok=True)
         (project_path / "inputs").mkdir(exist_ok=True)
 
-        _swap_model_dir(staged_model, project_path / "model")
-
-        toml_path = project_path / "manage.toml"
-        if not toml_path.exists():
-            write_manage_toml(toml_path, default_settings)
-
         project_json_path = project_path / "project.json"
         now_iso = _utc_now_iso()
         created_at = now_iso
@@ -1106,7 +1161,11 @@ def setup_project(
             "created_at": created_at,
             "updated_at": now_iso,
         }
-        _write_json_atomic(project_json_path, metadata)
+        _swap_model_dir(staged_model, project_path, force, metadata)
+
+        toml_path = project_path / "manage.toml"
+        if not toml_path.exists():
+            write_manage_toml(toml_path, default_settings)
 
     return load_project(project_path)
 

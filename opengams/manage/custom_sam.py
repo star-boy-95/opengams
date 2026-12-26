@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import math
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -227,8 +229,9 @@ def create_sam_template(
     from openpyxl.styles import Alignment, Font, PatternFill
 
     out_path = Path(output_path)
-    if not overwrite and out_path.exists():  # it may hold the user's own SAM
-        raise OpenGAMSError(f"{out_path} already exists; pass --force to overwrite it")
+    exists_message = f"{out_path} already exists; pass --force to overwrite it"
+    if not overwrite and os.path.lexists(out_path):  # it may hold the user's own SAM
+        raise OpenGAMSError(exists_message)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     # Build account list: activities, commodities, factors, institutions, taxes, savings, stock, ROW
@@ -389,7 +392,17 @@ def create_sam_template(
     for idx in range(2, len(acct_codes) + 2):
         ws_sam.column_dimensions[_col_letter(idx)].width = 12
 
-    wb.save(out_path)
+    if overwrite:
+        wb.save(out_path)
+        return out_path
+    data = io.BytesIO()
+    wb.save(data)
+    try:
+        out = open(out_path, "xb")  # the check above can miss a file, or one that was made since
+    except FileExistsError as exc:
+        raise OpenGAMSError(exists_message) from exc
+    with out:  # no cleanup on failure: by then the path may hold someone else's file
+        out.write(data.getvalue())
     return out_path
 
 

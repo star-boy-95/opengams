@@ -9,7 +9,7 @@ import logging
 import math
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
@@ -25,6 +25,26 @@ from opengams.reporting.listing import context_to_dict, generate_listing
 from opengams.solvers.external import export_cplex_lp, export_mps
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.studio.server import _program_needs_full_execution
+
+
+class _OutputClosed(Exception):
+    """The reader of our stdout has left, as in `opengams run big.gms | head`."""
+
+
+def _print_result(text: str, end: str = "\n") -> None:
+    """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's.
+
+    On Windows a closed pipe can also give EINVAL, which stays an error.
+    """
+    try:
+        print(text, end=end, flush=True)
+    except OSError as exc:
+        # Drop what could not be written, or Python fails again when it flushes at exit
+        with suppress(Exception), open(os.devnull, "wb") as devnull:  # stdout may have no file descriptor
+            os.dup2(devnull.fileno(), sys.stdout.fileno())
+        if isinstance(exc, BrokenPipeError):
+            raise _OutputClosed from exc
+        raise
 
 
 def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
@@ -146,9 +166,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
             save_ogdx(ctx, args.ogdx)
 
     if args.json:
-        print(json.dumps(context_to_dict(ctx), indent=2))
+        _print_result(json.dumps(context_to_dict(ctx), indent=2))
     elif need_stdout_listing:
-        print(listing)
+        _print_result(listing)
     return 0
 
 
@@ -210,14 +230,14 @@ def _cmd_export(args: argparse.Namespace) -> int:
         Path(args.output).write_text(out_text, encoding="utf-8")
         print(f"Exported {fmt.upper()} to {args.output}")
     else:
-        print(out_text)
+        _print_result(out_text)
     return 0
 
 
 def _cmd_solvers(args: argparse.Namespace) -> int:
     solvers = DEFAULT_REGISTRY.list_solvers()
     if args.json:
-        print(json.dumps(solvers, indent=2))
+        _print_result(json.dumps(solvers, indent=2))
         return 0
     print(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
     print("-" * 80)
@@ -244,12 +264,12 @@ def _cmd_library(args: argparse.Namespace) -> int:
 
     src = get_library_model_source(args.name)
     if action == "show":
-        print(src)
+        _print_result(src)
         return 0
     if action == "run":
         rt = GAMSRuntime(forced_solver=args.solver)
         ctx = rt.run_source(src)
-        print(generate_listing(ctx))
+        _print_result(generate_listing(ctx))
         return 0
     return 1
 
@@ -264,9 +284,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         min_free_mb=args.min_free_mb,
     )
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
+        _print_result(json.dumps(report.to_dict(), indent=2))
     else:
-        print(report.format_text())
+        _print_result(report.format_text())
     ready = report.ready_for_manage if args.manage else report.ok
     return 0 if ready else 1
 
@@ -346,7 +366,7 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
 
     overall_status = getattr(result.checks, "overall_status", None)
     if args.json:
-        print(json.dumps(result.to_dict(), indent=2))
+        _print_result(json.dumps(result.to_dict(), indent=2))
     else:
         badge = overall_status or result.status.upper()
         print(f"MANAGE run finished: {result.run_id} ({badge})")
@@ -395,9 +415,9 @@ def _cmd_manage_sam_check(args: argparse.Namespace) -> int:
 
     report = validate_sam_workbook(args.sam_file, balance_tol=args.balance_tol)
     if args.json:
-        print(json.dumps(report.to_dict(), indent=2))
+        _print_result(json.dumps(report.to_dict(), indent=2))
     else:
-        print(report.format_text())
+        _print_result(report.format_text())
     return 0 if report.valid else 1
 
 
@@ -545,7 +565,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m_setup.add_argument("--solver", default="ipopt", help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
     p_m_setup.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
-    p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if its files were edited")
+    p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if it was edited; deletes all of it, also a .git folder")
     p_m_setup.set_defaults(func=_cmd_manage_setup)
 
     p_m_run = manage_sub.add_parser("run", help="Run a MANAGE-WB project into a fresh immutable run folder")
@@ -612,11 +632,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Show what put_utility, execute and solver notices log while a program runs
     logging.basicConfig(format="%(message)s", stream=sys.stderr)
     logging.getLogger("opengams").setLevel(logging.INFO)
+    code = 0
     try:
-        return args.func(args)
+        code = args.func(args)
+        _print_result("", end="")  # flush now: at interpreter exit a closed pipe gives a message and code 120
+        return code
+    except _OutputClosed:
+        return code or 1
     except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
-        return 2
+    with suppress(_OutputClosed, OSError):  # one error is enough
+        _print_result("", end="")
+    return 2
 
 
 if __name__ == "__main__":

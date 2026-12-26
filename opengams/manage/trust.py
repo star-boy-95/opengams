@@ -145,6 +145,11 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def raise_unreadable(exc: OSError) -> None:
+    """``onerror`` for ``os.walk``, which otherwise skips a folder it cannot read."""
+    raise TrustError(f"Cannot read every file: {exc}") from exc
+
+
 def _iter_manifest_files(
     model_dir: Path,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
@@ -164,7 +169,7 @@ def _iter_manifest_files(
     )
     collected: list[tuple[str, Path]] = []
 
-    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
         current = Path(dirpath)
         kept_dirs: list[str] = []
         for dname in sorted(dirnames):
