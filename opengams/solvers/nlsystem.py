@@ -76,6 +76,11 @@ def _errorf_d1(v: Any, f: Any, p: Any) -> Any:
     return np.exp(-0.5 * v * v) / math.sqrt(2.0 * math.pi)
 
 
+def _tan_d1(v: Any, f: Any, p: Any) -> Any:
+    # Match the scalar derivative's pole guard.
+    return np.where(np.abs(np.cos(v)) <= 1e-15, np.nan, 1.0 + f * f)
+
+
 def _sllog10(v: Any, s: Any) -> Any:
     t = (v - s) / s
     return np.where(v >= s, np.log10(np.where(v >= s, v, 1.0)), np.where(v < s, np.log10(s) + t / LN10, np.nan))
@@ -223,7 +228,7 @@ UNARY: dict[str, tuple[Callable, Callable, Optional[Callable]]] = {
     "abs": (lambda v, p: np.abs(v), lambda v, f, p: np.where(v >= 0.0, 1.0, -1.0), None),
     "sin": (lambda v, p: np.sin(v), lambda v, f, p: np.cos(v), lambda v, f, p: -f),
     "cos": (lambda v, p: np.cos(v), lambda v, f, p: -np.sin(v), lambda v, f, p: -f),
-    "tan": (lambda v, p: np.tan(v), lambda v, f, p: 1.0 + f * f, lambda v, f, p: 2.0 * f * (1.0 + f * f)),
+    "tan": (lambda v, p: np.tan(v), _tan_d1, lambda v, f, p: 2.0 * f * _tan_d1(v, f, p)),
     "arctan": (
         lambda v, p: np.arctan(v),
         lambda v, f, p: np.where(np.abs(v) > 1e154, 1.0 / v / v, 1.0 / (1.0 + v * v)),

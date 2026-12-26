@@ -304,6 +304,19 @@ class TestCompiledDerivatives(unittest.TestCase):
         np.testing.assert_allclose(hess, fd, atol=2e-6, rtol=2e-6)
         return system
 
+    def test_tan_derivatives_observe_the_scalar_pole_guard(self):
+        from opengams.solvers.nlsystem import CompiledNLSystem
+
+        problem = instantiate("Variables x,z; Equation e; e.. tan(x) =e= z; Model m /all/; Solve m using NLP min z;")
+        system = CompiledNLSystem(problem)
+        point = [math.pi / 2 if v.full_name == "x" else 0.0 for v in problem.variables]
+        with self.assertRaises(EvaluationError):
+            NLUnaryOp("tan", NLVar(0)).eval_and_grad([math.pi / 2])
+        with self.assertRaises(EvaluationError):
+            system.jacobian(point)
+        with self.assertRaises(EvaluationError):
+            system.hessian(point, [1.0])
+
     def test_derivatives_survive_small_slopes_and_large_intermediates(self):
         from opengams.solvers.nlsystem import CompiledNLSystem
 
