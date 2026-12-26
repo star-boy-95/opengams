@@ -63,13 +63,25 @@ class _Undecided(Exception):
     """The value is undefined, too large, or not covered by the rules below."""
 
 
+class _NeedsOrder(Exception):
+    """A variable range needs the full affine-cancellation rules."""
+
+
 def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Interval:
     """An interval that contains the value of the graph at x; ``UNKNOWN`` if nothing can be said.
 
     An entry of x may be an interval, and an ``NLAbsent`` is one: then all values of the variable are covered.
     """
-    found = _evaluate(_post_order(root), x)
-    return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
+    found = _evaluate(root, x)
+    if found is None:
+        return UNKNOWN
+    low, high = found
+    if low is high:
+        nearest = float(low)
+        exact = Decimal(nearest)
+        return (math.nextafter(nearest, -math.inf) if exact > low else nearest,
+                math.nextafter(nearest, math.inf) if exact < high else nearest)
+    return _outward(low, -math.inf), _outward(high, math.inf)
 
 
 def precise_value(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[float]:
@@ -138,16 +150,29 @@ def _post_order(root: NLNode) -> list[NLNode]:
             order.append(node)
         elif id(node) not in seen:
             seen.add(id(node))
-            stack.append((node, True))
-            stack.extend((child, False) for child in node.children())
+            children = node.children()
+            if children:
+                stack.append((node, True))
+                stack.extend([(child, False) for child in children])
+            else:
+                order.append(node)
     return order
 
 
-def _evaluate(order: list[NLNode], x: Sequence[Union[float, Interval]]) -> Optional[_Range]:
+def _evaluate(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[_Range]:
     found: Optional[_Range] = None
+    order: Optional[list[NLNode]] = None
     for digits in PRECISIONS:
         try:
-            found = _Rules(digits).run(order, x)
+            rules = _Rules(digits)
+            if order is None:
+                try:
+                    found = rules.point(root, x, {})
+                except (_NeedsOrder, RecursionError):
+                    order = _post_order(root)
+                    found = _Rules(digits).run(order, x)
+            else:
+                found = rules.run(order, x)
         except (_Undecided, ArithmeticError, ValueError):
             continue
         if found[0] == found[1] or found[1] - found[0] <= _SHARP:
@@ -568,14 +593,14 @@ class _Rules:
             return (Decimal(fixed[node.col]),) * 2
         if isinstance(node, NLConst):
             return (Decimal(node.value),) * 2
-        if isinstance(node, NLSmoothUnary):
-            return self.smooth_unary(node.op, values[id(node.arg)], (Decimal(node.s),) * 2)
-        if isinstance(node, NLUnaryOp):
-            return self.function(node.op, [values[id(node.arg)]])
-        if isinstance(node, NLSmoothMin):
-            return self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], (Decimal(node.mu),) * 2)
         if isinstance(node, NLBinOp):
+            if isinstance(node, NLSmoothMin):
+                return self.smooth_min(node.op, values[id(node.left)], values[id(node.right)], (Decimal(node.mu),) * 2)
             return self.binary(node.op, values[id(node.left)], values[id(node.right)])
+        if isinstance(node, NLUnaryOp):
+            if isinstance(node, NLSmoothUnary):
+                return self.smooth_unary(node.op, values[id(node.arg)], (Decimal(node.s),) * 2)
+            return self.function(node.op, [values[id(node.arg)]])
         if isinstance(node, NLFunction) and node.name == "infinite" and math.isinf(node.value):
             return (Decimal(node.value),) * 2
         if isinstance(node, NLFunction):
@@ -586,6 +611,32 @@ class _Rules:
                 value = min(value[0], floats), max(value[1], floats)
             return value
         raise _Undecided(type(node).__name__)
+
+    def point(self, node: NLNode, x: Sequence[Union[float, Interval]], values: dict[int, _Range]) -> _Range:
+        """Walk and evaluate together, in the same right-to-left order as the iterative walk."""
+        key = id(node)
+        known = values.get(key)
+        if known is not None:
+            return known
+        kind = type(node)
+        if kind is NLConst:
+            value = (Decimal(node.value),) * 2
+        elif kind is NLBinOp:
+            right = self.point(node.right, x, values)
+            value = self.binary(node.op, self.point(node.left, x, values), right)
+        elif isinstance(node, NLVar):
+            if isinstance(node, NLAbsent):
+                raise _NeedsOrder
+            at = x[node.col]
+            if isinstance(at, tuple):
+                raise _NeedsOrder
+            value = (Decimal(at),) * 2
+        else:
+            for child in reversed(node.children()):
+                self.point(child, x, values)
+            value = self.constant(node, values, {})
+        values[key] = value
+        return value
 
     def run(self, order: list[NLNode], x: Sequence[Union[float, Interval]]) -> _Range:
         values: dict[int, _Range] = {}
@@ -655,12 +706,20 @@ class _Rules:
     def mul(self, a: _Range, b: _Range) -> _Range:
         if a[0] == a[1] and b[0] == b[1]:
             return self.down.multiply(a[0], b[0]), self.up.multiply(a[0], b[0])
+        # Positive finite products increase in both operands, and directed rounding is monotone.
+        if 0 < a[0] and 0 < b[0] and a[1].is_finite() and b[1].is_finite():
+            return self.down.multiply(a[0], b[0]), self.up.multiply(a[1], b[1])
         pairs = [(p, q) if p and q else (_ZERO, _ZERO) for p in a for q in b]  # 0 times an unbounded range is 0
         return min(self.down.multiply(p, q) for p, q in pairs), max(self.up.multiply(p, q) for p, q in pairs)
 
     def div(self, a: _Range, b: _Range) -> _Range:
         if b[0] <= 0 <= b[1]:
             raise _Undecided("division by an interval around 0")
+        if a[0] is a[1] and b[0] is b[1]:
+            return self.down.divide(a[0], b[0]), self.up.divide(a[0], b[0])
+        # Positive finite quotients increase in the numerator and decrease in the denominator.
+        if 0 < a[0] and 0 < b[0] and a[1].is_finite() and b[1].is_finite():
+            return self.down.divide(a[0], b[1]), self.up.divide(a[1], b[0])
         return (min(self.down.divide(p, q) for p in a for q in b), max(self.up.divide(p, q) for p in a for q in b))
 
     def binary(self, op: str, a: _Range, b: _Range) -> _Range:
@@ -715,6 +774,8 @@ class _Rules:
     def integer_power(self, a: _Range, n: int) -> _Range:
         if n < 0 and a[0] <= 0 <= a[1]:
             raise _Undecided("division by an interval around 0")
+        if a[0] is a[1]:
+            return self._point_power(a[0], n)
         ends = [self._point_power(end, n) for end in a]
         low, high = min(end[0] for end in ends), max(end[1] for end in ends)
         return (_ZERO if n % 2 == 0 and a[0] < 0 < a[1] else low), high
