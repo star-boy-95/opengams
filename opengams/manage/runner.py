@@ -1544,9 +1544,6 @@ def run_sam_sensitivity(
             # Adaptive damping guarantees perturbed point stays feasible & inside near-optimal envelope
             obj_scale = max(abs(nom_obj) if nom_obj is not None else 0.0, 1e-6)
             eta = float(epsilon) * obj_scale
-            chosen_res = nom_res
-            chosen_delta = 0.0
-
             for _ in range(6):
                 tilted = _build_tilted_problem(
                     tight_prob,
@@ -1557,36 +1554,21 @@ def run_sam_sensitivity(
                 )
                 with _single_thread_blas_openmp():
                     cand = solve_problem(tilted, solver_name=solver_pref)
-                if cand.has_feasible_solution and cand.primal:
-                    # Verify feasibility against the ORIGINAL unperturbed balancing constraints
-                    orig_constraints = replace(
-                        problem,
-                        problem_type=ProblemType.CNS,
-                        objective_col=-1,
-                        equations=[
-                            replace(eq, row=i)
-                            for i, eq in enumerate(
-                                eq for j, eq in enumerate(problem.equations) if j != obj_eq_idx
-                            )
-                        ],
-                    )
-                    feas, _, _ = verify_primal_feasibility(orig_constraints, cand.primal, feas_tol=1e-5)
-                    if feas:
-                        cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
-                        if cand_obj is not None and nom_obj is not None:
-                            rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
-                        else:
-                            rel_delta = 0.0
-                        if rel_delta <= obj_rel_tol:
-                            chosen_res = cand
-                            chosen_delta = rel_delta
+                if cand.has_feasible_solution and cand.primal and nom_obj is not None:
+                    # The runtime records the original model. Restore its objective before checking every row.
+                    cand_obj = _evaluate_original_objective(problem, obj_eq_idx, cand.primal)
+                    if cand_obj is not None:
+                        primal = list(cand.primal)
+                        primal[problem.objective_col] = cand_obj
+                        rel_delta = abs(cand_obj - nom_obj) / max(abs(nom_obj), 1e-8)
+                        if rel_delta <= obj_rel_tol and verify_primal_feasibility(problem, primal, feas_tol=1e-6)[0]:
+                            sam_obj_delta_rel = rel_delta
                             applied_eta = eta
-                            break
+                            return replace(cand, primal=primal, objective_value=cand_obj)
                 eta *= 0.25
 
-            sam_obj_delta_rel = chosen_delta
-            balanced_feasible = chosen_res.has_feasible_solution
-            return chosen_res
+            balanced_feasible = False
+            raise RunnerError("No tilted SAM solve verified against the original model within the objective tolerance")
 
         pert_max_shift = 0.0
         solved_ok = False
