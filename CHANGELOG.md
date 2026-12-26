@@ -50,6 +50,9 @@ Public open-source launch release expanding the optional solver ecosystem (`SCIP
 ### Fixed
 
 - **IPOPT local-minimum confirmation** (`opengams/solvers/ipopt.py`): a perturbed restart that uses up its 200-iteration cap without converging or reaching a lower objective is retried once from 100 times closer, so such a restart no longer rejects a solution by itself. Seen on MANAGE-WB's `ehcal` calibration with the bundled `opengams-ipopt` wheel.
+- The built-in NLP solver probes between diagonal directions for descent at narrow saddles.
+- Preserved small derivatives in scalar and compiled evaluation, including saturated hyperbolic tangents and large logarithm arguments.
+- MANAGE now checks status and residuals together, verifies tilted SAM solutions against the original equations and detects small net flows beside large account totals.
 - **Unfolded constant & zero-factor cancellation checks (`opengams/lang/precise.py`, `opengams/lang/evaluator.py`)**:
   - Fixed `loses_constants()` float evaluation for unfolded smooth `NLFunction` nodes and prevented exact-zero constant-product folding from dropping `loses_constants()` precision loss on cancelled terms.
 - **Excel lookup error handling & `SUMIF` text-stored numbers (`opengams/gdx/excel.py`)**:
