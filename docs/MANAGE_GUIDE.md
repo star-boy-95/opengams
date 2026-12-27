@@ -97,9 +97,9 @@ Your model gives the same results either way, except in the cases listed under "
 
 **When not to use it.** Every scenario must depend only on the baseline. Do not use `-j` if a scenario reads what another scenario wrote, or if several scenarios write to the same file outside their own folder.
 
-**If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again.
+**If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again. If the run was started with `--sam-sensitivity` and did not get to the end, `--resume` also does that part, with the same settings.
 
-**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`. While a run still works, with or without `-j`, a second call for the same run stops with a message. If your disk has no file locks, as on some network drives, run without `-j`.
+**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`. While a run still works, with or without `-j`, a second call for the same run stops with a message. Do not rename or move the folder of a run that still works: OpenGAMS then stops at the next step. If your disk has no file locks, as on some network drives, run without `-j`.
 
 **Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). These files are gone when OpenGAMS ends, with or without `-j`, so a run that you continue with `--resume` no longer has them.
 

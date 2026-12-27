@@ -8,8 +8,10 @@ nothing of an earlier run can still write.
 
 from __future__ import annotations
 
+import errno
 import logging
 import logging.handlers
+import math
 import os
 import pickle
 import queue
@@ -33,6 +35,8 @@ from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
 
+# What disks without file locks answer. Any other error can hide a lock that somebody holds.
+_NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL}
 FOLDER = ".opengams-parallel"  # inside the run folder; locks of workers and unpublished results
 
 # The module search path comes from the parent, so that nothing in the current folder is imported by accident.
@@ -91,21 +95,23 @@ def _kill_group(pid: int) -> None:
             os.killpg(pid, signal.SIGKILL)
 
 
+def _has_ended(process: subprocess.Popen[bytes]) -> bool:
+    """Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
+    if os.name == "nt":  # the open handle reserves the number
+        return process.poll() is not None
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    # macOS before Python 3.13
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True).stdout
+    return state.startswith("Z")  # ended, but not reaped yet
+
+
 def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
-    """Whether a worker ends by itself. Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
-    if os.name != "nt" and not hasattr(os, "waitid"):  # macOS before Python 3.13
-        time.sleep(0.5)
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True).stdout
-        return state.startswith("Z")  # ended, but not reaped yet
+    """Whether a worker ends by itself."""
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        # On Windows, the open handle reserves the number.
-        if process.poll() is not None if os.name == "nt" else os.waitid(
-            os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
-        ):
-            return True
+    while not (ended := _has_ended(process)) and time.monotonic() < deadline:
         time.sleep(0.01)
-    return False
+    return ended
 
 
 def _tie_programs_to_this_process() -> Callable[[], None]:
@@ -142,19 +148,38 @@ def _programs(lock: Path) -> str:
 
 
 @contextmanager
-def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[None]:
-    """Keep every other call out of a run, once nothing of an earlier, killed one can still write there."""
+def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[Callable[[], None]]:
+    """Keep every other call out of a run, once nothing of an earlier, killed one can still write there.
+
+    Gives a function that raises an error if the folder is no longer the one that was locked.
+    """
     folder = run_dir / FOLDER
+
+    def check() -> None:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(locked, os.stat(run_dir)):
+                return
+        raise runner.RunnerError(f"{run_dir} was renamed or replaced while OpenGAMS worked on it. Undo that, then use --resume.")
+
+    def clean_up() -> None:
+        with suppress(runner.RunnerError):
+            check()
+            shutil.rmtree(folder, ignore_errors=True)
+
     with ExitStack() as stack:
         try:
+            locked = os.stat(run_dir)
             release = _lock_run(run_dir)
         except OSError as exc:
+            if exc.errno not in _NO_LOCKS:
+                raise runner.RunnerError(f"Cannot find out whether OpenGAMS already works on {run_dir} ({exc}).") from exc
             if jobs > 1:
                 raise runner.RunnerError(f"The disk of {run_dir} has no file locks ({exc}). Run without -j.") from exc
         else:  # otherwise without a lock, as OpenGAMS 0.4.1
             if release is None:
                 raise runner.RunnerError(f"OpenGAMS already works on {run_dir}.")
             stack.callback(release)
+        check()
         deadline = time.monotonic() + seconds
         for name in os.listdir(folder) if folder.exists() else ():
             while name.endswith(".lock"):
@@ -166,9 +191,9 @@ def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[No
                         f"{_programs(folder / name)} of an earlier run still works in {run_dir}. End it, then try again."
                     )
                 time.sleep(0.05)
-        shutil.rmtree(folder, ignore_errors=True)
-        stack.callback(shutil.rmtree, folder, ignore_errors=True)
-        yield
+        clean_up()
+        stack.callback(clean_up)
+        yield check
 
 
 def copy_scratch(source: str, target: Path) -> None:
@@ -183,11 +208,13 @@ def copy_scratch(source: str, target: Path) -> None:
                 goal = os.path.join(original, text)
             inside = [Path(os.path.normpath(goal)).relative_to(top) for top in (root, os.path.abspath(source))
                       if Path(os.path.normpath(goal)).is_relative_to(top)]
-            if os.path.isabs(text) and inside:
+            if inside:
                 goal = str(target / inside[0])
-            elif inside:
-                continue
+                if os.path.normpath(os.path.join(folder, text)) == goal:
+                    continue
             to_folder = os.path.isdir(goal)
+            if inside and not os.path.isabs(text):  # it leaves the folder and comes back by its name
+                goal = os.path.relpath(goal, folder)
             path.unlink()
             path.symlink_to(goal, target_is_directory=to_folder)
 
@@ -276,9 +303,9 @@ class Workers:
             self._messages.put((name, kind, value))
 
     def _run(self, name: str, task: bytes) -> tuple[str, Any]:
-        lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
-        os.write(lock[0], name.encode())
-        os.close(lock[0])
+        descriptor, lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
+        with os.fdopen(descriptor, "w") as stream:
+            stream.write(name)
         # Entries relative to the current folder may have changed their meaning since this package was imported.
         search_path = [os.path.abspath(str(entry)) for entry in sys.path]
         # This package goes before any other opengams, so that a worker never runs another version.
@@ -286,7 +313,7 @@ class Workers:
         search_path.insert(next(others, len(search_path)), str(Path(__file__).parents[2]))
         process = subprocess.Popen(
             [sys.executable, *subprocess._args_from_interpreter_flags(),  # type: ignore[attr-defined]
-             "-c", _START, lock[1], *search_path],
+             "-c", _START, lock, *search_path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, **_OWN_GROUP,
             env={**os.environ, **dict.fromkeys(runner._SINGLE_THREAD_ENV_VARS, "1")},
         )
@@ -310,11 +337,11 @@ class Workers:
                         outcome = kind, value
                     else:
                         self._messages.put((name, kind, value))
-                process.stdout.read()  # nothing after that counts; returns when the worker ends
+            # A worker that sent its result can take its time to end. Otherwise wait only for its own exit code.
+            ended = _wait_for_exit(process, 5 if outcome is None else math.inf)
             if outcome is None:
-                ended = _wait_for_exit(process, 5)  # for its own exit code
                 _kill_group(process.pid)
-        if outcome is None:
+        if outcome is None or (outcome[0] == "done" and process.returncode):
             hint = process.returncode == -9 and ended and not self._stopped
             text = f"The process that ran {name} ended unexpectedly (exit code {process.returncode})."
             text += " The system may have run out of memory: use fewer jobs (-j)." if hint else ""
@@ -412,6 +439,9 @@ def _main(lock_path: str) -> None:
     os.dup2(empty, 0)
     os.close(empty)
     os.dup2(2, 1)
+    if hasattr(os, "register_at_fork"):  # a process that the model forks must not keep the pipe open, or write to it
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        os.register_at_fork(after_in_child=lambda: os.dup2(nothing, outbox.fileno(), inheritable=False))
     writing = threading.Lock()
     finished = False
 
