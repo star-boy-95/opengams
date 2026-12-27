@@ -130,7 +130,8 @@ def _lp_row_order(problem: OptimizationProblem) -> list[int]:
 # Names that LP or MPS files give a meaning: section names and other keywords, bound types, numbers, and what could be
 # read as the exponent of the number before it. Both formats avoid all of them, in any case.
 _NOT_PLAIN = re.compile(
-    r"(?i)(?:e(?![a-df-z_]).*|st\.?|s\.t\.?|such|subject|to|that|bounds?|free|fixed|inf(?:inity)?|nan"
+    r"(?i)(?:e(?![a-df-z_]).*|(?:inf(?:inity)?|nan)(?:\(.*)?"  # C reads nan(a) as a number, too
+    r"|st\.?|s\.t\.?|such|subject|to|that|bounds?|free|fixed"
     r"|min(?:imi[sz]e|imum)?|max(?:imi[sz]e|imum)?|bin(?:ary|aries)?|gen(?:erals?)?|int(?:egers?)?"
     r"|semis?|semi.?continuous|semi.?integers?|sos[12]?|s[12]|sets?|sec|end|lazy|user|cuts?|constraints?|lazycons|usercuts"
     r"|multi.?objectives?|pwl(?:obj|nam|con)?|gencons?|scenarios?|name|rows|columns|rhs|ranges|endata"

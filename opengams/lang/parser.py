@@ -2031,6 +2031,12 @@ NULLARY_FUNCTIONS = {
     "heapfree", "heaplimit", "jnow", "jstart", "execseed", "gamsrelease", "gamsversion", "jobhandle",
 }
 BUILTIN_FUNCTIONS |= NULLARY_FUNCTIONS
+# Words that this parser may take for something else than the name of a symbol
+RESERVED_WORDS = frozenset({
+    *DECL_KEYWORDS, *PUT_ACTIONS, *VAR_TYPE_KEYWORDS, *AGGREGATE_FUNCS, *END_KEYWORDS, *BUILTIN_FUNCTIONS,
+    "else", "elseif", "until", "then", "do", "to", "downto", "by", "using", "use", "us", "local", "all",
+    "and", "or", "xor", "not", "imp", "eqv", "eq", "ne", "lt", "le", "gt", "ge", "inf", "eps", "na", "undf", "yes", "no", "pi",
+})
 
 
 def _all_of(conds: list[ast.Expr]) -> Optional[ast.Expr]:

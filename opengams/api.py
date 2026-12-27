@@ -52,6 +52,7 @@ from opengams.lang.ad import (
     sym_unary_func,
     sym_var,
 )
+from opengams.lang.parser import RESERVED_WORDS
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
@@ -245,7 +246,7 @@ def _quote_gams_label(label: str) -> str:
     return label
 
 
-# "Reserved Words" in UG_GAMSPrograms
+# "Reserved Words" in UG_GAMSPrograms; those of our own parser are RESERVED_WORDS
 _GAMS_RESERVED = re.compile(
     "(?:abort|acronyms?|alias|all|and|binary|break|card|continue|diag|display|do|else|elseif|end(?:for|if|loop|while)|eps|equations?"
     "|execute(?:_.*)?|files?|for|free|functions?|gdxload|if|inf|integer|logic|loop|models?|na|negative|nonnegative|no|not|options?"
@@ -259,7 +260,7 @@ def _gams_identifier(name: str) -> str:
     if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,62}", name):
         name = re.sub("[^A-Za-z0-9]+", "_", name).strip("_")[:50]
         name = name if name[:1].isalpha() else f"n{name}"
-    return f"{name}_" if _GAMS_RESERVED.match(name) else name
+    return f"{name}_" if _GAMS_RESERVED.match(name) or name.lower() in RESERVED_WORDS else name
 
 
 def _wrapped(statement: str) -> list[str]:

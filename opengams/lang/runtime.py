@@ -742,16 +742,18 @@ class GAMSRuntime:
         if stmt.downto:
             step_val = -step_val
         # Steps to the end value. They are counted once, because neighbours of 1e16 are more than a step of 0.5 apart;
-        # the tolerance is the rounding error of the three numbers, so that 0 to 100 by 0.01 reaches 100.
+        # the tolerance only covers the rounding of the numbers and of the division, so that 0 to 100 by 0.01 reaches 100.
         span = end_val - start_val
         steps = span / step_val if math.isfinite(span) else end_val / step_val - start_val / step_val
-        size = (abs(start_val) + abs(end_val)) / abs(step_val)
-        steps += min(4 * sys.float_info.epsilon * (size + 1), 1e-6)
+        rounding = 2 * math.ulp(max(abs(start_val), abs(end_val))) / abs(step_val) + 4 * sys.float_info.epsilon * abs(steps)
+        rounding = min(rounding, 0.1)  # less than a step, whatever the size
         max_iters = self._loop_limit
         iters = 0
-        while iters <= steps:
+        while iters <= steps + rounding:
             cur = start_val + iters * step_val
-            if not math.isfinite(cur):  # only on the way
+            if iters and abs(steps - iters) <= rounding:
+                cur = end_val
+            elif not math.isfinite(cur):  # only on the way
                 cur = 2 * (start_val / 2 + iters * (step_val / 2))
             iters += 1
             if iters > max_iters:

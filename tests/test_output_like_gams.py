@@ -6,6 +6,8 @@ Those made with 80 characters a line are run with ``pageWidth=80``.
 
 from __future__ import annotations
 
+import ast
+import importlib.util
 import itertools
 import json
 import os
@@ -21,7 +23,7 @@ from pathlib import Path
 from unittest import mock
 
 from opengams import context_to_dict, generate_listing, run_gams
-from opengams.api import Container, Equation, Model, Set, Sum, Variable
+from opengams.api import Container, Equation, Model, Set, Sum, Variable, log
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
@@ -615,6 +617,35 @@ Model m / all /; solve m using mip min z;"""
                         solver.run()
                         self.assertAlmostEqual(solver.getObjectiveValue(), best)
 
+    def test_no_name_is_read_as_a_number(self) -> None:
+        """C, and so SCIP, reads nan(a) as a number."""
+        c = Container()
+        i = Set(c, "i", records=["a", "b"])
+        x = [Variable(c, name, "positive", [i]) for name in ("nan", "INF", "Infinity", "e1", "nano", "info", "n")]
+        z, total = Variable(c, "z"), Equation(c, "total")
+        total[()] = z == sum((n + 1) * v[label] for n, v in enumerate(x) for label in i)
+        low = Equation(c, "NaN_", [i])
+        for label in i:
+            low[label] = sum(v[label] for v in x) >= 1
+        problem = Model(c, "m", [total, low], "lp", "min", z).build_ir()
+        for item in problem.equations:
+            item.symbol = item.symbol.rstrip("_")
+        for kind, text in (("lp", export_cplex_lp(problem)), ("mps", export_mps(problem))):
+            body = "\n".join(line for line in text.splitlines() if line[:1] not in ("\\", "*"))
+            self.assertNotRegex(body, r"(?i)\b(nan|inf|infinity|e1)\(")
+            for name in ("nano(a)", "info(b)", "n(a)"):
+                self.assertIn(name, body)
+            if importlib.util.find_spec("pyscipopt"):
+                from pyscipopt import Model as Scip
+                with tempfile.TemporaryDirectory() as folder:
+                    path = Path(folder, f"m.{kind}")
+                    path.write_text(text, encoding="utf-8")
+                    solver = Scip()
+                    solver.hideOutput()
+                    solver.readProblem(str(path))
+                    solver.optimize()
+                    self.assertAlmostEqual(solver.getObjVal(), 2)
+
     def test_names_in_files_are_distinct(self) -> None:
         self.assertEqual(export_names(["x(a,b)", "x(a,b)", "X-1", "x_1", "OBJ"], lambda name: name.replace("-", "_"), ["obj"]),
                          (["x(a,b)", "x(a,b)_2", "X_1_2", "x_1", "OBJ_2"], ["x(a,b)_2 = x(a,b)", "X_1_2 = X-1", "OBJ_2 = OBJ"]))
@@ -677,6 +708,37 @@ Model m / all /; solve m using mip min z;"""
             self.assertEqual({len(ctx.sets[s].elements) for s in ("my_set", "loop_")}, {2, 1}, text)
             self.assertIn("* my_set = my set\n", text)
 
+    def test_gms_file_with_the_words_of_the_parser_as_names(self) -> None:
+        """UG_GAMSPrograms, "Reserved Words". The words are every text in the parser that could be a name."""
+        tree = ast.parse(Path(ROOT, "opengams", "lang", "parser.py").read_text(encoding="utf-8"))
+        texts = {node.value.lower() for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, str)}
+        words = sorted(filter(re.compile(r"[a-z]\w*\Z").match, texts))
+        self.assertLess({"nonpositive", "eq", "endloop", "sum", "log", "until", "undf"}, set(words))
+        for role in ("indexed variable", "variable", "equation", "set"):
+            with self.subTest(role):
+                c = Container()
+                i = Set(c, "i_", records=["a", "b"])
+                named = [word if role in ("variable", "indexed variable") else f"x_{word}" for word in words]
+                if role == "set":
+                    [Set(c, word, records=["a"], domain=[i]) for word in words]
+                x = [Variable(c, name, "positive", [i] if role == "indexed variable" else []) for name in named]
+                x = [v["b"] if role == "indexed variable" else v for v in x]
+                z, total = Variable(c, "z_"), Equation(c, "total_")
+                for n, word in enumerate(words):
+                    Equation(c, word if role == "equation" else f"e_{word}")[()] = -x[n] - x[n - 1] <= -1 - n % 3
+                total[()] = z == sum((n % 5 + 1) * v for n, v in enumerate(x))
+                model = Model(c, "m_", list(c.equations.values()), "lp", "min", z)
+                best = model.solve().objective_value
+                self.assertAlmostEqual(run_gams(model.to_gams()).solves[0].result.objective_value, best)
+        c = Container()
+        x, z = Variable(c, "log", "positive"), Variable(c, "sqr")
+        e = Equation(c, "exp")
+        e[()] = z == (x - 2) ** 2 - log(x + 1)
+        for word in ("max", "nonpositive", "solve"):
+            text = Model(c, word, [e], "nlp", "min", z).to_gams()
+            self.assertIn("log((1.0 + log_))", text)
+            self.assertEqual(list(run_gams(text.partition("Solve")[0]).models), [f"{word}_"])
+
     def test_gms_file_is_complete(self) -> None:
         """A line may have 80,000 characters (UG_GAMSPrograms)."""
         c = Container()
@@ -714,15 +776,22 @@ class RefusedTest(unittest.TestCase):
         """UG_FlowControl, "The For Statement": from the start value by the increment, not beyond the end value."""
         for bounds, passes, last in (
             ("-3.8 to -0.1 by 1.4", 3, -1.0), ("3.4 downto 0.3 by 1.4", 3, 0.6), ("0 to 100 by 0.01", 10001, 100.0),
-            ("0 to 2e-13 by 1e-13", 3, 2e-13), ("1e16 to 1e16 by 0.5", 1, 1e16), ("1e16 downto 1e16 by 0.5", 1, 1e16),
+            ("0 to 2e-13 by 1e-13", 3, 2e-13), ("1e16 to 1e16 by 0.5", 1, 1e16),
+            ("1e15 to 1000000000000000.875 by 1", 1, 1e15), ("1e16 downto 1e16 by 0.5", 1, 1e16),
             ("0 to 1 by 0.1", 11, 1.0), ("1 downto 0 by 0.1", 11, 0.0), ("0 to 0.99999 by 0.1", 10, 0.9), ("2 to 1", 0, None),
             ("-1e308 to 1e308 by 1e308", 3, 1e308), ("1e308 downto -1e308 by 1e308", 3, -1e308),
+            ("1e15 to 1000000000999999 by 1e6", 1, 1e15), ("1e15 downto 999999999000001 by 1e6", 1, 1e15),
+            ("1e9 to 1000000000.9999995 by 1", 1, 1e9), ("1e9 downto 999999999.0000005 by 1", 1, 1e9),
+            ("0.1 to 1 by 0.3", 4, 1.0), ("1 downto 0.1 by 0.3", 4, 0.1), ("-1 to -0.1 by 0.3", 4, -0.1),
+            ("0 downto -100 by 0.01", 10001, -100.0),
         ):
             with self.subTest(bounds):
                 params = run_gams(f"Scalar n /0/, k, last; option forLim = 20000; for(k = {bounds}, n = n + 1; last = k);").params
                 self.assertEqual(params["n"].get(()), passes)
                 if passes:
                     self.assertAlmostEqual(params["last"].get(()) / (abs(last) or 1), last / (abs(last) or 1), places=12)
+                if passes and bounds.split()[2] == f"{last:g}":  # the end is reached exactly, not as 0.9999999999999999
+                    self.assertEqual(params["last"].get(()), last)
         changed = run_gams("Scalar n /0/, k; for(k = 1 to 5, k = k + 2; n = n + 1);").params
         self.assertEqual(changed["n"].values[()], 5)  # the page does not say that assignments to the counter have an effect
 
