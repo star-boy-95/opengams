@@ -99,11 +99,11 @@ Your model gives the same results either way, except in the cases listed under "
 
 **If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again.
 
-**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`.
+**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`. While a run with `-j` still works, a second call for the same run stops with a message.
 
 **Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). These files are gone when OpenGAMS ends, with or without `-j`, so a run that you continue with `--resume` no longer has them.
 
-**Programs in the background.** A program that a scenario starts with `execute.async` and does not wait for keeps running after the scenario has finished, with or without `-j`. If OpenGAMS itself was killed and a program of that run still works in its folder, `--resume` waits for it for half a minute, then stops and says so.
+**Programs in the background.** A program that a scenario starts with `execute.async` and does not wait for keeps running after the scenario has finished, with or without `-j`. If OpenGAMS itself was killed and a program of that run still works in its folder, `--resume` waits for it for half a minute, then stops and names the scenario and the process.
 
 Details for programmers: each scenario or draw is a separate process with one BLAS/OpenMP thread. Asynchronous solves (`solvelink = 3`) can start further threads in it. Sensitivity draws are reported in seed order, are all repeated on resume, and send a `sensitivity_draw_completed` progress event each. If the main process is killed, its scenarios end too, and `--resume` waits until they have.
 

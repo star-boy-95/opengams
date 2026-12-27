@@ -23,17 +23,18 @@ import threading
 import time
 import traceback
 from collections import deque
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack, contextmanager, suppress
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
-from urllib.parse import quote, unquote
+from typing import Any, Callable, Iterator, Optional
 
 from opengams.lang import external, preprocessor
 from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
 
-FOLDER = ".opengams-parallel"  # inside the run folder; everything that is not finished yet
+FOLDER = ".opengams-parallel"  # inside the run folder; locks and results that are not published yet
+_held_run: ContextVar[Optional[Path]] = ContextVar("_held_run", default=None)
 
 # The module search path comes from the parent, so that nothing in the current folder is imported by accident.
 _START = "import sys; sys.path[:] = sys.argv[2:]; from opengams.manage.workers import _main; _main(sys.argv[1])"
@@ -50,6 +51,7 @@ def _lock(path: Path) -> Optional[int]:
         if os.name == "nt":
             import msvcrt
 
+            os.lseek(descriptor, 1 << 30, os.SEEK_SET)  # others may not read a locked byte
             msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
         else:
             import fcntl
@@ -58,6 +60,8 @@ def _lock(path: Path) -> Optional[int]:
     except (BlockingIOError, PermissionError):
         os.close(descriptor)
         return None
+    os.lseek(descriptor, 0, os.SEEK_END)
+    os.write(descriptor, f"\n{os.getpid()}".encode())
     return descriptor
 
 
@@ -90,39 +94,76 @@ def _tie_programs_to_this_process() -> Callable[[], None]:
     return lambda: None if limit(0) else None
 
 
-def remove_old_workers(run_dir: Path, seconds: float = 30.0) -> None:
-    """Wait until nothing of an earlier, killed run can still write, then remove what it left."""
-    deadline = time.monotonic() + seconds
-    for path in (run_dir / FOLDER).glob("*.lock"):
-        while (held := _lock(path)) is None:
-            if time.monotonic() > deadline:
-                raise runner.RunnerError(
-                    f"A program of another or an earlier run still works in {run_dir}. End it, then try again."
-                )
-            time.sleep(0.05)
-        os.close(held)
-    _remove_folder(run_dir)
+def _programs(lock: Path) -> str:
+    """What holds the lock of a worker: its name and process numbers."""
+    name, _, worker = lock.read_text().partition("\n")
+    programs: list[str] = []
+    if os.name != "nt":  # the programs a worker started are in its process group
+        with suppress(OSError):
+            lines = subprocess.run(["ps", "-A", "-o", "pid=", "-o", "pgid="], capture_output=True, text=True).stdout
+            programs = [pid for pid, group in map(str.split, lines.splitlines()) if group == worker]
+    return f"{name} (process {', '.join(programs) or worker})"
 
 
-def replace_together(run_dir: Path, new: Mapping[str, Path]) -> None:
-    """Put new files and folders in place. An interruption leaves what ``_remove_folder`` needs to undo it."""
-    old = run_dir / FOLDER / "old"
-    old.mkdir()
-    for name, source in new.items():
-        if (run_dir / name).exists():
-            (run_dir / name).replace(old / quote(name, safe=""))
-        source.replace(run_dir / name)
-    old.replace(run_dir / FOLDER / "replaced")  # from here on the new ones count
-
-
-def _remove_folder(run_dir: Path) -> None:
+@contextmanager
+def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
+    """Keep other calls out of a run, once nothing of an earlier, killed one can still write there."""
+    if _held_run.get() == run_dir:  # by the caller already
+        yield
+        return
     folder = run_dir / FOLDER
-    for saved in (folder / "old").glob("*"):
-        target = run_dir / unquote(saved.name)
-        if target.exists():
-            target.replace(folder / f"undone-{saved.name}")
-        saved.replace(target)
-    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(exist_ok=True)
+    parent = folder / "parent.lock"
+    held = _lock(parent)
+    if held is None:
+        raise runner.RunnerError(f"OpenGAMS already works on {run_dir} (process {''.join(parent.read_text().split()[-1:])}).")
+    try:
+        deadline = time.monotonic() + seconds
+        for path in set(folder.glob("*.lock")) - {parent}:
+            while (free := _lock(path)) is None:
+                if time.monotonic() > deadline:
+                    raise runner.RunnerError(
+                        f"{_programs(path)} of an earlier run still works in {run_dir}. End it, then try again."
+                    )
+                time.sleep(0.05)
+            os.close(free)
+        token = _held_run.set(run_dir)
+        try:
+            yield
+        finally:
+            _held_run.reset(token)
+            shutil.rmtree(folder, ignore_errors=True)
+    finally:
+        os.close(held)
+        if os.name == "nt":  # it kept the open file; if the next caller has opened it already, it stays
+            with suppress(OSError):
+                parent.unlink()
+                folder.rmdir()
+
+
+def copy_scratch(source: str, target: Path) -> None:
+    """Copy a scratch folder. Links inside it lead into the copy; what links elsewhere becomes a file or folder."""
+    root = os.path.realpath(source)
+    links: list[tuple[Path, str, bool]] = []
+
+    def leave_out(folder: str, names: list[str]) -> set[str]:
+        skipped = set()
+        for name in names:
+            path = os.path.join(folder, name)
+            if os.path.islink(path):
+                goal = os.path.join(os.path.realpath(folder), os.readlink(path))
+                goal = os.path.join(os.path.realpath(os.path.dirname(goal)), os.path.basename(goal))
+                if Path(goal).is_relative_to(root):
+                    copied = target / os.path.relpath(path, source)
+                    links.append((copied, os.path.relpath(goal, os.path.realpath(folder)), os.path.isdir(path)))
+                    skipped.add(name)
+                elif not os.path.exists(path):
+                    skipped.add(name)
+        return skipped
+
+    shutil.copytree(source, target, ignore=leave_out)
+    for path, goal, to_folder in links:
+        path.symlink_to(goal, target_is_directory=to_folder)
 
 
 class Workers:
@@ -145,8 +186,8 @@ class Workers:
         self._caller_handler: Any = None
 
     def __enter__(self) -> Workers:
-        remove_old_workers(self.folder.parent)
-        self.folder.mkdir(exist_ok=True)  # Windows can delay the removal
+        self._stack = ExitStack()
+        self._stack.enter_context(hold_run(self.folder.parent))
         self._scratch = tempfile.TemporaryDirectory(prefix="opengams-", ignore_cleanup_errors=True)
         return self
 
@@ -209,6 +250,7 @@ class Workers:
 
     def _run(self, name: str, task: bytes) -> tuple[str, Any]:
         lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
+        os.write(lock[0], name.encode())
         os.close(lock[0])
         # Entries relative to the current folder may have changed their meaning since this package was imported.
         search_path = [os.path.abspath(str(entry)) for entry in sys.path]
@@ -286,7 +328,7 @@ class Workers:
             if self._caller_handler and signal.getsignal(signal.SIGINT) == self._interrupt:
                 signal.signal(signal.SIGINT, self._caller_handler)
             self._scratch.cleanup()
-            _remove_folder(self.folder.parent)
+            self._stack.close()
 
 
 def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseException:
@@ -369,10 +411,7 @@ def _main(lock_path: str) -> None:
     logging.getLogger().addHandler(handler)
     logging.getLogger("opengams").setLevel(level)
     try:
-        # Links are followed, so that no scenario can write into the files of another one.
-        # ignore_dangling_symlinks would look for relative targets in the current folder.
-        shutil.copytree(parent_scratch, scratch, ignore=lambda folder, names: {
-            name for name in names if not os.path.exists(os.path.join(folder, name))})
+        copy_scratch(parent_scratch, scratch)
         with preprocessor.use_scratch_dir(str(scratch)):
             value = function(*args, on_event=lambda event: send("event", event))
     except Exception as exc:
