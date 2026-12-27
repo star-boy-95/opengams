@@ -258,7 +258,7 @@ r = readyCollect(ha); r = handleCollect(ha); second = z.l;
         for link in (0, 1, 2, 5):
             ctx = self.gams(f"Scalar cap / 1 /, h / 9 /, u; {LP} m.solveLink = {link}; Solve m using lp max z; h = m.handle; u = m.linkUsed;")
             self.assertEqual((self.scalars(ctx, "h", "u"), ctx.vars["z"].level[()]), ([0.0, float(link)], 2.0))
-            self.assertIsNone(self.runtime.grid._pool)
+            self.assertEqual(self.runtime.grid._threads, [])
 
     def test_invalid_values(self):
         for value, message in (("8", "between 0 and 7"), ("-1", "between 0 and 7"), ("2.5", "finite integer"), ("inf", "finite integer"),

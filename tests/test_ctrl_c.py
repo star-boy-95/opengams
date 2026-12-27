@@ -1,5 +1,6 @@
 """Ctrl-C during a solve ends the program at once, without a crash, and later solves work (issue #120)."""
 
+import _imp
 import contextvars
 import ctypes
 import importlib.util
@@ -12,7 +13,7 @@ import textwrap
 import threading
 import time
 import unittest
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from pathlib import Path
 from unittest import mock
 
@@ -64,6 +65,7 @@ wait, base.running = None, Running()
 
 def interrupted(source, seconds, later):
     global wait
+    run_gams(later)  # imports what the solver needs, which uses base.interruptible too
     wait = seconds
     try:
         run_gams(source)
@@ -361,6 +363,24 @@ run_gams(source)
                 done = subprocess.run([sys.executable, "-c", f"source = {source!r}\n{code}"], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 
+    def test_an_import_lock_left_by_an_interrupt(self):
+        def solve(problem, _):
+            _imp.acquire_lock()  # as after an interrupt in the import system
+            raise KeyboardInterrupt
+
+        def importable():
+            lock = _imp.acquire_lock
+            free = threading.Event()
+            threading.Thread(target=lambda: (lock(), _imp.release_lock(), free.set()), daemon=True).start()
+            return free.wait(60)
+
+        for link in (2, 6):
+            with self.subTest(link=link):
+                runtime = GAMSRuntime(solve_callback=solve)
+                with suppress(KeyboardInterrupt):
+                    runtime.run_source(LP.format(options=f"option lp = simplex; m.solveLink = {link};"))
+                self.assertTrue(importable())
+
     def test_interrupt_when_the_solver_has_just_ended(self):
         real, stop = base._thread.allocate_lock, mock.Mock()
 
@@ -393,6 +413,28 @@ run_gams(source)
         self.assertGreaterEqual(stop.call_count, 3)
         self.assertEqual(base.running, set())
 
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX")
+    def test_interrupts_around_a_lock(self):
+        self.assertNotIn("__exit__", vars(base.InterruptibleLock))  # one in Python can be interrupted before it releases
+        done = subprocess.run([sys.executable, "-c", """
+import signal
+from opengams.solvers.base import InterruptibleLock
+lock = InterruptibleLock()
+signal.signal(signal.SIGALRM, signal.default_int_handler)
+for n in range(3000):
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 1e-6 * (1 + n % 60))
+        try:
+            for _ in range(2000):
+                with lock:
+                    pass
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+    except KeyboardInterrupt:
+        assert not lock._is_owned(), n
+"""], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr)
+
     def test_interrupt_while_waiting_for_a_lock(self):
         for _ in range(10):
             lock, raised, waiting = base.InterruptibleLock(), [], threading.Event()
@@ -413,7 +455,7 @@ run_gams(source)
                 ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), error)
             thread.join()
             self.assertEqual(raised, [True])
-            self.assertTrue(lock._lock.acquire(timeout=60), "the lock was never released")
+            self.assertTrue(lock.acquire(timeout=60), "the lock was never released")
 
     def test_a_runtime_after_an_interrupt(self):
         def interrupt(problem, *_):
@@ -425,7 +467,7 @@ run_gams(source)
         for solves, callback in (*cases, ("m.solveLink = 6; Solve m using lp min z;", None)):  # the last one at the end
             with self.subTest(solves=solves):
                 runtime = GAMSRuntime(solve_callback=callback)
-                patch = nullcontext() if callback else mock.patch("opengams.lang.grid._wait", side_effect=KeyboardInterrupt)
+                patch = nullcontext() if callback else mock.patch("opengams.lang.grid.SolveGrid._end", side_effect=KeyboardInterrupt)
                 with patch, self.assertRaises(KeyboardInterrupt):
                     runtime.run_source(LP.replace("Solve m using lp minimizing z;", solves).format(options="option lp = simplex;"))
                 runtime.solve_callback = None

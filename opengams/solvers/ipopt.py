@@ -92,8 +92,7 @@ def _loaded_dll_handles(posix_names: tuple[str, ...], win_names: tuple[str, ...]
     if hasattr(os, "RTLD_NOLOAD"):
         candidates: list[str] = list(posix_names)
         with suppress(Exception):
-            import opengams_ipopt
-
+            opengams_ipopt = import_in_thread("opengams_ipopt")
             libs_dir = opengams_ipopt.libs_dir()
             for name in posix_names:
                 bundled = str(libs_dir / name)
@@ -1020,7 +1019,7 @@ class IPOPTSolver(SolverBackend):
         return bool(ipopt_backend_info()["available"])
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
-        import_in_thread("numpy")
+        import_in_thread("opengams.solvers.nlsystem")
         with _LOCK:
             if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
                 return self._solve_in_units(problem).result

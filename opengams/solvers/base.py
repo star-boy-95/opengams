@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
+import _imp
 import _thread
 import atexit
 import contextvars
 import importlib
 import os
 import sys
-import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import suppress
@@ -96,34 +96,41 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     return value
 
 
+def give_back_import_lock() -> None:
+    """Python keeps the lock of its import system if an interrupt arrives in there, and other threads wait for it for ever."""
+    with suppress(RuntimeError):  # this thread does not have it
+        while True:
+            _imp.release_lock()
+
+
 def import_in_thread(name: str) -> Any:
     """Import a module so that no Ctrl-C arrives in it.
 
     Compiled modules can turn that into an ImportError, as if they were not installed, and NumPy cannot be loaded twice.
     """
-    if name not in sys.modules:
-        interruptible(lambda: importlib.import_module(name), bool)
-    return importlib.import_module(name)
+    module = sys.modules.get(name)
+    if module is None or getattr(module.__spec__, "_initializing", False):  # another thread is at it
+        give_back_import_lock()
+        module = interruptible(lambda: importlib.import_module(name), bool)
+    return module
 
 
-class InterruptibleLock:
-    """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked."""
+class InterruptibleLock(_thread.RLock):  # type: ignore[misc]
+    """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked.
 
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
+    ``__exit__`` is that of RLock, in C: no interrupt can get in before it releases.
+    """
 
-    def __enter__(self) -> None:
-        nested = self._lock._is_owned()  # type: ignore[attr-defined]
+    def __enter__(self) -> bool:  # type: ignore[override]
+        nested = self._is_owned()  # type: ignore[attr-defined]
         try:
-            while not self._lock.acquire(timeout=0.2):
+            while not self.acquire(timeout=0.2):
                 pass
         except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
-            if self._lock._is_owned() and not nested:  # type: ignore[attr-defined]
-                self._lock.release()
+            if self._is_owned() and not nested:  # type: ignore[attr-defined]
+                self.release()
             raise
-
-    def __exit__(self, *_: object) -> None:
-        self._lock.release()
+        return True
 
 
 def remaining(problem: OptimizationProblem, started: float, iterations: int) -> Optional[OptimizationProblem]:

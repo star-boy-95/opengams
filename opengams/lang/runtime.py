@@ -1805,8 +1805,7 @@ class GAMSRuntime:
                 "is not ready yet: wait with readyCollect")
             raise EvaluationError(f"execute_loadhandle: {names[0]}.handle = {handle:g} {why}", stmt.line)
         if not self.grid.collect(handle):
-            assert job.future is not None
-            raise EvaluationError(f"execute_loadhandle: the solve failed: {job.future.exception()}", stmt.line)
+            raise EvaluationError(f"execute_loadhandle: the solve failed: {job.error}", stmt.line)
 
     def _exec_gdx(self, stmt: ast.GdxStmt) -> None:
         if stmt.action == "loadhandle":
@@ -2762,12 +2761,12 @@ class GAMSRuntime:
             workers = self.ctx.options.get("threadsasync", -1)
             self.grid.submit(job, workers if workers > 0 else max(1, (os.cpu_count() or 1) + workers))
         msym.results.update(number=float(job.number), handle=job.handle)
-        if job.future is None:
+        if not job.submitted:
             result = job.run()
             self._originals.close()  # from here on the program can change the data
             self._load_solution(job, result)
         elif job.link in (GRID_TEST, THREADS_TEST):  # the program waits. GAMS then forgets the handle; here it stays valid
-            self._load_solution(job, job.future.result())
+            self._load_solution(job, self.grid.wait(job))
 
     def _run_solver(self, problem: OptimizationProblem, model_type: str) -> SolveResult:
         """Solve a generated model; asynchronous solves do so in a thread, so this only reads settings that stay."""

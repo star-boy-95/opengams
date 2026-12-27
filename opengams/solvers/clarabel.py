@@ -69,7 +69,7 @@ def _check_clarabel_available() -> bool:
             _CLARABEL_AVAILABLE = False
         else:
             try:
-                for name in ("clarabel", "numpy", "scipy.sparse"):
+                for name in ("clarabel", "scipy.sparse.linalg", "scipy.optimize"):
                     import_in_thread(name)
                 _CLARABEL_AVAILABLE = True
             except (ImportError, OSError):
