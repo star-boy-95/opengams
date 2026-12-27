@@ -586,7 +586,9 @@ def ensure_trusted(
             summary=summary,
         )
 
-    can_prompt = sys.stdin.isatty() if interactive is None else bool(interactive)
+    # A service can have no input at all, or a closed one.
+    has_terminal = sys.stdin is not None and not sys.stdin.closed and sys.stdin.isatty()
+    can_prompt = has_terminal if interactive is None else bool(interactive)
     if can_prompt:
         print(message, file=sys.stderr)
         try:

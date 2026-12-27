@@ -328,6 +328,13 @@ class TestTrustConsent(unittest.TestCase):
             )
         self.assertFalse((self.proj / TRUST_FILENAME).exists())
 
+    def test_refuses_without_a_usable_input(self) -> None:
+        closed = io.StringIO()
+        closed.close()
+        for stdin in (None, closed):
+            with mock.patch("sys.stdin", stdin), self.assertRaisesRegex(TrustError, "Non-interactive session"):
+                ensure_trusted(self.proj, pinned_commit="4de012a", model_dir=self.model_dir)
+
     def test_callback_prompt_explains_exec_directives_and_remembers_once(self) -> None:
         prompts: list[TrustPrompt] = []
 
@@ -1315,6 +1322,10 @@ $endif
         resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
         self.assertTrue(resumed.steps["data"].resumed_from_checkpoint)
         self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
+
+    def test_run_without_scenarios_resumes_without_them(self) -> None:
+        run_dir = run_project(self.project, scenarios=(), **self.options).run_dir
+        self.assertEqual(run_project(self.project, resume_dir=run_dir, **self.options).scenario_gdxs, {})
 
     def test_sensitivity_leaves_the_same_files_with_and_without_jobs(self) -> None:
         from opengams.lang.preprocessor import use_scratch_dir

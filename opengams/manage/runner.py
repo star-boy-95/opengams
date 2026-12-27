@@ -1949,7 +1949,7 @@ def run_project(
 
         orig_country = str(resume_state.get("country") or project.country)
         orig_to_year = int(resume_state.get("to_year") or project.end_year)
-        orig_scenarios = tuple(str(s) for s in (resume_state.get("scenarios") or project.scenarios))
+        orig_scenarios = tuple(str(s) for s in resume_state.get("scenarios", project.scenarios))  # can be empty
         orig_sam_path = resume_state.get("sam_path")
 
         if country is not None and country != orig_country:
