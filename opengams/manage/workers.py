@@ -25,9 +25,12 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from opengams.lang import preprocessor
 from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
+
+FOLDER = ".opengams-parallel"  # inside the run folder; everything that is not finished yet
 
 # The module search path comes from the parent, so that nothing in the current folder is imported by accident.
 _START = "import sys; sys.path[:] = sys.argv[2:]; from opengams.manage.workers import _main; _main(sys.argv[1])"
@@ -66,7 +69,7 @@ def _kill_group(pid: int) -> None:
 
 def remove_old_workers(run_dir: Path, seconds: float = 30.0) -> None:
     """Wait until no worker of an earlier, killed run can still write, then remove what they left."""
-    folder = run_dir / ".workers"
+    folder = run_dir / FOLDER
     deadline = time.monotonic() + seconds
     for path in folder.glob("*.lock"):
         while (held := _lock(path)) is None:
@@ -80,71 +83,125 @@ def remove_old_workers(run_dir: Path, seconds: float = 30.0) -> None:
 class Workers:
     """Run functions in child processes, at most ``jobs`` at a time.
 
-    A function gets the keyword argument ``on_event`` for its progress. Its result, exception, events and
-    log records arrive here as if it had run in this process.
+    Each gets its own copy of the scratch folder of this process, and the keyword argument ``on_event`` for
+    its progress. Its result, exception, events and log records arrive here as if it had run in this process.
     """
 
     def __init__(self, run_dir: Path, jobs: int, on_event: Callable[[Any], Any]) -> None:
-        self.folder = run_dir / ".workers"  # removed at the end, as is `scratch`
+        self.folder = run_dir / FOLDER  # removed at the end
         self._jobs = jobs
         self._on_event = on_event
         self._waiting: deque[tuple[str, bytes]] = deque()
-        self._running: dict[str, tuple[subprocess.Popen[bytes], threading.Thread]] = {}
-        self._busy: set[str] = set()  # running, without an outcome yet
+        self._busy: dict[str, subprocess.Popen[bytes]] = {}
         self._outcomes: dict[str, tuple[str, Any]] = {}
         self._messages: queue.SimpleQueue[tuple[str, str, Any]] = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+        self._interrupted = self._stopped = False
 
     def __enter__(self) -> Workers:
         remove_old_workers(self.folder.parent)
-        self.folder.mkdir()
+        self.folder.mkdir(exist_ok=True)  # Windows can delay the removal
         self._scratch = tempfile.TemporaryDirectory(prefix="opengams-", ignore_cleanup_errors=True)
-        self.scratch = Path(self._scratch.name)
+        self._own_signal = (
+            threading.current_thread() is threading.main_thread()
+            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
+        )
+        if self._own_signal:
+            signal.signal(signal.SIGINT, self._interrupt)
         return self
 
+    def _interrupt(self, *_: object) -> None:
+        """Ctrl-C. The second one ends the workers, wherever this process is in handling the first."""
+        if self._interrupted:
+            self._stop()
+        self._interrupted = True
+        raise KeyboardInterrupt
+
+    def _stop(self) -> None:
+        self._stopped = True  # first, for a worker that is being started right now
+        self._waiting.clear()
+        for process in list(self._busy.values()):
+            _kill_group(process.pid)
+
     def add(self, name: str, function: Callable[..., Any], *args: Any) -> None:
+        scratch = Path(self._scratch.name) / str(len(self._waiting))
         level = logging.getLogger("opengams").getEffectiveLevel()
-        self._waiting.append((name, pickle.dumps((level, function, args))))
+        self._waiting.append((name, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
+
+    def start(self) -> None:
+        # Only these threads start and end workers, so Ctrl-C, which reaches the main thread, never loses one.
+        for _ in range(min(self._jobs, len(self._waiting))):
+            self._threads.append(threading.Thread(target=self._work, daemon=True))
+            self._threads[-1].start()
 
     def result(self, name: str) -> Any:
         """Wait for one function: return what it returned or raise what it raised."""
         while name not in self._outcomes:
-            while self._waiting and len(self._running) < self._jobs:
-                self._start(*self._waiting.popleft())
+            ended = not any(thread.is_alive() for thread in self._threads)
+            if ended and self._messages.empty():
+                raise runner.RunnerError(f"{name} did not run")
             self._handle_message()
         kind, value = self._outcomes.pop(name)
         if kind == "done":
             return value
         raise _restore(*value)
 
-    def _start(self, name: str, task: bytes) -> None:
-        lock = self.folder / f"{len(self._waiting)}.lock"  # everything is added before the first start
+    def _work(self) -> None:
+        while True:
+            try:
+                name, task = self._waiting.popleft()
+            except IndexError:
+                return
+            try:
+                kind, value = self._run(name, task)
+            except Exception as exc:  # the worker could not be started
+                kind, value = "failed", _pack(exc)
+            if kind == "failed":
+                self._waiting.clear()
+            self._messages.put((name, kind, value))
+
+    def _run(self, name: str, task: bytes) -> tuple[str, Any]:
+        lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
+        os.close(lock[0])
+        # Entries relative to the current folder may have changed their meaning since this package was imported.
+        search_path = [*(os.path.abspath(str(entry)) for entry in sys.path), str(Path(__file__).parents[2])]
         process = subprocess.Popen(
             [sys.executable, *subprocess._args_from_interpreter_flags(),  # type: ignore[attr-defined]
-             "-c", _START, str(lock), *map(str, sys.path)],
+             "-c", _START, lock[1], *search_path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, **_OWN_GROUP,
             env={**os.environ, **dict.fromkeys(runner._SINGLE_THREAD_ENV_VARS, "1")},
         )
-        listener = threading.Thread(target=self._listen, args=(name, process, task), daemon=True)
-        self._running[name] = process, listener
-        self._busy.add(name)
-        listener.start()
-
-    def _listen(self, name: str, process: subprocess.Popen[bytes], task: bytes) -> None:
         assert process.stdin and process.stdout
-        kind = ""
+        self._busy[name] = process
+        if self._stopped:
+            _kill_group(process.pid)
+        outcome: Optional[tuple[str, Any]] = None
+        killed = False
         with suppress(OSError), process:  # closes the pipes, which can fail for a dead worker, and waits for the end
             with suppress(Exception):  # a worker that dies can leave half a message
                 pickle.load(process.stdout)  # it holds its lock now
                 process.stdin.write(task)
                 process.stdin.flush()
-                while True:
+                while outcome is None:
                     kind, value = pickle.load(process.stdout)
-                    self._messages.put((name, kind, value))
-            if kind not in ("done", "failed"):
-                _kill_group(process.pid)  # not later: after the wait, the number can belong to another process
-        if kind not in ("done", "failed"):
-            self._messages.put((name, "failed", (_lost(name, process.returncode), "", None, b"")))
-        self._messages.put((name, "ended", None))
+                    if kind in ("done", "failed"):
+                        outcome = kind, value
+                    else:
+                        self._messages.put((name, kind, value))
+                process.stdout.read()  # nothing after that counts; returns when the worker ends
+            if outcome is None:
+                try:
+                    process.wait(5)  # for its own exit code
+                except subprocess.TimeoutExpired:
+                    killed = True
+                _kill_group(process.pid)  # the programs it started keep the number of the group in use
+            del self._busy[name]
+        if outcome is None:
+            hint = process.returncode == -9 and not (killed or self._stopped)
+            text = f"The process that ran {name} ended unexpectedly (exit code {process.returncode})."
+            text += " The system may have run out of memory: use fewer jobs (-j)." if hint else ""
+            return "failed", (text, "", None, b"")
+        return outcome
 
     def _handle_message(self) -> None:
         try:
@@ -157,49 +214,39 @@ class Workers:
             target = logging.getLogger(value.name)
             if target.isEnabledFor(value.levelno):
                 target.handle(value)
-        elif kind == "ended":
-            self._running.pop(name)
         else:
             self._outcomes[name] = kind, value
-            self._busy.discard(name)
-            if kind == "failed":
-                self._waiting.clear()
 
     def __exit__(self, *_: object) -> None:
-        self._waiting.clear()
-        self._on_event = lambda event: None
         try:
-            if self._busy:
+            self._waiting.clear()
+            self._on_event = lambda event: None
+            if self._busy and not self._stopped:
                 logger.warning("Waiting for %s to finish. Press Ctrl-C to stop now.", ", ".join(sorted(self._busy)))
-            # An interrupt can lose a message, so the end of the listeners counts and not what they sent.
-            while any(listener.is_alive() for _, listener in list(self._running.values())) or not self._messages.empty():
+            while any(thread.is_alive() for thread in self._threads) or not self._messages.empty():
                 self._handle_message()
         except BaseException:
-            for process, listener in self._running.values():
-                if process.returncode is None:
-                    _kill_group(process.pid)
-                listener.join(5)
+            self._stop()
+            for thread in self._threads:
+                if thread.is_alive():
+                    thread.join(5)
             raise
         finally:
+            if self._own_signal:
+                signal.signal(signal.SIGINT, signal.default_int_handler)
             shutil.rmtree(self.folder, ignore_errors=True)
             self._scratch.cleanup()
 
 
-def _lost(name: str, code: int) -> str:
-    hint = " The system may have run out of memory: use fewer jobs (-j)." if code == -9 else ""
-    return f"The process that ran {name} ended unexpectedly (exit code {code}).{hint}"
-
-
 def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseException:
-    """The exception of a worker with its type, message and attributes; a RunnerError if it cannot be rebuilt."""
+    """The exception of a worker with its type, message and attributes; a RunnerError if it cannot be loaded."""
     error: BaseException = runner.RunnerError(text)
     with suppress(Exception):
         loaded = pickle.loads(content)
-        if isinstance(loaded, OSError):
+        if isinstance(loaded, BaseException):
             error = loaded
         else:
             kind, args, attributes = loaded
-            # The constructor may expect other arguments than the ones the exception keeps.
             rebuilt = BaseException.__new__(kind)
             BaseException.__init__(rebuilt, *args)
             vars(rebuilt).update(attributes)
@@ -212,11 +259,15 @@ def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseExc
 
 
 def _pack(exc: Exception) -> tuple[str, str, Any, bytes]:
-    attributes = vars(exc).copy()
-    step_result = attributes.pop("step_result", None)
+    step_result = vars(exc).pop("step_result", None)
     content = b""
     with suppress(Exception):  # an attribute may not allow pickling
-        content = pickle.dumps(exc if isinstance(exc, OSError) else (type(exc), exc.args, attributes))
+        content = pickle.dumps((type(exc), exc.args, vars(exc)))
+    with suppress(Exception):
+        whole = pickle.dumps(exc)
+        # A constructor that expects other arguments than the exception keeps gives another message, or fails.
+        if str(pickle.loads(whole)) == str(exc):
+            content = whole
     return str(exc) or type(exc).__name__, traceback.format_exc(), step_result, content
 
 
@@ -231,17 +282,21 @@ def _main(lock_path: str) -> None:
     os.close(empty)
     os.dup2(2, 1)
     writing = threading.Lock()
+    finished = False
 
     def send(kind: str, value: Any) -> None:
+        nonlocal finished
         content = pickle.dumps((kind, value))
         with writing:
-            outbox.write(content)
-            outbox.flush()
+            if not finished:  # "done" or "failed" is the last message, whatever threads and exit handlers do
+                finished = kind in ("done", "failed")
+                outbox.write(content)
+                outbox.flush()
 
-    send("ready", None)
     try:
-        level, function, args = pickle.load(inbox)
-    except EOFError:  # the parent is gone already
+        send("ready", None)
+        level, parent_scratch, scratch, function, args = pickle.load(inbox)
+    except (EOFError, BrokenPipeError, pickle.UnpicklingError):  # the parent is gone already
         return
 
     def end_with_parent() -> None:
@@ -255,7 +310,10 @@ def _main(lock_path: str) -> None:
     logging.getLogger().addHandler(handler)
     logging.getLogger("opengams").setLevel(level)
     try:
-        value = function(*args, on_event=lambda event: send("event", event))
+        # Links are followed, so that no scenario can write into the files of another one.
+        shutil.copytree(parent_scratch, scratch, ignore_dangling_symlinks=True)
+        with preprocessor.use_scratch_dir(str(scratch)):
+            value = function(*args, on_event=lambda event: send("event", event))
     except Exception as exc:
         send("failed", _pack(exc))
     else:

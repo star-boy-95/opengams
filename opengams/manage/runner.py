@@ -28,7 +28,6 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
-from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
@@ -43,7 +42,6 @@ from opengams.ir import (
     accurate_residual,
     verify_primal_feasibility,
 )
-from opengams.lang import preprocessor
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime, SolveRecord
@@ -568,10 +566,10 @@ def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
     return None
 
 
-def _compute_workspace_manifest_sha256(run_dir: Path, *, include_scratch: bool = True) -> str:
+def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     """Hash all non-output regular files inside ``run_dir/workspace/`` for ``--resume`` integrity.
 
-    Hashes ``run_dir/workspace/`` and any opt-in baseline scratch checkpoint (not transient ``workspace_scenarios/`` copies, which
+    Hashes ONLY ``run_dir/workspace/`` (not transient ``workspace_scenarios/`` copies, which
     are regenerated from ``workspace/`` on resume) so SIGKILL mid-scenario never invalidates a
     clean workspace checkpoint. Excludes ONLY:
       - Exact top-level auto-generated ``fromGuiToRun.gms`` (nested ``sub/fromGuiToRun.gms`` IS hashed)
@@ -595,41 +593,25 @@ def _compute_workspace_manifest_sha256(run_dir: Path, *, include_scratch: bool =
     if not ws_root.is_dir():
         return hashlib.sha256(b"").hexdigest()
 
-    baseline_scratch = run_dir / ".baseline-scratch"
-    if baseline_scratch.is_symlink() or (baseline_scratch.exists() and not baseline_scratch.is_dir()):
-        raise TrustError(f"Invalid baseline scratch directory {baseline_scratch}. Start a new run with -j 1.")
-
     entries: list[tuple[str, Path]] = []
-    roots = (ws_root, baseline_scratch) if include_scratch and baseline_scratch.is_dir() else (ws_root,)
-    walks = (os.walk(root, onerror=raise_unreadable, followlinks=False) for root in roots)
-    for dirpath, dirnames, filenames in chain.from_iterable(walks):
+    for dirpath, dirnames, filenames in os.walk(ws_root, onerror=raise_unreadable, followlinks=False):
         cur = Path(dirpath)
-        in_scratch = cur.is_relative_to(baseline_scratch)
-        rel_dir_parts = () if in_scratch else cur.relative_to(ws_root).parts
+        rel_dir_parts = cur.relative_to(ws_root).parts
         in_output_top_dir = bool(rel_dir_parts) and rel_dir_parts[0].lower() in output_top_dirs
         kept: list[str] = []
         for d in sorted(dirnames):
             low_d = d.lower()
-            if not in_scratch and low_d in excluded_any_dirs:
+            if low_d in excluded_any_dirs:
                 continue
             dpath = cur / d
             if dpath.is_symlink():
-                if in_scratch:
-                    raise TrustError(f"Symlink in baseline scratch: {dpath}. Start a new run with -j 1.")
                 raise TrustError(f"Refusing to resume: symlinked directory in workspace: {dpath}")
             kept.append(d)
         dirnames[:] = kept
         for fname in sorted(filenames):
             fpath = cur / fname
             if fpath.is_symlink():
-                if in_scratch:
-                    raise TrustError(f"Symlink in baseline scratch: {fpath}. Start a new run with -j 1.")
                 raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
-            if in_scratch:
-                if not fpath.is_file():
-                    raise TrustError(f"Refusing to use non-regular baseline scratch file {fpath}")
-                entries.append(("../" + fpath.relative_to(run_dir).as_posix(), fpath))
-                continue
             rel_posix = fpath.relative_to(ws_root).as_posix()
             # Exclude ONLY exact top-level generated fromGuiToRun.gms (never nested files!)
             if rel_posix.lower() == "fromguitorun.gms":
@@ -648,14 +630,8 @@ def _compute_workspace_manifest_sha256(run_dir: Path, *, include_scratch: bool =
     h = hashlib.sha256()
     for rel_posix, path in entries:
         rel = rel_posix.encode("utf-8")
-        with path.open("rb") as stream:
-            size = os.fstat(stream.fileno()).st_size
-            h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{size}:".encode("ascii"))
-            for chunk in iter(lambda: stream.read(64 * 1024), b""):
-                h.update(chunk)
-            if stream.tell() != size:
-                raise TrustError(f"File size changed while hashing workspace: {path}")
-        h.update(b"\n")
+        data = path.read_bytes()
+        h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
     return h.hexdigest()
 
 
@@ -1281,33 +1257,8 @@ def _execute_step(
     return result, ctx, canonical_gdx
 
 
-@contextmanager
-def _isolated_scratch(checkpoint: Path, parent: Optional[Path] = None) -> Iterator[str]:
-    """Run the model with a temporary scratch folder of its own that starts as a copy of ``checkpoint``."""
-    with tempfile.TemporaryDirectory(prefix="opengams-", dir=parent) as scratch:
-        if checkpoint.is_dir():
-            shutil.copytree(checkpoint, scratch, dirs_exist_ok=True)
-        with preprocessor.use_scratch_dir(scratch):
-            yield scratch
-
-
-def _replace_folder(folder: Path, source: Optional[Path] = None) -> None:
-    """Make ``folder`` a copy of ``source``, or remove it. An interruption never leaves half a folder in place."""
-    if source is None and not folder.exists():
-        return
-    with tempfile.TemporaryDirectory(prefix=".discarded-", dir=folder.parent, ignore_cleanup_errors=True) as aside:
-        new, old = Path(aside) / "new", Path(aside) / "old"
-        if source is not None:
-            shutil.copytree(source, new, symlinks=True)  # a symlink is refused later, by name
-        if folder.exists():
-            folder.replace(old)
-        if source is not None:
-            new.replace(folder)
-
-
 def _run_scenario_worker(
-    source: Path, workdir: Path, artifacts: Path, baseline_scratch: Path, scratch: Path,
-    step_args: dict[str, Any], *, on_event: Callable[[ProgressEvent], Any],
+    source: Path, workdir: Path, artifacts: Path, step_args: dict[str, Any], *, on_event: Callable[[ProgressEvent], Any],
 ) -> tuple[StepResult, ProgressEvent]:
     events: list[ProgressEvent] = []
 
@@ -1316,11 +1267,10 @@ def _run_scenario_worker(
         (events.append if event.event == "step_completed" else on_event)(event)
 
     _copy_clean_workspace(source, workdir)
-    with _isolated_scratch(baseline_scratch, scratch):
-        result, _, _ = _execute_step(
-            **step_args, workdir=workdir, logs_dir=artifacts / "logs",
-            outputs_dir=artifacts / "outputs", progress_callback=progress,
-        )
+    result, _, _ = _execute_step(
+        **step_args, workdir=workdir, logs_dir=artifacts / "logs",
+        outputs_dir=artifacts / "outputs", progress_callback=progress,
+    )
     return result, events[0]
 
 
@@ -1488,7 +1438,7 @@ def _run_sensitivity_draw(
     k: int, *, seed: int, sens_root: Path, proj_info: _ResolvedProject,
     sam_path: Optional[Union[Path, str]], sam_file_arg: Optional[str],
     country: str, to_year: int, run_id: str, started: float,
-    epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str],
+    epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str], on_event: Any = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
     pert_seed = int(seed) + k * 997
     rng = random.Random(pert_seed)
@@ -1636,21 +1586,6 @@ def _run_sensitivity_draw(
     }, pert_outputs
 
 
-def _run_isolated_sensitivity_draw(
-    draw: Callable[[int], tuple[dict[str, Any], dict[tuple[str, str], float]]],
-    baseline_scratch: Path,
-    sens_root: Path,
-    k: int,
-    scratch: Optional[Path] = None,
-    on_event: Any = None,
-) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
-    pert_dir = sens_root / f"pert_{k}"
-    if pert_dir.exists():
-        shutil.rmtree(pert_dir)
-    with _isolated_scratch(baseline_scratch, scratch):
-        return draw(k)
-
-
 def run_sam_sensitivity(
     project_dir: Union[Path, str],
     run_dir: Union[Path, str],
@@ -1741,24 +1676,28 @@ def run_sam_sensitivity(
     sector_shifts: dict[str, float] = {sec: 0.0 for sec in all_sectors}
 
     draw = partial(
-        _run_sensitivity_draw, seed=seed, sens_root=sens_root, proj_info=proj_info,
+        _run_sensitivity_draw, seed=seed, proj_info=proj_info,
         sam_path=sam_path, sam_file_arg=sam_file_arg, country=country, to_year=to_year,
         run_id=run_id or rdir.name, started=started, epsilon=epsilon, obj_rel_tol=obj_rel_tol,
         sector_symbols=tuple(sector_symbols),
     )
     count = int(num_perturbations)
+    names = [f"sensitivity draw {k + 1}" for k in range(count)]
     with ExitStack() as stack:
-        parallel = jobs > 1 and count > 1
-        if jobs > 1:
-            draw = partial(_run_isolated_sensitivity_draw, draw, rdir / ".baseline-scratch", sens_root)
-        names = [f"sensitivity draw {k + 1}" for k in range(count)]
+        parallel = jobs > 1 and count > 0
         if parallel:
             workers = stack.enter_context(Workers(rdir, jobs, lambda event: None))
             for k, name in enumerate(names):
-                workers.add(name, draw, k, workers.scratch)
+                workers.add(name, partial(draw, sens_root=workers.folder), k)
+            workers.start()
 
         for k, name in enumerate(names):
-            record, pert_outputs = workers.result(name) if parallel else draw(k)
+            if parallel:
+                record, pert_outputs = workers.result(name)
+                if record["error"]:
+                    record["error"] = record["error"].replace(str(workers.folder), str(sens_root))
+            else:
+                record, pert_outputs = draw(k, sens_root=sens_root)
             pert_max_shift = 0.0
             for (sec, yr), nom_val in nominal_outputs.items():
                 if abs(nom_val) < min_level:
@@ -1788,6 +1727,12 @@ def run_sam_sensitivity(
                         elapsed_seconds=time.perf_counter() - started,
                     ),
                 )
+
+        if parallel:  # the files of an earlier run stay until all new ones are ready
+            for k in range(count):
+                if (sens_root / f"pert_{k}").exists():
+                    (sens_root / f"pert_{k}").replace(workers.folder / f"old_{k}")
+                (workers.folder / f"pert_{k}").replace(sens_root / f"pert_{k}")
 
     flagged: list[FlaggedSector] = []
     for sec in sorted(sector_shifts, key=lambda s: sector_shifts[s], reverse=True):
@@ -2098,10 +2043,6 @@ def run_project(
                 f"({str(prior_manifest)[:12]} != {live_manifest_sha256[:12]}). Start a new run instead."
             )
         remove_old_workers(run_dir)
-        for leftover in run_dir.glob(".discarded-*"):
-            shutil.rmtree(leftover, ignore_errors=True)
-        if state.get("status") == "completed":
-            _replace_folder(run_dir / ".baseline-scratch")  # the run was stopped while it removed this
         workspace_dir = run_dir / "workspace"
         if not workspace_dir.is_dir():
             _copy_clean_workspace(project.model_dir, workspace_dir)
@@ -2247,8 +2188,7 @@ def run_project(
         return None
 
     parallel_scenarios = []
-    # Scenario names share filesystem paths on case-insensitive hosts.
-    if jobs > 1 and len({sc.casefold() for sc in safe_scenarios}) == len(safe_scenarios):
+    if jobs > 1:
         parallel_scenarios = [
             (idx, name, scenario)
             for idx, (name, kind, scenario) in enumerate(step_plan, start=1)
@@ -2269,9 +2209,6 @@ def run_project(
         parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
-    baseline_scratch = run_dir / ".baseline-scratch"
-    isolated_scratch = baseline_scratch.is_dir() or jobs > 1
-    own_scratch: Optional[str] = None  # of the data and baseline steps
     workers: Optional[Workers] = None
     with ExitStack() as stack:
         for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
@@ -2312,7 +2249,7 @@ def run_project(
             state["updated_at"] = _utc_now_iso()
             _atomic_write_json(run_dir / STATE_FILENAME, state)
 
-            parallel_step = step_kind == "scenario" and len(parallel_scenarios) > 1
+            parallel_step = step_kind == "scenario" and jobs > 1
 
             # Isolate each scenario inside its own workspace copy of the post-baseline workspace;
             # if resuming an incomplete 'data' step, start from a fresh clean model/ copy.
@@ -2349,15 +2286,18 @@ def run_project(
                 completed_event = None
                 if parallel_step:
                     if workers is None:
-                        workers = stack.enter_context(Workers(run_dir, jobs, parallel_progress))
+                        # Scenario names share filesystem paths on case-insensitive hosts.
+                        distinct = len({name.casefold() for name in safe_scenarios}) == len(safe_scenarios)
+                        workers = stack.enter_context(Workers(run_dir, jobs if distinct else 1, parallel_progress))
                         for planned_index, name, scenario in parallel_scenarios:
                             # Models can refer to their own workspace by name as well as by depth.
                             assert scenario is not None
                             workers.add(
                                 name, _run_scenario_worker, workspace_dir, run_dir / "workspace_scenarios" / scenario,
-                                workers.folder / str(planned_index), baseline_scratch, workers.scratch,
+                                workers.folder / str(planned_index),
                                 dict(step_args, step_index=planned_index, step_name=name, scenario=scenario),
                             )
+                        workers.start()
                     try:
                         sres, completed_event = workers.result(step_name)
                     except BaseException as exc:
@@ -2367,19 +2307,10 @@ def run_project(
                     _publish_worker_files(sres, run_dir)
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
                 else:
-                    with ExitStack() as step_stack:
-                        if isolated_scratch and step_kind == "scenario":
-                            step_stack.enter_context(_isolated_scratch(baseline_scratch))
-                        elif isolated_scratch and own_scratch is None:
-                            if step_kind == "data":
-                                _replace_folder(baseline_scratch)
-                            own_scratch = stack.enter_context(_isolated_scratch(baseline_scratch))
-                        sres, _, out_gdx = _execute_step(
-                            **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
-                            progress_callback=progress_callback,
-                        )
-                        if own_scratch is not None and step_kind != "scenario":
-                            _replace_folder(baseline_scratch, Path(own_scratch))
+                    sres, _, out_gdx = _execute_step(
+                        **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
+                        progress_callback=progress_callback,
+                    )
                 step_results[step_name] = sres
                 if step_kind == "baseline" and out_gdx is not None:
                     baseline_gdx = out_gdx
@@ -2554,11 +2485,7 @@ def run_project(
     state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
     state["scenario_gdxs"] = {k: str(v) for k, v in scenario_gdxs.items()}
     state["provenance_path"] = str(provenance_path)
-    if isolated_scratch:
-        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir, include_scratch=False)
     _atomic_write_json(run_dir / STATE_FILENAME, state)
-    if isolated_scratch:
-        _replace_folder(baseline_scratch)
 
     _emit_progress(
         progress_callback,

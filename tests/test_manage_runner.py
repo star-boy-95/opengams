@@ -8,7 +8,6 @@ fast with zero third-party dependencies.
 from __future__ import annotations
 
 import errno
-import hashlib
 import io
 import json
 import os
@@ -17,14 +16,13 @@ import subprocess
 import sys
 import tempfile
 import time
-import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from opengams._version import __version__
-from opengams.errors import EvaluationError, OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import GdxFile
 from opengams.ir import OptimizationProblem, SolveResult
 from opengams.manage.provenance import (
@@ -54,6 +52,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
+from opengams.manage.workers import FOLDER
 from opengams.solvers.registry import solve_problem
 
 
@@ -649,6 +648,10 @@ class TestImmutableRunsAndProgress(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+def _return(value: str, on_event: Any) -> str:
+    return value
+
+
 class TestParallelManage(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -704,50 +707,23 @@ $endif
         self.assertIs(type(errors[0]), type(errors[1]))
         self.assertEqual(errors[0].strerror, errors[1].strerror)
 
-    def test_parallel_scratch_manifest_streams_with_unchanged_encoding(self) -> None:
-        from opengams.manage.runner import _compute_workspace_manifest_sha256
-
-        run_dir = self.project.parent / "hash-run"
-        (run_dir / "workspace").mkdir(parents=True)
-        scratch = run_dir / ".baseline-scratch"
-        scratch.mkdir()
-        size = 8 * 1024 * 1024
-        expected = hashlib.sha256()
-        for name in ("a.gdx", "b.gdx"):
-            with (scratch / name).open("wb") as stream:
-                stream.truncate(size)
-            rel = f"../.baseline-scratch/{name}"
-            expected.update(f"{len(rel)}:{rel}\0{size}:".encode())
-            expected.update(bytes(size))
-            expected.update(b"\n")
-        tracemalloc.start()
-        try:
-            digest = _compute_workspace_manifest_sha256(run_dir)
-            _, peak = tracemalloc.get_traced_memory()
-        finally:
-            tracemalloc.stop()
-        self.assertEqual(digest, expected.hexdigest())
-        self.assertLess(peak, 1024 * 1024)
-
-    def test_parallel_copies_only_this_runs_baseline_scratch(self) -> None:
+    @unittest.skipIf(os.name == "nt", "needs a POSIX shell")
+    def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
         from opengams.lang.preprocessor import use_scratch_dir
 
         self._append_run_code("""
-$if exist "%gams.scrdir%unrelated.txt" $abort unrelated scratch was copied
 $iftheni %task%==Baseline
-execute_unload '%gams.scrdir%probe.gdx', shock_val;
+$call echo 7 > %gams.scrdir%probe.txt; ln -s %gams.scrdir%probe.txt %gams.scrdir%link.txt; ln -s missing %gams.scrdir%dangling
 $else
-$if not exist "%gams.scrdir%probe.gdx" $abort missing baseline scratch file
-$if exist "%gams.scrdir%scenario.gdx" $abort scenario scratch was shared
-execute_unload '%gams.scrdir%scenario.gdx', shock_val;
+$if exist "%gams.scrdir%scenario.txt" $abort scenario scratch was shared
+$call cp %gams.scrdir%link.txt %gams.scrdir%scenario.txt; echo %shk_file% > %gams.scrdir%link.txt
 $endif
 """)
-        with tempfile.TemporaryDirectory() as unrelated_scratch:
-            (Path(unrelated_scratch) / "unrelated.txt").touch()
-            with use_scratch_dir(unrelated_scratch):
-                result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
+        with tempfile.TemporaryDirectory() as scratch, use_scratch_dir(scratch):
+            result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
+            self.assertEqual((Path(scratch) / "probe.txt").read_text(), "7\n")
+            self.assertFalse((Path(scratch) / "scenario.txt").exists())
         self.assertEqual(list(result.scenario_gdxs), ["numtest", "extra"])
-        self.assertFalse((result.run_dir / ".baseline-scratch").exists())
 
     def test_parallel_sensitivity_draws_isolate_baseline_scratch(self) -> None:
         self._append_run_code("""
@@ -770,37 +746,6 @@ $endif
         self.assertTrue(single.sam_sensitivity.to_dict()["perturbations"][0]["solved"])
         self.assertTrue(all(d["solved"] for d in two.sam_sensitivity.to_dict()["perturbations"]))
         self.assertEqual(four.sam_sensitivity.to_dict(), two.sam_sensitivity.to_dict())
-        self.assertFalse((two.run_dir / ".baseline-scratch").exists())
-        self.assertFalse((four.run_dir / ".baseline-scratch").exists())
-
-    def test_scratch_survives_failure_to_commit_final_checkpoint(self) -> None:
-        from opengams.manage import runner
-
-        write = runner._atomic_write_json
-
-        def fail_completion(path, state):
-            if path.name == STATE_FILENAME and state.get("status") == "completed":
-                raise OSError("checkpoint write failed")
-            write(path, state)
-
-        with mock.patch.object(runner, "_atomic_write_json", fail_completion):
-            with self.assertRaisesRegex(OSError, "checkpoint write failed"):
-                run_project(self.project, scenarios=(), jobs=2, **self.options)
-        run_dir, = (self.project / "runs").iterdir()
-        self.assertTrue((run_dir / ".baseline-scratch").is_dir())
-
-    def test_parallel_rejects_baseline_scratch_symlink_with_serial_workaround(self) -> None:
-        from opengams.lang.preprocessor import scratch_dir
-
-        def make_symlink(event):
-            if event.event == "step_started" and event.step == "baseline":
-                (Path(scratch_dir()) / "alias").symlink_to("missing")
-
-        with self.assertRaisesRegex(TrustError, r"Symlink in baseline scratch: .*alias.*-j 1"):
-            run_project(self.project, jobs=2, progress_callback=make_symlink, **self.options)
-        run_dir, = (self.project / "runs").iterdir()
-        self.assertTrue((run_dir / ".baseline-scratch" / "alias").is_symlink())
-        self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "failed")
 
     def test_cli_default_stops_before_later_scenario_side_effects(self) -> None:
         from opengams.cli import main
@@ -827,7 +772,6 @@ $endif
         self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
         self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
         self.assertFalse((run_dir / "workspace_scenarios" / "extra").exists())
-        self.assertFalse((run_dir / ".baseline-scratch").exists())
         provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
         self.assertNotIn("jobs", provenance["settings"])
         self.assertNotIn("scenario:extra", provenance["steps"])
@@ -862,7 +806,7 @@ $endif
         self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
         self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
         self.assertFalse((run_dir / "outputs" / "scenario_extra.gdx").exists())
-        self.assertFalse((run_dir / ".workers").exists())
+        self.assertFalse((run_dir / FOLDER).exists())
         provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
         self.assertEqual(provenance["settings"]["jobs"], 3)
         self.assertNotIn("scenario:extra", provenance["steps"])
@@ -873,15 +817,25 @@ $endif
         self.assertTrue(resumed.steps["scenario:first"].resumed_from_checkpoint)
         self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
 
-    def _start_blocked_run(self) -> tuple[subprocess.Popen[str], list[int]]:
-        """Start three scenarios with two workers from a plain script; return it and the processes of both workers."""
+    def _block_scenarios(self) -> None:
+        """Scenarios write the numbers of their worker and of a program it started, then wait."""
+        # $PPID is the worker only in the shell that runs $call itself, not in one started from there.
         self._append_run_code("""
 $iftheni not %task%==Baseline
 $ifthen not exist "../../../../go"
-$call sh -c 'echo $PPID $$ > ../../../../%shk_file%.tmp; mv ../../../../%shk_file%.tmp ../../../../%shk_file%.pids; exec sleep 100'
+$call echo $PPID $$ > ../../../../%shk_file%.tmp; mv ../../../../%shk_file%.tmp ../../../../%shk_file%.pids; exec sleep 100
 $endif
 $endif
 """)
+
+    def _blocked_pids(self) -> list[int]:
+        files = [self.project / "one.pids", self.project / "two.pids"]
+        self._wait_until(lambda: all(f.exists() for f in files))
+        return [int(pid) for f in files for pid in f.read_text().split()]
+
+    def _start_blocked_run(self) -> tuple[subprocess.Popen[str], list[int]]:
+        """Start three scenarios with two workers from a plain script; return it and the processes of both workers."""
+        self._block_scenarios()
         script = self.project / "run_it.py"  # without a __main__ guard, on purpose
         script.write_text(
             f"import sys; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\ntry:\n"
@@ -897,9 +851,7 @@ $endif
         )
         self.addCleanup(run.communicate)
         self.addCleanup(run.kill)
-        files = [self.project / "one.pids", self.project / "two.pids"]
-        self._wait_until(lambda: run.poll() is not None or all(f.exists() for f in files))
-        return run, [int(pid) for f in files for pid in f.read_text().split()]
+        return run, self._blocked_pids()
 
     def _wait_until(self, condition) -> None:
         deadline = time.monotonic() + 60
@@ -919,11 +871,11 @@ $endif
         self._wait_until(lambda: not any(map(self._alive, pids)))
         self.assertFalse((self.project / "three.pids").exists())
         run_dir, = (self.project / "runs").iterdir()
-        self.assertTrue(list((run_dir / ".workers").glob("*.lock")))
+        self.assertTrue(list((run_dir / FOLDER).glob("*.lock")))
         (self.project / "go").touch()
         resumed = run_project(self.project, resume_dir=run_dir, **dict(self.options, to_year=2015))
         self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
-        self.assertFalse((run_dir / ".workers").exists())
+        self.assertFalse((run_dir / FOLDER).exists())
 
     @unittest.skipIf(os.name == "nt", "needs POSIX signals")
     def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
@@ -941,7 +893,7 @@ $endif
         self.assertFalse((self.project / "three.pids").exists())
         self.assertEqual(list((self.project / "temporary").iterdir()), [])
         run_dir, = (self.project / "runs").iterdir()
-        self.assertFalse((run_dir / ".workers").exists())
+        self.assertFalse((run_dir / FOLDER).exists())
         self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
 
     @unittest.skipIf(os.name == "nt", "needs a POSIX shell")
@@ -950,39 +902,94 @@ $endif
 
         self._append_run_code("""
 $iftheni %shk_file%==numtest
-$call sh -c '[ -d ../../.workers ] || exit 0; echo $$ > ../../../../program; kill -9 $PPID; exec sleep 100'
+$call [ -d ../../.opengams-parallel ] || exit 0; echo $$ > ../../../../program; kill -9 $PPID; exec sleep 100
 $endif
 $iftheni %shk_file%==first
-$call sh -c '[ -d ../../.workers ] || exit 0; i=0; until [ -e ../../.workers/dead ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done'
+$call [ -d ../../.opengams-parallel ] || exit 0; i=0; until [ -e ../../.opengams-parallel/dead ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done
 $endif
 """)
-        from opengams.manage import workers
+        from opengams.manage.workers import Workers
 
-        lost = workers._lost
+        run_one = Workers._run
 
-        def signal_death(name: str, code: int) -> str:
-            run_dir, = (self.project / "runs").iterdir()
-            (run_dir / ".workers" / "dead").touch()  # the first scenario still runs when the second one dies
-            return lost(name, code)
+        def run_and_signal(workers: Workers, name: str, task: bytes) -> tuple[str, Any]:
+            outcome = run_one(workers, name, task)
+            if name == "scenario:numtest":
+                (workers.folder / "dead").touch()  # the first scenario still runs when the second one dies
+            return outcome
 
-        with mock.patch.object(workers, "_lost", signal_death), mock.patch("sys.stderr", io.StringIO()) as stderr:
+        with mock.patch.object(Workers, "_run", run_and_signal), mock.patch("sys.stderr", io.StringIO()) as stderr:
             status = main(["manage", "run", str(self.project), "--country", "SYN", "--to", "2015", "--jobs", "2",
                            "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
         self.assertEqual(status, 2)
         self.assertFalse(self._alive(int((self.project / "program").read_text())))
-        self.assertIn("OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code -9).",
+        self.assertIn("OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code -9). "
+                      "The system may have run out of memory",
                       stderr.getvalue())
         run_dir, = (self.project / "runs").iterdir()
         state = json.loads((run_dir / STATE_FILENAME).read_text())
         self.assertEqual({name: step["status"] for name, step in state["steps"].items() if ":" in name},
                          {"scenario:first": "completed", "scenario:numtest": "failed", "scenario:extra": "pending"})
         self.assertFalse((run_dir / "workspace_scenarios" / "extra").exists())  # not started after the failure
-        self.assertFalse((run_dir / ".workers").exists())
+        self.assertFalse((run_dir / FOLDER).exists())
+
+    def test_nothing_after_the_result_of_a_scenario_counts(self) -> None:
+        self._append_run_code("""
+$iftheni %shk_file%==one
+$onEmbeddedCode Python:
+import atexit, logging, threading
+late = lambda: logging.getLogger("opengams.test").warning("late")
+threading.Thread(target=lambda: (threading.main_thread().join(), late())).start()
+atexit.register(late)
+$offEmbeddedCode
+$endif
+""")
+        result = run_project(self.project, scenarios=("one", "two", "three"), jobs=2, **self.options)
+        self.assertEqual(list(result.scenario_gdxs), ["one", "two", "three"])
+
+    def test_worker_that_exits_or_never_ran_gives_an_error(self) -> None:
+        from opengams.manage import workers
+
+        with mock.patch.object(workers, "_START", "import os; os._exit(1)"):
+            with workers.Workers(self.project, 1, print) as pool:
+                pool.add("one", print)
+                pool.start()
+                with self.assertRaisesRegex(RunnerError, r"ran one ended unexpectedly \(exit code 1\)\.$"):
+                    pool.result("one")
+                with self.assertRaisesRegex(RunnerError, "two did not run"):
+                    pool.result("two")
+
+    def test_workers_find_the_package_after_a_change_of_folder(self) -> None:
+        from opengams.manage.workers import Workers
+
+        root = Path(__file__).resolve().parents[1]
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.project)
+        others = [entry for entry in sys.path if entry and Path(entry).resolve() != root]
+        with mock.patch.object(sys, "path", ["", *others]), Workers(self.project, 1, print) as workers:
+            workers.add("one", _return, "value")
+            workers.start()
+            self.assertEqual(workers.result("one"), "value")
+
+    def test_exceptions_survive_the_way_to_the_parent(self) -> None:
+        from opengams.manage.workers import _pack, _restore
+
+        located = EvaluationError("wrong", 3)
+        located.locate(SourceOrigin("run.gms", 7))
+        errors = [located, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), ImportError("no", name="x"),
+                  SyntaxError("bad", ("f.py", 1, 2, "x y")), FileNotFoundError(errno.ENOENT, "gone", "a.gdx")]
+        for error in errors:
+            with self.subTest(type(error).__name__):
+                restored = _restore(*_pack(error))
+                self.assertIs(type(restored), type(error))
+                self.assertEqual((str(restored), restored.args, vars(restored)), (str(error), error.args, vars(error)))
+                for name in ("filename", "name", "reason", "lineno"):
+                    self.assertEqual(getattr(restored, name, None), getattr(error, name, None))
 
     def test_old_workers_block_a_resume(self) -> None:
         from opengams.manage.workers import _lock, remove_old_workers
 
-        folder = self.project / ".workers"
+        folder = self.project / FOLDER
         folder.mkdir()
         held = _lock(folder / "1.lock")
         assert held is not None
@@ -992,41 +999,112 @@ $endif
         remove_old_workers(self.project, seconds=0)
         self.assertFalse(folder.exists())
 
-    @unittest.skipIf(os.name == "nt", "needs POSIX permissions")
-    def test_finished_parallel_run_can_be_resumed(self) -> None:
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_two_quick_ctrl_c_end_the_workers(self) -> None:
         from opengams.manage import runner
 
+        self._block_scenarios()
+        write = runner._atomic_write_json
+        pids = []
+
+        def first(event: ProgressEvent) -> None:
+            if event.event == "step_started" and event.step == "scenario:one":
+                pids.extend(self._blocked_pids())
+                signal.raise_signal(signal.SIGINT)
+
+        def second(path: Path, content: Any) -> None:
+            write(path, content)
+            if content.get("status") == "interrupted":  # before the message that the run waits
+                signal.raise_signal(signal.SIGINT)
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        with (
+            mock.patch.object(runner, "_atomic_write_json", second),
+            self.assertNoLogs("opengams.manage.workers"),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            run_project(self.project, scenarios=("one", "two"), jobs=2, progress_callback=first, **self.options)
+        self.assertFalse(any(map(self._alive, pids)))
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
+        run_dir, = (self.project / "runs").iterdir()
+        self.assertFalse((run_dir / FOLDER).exists())
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_worker_that_starts_during_an_interrupt_is_ended(self) -> None:
+        from opengams.manage.workers import Workers
+
+        popen = subprocess.Popen
+        started = []
+
+        def start(*args: Any, **options: Any) -> subprocess.Popen[bytes]:
+            started.append(popen(*args, **options))
+            for done in (lambda: workers._interrupted, lambda: workers._stopped):  # Ctrl-C twice
+                os.kill(os.getpid(), signal.SIGINT)
+                self._wait_until(done)
+            return started[0]
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        with mock.patch("subprocess.Popen", start), self.assertRaises(KeyboardInterrupt):
+            with Workers(self.project, 1, print) as workers:
+                workers.add("one", print)
+                workers.start()
+                workers.result("one")
+        self.assertEqual([process.returncode for process in started], [-signal.SIGKILL])
+
+    def test_interrupted_baseline_resumes(self) -> None:
+        def interrupt(event: ProgressEvent) -> None:
+            if event.event == "step_completed" and event.step == "baseline":
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            run_project(self.project, scenarios=("one", "two"), jobs=2, progress_callback=interrupt, **self.options)
+        run_dir, = (self.project / "runs").iterdir()
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
+        self.assertTrue(resumed.steps["data"].resumed_from_checkpoint)
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
+
+    def test_sensitivity_of_a_finished_run_can_be_repeated(self) -> None:
         self._append_run_code("""
 $iftheni %task%==Baseline
-$call sh -c 'mkdir %gams.scrdir%fixed; echo 1 > %gams.scrdir%fixed/f; chmod 555 %gams.scrdir%fixed'
+$if exist "../state.json" execute_unload '%gams.scrdir%probe.gdx', shock_val;
+$if not exist "../state.json" $if not exist "%gams.scrdir%probe.gdx" $abort missing baseline scratch
 $endif
 """)
-        options = dict(self.options, to_year=2015, jobs=2)
-        replace = runner._replace_folder
+        options = dict(self.options, to_year=2015, sam_sensitivity=True, sensitivity_perturbations=2,
+                       sensitivity_epsilon=0.05)
+        run_dir = run_project(self.project, scenarios=("one", "two"), jobs=2, **options).run_dir
+        of_the_user = [run_dir / name / "notes.txt" for name in (".workers", ".discarded-notes", ".baseline-scratch")]
+        for path in of_the_user:
+            path.parent.mkdir()
+            path.touch()
 
-        def stop(folder: Path, source: Any = None) -> None:
-            state = json.loads((folder.parent / STATE_FILENAME).read_text())
-            if state["status"] == "completed":
-                (folder / "late.txt").touch()
-                raise KeyboardInterrupt
-            replace(folder, source)
+        def draws() -> dict[Path, tuple[int, bytes]]:
+            files = [p for p in (run_dir / "sensitivity").rglob("*") if p.is_file()]
+            return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in files}
 
-        for interrupted in (False, True):
-            prior = set((self.project / "runs").glob("*"))
-            if interrupted:
-                with mock.patch.object(runner, "_replace_folder", stop), self.assertRaises(KeyboardInterrupt):
-                    run_project(self.project, **options)
-            else:
-                run_project(self.project, **options)
-            run_dir, = set((self.project / "runs").iterdir()) - prior
-            self.assertEqual((run_dir / ".baseline-scratch").exists(), interrupted)
-            resumed = run_project(self.project, resume_dir=run_dir, **dict(options, trust_model=False))
+        before = draws()
+        with (
+            mock.patch("opengams.manage.workers.Workers.result", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            run_project(self.project, resume_dir=run_dir, jobs=2, **options)
+        self.assertEqual(draws(), before)
+        for jobs in (1, 2):
+            resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
             self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))
-            self.assertEqual([p.name for p in run_dir.glob(".*")], [])
+            self.assertEqual([d["solved"] for d in resumed.sam_sensitivity.to_dict()["perturbations"]], [True, True])
+            self.assertTrue(all(path.exists() for path in of_the_user))
+            self.assertFalse((run_dir / FOLDER).exists())
+        after = draws()
+        self.assertEqual(after.keys(), before.keys())
+        self.assertNotEqual(after, before)
 
     def test_names_that_differ_only_in_case_run_one_after_the_other(self) -> None:
-        with mock.patch("opengams.manage.runner.Workers", side_effect=AssertionError("ran in parallel")):
+        from opengams.manage.workers import Workers
+
+        with mock.patch("opengams.manage.runner.Workers", wraps=Workers) as workers:
             result = run_project(self.project, scenarios=("extra", "Extra"), jobs=2, **self.options)
+        self.assertEqual(workers.call_args.args[1], 1)
         self.assertEqual(list(result.scenario_gdxs), ["extra", "Extra"])
 
     def test_log_of_the_model_arrives_in_the_parent(self) -> None:
@@ -1081,11 +1159,9 @@ $endif
         self.assertEqual(state["status"], status)
         self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
         self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
-        self.assertFalse((run_dir / ".workers").exists())
-        self.assertTrue((run_dir / ".baseline-scratch").is_dir())
+        self.assertFalse((run_dir / FOLDER).exists())
         resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
         self.assertEqual(resumed.status, "completed")
-        self.assertFalse((run_dir / ".baseline-scratch").exists())
         self.assertTrue(resumed.steps["baseline"].resumed_from_checkpoint)
         self.assertEqual(list(resumed.scenario_gdxs), ["numtest", "extra"])
         for scenario in resumed.scenario_gdxs:
