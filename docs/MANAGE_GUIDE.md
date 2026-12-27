@@ -82,8 +82,11 @@ run serially when you opt in with `--jobs 2` or higher. Workers use one
 BLAS/OpenMP thread each. Asynchronous solves with `solvelink = 3` can still
 start their own solve threads inside each worker. Only use multiple workers
 for independent scenarios.
-Each scenario gets its own copy of the files this run's data and baseline steps
-left in `%gams.scrdir%`. An earlier serial run's process scratch is unavailable
+Each parallel scenario and sensitivity draw gets its own temporary copy of the
+files this run's data and baseline steps left in `%gams.scrdir%`. If your model
+creates symlinks in baseline scratch, start a new run with `-j 1`.
+MANAGE keeps the baseline scratch checkpoint after a failure or interruption
+and removes it when the run completes. An earlier serial run's process scratch is unavailable
 when switching to parallel mode on resume. Start the run in parallel mode if
 the scenarios need those files.
 

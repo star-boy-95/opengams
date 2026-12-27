@@ -7,12 +7,15 @@ fast with zero third-party dependencies.
 
 from __future__ import annotations
 
+import errno
+import hashlib
 import json
 import multiprocessing
 import os
 import queue
 import signal
 import tempfile
+import tracemalloc
 import unittest
 from concurrent.futures import Future
 from contextlib import contextmanager
@@ -668,6 +671,63 @@ $endif
         result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
         self.assertEqual(list(result.scenario_gdxs), ["numtest", "extra"])
 
+    def test_sensitivity_preserves_workspace_depth(self) -> None:
+        self._append_run_code("""
+$iftheni %task%==Baseline
+$ifthen not exist "../state.json"
+$if not exist "../../../workspace/sectors.inc" $abort missing run workspace
+$endif
+$endif
+""")
+        options = dict(self.options, to_year=2015, scenarios=("numtest", "extra"),
+                       sam_sensitivity=True, sensitivity_perturbations=2, sensitivity_epsilon=0.05)
+        for jobs in (1, 2):
+            with self.subTest(jobs=jobs):
+                result = run_project(self.project, jobs=jobs, **options)
+                draws = result.sam_sensitivity.to_dict()["perturbations"]
+                self.assertEqual([d["error"] for d in draws], [None, None])
+                self.assertTrue(all(d["solved"] for d in draws))
+
+    def test_parallel_preserves_filesystem_error(self) -> None:
+        errors = []
+        runs = self.project / "runs"
+        for jobs in (1, 2):
+            prior_runs = set(runs.glob("*"))
+            with self.assertRaises(OSError) as caught:
+                run_project(self.project, scenarios=("a" * 256, "extra"), jobs=jobs, **self.options)
+            error = caught.exception
+            self.assertEqual(error.errno, errno.ENAMETOOLONG)
+            run_dir, = set(runs.iterdir()) - prior_runs
+            self.assertEqual(error.filename, str(run_dir.resolve() / "workspace_scenarios" / ("a" * 256)))
+            errors.append(error)
+        self.assertIs(type(errors[0]), type(errors[1]))
+        self.assertEqual(errors[0].strerror, errors[1].strerror)
+
+    def test_parallel_scratch_manifest_streams_with_unchanged_encoding(self) -> None:
+        from opengams.manage.runner import _compute_workspace_manifest_sha256
+
+        run_dir = self.project.parent / "hash-run"
+        (run_dir / "workspace").mkdir(parents=True)
+        scratch = run_dir / ".baseline-scratch"
+        scratch.mkdir()
+        size = 8 * 1024 * 1024
+        expected = hashlib.sha256()
+        for name in ("a.gdx", "b.gdx"):
+            with (scratch / name).open("wb") as stream:
+                stream.truncate(size)
+            rel = f"../.baseline-scratch/{name}"
+            expected.update(f"{len(rel)}:{rel}\0{size}:".encode())
+            expected.update(bytes(size))
+            expected.update(b"\n")
+        tracemalloc.start()
+        try:
+            digest = _compute_workspace_manifest_sha256(run_dir)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(digest, expected.hexdigest())
+        self.assertLess(peak, 1024 * 1024)
+
     def test_parallel_copies_only_this_runs_baseline_scratch(self) -> None:
         from opengams.lang.preprocessor import use_scratch_dir
 
@@ -686,9 +746,54 @@ $endif
             with use_scratch_dir(unrelated_scratch):
                 result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
         self.assertEqual(list(result.scenario_gdxs), ["numtest", "extra"])
-        self.assertEqual(
-            [p.name for p in (result.run_dir / ".baseline-scratch").iterdir()], ["probe.gdx"],
-        )
+        self.assertFalse((result.run_dir / ".baseline-scratch").exists())
+
+    def test_parallel_sensitivity_draws_isolate_baseline_scratch(self) -> None:
+        self._append_run_code("""
+$iftheni %task%==Baseline
+$ifthen exist "../state.json"
+execute_unload '%gams.scrdir%baseline_probe.gdx', shock_val;
+$else
+$if not exist "%gams.scrdir%baseline_probe.gdx" $abort missing baseline scratch
+$if exist "%gams.scrdir%draw_leak.gdx" $abort scratch leaked
+execute_unload '%gams.scrdir%draw_leak.gdx', shock_val;
+$endif
+$endif
+""")
+        options = dict(self.options, to_year=2015, scenarios=(), sam_sensitivity=True,
+                       sensitivity_perturbations=4, sensitivity_epsilon=0.05)
+        two = run_project(self.project, jobs=2, **options)
+
+        class InlinePool:
+            def submit(self, fn, *args):
+                future = Future()
+                future.set_result(fn(*args))
+                return future
+
+        @contextmanager
+        def inline_pool(jobs):
+            self.assertEqual(jobs, 4)
+            yield InlinePool(), None
+
+        with mock.patch("opengams.manage.runner._worker_pool", inline_pool):
+            four = run_project(self.project, jobs=4, **options)
+        self.assertTrue(all(d["solved"] for d in two.sam_sensitivity.to_dict()["perturbations"]))
+        self.assertEqual(four.sam_sensitivity.to_dict(), two.sam_sensitivity.to_dict())
+        self.assertFalse((two.run_dir / ".baseline-scratch").exists())
+        self.assertFalse((four.run_dir / ".baseline-scratch").exists())
+
+    def test_parallel_rejects_baseline_scratch_symlink_with_serial_workaround(self) -> None:
+        from opengams.lang.preprocessor import scratch_dir
+
+        def make_symlink(event):
+            if event.event == "step_started" and event.step == "baseline":
+                (Path(scratch_dir()) / "alias").symlink_to("missing")
+
+        with self.assertRaisesRegex(TrustError, r"Symlink in baseline scratch: .*alias.*-j 1"):
+            run_project(self.project, jobs=2, progress_callback=make_symlink, **self.options)
+        run_dir, = (self.project / "runs").iterdir()
+        self.assertTrue((run_dir / ".baseline-scratch" / "alias").is_symlink())
+        self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "failed")
 
     def test_cli_default_stops_before_later_scenario_side_effects(self) -> None:
         from opengams.cli import main
@@ -832,8 +937,10 @@ $endif
         self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
         self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
         self.assertFalse(list(run_dir.glob(".scenarios-*")))
+        self.assertTrue((run_dir / ".baseline-scratch").is_dir())
         resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
         self.assertEqual(resumed.status, "completed")
+        self.assertFalse((run_dir / ".baseline-scratch").exists())
         self.assertTrue(resumed.steps["baseline"].resumed_from_checkpoint)
         self.assertEqual(list(resumed.scenario_gdxs), ["numtest", "extra"])
         for scenario in resumed.scenario_gdxs:

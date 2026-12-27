@@ -661,7 +661,7 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
 
     baseline_scratch = run_dir / ".baseline-scratch"
     if baseline_scratch.is_symlink() or (baseline_scratch.exists() and not baseline_scratch.is_dir()):
-        raise TrustError(f"Refusing to resume: invalid baseline scratch directory {baseline_scratch}")
+        raise TrustError(f"Invalid baseline scratch directory {baseline_scratch}. Start a new run with -j 1.")
 
     entries: list[tuple[str, Path]] = []
     walks = (
@@ -680,12 +680,16 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
                 continue
             dpath = cur / d
             if dpath.is_symlink():
+                if in_scratch:
+                    raise TrustError(f"Symlink in baseline scratch: {dpath}. Start a new run with -j 1.")
                 raise TrustError(f"Refusing to resume: symlinked directory in workspace: {dpath}")
             kept.append(d)
         dirnames[:] = kept
         for fname in sorted(filenames):
             fpath = cur / fname
             if fpath.is_symlink():
+                if in_scratch:
+                    raise TrustError(f"Symlink in baseline scratch: {fpath}. Start a new run with -j 1.")
                 raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
             if in_scratch:
                 if not fpath.is_file():
@@ -710,8 +714,14 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     h = hashlib.sha256()
     for rel_posix, path in entries:
         rel = rel_posix.encode("utf-8")
-        data = path.read_bytes()
-        h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{size}:".encode("ascii"))
+            for chunk in iter(lambda: stream.read(64 * 1024), b""):
+                h.update(chunk)
+            if stream.tell() != size:
+                raise TrustError(f"File size changed while hashing workspace: {path}")
+        h.update(b"\n")
     return h.hexdigest()
 
 
@@ -1332,9 +1342,10 @@ def _execute_step(
 
 
 @contextmanager
-def _scenario_scratch(baseline_scratch: Path) -> Iterator[None]:
-    with tempfile.TemporaryDirectory(prefix="opengams-scenario-") as scratch:
-        shutil.copytree(baseline_scratch, scratch, dirs_exist_ok=True)
+def _isolated_scratch(baseline_scratch: Optional[Path]) -> Iterator[None]:
+    with tempfile.TemporaryDirectory(prefix="opengams-worker-") as scratch:
+        if baseline_scratch is not None:
+            shutil.copytree(baseline_scratch, scratch, dirs_exist_ok=True)
         with preprocessor.use_scratch_dir(scratch):
             yield
 
@@ -1354,7 +1365,7 @@ def _run_scenario_worker(
 
     try:
         _copy_clean_workspace(source, workdir)
-        with _scenario_scratch(baseline_scratch):
+        with _isolated_scratch(baseline_scratch):
             result, _, _ = _execute_step(
                 **step_args, workdir=workdir, logs_dir=artifacts / "logs",
                 outputs_dir=artifacts / "outputs", progress_callback=progress,
@@ -1371,6 +1382,10 @@ def _run_scenario_worker(
             # Its constructor may expect different arguments, and custom state may be unpicklable.
             with suppress(Exception):
                 failure = pickle.dumps((type(exc), exc.args, attributes))
+        elif isinstance(exc, OSError):
+            # OSError's pickle format preserves filesystem details outside of args.
+            with suppress(Exception):
+                failure = pickle.dumps(exc.with_traceback(None))
     finally:
         _worker_events.put(step_args["step_name"])
     return result, completed, failure
@@ -1689,6 +1704,18 @@ def _run_sensitivity_draw(
     }, pert_outputs
 
 
+def _run_parallel_sensitivity_draw(
+    draw: Callable[[int], tuple[dict[str, Any], dict[tuple[str, str], float]]],
+    baseline_scratch: Optional[Path],
+    pert_dir: Path,
+    k: int,
+) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+    if pert_dir.exists():
+        shutil.rmtree(pert_dir)
+    with _isolated_scratch(baseline_scratch):
+        return draw(k)
+
+
 def run_sam_sensitivity(
     project_dir: Union[Path, str],
     run_dir: Union[Path, str],
@@ -1788,18 +1815,17 @@ def run_sam_sensitivity(
     with ExitStack() as stack:
         parallel = jobs > 1 and count > 1
         if parallel:
-            staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".draws-", dir=sens_root)))
             pool, _ = stack.enter_context(_worker_pool(min(jobs, count)))
-            parallel_draw = partial(draw, sens_root=staging)
-            futures = [pool.submit(parallel_draw, k) for k in range(count)]
+            scratch = rdir / ".baseline-scratch"
+            baseline_scratch = scratch if scratch.is_dir() else None
+            futures = [
+                pool.submit(_run_parallel_sensitivity_draw, draw, baseline_scratch, sens_root / f"pert_{k}", k)
+                for k in range(count)
+            ]
 
         for k in range(count):
             if parallel:
                 record, pert_outputs = futures[k].result()
-                target = sens_root / f"pert_{k}"
-                if target.exists():
-                    shutil.rmtree(target)
-                (staging / target.name).replace(target)
             else:
                 record, pert_outputs = draw(k)
             pert_max_shift = 0.0
@@ -2404,14 +2430,17 @@ def run_project(
                     sres.log_path = _publish_worker_file(sres.log_path, logs_dir)
                     sres.output_gdx = _publish_worker_file(sres.output_gdx, outputs_dir)
                     if sres.status == "failed":
-                        error: OpenGAMSError
                         if failure is None:
                             error = RunnerError(sres.error or f"Step {step_name} failed")
                         else:
-                            error_type, args, attributes = pickle.loads(failure)
-                            error = BaseException.__new__(error_type)
-                            BaseException.__init__(error, *args)
-                            vars(error).update(attributes)
+                            payload = pickle.loads(failure)
+                            if isinstance(payload, OSError):
+                                error = payload
+                            else:
+                                error_type, args, attributes = payload
+                                error = BaseException.__new__(error_type)
+                                BaseException.__init__(error, *args)
+                                vars(error).update(attributes)
                         error.step_result = sres
                         raise error
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
@@ -2422,7 +2451,7 @@ def run_project(
                                 shutil.rmtree(baseline_scratch)
                             baseline_scratch.mkdir(mode=0o700, exist_ok=True)
                             if step_kind == "scenario":
-                                step_stack.enter_context(_scenario_scratch(baseline_scratch))
+                                step_stack.enter_context(_isolated_scratch(baseline_scratch))
                             else:
                                 step_stack.enter_context(preprocessor.use_scratch_dir(str(baseline_scratch)))
                         sres, _, out_gdx = _execute_step(
@@ -2603,6 +2632,9 @@ def run_project(
     state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
     state["scenario_gdxs"] = {k: str(v) for k, v in scenario_gdxs.items()}
     state["provenance_path"] = str(provenance_path)
+    if baseline_scratch.is_dir():
+        shutil.rmtree(baseline_scratch)
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
     _atomic_write_json(run_dir / STATE_FILENAME, state)
 
     _emit_progress(
