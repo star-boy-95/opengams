@@ -290,7 +290,7 @@ def prove(problem: OptimizationProblem, result: SolveResult, deadline: float) ->
         or not all(map(math.isfinite, result.primal))
     ):
         return None
-    if deadline - time.perf_counter() < 0.5:
+    if int(problem.options.get("iterlim", 100000)) < 1 or deadline - time.perf_counter() < 0.5:
         return None
     model, rows, weights = _normalize(problem)
     x = model.bounded(result.primal)

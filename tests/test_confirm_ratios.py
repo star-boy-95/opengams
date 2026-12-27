@@ -126,7 +126,7 @@ class RatioTests(unittest.TestCase):
 
     def test_no_proof_past_a_limit_or_after_an_error(self):
         problem = fit()
-        for options in ({"reslim": 0.1}, {"ipopt_options": {"max_iter": 0}}):
+        for options in ({"reslim": 0.1}, {"iterlim": 0}, {"ipopt_options": {"max_iter": 0}}):
             self.assertIsNone(confirm.confirm_result(replace(problem, options=options), point(problem), 0.1))
         with mock.patch.object(ratios, "_positive", side_effect=RuntimeError):
             self.assertIsNone(confirm.confirm_result(problem, point(problem, x=1.001), 0.1))
