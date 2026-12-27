@@ -33,7 +33,6 @@ Model m / all /; option resLim = 20, optCr = 0; {options} Solve m using mip mini
 START = """
 import os, signal, subprocess, sys, threading, time
 from opengams import run_gams
-from opengams.solvers import ipopt, nlsystem
 
 signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell starts background jobs without it
 
@@ -41,7 +40,7 @@ def ctrl_c_after(seconds):
     print("sent", time.time() + seconds, flush=True)
     if os.name == "nt":
         threading.Timer(seconds, signal.raise_signal, [signal.SIGINT]).start()
-    else:  # from outside, as SCIP lets no other thread run
+    else:  # from outside, as an old PySCIPOpt lets no other thread run
         subprocess.Popen(["sh", "-c", f"sleep {seconds}; kill -INT {os.getpid()}"])
 
 def interrupted(source, seconds):
@@ -71,7 +70,7 @@ class CtrlCTests(unittest.TestCase):
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_exception_in_any_callback_stops_ipopt(self):
         self.child("""
-            system = nlsystem.CompiledNLSystem
+            from opengams.solvers.nlsystem import CompiledNLSystem as system
             for name in ("constraints", "objective", "gradient", "raw_jacobian", "raw_hessian"):
                 for error in (KeyboardInterrupt, ValueError):
                     for last in (1, 7):
@@ -103,8 +102,8 @@ class CtrlCTests(unittest.TestCase):
     def test_compiled_and_built_in_solvers(self):
         for solver in ("highs", "scipy", "scip", "glpk", "bnb"):
             with self.subTest(solver):
-                if solver not in SOLVERS or (solver == "scip" and os.name == "nt"):
-                    self.skipTest(f"{solver} is not installed, or nothing here can interrupt it")
+                if solver not in SOLVERS:
+                    self.skipTest(f"{solver} is not installed")
                 self.child("interrupted(source, 1.0)", source=MIP.format(options=f"option mip = {solver};"))
 
     def test_asynchronous_solves(self):
@@ -117,8 +116,9 @@ class CtrlCTests(unittest.TestCase):
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6; Solve m using nlp maximizing z;"
         self.child("""
-            real = nlsystem.CompiledNLSystem.constraints
-            nlsystem.CompiledNLSystem.constraints = lambda self, x: (time.sleep(0.01), real(self, x))[1]
+            from opengams.solvers.nlsystem import CompiledNLSystem as system
+            real = system.constraints
+            system.constraints = lambda self, x: (time.sleep(0.01), real(self, x))[1]
             interrupted(source, 0.5)
         """, source=NLP.format(options=options))
 
@@ -127,8 +127,9 @@ class CtrlCTests(unittest.TestCase):
         for solver in SOLVERS & set(models):
             with self.subTest(solver):  # Studio solves in such threads
                 self.child("""
-                    real = nlsystem.CompiledNLSystem.constraints
-                    nlsystem.CompiledNLSystem.constraints = lambda self, x: (time.sleep(0.001), real(self, x))[1]
+                    from opengams.solvers.nlsystem import CompiledNLSystem as system
+                    real = system.constraints
+                    system.constraints = lambda self, x: (time.sleep(0.001), real(self, x))[1]
                     threading.Thread(target=run_gams, args=[source], daemon=True).start()
                     time.sleep(0.7)
                 """, source=models[solver])

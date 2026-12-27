@@ -42,7 +42,8 @@ running: set[Callable[[], Any]] = set()
 def _stop_running() -> None:
     """A thread that the program does not wait for, as in Studio, must not come back from a solver after the end of Python."""
     for stop in list(running):
-        stop()
+        with suppress(Exception):
+            stop()
     end = time.monotonic() + 5
     while running and time.monotonic() < end:
         time.sleep(0.01)
@@ -56,14 +57,17 @@ if hasattr(os, "register_at_fork"):
 
 def _work(calls: SimpleQueue[Any]) -> None:
     while True:
-        call, result = calls.get()
+        call, stop, result = calls.get()
+        if stop is not None:
+            running.add(stop)
         try:
             outcome: tuple[Any, Optional[BaseException]] = call(), None
         except BaseException as exc:
             outcome = None, exc
+        running.discard(stop)
         _idle.append(calls)
         result.put(outcome)
-        del call, result, outcome
+        del call, stop, result, outcome
 
 
 def interruptible(call: Callable[[], Any], stop: Optional[Callable[[], Any]] = None) -> Any:
@@ -79,22 +83,17 @@ def interruptible(call: Callable[[], Any], stop: Optional[Callable[[], Any]] = N
         _thread.start_new_thread(_work, (calls,))
     result: SimpleQueue[Any] = SimpleQueue()
     try:
-        if stop is not None:
-            running.add(stop)
-        calls.put((call, result))
+        calls.put((call, stop, result))
         while True:
             with suppress(Empty):
                 value, error = result.get(timeout=0.2)  # on Windows, Ctrl-C has to wait for the timeout
                 break
     except BaseException:
         if stop is not None:
-            stop()
-            with suppress(Empty):
+            with suppress(Exception):  # the solver may have ended
+                stop()
                 result.get(timeout=5)
         raise
-    finally:
-        if stop is not None:
-            running.discard(stop)
     if error is not None:
         raise error
     return value
