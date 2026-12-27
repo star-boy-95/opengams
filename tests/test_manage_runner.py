@@ -8,10 +8,12 @@ fast with zero third-party dependencies.
 from __future__ import annotations
 
 import _thread
+import contextlib
 import errno
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,7 +22,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 from unittest import mock
 
 from opengams._version import __version__
@@ -54,7 +56,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
-from opengams.manage.workers import FOLDER
+from opengams.manage.workers import FOLDER, Workers, copy_scratch, hold_run
 from opengams.solvers.registry import solve_problem
 
 
@@ -701,6 +703,11 @@ class TestParallelManage(unittest.TestCase):
         # "=" calls the program without a shell, so its parent is the worker.
         self.call = f'$call ="{Path(sys.executable).as_posix()}" "{tool.as_posix()}"'
 
+    @contextlib.contextmanager
+    def _workers(self) -> Iterator[Workers]:
+        with hold_run(self.project), Workers(self.project, 1, print) as workers:
+            yield workers
+
     def _append_run_code(self, code: str) -> None:
         with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + code):
             _build_synthetic_project(self.project.parent, flat_curv="1e-4")
@@ -828,9 +835,37 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
             (run_dir / STATE_FILENAME).write_text(json.dumps(state))
             for _ in range(2):
                 self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+        self._leave_system_files(model)  # the new digests were recorded, so that this does not count
+        self.assertEqual(run_project(self.project, resume_dir=finished, **options).status, "completed")
         (model / "sectors.inc").write_text(SYNTHETIC_INC + "* changed\n")
         with self.assertRaises(TrustError):
-            run_project(self.project, resume_dir=finished, **options)
+            run_project(self.project, resume_dir=finished, trust_callback=lambda prompt: False, **options)
+
+    @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
+    def test_links_to_folders_above_and_a_run_by_two_names(self) -> None:
+        root = self.project.resolve() / "root"
+        (root / "scratch" / "sub").mkdir(parents=True)
+        (root / "scratch" / "up").symlink_to("..")
+        (root / "scratch" / "sub" / "top").symlink_to("..")
+        copy = self.project.resolve() / "copy"
+        copy_scratch(str(root / "scratch"), copy)
+        self.assertEqual((copy / "up").resolve(), root)
+        self.assertEqual((copy / "sub" / "top").resolve(), copy)
+        # a link through a link follows when the link in between is changed
+        for name in "ab":
+            (root / "scratch" / name).mkdir()
+            (root / "scratch" / name / "x").write_text(name)
+        (root / "scratch" / "active").symlink_to("a")
+        (root / "scratch" / "x").symlink_to("active/x")
+        (root / "scratch" / "far").symlink_to(root / "scratch" / "active" / "x")
+        copy_scratch(str(root / "scratch"), copy / "again")
+        (copy / "again" / "active").unlink()
+        (copy / "again" / "active").symlink_to("b")
+        self.assertEqual([(copy / "again" / name).read_text() for name in ("x", "far")], ["b", "b"])
+        (self.project / "same").symlink_to(root)
+        with hold_run(root), self.assertRaisesRegex(RunnerError, "already works on"):
+            with hold_run(self.project / "same"):
+                pass
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
@@ -844,8 +879,7 @@ $call cd %gams.scrdir% && mkdir sub && echo 7 > probe.txt && ln -s probe.txt rel
 $call cd %gams.scrdir% && ln -s ../probe.txt sub/up.txt && ln -s sub folder && ln -s later.txt later && ln -s '{outside}' outside.txt
 $else
 $if exist "%gams.scrdir%scenario.txt" $abort scenario scratch was shared
-$if not exist "%gams.scrdir%outside.txt" $abort file outside was not copied
-$call cd %gams.scrdir% && echo %shk_file% > probe.txt && echo later > later.txt && echo changed > outside.txt
+$call cd %gams.scrdir% && echo %shk_file% > probe.txt && echo later > later.txt
 $call cd %gams.scrdir% && cat relative.txt absolute.txt folder/up.txt later outside.txt > scenario.txt && cp scenario.txt "%gams.workdir%seen.txt"
 $endif
 """)
@@ -853,10 +887,9 @@ $endif
             result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
             self.assertEqual((Path(scratch) / "probe.txt").read_text(), "7\n")
             self.assertFalse((Path(scratch) / "scenario.txt").exists())
-        self.assertEqual(outside.read_text(), "9\n")
         for name in ("numtest", "extra"):
             seen = (result.run_dir / "workspace_scenarios" / name / "seen.txt").read_text().split()
-            self.assertEqual(seen, [name, name, name, "later", "changed"])
+            self.assertEqual(seen, [name, name, name, "later", "9"])
 
     def test_parallel_sensitivity_draws_isolate_baseline_scratch(self) -> None:
         self._append_run_code("""
@@ -1018,8 +1051,6 @@ $endif
         self.assertFalse((run_dir / FOLDER).exists())
 
     def test_programs_of_killed_workers_block_a_resume(self) -> None:
-        from opengams.manage.workers import hold_run
-
         run, pids = self._start_blocked_run()
         if os.name != "nt":
             os.kill(run.pid, signal.SIGSTOP)  # so that it cannot clean up after the workers
@@ -1081,8 +1112,6 @@ $iftheni %shk_file%==first
 {self.call} wait dead
 $endif
 """)
-        from opengams.manage.workers import Workers
-
         run_one = Workers._run
 
         def run_and_signal(workers: Workers, name: str, task: bytes) -> tuple[str, Any]:
@@ -1141,7 +1170,7 @@ $endif
             mock.patch.object(workers, "_START", start), mock.patch.object(workers, "_wait_for_exit", wait_and_tell),
             mock.patch.object(workers, "_kill_group", kill_and_look),
         ):
-            with workers.Workers(self.project, 1, print) as pool:
+            with self._workers() as pool:
                 pool.add("one", print)
                 pool.start()
                 with self.assertRaisesRegex(RunnerError, r"ran one ended unexpectedly \(exit code 1\)\.$"):
@@ -1152,15 +1181,13 @@ $endif
                     pool.result("two")
 
     def test_workers_find_the_package_after_a_change_of_folder(self) -> None:
-        from opengams.manage.workers import Workers
-
         root = Path(__file__).resolve().parents[1]
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.project)
         (self.project / "opengams").mkdir()
         (self.project / "opengams" / "__init__.py").write_text("raise ImportError('another installed version')")
         others = [entry for entry in sys.path if entry and Path(entry).resolve() != root]
-        with mock.patch.object(sys, "path", ["", *others]), Workers(self.project, 1, print) as workers:
+        with mock.patch.object(sys, "path", ["", *others]), self._workers() as workers:
             workers.add("one", _return, "value")
             workers.start()
             self.assertEqual(workers.result("one"), "value")
@@ -1195,19 +1222,97 @@ $endif
                          ["scenario_one.gdx", "scenario_three.gdx", "scenario_two.gdx"])
         self.assertFalse((run_dir / FOLDER).exists())
 
-    def test_a_run_stays_held_until_its_final_state(self) -> None:
-        from opengams.manage.workers import _lock
+    def test_every_public_call_holds_its_run_until_all_is_written(self) -> None:
+        from opengams.manage import runner
 
-        locks = []
+        options = dict(self.options, to_year=2015)
+        write = runner._atomic_write_json
+        refused = []
 
-        def look(event: ProgressEvent) -> None:
-            if event.event in ("step_started", "sensitivity_started", "reports_started"):
-                run_dir, = (self.project / "runs").iterdir()
-                locks.append(_lock(run_dir / FOLDER / "parent.lock"))
+        def try_others(*_: Any) -> None:
+            """Every second call is refused, also one from a callback of the first."""
+            run_dir, = (self.project / "runs").iterdir()
+            for jobs in (1, 2):
+                with self.assertRaisesRegex(RunnerError, rf"already works on .* \(process {os.getpid()}\)"):
+                    run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
+                with self.assertRaisesRegex(RunnerError, "already works on"):
+                    run_sam_sensitivity(self.project, run_dir, baseline_gdx=run_dir / "outputs" / "baseline.gdx", jobs=jobs)
+            refused.append(json.loads((run_dir / STATE_FILENAME).read_text())["status"])
 
-        run_project(self.project, scenarios=("one",), jobs=2, sam_sensitivity=True, sensitivity_perturbations=1,
-                    progress_callback=look, **dict(self.options, to_year=2015))
-        self.assertEqual(locks, [None] * 5)
+        def write_and_try(path: Path, content: Any) -> None:
+            write(path, content)
+            if path.exists() and path.parent.name != "project":
+                try_others()
+
+        for jobs in (1, 2):
+            shutil.rmtree(self.project / "runs", ignore_errors=True)
+            refused.clear()
+            with mock.patch.object(runner, "_atomic_write_json", write_and_try):
+                result = run_project(self.project, scenarios=("one",), jobs=jobs, sam_sensitivity=True,
+                                     sensitivity_perturbations=1, progress_callback=try_others, **options)
+            self.assertGreater(len(refused), 10)
+            self.assertEqual([p.name for p in result.run_dir.glob(".*")], [])
+
+            refused.clear()
+            with mock.patch.object(runner, "_atomic_write_json", write_and_try):
+                run_sam_sensitivity(self.project, result.run_dir, baseline_gdx=result.baseline_gdx, country="SYN",
+                                    to_year=2015, num_perturbations=1, jobs=jobs, progress_callback=try_others)
+            self.assertEqual(set(refused[1:-2]), {"running"})  # from the first change to the report
+            self.assertEqual(refused[-1], "completed")
+            self.assertEqual([p.name for p in result.run_dir.glob(".*")], [])
+
+    def test_disk_without_locks_or_space(self) -> None:
+        options = dict(self.options, to_year=2015, scenarios=("one", "two"))
+        name = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        used = []
+
+        def no_locks(descriptor: int, *_: Any) -> None:
+            used.append(descriptor)
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        with mock.patch(name, no_locks):
+            with self.assertRaisesRegex(RunnerError, "has no file locks .* Run without -j"):
+                run_project(self.project, jobs=2, **options)
+            with self.assertRaises(OSError):
+                os.fstat(used[0])
+            self.assertEqual(list((self.project / "runs").iterdir()), [])
+            run_dir = run_project(self.project, **options).run_dir
+            with self.assertRaisesRegex(RunnerError, "has no file locks"):
+                run_project(self.project, resume_dir=run_dir, jobs=2, **options)
+            self.assertFalse((run_dir / FOLDER).exists())
+            self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+            self.assertFalse((run_dir / FOLDER).exists())
+        with mock.patch("opengams.manage.workers.os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+        self.assertEqual(run_project(self.project, resume_dir=run_dir, jobs=2, **options).status, "completed")
+
+    def test_only_one_call_at_a_time_holds_a_run(self) -> None:
+        holders, most, errors = [], [], []
+
+        def hold_often() -> None:
+            try:
+                for _ in range(300):
+                    with contextlib.suppress(RunnerError), hold_run(self.project):
+                        holders.append(1)
+                        most.append(len(holders))
+                        holders.pop()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hold_often) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((errors, max(most)), ([], 1))
+        self.assertFalse((self.project / FOLDER).exists())
+
+    def test_unreadable_lock_folder_is_not_taken_for_empty(self) -> None:
+        with mock.patch("os.listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+            with self.assertRaises(PermissionError), hold_run(self.project):
+                pass
+        with hold_run(self.project):
+            pass
 
     def test_two_quick_ctrl_c_end_the_workers(self) -> None:
         from opengams.manage import runner
@@ -1239,11 +1344,9 @@ $endif
         self.assertFalse((run_dir / FOLDER).exists())
 
     def test_first_ctrl_c_empties_the_queue_at_once(self) -> None:
-        from opengams.manage.workers import Workers
-
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         folders = [self.project / "first", self.project / "second"]
-        with Workers(self.project, 1, print) as workers:
+        with self._workers() as workers:
             for folder in folders:
                 workers.add(folder.name, _make_folder, folder)
             workers.start()
@@ -1255,8 +1358,6 @@ $endif
         self.assertEqual([folder.exists() for folder in folders], [True, False])
 
     def test_ctrl_c_with_a_handler_of_the_caller(self) -> None:
-        from opengams.manage.workers import Workers
-
         calls = []
 
         def handler(*_: Any) -> None:  # as in a program that only takes a note
@@ -1265,7 +1366,7 @@ $endif
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, handler))
         for interrupts in (1, 2):
             folders = [self.project / f"first{interrupts}", self.project / f"second{interrupts}"]
-            with Workers(self.project, 1, print) as workers:
+            with self._workers() as workers:
                 workers.add("first", _make_folder, folders[0])
                 workers.add("second", _make_folder, folders[1])
                 workers.start()
@@ -1294,12 +1395,12 @@ $endif
         self.assertIs(signal.getsignal(signal.SIGINT), before)
 
     def test_worker_that_starts_during_an_interrupt_is_ended(self) -> None:
-        from opengams.manage.workers import Workers
-
         popen = subprocess.Popen
         started = []
 
         def start(*args: Any, **options: Any) -> subprocess.Popen[bytes]:
+            if args[0][0] != sys.executable:  # "ps", on macOS before Python 3.13
+                return popen(*args, **options)
             started.append(popen(*args, **options))
             for done in (lambda: workers._interrupted, lambda: workers._stopped):  # Ctrl-C twice
                 _thread.interrupt_main()
@@ -1308,7 +1409,7 @@ $endif
 
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
         with mock.patch("subprocess.Popen", start), self.assertRaises(KeyboardInterrupt):
-            with Workers(self.project, 1, print) as workers:
+            with self._workers() as workers:
                 workers.add("one", print)
                 workers.start()
                 workers.result("one")
@@ -1378,8 +1479,6 @@ $endif
         self.assertEqual(failed[0], failed[1])
 
     def test_names_that_differ_only_in_case_run_one_after_the_other(self) -> None:
-        from opengams.manage.workers import Workers
-
         with mock.patch("opengams.manage.runner.Workers", wraps=Workers) as workers:
             result = run_project(self.project, scenarios=("extra", "Extra"), jobs=2, **self.options)
         self.assertEqual(workers.call_args.args[1], 1)

@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
+- `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
 
 ### Fixed
 
