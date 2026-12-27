@@ -1,10 +1,12 @@
 """Changing data and reusing a Python model."""
 
 import copy
+import enum
 import gc
 import json
 import math
 import pickle
+import statistics
 import unittest
 import warnings
 import weakref
@@ -70,8 +72,7 @@ class ScenarioTest(unittest.TestCase):
         for formula in (
             lambda v: 1 + v, lambda v: 2 / v, lambda v: 2 ** v, lambda v: 1 - v,
             lambda v: v % 3, lambda v: 10 % v, lambda v: v // 2, lambda v: 30 // v,
-            lambda v: abs(-v), lambda v: round(v / 3), lambda v: round(v / 3, 2),
-            lambda v: 2.0 * round(v), lambda v: sum([1.0, round(v)]),
+            lambda v: abs(-v), lambda v: sum([1.0, v]),
             lambda v: exp(log(v)), lambda v: sqrt(sqr(v)),
         ):
             p["a"] = 4
@@ -79,7 +80,9 @@ class ScenarioTest(unittest.TestCase):
             p["A"] = 4
             self.model.build_ir()
             p["b"] += 1
-            with self.assertRaises(ModelError):
+            self.model.build_ir()
+            p["a"] = 9
+            with self.assertRaisesRegex(ModelError, "parameter 'p'.*'a'.*4.0 to 9.0"):
                 self.model.build_ir()
         scale = Parameter(self.c, "scale", records=2)
         self.e.define(self.z == scale)
@@ -100,7 +103,7 @@ class ScenarioTest(unittest.TestCase):
         self.e.define(self.z == sum(map(float, history)))
         self.assertEqual(self.model.solve().objective_value, 13)
 
-    def test_reports_keep_no_operands_or_container(self):
+    def test_reports_keep_no_container(self):
         c = Container()
         p = Parameter(c, "p", records=4)
         ref = weakref.ref(c)
@@ -108,7 +111,6 @@ class ScenarioTest(unittest.TestCase):
         for _ in range(10000):
             total += p[()]
         self.assertEqual(total, 40000)
-        self.assertEqual(len(total._deps), 1)
         del p, c
         gc.collect()
         self.assertIsNone(ref())
@@ -300,6 +302,107 @@ class ScenarioTest(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "individual rows"):
             rows["b", "a"] = self.z == 1
 
+    def test_cell_changes_and_partial_rebuild(self):
+        p, i, z = self.p, self.i, self.z
+        rows = Equation(self.c, "r", [i])
+        for k in i:
+            p[k] = 5
+            rows[k] = z >= p[k]
+        self.assertEqual(self.model.solve().objective_value, 5)
+        p["b"] = 8
+        rows["b"] = z >= p["b"]
+        self.assertEqual(self.model.solve().objective_value, 8)
+        p["a"] = 9
+        p["a"] = 5
+        p.records = {("b",): 8, ("a",): 5}
+        self.assertEqual(self.model.solve().objective_value, 8)
+        rows["a"] = z >= p["a"]
+        del rows.instances["b",]
+        i.records.remove("b")
+        self.assertEqual(self.model.solve().objective_value, 5)
+
+    def test_assigned_records_and_other_model(self):
+        data, markets = {("a",): 4, ("b",): 2}, ["a"]
+        self.p.records, self.i.records = data, markets
+        data["a",] = 9
+        markets.append("b")
+        self.e.define(self.z == Sum(self.p[k] for k in self.i))
+        self.assertEqual(self.model.solve().objective_value, 11)
+        data["a",] = 4
+        with self.assertRaisesRegex(ModelError, "9.0 to 4.0"):
+            self.model.solve()
+        self.e.define(lambda: self.z == Sum(self.p[k] for k in self.i))
+        self.assertEqual(self.model.solve().objective_value, 6)
+        data["a",] = 9
+        markets.pop()
+        self.assertEqual(self.model.solve().objective_value, 9)
+        self.f.define(self.x == self.p["a"])
+        self.x.up = cap = {(): 1}
+        cap[None] = 2
+        data["a",] = 7
+        other = Model(self.c, "other", equations=[self.e], objective=self.z)
+        self.assertEqual(other.solve().objective_value, 7)
+        data["A"] = 42
+        with self.assertRaisesRegex(ModelError, "Conflicting"):
+            other.solve()
+
+    def test_callback_changes_earlier_row(self):
+        rows = Equation(self.c, "r", [self.i])
+
+        def rule(k):
+            if k == "b":
+                self.p["a"] = 9
+            return self.z >= self.p[k]
+
+        rows.define(rule)
+        for build in self.model.build_ir, self.model.solve, self.model.to_gams:
+            self.p["a"] = 4
+            with self.assertRaisesRegex(ModelError, "Equation 'r'.*'a'.*4.0 to 9.0.*lambda k1"):
+                build()
+
+        def grow(k):
+            self.i.records.append("c")
+            return self.z >= self.p[k]
+
+        rows.define(grow)
+        with self.assertRaisesRegex(ModelError, "set 'i' changed during the build"):
+            self.model.solve()
+
+    def test_python_numeric_results(self):
+        class Count(enum.IntEnum):
+            TWO = 2
+
+        self.p["b"] = 2
+        a = self.p["a"]
+        self.assertEqual(a * Count.TWO, 8)
+        self.assertIs(type(round(a)), int)
+        self.assertEqual(json.dumps(round(a)), "4")
+        self.assertEqual(round(a) & 1, 0)
+        self.assertEqual(round(a) + 2**55 - 2**55, 4)
+        self.assertEqual(statistics.mean(self.p[k] for k in self.i) + 1, 4)
+        self.e.define(lambda: self.z == statistics.variance(self.p[k] for k in self.i))
+        self.assertEqual(self.model.solve().objective_value, 2)
+        for v in copy.copy(a), copy.deepcopy(a), pickle.loads(pickle.dumps(a)), *divmod(a, 2):
+            self.assertIs(type(v), float)
+            self.e.define(self.z == v)
+            self.assertEqual(self.model.solve().objective_value, v)
+
+    def test_python_choices_and_direct_records(self):
+        p, i = self.p, self.i
+        q = Parameter(self.c, "q", records=2)
+        active = Set(self.c, "active", [], [i])
+        for formula, expected in (
+            (lambda: max(p["a"], q[()]), 9), (lambda: min(p["a"], q[()]), 4),
+            (lambda: sum(p[k] for k in active), 4), (lambda: Sum(p[k] for k in active.records), 4),
+            (lambda: Sum(p.records.values()), 6), (lambda: divmod(q[()], 2)[1], 1),
+        ):
+            q[()], p["b"], active.records = 2, 0, []
+            self.e.define(lambda: self.z == formula())
+            self.model.solve()
+            q[()], p["b"] = 9, 2
+            active.records.append("a")
+            self.assertEqual(self.model.solve().objective_value, expected)
+
     def test_long_sum(self):
         self.e.define(self.z == Sum(self.p["a"] for _ in range(1500)))
         self.assertEqual(self.model.build_ir().equations[0].rhs, 6000)
@@ -339,6 +442,9 @@ class AttributeTest(unittest.TestCase):
             self.assertFalse(attr)
         x.fix("NY", 2)
         x.up = {"NY": 4, ("ny",): 6}
+        with self.assertRaisesRegex(ModelError, "Conflicting.*ny"):
+            m.solve()
+        x.up["NY"] = 6
         self.assertEqual(m.solve().objective_value, 6)
         self.assertEqual(len(x.records), 1)
 
@@ -354,22 +460,24 @@ class AttributeTest(unittest.TestCase):
         e.define(z == -x["a"])
         self.assertEqual(m.solve().objective_value, -4)
         cap["a"] = 8
-        with self.assertRaisesRegex(ModelError, "x.up"):
-            m.solve()
-        x.up = cap
+        self.assertIs(x.up, cap)
+        self.assertEqual(m.solve().objective_value, -8)
+        x.set_upper("A", 9)
+        self.assertEqual(cap, {"a": 9})
+        cap["a"] = 8
         self.assertEqual(m.solve().objective_value, -8)
         x.l = {"a": "2"}
         self.assertEqual(x.records[0]["level"], 2.0)
         self.assertEqual(json.loads(json.dumps(x.records))[0]["upper"], 8)
         p = Parameter(c, "p", [i], {"a": 4})
-        x.up.clear()
+        x = Variable(c, "other", domain=[i])
         e.define(z == x.up.setdefault("a", p["a"]))
         p["a"] = 9
         self.assertEqual(m.solve().objective_value, 4)
 
     def test_update_copy_union_and_assignment(self):
         x = Variable(Container(), "x")
-        x.up = {"NY": 1}
+        x.up["NY"] = 1
         x.up.update([("ny", 2), (("NY",), 3), ("ny", 4)])
         self.assertEqual(x.up, {("ny",): 4})
         for d in x.up.copy(), copy.copy(x.up), copy.deepcopy(x.up), pickle.loads(pickle.dumps(x.up)):
@@ -383,5 +491,5 @@ class AttributeTest(unittest.TestCase):
         self.assertIn("NY", x.up.keys())
         x.up |= {"Ny": 8}
         self.assertEqual(x.up, {("ny",): 8})
-        x.lo = {None: 2, (): 4, ("NY", "LA"): 3}
+        x.lo.update({None: 2, (): 4, ("NY", "LA"): 3})
         self.assertEqual((x.lo[None], x.lo["ny", "la"]), (4, 3))

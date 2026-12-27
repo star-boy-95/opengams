@@ -127,7 +127,7 @@ print(f"New cost: {transport.solve().objective_value:.4f}")
 print(transport.to_gams())
 ```
 
-With `define(lambda: ...)`, each solve repeats the price calculation. A fixed equation keeps the original numbers and reports an error if its tracked data change. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
+Each solve repeats the calculation inside the function, so the second solve uses the price floor of 0.12. A fixed equation keeps its original numbers and reports changes to the prices and sets it can track. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
 
 ### Web Studio & Turnkey MANAGE-WB Runner
 

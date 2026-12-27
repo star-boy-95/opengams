@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import MutableMapping
 from contextvars import ContextVar
 from dataclasses import dataclass
-from itertools import product
+from itertools import chain, product
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError
@@ -82,21 +82,57 @@ def _default_var_bounds(var_type: VarType) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 
 
+def _merge(left, right):
+    # Link operands in constant time, including in long Python sums.
+    return (left, right) if left and right else left or right
+
+
+def _flatten(tree):
+    """Visit shared subexpressions once, without recursion or retaining the tree."""
+    if isinstance(tree, tuple) and len(tree) != 2:
+        yield tree
+        return
+    stack, seen = [tree], set()
+    while stack:
+        node = stack.pop()
+        # Branches are pairs or lists. Leaves contain kind, name, symbol
+        # identity, key and value. Never hash an entire set for each term.
+        branch = isinstance(node, list) or len(node) == 2
+        key = id(node) if branch or node[0] == "set" else node
+        if key in seen:
+            continue
+        seen.add(key)
+        if branch:
+            stack.extend(reversed(node))
+        else:
+            yield node
+
+
 def _binary_value(op, reverse=False):
     def apply(self, other):
-        if type(other) not in (int, float, bool) and not isinstance(other, _ParameterValue):
+        if not isinstance(other, (int, float)):
             return NotImplemented
-        return _calculate(op, other, self) if reverse else _calculate(op, self, other)
+        value = float(other) if isinstance(other, _ParameterValue) else other
+        result = op(value, float(self)) if reverse else op(float(self), value)
+        return _snapshot(result, _merge(self._deps, getattr(other, "_deps", None)))
     return apply
 
 
+def _snapshot(number, deps):
+    if type(number) is not float or not deps:
+        return number
+    value = _ParameterValue(number)
+    value._deps = deps
+    return value
+
+
 class _ParameterValue(float):
-    """An ordinary snapshot with version stamps. No operands or references to the model."""
+    """A number with its sources. Copies and outside calculations are plain numbers."""
 
-    _deps: dict
+    _deps = None
 
-    def _number(self):
-        return float(self)
+    def __reduce__(self):
+        return float, (float(self),)
 
     __add__ = _binary_value(operator.add)
     __radd__ = _binary_value(operator.add, True)
@@ -114,58 +150,13 @@ class _ParameterValue(float):
     __rpow__ = _binary_value(operator.pow, True)
 
     def __neg__(self):
-        return _calculate(operator.neg, self)
+        return _snapshot(-float(self), self._deps)
 
     def __pos__(self):
         return self
 
     def __abs__(self):
-        return _calculate(abs, self)
-
-    def __round__(self, ndigits=None):
-        return _calculate(round, self) if ndigits is None else _calculate(round, self, ndigits)
-
-
-class _RoundedValue(_ParameterValue):
-    # A float on the left consumes int subclasses without calling their reflected
-    # operators. Keep the source of 2.0 * round(p[k]) while supporting integer uses.
-    def _number(self):
-        return int(self)
-
-    __index__ = _number
-
-    def __repr__(self):
-        return repr(int(self))
-
-    def __format__(self, spec):
-        return format(int(self), spec)
-
-
-def _merge(left, right):
-    """Keep one version per symbol. A mixture of versions can never be current."""
-    if not left or left is right:
-        return right
-    if not right or left == right:
-        return left
-    result = left.copy()
-    for symbol, version in right.items():
-        if result.setdefault(symbol, version) != version:
-            result[symbol] = None
-    return result
-
-
-def _calculate(op, left, right=None):
-    deps = {}
-    if isinstance(left, _ParameterValue):
-        deps, left = left._deps, left._number()
-    if isinstance(right, _ParameterValue):
-        deps, right = _merge(deps, right._deps), right._number()
-    number = op(left) if right is None else op(left, right)
-    if type(number) not in (float, int):
-        return number
-    result = _RoundedValue(number) if isinstance(number, int) else _ParameterValue(number)
-    result._deps = deps
-    return result
+        return _snapshot(abs(float(self)), self._deps)
 
 
 class PyExpr:
@@ -176,7 +167,7 @@ class PyExpr:
         self.gams_text = gams_text
         self.exact = exact or _to_nl(inner)  # all operations as written, where ``inner`` folds constants
 
-    _deps: dict = {}
+    _deps = None
 
     @staticmethod
     def wrap(val: Any) -> PyExpr:
@@ -194,7 +185,7 @@ class PyExpr:
             return val[()]
         raise TypeError(f"Unsupported operand type in OpenGAMSPy expression: {type(val).__name__}")
 
-    def _with(self, deps: dict) -> PyExpr:
+    def _with(self, deps) -> PyExpr:
         self._deps = deps
         return self
 
@@ -278,11 +269,13 @@ class ConstraintSpec:
     lhs: PyExpr
     sense: EqSense
     rhs: PyExpr
-    indices: Optional[dict] = None
+    indices: Optional[list] = None
 
     def __post_init__(self):
         # Finish pending sums before storing or copying an equation.
         for side in self.lhs, self.rhs:
+            if side._deps:
+                side._deps = list(_flatten(side._deps))
             if "_pair" in vars(side):
                 side._fold()
 
@@ -294,12 +287,12 @@ class ConstraintSpec:
 
 # A Python generator cannot be restarted. Record only the sets actually iterated
 # while consuming this Sum, including an empty one, without watching ordinary reads.
-_sum_sets: ContextVar[Optional[dict]] = ContextVar("sum_sets", default=None)
+_sum_sets: ContextVar[Optional[list]] = ContextVar("sum_sets", default=None)
 
 
 def Sum(iterable: Iterable[Any]) -> PyExpr:
     """Sum an iterable of OpenGAMSPy expressions (e.g. `Sum(c[i,j]*x[i,j] for i in I for j in J)`)."""
-    deps = {}
+    deps = []
     token = _sum_sets.set(deps)
     try:
         # Accumulate in iteration order without keeping every expanded term.
@@ -307,9 +300,8 @@ def Sum(iterable: Iterable[Any]) -> PyExpr:
         text = []
         for item in iterable:
             term = PyExpr.wrap(item)
-            for symbol, version in term._deps.items():
-                if deps.setdefault(symbol, version) != version:
-                    deps[symbol] = None
+            if term._deps:
+                deps.append(term._deps)
             inner = term.inner
             if total is None:
                 exact = term.exact
@@ -401,7 +393,7 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
         return
     if len(domain) == 1 and len(key) == _set_dim(domain[0]):
         d = domain[0]
-        if not d._snapshot() or key in d.records.members:
+        if not d.records or key in d._members():
             return
     expected_dim = sum(_set_dim(d) for d in domain)
     if len(key) != expected_dim:
@@ -413,7 +405,7 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
         dim = _set_dim(d)
         sub_key = key[offset : offset + dim]
         offset += dim
-        if d._snapshot() and sub_key not in d.records.members:
+        if d.records and sub_key not in d._members():
             display_key = sub_key if dim > 1 else sub_key[0]
             raise EvaluationError(
                 f"Index {display_key!r} is not a member of domain set {d.name!r} "
@@ -440,17 +432,7 @@ class Container:
             return self._var_key_to_col[vk]
         col = self._col_counter
         self._col_counter += 1
-        lo, up = var._effective_bounds(key)
-        vir = VariableIR(
-            col=col,
-            symbol=var.name,
-            indices=key,
-            var_type=var.var_type,
-            lower=lo,
-            upper=up,
-            initial=var._initial_level(key),
-            description=var.description,
-        )
+        vir = VariableIR(col, var.name, key, var.var_type, description=var.description)
         self._col_to_var.append(vir)
         self._var_key_to_col[vk] = col
         return col
@@ -497,43 +479,42 @@ class _Label(str):
     """Remember the controlling set when a loop assigns individual rows."""
 
 
-def _labels(records, name, stamp):
+def _labels(records, dep):
+    previous = None
     for record in records:
         sets = _sum_sets.get()
         if sets is not None:
-            sets["set", name] = stamp
+            if sets is not previous:
+                sets.append(dep)
+                previous = sets
             yield record
-        elif isinstance(record, tuple):
-            yield tuple(_label(k, name, stamp) for k in record)
         else:
-            yield _label(record, name, stamp)
+            labels = tuple(_Label(k) for k in record) if isinstance(record, tuple) else (_Label(record),)
+            for label in labels:
+                label._dep = dep
+            yield labels if isinstance(record, tuple) else labels[0]
     sets = _sum_sets.get()
-    if sets is not None:
-        sets["set", name] = stamp
+    if sets is not None and sets is not previous:
+        sets.append(dep)
 
 
-def _label(value, name, stamp):
-    label = _Label(value)
-    label._deps = {("set", name): stamp}
-    return label
+def _indices(key):
+    if isinstance(key, tuple):
+        return [k._dep for k in key if isinstance(k, _Label)]
+    return key._dep if isinstance(key, _Label) else None
 
 
-def _indices(key, domain):
-    deps = {}
-    for k in key if isinstance(key, tuple) else (key,):
-        if isinstance(k, _Label):
-            deps.update(k._deps)
-    # A literal row still exists when its domain grows. A loop over that
-    # domain, on the other hand, would have generated more rows.
-    for d in domain:
-        if ("set", d.name) not in deps:
-            deps["domain", d.name] = d._domain_token
-    return deps
+class _Symbol:
+    def __setstate__(self, state):
+        if "_token" not in state:  # Upgrade the plain dictionaries in 0.4.1 pickles.
+            self._token = object()
+            for attr in ("lo", "up", "l", "m", "records"):
+                if isinstance(state.get(attr), dict):
+                    state[attr] = _AttributeMap(state[attr])
+        vars(self).update(state)
 
 
-class Set:
-    _last = ()
-
+class Set(_Symbol):
     def __init__(
         self,
         container: Container,
@@ -546,42 +527,28 @@ class Set:
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        self.records = [
+        self.records = _Labels(
             tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
             for r in (records or [])
-        ]
-        self._token = self._domain_token = object()
+        )
+        self._token = object()
         container.sets[self.name] = self
 
-    def __setattr__(self, name, value):
-        if name == "records" and not isinstance(value, _Labels):
-            value = _Labels(value)
-        object.__setattr__(self, name, value)
-
-    def _snapshot(self) -> tuple:
+    def _snapshot(self):
         labels = self.records
+        if not isinstance(labels, _Labels):
+            return tuple(map(_norm_key, labels))
         if labels.snapshot is None:
-            labels.snapshot = tuple(_norm_key(r) for r in labels)
+            labels.snapshot = tuple(map(_norm_key, labels))
             labels.members = set(labels.snapshot)
-        if self._last is not labels.snapshot:
-            if self._last != labels.snapshot:
-                self._token = object()
-                if not labels.members.issuperset(self._last):
-                    self._domain_token = object()
-            self._last = labels.snapshot
         return labels.snapshot
 
-    def _version(self):
-        self._snapshot()
-        return self._token
+    def _members(self):
+        labels = self._snapshot()
+        return self.records.members if isinstance(self.records, _Labels) else set(labels)
 
     def __iter__(self):
-        return _labels(iter(self.records), self.name, self._version())
-
-    def __setstate__(self, state):
-        self._token = self._domain_token = object()
-        for name, value in state.items():
-            setattr(self, name, value)
+        return _labels(iter(self.records), ("set", self.name, self._token, (), self._snapshot()))
 
     def __len__(self) -> int:
         return len(self.records)
@@ -590,7 +557,7 @@ class Set:
         return f"Set({self.name!r}, {self.records!r})"
 
 
-class Parameter:
+class Parameter(_Symbol):
     def __init__(
         self,
         container: Container,
@@ -603,7 +570,8 @@ class Parameter:
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        self.records = _Records()
+        self._token = object()
+        self.records = _AttributeMap()
         if records is not None:
             if not self.domain and isinstance(records, (int, float)):
                 OrderedDict.__setitem__(self.records, (), float(records))
@@ -617,26 +585,15 @@ class Parameter:
     def __getitem__(self, key: Any) -> float:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
-        value = _ParameterValue(dict.get(self.records, nk, 0.0))
-        value._deps = _indices(key, self.domain)
-        value._deps["parameter", self.name] = self.records.version
-        return value
-
-    def __setattr__(self, name, value):
-        if name == "records" and not isinstance(value, _Records):
-            value = _Records(value)
-            if hasattr(self, "records") and self.records == value:
-                return
-        object.__setattr__(self, name, value)
-
-    def __setstate__(self, state):
-        for name, value in state.items():
-            setattr(self, name, value)
+        records = _normalized(self.records)
+        value = dict.get(records, nk)
+        dep = ("parameter", self.name, self._token, nk, value)
+        return _snapshot(0.0 if value is None else value, _merge(_indices(key), dep))
 
     def __setitem__(self, key: Any, value: float) -> None:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
-        self.records[nk] = float(value)
+        _store(self.records, nk, float(value))
 
     def _as_scalar_expr(self) -> PyExpr:
         if self.domain:
@@ -646,7 +603,7 @@ class Parameter:
     def __float__(self) -> float:
         if self.domain:
             raise TypeError(f"Cannot convert indexed parameter {self.name!r} to float")
-        return float(self.records.get((), 0.0))
+        return float(self[()])
 
     def __neg__(self) -> PyExpr:
         return -self._as_scalar_expr()
@@ -740,76 +697,31 @@ class _AttributeMap(OrderedDict):
         return result
 
 
-class _Records(_AttributeMap):
-    """A version belongs to the data, with no reference back to the model."""
-
-    def __init__(self, *args, **kwargs):
-        self.version = object()
-        super().__init__(*args, **kwargs)
-
-    def __reduce__(self):
-        # Restore the version after filling the dictionary, including in deepcopy.
-        return type(self), (dict(self),), vars(self)
-
-    def __setitem__(self, key, value):
-        key = _norm_key(key)
+def _normalized(mapping):
+    """Read an assigned dictionary without replacing the caller's object."""
+    if isinstance(mapping, _AttributeMap):
+        return mapping
+    result = {}
+    for raw, value in mapping.items():
+        key = _norm_key(raw)
         value = float(value)
-        if dict.get(self, key, 0.0) != value:
-            self.version = object()
-        OrderedDict.__setitem__(self, key, value)
-
-    def __delitem__(self, key):
-        key = _norm_key(key)
-        if dict.__getitem__(self, key) != 0:
-            self.version = object()
-        OrderedDict.__delitem__(self, key)
-
-    def pop(self, key, *default):
-        if key in self:
-            value = self[key]
-            del self[key]
-            return value
-        return super().pop(key, *default)
-
-    def popitem(self):
-        item = super().popitem()
-        self.version = object()
-        return item
-
-    def clear(self):
-        if self:
-            self.version = object()
-        super().clear()
+        if key in result and result[key] != value:
+            raise ModelError(f"Conflicting values for key {key!r}: {result[key]} and {value}")
+        result[key] = value
+    return result
 
 
-class _Attributes:
-    _assigned: dict = {}
-
-    def __setattr__(self, name, value):
-        if name in ("lo", "up", "l", "m"):
-            if not isinstance(value, _AttributeMap):
-                if isinstance(value, dict):
-                    vars(self).setdefault("_assigned", {})[name] = value, list(value.items())
-                value = _AttributeMap(value)
-            elif self._assigned and value is not vars(self).get(name):
-                self._assigned.pop(name, None)
-        object.__setattr__(self, name, value)
-
-    def _check_attributes(self):
-        for name, (original, saved) in self._assigned.items():
-            if list(original.items()) != saved:
-                raise ModelError(
-                    f"Dictionary assigned to {self.name}.{name} has changed. "
-                    f"Assign it again or edit {self.name}.{name} directly."
-                )
-
-    def __setstate__(self, state):
-        self._token = object()
-        for name, value in state.items():
-            setattr(self, name, value)
+def _store(mapping, key, value):
+    # Write through the original spelling, including when returning solve results.
+    keys = [key] if isinstance(mapping, _AttributeMap) else [k for k in mapping if _norm_key(k) == key]
+    for k in keys or [key]:
+        if value is None:
+            mapping.pop(k, None)
+        else:
+            mapping[k] = value
 
 
-class Variable(_Attributes):
+class Variable(_Symbol):
     def __init__(
         self,
         container: Container,
@@ -830,66 +742,45 @@ class Variable(_Attributes):
         self._token = object()
         container.variables[self.name] = self
 
-    def _initial_level(self, key: tuple[str, ...]) -> float:
-        return float(dict.get(self.l, key, 0.0))
-
     def _effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
         dlo, dup = _default_var_bounds(self.var_type)
-        return float(dict.get(self.lo, key, dlo)), float(dict.get(self.up, key, dup))
+        return dict.get(_normalized(self.lo), key, dlo), dict.get(_normalized(self.up), key, dup)
 
     def __getitem__(self, key: Any) -> PyExpr:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
         col = self.container._alloc_var_col(self, k)
         idx_str = f"({','.join(k)})" if k else ""
-        deps = _indices(key, self.domain)
-        deps["variable", self.name] = self._token
-        return PyExpr(sym_var(col), f"{self.name}{idx_str}", NLVar(col))._with(deps)
+        dep = ("variable", self.name, self._token, k, None)
+        return PyExpr(sym_var(col), f"{self.name}{idx_str}", NLVar(col))._with(_merge(_indices(key), dep))
 
     def set_lower(self, key: Any, value: float) -> None:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
-        self.lo[k] = float(value)
-        self._sync_bounds(k)
+        _store(self.lo, k, float(value))
 
     def set_upper(self, key: Any, value: float) -> None:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
-        self.up[k] = float(value)
-        self._sync_bounds(k)
+        _store(self.up, k, float(value))
 
     def fix(self, key: Any, value: float) -> None:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
         fval = float(value)
-        self.lo[k] = fval
-        self.up[k] = fval
-        self.l[k] = fval
-        self._sync_bounds(k)
-
-    def _sync_bounds(self, k: tuple[str, ...]) -> None:
-        vk = (self.name, k)
-        if vk in self.container._var_key_to_col:
-            col = self.container._var_key_to_col[vk]
-            lo, up = self._effective_bounds(k)
-            self.container._col_to_var[col].lower = lo
-            self.container._col_to_var[col].upper = up
-            self.container._col_to_var[col].initial = self._initial_level(k)
+        _store(self.lo, k, fval)
+        _store(self.up, k, fval)
+        _store(self.l, k, fval)
 
     @property
     def records(self) -> list[dict[str, Any]]:
-        self._check_attributes()
-        out = []
-        for k in sorted(self.l.keys() | self.m.keys() | self.lo.keys() | self.up.keys()):
-            lo, up = self._effective_bounds(k)
-            out.append({
-                "key": k,
-                "lower": lo,
-                "level": self.l.get(k, 0.0),
-                "upper": up,
-                "marginal": self.m.get(k, 0.0),
-            })
-        return out
+        lo, up, levels, marginals = map(_normalized, (self.lo, self.up, self.l, self.m))
+        dlo, dup = _default_var_bounds(self.var_type)
+        return [
+            {"key": k, "lower": lo.get(k, dlo), "level": levels.get(k, 0.0),
+             "upper": up.get(k, dup), "marginal": marginals.get(k, 0.0)}
+            for k in sorted(levels.keys() | marginals.keys() | lo.keys() | up.keys())
+        ]
 
     # Support using scalar Variable directly in expressions (e.g. `z == Sum(...)`, `-z`, `z/2`, `z**2`)
     def __neg__(self) -> PyExpr:
@@ -938,7 +829,7 @@ class Variable(_Attributes):
         return self[()] == other
 
 
-class Equation(_Attributes):
+class Equation(_Symbol):
     _definition: Optional[Callable[..., ConstraintSpec]] = None
 
     def __getstate__(self):
@@ -960,6 +851,7 @@ class Equation(_Attributes):
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
+        self._token = object()
         self.instances: dict[tuple[str, ...], ConstraintSpec] = {}
         self.l = _AttributeMap()
         self.m = _AttributeMap()
@@ -973,9 +865,9 @@ class Equation(_Attributes):
         if self._definition is not None and self.domain:
             raise ModelError("Cannot assign individual rows to an equation defined over its domain")
         self._definition = None
-        deps = _indices(key, self.domain)
+        deps = _indices(key)
         if deps:
-            spec = ConstraintSpec(spec.lhs, spec.sense, spec.rhs, deps)
+            spec = ConstraintSpec(spec.lhs, spec.sense, spec.rhs, list(_flatten(deps)))
         self.instances[k] = spec
 
     def define(self, spec: Union[ConstraintSpec, Callable[..., ConstraintSpec]]) -> None:
@@ -986,32 +878,42 @@ class Equation(_Attributes):
         else:
             self[()] = spec
 
-    def _check(self, spec):
-        for deps in (spec.indices, spec.lhs._deps, spec.rhs._deps):
-            if not deps:
+    def _stale(self, reason):
+        args = ", ".join(f"k{j+1}" for j in range(sum(_set_dim(d) for d in self.domain)))
+        signature = "lambda " + args if args else "lambda"
+        raise ModelError(
+            f"Equation {self.name!r}: {reason}. Define it again or use {self.name}.define({signature}: ...)."
+        )
+
+    def _check(self, key, spec):
+        deps = chain(spec.indices or (), spec.lhs._deps or (), spec.rhs._deps or ())
+        for kind, name, token, index, old in deps:
+            symbol = getattr(self.container, kind + "s").get(name)
+            if symbol is None or symbol._token is not token:
+                self._stale(f"{kind} {name!r} is missing, replaced or belongs to another container")
+            if kind == "set":
+                if symbol._snapshot() != old:
+                    self._stale(f"set {name!r} changed")
                 continue
-            for (kind, name), expected in deps.items():
-                registry = "sets" if kind == "domain" else kind + "s"
-                symbol = getattr(self.container, registry).get(name)
-                current = None
-                if symbol is not None:
-                    if kind == "parameter":
-                        current = symbol.records.version
-                    elif kind == "set":
-                        current = symbol._version()
-                    elif kind == "domain":
-                        symbol._snapshot()
-                        current = symbol._domain_token
-                    else:
-                        current = symbol._token
-                if expected is None or current != expected:
-                    args = ", ".join(f"k{j+1}" for j in range(sum(_set_dim(d) for d in self.domain)))
-                    signature = "lambda " + args if args else "lambda"
-                    raise ModelError(
-                        f"Equation {self.name!r} uses {kind} {name!r} that changed or belongs to another container. "
-                        f"Define it again or use {self.name}.define({signature}: ...). "
-                        "Use float(p[k]) to keep a number fixed."
-                    )
+            if kind == "parameter":
+                new = dict.get(_normalized(symbol.records), index)
+                if old != new and not (old is None and new == 0):
+                    before = 0.0 if old is None else old
+                    after = "missing" if new is None else new
+                    self._stale(f"parameter {name!r} at {index!r} changed from {before} to {after}. "
+                                "Use float(p[k]) to keep a number fixed")
+            if symbol.domain:
+                self._check_domain(symbol, index)
+        if self.domain:
+            self._check_domain(self, key)
+
+    def _check_domain(self, symbol, key):
+        offset = 0
+        for d in symbol.domain:
+            end = offset + _set_dim(d)
+            if key[offset:end] not in d._members():
+                self._stale(f"set {d.name!r} no longer contains {key[offset:end]!r}")
+            offset = end
 
     def _rows(self):
         if self._definition is not None:
@@ -1076,18 +978,18 @@ class Model:
             else list(self.equations_spec)  # type: ignore[arg-type]
         )
         eq_objs += [eq for eq in self.matches if eq not in eq_objs]
-        for symbol in [*self.container.variables.values(), *eq_objs]:
-            if symbol.container is not self.container:
-                raise ModelError(f"Symbol {symbol.name!r} belongs to another container")
-            if symbol._assigned:
-                symbol._check_attributes()
+        for eq in eq_objs:
+            if eq.container is not self.container:
+                raise ModelError(f"Equation {eq.name!r} belongs to another container")
 
         # Evaluate equation expressions and collect the exact set of referenced variable columns
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
         referenced_cols: set[int] = set() if no_objective else {obj_col}
+        domains = []
         for eq in eq_objs:
+            if eq._definition is not None:
+                domains.extend((eq, d, d._snapshot()) for d in eq.domain)
             for key, spec in eq._rows():
-                eq._check(spec)
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
                 if isinstance(diff, AffineExpr):
                     diff.prune()
@@ -1096,6 +998,13 @@ class Model:
                     assert isinstance(diff, NLNode)
                     referenced_cols.update(diff.referenced_vars())
                 raw_eqs.append((eq, key, spec, diff))
+
+        # A later callback may have changed an earlier row or its domain.
+        for eq, domain, labels in domains:
+            if domain._snapshot() != labels:
+                eq._stale(f"set {domain.name!r} changed during the build")
+        for eq, key, spec, _ in raw_eqs:
+            eq._check(key, spec)
 
         # Build dense 0..k-1 remapping strictly scoped to variables referenced by this model
         sorted_old_cols = sorted(referenced_cols)
@@ -1108,7 +1017,7 @@ class Model:
             orig_vir = self.container._col_to_var[old_col]
             vsym = self.container.variables[orig_vir.symbol]
             lo, up = vsym._effective_bounds(orig_vir.indices)
-            init = vsym._initial_level(orig_vir.indices)
+            init = dict.get(_normalized(vsym.l), orig_vir.indices, 0.0)
             orig_vir.lower = lo
             orig_vir.upper = up
             orig_vir.initial = init
@@ -1216,33 +1125,15 @@ class Model:
         self.last_problem = prob
         self.last_result = res
 
-        if not res.has_feasible_solution:
-            for vsym, indices in self._col_to_orig_var:
-                vsym.l.pop(indices, None)
-                vsym.m.pop(indices, None)
-            for eq in prob.equations:
-                esym = self.container.equations[eq.symbol]
-                esym.l.pop(eq.indices, None)
-                esym.m.pop(eq.indices, None)
-            return res
-
+        feasible = res.has_feasible_solution
         for v, (vsym, indices) in zip(prob.variables, self._col_to_orig_var):
-            vsym.l[indices] = res.primal[v.col]
-            if v.col < len(res.reduced_costs):
-                vsym.m[indices] = res.reduced_costs[v.col]
-            else:
-                vsym.m.pop(indices, None)
-
+            _store(vsym.l, indices, res.primal[v.col] if feasible else None)
+            _store(vsym.m, indices, res.reduced_costs[v.col] if feasible and v.col < len(res.reduced_costs) else None)
         for eq in prob.equations:
             esym = self.container.equations[eq.symbol]
-            if eq.row < len(res.equation_levels):
-                esym.l[eq.indices] = res.equation_levels[eq.row] - eq.level_shift
-            else:
-                esym.l.pop(eq.indices, None)
-            if eq.row < len(res.duals):
-                esym.m[eq.indices] = res.duals[eq.row]
-            else:
-                esym.m.pop(eq.indices, None)
+            level = res.equation_levels[eq.row] - eq.level_shift if feasible and eq.row < len(res.equation_levels) else None
+            _store(esym.l, eq.indices, level)
+            _store(esym.m, eq.indices, res.duals[eq.row] if feasible and eq.row < len(res.duals) else None)
 
         return res
 

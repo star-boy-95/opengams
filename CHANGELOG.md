@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Python API [scenario solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) that silently reused old data now raise an error when tracked data change. Use `define(lambda: ...)` to read current data. Indexed reads and rounded values are float subclasses. Bounds, levels and marginals use one lowercase tuple per key (#115).
+- Python API [scenario solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) that silently reused old data now raise an error when a tracked price or set differs. Use `define(lambda: ...)` to read current data. Parameter reads are float subclasses. OpenGAMS stores bounds, levels and marginals under lowercase tuple keys and rejects conflicting spellings in assigned dictionaries (#115).
 
 ## [0.4.1] - 2026-12-27
 
