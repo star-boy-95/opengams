@@ -12,6 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 
+### Fixed
+
+- **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. Fixes #121.
+- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled or unknown entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x. GDX files in which two records of a symbol differ only in the case of letters such as `É` and `é` are refused, too; one of them used to be lost.
+
 ## [0.4.1] - 2026-12-27
 
 ### Added

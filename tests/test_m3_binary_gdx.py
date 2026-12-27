@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 import unittest
+import zlib
 from unittest import mock
 
 from opengams import run_gams
@@ -114,15 +115,6 @@ class Temp(unittest.TestCase):
 
 
 class RoundTripTest(Temp):
-    def test_ogdx_load_truncates_set_keys_to_declared_dimension(self):
-        path = os.path.join(self.dir, "sets.json")
-        with open(path, "w", encoding="utf-8") as file:
-            json.dump({"sets": {"i": {"domain": ["*"], "elements": [["a"], ["a", "b"]]}}}, file)
-
-        ctx = run_gams("Set i; execute_load 'sets.json', i;", base_dir=self.dir)
-
-        self.assertEqual(list(ctx.sets["i"].elements), [("a",)])
-
     def test_runtime_unload_uses_variable_default_lower_bound(self):
         run_gams("Binary Variable x; Variable y; x.l = 1; y.l = 1; execute_unload 't.gdx', x,y;", base_dir=self.dir)
 
@@ -243,6 +235,50 @@ class OfficialFileTest(Temp):
         self.assertEqual(200, len(symbols["big"].records))
 
 
+class DamagedOgdxTest(Temp):
+    def test_one_error_names_file_and_place(self):
+        def sets(*elements, domain=("*",)):
+            return {"sets": {"t": {"domain": domain, "elements": elements}}}
+
+        def values(*records, domain=("*",)):
+            return {"parameters": {"p": {"domain": domain, "values": records}}}
+
+        a = {"key": ["a"], "value": 1}
+        for data, message in (
+            (sets(["a", "b"], ["c"], domain=["*", "*"]), r"set 't'.elements\[1\]"),
+            (sets(["a"], ["a", "b"]), r"set 't'.elements\[1\]"),
+            (sets(["a", "b"]), "does not fit the domain"),
+            (sets(["a"], ["A"]), "occurs twice"),
+            (sets([None]), "is not a label"),
+            (sets(domain=["i j"]), "not the name of a set"),
+            (values(a, a), r"parameter 'p'.values\[1\]: key .* occurs twice"),
+            (values({"key": ["a"]}), "needs a value"),
+            (values({**a, "eps": "no"}), "needs a value"),
+            (values({**a, "valeu": 2}), "unknown entry 'valeu'"),
+            (values({**a, "value": 10**400}), "non-numeric"),
+            ('{"parameters": {"p": {"values": [{"value": 1e999}]}}}', "too large"),
+            ('{"sets": {"i": {}, "I": {}}}', "symbol 'I' is given twice"),
+            ('{"sets": {"i": {}, "i": {}}}', "'i' is given twice"),
+            ({"sets": {"i": {}}, "parameters": {"i": {}}}, "'i' is given twice"),
+            ({"sets": {"": {}}}, "not a symbol name"),
+            ({"sets": {"i": {"description": None}}}, "must be a string"),
+            ({"version": "2.0"}, "version '2.0' is not supported"),
+            ('{"sets": {"i": {"elements": [["\\ud800"]]}}}', "surrogates not allowed"),
+            ('{"sets":' * 100_000, "recursion"),
+        ):
+            with self.subTest(message=message):
+                with open(self.path, "w", encoding="utf-8") as file:
+                    file.write(data if isinstance(data, str) else json.dumps(data))
+                with self.assertRaisesRegex(OpenGAMSError, "t.gdx.*" + message):
+                    run_gams("Set t; Parameter p; execute_load 't.gdx';", base_dir=self.dir)
+
+    def test_infinity_literals_and_byte_order_mark(self):
+        with open(self.path, "w", encoding="utf-8-sig") as file:
+            file.write('{"parameters": {"p": {"domain": ["*"], "values": [{"key": [1], "value": -Infinity}]}}}')
+        ctx = run_gams("Parameter p(*); execute_load 't.gdx', p;", base_dir=self.dir)
+        self.assertEqual(ctx.params["p"].values, {("1",): -INF})
+
+
 class ErrorTest(Temp):
     def fails(self, data, pattern=""):
         with self.assertRaisesRegex(OpenGAMSError, pattern):
@@ -278,6 +314,32 @@ class ErrorTest(Temp):
         self.fails(patch(b"\x05_UEL_" + struct.pack("<i", 2), b"\x05_UEL_" + struct.pack("<i", 2**31 - 1)), "count")
         acronym = patch(struct.pack("<d", 7.5), struct.pack("<d", 3 * 10.0e300))
         self.fails(acronym, "acronym number 3 is not declared")
+
+        self.fails(patch(b"\x01b", b"\x01A"), "symbol p: .*differ only in case")
+        self.fails(patch(b"\x01p", b"\x01\x07"), "bad symbol")
+        self.fails(patch(struct.pack("<d", 7.5), struct.pack("<d", 1.5e301)), "impossible value")
+
+    def test_shifted_element_numbers(self):
+        write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5, ("b",): 8.5})], uels=("a", "b", "c"))
+        with open(self.path, "rb") as f:
+            data = f.read()
+        self.fails(data.replace(struct.pack("<iii", 2, 1, 2), struct.pack("<iii", 2, 2, 2), 1), "above the declared range")
+
+    def test_section_offset_beyond_the_file(self):
+        at = OFFICIAL.index(struct.pack("<i", 19510624)) + 4 + 4 * 8  # the fifth offset
+        self.fails(OFFICIAL[:at] + struct.pack("<q", 2**62) + OFFICIAL[at + 8:], "t.gdx: corrupt")
+
+    def test_compressed_block_without_its_end(self):
+        write_gdx(self.path, [sym("p", "par", 1, {(f"k{n}",): 7.0 for n in range(500)})], compress=True)
+        with open(self.path, "rb") as f:
+            data = f.read()
+        at = data.index(b"\x78\x9c")
+        size = struct.unpack(">H", data[at - 2:at])[0]
+        self.assertGreater(len(self.load(data)["p"].records), 0)
+        cut = zlib.compressobj()
+        cut = cut.compress(zlib.decompress(data[at:at + size])) + cut.flush(zlib.Z_SYNC_FLUSH)  # all data, no checksum
+        # with the last bytes of the old block, all offsets stay right
+        self.fails(data[:at - 3] + struct.pack(">BH", 1, len(cut)) + cut + data[at + len(cut):], "corrupt")
 
     def test_zlib_bomb(self):
         write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5})])

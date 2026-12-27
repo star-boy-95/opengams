@@ -6,13 +6,17 @@ import csv
 import io
 import json
 import math
+import re
 from pathlib import Path
-from typing import Any, Optional
+from typing import AbstractSet, Any, Iterator, Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import EPS, EQU_TYPES, MAX_DIM, domain_dimension, is_eps
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
+
+
+_NAME = re.compile(r"[^\W\d]\w*")
 
 
 def _clean_num(val: float) -> Any:
@@ -23,11 +27,11 @@ def _clean_num(val: float) -> Any:
     return 0.0 if val == 0.0 else val
 
 
-def _parse_num(val: Any) -> Optional[float]:
+def _parse_num(val: Any, where: str) -> Optional[float]:
     if val is None:
         return None
     if isinstance(val, bool):
-        raise OpenGAMSError(f"Invalid non-numeric OGDX value: {val!r}")
+        raise OpenGAMSError(f"{where}: invalid non-numeric OGDX value: {val!r}")
     if isinstance(val, str):
         up = val.strip().upper()
         if up in ("+INF", "INF"):
@@ -36,10 +40,20 @@ def _parse_num(val: Any) -> Optional[float]:
             return float("-inf")
     try:
         out = float(val)
-    except (TypeError, ValueError) as exc:
-        raise OpenGAMSError(f"Invalid non-numeric OGDX value: {val!r}") from exc
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise OpenGAMSError(f"{where}: invalid non-numeric OGDX value: {str(val)[:80]!r}") from exc
     if math.isnan(out):
-        raise OpenGAMSError(f"Invalid NaN OGDX value: {val!r}")
+        raise OpenGAMSError(f"{where}: invalid NaN OGDX value: {val!r}")
+    if math.isinf(out) and not (isinstance(val, str) and "INF" in up):
+        raise OpenGAMSError(f"{where}: number too large (infinity is written as \"+INF\")")
+    return out
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out = dict(pairs)
+    if len(out) < len(pairs):
+        names = [name for name, _ in pairs]
+        raise OpenGAMSError(f"{next(name for name in names if names.count(name) > 1)!r} is given twice in one object")
     return out
 
 
@@ -176,24 +190,58 @@ def load_ogdx(
 
     Returns the names of the loaded sets and parameters.
     """
-    target = Path(path)
+    try:
+        return _load(ctx, Path(path), symbols, _param_records)
+    except OpenGAMSError as exc:
+        if str(path) in str(exc):
+            raise
+        raise OpenGAMSError(f"OGDX file {path}: {exc}") from exc
+
+
+def _load(
+    ctx: ExecutionContext,
+    target: Path,
+    symbols: Optional[list[str]],
+    _param_records: Optional[dict[str, dict[tuple[str, ...], float]]],
+) -> set[str]:
     if not target.exists():
         raise OpenGAMSError(f"OGDX file not found: {target}")
     try:
-        data = json.loads(target.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise OpenGAMSError(f"Malformed OGDX file {target}: root JSON value must be an object")
-        for sec in ("sets", "parameters", "variables", "equations"):
-            if sec in data and not isinstance(data[sec], dict):
-                raise OpenGAMSError(f"Malformed OGDX file {target}: {sec!r} must be an object")
-    except (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValueError) as exc:
+        text = target.read_text(encoding="utf-8-sig")
+        data = json.loads(text, object_pairs_hook=_unique,
+                          parse_constant=lambda name: {"Infinity": "+INF", "-Infinity": "-INF"}.get(name, name))
+        if re.search(r"\\u[dD]", text):  # half of a surrogate pair is no text, and could not be written anywhere
+            json.dumps(data, ensure_ascii=False).encode()
+    except (OSError, RecursionError, ValueError) as exc:
         raise OpenGAMSError(f"Invalid OGDX JSON file {target}: {exc}") from exc
 
-    sets_map = {name.lower(): sdata for name, sdata in data.get("sets", {}).items()}
-    params_map = {name.lower(): pdata for name, pdata in data.get("parameters", {}).items()}
-    vars_map = {name.lower(): vdata for name, vdata in data.get("variables", {}).items()}
-    eqs_map = {name.lower(): edata for name, edata in data.get("equations", {}).items()}
-    all_available = set(sets_map) | set(params_map) | set(vars_map) | set(eqs_map)
+    def _require_dict(val: Any, ctx_msg: str, known: AbstractSet[str]) -> dict[str, Any]:
+        if not isinstance(val, dict):
+            raise OpenGAMSError(f"{ctx_msg} must be an object")
+        if not val.keys() <= known:
+            raise OpenGAMSError(f"{ctx_msg} has an unknown entry {min(val.keys() - known)!r}")
+        return val
+
+    sections = ("sets", "parameters", "variables", "equations")
+    _require_dict(data, "root JSON value", {"format", "version", "title", *sections})
+    if data.get("format", "ogdx") != "ogdx" or str(data.get("version", "1")).split(".")[0] != "1":
+        raise OpenGAMSError(f"format {data.get('format')!r}, version {data.get('version')!r} is not supported (only ogdx 1.x)")
+    all_available: set[str] = set()
+    maps: list[dict[str, Any]] = []
+    for sec in sections:
+        maps.append({})
+        section = data.get(sec, {})
+        if not isinstance(section, dict):
+            raise OpenGAMSError(f"{sec!r} must be an object")
+        for name, content in section.items():
+            low = name.lower()
+            if not _NAME.fullmatch(name):
+                raise OpenGAMSError(f"{name!r} in {sec!r} is not a symbol name")
+            if low in all_available:
+                raise OpenGAMSError(f"symbol {name!r} is given twice")
+            all_available.add(low)
+            maps[-1][low] = content
+    sets_map, params_map, vars_map, eqs_map = maps
 
     want: Optional[set[str]] = None
     if symbols is not None:
@@ -204,36 +252,48 @@ def load_ogdx(
                 raise OpenGAMSError(f"Symbol {name!r} not found in OGDX file")
             want.add(low)
 
-    def _require_dict(val: Any, ctx_msg: str) -> dict[str, Any]:
-        if not isinstance(val, dict):
-            raise OpenGAMSError(f"Malformed OGDX file {target}: {ctx_msg} must be an object")
-        return val
-
     def _require_list(val: Any, ctx_msg: str) -> list[Any]:
         if not isinstance(val, list):
-            raise OpenGAMSError(f"Malformed OGDX file {target}: {ctx_msg} must be a list")
+            raise OpenGAMSError(f"{ctx_msg} must be a list")
         return val
 
-    def _parse_domain(val: Any, ctx_msg: str) -> list[str]:
-        raw_dom = _require_list(val, ctx_msg)
-        return [str(x).lower() for x in raw_dom]
+    def _require_str(val: Any, ctx_msg: str) -> str:
+        if not isinstance(val, str):
+            raise OpenGAMSError(f"{ctx_msg} must be a string")
+        return val
 
     def _parse_key(val: Any, ctx_msg: str) -> tuple[str, ...]:
         raw_k = _require_list(val, ctx_msg)
-        return tuple(str(x).lower() for x in raw_k)
+        for x in raw_k:
+            if type(x) is not str and type(x) is not int:
+                raise OpenGAMSError(f"{ctx_msg}: {str(x)[:80]!r} is not a label")
+        return tuple([str(x).lower() for x in raw_k])
+
+    def _parse_domain(val: Any, ctx_msg: str) -> list[str]:
+        names = list(_parse_key(val, ctx_msg))
+        for name in names:
+            if name != "*" and not _NAME.fullmatch(name):
+                raise OpenGAMSError(f"{ctx_msg}: {name!r} is not the name of a set")
+        return names
 
     # Stage all validated symbol payloads BEFORE mutating ctx (fully transactional load)
     staged_sets: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
     for low, sdata_raw in sets_map.items():
         if want is not None and low not in want:
             continue
-        sdata = _require_dict(sdata_raw, f"set {low!r}")
+        sdata = _require_dict(sdata_raw, f"set {low!r}", {"domain", "description", "elements"})
         dom = _parse_domain(sdata.get("domain", []), f"set {low!r}.domain")
-        desc = str(sdata.get("description", ""))
+        desc = _require_str(sdata.get("description", ""), f"set {low!r}.description")
         elems_raw = _require_list(sdata.get("elements", []), f"set {low!r}.elements")
         elems = [_parse_key(el, f"set {low!r}.elements[{i}]") for i, el in enumerate(elems_raw)]
         if any(len(elem) > MAX_DIM for elem in elems):
             raise OpenGAMSError(f"Set {low!r} has elements with more than {MAX_DIM} index positions")
+        first_at: dict[tuple[str, ...], int] = {}
+        for i, elem in enumerate(elems):
+            if len(elem) != len(elems[0]):
+                raise OpenGAMSError(f"set {low!r}.elements[{i}]: {elem!r} has {len(elem)} label(s), {elems[0]!r} has {len(elems[0])}")
+            if first_at.setdefault(elem, i) != i:
+                raise OpenGAMSError(f"set {low!r}.elements[{i}]: {elem!r} occurs twice")
         staged_sets.append((low, dom, desc, elems))
 
     staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
@@ -295,30 +355,41 @@ def load_ogdx(
                         f"element {'.'.join(element)!r} is not in set {dom_name!r}"
                     )
 
+    def _records(
+        kind: str, sym_name: str, data: dict[str, Any], field: str, existing: Any, *fields: str
+    ) -> Iterator[tuple[str, tuple[str, ...], dict[str, Any]]]:
+        """Place, key and content of each record."""
+        eff_domain = existing.domain if existing is not None else dom
+        place, known = f"{kind} {sym_name!r}.{field}", {"key", *fields}
+        seen: set[tuple[str, ...]] = set()
+        for idx_r, rec_raw in enumerate(_require_list(data.get(field, []), place)):
+            where = f"{place}[{idx_r}]"
+            rec = _require_dict(rec_raw, where, known)
+            key = _parse_key(rec.get("key", []), where)
+            _validate_staged_key(kind, sym_name, eff_domain, key, existing is not None)
+            if key in seen:
+                raise OpenGAMSError(f"{where}: key {key!r} occurs twice")
+            seen.add(key)
+            yield where, key, rec
+
     for low, pdata_raw in params_map.items():
         if want is not None and low not in want:
             continue
-        pdata = _require_dict(pdata_raw, f"parameter {low!r}")
+        pdata = _require_dict(pdata_raw, f"parameter {low!r}", {"domain", "description", "is_scalar", "values"})
         dom = _parse_domain(pdata.get("domain", []), f"parameter {low!r}.domain")
-        desc = str(pdata.get("description", ""))
-        is_scalar = bool(pdata.get("is_scalar", False))
-        existing_sym = ctx.params.get(low)
-        eff_domain = existing_sym.domain if existing_sym is not None else dom
-        vals_raw = _require_list(pdata.get("values", []), f"parameter {low!r}.values")
+        desc = _require_str(pdata.get("description", ""), f"parameter {low!r}.description")
+        is_scalar = pdata.get("is_scalar", False)
+        if not isinstance(is_scalar, bool):
+            raise OpenGAMSError(f"parameter {low!r}.is_scalar must be true or false")
         parsed_entries: list[tuple[tuple[str, ...], bool, Optional[float]]] = []
-        for idx_r, rec_raw in enumerate(vals_raw):
-            rec = _require_dict(rec_raw, f"parameter {low!r}.values[{idx_r}]")
-            key = _parse_key(rec.get("key", []), f"parameter {low!r}.values[{idx_r}].key")
-            _validate_staged_key("parameter", low, eff_domain, key, existing_sym is not None)
-            raw_val = rec.get("value")
-            is_eps = bool(rec.get("eps")) or (
-                isinstance(raw_val, str) and raw_val.strip().upper() == "EPS"
-            )
-            if is_eps:
+        for where, key, rec in _records("parameter", low, pdata, "values", ctx.params.get(low), "value", "eps"):
+            raw_val, eps = rec.get("value"), rec.get("eps", False)
+            if not isinstance(eps, bool) or not eps and "value" not in rec:
+                raise OpenGAMSError(f"{where} needs a value")
+            if eps or isinstance(raw_val, str) and raw_val.strip().upper() == "EPS":
                 parsed_entries.append((key, True, None))
             else:
-                val = _parse_num(raw_val)
-                parsed_entries.append((key, False, val))
+                parsed_entries.append((key, False, _parse_num(raw_val, where)))
         staged_params.append((low, dom, desc, is_scalar, parsed_entries))
 
     staged_vars: list[
@@ -333,34 +404,20 @@ def load_ogdx(
     for low, vdata_raw in vars_map.items():
         if want is not None and low not in want:
             continue
-        vdata = _require_dict(vdata_raw, f"variable {low!r}")
+        vdata = _require_dict(vdata_raw, f"variable {low!r}", {"domain", "type", "description", "records"})
         dom = _parse_domain(vdata.get("domain", []), f"variable {low!r}.domain")
-        desc = str(vdata.get("description", ""))
-        raw_vtype = vdata.get("type", "free")
-        if not isinstance(raw_vtype, str):
-            raise OpenGAMSError(
-                f"Malformed OGDX file {target}: variable {low!r}.type must be a string"
-            )
+        desc = _require_str(vdata.get("description", ""), f"variable {low!r}.description")
+        raw_vtype = _require_str(vdata.get("type", "free"), f"variable {low!r}.type")
         try:
             vtype = VarType(raw_vtype.strip().lower())
         except ValueError as exc:
-            raise OpenGAMSError(
-                f"Malformed OGDX file {target}: invalid variable type {raw_vtype!r} for {low!r}"
-            ) from exc
-        existing_var = ctx.vars.get(low)
-        eff_domain = existing_var.domain if existing_var is not None else dom
-        recs_raw = _require_list(vdata.get("records", []), f"variable {low!r}.records")
+            raise OpenGAMSError(f"invalid variable type {raw_vtype!r} for {low!r}") from exc
         parsed_vrecs: list[
             tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]
         ] = []
-        for idx_r, rec_raw in enumerate(recs_raw):
-            rec = _require_dict(rec_raw, f"variable {low!r}.records[{idx_r}]")
-            key = _parse_key(rec.get("key", []), f"variable {low!r}.records[{idx_r}].key")
-            _validate_staged_key("variable", low, eff_domain, key, existing_var is not None)
-            lvl = _parse_num(rec.get("level"))
-            mrg = _parse_num(rec.get("marginal"))
-            lo = _parse_num(rec.get("lower"))
-            up = _parse_num(rec.get("upper"))
+        fields = ("level", "marginal", "lower", "upper")
+        for where, key, rec in _records("variable", low, vdata, "records", ctx.vars.get(low), *fields):
+            lvl, mrg, lo, up = [_parse_num(rec.get(name), where) for name in fields]
             parsed_vrecs.append((key, lvl, mrg, lo, up))
         staged_vars.append((low, dom, vtype, desc, parsed_vrecs))
 
@@ -370,23 +427,15 @@ def load_ogdx(
     for low, edata_raw in eqs_map.items():
         if want is not None and low not in want:
             continue
-        edata = _require_dict(edata_raw, f"equation {low!r}")
+        edata = _require_dict(edata_raw, f"equation {low!r}", {"domain", "type", "description", "records"})
         dom = _parse_domain(edata.get("domain", []), f"equation {low!r}.domain")
-        desc = str(edata.get("description", ""))
+        desc = _require_str(edata.get("description", ""), f"equation {low!r}.description")
         etype = edata.get("type", "")  # absent in files of OpenGAMS 0.1.2 and older
         if etype != "" and etype not in EQU_TYPES.values():
-            raise OpenGAMSError(f"Malformed OGDX file {target}: invalid equation type {etype!r} for {low!r}")
-        existing_eq = ctx.eqs.get(low)
-        eff_domain = existing_eq.domain if existing_eq is not None else dom
-        recs_raw = _require_list(edata.get("records", []), f"equation {low!r}.records")
+            raise OpenGAMSError(f"invalid equation type {etype!r} for {low!r}")
         parsed_erecs: list[tuple[tuple[str, ...], Optional[float], Optional[float]]] = []
-        for idx_r, rec_raw in enumerate(recs_raw):
-            rec = _require_dict(rec_raw, f"equation {low!r}.records[{idx_r}]")
-            key = _parse_key(rec.get("key", []), f"equation {low!r}.records[{idx_r}].key")
-            _validate_staged_key("equation", low, eff_domain, key, existing_eq is not None)
-            lvl = _parse_num(rec.get("level"))
-            mrg = _parse_num(rec.get("marginal"))
-            parsed_erecs.append((key, lvl, mrg))
+        for where, key, rec in _records("equation", low, edata, "records", ctx.eqs.get(low), "level", "marginal"):
+            parsed_erecs.append((key, _parse_num(rec.get("level"), where), _parse_num(rec.get("marginal"), where)))
         staged_eqs.append((low, dom, desc, etype, parsed_erecs))
 
     # Every domain must have a size, in the file itself and together with the sets of ctx
@@ -397,6 +446,10 @@ def load_ogdx(
         domain_dimension(staged[1], lambda name: (0, file_domains.get(name, ())), file_sizes)
         dim = domain_dimension(staged[1], _size_and_domain, sizes)
         set_dims.setdefault(staged[0], dim)  # sets come first
+    for low, dom, _, elems in staged_sets:
+        dom = ctx.sets[low].domain or dom if low in ctx.sets else dom
+        if dom and elems and len(elems[0]) != domain_dimension(dom, _size_and_domain, sizes):
+            raise OpenGAMSError(f"set {low!r}.elements[0]: {elems[0]!r} does not fit the domain {dom}")
 
     # Commit staged symbols atomically now that all validation succeeded
     for low, dom, desc, elems in staged_sets:

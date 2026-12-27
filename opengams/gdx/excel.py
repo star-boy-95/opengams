@@ -21,7 +21,6 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any, Callable, Optional
 from xml.dom import minidom
-from xml.parsers.expat import ExpatError
 
 from ..errors import OpenGAMSError
 from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, is_eps, is_na
@@ -33,6 +32,7 @@ _WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
 _CELL = re.compile(r"\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$")
 _MAX_ROW, _MAX_COL = 1_048_576, 16_384
 _MAX_UNZIPPED = 1 << 29
+_MAX_MERGED = 1 << 22  # cells
 _NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
@@ -317,7 +317,7 @@ def _sheet_parts(parts: dict[str, bytes]) -> tuple[str, dict[str, str]]:
     sheets = {s.getAttribute("name"): targets[s.getAttributeNS(_REL_NS, "id")]
               for s in _elements(minidom.parseString(parts[book]), "sheet")}
     if not sheets:
-        raise OpenGAMSError("gdxxrw: not a workbook this tool understands (strict Open XML?)")
+        raise ValueError("not a workbook this tool understands (strict Open XML?)")
     return book, sheets
 
 
@@ -1098,6 +1098,13 @@ class _Book:
         openpyxl = _openpyxl()
         self.path = path
         self._parts = _parts(path)
+        merged = 0
+        for data in self._parts.values():  # openpyxl makes an object of every merged cell
+            for ref in re.findall(rb'''<(?:\w+:)?mergeCell\b[^>]*?\bref=["']([^"']*)''', data) if b"mergeCell" in data else ():
+                c1, r1, c2, r2 = openpyxl.utils.range_boundaries(ref.decode())
+                merged += (r2 - r1 + 1) * (c2 - c1 + 1)
+        if merged > _MAX_MERGED:
+            raise OpenGAMSError(f"gdxxrw: {path}: merged areas are implausibly large")
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
@@ -1180,7 +1187,7 @@ def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return -1.0 if value else 0.0  # GDXXRW's (Visual Basic) truth values
     if isinstance(value, (int, float)):
-        return float(value) + 0.0  # a stored -0.0 is zero, not EPS
+        return float(value) + 0.0 if math.isfinite(value) else None  # a stored -0.0 is zero, not EPS
     if isinstance(value, (dt.date, dt.time, dt.timedelta)):
         from openpyxl.utils.datetime import to_excel
 
@@ -1851,7 +1858,7 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
             raise OpenGAMSError(f"gdxxrw: file not found: {path}")
         return found
 
-    notes = _Notes()
+    notes, parsed = _Notes(), None
     try:
         parsed = _parse(command, existing)
         if "i" not in parsed.opts:
@@ -1876,6 +1883,7 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
     except OpenGAMSError:
         raise
-    except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError) as error:
-        raise OpenGAMSError(f"gdxxrw failed: {type(error).__name__}: {error}") from error
+    except Exception as error:  # openpyxl may raise anything on a damaged workbook
+        files = " to ".join(parsed.opts[key] for key in ("i", "o") if key in parsed.opts) if parsed else command
+        raise OpenGAMSError(f"gdxxrw failed: {files}: {type(error).__name__}: {error}") from error
     return "\n".join(f"gdxxrw: {note}" for note in notes)

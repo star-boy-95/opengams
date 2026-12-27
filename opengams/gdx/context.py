@@ -22,6 +22,7 @@ class OgdxFile:
     acronyms: Sequence[str] = ()
 
     def __init__(self, path: str) -> None:
+        self.path = path
         ctx = ExecutionContext()
         param_records: dict[str, dict[Key, float]] = {}
         load_ogdx(ctx, path, _param_records=param_records)

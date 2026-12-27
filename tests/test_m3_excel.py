@@ -290,7 +290,12 @@ class ReadTests(_Excel):
         self.text("old.xls", "")
         self.assertFails("gdxxrw old.xls par=p", "old .xls format")
         self.text("junk.xlsx", "junk")
-        self.assertFails("gdxxrw junk.xlsx par=p", "BadZipFile")
+        self.assertFails("gdxxrw junk.xlsx par=p", "junk.xlsx.*BadZipFile")
+        self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", '</sheetData><mergeCells><mergeCell ref="C1:XFD1048576"/></mergeCells>')
+        self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx: merged areas are implausibly large")
+        self.book(S=[["a", 1]])
+        self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", "")
+        self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx: ParseError")
         self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "",
                        '<!DOCTYPE x [<!ENTITY a "aaaa">]><worksheet/>')
         self.assertFails("gdxxrw in.xlsx par=p rng=S!A1", "DTD")

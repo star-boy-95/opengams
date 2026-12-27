@@ -558,7 +558,7 @@ class Yaml(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parse_yaml(text), expected)
         self.assertEqual(parse_yaml("a: 1\nk: |\n  x")["k"].line, 2)
-        for text in ("k: |2\n  x", "k: >\n  x", "k: |\n    x\n  y"):
+        for text in ("k: |2\n  x", "k: >\n  x", "k: |\n    x\n  y", "[" * 5000, "k: " + "1" * 5000, "k: 1.0e999"):
             with self.subTest(text=text), self.assertRaises(OpenGAMSError):
                 parse_yaml(text)
 
@@ -634,6 +634,8 @@ class CSV(ConnectCase):
             with self.subTest(text=text, options=options):
                 self.write("in.csv", text)
                 self.refused(f"- CSVReader: {{file: in.csv, name: p, {options}}}", message)
+        (self.dir / "in.csv").write_bytes(b"i,v\n\xe9,1\n")
+        self.refused("- CSVReader: {file: in.csv, name: p, indexColumns: 1, valueColumns: 2}", "in.csv failed: UnicodeDecodeError")
         self.refused("- CSVReader: {file: none.csv, name: p, valueColumns: 1}", "file not found: none.csv")
         for option in ("readCSVArguments: {sep: x}", "nosuch: 1", "quoting: 2", r"fieldSeparator: '\t'"):
             with self.subTest(option=option):

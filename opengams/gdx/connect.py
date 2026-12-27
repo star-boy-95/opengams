@@ -17,9 +17,7 @@ import logging
 import math
 import os
 import re
-import zipfile
 from typing import Any, Callable, Mapping, Optional, Protocol
-from xml.parsers.expat import ExpatError
 
 from opengams.errors import NotSupportedError, OpenGAMSError
 from opengams.gdx import excel
@@ -252,6 +250,8 @@ class _Yaml:
         if re.fullmatch(r"[-+]?(0|[1-9]\d*)", text):
             return int(text)
         if _FLOAT.match(text):
+            if math.isinf(float(text)):
+                raise ValueError(f"{text} is too large")
             return float(text)
         if re.fullmatch(r"[-+]?\.inf", low):
             return -math.inf if low[0] == "-" else math.inf
@@ -259,7 +259,11 @@ class _Yaml:
 
 
 def parse_yaml(text: str) -> Any:
-    return _Yaml(text).parse()
+    yaml = _Yaml(text)
+    try:
+        return yaml.parse()
+    except (RecursionError, ValueError) as exc:  # nested too deeply, or a number of thousands of digits
+        raise YamlError(f"cannot read the YAML text: {exc}", yaml.lines[min(yaml.at, len(yaml.lines) - 1)][0]) from exc
 
 
 # ---------------------------------------------------------------------------- options
@@ -358,13 +362,12 @@ class ConnectDatabase:
             before = dict(self.container)  # symbols are replaced, never changed
             try:
                 run(options)
-            except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError, ArithmeticError,
-                    re.error, SyntaxError) as exc:
+            except BaseException as exc:  # openpyxl may raise anything on a damaged workbook
                 self.container = before
-                raise OpenGAMSError(f"Connect: {agent} failed: {type(exc).__name__}: {exc}") from exc
-            except BaseException:
-                self.container = before
-                raise
+                if isinstance(exc, OpenGAMSError) or not isinstance(exc, Exception):
+                    raise
+                where = f"{agent}: {options.given['file']}" if "file" in options.given else agent
+                raise OpenGAMSError(f"Connect: {where} failed: {type(exc).__name__}: {exc}") from exc
 
     def put(self, name: str, symbol: GdxSymbol, over: bool = False) -> None:
         if not re.fullmatch(r"[A-Za-z]\w{0,62}", name, re.ASCII):

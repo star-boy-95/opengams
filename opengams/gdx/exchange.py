@@ -30,6 +30,7 @@ class LoadItem(NamedTuple):
 
 
 class DataFile(Protocol):
+    path: str
     symbols: SymbolTable
     uels: list[str]
     acronyms: Sequence[str]  # of the reading program, in the order of declaration
@@ -101,7 +102,7 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
             ((label,) for label in file.uels), "")), kind, dim)
     source = file.symbols.find(item.source)
     if source is None:
-        raise OpenGAMSError(f"Symbol {item.source!r} is not in the file")
+        raise OpenGAMSError(f"Symbol {item.source!r} is not in the file {file.path}")
     root = file.symbols.follow(item.source)
     if root is None or root.kind == "alias":  # an alias of the universe
         return select(file, item._replace(source="*"), kind, dim)

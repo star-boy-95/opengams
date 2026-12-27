@@ -139,7 +139,7 @@ def _columns(options: Options, name: str, given: Any, titles: Sequence[str], wid
     """Column positions, from 0: 3, "1:2, 5:lastCol", [1, 2] or, by title, ["i", "j"]."""
 
     def refuse(what: Any) -> OpenGAMSError:
-        return OpenGAMSError(f"Connect: {options.where}: {name}: no column {what!r}; the file has {width}")
+        return OpenGAMSError(f"Connect: {options.where}: {name}: no column {what!r}; the file has {width} ({options.given['file']})")
 
     def position(text: str) -> int:
         text = text.strip()
