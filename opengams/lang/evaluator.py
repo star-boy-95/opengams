@@ -59,7 +59,7 @@ Records = Union[ParamSymbol, Field, SetSymbol]
 
 
 class Implied(tuple[str, Key]):
-    """IndexEnv entry of a filter: ts(t) lets ts stand for t, but ts can still be controlled anew."""
+    """IndexEnv entry of a filter: ts(t) lets ts stand for t, but ts can still be controlled anew, as in sum(ts, ...)."""
 
 
 LOGICAL_OPS = frozenset({"and", "or", "xor", "imp", "eqv"})
@@ -1022,7 +1022,9 @@ class Evaluator:
                     continue
                 name = expr.name
                 known = any(name == other for other, _ in free)
-                if sc.controls(name) and (known or not arg.local):  # not: a singleton used without control
+                # On the left of an assignment, ts stands for the element that the loop over ts(t) is at
+                controlled = sc.controls(name) or not strict and name in sc.env
+                if controlled and (known or not arg.local):  # not: a singleton used without control
                     if top and strict:
                         raise EvaluationError(
                             f"Duplicate controlling index {name!r}"

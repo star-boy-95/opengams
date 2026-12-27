@@ -11,6 +11,8 @@ import unittest
 from pathlib import Path
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx.binary import write_gdx
+from opengams.gdx.model import EPS, GdxSymbol
 from opengams.lang.runtime import GAMSRuntime
 
 SETS = "Set i / i1*i3 /, j / j1*j3 /, sub(i) / i1, i2 /, deep(sub) / i1 /, ij(i,j) / i1.j2, i2.j3 /; Alias (i,ii);\n"
@@ -350,6 +352,72 @@ class StatementTests(Case):
     def test_errors_of_a_solve_have_a_line(self):
         self.refused(LP + "Model m / all /;\nSolve m using lp minimizing nothing;", "'nothing'", line=3)
         self.refused(LP + "Positive Variable y; Equation q; q.. x*x =l= 9; Model m / all /;\nSolve m using lp minimizing z;", line=3)
+
+
+class FilterTests(Case):
+    """loop(i(jjj), ...): i stands for the element that the loop is at."""
+
+    TREE = ("Set i / i1*i10 /, ii(i), j(i) / i1*i9 /, jj(j) / i1*i8 /, jjj(jj) / i1*i7 /;\n"
+            "Parameter p(i), q(i), r; p(i) = ord(i);\n")
+
+    def test_assignments_in_a_loop(self):  # UG_FlowControl, "The Loop Statement"
+        elements = [f"i{n}" for n in range(1, 8)]
+        found = self.run_source(self.TREE + "loop(i(jjj), ii(i) = yes);")
+        self.assertEqual([key for key, in found.sets["ii"].elements], elements)
+        for body in ("q(i) = p(jjj)", "q(i)$p(i) = p(i)", "if(1, q(i) = p(i))", "q(jjj) = p(i)", "q(i(jjj)) = p(i)"):
+            with self.subTest(body):
+                found = self.values(self.TREE + f"loop(i(jjj), {body});", "q")
+                self.assertEqual(found, {(name,): n for n, name in enumerate(elements, 1)})
+        found = self.run_source(self.TREE + "Variable x(i); loop(i(jjj), x.up(i) = p(jjj));").vars["x"]
+        self.assertEqual([found.upper[f"i{n}",] for n in (1, 7, 8)], [1, 7, float("inf")])
+
+    def test_results_of_solves_in_a_loop(self):  # UG_ModelSolve, "Loop: One Model, Different Data"
+        source = LP.replace("x =g= 2", "x =g= 2*k") + "Model m / all /; Set pp / p1*p3 /, p(pp) / p1*p3 /; Parameter r(*,pp);\n"
+        found = self.values("Scalar k / 0 /;\n" + source + "loop(p(pp), k = ord(pp); solve m using lp min z; r('z',p) = z.l);")
+        self.assertEqual(found, {("z", f"p{n}"): 2.0 * n for n in (1, 2, 3)})
+
+    def test_other_places(self):  # UG_CondExpr, "Filtering Sets"
+        for source, value in (
+            ("r = sum(i(jjj), p(i));", 28), ("r = sum(i(jjj), p(jjj));", 28), ("r = prod(i(jjj), 2);", 128),
+            ("r = smin(i(jjj), p(i));", 1), ("r = smax(i(jjj), p(i));", 7), ("q(i(jjj)) = 1; r = sum(i, q(i));", 7),
+            ("r = 0; loop(i(jjj)$(p(i) > 2), r = r + p(i));", 25),
+            ("r = 0; loop(i(jjj), r = r + sum(i, 1));", 70),  # controlled again
+            ("Variables x(i), z; Equations e(i), o; e(i(jjj)).. x(i) =g= p(i); o.. z =e= sum(i(jjj), x(i));"
+             "Model m / all /; Solve m using lp min z; r = z.l;", 28),
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.value(self.TREE + source), value)
+
+
+class ImplicitSetTests(Case):
+    """UG_SetDefinition, "Implicit Set Definition": only non-zero elements, and EPS, define a set."""
+
+    def elements(self, source, name="j", **options):
+        return [key for key, in self.run_source(source, **options).sets[name].elements]
+
+    def test_zeros_add_no_element(self):
+        for source, expected in (
+            ("Set j; Parameter b(j<) / new-york 325, chicago 0, topeka eps /;", ["new-york", "topeka"]),
+            ("Set i, j; Table d(i<,j<)\n    x  y  z\na   1  0\nb   2  0  eps;", ["x", "z"]),
+            ("Set j; $onEps\nParameter b(j<) / a 0, b 1 /;", ["a", "b"]),
+            ("Set j; Positive Variable x(j<) / a.l 0, b.up 3, c.lo 0, d.fx 0 /;", ["b", "d"]),
+            ("Set j; $onMulti\nParameter b(j<) / a 1, b 0 /; Parameter b(j<) / a 0, c 2 /;", ["a", "c"]),
+        ):
+            with self.subTest(source):
+                self.assertEqual(self.elements(source.replace("; $", ";\n$")), expected)
+
+    def test_other_domains_are_checked(self):
+        self.refused("Set a / u /, j;\nParameter p(a,j<) / v.x 0 /;", "'v' is not a member of set 'a'", line=2)
+
+    def test_loaded_data(self):
+        with tempfile.TemporaryDirectory() as folder:
+            zeros = GdxSymbol("q", "par", 1, domain=["*"], records={("m",): 0.0, ("n",): 2.0, ("o",): EPS})
+            write_gdx(Path(folder, "z.gdx"), [zeros])
+            for load in ("$load b=q", "$loadDC b=q"):
+                with self.subTest(load):
+                    runtime = GAMSRuntime(base_dir=folder)
+                    found = runtime.run_source(f"Set j; Parameter b(j<);\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
+                    self.assertEqual(found.sets["j"].elements, [("n",), ("o",)])
 
 
 if __name__ == "__main__":

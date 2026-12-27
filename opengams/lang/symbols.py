@@ -218,14 +218,16 @@ class SymbolScanner:
         records = self._parse_data(raw) if kind in ("set", "par") else None
         if records is None and kind in ("set", "par"):
             self._unsure = True
-        if records and name in self.implicit_domains:
-            self._populate_implicit_domains(name, records)
         if records and kind == "par":  # a zero erases, and is not stored
             zeros = [key for key, value in records.items() if value == 0.0 and not is_eps(value)]
+            if zeros:
+                for key in records:
+                    for label in key:
+                        self.labels.setdefault(label.lower(), label)
             for key in zeros:
                 del records[key]
-                for label in key:
-                    self.labels.setdefault(label.lower(), label)
+        if records and name in self.implicit_domains:
+            self._populate_implicit_domains(name, records)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:

@@ -1544,6 +1544,10 @@ class Preprocessor:
         """Add loaded records to a symbol now, and hand them to the runtime."""
         table = self.symbols
         name = table.resolve(name)
+        if symbol.kind == "par" and (implicit or table.implicit_domains.get(name)) and not self.modes.get("eps"):
+            # Zeros add no element to the sets that the data define
+            nonzero = {key: value for key, value in symbol.records.items() if value or is_eps(value)}
+            symbol = GdxSymbol(symbol.name, symbol.kind, symbol.dim, domain=symbol.domain, records=nonzero)
         if not mode and table.content(name) != {}:
             self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
 

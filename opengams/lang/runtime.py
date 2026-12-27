@@ -337,6 +337,11 @@ class NormalAbort(Exception):
     """Clean early termination triggered by ``abort.noError``."""
 
 
+def _without(domain: list[str], implicit: list[int]) -> list[str]:
+    """The domain that a zero in the data must fit: it adds no element to the sets that the data define."""
+    return ["*" if n in implicit else name for n, name in enumerate(domain)] if implicit else domain
+
+
 def _is_elseif(body: list[ast.Statement]) -> bool:
     return len(body) == 1 and isinstance(body[0], ast.IfStmt)
 
@@ -1436,10 +1441,11 @@ class GAMSRuntime:
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and item.domain:
                     self._populate_implicit_domains(
-                        item.domain, implicit, [k for k, _, _, _ in expanded_rows], item.line
+                        item.domain, implicit, [k for k, v, is_eps_val, _ in expanded_rows if v or is_eps_val], item.line
                     )
                 for k, v, is_eps_val, line in expanded_rows:
-                    self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
+                    known = item.domain if v or is_eps_val else _without(item.domain, implicit)
+                    self._validate_key(item.name, known, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
@@ -1522,10 +1528,11 @@ class GAMSRuntime:
         implicit = stmt.implicit_domains or sym.implicit_domains
         if implicit and stmt.domain:
             self._populate_implicit_domains(
-                stmt.domain, implicit, [k for k, _, _, _ in expanded_rows], stmt.line
+                stmt.domain, implicit, [k for k, v, is_eps_val, _ in expanded_rows if v or is_eps_val], stmt.line
             )
         for k, v, is_eps_val, line in expanded_rows:
-            self._validate_key(stmt.name, stmt.domain, k, line)
+            known = stmt.domain if v or is_eps_val else _without(stmt.domain, implicit)
+            self._validate_key(stmt.name, known, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name)
@@ -1572,9 +1579,12 @@ class GAMSRuntime:
 
             implicit = item.implicit_domains or vsym.implicit_domains
             if implicit and vsym.domain and item.initial_attrs:
+                defaults = {"l": 0.0, "m": 0.0, "lo": vsym.lower.base, "up": vsym.upper.base}  # type: ignore[attr-defined]
+                given = {key for key, attr, val in item.initial_attrs if val != defaults.get(attr) or is_eps(val)}
                 self._populate_implicit_domains(
-                    vsym.domain, implicit, [key for key, _, _ in item.initial_attrs], item.line
+                    vsym.domain, implicit, [key for key, _, _ in item.initial_attrs if key in given], item.line
                 )
+                item = replace(item, initial_attrs=[entry for entry in item.initial_attrs if entry[0] in given])
             for key, attr, val in item.initial_attrs:
                 self.ev.infer_domain(vsym, len(key))
                 self._validate_key(
