@@ -24,7 +24,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
-from opengams.solvers.duality import LinearSolver
+from opengams.solvers.duality import REACH, LinearSolver, integer_reach
 
 
 def _fmt_float(val: float) -> str:
@@ -551,7 +551,15 @@ class HiGHSSolver(LinearSolver):
     def is_available(self) -> bool:
         return importlib.util.find_spec("highspy") is not None
 
-    def _solve(self, problem: OptimizationProblem) -> SolveResult:
+    def integer_tolerance(self, problem: OptimizationProblem) -> float:
+        # The presolver of HiGHS 1.16 cuts off optima if the rounding of large numbers exceeds the tolerance, which was
+        # seen from 1e-15 of them on. More than necessary lets it miss optima next to points that are not integral
+        return min(1e-6, 1e-9 * max(1.0, integer_reach(problem) / REACH))
+
+    def _solve_carefully(self, problem: OptimizationProblem) -> SolveResult:
+        return self._solve(problem, careful=True)
+
+    def _solve(self, problem: OptimizationProblem, careful: bool = False) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
         import highspy  # type: ignore
@@ -575,6 +583,7 @@ class HiGHSSolver(LinearSolver):
 
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
         ruiz_r, ruiz_c = _compute_ruiz_scales(problem, tight_bounds)
+        mip_tol = 1e-9 if careful or not is_mip else self.integer_tolerance(problem)
 
         def _build_and_run_highs(
             r_scales: list[float], c_scales: list[float]
@@ -583,7 +592,9 @@ class HiGHSSolver(LinearSolver):
             h.silent()
             h.setOptionValue("primal_feasibility_tolerance", 1e-9)
             h.setOptionValue("dual_feasibility_tolerance", 1e-9)
-            h.setOptionValue("mip_feasibility_tolerance", 1e-9)
+            h.setOptionValue("mip_feasibility_tolerance", mip_tol)
+            if careful or is_mip and integer_reach(problem) > 1e3 * REACH:
+                h.setOptionValue("presolve", "off")
             # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
             h.setOptionValue("small_matrix_value", 1e-12)
             if "reslim" in opts and opts["reslim"] is not None:
@@ -673,6 +684,12 @@ class HiGHSSolver(LinearSolver):
                 message="HiGHS dropped nonzero matrix coefficient(s) at or below small_matrix_value=1e-12",
             )
 
+        blur = 0.0
+        if is_mip and mip_tol > 1e-9:  # the bound is off, too. A constant in the objective must not hide a gap, though
+            constants = [eq.rhs / eq.linear_coeffs[problem.objective_col] for eq in problem.equations
+                         if eq.sense != EqSense.FREE and eq.linear_coeffs.get(problem.objective_col)]
+            value = float(info.objective_function_value) + obj_shift
+            blur = mip_tol * max(1.0, min((abs(value - constant) for constant in constants), default=0.0))
         return _interpret_highs_result(
             problem=problem,
             highspy_mod=highspy,
@@ -684,6 +701,7 @@ class HiGHSSolver(LinearSolver):
             row_scales=row_scales,
             col_scales=col_scales,
             obj_shift=obj_shift,
+            blur=blur,
         )
 
 
@@ -698,6 +716,7 @@ def _interpret_highs_result(
     row_scales: Optional[list[float]] = None,
     col_scales: Optional[list[float]] = None,
     obj_shift: float = 0.0,
+    blur: float = 0.0,
 ) -> SolveResult:
     """Translate HiGHS status, primal, dual, and reduced cost vectors to SolveResult."""
     is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
@@ -732,7 +751,7 @@ def _interpret_highs_result(
 
     solve_status = SolveStatus.NORMAL_COMPLETION
     if status == k_opt:
-        if is_mip and mip_gap is not None and mip_gap > 1e-9:
+        if is_mip and mip_gap is not None and mip_gap > 1e-9 and not abs(info.objective_function_value - info.mip_dual_bound) <= blur:
             mstat = ModelStatus.INTEGER_SOLUTION
         else:
             mstat = ModelStatus.OPTIMAL

@@ -21,7 +21,7 @@ from opengams import run_gams
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _solve_exactly, is_unproven
+from opengams.solvers.duality import REACH, _solve_exactly, integer_reach, is_unproven, round_integers
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -480,6 +480,129 @@ class ProofTests(unittest.TestCase):
                         self.assertIn(UNBOUNDED, found, result.message)
                     elif result.model_status in CLAIMS_INFEASIBLE:
                         self.assertEqual(found, {ModelStatus.INFEASIBLE}, result.message)
+
+    def test_large_numbers_do_not_cut_off_integers(self):
+        """With a tolerance of 1e-9, HiGHS 1.16 took 6 for the least integer from 5.000000002 on, and gave 48 and 49.168."""
+        rows = "Integer Variables n, k; Variable z; Equations o, e, g; o.. z =e= 4*n + 6*k; e.. n =g= 5; g.. k =g= 4; n.lo = -1e7; n.up = 1e7;"
+        mixed = ("Variables z, x, y; Integer Variables n, k; Equations o, e, g; o.. z =e= -2*x + 10*y + 10*n + 10*k; e.. 1000*x + 2*k =e= 100;"
+                 "g.. 250*y + 2*n + 10*k =l= 10; x.lo = 0; x.up = 1e6; y.lo = -1e6; y.up = 1e6; n.up = 3; k.up = 3;")
+        solvers = [name for name in ("bnb", "highs", "scipy", "scip", "glpk") if is_available(name)]
+        for text, sense, best in ((rows, "minimizing", 44.0), (mixed, "maximizing", 58.772)):
+            for kind, solver in (*(("mip", name) for name in (*solvers, None)), ("minlp", None), ("miqcp", None)):
+                with self.subTest(best=best, kind=kind, solver=solver):
+                    result = run_gams(f"{text} Model m /all/; Solve m using {kind} {sense} z;", solver=solver).solves[-1].result
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                    self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_least_integers_within_far_bounds(self):
+        """Each integer has its own limit as a row, so that the optimum is known; about a third of these were wrong."""
+        for seed in range(60):
+            rng = random.Random(seed)
+            sign, far = rng.choice([1, -1]), rng.choice([1e6, 1e7, 5e7, 1e9, 1e11])
+            names = [f"n{i}" for i in range(rng.randint(2, 4))]
+            costs, limits = [rng.randint(1, 30) for _ in names], [sign * rng.randint(0, 20) for _ in names]
+            text = (f"Integer Variables {', '.join(names)}; Variable z; Equations o, {', '.join('e' + name for name in names)};"
+                    f"o.. z =e= {' + '.join(f'{cost}*{name}' for cost, name in zip(costs, names))};"
+                    + "".join(f"e{name}.. {name} ={'g' if sign > 0 else 'l'}= {limit}; {name}.lo = -{far}; {name}.up = {far};"
+                              for name, limit in zip(names, limits))
+                    + f"Model m /all/; Solve m using mip {'minimizing' if sign > 0 else 'maximizing'} z;")
+            for solver in [None, *(["highs"] if is_available("highs") else [])]:
+                with self.subTest(seed=seed, solver=solver):
+                    result = run_gams(text, solver=solver).solves[-1].result
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                    self.assertAlmostEqual(result.objective_value, sum(map(float.__mul__, map(float, costs), map(float, limits))), places=5)
+
+    def test_integer_reach(self):
+        """Big-M rows alone do not matter, nor constants of the objective, nor rows without integers."""
+        for rows, reach in (("e.. x =l= 1e7*b; f.. z =e= x + b + 1e9;", 1.0), ("e.. x =l= 1e7*b; x.up = 1e7; f.. z =e= x + b;", 1e7),
+                            ("e.. 5*x + 0.5*b =g= 1; x.lo = -1e6; f.. z =e= b;", 1e7), ("e.. x =l= 1e9; f.. z =e= x + 0.5*b;", 1.0)):
+            text = f"Variables x, z; Binary Variable b; Equations e, f; {rows} Model m /all/; Solve m using mip minimizing z;"
+            self.assertAlmostEqual(integer_reach(run_gams(text, solver="bnb").solves[-1].problem), reach, msg=rows)
+        self.assertLessEqual(10 * REACH, 1e6)
+
+    def test_integers_are_rounded(self):
+        """y = 1e-6 opens a facility for nothing. Rounded, it cannot supply anything, or costs more than the solver claims."""
+        def problem(penalty):
+            variables = [VariableIR(0, "z", ()), VariableIR(1, "y", (), VarType.BINARY, 0.0, 1.0), VariableIR(2, "x", (), VarType.POSITIVE, 0.0),
+                         VariableIR(3, "s", (), VarType.POSITIVE, 0.0, penalty and INF)]
+            equations = [EquationIR(0, "o", (), EqSense.EQ, {0: 1.0, 1: -1000.0, 2: -1.0, 3: -float(penalty)}),
+                         EquationIR(1, "c", (), EqSense.LE, {2: 1.0, 1: -1e7}), EquationIR(2, "d", (), EqSense.GE, {2: 1.0, 3: 1.0}, 5.0)]
+            return OptimizationProblem("m", ProblemType.MIP, ObjSense.MIN, "z", 0, variables, equations, {"reslim": 10.0})
+
+        solve, done, late = SimplexLPSolver(prove=False).solve, SolveStatus.NORMAL_COMPLETION, SolveStatus.RESOURCE_INTERRUPT
+        for penalty, y, status, is_as_good, after, best in (
+            (0, 1e-6, done, False, UNDECIDED, None), (0, 1e-6, late, False, ModelStatus.NO_SOLUTION, None),
+            (100, 1e-6, done, False, UNDECIDED, 500.0), (100, 1e-6, late, False, ModelStatus.INTEGER_SOLUTION, 500.0),
+            (0, 1 - 2e-9, done, True, OPTIMAL, 1005.0), (0, 1 - 5e-10, done, True, OPTIMAL, None), (0, 1.0, done, True, OPTIMAL, 1005.0),
+        ):
+            with self.subTest(penalty=penalty, y=y, status=status):
+                before = OPTIMAL if status == done else ModelStatus.INTEGER_SOLUTION
+                result = SolveResult("highs", status, before, 1000 * y + 5, [1000 * y + 5, y, 5.0, 0.0])
+                self.assertEqual(round_integers(problem(penalty), result, solve), is_as_good)
+                self.assertEqual(result.model_status, after)
+                if best is not None:
+                    self.assertAlmostEqual(result.objective_value, best, places=5)
+                    self.assertIn(result.primal[1], (0.0, 1.0))
+                elif not is_as_good:
+                    self.assertEqual(result.primal, [])
+
+    def test_external_solver_does_not_leave_a_facility_half_open(self):
+        """SciPy, whose tolerance cannot be changed, stopped at y = 5e-7 and at cost 5 instead of 1005, or far below the optimum."""
+        text = ("Set i /1*3/; Positive Variable x(i); Binary Variable y(i); Variable z; Equations o, d, c(i); Parameter f(i) /1 1000, 2 250, 3 40/;"
+                "o.. z =e= sum(i, f(i)*y(i) + ord(i)*x(i)); d.. sum(i, x(i)) =g= 7.5; c(i).. x(i) =l= {}*y(i);"
+                "Model m /all/; Solve m using mip minimizing z;")
+        for big in ("1e5", "1e6", "1e7"):
+            for solver in (*(name for name in ("highs", "scipy", "scip", "glpk") if is_available(name)), None):
+                with self.subTest(big=big, solver=solver):
+                    result = run_gams(text.format(big), solver=solver).solves[-1].result
+                    if solver is None or result.model_status == OPTIMAL:
+                        self.assertEqual(result.model_status, OPTIMAL, result.message)
+                        self.assertAlmostEqual(result.objective_value, 62.5, places=5)
+                    else:
+                        self.assertIn(result.model_status, (UNDECIDED, ModelStatus.INTEGER_SOLUTION), result.message)
+
+    def test_solved_again_where_rounding_takes_the_solution_away(self):
+        """More than 250 columns, so that no built-in search confirms or replaces what HiGHS says.
+
+        The rows leave x at most 1e7, which is safe. Nothing limits u and v, so that a better solution is not excluded.
+        """
+        highs = type(DEFAULT_REGISTRY._solvers["highs"])
+
+        def answer(self, problem, careful=False):
+            if problem.problem_type != ProblemType.MIP:
+                return SimplexLPSolver(prove=False).solve(problem)
+            attempts.append(careful)
+            values = {"y": 1.0 if len(attempts) > 1 else 1e-6, "x": 5.0}
+            values["z"], values["u"] = 1000 * values["y"] + 5, values["y"]
+            point = [values.get(v.symbol, 0.0) for v in problem.variables]
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, values["z"], point, equation_levels=[0.0] * problem.num_eqs)
+
+        text = ("Set i /1*260/; Positive Variables x, w(i); Binary Variable y; Variables z, u, v; Equations o, c, d, e; x.up = 5e8;"
+                "u.lo = -1e9; u.up = 1e9; v.lo = -1e9; v.up = 1e9; o.. z =e= 1000*y + x + sum(i, w(i)); c.. x =l= 1e7*y; d.. x =g= 5;"
+                "e.. u =e= v + y; Model m /{}/; Solve m using mip minimizing z;")
+        for rows, expected, status in (("o, c, d", [False, True], OPTIMAL), ("all", [False, True], ModelStatus.INTEGER_SOLUTION)):
+            attempts: list[bool] = []
+            with self.subTest(rows=rows), mock.patch.object(highs, "_solve", answer), \
+                    mock.patch.object(highs, "is_available", lambda self: True):
+                result = run_gams(text.format(rows)).solves[-1].result
+                self.assertEqual(attempts, expected)
+                self.assertEqual((result.solver_name, result.model_status, result.objective_value), ("highs", status, 1005.0), result.message)
+
+    @unittest.skipUnless(is_available("highs"), "needs highspy")
+    def test_solved_again_within_close_bounds(self):
+        """Without closer bounds, HiGHS cut off the optimum in the second attempt, too, and gave 818.083 for 818."""
+        text = ("Set i /1*60/; Integer Variable y(i); Positive Variables x(i), u(i); Variable z; Equations o, c(i), d(i);"
+                "Parameters f(i), q(i), p(i), best; f(i) = 5 + mod(ord(i)*7, {}); q(i) = 1 + mod(ord(i)*{}, 19); p(i) = 1 + mod(ord(i), 4);"
+                "o.. z =e= sum(i, f(i)*y(i) + 0.1*x(i) + p(i)*u(i)); d(i).. x(i) + u(i) =g= q(i); c(i).. x(i) =l= {}*y(i);"
+                "x.up(i) = {}; u.up(i) = {}; y.up(i) = {}; best = sum(i, min(p(i)*q(i), f(i) + 0.1*q(i)));"
+                "Model m /all/; Solve m using mip minimizing z;")
+        for modulus, step in ((13, 5), (20, 3), (37, 9)):
+            for big in ("1e6", "1e7", "1e8"):
+                with self.subTest(modulus=modulus, step=step, big=big):
+                    run = run_gams(text.format(modulus, step, big, big, big, big), solver="highs")
+                    result = run.solves[-1].result
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                    self.assertAlmostEqual(result.objective_value, run.params["best"].get(()), places=5)
 
     def test_bound_after_a_node_limit(self):
         """The optimum is 2. After two nodes only 3 is found, and no gap of 0 may be reported."""

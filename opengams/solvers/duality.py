@@ -44,6 +44,7 @@ INF = math.inf
 CORRECTIONS = 20  # of multipliers, each of which may bring up another column, or a cut that does not fit
 GAP_TOL = 1e-6  # the most that may be left open, relative to the objective without its constant; optCa and optCr may ask for less
 ROUNDING = 1e-8, 1e-11  # of the terms that make up a slope; solvers stop at 1e-9 of scaled ones
+REACH = 1e5  # from about 1e6 on, HiGHS cuts off optima; see integer_reach
 NEAR = 1e4  # within this distance the tolerances of a solver, at most 1e-9, do no harm
 PROOF_SECONDS = 20.0  # shortcut: enough for dense cores of 2000 rows; modular elimination would allow larger ones
 
@@ -277,6 +278,25 @@ def with_slack(cuts: Sequence[Cut], goal: int) -> list[Cut]:
     return relaxed
 
 
+def integer_reach(problem: OptimizationProblem) -> float:
+    """The largest number in a row, counted in steps of its integers.
+
+    Rows give bounds to the integers, and rounding makes 5.000000002 of 5 where the numbers are around 1e7. A solver
+    whose tolerance is 1e-9 then takes 6 for the least integer. A constant in the row of the objective only shifts it.
+    """
+    integers = {v.col for v in problem.variables if v.var_type in (VarType.BINARY, VarType.INTEGER)}
+    largest = 0.0
+    for eq in problem.equations:
+        step = min((abs(c) for col, c in eq.linear_coeffs.items() if c and col in integers), default=0.0)
+        if step and eq.sense != EqSense.FREE:
+            numbers = [0.0 if problem.objective_col in eq.linear_coeffs else abs(eq.rhs)]
+            for col, c in eq.linear_coeffs.items():
+                v = problem.variables[col]
+                numbers += [abs(c * end) for end in (v.lower, v.upper) if c and math.isfinite(end)]
+            largest = max(largest, max(numbers) / step)
+    return largest
+
+
 class _Claim:
     """What a solver says about a linear problem, and what can be proven of it."""
 
@@ -312,12 +332,16 @@ class _Claim:
 
     def tolerance(self) -> float:
         """What optCa and optCr allow, but at most 1e-6 of the objective, not counting a constant in its defining row."""
+        allowed = max(self.optca, self.optcr * abs(self.result.primal[self.goal]))
+        return min(allowed, GAP_TOL * self.size())
+
+    def size(self) -> float:
+        """The size of the objective, at least 1, not counting a constant in its defining row."""
         value = self.result.primal[self.goal]
-        allowed = max(self.optca, self.optcr * abs(value))
         rows = [eq for eq in self.used if eq.linear_coeffs.get(self.goal)]
         if len(rows) == 1 and rows[0].sense == EqSense.EQ:
             value -= rows[0].rhs / rows[0].linear_coeffs[self.goal]
-        return min(allowed, GAP_TOL * max(1.0, abs(value)))
+        return max(1.0, abs(value))
 
     def transposed(self, low: Sequence[float], high: Sequence[float]) -> tuple[list[Cut], list[EqSense], list[Fraction]]:
         """The rows as cuts, one for each column, whose multipliers are the distances of the columns from the ends returned.
@@ -466,6 +490,9 @@ class _Claim:
         asked for. If optCa or optCr is smaller than the default, the solution is only called feasible. If not, the solver
         is trusted where all variables stay near 0, and elsewhere if nothing is better for the same integers and no
         direction leads to infinity. Values are compared at exact points, so that rounding neither hides nor makes a gap.
+
+        The rows may keep the variables near 0 although large numbers occur, with which HiGHS has cut off optima. Then
+        small models are searched, too, before the solver is trusted.
         """
         primal = self.result.primal
         if len(primal) != len(self.low) or not all(map(math.isfinite, primal)):
@@ -480,8 +507,9 @@ class _Claim:
             box = self.narrowed(self.sign * (float(value) + tolerance))
         except Infeasible:
             return ModelStatus.OPTIMAL  # nothing is better
+        near = not self.is_strict and self.is_near(box)
         if not self.is_strict:
-            if self.is_near(box):
+            if near and not (self.is_small and integer_reach(self.problem) > REACH):
                 return ModelStatus.OPTIMAL
             value, self.x, self.is_snapped = self.value_at(primal)
         bound = self.bound = self.lp_bound({})
@@ -496,6 +524,8 @@ class _Claim:
                 return ModelStatus.OPTIMAL
         if self.is_strict:
             return ModelStatus.INTEGER_SOLUTION
+        if near:
+            return ModelStatus.OPTIMAL
         best = self.lp_bound({col: float(round(primal[col])) for col in self.integers})
         # Integers within bounds add no direction to infinity
         bounded = bound is not None or all(math.isfinite(box.low[col]) and math.isfinite(box.high[col]) for col in self.integers)
@@ -564,6 +594,67 @@ class _Claim:
             self.built_in(max(0.0, self.deadline - time.perf_counter())).model_status == ModelStatus.INTEGER_INFEASIBLE)
 
 
+def round_integers(
+    problem: OptimizationProblem, result: SolveResult, solve: Callable[[OptimizationProblem], SolveResult]
+) -> bool:
+    """Round the integers of a MIP solution, which may be off by a tolerance, and solve for the other variables again.
+
+    With ``x =l= 1e7*y``, y = 1e-6 opens a facility for nothing, and y = 1e-10 one for 1e-3. False if the rounded integers are infeasible, which
+    leaves no solution, or worse than the solver claims, which leaves a feasible one that need not be optimal.
+    """
+    claim, primal, goal = _Claim(problem, result, solve), result.primal, problem.objective_col
+    fixed = {col: float(round(primal[col])) for col in claim.integers}
+    rounded = [fixed.get(col, value) for col, value in enumerate(primal)]
+    if all(abs(primal[col] - value) <= 1e-9 for col, value in fixed.items()) and all(
+            _holds(eq, primal, 1e-9) and _holds(eq, rounded, 1e-6) for eq in claim.used):
+        return True
+    point: list[float] = []
+    if all(claim.low[col] <= value <= claim.high[col] for col, value in fixed.items()):
+        rest = solve(claim.relaxed(fixed))
+        if rest.model_status == ModelStatus.OPTIMAL and len(rest.primal) == len(primal):
+            point = [fixed.get(col, value) for col, value in enumerate(rest.primal)]
+    is_as_good = bool(point) and claim.sign * (point[goal] - primal[goal]) <= GAP_TOL * claim.size()
+    result.primal, result.objective_value = point, point[goal] if point else None
+    result.equation_levels = [sum(c * point[col] for col, c in eq.linear_coeffs.items()) for eq in problem.equations] if point else []
+    if not is_as_good:
+        result.mip_gap = result.best_bound = None
+        if result.solve_status == SolveStatus.NORMAL_COMPLETION:
+            result.solve_status, result.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+        elif not point:
+            result.model_status = ModelStatus.NO_SOLUTION
+        result.message += "; its integers are only integral within its tolerance, and rounded they are " + (
+            "not as good" if point else "infeasible")
+    return is_as_good
+
+
+def within_reach(
+    problem: OptimizationProblem, result: Optional[SolveResult], solve: Callable[[OptimizationProblem], SolveResult]
+) -> OptimizationProblem:
+    """The problem without the parts of its bounds that the rows, and the solution if there is one, rule out.
+
+    The bounds are twice as far as necessary, so that none of the new ones has a marginal.
+    """
+    nothing = SolveResult("", SolveStatus.NORMAL_COMPLETION, ModelStatus.NO_SOLUTION, None, [])
+    claim, below = _Claim(problem, result or nothing, solve), None
+    if result is not None and result.primal:
+        below = result.primal[claim.goal] + claim.sign * GAP_TOL * claim.size()
+    try:
+        box = claim.narrowed(below)
+    except Infeasible:
+        return replace(problem, options=dict(problem.options))
+    return replace(problem, options=dict(problem.options), variables=[
+        replace(v, lower=max(low, a - abs(a) - 1.0) if math.isfinite(a := float(box.low[v.col])) else low,
+                upper=min(high, b + abs(b) + 1.0) if math.isfinite(b := float(box.high[v.col])) else high)
+        for v, low, high in zip(problem.variables, claim.low, claim.high)])
+
+
+def _holds(eq: EquationIR, x: Sequence[float], tolerance: float) -> bool:
+    """Whether a linear row holds within a tolerance, relative to its largest number."""
+    terms = [c * x[col] for col, c in eq.linear_coeffs.items()]
+    residual, allowed = sum(terms) - eq.rhs, tolerance * max(1.0, abs(eq.rhs), *map(abs, terms))
+    return (eq.sense == EqSense.GE or residual <= allowed) and (eq.sense == EqSense.LE or residual >= -allowed)
+
+
 def is_unproven(result: SolveResult) -> bool:
     return result.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL and result.solve_status == SolveStatus.TERMINATED_BY_SOLVER
 
@@ -612,8 +703,70 @@ class LinearSolver(SolverBackend):
         self.prove = prove
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
-        result = self._solve(problem)
+        deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+        is_mip = self.prove and problem.problem_type == ProblemType.MIP
+        is_far = is_mip and integer_reach(problem) > REACH and self.integer_tolerance(problem) > 1e-9
+        closer = within_reach(problem, None, self._solve) if is_far else problem
+        if is_far and self.integer_tolerance(closer) > 1e-9:
+            closer = problem
+        result = self._solve(closer)
+        if is_mip and result.primal and self.integer_tolerance(problem) > 1e-9:
+            is_rounded = round_integers(closer, result, self._solve)
+            if not is_rounded or self.integer_tolerance(closer) > 1e-9 and is_far:
+                result = self._solve_again(problem, closer, result, is_rounded, deadline)
         return confirm(problem, result, self._solve) if self.prove else result
+
+    def _solve_again(
+        self, problem: OptimizationProblem, last: OptimizationProblem, result: SolveResult, is_rounded: bool, deadline: float
+    ) -> SolveResult:
+        """Solve a MIP within the bounds that a known solution leaves, where numbers are small enough for the solver.
+
+        If they still are not, a careful attempt, which may miss the best solution, looks for a better one first.
+        ``last`` is what the solver has seen, and ``is_rounded`` tells whether its integers were integral.
+        """
+        sign, goal, safe = 1.0 if problem.sense == ObjSense.MIN else -1.0, problem.objective_col, 1e4 * REACH
+        may_be_careful = True
+        while (left := deadline - time.perf_counter()) > 0.0:
+            is_trusted = is_rounded and integer_reach(last) <= safe
+            closer = within_reach(problem, result, self._solve)
+            tolerance = self.integer_tolerance(closer)
+            is_easier = tolerance < 0.1 * self.integer_tolerance(last) or is_rounded and integer_reach(last) > safe >= integer_reach(closer)
+            if not is_easier and is_trusted:
+                return result
+            if not is_easier and not may_be_careful:
+                break
+            closer.options["reslim"] = left
+            again = self._solve(closer) if is_easier else self._solve_carefully(closer)
+            if is_trusted and again is not None and again.solve_status == SolveStatus.RESOURCE_INTERRUPT:
+                return result
+            if again is None or not again.primal:
+                break
+            is_rounded = round_integers(closer, again, self._solve)
+            allowed = GAP_TOL * _Claim(problem, again, self._solve).size() if again.primal else 0.0
+            if not again.primal or result.primal and sign * (again.primal[goal] - result.primal[goal]) > allowed:
+                break  # it has missed the known solution
+            if not is_trusted or not is_rounded or sign * (result.primal[goal] - again.primal[goal]) > allowed:
+                result = again  # and otherwise it confirms the result, whose gap may be smaller
+            if is_rounded and tolerance <= 1e-9:
+                return result
+            if is_easier:
+                last = closer
+            else:
+                may_be_careful = is_rounded = False
+        if result.primal and (result.model_status == ModelStatus.OPTIMAL or is_unproven(result)) and not is_small(problem):
+            # Small ones are searched by bnb
+            result.solve_status, result.model_status = SolveStatus.NORMAL_COMPLETION, ModelStatus.INTEGER_SOLUTION
+            result.mip_gap = result.best_bound = None
+            result.message += "; numbers are too large next to the integers to exclude a better solution. Give the variables closer bounds"
+        return result
+
+    def integer_tolerance(self, problem: OptimizationProblem) -> float:
+        """How far the solver may leave integers from integral values."""
+        return 1e-6
+
+    def _solve_carefully(self, problem: OptimizationProblem) -> Optional[SolveResult]:
+        """Look for a solution with integers to 1e-9 where numbers are large; None if there is no way."""
+        return None
 
     @abstractmethod
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
