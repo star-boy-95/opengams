@@ -7,14 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Programs that are refused now
+
+OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the three changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
+
+- **Indices of another set or in another order** (`Domain violation for 'f': it is declared over 'i', but 'j' is used here`, GAMS errors 171 and 148): labels that did not fit counted as 0. This is checked in the whole text, also in parts that are never executed. A subset, an alias, `*` and `$onUni` work as before.
+- **Data that were never given** (`Parameter 'a' is declared, but has no values at this point`, errors 141 and 66) counted as 0. Often the declaration lost its data to a comma in the text without quotes: `Scalar price of steel, in dollars / 5 /`. As in GAMS, an assignment counts from its place in the text on, even if it is not executed, and `$onImplicitAssign` turns the check off.
+- **An equation of the model without definition** (error 71) was left out with a line in the log, also with `/ all /`. Define it or write `all - name`.
+- **The definition of an equation that was not declared** (error 140), mostly a misspelled name: the equation that was meant had no definition and was left out.
+- **A table value that stands under no column label** went to the nearest column. A row with one value for every column is still read, because published models that ran with GAMS have such rows.
+- **A label twice in one data list, set or table, and a second data statement without `$onMulti`**: the last value won.
+- **`eps`, `inf`, `na`, `no`, `undf` and `yes` as names**: `Scalar eps / 0.5 /` was accepted, but `eps` in a formula stayed the special value.
+- **Numbers that Python reads and GAMS does not**: `1_000`, digits of other scripts, 1e300 and more; `undf` in data without `$onUNDF`.
+- **Text after the quoted text of a set element** (`/ a "first, b "second" /`): the element `b` was lost.
+- **Lags of several terms** (`i+1+1`; write `i+(1+1)`), `ord` and lags on a set that the program assigns (error 198; `$offOrder` allows it), a loop that changes its own set, declarations and equation definitions inside `if`, `loop`, `for`, `while` and `repeat`, a `for` over a name that was never declared, arithmetic with acronyms, `solve` without `using`, `abort.noError(condition)` without `$`, names that do not start with a letter, names and labels of more than 63 characters, more than 20 dimensions, declarations without a name, and unquoted labels with characters other than letters, digits, `+`, `-` and `_` (`R&D` needs quotes).
+
+Three changes give other results without a message:
+
+- `or`, `xor`, `imp` and `eqv` now have the same precedence and are evaluated from left to right, as in GAMS (`1 or 1 xor 1` is 0, not 1). Look for conditions that mix them without parentheses.
+- In `loop(p(pp), ... )` an assignment to `p` now changes the element that the loop is at. It changed all elements of `p`, so that after `loop(p(pp), ... solve ...; res(p) = z.l)` every element had the result of the last solve. Look for loops over a set in parentheses after another set.
+- A zero in data adds no element to a set defined by them (`Parameter b(j<) / chicago 0 /`), in lists, tables, `$load` and embedded code; EPS does.
+
 ### Added
 
+- `Set Table s(i,j)`, and a `Table` for a set declared before.
+- Constants in data: `Scalar a / [pi/2] /`, also in tables and for variables.
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 
 ### Fixed
 
 - A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
+- Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
+- Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
+- `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
 
 ## [0.4.1] - 2026-12-27
 
