@@ -712,8 +712,11 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 if is_unconstrained and obj_rest_node is not None and sum(free_mask) > 1 and pgrad_norm:
                     # Absolute convergence can leave a small objective far from stationary.
                     nearby = _nearby_slopes(problem.equations[obj_eq_idx], x, problem, 0.1)
-                    if any(abs(g * obj_eq_coef) > 1e-4 * abs(nearby.get(j, 0.0))
-                           for j, g in enumerate(cur_obj_grad) if lo[j] < x[j] < up[j]) and inner_iters:
+                    if inner_iters and any(
+                        abs(g * obj_eq_coef) > 1e-4 * abs(nearby.get(j, 0.0))
+                        and (x[j] - lo[j] if g > 0 else up[j] - x[j]) > min(1e-5, 0.25 * (up[j] - lo[j]))
+                        for j, g in enumerate(cur_obj_grad) if lo[j] < x[j] < up[j]
+                    ):
                         continue
                 converged = True
                 break
@@ -754,14 +757,23 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         # A bound written as a row can have a large price even at a tiny violation.
         if converged:
-            for eq, sign in ineq_constraints:
+            for (eq, sign), multiplier in zip(ineq_constraints, lam_in):
                 if eq.is_linear and len(eq.linear_coeffs) == 1:
                     j, a = next(iter(eq.linear_coeffs.items()))
-                    if a and 0 < sign * (a * x[j] - eq.rhs) <= 1e-6 * abs(a) and lo[j] <= eq.rhs / a <= up[j]:
+                    gap = sign * (a * x[j] - eq.rhs)
+                    if a and 0 < abs(gap) <= 1e-6 * abs(a) and lo[j] <= eq.rhs / a <= up[j]:
+                        if gap < 0 and not multiplier:
+                            continue
                         trial = list(x)
                         trial[j] = eq.rhs / a
-                        if _try_eval_all(trial):
-                            x = trial
+                        if not _try_eval_all(trial) or max(compute_violations(trial)) > 1e-6:
+                            continue
+                        # Crossing a kink can invalidate the multipliers at the new point.
+                        value, gradient = eval_objective_raw(trial)
+                        if gap < 0 and value >= cur_obj_min:
+                            continue
+                        if all(abs(g-h) <= 1e-7 * max(1.0, abs(h)) for g, h in zip(gradient, cur_obj_grad)):
+                            x, cur_obj_min, cur_obj_grad = trial, value, gradient
 
         # A small derivative need not mean a small error in the last free direction.
         free = [j for j, moving in enumerate(free_mask) if moving]
@@ -782,6 +794,16 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 return sum(grad.get(k, 0.0) * d for k, d in line.items())
 
             try:
+                # Move onto the equality for a measurable gain only. Smaller shifts can spoil stationarity.
+                if len(eq_constraints) == 1 and not ineq_constraints:
+                    row = eq_constraints[0]
+                    pivot = max(line, key=lambda k: abs(row.linear_coeffs[k]))
+                    trial = list(x)
+                    trial[pivot] -= row.eval_residual(x)[0] / row.linear_coeffs[pivot]
+                    if (lo[pivot] <= trial[pivot] <= up[pivot] and trial[pivot] != x[pivot]
+                            and abs(row.eval_residual(trial)[0]) < abs(row.eval_residual(x)[0]) and _try_eval_all(trial)
+                            and cur_obj_min - eval_objective_raw(trial)[0] > 1e-9 * max(1.0, abs(cur_obj_min))):
+                        x = trial
                 value, grad = obj_rest_node.eval_and_grad(x, flat=0.0)
                 g = -sense_sign * along(grad) / obj_eq_coef
                 j = free[0]
@@ -988,9 +1010,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             elif x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
                 if active:
                     fit.append(({j: 1.0}, 0.0))
-        corrections: list[float] = []
-        if any(abs(g) > 1e-4 and x[j] != (lo[j] if g > 0 else up[j]) for j, g in enumerate(balance)):
-            _, corrections = _least_residual(balance, fit)
+        _, corrections = _least_residual(balance, fit)
         for (eq, _, sign), correction in zip(active, corrections):
             delta = sign * sense_sign * correction
             duals[eq.row] += delta
