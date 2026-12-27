@@ -56,9 +56,9 @@ def in_solver():  # called when a solver starts
     elif seconds is not None:
         print("interrupt after", seconds, flush=True)
 
-class Running(set):
-    def add(self, stop):
-        super().add(stop)
+class Running(dict):
+    def __setitem__(self, stop, thread):
+        super().__setitem__(stop, thread)
         in_solver()
 
 wait, base.running = None, Running()
@@ -168,17 +168,12 @@ class CtrlCTests(unittest.TestCase):
                         solution = self.real.solve()
                     return solution
             real = clarabel.DefaultSolver
+            slow, run = later + " ", run_gams
+            def run_gams(source):
+                clarabel.DefaultSolver = Slow if source == slow else real
+                return run(source)
             for seconds in (0, 0.2):
-                clarabel.DefaultSolver = Slow
-                try:
-                    run = run_gams
-                    def run_gams(source):
-                        if source == later:
-                            clarabel.DefaultSolver = real
-                        return run(source)
-                    interrupted(later + " ", seconds, later)
-                finally:
-                    run_gams = run
+                interrupted(slow, seconds, later)
         """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
     def test_asynchronous_solves(self):
@@ -411,7 +406,7 @@ run_gams(source)
         with mock.patch.object(base._thread, "start_new_thread", start), self.assertRaises(KeyboardInterrupt):
             base.interruptible(call, stop)
         self.assertGreaterEqual(stop.call_count, 3)
-        self.assertEqual(base.running, set())
+        self.assertEqual(base.running, {})
 
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX")
     def test_interrupts_around_a_lock(self):

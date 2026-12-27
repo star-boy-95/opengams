@@ -9,6 +9,7 @@ import contextvars
 import importlib
 import os
 import sys
+import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import suppress
@@ -37,9 +38,9 @@ class SolverBackend(ABC):
         """Solve an OptimizationProblem and return a SolveResult."""
 
 
-# What stops each compiled solver that works now, and what the end of the program has stopped
-running: set[Callable[[], Any]] = set()
-_ended: set[Callable[[], Any]] = set()
+# What stops each compiled solver that works now, with the thread that waits for it
+running: dict[Callable[[], Any], threading.Thread] = {}
+_ended: dict[Callable[[], Any], threading.Thread] = {}  # those that the end of the program has stopped
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=lambda: running.clear())  # only the thread that forks goes on in the child
 
@@ -49,11 +50,14 @@ def _stop_running() -> None:
     """A thread that the program does not wait for, as in Studio, must not come back from a solver after the end of Python."""
     end = time.monotonic() + 5
     while running and time.monotonic() < end:
-        for stop in list(running):
-            _ended.add(stop)
+        for stop, thread in list(running.items()):
+            _ended[stop] = thread
             with suppress(Exception):
                 stop()
         time.sleep(0.01)
+    for thread in _ended.values():  # it still gives back what belongs to the solver
+        with suppress(RuntimeError):
+            thread.join(max(0.0, end - time.monotonic()))
 
 
 def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
@@ -63,18 +67,19 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     """
     outcome: list[tuple[Any, Optional[BaseException]]] = []
     given_up = False
+    caller = threading.current_thread()
     done = _thread.allocate_lock()  # a threading.Event could stay locked if an interrupt hits it
     done.acquire()
 
     def work() -> None:
-        running.add(stop)
+        running[stop] = caller
         try:
             if not given_up:
                 outcome.append((call(), None))
         except BaseException as exc:
             outcome.append((None, exc))
         finally:
-            running.discard(stop)
+            running.pop(stop, None)
             done.release()
 
     try:
