@@ -403,7 +403,7 @@ class IPOPTUnitTests(unittest.TestCase):
     def test_the_attempts_at_a_constant_objective_share_the_limit(self):
         tried = []
 
-        def fail(solver, problem, used=lambda limit: limit):
+        def fail(solver, problem, used):
             limit, options = problem.options["iterlim"], problem.options.get("ipopt_options", {})
             tried.append((limit, "strict" if "gamma_phi" in options else problem.problem_type.value))
             return ipopt._Attempt(SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN, iterations=used(limit)))
@@ -411,10 +411,10 @@ class IPOPTUnitTests(unittest.TestCase):
         model = "Variables x, d; Equations e, o; e.. sqr(x) =e= 4; o.. d =e= 0; option iterlim = %d; Model m /all/; Solve m using nlp min d;"
         for limit, used, expected in (
             (201, lambda limit: limit, [(50, "cns"), (51, "strict"), (100, "cns")]),  # each needs all it gets
-            (199, lambda limit: limit, [(199, "cns")]),
-            (201, lambda limit: 40, [(50, "cns"), (161, "nlp"), (121, "strict")]),  # each fails by itself
+            (199, lambda limit: 40, [(199, "cns"), (159, "nlp")]),
+            (201, lambda limit: 40, [(50, "cns"), (161, "nlp"), (41, "strict")]),  # each fails by itself
         ):
-            with self.subTest(limit=limit, expected=expected), patch.object(IPOPTSolver, "_solve", lambda *args: fail(*args, used)):
+            with self.subTest(limit=limit, expected=expected), patch.object(IPOPTSolver, "_solve", lambda *args, used=used: fail(*args, used)):
                 tried.clear()
                 _, result = solve(model % limit, "ipopt")
                 self.assertEqual(tried, expected)

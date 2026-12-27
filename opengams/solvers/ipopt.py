@@ -1066,7 +1066,7 @@ class IPOPTSolver(SolverBackend):
             return other
 
         # Of the models that the usual way solves, 98% take fewer than 50 iterations. The strict way comes next, if the limit
-        # leaves enough to repeat the usual one in full after it; otherwise it comes last.
+        # leaves enough to repeat the usual one in full after it. It never takes more than a third of what is left.
         limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
         first = 50 if limit >= 200 else limit
         result = self._solve_in_units(replace(equations, options={**problem.options, "iterlim": first})).result
@@ -1083,7 +1083,7 @@ class IPOPTSolver(SolverBackend):
             if second.is_optimal:
                 second.solve_time = time.perf_counter() - started
                 return second
-            other = None if cut else again(1, ipopt_options=strict)
+            other = None if cut or first == limit else again(3, ipopt_options=strict)
             if other is not None:
                 second.iterations = result.iterations = other.iterations
                 if other.is_optimal:
