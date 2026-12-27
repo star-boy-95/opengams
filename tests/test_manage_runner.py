@@ -2302,6 +2302,24 @@ class TestProvenance(unittest.TestCase):
         record, = result.steps["baseline"].solves
         self.assertEqual((record["step"], record["model_name"]), ("baseline", "cge"))
 
+    def test_only_the_retry_of_a_failed_year_opts_in_to_strict_search(self) -> None:
+        extra = """
+            Variables amount(all_t), dummy; Equations target, obj;
+            target.. sqr(amount('2015')) =e= 4;
+            obj.. dummy =e= 0;
+            Model probe /target, obj/;
+            amount.l('2015') = 1;
+            probe.iterlim = 0; solve probe using cns;
+            probe.iterlim = 200; solve probe using dnlp maximizing dummy;
+            solve probe using dnlp maximizing dummy;
+        """
+        with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
+            project = _build_synthetic_project(self.root / "retry")
+        with mock.patch("opengams.manage.runner.solve_problem", wraps=solve_problem) as solve:
+            run_project(project, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        attempts = [call.args[0].options for call in solve.call_args_list if call.args[0].model_name == "probe"]
+        self.assertEqual([(p["iterlim"], p.get("ipopt_strict_retry")) for p in attempts], [(0, None), (200, True), (200, None)])
+
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
 

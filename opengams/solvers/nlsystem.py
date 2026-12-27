@@ -697,21 +697,17 @@ class CompiledNLSystem:
 
     def is_convex_quadratic(self, x: Any, lam: Any) -> bool:
         """Whether convex_curvature can show convexity. Sufficient, not necessary."""
-        curvature = self.convex_curvature(x, lam)
-        return curvature is not None and bool(np.all(curvature >= 0.0))
+        return self.convex_curvature(x, lam) is not None
 
     def convex_curvature(self, x: Any, lam: Any) -> Any:
-        """A diagonal matrix below the constant Hessian of the Lagrangian, or None if not shown convex.
+        """A nonnegative diagonal matrix below the constant Hessian of the Lagrangian, or None if not shown convex.
 
-        Uses diagonal dominance, or nonnegative weights on squared affine terms. An entry is negative where rounding could
-        hide that much negative curvature: 1e16*sqr(x + y) - 0.01*sqr(x - y) is no convex function, but has the same floats.
-        A KKT point of such a problem is a global minimum if no entry is negative.
+        Uses diagonal dominance, or nonnegative weights on squared affine terms (then all zeros).
+        A KKT point of such a problem is a global minimum.
         """
         if not self._quadratic:
             return None
-        adj, size = self._adjoints(x, lam), self._adjoints(x, lam, sizes=True)
-        terms, sizes = self._hessian_terms(x, adj), np.abs(self._hessian_terms(x, size))
-        vals = np.bincount(self._pair_out, weights=terms, minlength=len(self.hess_rows))
+        vals = self.raw_hessian(x, lam)
         if not np.all(np.isfinite(vals)):
             return None
         diag = self.hess_rows == self.hess_cols
@@ -720,21 +716,16 @@ class CompiledNLSystem:
         off = np.abs(vals[~diag])
         margin -= np.bincount(self.hess_rows[~diag], weights=off, minlength=self.n)
         margin -= np.bincount(self.hess_cols[~diag], weights=off, minlength=self.n)
-        # Every term may be off by a few units in its last digit, however much of it cancels
-        rows, cols = self.hess_rows[self._pair_out], self.hess_cols[self._pair_out]
-        off = rows != cols
-        count = np.bincount(rows, minlength=self.n) + np.bincount(cols[off], minlength=self.n)
-        unit = np.finfo(float).eps * (count + len(self._adj_steps) + 8)
-        error = unit * (np.bincount(rows, weights=sizes, minlength=self.n)
-                        + np.bincount(cols[off], weights=sizes[off], minlength=self.n))
-        if np.all(margin >= error):
-            return margin - error
+        if np.all(margin >= 0.0):
+            return margin
+        if not np.any(off):
+            return None
         # A sum of squares can be rank deficient and far from diagonally dominant.
         # The degree check above ensures the operands of these squares are affine.
-        if all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= unit.max() * size[out])) for op, out, *_ in self._forward):
-            alone = np.bincount(self._pair_node, minlength=self._num_nodes)[self._pair_node] == 1  # the square of one variable
-            return np.bincount(rows[alone], weights=terms[alone], minlength=self.n) * (1.0 - unit)
-        return margin - error if np.all(margin >= 0.0) else None
+        adj = self._adjoints(lam)
+        convex = all(op == "sum" or (op in ("sqr", "powc") and np.all(adj[out] >= 0))
+                     for op, out, *_ in self._forward)
+        return np.zeros(self.n) if convex else None
 
     # ------------------------------------------------------------------
     # Evaluation (results are cached for the most recent x)
@@ -822,26 +813,18 @@ class CompiledNLSystem:
     def raw_jacobian(self, x: Any) -> Any:
         return self._gradients(x)[self._jac_slots]
 
-    def _adjoints(self, x: Any, lam: Any, sizes: bool = False) -> Any:
-        """Derivatives of the Lagrangian by each node, or the sizes of the terms that add up to them."""
-        self._gradients(x)
-        lam, d = np.asarray(lam, dtype=float), self._d
-        if sizes:
-            lam, d = np.abs(lam), np.abs(d)
-        adj = np.bincount(self._roots, weights=lam, minlength=self._num_nodes)
+    def _adjoints(self, lam: Any) -> Any:
+        adj = np.bincount(self._roots, weights=np.asarray(lam, dtype=float), minlength=self._num_nodes)
         with np.errstate(all="ignore"):
             for parent, factor, child in self._adj_steps:
-                np.add.at(adj, child, adj[parent] * d[factor])
+                np.add.at(adj, child, adj[parent] * self._d[factor])
         return adj
 
     def raw_hessian(self, x: Any, lam: Any) -> Any:
         """Hessian of sum_i lam[i] * constraint_i(x); the objective is linear and contributes nothing."""
-        return np.bincount(self._pair_out, weights=self._hessian_terms(x, self._adjoints(x, lam)), minlength=len(self.hess_rows))
-
-    def _hessian_terms(self, x: Any, adj: Any) -> Any:
-        """What each second partial of each node adds to the Hessian."""
         g = self._gradients(x)
         v, size = self._v, self._num_nodes
+        adj = self._adjoints(lam)
         d2 = np.zeros(3 * size)
         with np.errstate(all="ignore"):
             for op, out, *args in self._forward:
@@ -856,4 +839,5 @@ class CompiledNLSystem:
                     for k, val in enumerate(BINARY[op][2](v[a], v[b], v[out], param)):
                         if val is not None:
                             d2[k * size + out] = val
-            return adj[self._pair_node] * d2[self._pair_d2] * g[self._pair_s1] * g[self._pair_s2]
+            contrib = adj[self._pair_node] * d2[self._pair_d2] * g[self._pair_s1] * g[self._pair_s2]
+        return np.bincount(self._pair_out, weights=contrib, minlength=len(self.hess_rows))

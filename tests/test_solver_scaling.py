@@ -410,20 +410,22 @@ class IPOPTUnitTests(unittest.TestCase):
 
         model = "Variables x, d; Equations e, o; e.. sqr(x) =e= 4; o.. d =e= 0; option iterlim = %d; Model m /all/; Solve m using nlp min d;"
         for limit, used, expected in (
-            (201, lambda limit: limit, [(50, "cns"), (51, "strict"), (100, "cns")]),  # each needs all it gets
-            (199, lambda limit: 40, [(199, "cns"), (159, "nlp")]),
-            (201, lambda limit: 40, [(50, "cns"), (161, "nlp"), (41, "strict")]),  # each fails by itself
+            (200, lambda limit: limit, [(200, "cns")]),
+            (999, lambda limit: 40, [(999, "cns"), (959, "nlp")]),
+            (1000, lambda limit: limit, [(50, "cns"), (50, "strict"), (900, "cns")]),
+            (1000, lambda limit: min(limit, 60), [(50, "cns"), (50, "strict"), (900, "cns"), (840, "nlp")]),
+            (1000, lambda limit: 40, [(50, "cns"), (50, "strict"), (920, "nlp")]),
         ):
             with self.subTest(limit=limit, expected=expected), patch.object(IPOPTSolver, "_solve", lambda *args, used=used: fail(*args, used)):
                 tried.clear()
                 _, result = solve(model % limit, "ipopt")
                 self.assertEqual(tried, expected)
-                self.assertLessEqual(result.iterations, limit)
+                self.assertEqual(result.iterations, sum(used(cap) for cap, _ in expected))
 
     def test_the_usual_way_still_comes_first(self):
         # With the strict line search, IPOPT loses its way here
         for rows, iterations in (
-            ("f.. log(x) + log(y) =e= 2*log(5); o.. z =e= 1; x.lo = 0; y.lo = 0; x.up = 30; y.up = 30; x.l = 0.1; y.l = 30;", (100, 400)),
+            ("f.. log(x) + log(y) =e= 2*log(5); o.. z =e= 1; x.lo = 0; y.lo = 0; x.up = 30; y.up = 30; x.l = 0.1; y.l = 30;", (100, 1000)),
             ("f.. log(x) =e= 0; g.. exp(y) + 50*x =e= 50 + exp(3); o.. z =e= 0; x.lo = 1e-16; y.lo = 1e-16; x.l = 30; y.l = 1;", (20, 100)),
         ):
             for limit in iterations:
@@ -433,37 +435,6 @@ class IPOPTUnitTests(unittest.TestCase):
                                       "Model m /all/; Solve m using nlp minimizing z;", "ipopt")
                     self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                     self.assertLess(result.iterations, 50)
-
-    def test_rounding_does_not_hide_negative_curvature(self):
-        # 0.01 is lost next to 1e16, so x = y = 0 looks like a minimum. The best points are x = -y = 1 and x = -y = -1
-        for objective in ("1e16*sqr(x + y) - 0.01*sqr(x - y)", "1e16*sqr(x + y) - 0.01*sqr(x - y) + 1e10*sqr(w - 0.123) + w"):
-            with self.subTest(objective=objective):
-                context, result = solve(f"Variables x, y, w, z; Equation o; o.. z =e= {objective}; x.lo = -1; x.up = 1; "
-                                        "y.lo = -1; y.up = 1; w.l = 0.123; Model m /all/; Solve m using nlp min z;", "ipopt")
-                self.assertFalse(result.is_optimal and abs(level(context, result, "x")) < 0.5, result.message)
-
-    def test_an_optimum_where_rounding_stops_ipopt(self):
-        # As MANAGE balances factor incomes: a table is changed as little as possible, in relative terms, to new totals
-        model = """Set i /1*3/, j /1*3/; Parameter m(i,j); m(i,j) = 30**(-mod(3*ord(i) + 5*ord(j), 7));
-            Variables x(i,j), z; Equations o, rows(i), cols(j); x.lo(i,j) = 0; x.l(i,j) = %(start)s;
-            o.. z*0.9 =e= sum((i,j), sqr((x(i,j)%(unit)s - m(i,j))/m(i,j)));
-            rows(i).. 1.1 =e= sum(j, x(i,j)%(unit)s)/sum(j, m(i,j)); cols(j)$(ord(j) > 1).. 1.1 =e= sum(i, x(i,j)%(unit)s)/sum(i, m(i,j));
-            Model q /all/; Solve q using nlp minimizing z;"""
-        _, result = solve(model % {"start": "m(i,j)", "unit": ""}, "ipopt")
-        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
-        _, other = solve(model % {"start": "1", "unit": "*m(i,j)"}, "ipopt")  # the same in units of the old values
-        self.assertAlmostEqual(result.objective_value, other.objective_value, places=6)
-        def stopped(session, *args, real=ipopt._Session._run):
-            run = real(session, *args)
-            run.info["status"] = ipopt._TINY_STEP
-            return run
-
-        # The minimum of the first is proven. The second stays at a maximum, and nothing is proven there
-        with patch.object(ipopt._Session, "_run", stopped):
-            for objective, optimal in (("sqr(x - 2)", True), ("power(x, 4) - sqr(x)", False)):
-                with self.subTest(objective=objective):
-                    _, result = solve(f"Variables x, z; Equation e; e.. z =e= {objective}; Model m /all/; Solve m using nlp min z;", "ipopt")
-                    self.assertEqual(result.is_optimal, optimal, result.message)
 
     def test_the_time_limit_starts_after_the_equations_are_compiled(self):
         from opengams.solvers import nlsystem  # needs numpy

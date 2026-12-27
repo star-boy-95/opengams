@@ -1400,6 +1400,11 @@ def _execute_step(
             if is_sam_bal
             else problem
         )
+        # The annual DNLP retry has only 200 iterations in MANAGE-WB.
+        if step_kind != "data" and year and problem.problem_type == ProblemType.DNLP and collected_solves:
+            previous = collected_solves[-1]
+            if previous["year"] == year and previous["model_name"] == problem.model_name and not previous["is_optimal"]:
+                effective_problem = replace(effective_problem, options={**effective_problem.options, "ipopt_strict_retry": True})
         effective_solver = solver_pref
         if not effective_solver and solver.lower() != "auto":
             effective_solver = solver

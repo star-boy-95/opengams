@@ -396,11 +396,8 @@ class _Session:
                     yield point
                     break
 
-    def _dual_bound(self, run: _Run, scale: Any, rounding: bool = False) -> float:
-        """Bound improvement within 1000 times the scale by convexity and weak duality.
-
-        With rounding, a slope counts that the sum of the marginals is too coarse to show.
-        """
+    def _dual_bound(self, run: _Run, scale: Any) -> float:
+        """Bound improvement within 1000 times the scale by convexity and weak duality."""
         import numpy as np
 
         t, x = self.system, run.x
@@ -415,20 +412,14 @@ class _Session:
         for mult, bound in ((lo, self.lb), (up, self.ub)):
             used = mult != 0
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
-        residual, terms = t.gradient(x) - lo + up, lam[t.jac_rows] * t.raw_jacobian(x)
-        np.add.at(residual, t.jac_cols, terms)
+        residual = t.gradient(x) - lo + up
+        np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
         slope = np.abs(residual)
-        if rounding:
-            sizes, count = np.abs(t.gradient(x)) + lo + up, np.bincount(t.jac_cols, minlength=t.n) + 3
-            np.add.at(sizes, t.jac_cols, np.abs(terms))
-            slope += np.finfo(float).eps * count * sizes
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
         with np.errstate(all="ignore"):
             floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
-        reach = np.maximum(reach, 0.0)
-        hidden = 0.5 * np.maximum(-curvature, 0.0) * reach * reach  # negative curvature that may be lost in rounding
-        return float(gap + (np.minimum(slope * reach, floor) + hidden).sum())
+        return float(gap + np.minimum(slope * np.maximum(reach, 0.0), floor).sum())
 
     def _directions(self, run: _Run, scale: Any, active: Any, fixed: Any, result: _Probe) -> Iterator[Any]:
         """Weak tangent directions and their quadratic corrections into the positive subspace."""
@@ -1045,50 +1036,31 @@ class IPOPTSolver(SolverBackend):
             return self._solve_equations(problem, row)
 
     def _solve_equations(self, problem: OptimizationProblem, row: EquationIR) -> SolveResult:
-        """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably.
-
-        IPOPT accepts a step that worsens the equations if it leads away from the bounds. With many bounds it can lose its
-        way like that, so there is also an attempt in which the gain has to match the error (gamma_phi).
-        """
+        """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
         started = time.perf_counter()
         equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
-        own = problem.options.get("ipopt_options")
-        # Not while IPOPT restores feasibility, where it does have an objective
-        strict = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
-
-        def again(share: int, **changes: object) -> Optional[SolveResult]:
-            left = remaining(equations, started, result.iterations)
-            if left is None:
-                return None
-            iterations = -(-int(left.options["iterlim"]) // share)  # type: ignore[call-overload]
-            other = self._solve_in_units(replace(left, options={**left.options, **changes, "iterlim": iterations})).result
-            other.iterations += result.iterations
-            return other
-
-        # Of the models that the usual way solves, 98% take fewer than 50 iterations. The strict way comes next, if the limit
-        # leaves enough to repeat the usual one in full after it. It never takes more than a third of what is left.
         limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
-        first = 50 if limit >= 200 else limit
-        result = self._solve_in_units(replace(equations, options={**problem.options, "iterlim": first})).result
-        cut = not result.is_optimal and result.iterations >= first
-        if cut:
-            result = again(3, ipopt_options=strict) or result
-            if not result.is_optimal:
-                result = again(1) or result
-        second = None
-        left = None if result.is_optimal else remaining(problem, started, result.iterations)
-        if left is not None:
-            second = without_large_offsets(left, self._solve_in_scale)
-            second.iterations = result.iterations = result.iterations + second.iterations
-            if second.is_optimal:
-                second.solve_time = time.perf_counter() - started
-                return second
-            other = None if cut or first == limit else again(3, ipopt_options=strict)
-            if other is not None:
-                second.iterations = result.iterations = other.iterations
-                if other.is_optimal:
-                    result = other
-        result.solve_time = time.perf_counter() - started
+        # Leave room to restart the usual search. Callers retrying a failed solve can opt in sooner.
+        retry = limit >= (200 if problem.options.get("ipopt_strict_retry") else 1000)
+        first = replace(equations, options={**equations.options, "iterlim": 50}) if retry else equations
+        result = self._solve_in_units(first).result
+        if retry and not result.is_optimal:
+            # Discourage steps away from bounds that worsen the equations, except during restoration.
+            own = problem.options.get("ipopt_options")
+            strict = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
+            attempts: list[dict[str, object]] = [{"iterlim": 50, "ipopt_options": strict}]
+            if result.iterations >= 50:
+                attempts.append({})  # The first attempt was cut short. Give it the rest if needed.
+            for changes in attempts:
+                left = remaining(equations, started, result.iterations)
+                if left is None:
+                    break
+                other = self._solve_in_units(replace(left, options={**left.options, **changes})).result
+                other.iterations += result.iterations
+                result = other
+                if result.is_optimal:
+                    break
+            result.solve_time = time.perf_counter() - started
         if result.primal:
             result.objective_value = result.primal[problem.objective_col]
         if result.is_optimal:
@@ -1097,10 +1069,14 @@ class IPOPTSolver(SolverBackend):
             result.duals[row.row] = dual = 1.0 / row.linear_coeffs[problem.objective_col]
             result.reduced_costs = [0.0 if v.col == problem.objective_col else -dual * row.linear_coeffs.get(v.col, 0.0)
                                     for v in problem.variables]
-        elif second is not None and result.model_status != ModelStatus.LOCALLY_INFEASIBLE:
-            second.solve_time = result.solve_time
-            return second
-        return result
+            return result
+        left = remaining(problem, started, result.iterations)
+        if left is None:
+            return result
+        second = without_large_offsets(left, self._solve_in_scale)
+        second.iterations = result.iterations = result.iterations + second.iterations
+        second.solve_time = result.solve_time = time.perf_counter() - started
+        return result if result.model_status == ModelStatus.LOCALLY_INFEASIBLE and not second.is_optimal else second
 
     def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
         """Solve again with a tiny objective scaled up: what IPOPT reported for it as it was proves nothing.
@@ -1197,11 +1173,8 @@ class IPOPTSolver(SolverBackend):
             polished = session.solve(run.x.copy(), local=True)
             if polished.status == _SOLVED:
                 run = polished
+        tiny_steps = run.status == _TINY_STEP
         certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
-        if run.status == _TINY_STEP and not is_cns:
-            # Rounding may keep IPOPT from its tolerance at an optimum: a proof by duality counts, but no sampling
-            run.leak = session._objective_leak(run)
-            certified = session._dual_bound(run, np.maximum(1.0, np.abs(run.x)), rounding=True) <= _OBJ_TOL
         doubt = ""
         if certified and not is_cns:
             run, certified, doubt = session.confirm_minimum(run)
@@ -1216,7 +1189,6 @@ class IPOPTSolver(SolverBackend):
             if not feasible:
                 certified = False
                 message += f"; original-equation check failed (max violation={max_viol:.3e}): {why}"
-        tiny_steps = run.status == _TINY_STEP and not certified
 
         if certified:
             solve_status = SolveStatus.NORMAL_COMPLETION

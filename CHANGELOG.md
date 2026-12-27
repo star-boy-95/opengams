@@ -77,9 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- A square model with a constant objective, which MANAGE solves when the first solve of a year fails, is solved more often. IPOPT could lose its way when variables had bounds, even bounds far from the solution. Now a stricter attempt follows if the usual one finds no solution. Fixes #119.
-- When rounding stops IPOPT at an optimum ("Search direction becomes too small"), the solution counts if it is feasible and proven that no better one is near. This happened when MANAGE balanced a changed SAM.
-- A saddle point could be reported as an optimum if the coefficients of the objective differed by more than 14 orders of magnitude, as in `1e16*sqr(x + y) - 0.01*sqr(x - y)`.
+- IPOPT now tries a stricter line search for constant-objective models when the usual attempt fails and `iterlim` is at least 1,000. MANAGE also uses this retry from 200 iterations when an annual solve fails. Fixes #119.
 - **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
 
 ## [0.4.1] - 2026-12-27
