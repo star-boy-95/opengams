@@ -8,13 +8,14 @@ import json
 import logging
 import math
 import os
+import signal
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError
+from opengams.errors import OpenGAMSError, Terminated
 from opengams.gdx.context import unload
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
@@ -648,6 +649,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return code
     except _OutputClosed:
         return code or 1
+    except Terminated as exc:
+        print(f"OpenGAMS was ended by {exc}.", file=sys.stderr)
+        return 128 + signal.Signals[str(exc)]
     except (OpenGAMSError, OSError, RecursionError, MemoryError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {str(exc) or 'not enough memory'}", file=sys.stderr)
     with suppress(_OutputClosed, OSError):  # one error is enough

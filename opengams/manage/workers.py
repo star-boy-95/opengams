@@ -30,6 +30,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
+from opengams.errors import Terminated
 from opengams.lang import external, preprocessor
 from opengams.manage import runner
 
@@ -154,7 +155,7 @@ def _programs(lock: Path) -> str:
             lines = subprocess.run(command, capture_output=True, text=True).stdout.splitlines()
             # In a container without an init process, ended ones stay in the list (Z).
             programs = [pid for pid, group, state in map(str.split, lines) if group == worker and state[0] != "Z"]
-    return f"{name} (process {', '.join(programs) or worker})"
+    return f"{name} (process {', '.join(programs) or worker or 'unknown'})"
 
 
 @contextmanager
@@ -233,6 +234,16 @@ def copy_scratch(source: str, target: Path) -> None:
             os.chmod(folder, mode)
 
 
+def _remove(folder: Path) -> None:
+    """Remove a copy of a scratch folder, also what is in read-only folders."""
+    for path, names, _ in os.walk(folder):  # goes into a folder only after this
+        for name in names:
+            if not os.path.islink(os.path.join(path, name)):
+                with suppress(OSError):
+                    os.chmod(os.path.join(path, name), 0o700)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
 class Workers:
     """Run functions in child processes, at most ``jobs`` at a time.
 
@@ -271,7 +282,7 @@ class Workers:
         """End the workers and this process, but clean up first."""
         self._interrupted = True
         self._stop()
-        raise KeyboardInterrupt(signal.Signals(number).name)
+        raise Terminated(signal.Signals(number).name)
 
     def _stop(self) -> None:
         self._stopped = True  # first, for a worker that is being started right now
@@ -329,13 +340,13 @@ class Workers:
                 kind, value = self._run(name, lock, task)
             except Exception as exc:  # the worker could not be started
                 kind, value = "failed", _pack(exc)
-            finally:
+            if kind == "failed":
+                self._waiting.clear()  # first, so that no other thread starts the next one
+            self._messages.put((name, kind, value))
+            with suppress(OSError):  # the end of the run removes it, too
                 # The programs that a worker left in the background can still need the copy; they hold its lock.
                 if _is_free(lock):
-                    shutil.rmtree(scratch, ignore_errors=True)
-            if kind == "failed":
-                self._waiting.clear()
-            self._messages.put((name, kind, value))
+                    _remove(scratch)
 
     def _run(self, name: str, lock: Path, task: bytes) -> tuple[str, Any]:
         lock.write_text(name)
@@ -418,6 +429,7 @@ class Workers:
                 signal.signal(signal.SIGINT, self._caller_handler)
             for number in self._endings:
                 signal.signal(number, signal.SIG_DFL)
+            _remove(Path(self._scratch.name))
             self._scratch.cleanup()
 
 
@@ -461,8 +473,9 @@ def _main(lock_path: str) -> None:
     lock = _lock(os.open(lock_path, os.O_RDWR))  # held until this process ends
     if lock is None:
         return
-    os.lseek(lock, 0, os.SEEK_END)
-    os.write(lock, f"\n{os.getpid()}".encode())
+    with suppress(OSError):  # only a message needs it
+        os.lseek(lock, 0, os.SEEK_END)
+        os.write(lock, f"\n{os.getpid()}".encode())
     release = None
     if os.name == "nt":
         release = _tie_programs_to_this_process()

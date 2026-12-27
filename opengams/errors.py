@@ -81,3 +81,7 @@ class ModelError(OpenGAMSError):
 
 class SolverError(OpenGAMSError):
     """Raised when a solver encounters an internal or configuration error."""
+
+
+class Terminated(KeyboardInterrupt):
+    """The system asked this process to end; the text is the name of the signal."""

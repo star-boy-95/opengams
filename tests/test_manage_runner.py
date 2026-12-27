@@ -59,7 +59,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
-from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, copy_scratch, hold_run
+from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, _remove, copy_scratch, hold_run
 from opengams.solvers.registry import solve_problem
 
 
@@ -1050,12 +1050,16 @@ $endif
         self._block_scenarios()
         script = self.project / "run_it.py"  # without a __main__ guard, on purpose
         script.write_text(
-            f"import sys, threading, _thread; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\n"
+            f"import signal, sys, threading, _thread; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\n"
+            # nohup and shells without job control ignore some of these for all that they start
+            "signal.signal(signal.SIGINT, signal.default_int_handler)\n"
+            "for name in ('SIGTERM', 'SIGHUP'):\n"
+            "    if hasattr(signal, name): signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
             # Windows cannot send Ctrl-C to a single process, so a line of input stands for it there.
             "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\ntry:\n"
-            f"    main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
+            f"    code = main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
             "          '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
-            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    keys.join()\n    raise\n"
+            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    keys.join()\n    raise\nsys.exit(code)\n"
         )
         temporary = self.project / "temporary"
         temporary.mkdir()
@@ -1411,6 +1415,9 @@ $endif
                                 jobs=jobs, progress_callback=try_other)
             self.assertTrue((new / "sam_sensitivity.json").exists())
         self.assertEqual(len(refused), 2)
+        with self.assertRaisesRegex(RunnerError, "Baseline GDX not found"):
+            run_sam_sensitivity(self.project, self.project / "not" / "there", baseline_gdx=self.project / "missing.gdx")
+        self.assertFalse((self.project / "not").exists())
 
     @unittest.skipIf(os.name == "nt", "Windows does not rename a folder with an open file in it")
     def test_run_does_not_write_into_a_folder_that_took_its_place(self) -> None:
@@ -1422,20 +1429,27 @@ $endif
             return {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
 
         def swap(event: ProgressEvent) -> None:
-            if event.event in ("run_started", "sensitivity_started") and not ours.with_name("moved").exists():
+            if event.event == when and not ours.with_name("moved").exists():
                 ours.rename(ours.with_name("moved"))
                 other.rename(ours)
 
         before = files(other)
-        calls = [
-            lambda: run_project(self.project, resume_dir=ours, jobs=2, progress_callback=swap, **self.options),
-            lambda: run_sam_sensitivity(self.project, ours, baseline_gdx=ours / "outputs" / "baseline.gdx", country="SYN",
-                                        num_perturbations=1, progress_callback=swap),
-        ]
-        for call in calls:
+
+        def resume() -> None:
+            run_project(self.project, resume_dir=ours, jobs=2, sam_sensitivity=True, sensitivity_perturbations=1,
+                        progress_callback=swap, **self.options)
+
+        def alone() -> None:
+            run_sam_sensitivity(self.project, ours, baseline_gdx=ours / "outputs" / "baseline.gdx", country="SYN",
+                                num_perturbations=1, progress_callback=swap)
+
+        calls = [(alone, "sensitivity_started")]
+        calls += [(resume, name) for name in ("run_started", "sensitivity_started", "sensitivity_draw_completed",
+                                              "sensitivity_completed", "reports_started", "reports_completed")]
+        for call, when in calls:
             with self.assertRaisesRegex(RunnerError, "was renamed or replaced"):
                 call()
-            self.assertEqual(files(ours), before)
+            self.assertTrue(files(ours) == before, when)  # a list of the differences can take minutes
             self.assertTrue((ours / FOLDER).exists())
             ours.rename(other)
             ours.with_name("moved").rename(ours)
@@ -1550,12 +1564,15 @@ $endif
 
     @unittest.skipIf(os.name == "nt", "Windows ends a process without asking it")
     def test_a_run_that_is_told_to_end_cleans_up(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as nohup does
         for number in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(number):
                 run, pids = self._start_blocked_run()
                 os.kill(run.pid, number)
-                run.communicate(timeout=60)
-                self.assertNotEqual(run.returncode, 0)
+                _, output = run.communicate(timeout=60)
+                self.assertEqual(run.returncode, 128 + number)
+                self.assertTrue(output.endswith(f"\nOpenGAMS was ended by {number.name}.\n"), output)
+                self.assertNotIn("Traceback", output)
                 self._wait_until(lambda: not any(map(self._alive, pids)))
                 self.assertEqual(list((self.project / "temporary").glob("opengams-*")), [])
                 run_dir, = (self.project / "runs").iterdir()
@@ -1593,6 +1610,55 @@ $endif
             self._wait_until(lambda: all(map(_is_free, workers.folder.glob("*.lock"))))
         # Windows ends such a program with its worker unless the worker lets it go, and it holds no lock there.
         self.assertEqual(left, [] if os.name == "nt" else ["1"])
+
+    def test_nothing_starts_while_a_failed_worker_is_tidied_up(self) -> None:
+        from opengams.manage import workers as module
+
+        remove = module._remove
+        left = []
+
+        def look(folder: Path) -> None:
+            left.append(len(workers._waiting))
+            remove(folder)
+
+        with mock.patch.object(module, "_remove", look), self._workers() as workers:
+            workers.add("one", _end_after_the_result, "exit")
+            workers.add("two", _make_folder, self.project / "two")
+            workers.start()
+            with self.assertRaisesRegex(RunnerError, "ran one ended"):
+                workers.result("one")
+            for thread in workers._threads:
+                thread.join()
+        self.assertEqual(left[0], 0)
+        self.assertFalse((self.project / "two").exists())
+
+    @unittest.skipIf(os.name == "nt", "Windows has no folders of this kind")
+    def test_read_only_folders_are_removed(self) -> None:
+        outside = self.project / "outside"
+        outside.mkdir()
+        outside.chmod(0o500)
+        folder = self.project / "copy" / "a" / "b"
+        folder.mkdir(parents=True)
+        (folder / "file").touch()
+        (folder / "link").symlink_to(outside)
+        folder.chmod(0o500)
+        folder.parent.chmod(0o500)
+        _remove(self.project / "copy")
+        self.assertFalse((self.project / "copy").exists())
+        self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
+
+    def test_worker_goes_on_without_its_number_in_the_lock_file(self) -> None:
+        start = ("import errno, os, sys; sys.path[:] = sys.argv[2:]; from opengams.manage import workers\n"
+                 "def full(*_): raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                 "os.write = full; workers._main(sys.argv[1])")
+        (self.project / "go").touch()
+        with mock.patch("opengams.manage.workers._START", start), self._workers() as workers:
+            workers.add("one", _make_folder, self.project / "one")
+            workers.start()
+            workers.result("one")
+        lock = self.project / "1.lock"
+        lock.write_text("scenario:one")
+        self.assertEqual(_programs(lock), "scenario:one (process unknown)")
 
     def test_what_a_run_was_asked_for_is_finished_by_a_plain_resume(self) -> None:
         from opengams.manage import runner
@@ -1730,17 +1796,28 @@ $endif
                 workers.result("one")
         self.assertEqual([process.returncode for process in started], [15 if os.name == "nt" else -9])
 
-    def test_interrupted_baseline_resumes(self) -> None:
+    def test_interrupt_does_not_take_back_a_completed_step(self) -> None:
         def interrupt(event: ProgressEvent) -> None:
-            if event.event == "step_completed" and event.step == "baseline":
+            if event.event == "step_completed" and event.step == last:
                 raise KeyboardInterrupt
 
-        with self.assertRaises(KeyboardInterrupt):
-            run_project(self.project, scenarios=("one", "two"), jobs=2, progress_callback=interrupt, **self.options)
-        run_dir, = (self.project / "runs").iterdir()
-        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
-        self.assertTrue(resumed.steps["data"].resumed_from_checkpoint)
-        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
+        order = ["data", "baseline", "scenario:one", "scenario:two"]
+        for jobs in (1, 2):
+            for last in order[:3]:
+                with self.subTest(jobs=jobs, last=last):
+                    shutil.rmtree(self.project / "runs", ignore_errors=True)
+                    with self.assertRaises(KeyboardInterrupt):
+                        run_project(self.project, scenarios=("one", "two"), jobs=jobs, progress_callback=interrupt, **self.options)
+                    run_dir, = (self.project / "runs").iterdir()
+                    state = json.loads((run_dir / STATE_FILENAME).read_text())
+                    done = [name for name in order if state["steps"][name]["status"] == "completed"]
+                    self.assertEqual(done[:order.index(last) + 1], order[:order.index(last) + 1])
+                    self.assertEqual(state["status"], "interrupted")
+                    provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+                    self.assertEqual(sorted(provenance["steps"]), sorted(done))
+                    resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **self.options)
+                    self.assertEqual([name for name in order if resumed.steps[name].resumed_from_checkpoint], done)
+                    self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
 
     def test_run_without_scenarios_resumes_without_them(self) -> None:
         run_dir = run_project(self.project, scenarios=(), **self.options).run_dir
