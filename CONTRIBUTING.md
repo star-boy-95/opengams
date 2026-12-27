@@ -54,6 +54,7 @@ OpenGAMS follows [Semantic Versioning 2.0.0](https://semver.org/):
 - Update `__version__` in `opengams/_version.py`; `pyproject.toml` reads it from there.
 - Document user-facing changes under `[Unreleased]` in `CHANGELOG.md` and promote them to a dated section on release.
 - Tag releases as annotated tags `vX.Y.Z` on `main` and publish GitHub Release notes.
+- After tagging, update `BASELINE_SHA` and its version comment in [.github/workflows/benchmark.yml](.github/workflows/benchmark.yml) to the new release commit so the next benchmark checks for regressions against it.
 
 ## Mathematical Correctness & Security Standards
 
