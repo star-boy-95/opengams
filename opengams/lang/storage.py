@@ -364,10 +364,12 @@ class _Levels:
 
     def derived(self, attr: str, key: Key) -> float:
         """.range, .slacklo, .slackup, .slack or .infeas, as the GAMS User's Guide defines them."""
-        low, up = self.bounds(key)
+        return self.derive(attr, self.level[key], *self.bounds(key))  # type: ignore[attr-defined]
+
+    @staticmethod
+    def derive(attr: str, level: float, low: float, up: float) -> float:
         if attr == "range":
             return sub(up, low)
-        level = self.level[key]  # type: ignore[attr-defined]
 
         def excess(a: float, b: float) -> float:
             d = sub(a, b)

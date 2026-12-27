@@ -31,6 +31,7 @@ from opengams.ir import (
     row_violations,
 )
 from opengams.lang.runtime import SolveRecord
+from opengams.manage.trust import is_system_file
 
 PROVENANCE_FILENAME = "provenance.json"
 PROVENANCE_SCHEMA_VERSION = "1.0"
@@ -168,7 +169,7 @@ def collect_input_hashes(
             cur = Path(dirpath)
             for fname in sorted(filenames):
                 fpath = cur / fname
-                if fpath.is_symlink() or not fpath.is_file():
+                if fpath.is_symlink() or not fpath.is_file() or is_system_file(fpath):
                     continue
                 rel = fpath.relative_to(mdir).as_posix()
                 _record(f"model/{rel}", fpath)
