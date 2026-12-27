@@ -1461,6 +1461,15 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("--force", err)
 
+        failed = OpenGAMSError("hpd failed")
+        with (
+            unittest.mock.patch("opengams.manage.runner._run_preflight"),
+            unittest.mock.patch("opengams.manage.runner._execute_step", side_effect=failed),
+        ):
+            rc, _, err = _run_cli(["manage", "sam-template", str(made.with_name("ken.xlsx")), "--country", "KEN"])
+        self.assertEqual(rc, 2)
+        self.assertIn("Leave out --country to start from the data of GHA", err)
+
         # Outside a project it is the small form, which neither the template nor the check may pass off as usable
         small = self.root / "small.xlsx"
         rc, out, _ = _run_cli(["manage", "sam-template", str(small)])

@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Ctrl-C during `opengams manage run` ended with a Python traceback. It now prints the command that goes on with the run, and the exit code is 130. Other commands end with "Stopped."
 - `opengams manage setup --source-dir` recognizes the pinned MANAGE-WB files and records their commit instead of `local-source`.
 - `opengams studio` and `opengams manage ui` print their address at once when the output goes to a file.
-- New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS, and work in a folder with spaces in its name. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
+- New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
 
 ## [0.4.1] - 2026-12-27
 

@@ -781,6 +781,7 @@
   async function init() {
     readSessionToken();
 
+    el("runForm").addEventListener("input", () => showFormError("")); // the message was about the old choice
     el("countrySelect").addEventListener("change", syncCustomSamVisibility);
     el("customCountryInput").addEventListener("input", renderRunData);
     el("samFileInput").addEventListener("change", () => samChoiceChanged("samFileInput", "samPathInput"));

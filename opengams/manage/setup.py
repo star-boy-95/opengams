@@ -705,12 +705,9 @@ def _patch_gms_text(
                 if "posix-call-case-and-sep" not in applied_ids:
                     applied_ids.append("posix-call-case-and-sep")
 
-        m_quoted = _CALL_QUOTED_COPY_RE.match(raw_no_nl)
-        m_copy = m_quoted or _CALL_COPY_RE.match(raw_no_nl)
+        m_copy = _CALL_COPY_RE.match(raw_no_nl) or _CALL_QUOTED_COPY_RE.match(raw_no_nl)
         if m_copy:
             prefix, src, dst = m_copy.group(1), m_copy.group(2), m_copy.group(3)
-            if m_quoted:
-                dst = f'"{dst}"'  # the project folder may have spaces in its name
             out.append(f"{_PATCH_MARKER}posix-copy-command]{nl}")
             out.append(f"$iftheni %system.filesys%==UNIX{nl}")
             out.append(f"{prefix}cp {_posix_arg(src)} {_posix_arg(dst)}{nl}")

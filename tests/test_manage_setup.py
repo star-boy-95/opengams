@@ -647,7 +647,7 @@ class SetupProjectTests(unittest.TestCase):
 
         # The whole Windows command in quotes, as MANAGE-WB copies its shock files
         quoted, _ = setup_mod._patch_gms_text('$call "copy inc/shockfiles/*.inc  %curDir%\\reg"\n', has_shock_files_cap=True)
-        self.assertIn('==UNIX\n$call cp inc/shockFiles/*.inc "%curDir%%system.dirsep%reg"\n$else\n$call "copy ', quoted)
+        self.assertIn('==UNIX\n$call cp inc/shockFiles/*.inc %curDir%%system.dirsep%reg\n$else\n$call "copy ', quoted)
         self.assertEqual(setup_mod._patch_gms_text(quoted, has_shock_files_cap=True), (quoted, []))
 
         # Customize manage.toml and add artifacts to runs/ and inputs/

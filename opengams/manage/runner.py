@@ -1534,11 +1534,19 @@ def create_bridge_template(
     with tempfile.TemporaryDirectory(prefix=".opengams-template-", dir=project.runs_dir) as work:
         workdir = Path(work, "workspace")
         _copy_clean_workspace(project.model_dir, workdir)
-        _execute_step(
-            run_id="template", step_name="data", step_kind="data", step_index=1, total_steps=1, workdir=workdir,
-            logs_dir=Path(work, "logs"), outputs_dir=Path(work, "outputs"), project=project, country=country,
-            to_year=project.end_year, scenario=None, sam_file=None, progress_callback=None, run_started_perf=time.perf_counter(),
-        )
+        try:
+            _execute_step(
+                run_id="template", step_name="data", step_kind="data", step_index=1, total_steps=1, workdir=workdir,
+                logs_dir=Path(work, "logs"), outputs_dir=Path(work, "outputs"), project=project, country=country,
+                to_year=project.end_year, scenario=None, sam_file=None, progress_callback=None, run_started_perf=time.perf_counter(),
+            )
+        except OpenGAMSError as exc:
+            if country == project.country:
+                raise
+            raise RunnerError(
+                f"The model could not prepare the GTAP data of {country}: {exc}\nLeave out --country to start from the data of "
+                f"{project.country}, and put in those of {country} yourself."
+            ) from exc
         made = workdir / "reg" / country / f"{config.settings.resolved_bridge_file(country)}.xlsx"
         if not made.is_file():
             raise RunnerError(f"The data step of the model did not write {made.name}")
