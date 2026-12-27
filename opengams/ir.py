@@ -511,9 +511,7 @@ def misjudged_rows(
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
-    if local and solved and _has_constant_objective(problem, fixed) and complementarity_failures(
-        replace(problem, problem_type=ProblemType.CNS), x
-    ) == []:
+    if local and solved and _has_constant_objective(problem, fixed) and _solves_square(problem, x):
         return []
     rows = Counter(col for eq in problem.equations
                    for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
@@ -540,6 +538,22 @@ def _has_constant_objective(problem: OptimizationProblem, fixed: Mapping[int, fl
                 if low > 0.0 or high < 0.0:
                     return True
     return False
+
+
+def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
+    """Whether x passes the check of a CNS, and rightly: its tolerances follow the slopes, which floats may have wrong.
+    So the rows also have to be as written at a point nearby."""
+    if complementarity_failures(replace(problem, problem_type=ProblemType.CNS), x) != []:
+        return False
+    nearby = []
+    for v in problem.variables:
+        value = x[v.col]
+        step = (0.05 + 0.05 * (0.618 * v.col % 1.0)) * max(1.0, abs(value))  # uneven, so that errors do not cancel
+        nearby.append(min(value + step, v.upper) if v.upper - value >= value - v.lower else max(value - step, v.lower))
+    return all(
+        exact_residual(eq, nearby) is not None and _float_residual(eq, nearby) is not None
+        and _slack_unless_different(eq, nearby) is not None
+        for eq in problem.equations if eq.sense != EqSense.FREE)
 
 
 def _nonlinear_row_differs(

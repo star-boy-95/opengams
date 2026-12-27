@@ -356,6 +356,9 @@ class IPOPTUnitTests(unittest.TestCase):
         for rows in (
             "e.. x + (1e16 + 1 - 1e16)*y =e= 2; o.. dummy =e= 0; y.lo = 1; y.up = 3;",
             "e.. sqr(x) =l= 1; o.. dummy =e= (1e16 + 1 - 1e16)*x;",
+            "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - x); o.. dummy =e= 0;",
+            "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - sqr(x)); o.. dummy =e= 0;",
+            "e.. y =e= 1; o.. dummy =e= (1e16 + 1 - 1e16)*dummy + 1e-8*(1 - dummy); dummy.up = 0.5;",
             "e.. x + (1e16 + 1 - 1e16)*5e-10*x =e= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
             "e.. x + (1e16 + 1 - 1e16)*5e-10*x =l= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
         ):
