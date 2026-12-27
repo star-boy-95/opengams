@@ -7,14 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Fixed
-
-- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
-
 ### Added
 
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
+- `opengams manage run --jobs 2` (or `-j 2`) runs independent scenarios and sensitivity draws at the same time, each in its own process with its own copy of the baseline scratch files. The default stays one after the other. See the [guide](docs/MANAGE_GUIDE.md#run-scenarios-at-the-same-time--j). Refs #91.
+- Put files: `k.tn(i,j)` (name with labels), `m.tModStat`, `m.tSolStat`, `system.page` and further `system` texts, `.tf` 4 to 6, `.nr` 4, `.pdir`, `putclear` and `putfmcl`.
+- `option all > a;` computes all permutations of a set or parameter, as in the GAMS User's Guide. It used to replace `a` by a projection of `all`, so that `a` was empty. It is an error if `all` does not have an index for the count and then the indices of `a` (twice for a set); projections are written with `<`, `<=` or `>=`.
+- The JSON output has a list `labels` (entry order) and the `text` of every display as in the listing.
+- Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current data at every solve. OpenGAMS-created dictionaries for bounds, levels, marginals and parameter records now use one lowercase tuple per key (#115).
+
+### Changed
+
+**Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b` and the last pass of some `for` loops (see Added and Fixed).
+
+- **`display` follows the layout of the GAMS User's Guide**:
+  - `option decimals`, `option a:d` and `option a:d:r:c` count from their place in the program on. The last `option decimals` used to apply to all displays, and `a:d:r:c` had no effect.
+  - A number that would show as zero or needs more than 11 characters is shown with an exponent: `1.300000E-4`, not `0.000`. Only an exact zero shows as `0.000`.
+  - Rows and columns are in the entry order of the labels (`t1, t2, t10`, not `t1, t10, t2`), and labels and symbols are spelled as where they first occur (`Seattle`, not `seattle`). A label that first occurs in a reference such as `p('t2') = 1;` counts from there; loops and `ord` still follow the data of the sets.
+  - One-dimensional data is a list (`a 1.000,    b 2.000`); data with three or more dimensions is shown as tables, with `INDEX 1 = a` above from four dimensions on.
+  - Headings are cut to `dispWidth` (10 to 31) with a `~`. `--gams-arg pageWidth=80` limits the lines; without it they can be 32767 characters long, as in GAMS.
+  - Elements with the default value are left out; data without any other value shows `( EMPTY )` or `( ALL       0.000 )`.
+- **Listing of a solve**: single equations and variables in entry order with the spelling of the program, and always three decimals. The part with the displays is headed `E x e c u t i o n`.
+- **JSON output, Studio, OGDX JSON and CSV** use the same order and spelling: `"Need"` instead of `"need"` for a parameter declared as `Need`. OGDX files load as before. Labels in the keys of the JSON output are still joined by dots; only where two keys would be the same, they have quotes: `'a'.'b.c'` and `'a.b'.'c'`, of which one used to be lost. The same holds for names such as `X('a','b,c')`.
+- **`execute_unload`** writes the names of symbols as declared, and `.tl` and GDX files keep the spelling of labels that only occur in references (`p('Zed') = 1;`). Reading ignores case; order and values are the same.
+- **LP and MPS files have the names of the model**, such as `x(seattle,topeka)` instead of `v3`. Blanks and other characters that the format does not allow become `_`, and names that could be read as a keyword or a number (`bounds`, `free`, `rhs`, `e3`, `nan(a)`) are still written as `v3` or `r3`; a table in the comments at the top gives the real ones. `Model.to_gams()` writes `x('seattle','topeka')`; equations, which GAMS cannot define for a single label, are called `supply_seattle`, with a table as well.
+- **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio all loops of a program together, `loop` included, may make 1,000,000 passes, whatever `option forLim` says; the limit used to be 100,000 for each `while`, `repeat` and `for`.
+- `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
+- `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
+
+### Fixed
+
+- Files that macOS and Windows leave in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, and `._*` if macOS wrote it) no longer revoke the consent to run a model or make `--resume` refuse. They are not copied into runs, and a resumed run removes them from its workspace. Your own files with a name like `._draft.inc` count as before. Consent and runs from 0.4.1 stay valid.
+- While a finished run is resumed for new sensitivity draws or reports, its `state.json` no longer says `completed`. A run that completes after an earlier failure no longer keeps the old error message there.
+- `opengams manage run --resume` also finishes the `--sam-sensitivity` and `--reference-dir` parts of an interrupted run. Before, the run became `completed` without them, and without a message.
+- A run that is interrupted or fails during sensitivity draws or reports no longer stays `running` in its `state.json`.
+- `opengams` reports a lack of memory in one line instead of a traceback, and an interrupted run no longer leaves a `.state.json-*.tmp` file.
+- **`for` loops** count exactly with the start, the end and the step: numbers of up to 16 digits as the decimal numbers that were written, longer ones as they are stored: `for(k = 0 to 100 by 0.01, ...)` reaches exactly 100, `1 to 1+1/131072 by 1/131072` its end, steps smaller than 1e-12 count, and there is no pass beyond the end. The counter is start + n * step, without the rounding errors of repeated additions. Bounds that are themselves computed, such as `0.1 + 0.7`, count with their rounding error (0.7999999999999999).
+- `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`. Names that OpenGAMS itself reads as a keyword or function (`nonpositive`, `log`) get a `_` as well, and variables with labels that the preprocessor would change (`%system.date%`) become scalar ones; sets with such labels are written without elements.
+- `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
+- **`option a(i,j:k)`** matched `k` anew for every `i`. It now matches the pairs `i.j`, from left to right, as documented: `i2.j1.k4` instead of `i2.j1.k1`.
+- **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. All other messages about a data file name it, too. Fixes #121.
+- **OGDX files keep everything**: `NA`, `UNDF` (both came back as nothing), `EPS` in variables and equations, acronyms by name, set texts, `.scale`, the bounds of equations, singleton sets, and an alias named in `execute_unload`. Older files still load, with the assumptions in [Getting Started](docs/GETTING_STARTED.md); only numbers of 1e301 and more in them are refused unless they fit an acronym of the program, because old files do not tell the two apart.
+- **OGDX files keep the order of the labels**, as GDX files do, in a new entry `labels` that older versions ignore: parameters and variables came back in the order of their data or of the alphabet. Files of older versions are read in the order that they have.
+- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled, unknown or missing entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x. Abbreviated files of other programs, such as variable records with only `key` and `level`, need the missing entries, too.
+- **Labels such as `Ä` and `ä` are different**, as in GAMS. They were taken for the same label, so that one of two records was lost, and MANAGE could confirm a wrong reference. A program that spells such a label in both ways now gets a domain error.
+- **Singleton sets** loaded from a file take one element: more are an error, or with `$offStrictSingleton` (`$load`) and `option strictSingleton = 0` (`execute_load`) only the first is taken. `execute_load` without a list declares them as singleton. As in GAMS, the first is the first in the order of the labels, also in data statements: `Set i /1,2/; Singleton Set s(i) /2,1/;` keeps `1` (it was `2`). GDX files of older versions may hold a singleton set with several elements, of which the first is read, or a set without dimension (`gams.transfer`, empty domain), which is refused.
+- **Several symbols that fill one set**, such as `p(s<), q(s<)` in one `execute_load` or `$loadr`: the set takes the labels of all of them. It kept those of the last one, and the others then had records outside of it. `$load` asks for `$onMulti`, as GAMS does.
+- **`load_ogdx` follows the rules of `execute_loaddc`**: a symbol of another dimension is refused even when it is empty (it cleared the data), and so are subsets with labels outside of their set and names that an acronym or model has.
+- `gams.set` with both `NA` and `UNDF` for one record is an error, as for any two values; the last one used to win.
+- `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
+- Very long lines and many text blocks in Connect instructions are read in linear time.
+- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
+
+### Fixed
+
+- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
+- **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
 
 ## [0.4.1] - 2026-12-27
 

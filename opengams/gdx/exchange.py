@@ -4,18 +4,19 @@ from __future__ import annotations
 
 import os
 from dataclasses import replace
+from itertools import chain
 from operator import itemgetter
-from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Optional, Protocol, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile, is_gdx
-from opengams.gdx.model import GdxSymbol, Key, SymbolTable, is_eps
+from opengams.gdx.model import GdxSymbol, Key, SymbolTable, first_key, fold_label, is_eps
 
 _SUFFIXES = {"l": 0, "m": 1, "lo": 2, "up": 3, "scale": 4}
 KIND_NAMES = {"set": "set", "par": "parameter", "var": "variable", "equ": "equation"}
 
 # For each domain position its size and its elements in lower case; None accepts everything.
-Members = Sequence[Optional[tuple[int, Collection[Key]]]]
+Members = Sequence[Optional[tuple[int, Optional[Collection[Key]]]]]
 
 
 class LoadItem(NamedTuple):
@@ -30,6 +31,7 @@ class LoadItem(NamedTuple):
 
 
 class DataFile(Protocol):
+    path: str
     symbols: SymbolTable
     uels: list[str]
     acronyms: Sequence[str]  # of the reading program, in the order of declaration
@@ -70,28 +72,68 @@ def wants_compression(env: Mapping[str, Optional[str]]) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def domains_first(
-    items: Sequence[LoadItem], root: Callable[[str], str], domain: Callable[[str], Sequence[str]]
-) -> list[LoadItem]:
-    """The items of one load, each set ahead of the symbols declared over it.
+def domain_entries(item: LoadItem, domain: Sequence[str], implicit: Collection[int]) -> list[tuple[str, bool]]:
+    """The domain that ``item`` is loaded over, and which sets its records fill: ``i`` of ``p(i<,j)``.
 
-    Records are checked against the sets as the load leaves them, however the items are listed.
+    ``domain`` and the positions ``implicit`` are those of the declaration, which the item may replace.
+    """
+    if item.implicit:
+        return [(name or entry, name is not None)
+                for entry, name in zip(item.domain or ("*",) * len(item.implicit), item.implicit)]
+    return [(entry, n in implicit) for n, entry in enumerate(domain)]
+
+
+def fill(name: str, symbol: GdxSymbol, records: Iterable[Key], entries: list[tuple[str, bool]],
+         size: Callable[[str], int]) -> GdxSymbol:
+    """The labels that ``records`` of ``symbol`` have in the positions of the set ``name``."""
+    at, places = 0, []
+    for entry, fills in entries:
+        if fills and entry.lower() == name:
+            places.append(at)
+        at += 1 if fills or entry == "*" else size(entry)
+    if at != symbol.dim:
+        raise OpenGAMSError(f"{symbol.name}: expected {symbol.dim} domain position(s), got {at}")
+    return GdxSymbol(name, "set", 1, domain=["*"], records=dict.fromkeys(((key[n],) for n in places for key in records), ""))
+
+
+def domains_first(
+    items: Sequence[LoadItem], root: Callable[[str], str], domain: Callable[[str], Sequence[str]],
+    entries: Callable[[LoadItem], list[tuple[str, bool]]],
+) -> list[tuple[LoadItem, str]]:
+    """The steps of one load, each set ahead of the symbols declared over it.
+
+    Records are checked against the sets as the load leaves them, however the items are listed. A step
+    stores an item, or fills the set that it names from the item: a set takes the labels of all items
+    that fill it before anything is checked against it.
     """
     waiting: dict[str, list[LoadItem]] = {}
+    fillers: dict[str, dict[LoadItem, list[str]]] = {}  # with the other sets of their domains
+    parents: dict[str, list[str]] = {}
     for item in items:
-        waiting.setdefault(root(item.target), []).append(item)
-    ordered: list[LoadItem] = []
-    seen: set[str] = set()
-    todo = [(name, False) for name in reversed(waiting)]
+        target, over = root(item.target), entries(item)
+        waiting.setdefault(target, []).append(item)
+        filled = dict.fromkeys(root(name) for name, fills in over if fills)
+        parents.setdefault(target, []).extend(filled)  # which the declared domain may not have
+        for name in filled:
+            fillers.setdefault(name, {})[item] = [
+                d for d in (*domain(target), *(entry for entry, _ in over)) if root(d) not in filled]
+    steps: list[tuple[LoadItem, str]] = []
+    done: dict[str, bool] = {}
+    todo = [(name, "", False) for name in reversed(waiting)]
     while todo:
-        name, domain_done = todo.pop()
+        name, child, domain_done = todo.pop()
         if domain_done:
-            ordered.extend(waiting.get(name, ()))
-        elif name not in seen:
-            seen.add(name)
-            todo.append((name, True))
-            todo.extend((root(parent), False) for parent in reversed(domain(name)))
-    return ordered
+            steps.extend((item, "") for item in waiting.get(name, ()))
+            steps.extend((item, name) for item in fillers.get(name, ()))
+            done[name] = True
+        elif name not in done:
+            done[name] = False
+            todo.append((name, "", True))
+            for names in (*fillers.get(name, {}).values(), parents.get(name, ()), domain(name)):
+                todo.extend((root(parent), name, False) for parent in reversed(names))
+        elif fillers and not done[name] and (child in waiting or child in fillers):
+            raise OpenGAMSError(f"the labels of the sets {name!r} and {child!r} would depend on each other: load them one by one")
+    return steps
 
 
 def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> GdxSymbol:
@@ -133,10 +175,10 @@ def checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) ->
     if symbol.kind != kind:
         raise OpenGAMSError(
             f"{item.target!r} is a {KIND_NAMES.get(kind, kind)}, "
-            f"but {item.source!r} in the file is a {KIND_NAMES[symbol.kind]}"
+            f"but the loaded {item.source!r} is a {KIND_NAMES[symbol.kind]}"
         )
     if dim is not None and symbol.dim != dim:
-        raise OpenGAMSError(f"{item.target!r} has {dim} dimension(s), but {item.source!r} in the file has {symbol.dim}")
+        raise OpenGAMSError(f"{item.target!r} has {dim} dimension(s), but the loaded {item.source!r} has {symbol.dim}")
     if kind == "par" and not symbol.dim and not symbol.records:  # no record means 0, which $onMulti must not skip
         return replace(symbol, records={(): 0.0})
     return symbol
@@ -168,6 +210,23 @@ def _project(file: DataFile, item: LoadItem, source: GdxSymbol) -> GdxSymbol:
                      records={key: found[key] for key in sorted(found, key=lambda k: order.get(k[0], len(order)))})
 
 
+def one_element(
+    name: str, records: dict[Key, Any], old: Iterable[Key], strict: bool, switch: str, labels: Iterable[str],
+) -> tuple[dict[Key, Any], bool]:
+    """The records that a singleton set takes, which holds ``old`` already, and whether they replace that.
+
+    More than one element fail, or the first in the order of ``labels`` stays, which new labels follow.
+    """
+    known = {tuple(map(fold_label, key)) for key in old}
+    new = {tuple(map(fold_label, key)): key for key in records}
+    if len(known | new.keys()) < 2:
+        return records, False
+    if strict:
+        raise OpenGAMSError(f"singleton set {name!r} cannot take more than one element (see {switch})")
+    first = first_key((*known, *new), dict.fromkeys(chain(labels, chain.from_iterable(new))))
+    return ({}, False) if first in known else ({new[first]: records[new[first]]}, True)
+
+
 def in_domain(symbol: GdxSymbol, target: str, members: Members, strict: bool) -> tuple[dict[Key, Any], int]:
     """Records whose labels are in the target's domain, and how many are not; ``strict`` refuses those."""
     if not any(members):
@@ -176,17 +235,17 @@ def in_domain(symbol: GdxSymbol, target: str, members: Members, strict: bool) ->
     at = 0
     for member in members:
         size = member[0] if member else 1
-        if member:
+        if member and member[1] is not None:
             checks.append((at, at + size, member[1]))
         at += size
     if all(end - start == 1 for start, end, _ in checks) and all(
-        (label.lower(),) in elements  # labels repeat, so testing the different ones is much faster
+        (fold_label(label),) in elements  # labels repeat, so testing the different ones is much faster
         for start, _, elements in checks for label in set(map(itemgetter(start), symbol.records))
     ):
         return symbol.records, 0
     kept: dict[Key, Any] = {}
     for key, value in symbol.records.items():
-        low = tuple([label.lower() for label in key])
+        low = tuple([fold_label(label) for label in key])
         for start, end, elements in checks:
             if low[start:end] not in elements:
                 if strict:

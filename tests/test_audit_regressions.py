@@ -5,6 +5,7 @@ from __future__ import annotations
 import itertools
 import json
 import math
+import os
 import random
 import tempfile
 import unittest
@@ -457,9 +458,9 @@ class TestExportersAPIOGDXAndStudioSecurity(unittest.TestCase):
         prob = ctx.solves[0].problem
         lp_txt = export_cplex_lp(prob)
         self.assertIn("1.23456789", lp_txt)
-        # Distinct columns v0, v1, v2 (no collision between a-b and a_b)
-        self.assertIn("v1", lp_txt)
-        self.assertIn("v2", lp_txt)
+        # Distinct columns (no collision between a-b and a_b)
+        self.assertIn(" y(a_b)_2 = 1.0", lp_txt)
+        self.assertIn(" y(a_b) <= 1.0", lp_txt)
 
         mps_txt = export_mps(prob)
         self.assertIn("OBJSENSE", mps_txt)
@@ -560,10 +561,11 @@ class TestExportersAPIOGDXAndStudioSecurity(unittest.TestCase):
         self.assertFalse(d1["ok"])
         self.assertIn("disabled", d1["error"].lower())
 
-        st2, d2 = handle_run_request({"source": "Scalar a / 1 /; execute_unload '/tmp/should_not_exist.json';"})
-        self.assertEqual(st2, 400)
-        self.assertFalse(d2["ok"])
-        self.assertFalse(Path("/tmp/should_not_exist.json").exists())
+        with tempfile.TemporaryDirectory() as folder:
+            st2, d2 = handle_run_request({"source": f"Scalar a / 1 /; execute_unload '{folder}/x.json';"})
+            self.assertEqual(st2, 400)
+            self.assertFalse(d2["ok"])
+            self.assertEqual(os.listdir(folder), [])
 
         # Non-loopback host rejected unless allow_remote=True
         with self.assertRaises(OpenGAMSError):

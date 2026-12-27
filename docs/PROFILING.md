@@ -57,6 +57,10 @@ sensitivity draws are not counted separately.
   The suite also includes work outside steps. Asynchronous grid workers overlap the
   caller, so only the calling thread's wall time is attributed.
 
+MANAGE phase profiling runs with `-j 1`. Worker processes do not inherit the
+profiling hooks, so the profiler rejects other job counts. For parallel timing,
+use the wall time from `opengams manage run` and its per-step provenance.
+
 ## Public regression check
 
 The [synthetic model](../scripts/benchmarks/synthetic.gms) has 4,600 linked sectors,

@@ -148,18 +148,37 @@ x = Variable(c, "x", type="positive", domain=[i])
 z = Variable(c, "z", type="free")
 
 obj = Equation(c, "obj")
-obj.define(z == Sum(p[k] * x[k] for k in i))
+obj.define(lambda: z == Sum(max(p[k], 4) * x[k] for k in i))
 
 cap = Equation(c, "cap")
-cap.define(Sum(x[k] for k in i) <= 10.0)
+cap.define(lambda: Sum(x[k] for k in i) <= 10.0)
 
 m = Model(c, "demo", problem="LP", sense="MAX", objective=z)
 res = m.solve(solver="auto")
 print(res.model_status.name, res.objective_value)
-print(m.to_gams())  # Export directly to .gms syntax
+p["b"] = 2  # The price falls below the guaranteed price of 4
+print(m.solve().objective_value)  # 40
+x.up["b"] = 2
+x.up["a"] = 6
+print(m.solve().objective_value)  # 32 from selling eight units
+x.up["a"] = 8
+print(m.solve().objective_value)  # 40 from selling ten units
+print(m.to_gams())
 ```
 
-An equation holds the numbers that its data had when it was defined. After changing a parameter or set, define the equations that use it again: `p["a"] = 7.0` alone does not change `obj`, and nothing tells you so. Bounds and levels (`x.up`, `x.lo`, `x.l`) are read at each solve.
+### Changing prices and sets between solves
+
+**Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets.
+
+For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows. To switch back to assigning individual rows, create a new equation. When reporting total sales, use `sum(x.l[(k,)] for k in i)` because `x.l` can still contain levels for markets that have left the set.
+
+**A fixed equation keeps the original numbers without warning.** If `p["a"]` is 4 when you write `obj.define(z == p["a"])`, setting `p["a"] = 9` and solving again still gives 4. Write `obj.define(lambda: z == p["a"])` and the next solve gives 9. The same rule applies to a level `x.l["a"]`, marginal `x.m["a"]` or bound `x.up["a"]` read in an equation. A number calculated outside the function stays fixed too.
+
+OpenGAMS reads bounds and starting levels at each solve. In the dictionaries it creates for `.lo`, `.up`, `.l`, `.m` and parameter records, `"A"` and `("a",)` refer to one entry. The last assignment wins. Keys are lowercase tuples. For JSON, export `x.records`.
+
+**A dictionary you assign stays yours.** After `x.up = capacity`, edits to `capacity` affect the next solve. After `x.l = results`, OpenGAMS writes levels into `results`. Use one spelling per label in your dictionary. Lowercase tuple keys such as `("a",)` work for both parameter records and results.
+
+Keep the calculations in a definition free of changes to model data. For an independent copy of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because the functions can still refer to the original model.
 
 ### MCP, MINLP, and RMINLP in Python
 
@@ -228,7 +247,36 @@ opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
 
 - **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
 - **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
-- **Acronyms & special values**: Preserves `EPS`, `+INF`, `-INF`, `NA`, `UNDF`, and matches acronym values by name.
+- **Implicit sets**: `p(s<)`, in the declaration or in the list, fills `s` with the labels of `p`. If one `execute_load` or `$loadr` has several such symbols, or `s` itself, `s` takes the labels of all of them; `$load` needs `$onMulti` for that. (GAMS fills sets this way only at compile time.)
+- **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
+- **Acronyms & special values**: Which values come back when data is written and read again:
+
+| Way | `NA` | `UNDF` | `EPS` | `+INF`, `-INF` | Acronyms |
+| --- | --- | --- | --- | --- | --- |
+| GDX (`execute_unload`, `$unload`) and OGDX JSON | yes | yes | yes | yes | yes, by name; `$unload` of one is an error |
+| Connect: `GDXWriter`, `GDXReader` | yes | yes | yes | yes | error |
+| Connect: CSV and Excel, with `valueSubstitutions` | yes | yes | yes | yes | error |
+| Connect: `CSVReader` without `valueSubstitutions` | left out, with a warning | error | error | error | error |
+| Connect: `PandasExcelReader` without `valueSubstitutions` | error | error | error | error | error |
+| `gdxxrw` | yes | yes | yes | yes | error |
+| Embedded Python: `gams.get`, `gams.set` | yes | yes | 0, unless `gams.epsAsZero = False` | yes | yes |
+| `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
+| Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |
+
+  The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e300 and `EPS` as 5e-324, as GAMS does, so `gams.set` reads these two numbers as `UNDF` and `EPS`.
+
+  `CSVReader` counts `NA` as a blank cell. `NA: NA` therefore has no effect; `.nan`, which stands for blank cells, keeps such records (and turns cells that are really blank into `NA`, too):
+
+  ```yaml
+  - CSVReader:
+      file: p.csv
+      name: p
+      indexColumns: 1
+      valueColumns: 2
+      valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
+  ```
+- **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
+- **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
 
 ### Built-in `gdxxrw` (requires `opengams[excel]` + `--allow-exec`)
 

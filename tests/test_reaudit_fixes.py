@@ -1022,10 +1022,10 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
         prob_b = mb.build_ir()
         lp_txt = export_cplex_lp(prob_b)
         mps_txt = export_mps(prob_b)
-        self.assertIn("0.0 <= v1 <= 1.0", lp_txt)
+        self.assertIn("0.0 <= b <= 1.0", lp_txt)
         self.assertNotIn("<= 2.0", lp_txt)
-        self.assertIn("BV BND1         v1", mps_txt)
-        self.assertNotIn("UP BND1         v1           2.0", mps_txt)
+        self.assertIn("BV BND1         b", mps_txt)
+        self.assertNotIn("UP BND1         b            2.0", mps_txt)
 
         # AD derivative of 1e16*(power(x, 1e-16) - 1) at x=1 must equal 1.0
         node_pow = NLBinOp("*", NLConst(1e16), NLBinOp("-", NLBinOp("**", NLVar(0), NLConst(1e-16)), NLConst(1.0)))

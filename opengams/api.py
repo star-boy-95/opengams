@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import functools
 import math
+import re
+from collections.abc import MutableMapping
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional, Sequence, Union
+from itertools import product
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError
+from opengams.errors import EvaluationError, ModelError, OpenGAMSError
+from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -23,7 +27,9 @@ from opengams.ir import (
     SolveResult,
     VariableIR,
     VarType,
+    export_names,
     match_pairs,
+    quoted_label,
     validate_problem,
 )
 from opengams.lang.ad import (
@@ -47,6 +53,8 @@ from opengams.lang.ad import (
     sym_unary_func,
     sym_var,
 )
+from opengams.lang.parser import RESERVED_WORDS
+from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE, preprocess_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
@@ -166,15 +174,18 @@ class ConstraintSpec:
 
 def Sum(iterable: Iterable[Any]) -> PyExpr:
     """Sum an iterable of OpenGAMSPy expressions (e.g. `Sum(c[i,j]*x[i,j] for i in I for j in J)`)."""
-    terms = [PyExpr.wrap(item) for item in iterable]
-    if len(terms) < 2:
-        return terms[0] if terms else PyExpr(sym_const(0.0), "0")
+    terms = map(PyExpr.wrap, iterable)
+    first = next(terms, None)
+    if first is None:
+        return PyExpr(sym_const(0.0), "0")
     # As the chain t0 + t1 + ... gives it, without copying the partial sums
-    total = terms[0].inner
+    total = first.inner
     if isinstance(total, AffineExpr):
         total = total.copy()
-    exact = terms[0].exact
-    for term in terms[1:]:
+    exact = first.exact
+    text = [first.gams_text]
+    for term in terms:
+        text.append(f" + {term.gams_text})")
         exact = NLBinOp("+", exact, term.exact)
         inner = term.inner
         if isinstance(total, AffineExpr) and isinstance(inner, AffineExpr):
@@ -185,8 +196,10 @@ def Sum(iterable: Iterable[Any]) -> PyExpr:
                     del total.coeffs[col]  # a variable that comes back goes to the end
         else:
             total = sym_add(total.prune() if isinstance(total, AffineExpr) else total, inner)
-    text = "(" * (len(terms) - 1) + terms[0].gams_text + "".join(f" + {t.gams_text})" for t in terms[1:])
-    return PyExpr(total.prune() if isinstance(total, AffineExpr) else total, text, exact)
+    if len(text) == 1:
+        return first
+    expression = "(" * (len(text) - 1) + "".join(text)
+    return PyExpr(total.prune() if isinstance(total, AffineExpr) else total, expression, exact)
 
 
 def exp(e: Any) -> PyExpr:
@@ -215,19 +228,19 @@ def sqr(e: Any) -> PyExpr:
 
 
 def _norm_key(key: Any) -> tuple[str, ...]:
-    if key is None or key == ():
+    if key is None:
         return ()
-    if isinstance(key, tuple):
-        return tuple(str(k).lower() for k in key)
-    return (str(key).lower(),)
+    if isinstance(key, (tuple, list)):
+        return tuple(fold_label(str(k)) for k in key)
+    return (fold_label(str(key)),)
 
 
-_SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
+_PLAIN_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+-]*")  # needs no quotes ("Labels" in UG_GAMSPrograms)
 
 
 def _quote_gams_label(label: str) -> str:
     """Quote GAMS set element labels containing special characters cleanly for .gms export."""
-    if not label or any(ch in _SPECIAL_LABEL_CHARS for ch in label):
+    if not _PLAIN_LABEL.fullmatch(label) or label.lower() == "set":  # set.s are the elements of s
         if "'" in label and '"' not in label:
             return f'"{label}"'
         escaped = label.replace("'", "''")
@@ -235,21 +248,103 @@ def _quote_gams_label(label: str) -> str:
     return label
 
 
+# "Reserved Words" in UG_GAMSPrograms; those of our own parser are RESERVED_WORDS
+_GAMS_RESERVED = re.compile(
+    "(?:abort|acronyms?|alias|all|and|binary|break|card|continue|diag|display|do|else|elseif|end(?:for|if|loop|while)|eps|equations?"
+    "|execute(?:_.*)?|files?|for|free|functions?|gdxload|if|inf|integer|logic|loop|models?|na|negative|nonnegative|no|not|options?"
+    "|ord?|parameters?|positive|procedures?|prod|put|put_utilit(?:y|ies)|put(?:clear|close|fmcl|hd|header|page|title|tl)|repeat"
+    "|sameas|sand|scalars?|semicont|semiint|sets?|singleton|smax|smin|solve|sor|sos[12]|sum|system|tables?|then|undf|until"
+    r"|variables?|while|xor|yes)\Z", re.IGNORECASE)
+
+
+def _gams_identifier(name: str) -> str:
+    """The name itself where GAMS allows it, else an identifier close to it."""
+    if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,62}", name):
+        name = re.sub("[^A-Za-z0-9]+", "_", name).strip("_")[:50]
+        name = name if name[:1].isalpha() else f"n{name}"
+    return f"{name}_" if _GAMS_RESERVED.match(name) or name.lower() in RESERVED_WORDS else name
+
+
+def _wrapped(statement: str) -> list[str]:
+    """The lines of a statement. GAMS reads up to 80,000 characters a line ("GAMS Programs" in the User's Guide)."""
+    lines = [""]
+    if len(statement) <= 80_000:
+        return [statement]
+    for word in re.findall(r"""(?:'[^']*'|"[^"]*"|[^ '"])+""", statement):
+        if len(lines[-1]) + len(word) > 78:
+            lines.append("   ")
+        lines[-1] += f" {word}" if lines[-1] else word
+    return lines
+
+
+def _stays(text: str) -> bool:
+    """Whether the preprocessor leaves the text alone: it replaces known %names% and runs embedded code, also between quotes."""
+    if "%" not in text and "embeddedcode" not in text.lower():
+        return True
+    line = f"x {text}"
+    try:
+        return preprocess_gams(line).text == line
+    except OpenGAMSError:
+        return False
+
+
+def _are_gams_labels(labels: set[str]) -> bool:
+    """Whether GAMS allows all of them, tells them apart and reads them as they are."""
+    return len({fold_label(label.rstrip()) for label in labels}) == len(labels) and not any(
+        len(label) > 63 or not label.strip() or "'" in label and '"' in label or not label.isprintable()
+        or not _stays(label) for label in labels
+    )
+
+
+def _gams_text(text: str) -> str:
+    """One line of explanatory text that is read as it is."""
+    text = " ".join(text.split())
+    if _stays(text):
+        return text
+    text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), text)
+    return _CODE_BLOCK.sub(lambda match: match[0].replace(":", " "), text)
+
+
+def _gams_names(prob: OptimizationProblem, taken: Iterable[str], flat: bool) -> tuple[list[str], list[str], list[str]]:
+    """Names of the variables and the equations in the exported program, and the table of changed names.
+
+    Variables keep their labels, as in x('seattle'). GAMS cannot define an equation for one label, so equations
+    become scalar ones; so do variables with ``flat``, because matches cannot name a label either, and variables with
+    labels that GAMS does not allow or takes for one: it ignores the case and the blanks at the end.
+    """
+    if flat or not _are_gams_labels({label for v in prob.variables for label in v.indices}):
+        names, table = export_names([v.full_name for v in prob.variables], _gams_identifier, taken)
+        symbols = names
+    else:
+        wanted = list(dict.fromkeys(v.symbol for v in prob.variables))
+        symbols, table = export_names(wanted, _gams_identifier, taken)
+        symbol = dict(zip(wanted, symbols))
+        names = [symbol[v.symbol] + (f"({','.join(map(quoted_label, v.indices))})" if v.indices else "") for v in prob.variables]
+    rows, changed = export_names([eq.full_name for eq in prob.equations], _gams_identifier, [*taken, *symbols])
+    return names, rows, table + changed
+
+
 def _set_dim(s: Set) -> int:
     if s.records:
         first = s.records[0]
-        return len(first) if isinstance(first, tuple) else 1
+        return len(first) if isinstance(first, (tuple, list)) else 1
     if s.domain:
         return sum(_set_dim(d) for d in s.domain)
     return 1
 
 
-def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ...]) -> None:
-    """Validate index key arity and membership against declared non-empty Set records."""
+def _domain_key(symbol_name: str, domain: list[Set], raw: Any) -> tuple[str, ...]:
+    """Normalize an index and check it against the current set records."""
+    key = _norm_key(raw)
     if not domain:
         if key != ():
             raise EvaluationError(f"Scalar symbol {symbol_name!r} cannot be indexed with {key!r}")
-        return
+        return key
+    # In a loop the label usually comes directly from the set.
+    # Python equates True, 1 and 1.0, but their GAMS labels differ.
+    strings = isinstance(raw, str) or (isinstance(raw, tuple) and all(isinstance(k, str) for k in raw))
+    if strings and len(domain) == 1 and len(key) == _set_dim(domain[0]) and raw in domain[0].records:
+        return key
     expected_dim = sum(_set_dim(d) for d in domain)
     if len(key) != expected_dim:
         raise EvaluationError(
@@ -260,14 +355,14 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
         dim = _set_dim(d)
         sub_key = key[offset : offset + dim]
         offset += dim
-        if d.records:
-            members = {r if isinstance(r, tuple) else (r,) for r in d.records}
-            if sub_key not in members:
-                display_key = sub_key if dim > 1 else sub_key[0]
-                raise EvaluationError(
-                    f"Index {display_key!r} is not a member of domain set {d.name!r} "
-                    f"for symbol {symbol_name!r}"
-                )
+        if not d.records:
+            continue
+        label = sub_key if dim > 1 else sub_key[0]
+        if label not in d.records and not any(_norm_key(r) == sub_key for r in d.records):
+            raise EvaluationError(
+                f"Index {label!r} is not a member of domain set {d.name!r} for symbol {symbol_name!r}"
+            )
+    return key
 
 
 class Container:
@@ -329,7 +424,7 @@ class Set:
         self.domain = list(domain or [])
         self.description = description
         self.records: list[Union[str, tuple[str, ...]]] = [
-            tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
+            tuple(fold_label(str(x)) for x in r) if isinstance(r, (tuple, list)) else fold_label(str(r))
             for r in (records or [])
         ]
         container.sets[self.name] = self
@@ -342,6 +437,59 @@ class Set:
 
     def __repr__(self) -> str:
         return f"Set({self.name!r}, {self.records!r})"
+
+
+class _AttributeMap(dict):
+    """Store one entry per GAMS key, including on bulk updates and unions."""
+
+    def __init__(self, *args, **kwargs):
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def __getitem__(self, key):
+        return dict.__getitem__(self, _norm_key(key))
+
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, _norm_key(key), value)
+
+    def __delitem__(self, key):
+        dict.__delitem__(self, _norm_key(key))
+
+    def __contains__(self, key):
+        return dict.__contains__(self, _norm_key(key))
+
+    # Apply each write in order, even when several spellings refer to one key.
+    update = MutableMapping.update
+
+    def get(self, key, default=None):
+        return dict.get(self, _norm_key(key), default)
+
+    def setdefault(self, key, default=None):
+        return dict.setdefault(self, _norm_key(key), default)
+
+    def pop(self, key, *default):
+        return dict.pop(self, _norm_key(key), *default)
+
+    def copy(self):
+        return _AttributeMap(self)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        result = self.copy()
+        result |= other
+        return result
+
+    def __ror__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        result = _AttributeMap(other)
+        result |= self
+        return result
 
 
 class Parameter:
@@ -357,25 +505,22 @@ class Parameter:
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        self.records: dict[tuple[str, ...], float] = {}
+        self.records: dict[tuple[str, ...], float] = _AttributeMap()
         if records is not None:
             if not self.domain and isinstance(records, (int, float)):
                 self.records[()] = float(records)
             elif isinstance(records, dict):
                 for k, v in records.items():
-                    nk = _norm_key(k)
-                    _validate_domain_key(self.name, self.domain, nk)
+                    nk = _domain_key(self.name, self.domain, k)
                     self.records[nk] = float(v)
         container.parameters[self.name] = self
 
     def __getitem__(self, key: Any) -> float:
-        nk = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, nk)
+        nk = _domain_key(self.name, self.domain, key)
         return self.records.get(nk, 0.0)
 
     def __setitem__(self, key: Any, value: float) -> None:
-        nk = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, nk)
+        nk = _domain_key(self.name, self.domain, key)
         self.records[nk] = float(value)
 
     def _as_scalar_expr(self) -> PyExpr:
@@ -439,16 +584,18 @@ class Variable:
         self.var_type = VarType(type.lower())
         self.domain = list(domain or [])
         self.description = description
-        self.lo: dict[tuple[str, ...], float] = {}
-        self.up: dict[tuple[str, ...], float] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.lo: dict[tuple[str, ...], float] = _AttributeMap()
+        self.up: dict[tuple[str, ...], float] = _AttributeMap()
+        self.l: dict[tuple[str, ...], float] = _AttributeMap()
+        self.m: dict[tuple[str, ...], float] = _AttributeMap()
         container.variables[self.name] = self
 
     @staticmethod
     def _lookup_attr(mapping: dict[Any, float], key: tuple[str, ...]) -> Optional[float]:
         if key in mapping:
             return float(mapping[key])
+        if isinstance(mapping, _AttributeMap):
+            return None  # The canonical key is the only possible spelling.
         if len(key) == 1 and key[0] in mapping:
             return float(mapping[key[0]])
         for mk, mv in mapping.items():
@@ -469,27 +616,23 @@ class Variable:
         return (lo_val, up_val)
 
     def __getitem__(self, key: Any) -> PyExpr:
-        k = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, k)
+        k = _domain_key(self.name, self.domain, key)
         col = self.container._alloc_var_col(self, k)
         idx_str = f"({','.join(k)})" if k else ""
         return PyExpr(sym_var(col), f"{self.name}{idx_str}")
 
     def set_lower(self, key: Any, value: float) -> None:
-        k = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, k)
+        k = _domain_key(self.name, self.domain, key)
         self.lo[k] = float(value)
         self._sync_bounds(k)
 
     def set_upper(self, key: Any, value: float) -> None:
-        k = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, k)
+        k = _domain_key(self.name, self.domain, key)
         self.up[k] = float(value)
         self._sync_bounds(k)
 
     def fix(self, key: Any, value: float) -> None:
-        k = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, k)
+        k = _domain_key(self.name, self.domain, key)
         fval = float(value)
         self.lo[k] = fval
         self.up[k] = fval
@@ -575,6 +718,16 @@ class Variable:
 
 
 class Equation:
+    _definition: Optional[Callable[..., ConstraintSpec]] = None
+
+    def __getstate__(self):
+        if self._definition is not None:
+            raise ModelError(
+                f"Cannot copy or pickle equation {self.name!r} defined by a function. "
+                "Use a function that builds the model."
+            )
+        return vars(self)
+
     def __init__(
         self,
         container: Container,
@@ -587,20 +740,42 @@ class Equation:
         self.domain = list(domain or [])
         self.description = description
         self.instances: dict[tuple[str, ...], ConstraintSpec] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.l: dict[tuple[str, ...], float] = _AttributeMap()
+        self.m: dict[tuple[str, ...], float] = _AttributeMap()
         container.equations[self.name] = self
 
     def __setitem__(self, key: Any, spec: ConstraintSpec) -> None:
         if not isinstance(spec, ConstraintSpec):
             raise ModelError("Equation assignment expects a comparison (==, <=, >=)")
-        k = _norm_key(key)
-        _validate_domain_key(self.name, self.domain, k)
+        k = _domain_key(self.name, self.domain, key)
+        if self._definition is not None and self.domain:
+            raise ModelError("Cannot assign individual rows to an equation defined over its domain")
+        self._definition = None
         self.instances[k] = spec
 
-    def define(self, spec: ConstraintSpec) -> None:
-        """Define a scalar (unindexed) equation."""
-        self[()] = spec
+    def define(self, spec: Union[ConstraintSpec, Callable[..., ConstraintSpec]]) -> None:
+        """Define a scalar comparison, or a function called for each current domain key at every build."""
+        if callable(spec):
+            self.instances.clear()
+            self._definition = spec
+        else:
+            self[()] = spec
+
+    def _rows(self):
+        if self._definition is None:
+            yield from self.instances.items()
+            return
+        seen = set()
+        for labels in product(*self.domain):
+            args = tuple(k for label in labels for k in (label if isinstance(label, (tuple, list)) else (label,)))
+            key = _norm_key(args)
+            if key in seen:
+                raise ModelError(f"Equation {self.name!r} produces duplicate rows for key {key!r}")
+            seen.add(key)
+            spec = self._definition(*args)
+            if not isinstance(spec, ConstraintSpec):
+                raise ModelError(f"Definition of {self.name!r} must return a comparison (==, <=, >=)")
+            yield key, spec
 
 
 class Model:
@@ -635,7 +810,6 @@ class Model:
         self.options: dict[str, Any] = dict(options or {})
         self.last_result: Optional[SolveResult] = None
         self.last_problem: Optional[OptimizationProblem] = None
-        self._col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
         container.models[self.name] = self
 
     def build_ir(self, options: Optional[dict[str, Any]] = None) -> OptimizationProblem:
@@ -657,7 +831,7 @@ class Model:
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
         referenced_cols: set[int] = set() if no_objective else {obj_col}
         for eq in eq_objs:
-            for key, spec in eq.instances.items():
+            for key, spec in eq._rows():
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
                 if isinstance(diff, AffineExpr):
                     diff.prune()
@@ -673,7 +847,6 @@ class Model:
         new_obj_col = -1 if no_objective else col_map[obj_col]
 
         model_vars: list[VariableIR] = []
-        col_to_orig_var: list[tuple[Variable, tuple[str, ...]]] = []
         for new_col, old_col in enumerate(sorted_old_cols):
             orig_vir = self.container._col_to_var[old_col]
             vsym = self.container.variables[orig_vir.symbol]
@@ -694,8 +867,6 @@ class Model:
                     description=vsym.description,
                 )
             )
-            col_to_orig_var.append((vsym, orig_vir.indices))
-        self._col_to_orig_var = col_to_orig_var
 
         written = {col for _, _, spec, _ in raw_eqs for side in (spec.lhs, spec.rhs) for col in side.exact.referenced_vars()}
         absent = {}  # variables whose coefficients cancelled
@@ -703,12 +874,10 @@ class Model:
             var = self.container._col_to_var[col]
             absent[col] = NLAbsent(-1 - col, *self.container.variables[var.symbol]._effective_bounds(var.indices))
 
-        def original(spec: ConstraintSpec) -> NLNode:
-            return remap_columns(NLBinOp("-", spec.lhs.exact, spec.rhs.exact), col_map, absent)
-
         eq_irs: list[EquationIR] = []
         for eq, key, spec, diff in raw_eqs:
             row = len(eq_irs)
+            exact = functools.partial(remap_columns, NLBinOp("-", spec.lhs.exact, spec.rhs.exact), col_map, absent)
             if isinstance(diff, AffineExpr):
                 rhs_val = 0.0 if diff.const == 0.0 else -diff.const
                 remapped_coeffs = {col_map[c]: val for c, val in diff.coeffs.items()}
@@ -722,7 +891,7 @@ class Model:
                         rhs=rhs_val,
                         is_linear=True,
                         description=eq.description,
-                        exact=functools.partial(original, spec),
+                        exact=exact,
                     )
                 )
             else:
@@ -741,10 +910,10 @@ class Model:
                         level_shift=additive_constant(remapped_node, rhs_const),
                         is_linear=False,
                         nl_node=remapped_node,
-                        nl_eval=lambda xv, n=remapped_node: n.eval_and_grad(xv),
+                        nl_eval=remapped_node.eval_and_grad,
                         description=eq.description,
                         expr_text=f"{spec.lhs.gams_text} {spec.sense.value} {spec.rhs.gams_text}",
-                        exact=functools.partial(original, spec),
+                        exact=exact,
                     )
                 )
 
@@ -789,7 +958,8 @@ class Model:
         self.last_result = res
 
         if not res.has_feasible_solution:
-            for vsym, indices in self._col_to_orig_var:
+            for v in prob.variables:
+                vsym, indices = self.container.variables[v.symbol], v.indices
                 vsym.l.pop(indices, None)
                 vsym.m.pop(indices, None)
             for eq in prob.equations:
@@ -798,7 +968,8 @@ class Model:
                 esym.m.pop(eq.indices, None)
             return res
 
-        for v, (vsym, indices) in zip(prob.variables, self._col_to_orig_var):
+        for v in prob.variables:
+            vsym, indices = self.container.variables[v.symbol], v.indices
             vsym.l[indices] = res.primal[v.col]
             if v.col < len(res.reduced_costs):
                 vsym.m[indices] = res.reduced_costs[v.col]
@@ -821,25 +992,39 @@ class Model:
     def to_gams(self) -> str:
         """Export this Python-constructed model to standalone .gms GAMS source code."""
         prob = self.build_ir()
-        lines: list[str] = [f"$title Generated by OpenGAMSPy: {self.name}", ""]
+        lines: list[str] = [f"$title Generated by OpenGAMSPy: {_gams_text(self.name)}", ""]
+        # GAMS has one name space for all symbols
+        symbols, changed_symbols = export_names([*self.container.sets, self.name], _gams_identifier)
+        *_, model = symbols
+        set_names = dict(zip(self.container.sets, symbols))
         if self.container.sets:
+            unreadable = {s.name for s in self.container.sets.values() if not _are_gams_labels({
+                str(x) for r in s.records for x in (r if isinstance(r, (tuple, list)) else (r,))})}
+            if unreadable:
+                names = ", ".join(set_names[name] for name in self.container.sets if name in unreadable)
+                lines.append(f"* Without elements, because some cannot be read: {names}. The model does not use them.")
             lines.append("Sets")
             for s in self.container.sets.values():
-                dom = f"({','.join(d.name for d in s.domain)})" if s.domain else ""
-                desc = s.description.replace("'", "")
-                if s.records:
+                dom = ",".join(",".join("*" * _set_dim(d)) if d.name in unreadable else set_names[d.name] for d in s.domain)
+                dom = f"({dom})" if dom else ""
+                desc = _gams_text(s.description.replace("'", ""))
+                if s.records and s.name not in unreadable:
                     elems = ", ".join(
                         ".".join(_quote_gams_label(str(x)) for x in r)
-                        if isinstance(r, tuple)
+                        if isinstance(r, (tuple, list))
                         else _quote_gams_label(str(r))
                         for r in s.records
                     )
-                    lines.append(f"   {s.name}{dom}  '{desc}' / {elems} /")
+                    lines += _wrapped(f"   {set_names[s.name]}{dom}  '{desc}' / {elems} /")
                 else:
-                    lines.append(f"   {s.name}{dom}  '{desc}'")
+                    lines.append(f"   {set_names[s.name]}{dom}  '{desc}'")
             lines.append(";\n")
 
-        # Emit scalar variables matching instantiated IR for exact fidelity
+        names, rows, changed = _gams_names(prob, symbols, bool(self.matches))
+        if changed := changed_symbols + changed:
+            lines += ["* Changed names:", *(f"* {line}" for line in changed), ""]
+
+        # Emit all variables matching instantiated IR for exact fidelity
         by_type: dict[VarType, list[VariableIR]] = {}
         for v in prob.variables:
             by_type.setdefault(v.var_type, []).append(v)
@@ -847,58 +1032,59 @@ class Model:
         for vtype, vlist in by_type.items():
             kw = "Variables" if vtype == VarType.FREE else f"{vtype.value.capitalize()} Variables"
             lines.append(kw)
-            for v in vlist:
-                lines.append(f"   {v.lp_name}")
+            declared = {names[v.col].split("(")[0]: v.indices if "(" in names[v.col] else () for v in vlist}
+            for name, labels in declared.items():
+                lines.append(f"   {name}({','.join('*' * len(labels))})" if labels else f"   {name}")
             lines.append(";\n")
 
         # Emit all effective variable bounds and non-zero initial levels at full precision
         for v in prob.variables:
             lo, up = v.lower, v.upper
+            symbol, bracket, rest = names[v.col].partition("(")
+            labels = bracket + rest
             dlo, dup = _default_var_bounds(v.var_type)
             if math.isfinite(lo) and math.isfinite(up) and lo == up:
-                lines.append(f"{v.lp_name}.fx = {_fmt_gams_float(lo)};")
+                lines.append(f"{symbol}.fx{labels} = {_fmt_gams_float(lo)};")
             else:
                 if math.isfinite(lo):
                     if lo != dlo:
-                        lines.append(f"{v.lp_name}.lo = {_fmt_gams_float(lo)};")
+                        lines.append(f"{symbol}.lo{labels} = {_fmt_gams_float(lo)};")
                 elif math.isfinite(dlo):
-                    lines.append(f"{v.lp_name}.lo = -inf;")
+                    lines.append(f"{symbol}.lo{labels} = -inf;")
 
                 if math.isfinite(up):
                     if up != dup:
-                        lines.append(f"{v.lp_name}.up = {_fmt_gams_float(up)};")
+                        lines.append(f"{symbol}.up{labels} = {_fmt_gams_float(up)};")
                 elif math.isfinite(dup):
-                    lines.append(f"{v.lp_name}.up = +inf;")
+                    lines.append(f"{symbol}.up{labels} = +inf;")
 
             if v.initial != 0.0:
-                lines.append(f"{v.lp_name}.l = {_fmt_gams_float(v.initial)};")
+                lines.append(f"{symbol}.l{labels} = {_fmt_gams_float(v.initial)};")
 
         lines.append("\nEquations")
-        for eq in prob.equations:
-            lines.append(f"   {eq.lp_name}")
+        lines += [f"   {row}" for row in rows]
         lines.append(";\n")
 
-        lp_var_names = [v.lp_name for v in prob.variables]
-        for eq in prob.equations:
+        for eq, row in zip(prob.equations, rows):
             if eq.is_linear:
                 txt = format_affine_equation(
                     eq.linear_coeffs,
                     eq.rhs,
                     eq.sense.value,
-                    lp_var_names,
-                    max_terms=10000,
+                    names,
+                    max_terms=len(eq.linear_coeffs),
                     full_precision=True,
                 )
-                lines.append(f"{eq.lp_name}..  {txt} ;")
+                lines += _wrapped(f"{row}..  {txt} ;")
             elif eq.nl_node is not None:
-                nl_txt = eq.nl_node.to_gams_str(lp_var_names)
-                lines.append(f"{eq.lp_name}..  {nl_txt} {eq.sense.value} 0 ;")
+                nl_txt = eq.nl_node.to_gams_str(names)
+                lines += _wrapped(f"{row}..  {nl_txt} {eq.sense.value} 0 ;")
             else:
-                lines.append(f"{eq.lp_name}..  {eq.expr_text} ;")
+                raise ModelError(f"Equation {eq.full_name} cannot be written as GAMS source: its expression is not known")
 
-        rows = ", ".join(
-            eq.lp_name + (f".{prob.variables[eq.pair_col].lp_name}" if eq.pair_col >= 0 else "") for eq in prob.equations)
-        lines.append(f"\nModel {self.name} / {rows if self.matches else 'all'} / ;")
-        goal = f" {self.sense.value} {prob.variables[prob.objective_col].lp_name}" if self.objective is not None else ""
-        lines.append(f"Solve {self.name} using {self.problem_type.value.upper()}{goal} ;")
+        pairs = ", ".join(
+            row + (f".{names[eq.pair_col]}" if eq.pair_col >= 0 else "") for eq, row in zip(prob.equations, rows))
+        lines += ["", *_wrapped(f"Model {model} / {pairs if self.matches else 'all'} / ;")]
+        goal = f" {self.sense.value} {names[prob.objective_col]}" if self.objective is not None else ""
+        lines.append(f"Solve {model} using {self.problem_type.value.upper()}{goal} ;")
         return "\n".join(lines) + "\n"

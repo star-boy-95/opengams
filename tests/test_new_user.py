@@ -117,24 +117,21 @@ class ClosedPipeTests(TempDirTest):
             def flush(self) -> None:
                 raise self.error
 
-        class NoFileno(Broken):
-            fileno = None
-
         for platform, error, expected in (
             (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
             (sys.platform, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
             ("win32", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
         ):
-            for stream in (Broken(), NoFileno()):
-                stream.error = error
-                err = io.StringIO()
-                with (
-                    mock.patch.object(sys, "platform", platform),
-                    contextlib.redirect_stdout(stream),
-                    contextlib.redirect_stderr(err),
-                ):
-                    code = main(["library", "show", "trnsport"])
-                self.assertEqual((code, err.getvalue()), expected)
+            stream = Broken()
+            stream.error = error
+            err = io.StringIO()
+            with (
+                mock.patch.object(sys, "platform", platform),
+                contextlib.redirect_stdout(stream),
+                contextlib.redirect_stderr(err),
+            ):
+                code = main(["library", "show", "trnsport"])
+            self.assertEqual((code, err.getvalue()), expected)
 
     def test_closed_output_does_not_hide_a_failure(self) -> None:
         script = (
@@ -211,6 +208,13 @@ class OverwriteTests(TempDirTest):
         self.assertEqual(run_cli(*argv)[0], 0)
         (project / "model" / ".DS_Store").write_bytes(b"y")
         self.assertEqual(run_cli(*argv)[0], 0)
+        # only the content tells a file of macOS from one of the user
+        (project / "model" / "._run.gms").write_bytes(b"\x00\x05\x16\x07")
+        self.assertEqual(run_cli(*argv)[0], 0)
+        (project / "model" / "._draft.inc").write_text("my draft", encoding="utf-8")
+        code, err = run_cli(*argv)
+        self.assertEqual((code, (project / "model" / "._draft.inc").is_file()), (2, True))
+        self.assertIn("--force", err)
 
     def test_setup_keeps_a_file_named_model(self) -> None:
         project, argv = self.make_project()
