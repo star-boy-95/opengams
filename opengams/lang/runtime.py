@@ -371,7 +371,7 @@ class GAMSRuntime:
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
-        self.record_solve = self.ctx.solves.append if record_solve is None else record_solve
+        self.record_solve = (lambda record: self.ctx.solves.append(record)) if record_solve is None else record_solve
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
         self.grid = SolveGrid(self._load_solution, self._count_error)

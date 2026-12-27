@@ -9,6 +9,7 @@ from opengams.ir import (
     STRICT_TOLERANCE, EqSense, EquationIR, ObjSense, OptimizationProblem, ProblemType, VariableIR, _square_failures,
 )
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLUnaryOp, NLVar
+from opengams.lang.arith import EPS, NA, UNDF
 from opengams.lang.precise import (
     PRECISIONS, UNKNOWN, _SHARP, _ZERO, _Rules, _Undecided, _outward, _post_order, precise_interval,
 )
@@ -48,6 +49,24 @@ def _reference(root, x):
 
 
 class VerificationIntervalTests(unittest.TestCase):
+    def test_special_values_in_interval_shortcuts(self):
+        x = NLVar(0)
+        for name, value in (("NaN", float("nan")), ("NA", NA), ("UNDF", UNDF)):
+            with self.subTest(name=name):
+                self.assertEqual(precise_interval(NLBinOp("/", x, NLConst(2)), [value]), UNKNOWN)
+                self.assertEqual(precise_interval(NLBinOp("*", x, NLConst(0)), [value]), (0.0, 0.0))
+                self.assertEqual(precise_interval(NLBinOp("**", x, NLConst(2)), [value]), UNKNOWN)
+
+        for value in (EPS, math.inf, -math.inf, (1.0, math.inf), (-math.inf, -1.0)):
+            for op, rhs in (("*", 0), ("*", 2), ("/", 2), ("**", 2)):
+                with self.subTest(value=value, op=op, rhs=rhs):
+                    node = NLBinOp(op, x, NLConst(rhs))
+                    bounds = precise_interval(node, [value])
+                    expected = _reference(node, [value])
+                    self.assertEqual(bounds, expected)
+                    self.assertEqual(tuple(math.copysign(1, b) for b in bounds),
+                                     tuple(math.copysign(1, b) for b in expected))
+
     def test_random_shared_graphs(self):
         rng = random.Random(90)
         for _ in range(300):
