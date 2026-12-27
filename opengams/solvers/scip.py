@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import signal
 import time
 from typing import Any, Mapping, Optional, Sequence
 
@@ -837,6 +838,8 @@ class SCIPSolver(SolverBackend):
             model.optimize()
         except Exception as exc:
             raise SolverError(f"SCIP optimization failed: {exc}") from exc
+        if model.getStatus() == "userinterrupt":
+            signal.raise_signal(signal.SIGINT)  # SCIP takes Ctrl-C for itself while it works
 
         return _interpret_scip_result(
             problem=problem,

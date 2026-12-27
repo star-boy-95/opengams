@@ -19,13 +19,16 @@ import importlib.metadata
 import importlib.util
 import os
 import re
+import signal
 import sys
+import threading
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from opengams.errors import SolverError
+from opengams.solvers.base import running
 
 # ---------------------------------------------------------------------------
 # IpStdCInterface C ABI types
@@ -624,6 +627,82 @@ def _as_readonly_array(ptr: Any, length: int, np: Any) -> Any:
     return arr
 
 
+# What to call with an exception for a thread that runs IPOPT
+_recorders: dict[int, Callable[[BaseException], Any]] = {}
+_RECORDERS_LOCK = threading.Lock()
+
+
+def interrupt_thread(ident: int) -> None:
+    """Raise KeyboardInterrupt in another thread, or let it stop IPOPT and raise it then."""
+    with _RECORDERS_LOCK:
+        if ident in _recorders:
+            _recorders[ident](KeyboardInterrupt())
+        else:
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt))
+
+
+class InterruptibleLock:
+    """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> None:
+        nested = self._lock._is_owned()  # type: ignore[attr-defined]
+        try:
+            while not self._lock.acquire(timeout=0.2):
+                pass
+        except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
+            if self._lock._is_owned() and not nested:  # type: ignore[attr-defined]
+                self._lock.release()
+            raise
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+
+@contextmanager
+def exceptions_recorded(record: Callable[[BaseException], Any]) -> Iterator[None]:
+    """Give ``record`` what would be raised in this thread from outside, such as KeyboardInterrupt.
+
+    Python can run a signal handler as soon as it enters a function. If that function is a callback, ctypes drops
+    the exception before the callback can catch it, and IPOPT goes on with values that were never set.
+    """
+    ident = threading.get_ident()
+    handlers: dict[signal.Signals, tuple[Any, Any]] = {}
+
+    def stop() -> None:
+        record(KeyboardInterrupt())
+
+    def recording(handler: Any) -> Any:
+        def handle(number: int, frame: Any) -> None:
+            try:
+                handler(number, frame)
+            except BaseException as exc:
+                record(exc)
+
+        return handle
+
+    try:
+        with _RECORDERS_LOCK:
+            _recorders[ident] = record
+        running.add(stop)
+        if threading.current_thread() is threading.main_thread():  # signal handlers run in no other
+            # Ctrl-C first, so that it is given back last and cannot leave another handler replaced
+            for number in (signal.SIGINT, *(signal.valid_signals() - {signal.SIGINT})):
+                handler = signal.getsignal(number)
+                if callable(handler):
+                    handlers[number] = handler, recording(handler)
+                    signal.signal(number, handlers[number][1])
+        yield
+    finally:
+        for number, (handler, replacement) in reversed(handlers.items()):
+            if signal.getsignal(number) is replacement:  # else the handler has set another one
+                signal.signal(number, handler)
+        _recorders.pop(ident, None)
+        running.discard(stop)
+
+
 class IpoptCProblem:
     """Drop-in ctypes wrapper around IPOPT's ``IpStdCInterface`` C API.
 
@@ -750,6 +829,8 @@ class IpoptCProblem:
     # C-API callback trampolines (never allow Python exceptions across FFI)
     # ------------------------------------------------------------------
 
+    # Once an exception is recorded, no callback evaluates anything any more, so that IPOPT stops at once.
+
     def _record_error(self, exc: BaseException) -> bool:
         if self._last_callback_error is None:
             self._last_callback_error = exc
@@ -757,6 +838,8 @@ class IpoptCProblem:
 
     def _eval_f(self, n: int, x_ptr: Any, new_x: bool, obj_ptr: Any, user_data: Any) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if not obj_ptr:
                 return FALSE
             x = _as_readonly_array(x_ptr, n, self._np)
@@ -767,6 +850,8 @@ class IpoptCProblem:
 
     def _eval_grad_f(self, n: int, x_ptr: Any, new_x: bool, grad_ptr: Any, user_data: Any) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if n == 0:
                 return TRUE
             if not grad_ptr:
@@ -789,15 +874,19 @@ class IpoptCProblem:
             if not g_ptr:
                 return FALSE
             np = self._np
+            out = np.ctypeslib.as_array(g_ptr, shape=(m,))
+            # Failure is NaN, not FALSE: with check_derivatives_for_naninf, IPOPT then reads values that it never stored
+            out[:] = np.nan
+            if self._last_callback_error is not None:
+                return TRUE
             x = _as_readonly_array(x_ptr, n, np)
             vals = np.asarray(self._problem_obj.constraints(x), dtype=np.float64).reshape(-1)
             if len(vals) != m:
                 raise ValueError(f"constraints() returned {len(vals)} entries, expected {m}")
-            out = np.ctypeslib.as_array(g_ptr, shape=(m,))
             out[:] = vals
-            return TRUE
         except BaseException as exc:
-            return self._record_error(exc)
+            self._record_error(exc)
+        return TRUE
 
     def _eval_jac_g(
         self,
@@ -812,6 +901,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if nele_jac == 0:
                 return TRUE
             np = self._np
@@ -849,6 +940,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if not self._has_hessian:
                 return FALSE
             if nele_hess == 0:
@@ -889,6 +982,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             res = self._problem_obj.intermediate(
                 int(alg_mod),
                 int(iter_count),
@@ -957,22 +1052,22 @@ class IpoptCProblem:
         mult_x_u = np.zeros(self.n, dtype=np.float64)
 
         self._last_callback_error = None
-        status = int(
-            self._lib.IpoptSolve(
-                self._handle,
-                _double_ptr(x),
-                _double_ptr(g),
-                ctypes.byref(obj_val),
-                _double_ptr(mult_g),
-                _double_ptr(mult_x_l),
-                _double_ptr(mult_x_u),
-                None,
+        with exceptions_recorded(self._record_error):
+            status = int(
+                self._lib.IpoptSolve(
+                    self._handle,
+                    _double_ptr(x),
+                    _double_ptr(g),
+                    ctypes.byref(obj_val),
+                    _double_ptr(mult_g),
+                    _double_ptr(mult_x_l),
+                    _double_ptr(mult_x_u),
+                    None,
+                )
             )
-        )
         cb_err = self._last_callback_error
         if cb_err is not None:
-            if not isinstance(cb_err, Exception) or status not in (0, 6):
-                raise cb_err
+            raise cb_err
         status_msg = STATUS_MESSAGES.get(status, f"Unknown IPOPT return status ({status})")
         info: dict[str, Any] = {
             "x": x,

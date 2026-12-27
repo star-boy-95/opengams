@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import math
 import threading
-from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import time
+from concurrent.futures import ALL_COMPLETED, FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Callable, Optional, Sequence
+from typing import Callable, Collection, Optional, Sequence
 
 from opengams.errors import EvaluationError
 from opengams.ir import OptimizationProblem, SolveResult
+from opengams.solvers._ipopt_capi import interrupt_thread
 
 GRID, GRID_TEST, THREADS, THREADS_TEST = 3, 4, 6, 7
 ASYNC_LINKS = (GRID, GRID_TEST, THREADS, THREADS_TEST)
@@ -49,24 +51,55 @@ class SolveGrid:
         self._handles = 0
         self._pool: Optional[ThreadPoolExecutor] = None
         self._workers = 0
+        self._running: set[Future[SolveResult]] = set()
+        self._solving: set[int] = set()  # threads
+        self._interrupted = False
 
     def submit(self, job: SolveJob, workers: int) -> None:
         if self._pool is not None and workers != self._workers:
-            self._pool.shutdown()  # what was submitted before ends first, so that never more than the limit run
-            self._pool = None
+            self._end(cancel=False)  # what was submitted before ends first, so that never more than the limit run
         if self._pool is None:
             self._pool, self._workers = ThreadPoolExecutor(workers, "opengams-solve"), workers
         self._handles += 1
         job.handle = float(self._handles)
-        job.future = self._pool.submit(job.run)
+        self._start(self._pool, job)
         self.jobs[job.handle] = job
+
+    def _start(self, pool: ThreadPoolExecutor, job: SolveJob) -> None:
+        job.future = pool.submit(self._run, job)
+        self._running.add(job.future)
+        job.future.add_done_callback(self._running.discard)
+
+    def _run(self, job: SolveJob) -> SolveResult:
+        thread = threading.get_ident()
+        self._solving.add(thread)
+        try:
+            if self._interrupted:
+                raise KeyboardInterrupt
+            return job.run()
+        finally:
+            self._solving.discard(thread)
+
+    def interrupt(self) -> None:
+        """On Ctrl-C: raise KeyboardInterrupt in the running solves too."""
+        self._interrupted = True
+        for thread in list(self._solving):
+            interrupt_thread(thread)
+
+    def _end(self, cancel: bool) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False, cancel_futures=cancel)
+            _wait(self._running, math.inf, ALL_COMPLETED)
+            self._pool.shutdown()
+            self._pool = None
 
     def close(self) -> list[str]:
         """End all workers and describe the jobs whose solution was never collected."""
-        if self._pool is not None:
-            # shortcut: a running solve cannot be interrupted, so this waits up to its resLim; solvers would have to poll a flag
-            self._pool.shutdown(cancel_futures=True)
-            self._pool = None
+        try:
+            self._end(cancel=True)  # running solves may work on until their resLim
+        except BaseException:  # Ctrl-C
+            self.interrupt()
+            raise
         left = []
         for job in self.jobs.values():
             if not (job.collected or job.reported) and job.future is not None:
@@ -122,7 +155,8 @@ class SolveGrid:
         if code or job is None or self._pool is None:
             self._fail(f"handleSubmit({handle:g}): " + {1.0: "not a handle", 2.0: "unknown handle"}.get(code, "still running"))
             return code
-        job.future, job.collected, job.reported = self._pool.submit(job.run), False, False
+        self._start(self._pool, job)
+        job.collected, job.reported = False, False
         return 0.0
 
     def ready(self, handles: Sequence[float], max_wait: float) -> float:
@@ -136,9 +170,19 @@ class SolveGrid:
         jobs = [self.jobs[handle] for handle in handles if handle in self.jobs]
         if not jobs:
             return 1.0
-        done = wait([job.future for job in jobs if job.future], min(max_wait, threading.TIMEOUT_MAX), FIRST_COMPLETED).done
+        done = _wait([job.future for job in jobs if job.future], max_wait, FIRST_COMPLETED)
         return 0.0 if done else 4.0 if jobs[0].link == THREADS else 5.0
 
 
 def _is_handle(value: float) -> bool:
     return math.isfinite(value) and value > 0.0 and value == int(value)
+
+
+def _wait(futures: Collection[Future[SolveResult]], seconds: float, until: str) -> bool:
+    """Whether one of the futures is done when the wait ends."""
+    end = time.monotonic() + seconds
+    while True:
+        left = end - time.monotonic()
+        done, running = wait(list(futures), max(0.0, min(left, 0.2)), until)  # on Windows, Ctrl-C has to wait for the timeout
+        if not running or left <= 0.0 or (done and until == FIRST_COMPLETED):
+            return bool(done)

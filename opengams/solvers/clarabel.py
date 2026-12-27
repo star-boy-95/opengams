@@ -38,7 +38,7 @@ from opengams.ir import (
     without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.base import SolverBackend, interruptible
 from opengams.solvers.duality import as_written, confirm
 from opengams.solvers.external import (
     _clean_zero,
@@ -1674,7 +1674,7 @@ def _check_qcp_recession(
                 A_ub = sparse.csc_matrix((vv, (rr, cc)), shape=(len(le_scaled_f), k_vars), dtype=np.float64)
                 b_ub = np.zeros(len(le_scaled_f), dtype=np.float64)
 
-            res = linprog(
+            res = interruptible(lambda: linprog(
                 c_vec,
                 A_ub=A_ub,
                 b_ub=b_ub,
@@ -1683,7 +1683,7 @@ def _check_qcp_recession(
                 bounds=d_bounds,
                 method="highs",
                 options={"dual_feasibility_tolerance": 1e-10, "primal_feasibility_tolerance": 1e-10},
-            )
+            ))
             if res.success and res.x is not None and res.fun is not None and math.isfinite(float(res.fun)):
                 return True, float(res.fun), [float(v) for v in res.x]
         except Exception:
@@ -2519,7 +2519,7 @@ class ClarabelSolver(SolverBackend):
         settings = _configure_clarabel_settings(clarabel, problem)
         try:
             solver = clarabel.DefaultSolver(P_triu, q_vec, A_csc, b_vec, cones, settings)
-            solution = solver.solve()
+            solution = interruptible(solver.solve)
         except Exception as exc:
             raise SolverError(f"Clarabel optimization failed: {exc}") from exc
 
@@ -2537,7 +2537,7 @@ class ClarabelSolver(SolverBackend):
                 zero_P = sparse.csc_matrix((spec.n_eff, spec.n_eff), dtype=np.float64)
                 zero_q = np.zeros(spec.n_eff, dtype=np.float64)
                 feas_solver = clarabel.DefaultSolver(zero_P, zero_q, A_csc, b_vec, cones, settings)
-                feas_sol = feas_solver.solve()
+                feas_sol = interruptible(feas_solver.solve)
                 result = _verify_qcp_dual_infeasible(problem, spec, result, feas_sol)
             except Exception:
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
