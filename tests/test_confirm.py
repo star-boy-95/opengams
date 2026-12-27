@@ -173,21 +173,38 @@ class ProofTests(unittest.TestCase):
         self.assertTrue(result is None or abs(result.objective_value - 2) < 1e-6)
 
     def test_nearly_dependent_rows_are_not_read_as_dependent(self):
-        """The rows meet at x = 2, y = 3, or a little off by rounding. The targets miss them by 3e-14 only."""
-        problem = instantiate("""Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x - 2.3) + sqr(y - 2.7); a.. x + y =e= 5;
-            b.. x + (1 + 1e-13)*y =e= 5 + 3e-13; x.lo = 2; Model m /all/; Solve m using NLP min z;""")
+        """The targets keep the rows to rounding, but the rows meet at x = 2, y = 3, where x is below its bound."""
+        wide = "Set k /1*25/; Variable u(k); u.l(k) = 1; Equation big; big.. sum(k, u(k)) =e= 25;"
+        for name, more, objective, rows in (
+            ("two rows", "", "", "a.. x + y =e= 5; b.. x + (1 + 1e-13)*y =e= 5 + 3e-13;"),
+            ("a difference of 5 units in the last place", "", "", "a.. x + y =e= 5; b.. x + (1 + 1e-15)*y =e= 5 + 3e-15;"),
+            ("next to a long row", wide, "+ sum(k, sqr(u(k) - 1))", "a.. x + y =e= 5; b.. x + (1 + 1e-14)*y =e= 5 + 3e-14;"),
+            ("with a large term", "Variable w; w.fx = 1e-3;", "",
+             "a.. 1e3*w + 1e-7*x + 1e-7*y =e= 1 + 5e-7; b.. 1e3*w + 1e-7*x + (1e-7 + 1e-13)*y =e= 1 + 5e-7 + 3e-13;"),
+            ("three rows", "Variable w; w.l = 1; Equation c; c.. y - w =e= 1.7;", "+ sqr(w - 1)",
+             "a.. x + w =e= 3.3; b.. x + (1 + 1e-14)*y =e= 5 + 3e-14;"),
+        ):
+            with self.subTest(name):
+                problem = instantiate(f"""{more} Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x - 2.3) + sqr(y - 2.7) {objective};
+                    {rows} x.lo = 2.1; x.l = 2.3; y.l = 2.7; Model m /all/; option iterlim = 0; Solve m using NLP min z;""")
+                refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                      primal=[v.initial for v in problem.variables])
+                self.assertIsNone(confirm.confirm_result(problem, refused, 0.0))
+
+    def test_rows_with_small_coefficients_are_not_read_as_dependent(self):
+        """Beside 1e6*x, the parts of y are below rounding. They still put y at 5e-4, not at its target of 1e-4."""
+        problem = instantiate("""Variables z, x, y; y.up = 4e-4; Equations e, a, b; e.. z =e= sqr(x - 1e-6) + 1e10*sqr(y - 1e-4);
+            a.. 1e6*x + 1e-10*y =e= 1 + 5e-14; b.. 1e6*x + 2e-10*y =e= 1 + 1e-13; x.l = 1e-6; y.l = 1e-4;
+            Model m /all/; option iterlim = 0; Solve m using NLP min z;""")
         refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
-                              primal=[{"x": 2.3, "y": 2.7}.get(v.symbol, 0.0) for v in problem.variables])
-        self.assertIsNone(confirm.confirm_result(replace(problem, options={**problem.options, "iterlim": 0}), refused, 0.0))
-        model = confirm._Model(problem)
-        with self.assertRaises(confirm._Unproven):  # else the exact point of the rows would be what refuses it
-            confirm._feasible(model, model.bounded(refused.primal), float("inf"))
+                              primal=[v.initial for v in problem.variables])
+        self.assertIsNone(confirm.confirm_result(problem, refused, 0.0))
 
     def test_the_units_of_the_objective_do_not_decide(self):
         for factor in ("1", "1e-10", "1e-6", "1e6"):
             with self.subTest(factor=factor):
                 self.assertIsNotNone(self.at(shares(factor)))
-                self.assertIsNone(self.at(shares(factor), 0.01))
+                self.assertLess(abs(self.at(shares(factor), 0.01).objective_value), 1e-30 * float(factor))  # the targets, not that point
                 # A minimum above 0, at a point that is not that minimum
                 model = f"Equations e, c; e.. z =e= {factor}*(sqr(x - 3) + sqr(y - 2)); c.. x + y =e= 4;"
                 self.check(model, {"x": 3.03, "y": 0.97, "z": float(factor) * 1.07}, False)

@@ -22,6 +22,7 @@ _SECONDS, _SHARE = 30.0, 0.05  # a proof may take this share of the time the sol
 _SECONDS_PER_TERM = 2e-5  # that one takes on a slow machine
 _FEASIBLE = Fraction(1, 10**6)  # of the largest term of a row
 _FLOOR = Fraction(1, 10**6)  # rows whose terms are all smaller hold to a millionth of this
+_ROUNDING = Fraction(1, 2**52)  # a unit in the last place, for coefficients and totals that a model calculates
 
 _ZERO, _ONE = Fraction(0), Fraction(1)
 _Slopes = dict[int, Fraction]
@@ -346,9 +347,23 @@ class _Proof:
     reduced_costs: _Slopes
 
 
+def _cancels(equations: list[tuple[_Slopes, Fraction]], mix: _Slopes, terms: _Slopes, rhs: Fraction) -> bool:
+    """Whether a combination of equations leaves nothing in any coefficient, nor in the constant, but rounding.
+
+    Each rest is compared with the numbers that it is a sum of, so the units of rows and columns do not matter.
+    """
+    sizes, total = dict.fromkeys(terms, 0.0), 0.0
+    for number, weight in mix.items():
+        slopes, constant = equations[number]
+        total += abs(float(weight * constant))
+        for col in slopes.keys() & sizes.keys():
+            sizes[col] += abs(float(weight * slopes[col]))
+    return abs(rhs) <= float(_ROUNDING) * total and all(abs(value) <= float(_ROUNDING) * sizes[col] for col, value in terms.items())
+
+
 def _eliminate(
     equations: list[tuple[_Slopes, Fraction]], point: _Slopes, room: dict[int, float], deadline: float,
-    *, allow_roundoff: bool = False,
+    *, allow_roundoff: bool = False, skip_repeated: bool = False,
 ) -> None:
     """Solve sparse linear equations exactly, preserving non-pivot coordinates.
 
@@ -356,26 +371,32 @@ def _eliminate(
     never counts as zero. In particular a tiny residual on nearly dependent rows
     is no evidence of feasibility. Only a redundant primal row can tolerate a
     change in its constant, never a stationarity equation for a free variable.
+    skip_repeated leaves out equations that follow from the earlier ones up to
+    the rounding of their coefficients. The caller has to check those.
     """
-    pivots: dict[int, tuple[int, _Slopes, Fraction]] = {}
-    for slopes, constant in equations:
+    pivots: dict[int, tuple[int, _Slopes, Fraction, _Slopes]] = {}
+    for number, (slopes, constant) in enumerate(equations):
         if time.perf_counter() >= deadline:
             raise _Unproven
         rhs = constant
         terms = slopes.copy()
+        mix = {number: _ONE} if skip_repeated else {}  # the equations that this one is now a combination of
         while terms:
             used = min((i for i in terms if i in pivots), key=lambda i: pivots[i][0], default=None)
             if used is None:
                 break
-            _, row, value = pivots[used]
+            _, row, value, parts = pivots[used]
             factor = terms.pop(used)
             rhs -= factor * value
+            _add(mix, parts, -factor)
             for i, c in row.items():
                 new = terms.get(i, _ZERO) - factor * c
                 if new:
                     terms[i] = new
                 else:
                     terms.pop(i, None)
+        if skip_repeated and _cancels(equations, mix, terms, rhs):
+            continue
         if not terms:
             if rhs:
                 # The coefficients cancelled exactly. Totals formed by different
@@ -387,18 +408,19 @@ def _eliminate(
             continue
         pivot = max(terms, key=lambda i: abs(float(terms[i])) * room.get(i, 1.0))
         scale = terms.pop(pivot)
-        pivots[pivot] = len(pivots), {i: c / scale for i, c in terms.items()}, rhs / scale
-    for i, (_, row, rhs) in reversed(pivots.items()):
+        pivots[pivot] = (
+            len(pivots), {i: c / scale for i, c in terms.items()}, rhs / scale, {i: c / scale for i, c in mix.items()})
+    for i, (_, row, rhs, _) in reversed(pivots.items()):
         point[i] = rhs - sum(c * point.get(j, _ZERO) for j, c in row.items())
 
 
-def _feasible(model: _Model, x: list[Fraction], deadline: float) -> list[Fraction]:
+def _feasible(model: _Model, x: list[Fraction], deadline: float, *, skip_repeated: bool = False) -> list[Fraction]:
     """Get an exactly feasible witness. Add violated inequalities to the active set."""
     room = {i: min(float(v) - var.lower, var.upper - float(v)) for i, (var, v) in enumerate(zip(model.variables, x))}
     rows = [(row.slopes, -row.constant) for row in model.rows.values() if row.sense == EqSense.EQ]
     for _ in range(4):
         point = dict(enumerate(x))
-        _eliminate(rows, point, room, deadline, allow_roundoff=True)
+        _eliminate(rows, point, room, deadline, allow_roundoff=not skip_repeated, skip_repeated=skip_repeated)
         y = [point[i] for i in range(len(x))]
         count = len(rows)
         for i, (var, value) in enumerate(zip(model.variables, y)):
@@ -465,50 +487,31 @@ def _prove(model: _Model, primal: list[float], seconds: float) -> Union[_Proof, 
     return None if gap > tolerance else _Proof(x, tolerance - gap, multipliers, costs)
 
 
-def _rows_apart(model: _Model) -> bool:
-    """Whether each row follows from the others up to rounding, or is far from doing so.
-
-    Rows in between, such as x + y and x + (1 + 1e-13)*y, can hold at the targets to rounding and have their point far away.
-    """
-    import numpy as np
-
-    if not model.rows:
-        return True
-    if len(model.rows) * len(model.variables) > 10**7:  # too large to decompose in one step
-        return False
-    matrix = np.zeros((len(model.rows), len(model.variables)))
-    for i, row in enumerate(model.rows.values()):
-        for col, slope in row.slopes.items():
-            matrix[i, col] = float(slope)
-    largest = np.abs(matrix).max(axis=1, keepdims=True)
-    values = np.linalg.svd(matrix / np.where(largest, largest, 1.0), compute_uv=False)
-    return not ((values > 10 * np.finfo(float).eps * values.max()) & (values < 1e-8 * values.max())).any()
-
-
 def _at_targets(model: _Model, points: tuple[list[float], ...], deadline: float) -> Optional[_Proof]:
-    """The targets of a sum of squares as the solution, if a solver came next to them and they keep every row.
+    """The targets of a sum of squares as the solution, where rows that repeat others up to rounding prevent the proof.
 
-    No point has a smaller sum of squares, and there all multipliers are 0. This is for rows without an exact feasible
-    point, such as rows that depend on each other but for rounding. The targets may miss those by rounding, but not by more.
+    No point has a smaller sum of squares, and there all multipliers are 0. The targets must keep every row to rounding. That
+    alone is no evidence, as nearly dependent rows can have their point far away. So without the repeated rows, the others must
+    have an exact feasible point next to all targets.
     """
     if model.slopes.keys() - model.squares.keys():  # a linear term can lead below the targets
         return None
     targets = {col: -model.slopes.get(col, _ZERO) / (2 * square) for col, square in model.squares.items()}
     for point in points:
         if len(point) != len(model.variables) or not all(map(math.isfinite, point)):
-            continue
-        x = model.bounded(point)
-        if any(abs(x[col] - target) > abs(target) / 10**6 for col, target in targets.items()):
-            continue
-        best = [Fraction(float(targets[col])) if col in targets else value for col, value in enumerate(x)]
-        if not all(v.lower <= value <= v.upper for v, value in zip(model.variables, best)) or any(
-            row.violation(best) > min(_ONE, row.value(best)[1]) / 10**13 for row in model.rows.values()
-        ) or not _rows_apart(model):
+            return None  # the solver ended with an error
+        x = [Fraction(float(targets.get(col, value))) for col, value in enumerate(model.bounded(point))]
+        sizes = {index: abs(row.constant) + sum(abs(c * x[col]) for col, c in row.slopes.items()) for index, row in model.rows.items()}
+        if not all(v.lower <= value <= v.upper for v, value in zip(model.variables, x)) or any(
+            row.violation(x) > min(Fraction(1, 10**13), 4 * _ROUNDING * sizes[index]) for index, row in model.rows.items()
+        ):
             continue
         try:
-            _feasible(model, x, deadline)  # rows with an exact point must hold there, as the proof above demands
+            exact = _feasible(model, x, deadline, skip_repeated=True)
         except _Unproven:
-            return _Proof(best, model.tolerance(best), {}, {})
+            continue
+        if all(abs(value - near) <= abs(near) / 10**6 for value, near in zip(exact, x)):
+            return _Proof(x, model.tolerance(x), {}, {})
     return None
 
 
@@ -613,7 +616,7 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         result.iterations += used
     targets = not isinstance(proof, _Proof)  # only for what has no proof with multipliers
     if targets:
-        proof = _at_targets(model, (result.primal, primal, starts[1][0]), deadline)  # the start takes no iteration
+        proof = _at_targets(model, (primal, starts[1][0]), deadline)
         if proof is None:
             return None
     x = _rounded(model, proof)
