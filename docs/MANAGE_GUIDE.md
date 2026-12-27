@@ -1,167 +1,214 @@
 # Running MANAGE-WB with OpenGAMS
 
-> **Independent Project Notice:** OpenGAMS is an independent open-source project. It is **not** affiliated with, sponsored by, or endorsed by GAMS Development Corp. or the World Bank. MANAGE-WB model code and data belong to their respective upstream authors and are downloaded at your request from the upstream repository.
+MANAGE-WB is a dynamic CGE model of the World Bank, written in GAMS. This guide shows how to run it with OpenGAMS, without a GAMS installation. You type the commands in a terminal; no programming is needed.
 
-This guide walks through installing OpenGAMS, initializing a pinned MANAGE-WB project, running baseline and scenario simulations, interpreting automated verification checks and caveats, validating custom country SAMs, and using the local browser UI.
+OpenGAMS is an independent project. It is not affiliated with GAMS Development Corp. or the World Bank. The model and its data belong to their authors. OpenGAMS downloads them from [worldbank/MANAGE-WB](https://github.com/worldbank/MANAGE-WB) when you ask for it.
+
+**Tested with:** Ghana (`GHA`), GTAP 9, 2015 to 2050, and the scenarios `none` and `numtest`. Results for other countries and scenarios have not been compared with GAMS. Other countries may not run at all: in a test, Ethiopia (`ETH`), Kenya (`KEN`) and Vietnam (`VNM`) stopped with an error in the data step.
 
 ---
 
-## 1. Install OpenGAMS for MANAGE
+## 1. Install
 
-Install OpenGAMS with the `manage` extra (includes IPOPT support and Excel reporting via `openpyxl`):
+Create and activate a virtual environment as shown in the [README](../README.md#install). Then:
 
 ```bash
 pip install "opengams[manage]"
-```
-
-If you prefer a clean virtual environment:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-pip install "opengams[manage]"
-```
-
-## 2. Check System Readiness (`opengams doctor`)
-
-Before downloading or solving a model, run the built-in diagnostic check:
-
-```bash
 opengams doctor --manage
 ```
 
-`opengams doctor --manage` verifies your Python version, IPOPT availability (bundled library or `cyipopt`), Excel support (`openpyxl`), write permissions, free disk space, and quick LP + IPOPT NLP smoke solves. Fix any flagged item before proceeding.
+`doctor` checks your computer. The line `Status` should say `MANAGE workflows: READY`. If a line starts with `[FAIL]`, do what it says after `Fix:`.
 
-## 3. Set Up a Pinned MANAGE-WB Project (`setup`)
+You need about 1 GB of free disk space (110 MB for the model, and 300 MB or more for each run) and about 1.5 GB of free memory for a run.
 
-Create a self-contained project folder pinned to a verified MANAGE-WB commit:
+## 2. Create a project
 
 ```bash
-opengams manage setup ./my-manage-project \
-  --country GHA \
-  --to 2050 \
-  --scenarios none,numtest
+opengams manage setup ./my-manage-project
 ```
 
-You can also initialize offline from a local archive or checkout:
+This downloads the model (about 110 MB) and creates the folder `my-manage-project`:
+
+- `model/`: the model. A run works on a copy and does not change it.
+- `manage.toml`: your settings, such as country, years and scenarios. You can edit it with a text editor.
+- `inputs/`: a place for your own data files.
+- `runs/`: the results, one folder for each run.
+
+To set other values from the start, add for example `--to 2030 --scenarios none`. Later, change them in `manage.toml`.
+
+**Without internet:** give the path of a downloaded archive or folder of MANAGE-WB:
 
 ```bash
 opengams manage setup ./my-manage-project --archive /path/to/MANAGE-WB.tar.gz
 opengams manage setup ./my-manage-project --source-dir /path/to/MANAGE-WB
 ```
 
-Running `setup` again on the same folder refreshes `model/` and keeps `manage.toml`, `inputs/` and `runs/`. If you edited files in `model/` or made it a git repository, it stops. With `--force` it deletes everything in `model/`, including `.git`.
+You can run `setup` again to restore `model/`. It keeps your settings, inputs and runs. If you have edited files in `model/`, it stops; with `--force` it deletes your changes.
 
-This creates:
-- `model/` — clean pinned model sources (never mutated during runs)
-- `manage.toml` — human-readable project defaults (`country`, `start_year`, `end_year`, `scenarios`, `solver`)
-- `project.json` — pinned commit, SHA-256 manifest hash over all model files, and applied compatibility metadata
-- `inputs/` and `runs/` — staged user inputs and immutable per-run folders
-
-## 4. Run Baseline & Scenarios (`run`)
-
-Run the project end-to-end into a fresh, immutable folder under `runs/<timestamp>-<country>-<id>/`:
+## 3. Run
 
 ```bash
-opengams manage run ./my-manage-project --trust-model
+opengams manage run ./my-manage-project
 ```
 
+**Permission.** MANAGE-WB starts programs on your computer, for example to copy files. OpenGAMS therefore shows what it found and asks once: `Approve running this pinned model ...? [y/N]`. Type `y`. If a file in `model/` changes, it asks again. In a script nobody can answer: look at `model/` first, then add `--trust-model`.
+
+**Steps.** A run prepares the data, solves the baseline year by year, and then solves the scenarios. A full run takes between 5 and 25 minutes, depending on your computer. Try a short one first:
+
+```bash
+opengams manage run ./my-manage-project --to 2016
+```
+
+**What you see.** Lines such as `[ 27.1%] [baseline] Solved cge_test (2016): SOLVED` show the progress. The run stays at `Solving m_ghginv` for a minute or more; this is normal. Messages about records `outside the domain left out` come from the data of other regions.
+
 Common options:
-- `--country GHA` — override default country/region code
-- `--to 2050` — override final simulation year
-- `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
-- `--jobs 2` or `-j 2` — run up to two scenarios at the same time (see [Run Scenarios at the Same Time](#run-scenarios-at-the-same-time--j))
-- `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
-- `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
-- `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints (resumes cleanly after interruption during scenarios or failed steps; if a run was hard-killed with `SIGKILL` mid-`data` or mid-`baseline` leaving partial workspace outputs, `--resume` refuses and revokes stored consent, so start a fresh run and re-confirm consent)
-- `--sam-sensitivity` — run optional deterministic flat-valley SAM perturbation diagnostics (informational)
-- `--json` — emit structured JSON output for automation
+
+| Option | Meaning |
+|---|---|
+| `--to 2030` | Last year |
+| `--scenarios none,numtest` | Scenarios to run after the baseline. Their names are those of the files in `model/inc/shockFiles`, without `.inc`. After a wrong name, OpenGAMS lists them |
+| `--country GHA` | Country or region (GTAP code) |
+| `--jobs 2` or `-j 2` | [Two scenarios at the same time](#run-scenarios-at-the-same-time--j) |
+| `--sam FILE.xlsx` | [Your own SAM](#5-use-your-own-sam) |
+| `--reference-dir FOLDER` | Compare with the files `macro.csv` and `sector_output_xp.csv` in this folder |
+| `--sam-sensitivity` | Also test which sectors react strongly to small changes in the balanced SAM. Not possible with your own SAM |
+| `--resume RUN_FOLDER` | Continue an interrupted run |
+| `--json` | Print the result as JSON, for scripts |
+
+OpenGAMS checks your choices before the run starts. If one cannot be used, such as a wrong scenario name or a misspelled setting, it stops with a message.
+
+### Settings in `manage.toml`
+
+`manage.toml` holds the settings that apply to every run of the project. An option on the command line replaces the setting for one run.
+
+Options of the model itself go below a line `[globals]` at the end of the file, one per line, as in `NAME = "value"`. The model sets some of its options itself. If it replaces your value or never reads it, the end of the run and the summary say so, for example: `[globals] baseYear = 2009 was replaced by the model: 2014`.
+
+### Stop and continue a run
+
+Press Ctrl+C. OpenGAMS prints the command that continues the run:
+
+```bash
+opengams manage run ./my-manage-project --resume ./my-manage-project/runs/RUN_ID
+```
+
+`RUN_ID` is the name of the run's folder. Finished steps are kept. `--resume` refuses in these cases; start a new run then:
+
+- `manage.toml`, the files in `model/` or your SAM have changed since the run started.
+- OpenGAMS was ended by force (`kill -9`, power failure) during the data step or the baseline.
+
+While a run works, do not start it a second time, do not change files in its folder, and do not move or rename the folder. A second call for the same run stops with a message.
 
 ### Run Scenarios at the Same Time (`-j`)
 
-Normally, OpenGAMS runs one scenario after the other. With `-j 2` it runs two at the same time, with `-j 3` three, and so on:
+Normally, scenarios run one after the other. With `-j 2` two run at the same time, with `-j 3` three, and so on:
 
 ```bash
-opengams manage run ./my-manage-project --trust-model --scenarios none,numtest,carbon -j 2
+opengams manage run ./my-manage-project --scenarios none,numtest -j 2
 ```
 
-Your model gives the same results either way, except in the cases listed under "Time limits" and "When not to use it".
+The results are the same, except in the cases under "Time limits" and "When not to use it".
 
-**When it helps.** Only scenarios and the draws of `--sam-sensitivity` run at the same time. Data preparation and the baseline always run one after the other. With a single scenario and no sensitivity draws, `-j` saves nothing. Two scenarios of equal length take about half as long together, if the computer has the cores and memory for both.
+**When it helps.** Only scenarios and the draws of `--sam-sensitivity` run at the same time, not the data step and the baseline. Two scenarios of equal length take about half as long together, if the computer has the processor cores and the memory for both.
 
 **Which number to choose.** Start with `-j 2`.
 
-- *Cores:* do not use more than the number of processor cores in your computer. More makes every scenario slower.
-- *Memory and disk:* each scenario running at the same time needs as much memory as a whole run of its own, and its own copy of the scratch files. If one run needs 3 GB, `-j 4` needs about 12 GB. If memory runs out, the system can end one of the scenarios. OpenGAMS then names it and stops. Continue with `--resume` and a smaller number.
-- *Time limits:* `reslim`, the time limit of a solve, counts time on the clock, not work done. When scenarios share cores, each solve takes longer and can hit a limit that it meets when it runs alone. Its result is then different. In our measurements on 8 busy cores, a solve took 1.4 to 2.9 times as long with `-j 2` and 2.9 to 4.4 times as long with `-j 4` (IPOPT), or 1.2 to 2.2 times (HiGHS). Choose a number so that the time of your longest solve when it runs alone, times the number of busy programs per core, stays well below `reslim`. Otherwise raise `reslim` or do not use `-j`.
+- *Processor:* do not use more than the number of processor cores.
+- *Memory and disk:* each scenario needs as much memory as a run of its own, and its own copy of the temporary files. If memory runs out, OpenGAMS names the scenario that failed and stops. Continue with `--resume` and a smaller number.
+- *Time limits:* `reslim`, the time limit of a solve, counts the time on the clock. When scenarios share the computer, a solve takes longer and can reach a limit that it does not reach alone. Its result is then different. On a computer with 8 busy cores, a solve with IPOPT took 1.4 to 2.9 times as long with `-j 2`, and 2.9 to 4.4 times with `-j 4`. If your longest solve could reach `reslim` that way, raise `reslim` or do not use `-j`.
 
-**When not to use it.** Every scenario must depend only on the baseline. Do not use `-j` if a scenario reads what another scenario wrote, or if several scenarios write to the same file outside their own folder.
+**When not to use it.** Every scenario must depend only on the baseline. Do not use `-j` if a scenario reads what another one wrote, or if several scenarios write to the same file outside their own folder. Do not use it on a disk without file locks, as some network drives are.
 
-**If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again. If the run was started with `--sam-sensitivity` or `--reference-dir` and did not get to the end, `--resume` also does that part, with the same settings.
+**To stop a run with `-j`:**
 
-**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. It keeps their results. Press Ctrl-C again to end them at once. Two presses within a fraction of a second can count as one; then press once more. Continue later with `--resume`. While a run still works, with or without `-j`, a second call for the same run stops with a message. Do not rename or move the folder of a run that still works. OpenGAMS notices it only from time to time, and until then writes to the old place, even if another folder is there now. If your disk has no file locks, as on some network drives, run without `-j`.
+- *Ctrl+C once:* no new scenario starts. OpenGAMS waits for the scenarios that are running and keeps their results. This can take a while.
+- *Ctrl+C a second time:* the running scenarios end at once, and their results are lost. Wait a second between the two, or they can count as one.
 
-**Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). A copy is deleted when its scenario or draw has ended. All these files are gone when OpenGAMS ends, with or without `-j`, so a run that you continue with `--resume` no longer has them. Only if OpenGAMS is killed (`kill -9`, or `kill` outside the time when scenarios run in parallel) do folders named `opengams-...` stay in the temporary folder of your system. You can delete them when no OpenGAMS is running.
+Continue with `--resume` in both cases.
 
-**Programs in the background.** A program that a scenario starts with `execute.async` and does not wait for keeps running after the scenario has finished, with or without `-j`. If OpenGAMS itself was killed and a program of that run still works in its folder, `--resume` waits for it for half a minute, then stops and names the scenario and the process.
+**If a scenario fails,** the others that are already running finish, and no new ones start. Results are kept in the order of your list, so a later scenario may have to run again. `--resume` does what is missing, also the parts for `--sam-sensitivity` and `--reference-dir`. What such a scenario writes outside the run folder is then written again.
 
-Details for programmers: each scenario or draw is a separate process with one BLAS/OpenMP thread. Asynchronous solves (`solvelink = 3`) can start further threads in it. Sensitivity draws are reported in seed order, are all repeated on resume, and send a `sensitivity_draw_completed` progress event each. If the main process is killed, its scenarios end too, and `--resume` waits until they have.
+**Temporary files.** Each scenario and each draw gets its own copy of GAMS's scratch folder (`%gams.scrdir%`), which is deleted when it ends. A resumed run no longer has these files. If OpenGAMS is ended by force, folders named `opengams-...` can stay in the temporary folder of your computer. Delete them when no OpenGAMS is running.
 
-### Pinned Execution Consent (`--trust-model`)
+**Programs in the background.** A program that a scenario starts with `execute.async` can continue after the scenario. If OpenGAMS was ended by force, `--resume` waits half a minute for such programs, then stops and names the scenario and the process.
 
-MANAGE-WB uses GAMS `$call` / `execute` directives during preprocessing and runs. OpenGAMS requires explicit consent bound to the exact `(pinned_commit, manifest_sha256)` of the files in `model/`. If any file in `model/` changes later, stored consent is automatically revoked and must be re-confirmed.
+For programmers: each scenario or draw is a separate process with one BLAS/OpenMP thread; asynchronous solves (`solvelink = 3`) can add threads. Draws are reported in the order of their seeds, are all repeated on resume, and send a progress event `sensitivity_draw_completed` each. If the main process is killed, its scenarios end too.
 
-## 5. Check Results, Reports & Caveats
+## 4. Read the results
 
-Every completed run writes a self-contained audit bundle inside `runs/<run_id>/`:
+The last lines of a run name the SAM that was used and the folder with the results, `runs/RUN_ID/`:
 
-| File | Purpose |
+| File | Content |
 |---|---|
-| `results_summary.xlsx` | Formatted multi-sheet Excel workbook (`Overview & Checks`, `Macro Baseline`, `Scenario Comparison`, `Sector Output (xp)`, `Caveats & Provenance`). Falls back to `results_summary_csv/` if `openpyxl` is unavailable. |
-| `summary.html` | Standalone, offline-safe HTML executive summary with status badge and caveats box. |
-| `summary.md` | One-page Markdown summary suitable for briefs or version control. |
-| `verification.json` | Machine-readable automated checks (`year_solves`, `none_vs_baseline`, `numtest_homogeneity`, optional `reference_comparison`). |
-| `provenance.json` | Complete reproducibility record: OpenGAMS version, Python/OS/IPOPT details, pinned commit, manifest SHA-256, input file hashes, and per-solve metrics. |
+| `summary.html` | Overview for the browser: checks, warnings, GDP, largest sectors, scenarios |
+| `results_summary.xlsx` | The same as tables in Excel, with all years and sectors |
+| `outputs/*.gdx` | All results of the baseline and of each scenario, as GDX files |
+| `summary.md`, `verification.json` | The overview as text, and the checks |
+| `provenance.json` | What you need to repeat the run: versions, settings, the SAM and the other input files with their checksums |
 
-### Always Read "Results Not to Use / Caveats"
+**Always read the part "Do Not Use / Caveats" first.** For Ghana the status is `WARN`, not `PASS`, because the auxiliary model `m_ghginv` (greenhouse gas inventory) has no solution. It has none in GAMS either. Do not use its emission figures: the solver stops at a time or iteration limit, so they also change from run to run. The other results can be used if the checks below say `PASS`:
 
-Inspect the **Do Not Use / Caveats** section at the top of `summary.html` / `summary.md` and in `results_summary.xlsx` before citing model outputs:
-- **Infeasible auxiliary sub-models** (such as `m_ghgInv` emissions inventories when a dataset lacks complete inventory mappings) are allowed to finish without aborting the core CGE run, and are explicitly flagged **DO NOT USE** so affected sub-model outputs are never cited by mistake.
-- **High-sensitivity SAM sectors** (when `--sam-sensitivity` is enabled) highlight activities whose baseline output shifts noticeably across near-optimal SAM balances—an informational data-flatness finding, not a solver bug.
+| Check | What it tests |
+|---|---|
+| Simulation year solves | Every year was solved |
+| No-shock (`none`) reproducibility | The scenario without a shock gives the baseline |
+| Exchange-rate homogeneity (`numtest`) | With an exchange rate 10% higher, nominal values rise by 10% and real ones do not change |
 
-## 6. Bring Your Own Country SAM (`sam-template`, `sam-check`, `--sam`)
+**Agreement with GAMS.** A run balances the SAM itself. Many balanced SAMs are almost equally good, and GAMS stopped at a slightly different one. For Ghana, nominal GDP is therefore about 0.1% different from the GAMS run in 2050, and the output of the electronics sector (`a-ele`) in 2015 by 46%. With the balanced SAM of the GAMS run, the results agree. The [roadmap](ROADMAP.md#why-m5-starts-from-the-bridge-file-of-the-reference) has the comparison.
 
-Generate a starter Excel workbook with the required sheets (`Macro Metadata`, `Accounts`, `SAM`):
+## 5. Use your own SAM
 
-```bash
-opengams manage sam-template ./inputs/my_country_sam.xlsx \
-  --country NEW \
-  --sectors agr,ind,srv
-```
+MANAGE-WB reads the SAM and the other country data from one Excel file, the *bridge workbook*. OpenGAMS makes one for you to change.
 
-An existing file is not overwritten unless you add `--force`.
-
-Edit the workbook in Excel, then validate row/column balances, missing/duplicate accounts, non-numeric entries, and unexpected negative values:
+**1. Make the workbook.** Give a path in the folder `inputs` of your project:
 
 ```bash
-opengams manage sam-check ./inputs/my_country_sam.xlsx --balance-tol 1e-4
+opengams manage sam-template ./my-manage-project/inputs/my_country_sam.xlsx --country GHA
 ```
 
-Once validation passes, pass the workbook directly to `run`:
+This prepares the GTAP data of the country, takes about half a minute and asks for the same permission as a run. The workbook is complete: the model could run with it as it is. If the data of your country cannot be prepared, leave out `--country`. The workbook then holds the data of the project's country, and you replace them all.
+
+**2. Put in your data** with Excel. Keep all sheets and their layout.
+
+- Change the sheet `SAM`, and `gdp` in the sheet `defPar`, first.
+- Then change `Labor`, `GDPComposition`, `Energy` and the other sheets that belong to your country. What you leave stays as in the GTAP data.
+- Leave two empty rows or columns between a table and your own notes. The model reads on across one.
+
+**3. Check it:**
 
 ```bash
-opengams manage run ./my-manage-project \
-  --country NEW \
-  --sam ./inputs/my_country_sam.xlsx \
-  --trust-model
+opengams manage sam-check ./my-manage-project/inputs/my_country_sam.xlsx
 ```
 
-## 7. Use the Local Runner Web UI (`ui`)
+The check says `PASS`, or lists each error with its place and how to correct it. It looks for accounts whose row and column totals differ, text instead of numbers, numbers that the model would not read, wrong account names and missing sheets. `--balance-tol` makes the check of the totals stricter.
 
-Prefer a browser workflow without editing CLI commands? Launch the dedicated loopback-only MANAGE UI:
+`PASS` does not mean that the data make sense or that the model can be solved with them. The check does not test the signs in the SAM or whether the other sheets fit your country. The model also balances the data once more itself, and this can fail: in a test, the data of Ghana with `--country KEN` passed the check and then stopped in the baseline with an error in `m_balancexfmsup`. Change your data in small steps, and try each with `--to 2015 --scenarios none`.
+
+**4. Run it:**
 
 ```bash
-opengams manage ui ./my-manage-project --port 8766
+opengams manage run ./my-manage-project --country GHA --sam ./my-manage-project/inputs/my_country_sam.xlsx
 ```
 
-Use `--no-open` if you want to open `http://127.0.0.1:8766` manually. The UI binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`), enforces explicit pinned-hash consent via a confirmation modal, validates uploaded `.xlsx` SAMs, streams live step/year progress, displays check badges and caveats, and lets you download `results_summary.xlsx` and `summary.html` from any run.
+`--country` is the ISO code of the country in the workbook. The model uses it to find the population projections. The run leaves out the data step and starts with the baseline.
+
+**5. See which SAM was used.** The end of the run and `summary.html` name it, for example `your own file my_country_sam.xlsx`. `provenance.json` has its checksum too (under `sam_read`), so you can show later that a result belongs to a file. A copy of the workbook stays in the run's folder.
+
+To use the workbook in every run, set `sam_file = "inputs/my_country_sam.xlsx"` in `manage.toml`. `bridge_file` names a workbook in the folder `model/reg/GHA` instead; do not set both.
+
+**For other models:** outside a project, `sam-template` writes a small form with the sheets `Accounts`, `SAM` and `Macro Metadata`, for models that read the file name in `%samFile%`. MANAGE-WB cannot read it.
+
+## 6. Use the browser instead
+
+```bash
+opengams manage ui ./my-manage-project
+```
+
+This opens `http://127.0.0.1:8766` in your browser. The page can be reached only from your own computer. You can start a run, follow its progress, read checks and warnings, and download the Excel and HTML files of earlier runs. The page offers the scenarios listed in `manage.toml`. It runs them one after the other; for `-j`, use the terminal.
+
+To use your own SAM:
+
+1. Under *Country*, choose *Custom Country / SAM Workbook*. The fields for the SAM appear.
+2. Enter the country code and select your workbook from [step 2 above](#5-use-your-own-sam). The page checks it and lists errors.
+3. Read the line above the start button: it says which country and which SAM the run will use.
+
+Press Ctrl+C in the terminal to stop the page. `--port 9000` uses another port, and `--no-open` does not open the browser.

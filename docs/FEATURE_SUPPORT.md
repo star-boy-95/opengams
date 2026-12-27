@@ -1,15 +1,11 @@
-# OpenGAMS Feature Support Matrix
+# OpenGAMS Feature List
 
-This table tracks every GAMS language feature, preprocessor directive, data format, and solver capability targeted by the [OpenGAMS Central Roadmap](ROADMAP.md) (Master Issue [#22](https://github.com/star-boy-95/opengams/issues/22)).
+Every row names the tests that check it. The sections below the tables describe details and differences from GAMS.
 
-**Release status:** `v0.4.1`. Milestones M1–M6 were completed in `v0.2.0`; Post-MANAGE-WB P1 ([#19](https://github.com/star-boy-95/opengams/issues/19)), P2 ([#20](https://github.com/star-boy-95/opengams/issues/20), see the [corpus sweep](CORPUS_SWEEP.md)) and P3 ([#21](https://github.com/star-boy-95/opengams/issues/21)) shipped in `v0.3.0`; and the public-release ecosystem, language, solver, tutorial, accessibility, and benchmark features ([#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55)) ship in `v0.4.0`.
+- **Supported**: implemented and tested.
+- **Partly Supported**: some forms are missing; they stop the model with an error.
 
-[Phase timings and synthetic CNS benchmark](PROFILING.md) cover the execution and verification pipeline separately from the solver comparisons.
-
-**Status Legend:**
-- **Supported**: Implemented and verified by automated tests.
-- **Partly Supported**: Subset implemented; unsupported forms raise explicit errors.
-- **Not Supported**: Raises explicit error (never silently ignored); scheduled in linked issue.
+A feature that is not listed stops the model with an error, too.
 
 ---
 
@@ -200,6 +196,8 @@ Written from [The Grid and Multi-Threading Solve Facility](https://www.gams.com/
 
 ### IPOPT local minima
 
+In short: `2 Locally Optimal` means that OpenGAMS looked for a better point close to the solution and found none. This is a numerical test, not a proof, and can fail in rare cases. The rest of this section describes the test for readers who know solvers.
+
 For continuous optimization, status `2 Locally Optimal` means that IPOPT converged, the original equations and bounds passed the feasibility check, and **no feasible point with an objective lower by more than 1e-6 was found along a continuous descent path from here**. For maximization the signs reverse. The tolerance is absolute, so an objective whose gradient per relative change of a variable is below 0.01 is scaled up before it is judged. An IPOPT stop at the “acceptable” level gets one more local solve within the remaining budget and still needs full convergence.
 
 For a nonconstant objective with at most 16 variables and 500 equations, OpenGAMS can refine an IPOPT or `auglag` result within the remaining solve limits. It checks for a feasible improvement in the original units or a balance error large enough to affect the objective at the reported marginal. These local checks can miss narrow valleys and improvements below 1e-9.
@@ -213,6 +211,12 @@ For models that use `abs`, `min` or `max` on decision variables, use `DNLP` for 
 - An optimum that `auglag` or a solve in other units found is checked in the model's own variables at any size, without inertia evidence. One in other units needs the convexity bound or two converged restarts; one of `auglag` is dropped if the check finds a better point next to it.
 - With the automatic solver choice, a confirmed point with weak directions, or of a model with a function whose slope or curvature jumps (`abs`, `min`, `max`, `arctan2`, `signpower`, `sllog10`, `slrec`, `ncpvupow`, `ncpvusin`), is compared with what `auglag` finds from the model's start, on models of up to 500 variables and equations. Without such a function and above 50 variables this happens only if the point is where the model started. If that is feasible and better, IPOPT continues from there, and the first point is not reported as optimal unless that ends in one as good, nor if `iterlim` or `reslim` leave `auglag` fewer iterations than IPOPT used. With `ipopt` chosen explicitly this does not happen.
 - Above the dense limit the check is weaker. It probes the coupled part when it fits after holding isolated positive coordinates fixed. Otherwise it samples a coordinate and a mixture. It retains IPOPT’s last-step inertia or two converged solves as evidence. Without inertia evidence, an incomplete search requires both restarts to return even at this size. On any model, sampling can miss a descent direction or a hill between samples. A restart can reach another basin. Numerical tests cannot prove optimality at a degenerate point, and the conservative checks can decline genuine minima.
+
+### How the automatic choice solves nonlinear models
+
+On a nonlinear model of up to 500 variables and equations, IPOPT first gets at most 3000 iterations (its own default). If it confirms no solution, `auglag` gets what is left of `iterlim` and `reslim`. Its result is used only if it proves the model unbounded, or is optimal and IPOPT's descent check finds no better point next to it. If IPOPT stops at a flat point, where the curvature does not show whether it is a minimum (a model that starts at `x = y = 0` often does), in a model of at most 50 variables or without having moved from the start, or if the model uses a function whose slope or curvature jumps (`abs`, `min`, `max`, `signpower`), `auglag` gets up to 5 seconds to find a better one, and IPOPT continues from there.
+
+IPOPT's tolerances are absolute, so OpenGAMS changes units where that matters and reports results in yours: an objective whose gradient per relative change of a variable is below 0.01 is solved again scaled up (marginal utilities of 1e-8 are normal with income in currency units), and after "Search direction becomes too small", variables above 100 are solved again counted in units of their size. A model whose values differ by many orders of magnitude can still be refused: state it in other units (`.scale` has no effect). A square model with a dummy objective may still solve as `CNS`. The built-in `auglag` also judges stationarity per relative change of a variable. It does not converge on many models in large units and then reports `7 Intermediate Nonoptimal`; install IPOPT for those.
 
 ### LP and MIP results
 
@@ -290,6 +294,43 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 | GAMS Connect: agents for CSV, GDX, Excel and GAMS, `Projection`, `Filter`, `LabelManipulator`, `PythonCode` | Supported | `tests/test_p3_solvelink_connect_options.py`, `tests/test_p1_manage_workflows.py`, see [GAMS Connect](#gams-connect) (other agents and options raise an error) | [#19](https://github.com/star-boy-95/opengams/issues/19), [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | Latin hypercube samples from input files of Sandia's LHS, in place of `lhs.exe` | Supported | `tests/test_p1_manage_workflows.py`, see [Programs that OpenGAMS replaces](#programs-that-opengams-replaces) | [#19](https://github.com/star-boy-95/opengams/issues/19) |
 | Python Modeling API (`opengams.api`), CLI, Local Studio & MIRO | Supported | `tests/test_opengams.py`, `tests/test_audit_regressions.py` | — |
+
+### GDX and OGDX files
+
+- **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
+- **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
+- **Implicit sets**: `p(s<)`, in the declaration or in the list, fills `s` with the labels of `p`. If one `execute_load` or `$loadr` has several such symbols, or `s` itself, `s` takes the labels of all of them; `$load` needs `$onMulti` for that. (GAMS fills sets this way only at compile time.)
+- **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
+
+Which values come back when data is written and read again:
+
+| Way | `NA` | `UNDF` | `EPS` | `+INF`, `-INF` | Acronyms |
+| --- | --- | --- | --- | --- | --- |
+| GDX (`execute_unload`, `$unload`) and OGDX JSON | yes | yes | yes | yes | yes, by name; `$unload` of one is an error |
+| Connect: `GDXWriter`, `GDXReader` | yes | yes | yes | yes | error |
+| Connect: CSV and Excel, with `valueSubstitutions` | yes | yes | yes | yes | error |
+| Connect: `CSVReader` without `valueSubstitutions` | left out, with a warning | error | error | error | error |
+| Connect: `PandasExcelReader` without `valueSubstitutions` | error | error | error | error | error |
+| `gdxxrw` | yes | yes | yes | yes | error |
+| Embedded Python: `gams.get`, `gams.set` | yes | yes | 0, unless `gams.epsAsZero = False` | yes | yes |
+| `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
+| Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |
+
+The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e300 and `EPS` as 5e-324, as GAMS does, so `gams.set` reads these two numbers as `UNDF` and `EPS`.
+
+`CSVReader` counts `NA` as a blank cell. `NA: NA` therefore has no effect; `.nan`, which stands for blank cells, keeps such records (and turns cells that are really blank into `NA`, too):
+
+```yaml
+- CSVReader:
+    file: p.csv
+    name: p
+    indexColumns: 1
+    valueColumns: 2
+    valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
+```
+
+- **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
+- **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
 
 ### GAMS Connect
 

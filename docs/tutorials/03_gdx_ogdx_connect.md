@@ -1,18 +1,19 @@
-# Tutorial 3: Binary GDX v7, OGDX JSON/CSV, and GAMS Connect ETL
+# Tutorial 3: Data exchange
 
-OpenGAMS ships with a pure-Python **binary GDX version 7** reader/writer (`opengams/gdx/binary.py`), a human-readable **OGDX JSON & CSV** exporter/loader (`opengams/gdx/ogdx.py`), and an in-process **GAMS Connect** ETL engine (`opengams/gdx/connect.py`, `opengams/gdx/etl.py`) — all working with **zero external dependencies** (no external GDX DLLs and no `pandas` required).
+OpenGAMS reads and writes GDX files without the GAMS libraries. This tutorial shows how to:
 
-In this tutorial you will run complete, self-contained round-trips inside temporary directories covering:
-1. Direct Python binary **GDX v7** read/write (`write_gdx`, `GdxFile`, `is_gdx`) with compression, domains, special values (`EPS`, `NA`), and acronyms.
-2. GAMS-level binary GDX exchange (`execute_unload`, `$gdxin` / `$load`, `execute_load`, domain projection `<`, and variable field extraction `x.l`).
-3. **OGDX JSON & CSV** export and transactional load (`save_ogdx`, `load_ogdx`, `export_symbol_csv`).
-4. A multi-stage **GAMS Connect** ETL pipeline (`CSVReader` → `Filter` → `Projection` → `GDXWriter` → `GAMSWriter` → solve → `GAMSReader` → `Projection` → `CSVWriter` / `GDXWriter` / `GDXReader`).
+1. read and write a GDX file in Python,
+2. use GDX files in a GAMS model,
+3. save results as JSON and CSV files,
+4. clean data from a CSV file with GAMS Connect before a solve.
+
+If you work only with GAMS, start with [section 2](#2-gdx-files-in-a-gams-model). The Python examples write to a temporary folder that is deleted at the end. To keep the files, use the path of your own folder.
 
 ---
 
-## 1. Direct Binary GDX v7 Read & Write in Python
+## 1. GDX files in Python
 
-`opengams.gdx.binary` reads and writes standard GAMS GDX version 7 files (both uncompressed and zlib block-compressed). Variable and equation records use the standard 5-tuple order `(level, marginal, lower, upper, scale)`.
+The example writes sets, parameters and a variable to two GDX files (version 7), one of them compressed, and reads them again. A record of a variable or equation has five numbers: `(level, marginal, lower, upper, scale)`. `EPS` and `NA` are special values. An acronym is stored as a very large number.
 
 ```python
 import math
@@ -21,7 +22,7 @@ from pathlib import Path
 from opengams.gdx.binary import GdxFile, is_gdx, write_gdx
 from opengams.gdx.model import EPS, NA, GdxSymbol, is_eps, is_na
 
-ACRONYM_BASE = 10.0e300  # 1e301 * n encodes the n-th acronym in GDX v7
+ACRONYM_BASE = 1e301  # GDX stores the n-th acronym as n * 1e301
 
 symbols = [
     GdxSymbol(
@@ -123,11 +124,11 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ---
 
-## 2. GAMS-Level Binary GDX Exchange (`execute_unload`, `execute_load`, `$gdxin` / `$load`)
+## 2. GDX files in a GAMS model
 
-Inside `.gms` models, `execute_unload` writes binary `.gdx` files at execution time, `execute_load` reads symbols (with optional renaming `target=source`, variable field extraction `p=x.l`, and domain projection `s<c.dim1`), and `$gdxin` / `$load` loads data at compile time.
+### Write and read during the run
 
-### 2a. Execution-Time Unload & Projected Reload in `.gms`
+`execute_unload` writes a GDX file and `execute_load` reads one. `x_saved = x.l` loads the levels of `x` into a parameter. `active_plants < c.dim1` loads all labels in the first position of `c` into a set.
 
 ```gams
 $title Binary GDX Unload, Field Extraction, and Domain Projection
@@ -176,9 +177,9 @@ abort$(check_diff > 1e-9) 'GDX reload mismatch', check_diff ;
 Display z_saved, active_plants, active_markets, x_saved ;
 ```
 
-### 2b. Two-Stage Producer → Consumer Model via `$gdxin` / `$load`
+### One model prepares the data, another one solves
 
-A common multi-file pattern separates data preparation (Stage 1) from optimization (Stage 2) via a binary `.gdx` handoff:
+`$gdxin` and `$load` read data before the model is built. Here, a first program writes `inputs.gdx` and a second one uses it. Python runs both:
 
 ```python
 import tempfile
@@ -234,12 +235,13 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ---
 
-## 3. OGDX JSON & CSV Export and Reload
+## 3. JSON and CSV files
 
-When you want version-control-friendly JSON or flat CSV tables instead of binary `.gdx`, use `opengams.gdx.ogdx`:
-- `save_ogdx(ctx, path)` writes a clean, schema-stable OGDX 1.0 JSON file.
-- `load_ogdx(fresh_ctx, path, symbols=...)` loads selected (or all) symbols transactionally into an `ExecutionContext`.
-- `export_symbol_csv(ctx, symbol_name)` renders any parameter, variable, or equation to CSV text.
+JSON and CSV files can be read by many programs.
+
+- `save_ogdx(ctx, path)` writes all symbols to a JSON file in the format OGDX, which belongs to OpenGAMS.
+- `load_ogdx(ctx, path, symbols=...)` reads all or some symbols from it.
+- `export_symbol_csv(ctx, name)` returns a parameter, variable or equation as CSV text.
 
 ```python
 import csv
@@ -302,18 +304,17 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ---
 
-## 4. In-Process GAMS Connect ETL Pipeline (`CSV` ↔ `Filter` ↔ `Projection` ↔ `GDX` ↔ `GAMS`)
+## 4. Prepare data with GAMS Connect
 
-**GAMS Connect** lets you declare declarative YAML ETL pipelines directly inside a `.gms` model using `embeddedCode Connect:` (or `$onEmbeddedCode Connect:` at compile time).
+GAMS Connect is a list of steps, called agents, inside a GAMS model. Each agent reads, changes or writes data. It needs the permission `--allow-exec` (in Python: `allow_exec=True`). If one agent fails, the model gets no data from the block.
 
-> **Security note:** Embedded Connect blocks require explicit opt-in via `--allow-exec` (CLI) or `allow_exec=True` (Python API). Execution is transactional: if any agent fails, none of the block's `GAMSWriter` updates are applied.
+The example has these parts:
 
-The example below runs a full zero-dependency ETL loop in a temporary directory:
-1. **Ingest**: `CSVReader` reads `raw_routes.csv` (which contains a retired plant `retired` and a zero-cost invalid row).
-2. **Clean & Transform**: `Filter` drops `retired` (label filter) and non-positive costs (value filter); `Projection` derives active plant/market sets (`asSet: true`) and computes summed route metrics (`aggregationMethod: sum`).
-3. **Persist & Load**: `GDXWriter` saves the curated snapshot to `curated.gdx`; `GAMSWriter` loads the sets and cost parameter into the GAMS model.
-4. **Solve**: GAMS solves the LP on the cleaned data.
-5. **Publish & Verify**: A second Connect block runs `GAMSReader` → `Projection` (extracting variable levels `x.l(i,j)` into parameter `ship_plan`) → `CSVWriter` (`unstack: true` to a clean matrix CSV) → `GDXWriter` (`solution.gdx`) → `GDXReader` (verifying binary GDX round-trip inside Connect).
+1. `CSVReader` reads `raw_routes.csv`, which contains a closed plant (`retired`) and a route with cost 0.
+2. `Filter` removes both. `Projection` makes the sets of plants and markets from the remaining routes, and a sum of costs per plant.
+3. `GDXWriter` saves the cleaned data and `GAMSWriter` passes them to the model.
+4. The model is solved.
+5. A second block writes the result to a CSV table and a GDX file, and reads the GDX file again.
 
 ```python
 import csv
@@ -470,6 +471,4 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ---
 
-## Next Tutorial
-
-Continue to [Tutorial 4: Formulating, Diagnosing, and Solving Economic MCP Equilibrium Models](04_mcp_equilibrium.md) to build and certify spatial and general equilibrium MCP models.
+Next: [Tutorial 4, equilibrium models](04_mcp_equilibrium.md)
