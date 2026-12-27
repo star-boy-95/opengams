@@ -1402,7 +1402,7 @@ def _execute_step(
             return None
         solve = solve_summaries[i]
         name = solve["model_name"]
-        attempts = [s for s in solve_summaries if s["model_name"] == name]
+        attempts = [s for s in collected_solves if s["model_name"] == name]
         heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
         subject = "The solver"
         if _evaluate_record(attempts[-1])[0]:

@@ -2563,6 +2563,22 @@ class TestStoppedRun(unittest.TestCase):
                          [("2015", False), ("2015", True), ("2016", False)])
         self.assertIn("On the last solve of this model, the solver found no solution.", message)
 
+    def test_results_collected_in_reverse_order(self) -> None:
+        source = """Set t /2015,2016/, active(t) /2015/; Parameter target(t) /{}/, h(t); Scalar got;
+            Positive Variable x(t); Variable cost; Equations required(t), obj;
+            required(t)$active(t).. x(t) =e= target(t); obj.. cost =e= sum(active, x(active));
+            Model allocation /all/; allocation.solveLink = 6; option threadsAsync = 1;
+            loop(t, active(active) = no; active(t) = yes;
+                solve allocation using lp minimizing cost; h(t) = allocation.handle; got = readyCollect(allocation.handle););
+            got = handleCollect(h('2016')); got = handleCollect(h('2015'));"""
+        for target, expected in (("2015 1, 2016 -1", ". The solver found no solution."),
+                                 ("2015 -1, 2016 1", ". Another solve of this model succeeded later. The solver found no solution."),
+                                 ("2015 -1, 2016 -2", ". On the last solve of this model, the solver found no solution.")):
+            with self.subTest(target=target):
+                message, solves = self.failure(self.project(source.format(target)))
+                self.assertEqual([s["year"] for s in solves], ["2016", "2015"])
+                self.assertIn("model data" + expected, message.replace("\n", " "))
+
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
                                      (SolveStatus.ITERATION_INTERRUPT, "iteration limit", "iterlim")):
