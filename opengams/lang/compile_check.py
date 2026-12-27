@@ -347,12 +347,13 @@ class Checker:
             self.expression(expr)
         self._assigned(target.name, stmt.line)
 
-    def _assigned(self, name: str, line: int) -> None:
+    def _assigned(self, name: str, line: int, loaded: bool = False) -> None:
         root = self._root(name)
         self.given.add(root)
         if self._set(root) is None:
             return
-        self.dynamic.add(root)
+        if not loaded:  # what is loaded has the order of the file
+            self.dynamic.add(root)
         for controlling in self.loops:
             if root in controlling:
                 raise EvaluationError(
@@ -436,7 +437,7 @@ class Checker:
         """Symbols that a load or embedded code fills, with the sets i of d(i<)."""
         for item in items:
             name = item.target.lower()
-            self._assigned(name, line)
+            self._assigned(name, line, loaded=True)
             self._gets_data(self._root(name))
             self.given.update(self._root(filled) for filled in getattr(item, "implicit", ()) if filled)
 

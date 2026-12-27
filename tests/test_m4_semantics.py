@@ -537,7 +537,7 @@ h(i)$(n(i) > 100) = yes;
         ctx = run("Set i / a, b, c /; Singleton Set s(i) / c /;\noption strictSingleton = 0;\ns(i) = yes;")
         self.assertEqual(labels(ctx, "s"), ["a"])
         ctx = run("$offStrictSingleton\nSet i / a, b /; Singleton Set s(i) / b, a /;")
-        self.assertEqual(len(labels(ctx, "s")), 1)
+        self.assertEqual(labels(ctx, "s"), ["a"])  # the first in the order of the labels
         with self.assertRaises(OpenGAMSError):
             run("$offStrictSingleton\n$onStrictSingleton\nSet i / a, b /; Singleton Set s(i) / a, b /;")
 

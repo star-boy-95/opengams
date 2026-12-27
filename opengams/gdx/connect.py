@@ -17,19 +17,17 @@ import logging
 import math
 import os
 import re
-import zipfile
 from typing import Any, Callable, Mapping, Optional, Protocol
-from xml.parsers.expat import ExpatError
 
-from opengams.errors import NotSupportedError, OpenGAMSError
+from opengams.errors import NotSupportedError, OpenGAMSError, naming
 from opengams.gdx import excel
-from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, Key
+from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, Key, fold_label
 
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------- YAML subset
 
-_KEY = re.compile(r"""("(?:[^"\\]|\\.)*"|'(?:[^']|'')*'|(?!-\s)[^\s'"\[\]{}].*?)\s*:(?:\s+|$)""")
+_KEY = re.compile(r"""("(?:[^"\\]|\\.)*"\s*|'(?:[^']|'')*'\s*|(?!-\s)[^\s'"\[\]{}].*?):(?:\s+|$)""")
 _QUOTED = re.compile(r"""'(?:[^']|'')*'|"(?:[^"\\]|\\.)*\"""")
 _FLOAT = re.compile(r"[-+]?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?\Z")
 _ESCAPES = {"n": "\n", "t": "\t", "\\": "\\", '"': '"', "/": "/", "0": "\0", " ": " "}
@@ -48,17 +46,33 @@ class YamlError(OpenGAMSError):
 
 
 def _strip_comment(text: str) -> str:
-    at = 0
+    at, last, dashes, nested = 0, "", True, False  # of the text before: last character, only "- ", with a bracket
     while at < len(text):
         if text[at] == "#" and (not at or text[at - 1] in " \t"):
             return text[:at]
-        before = text[:at].rstrip()
         # a quote opens quoted text only where a value or key can start
-        starts = not before.strip("- \t") or before[-1] in "[{" or (before[-1] == ":" and text[at - 1] in " \t") or (
-            before[-1] == "," and ("[" in before or "{" in before))
+        starts = dashes or last in "[{" or last == ":" and text[at - 1] in " \t" or last == "," and nested
         quoted = _QUOTED.match(text, at) if starts else None
-        at = quoted.end() if quoted else at + 1
+        piece = quoted[0] if quoted else text[at]
+        at += len(piece)
+        last = piece.rstrip()[-1:] or last
+        dashes = dashes and not piece.strip("- \t")
+        nested = nested or "[" in piece or "{" in piece
     return text
+
+
+def _opens_literal(body: str) -> Optional[tuple[str, bool, str]]:
+    """The "- " before the ``|`` that ends a line, whether a key stands between them, and the sign after it."""
+    text = body.rstrip("+-") if body[-2:] in ("|+", "|-") else body
+    if not text.endswith("|"):
+        return None
+    head = text[:-1]
+    dashes = re.match(r"(?:-\s+)*", head)[0]  # type: ignore[index]
+    key = head[len(dashes):]
+    name, colon, _ = key.rstrip().rpartition(":")
+    if key and not (colon and key[-1].isspace() and key.rstrip().endswith(":") and name.rstrip()[-1:] not in ("", ":")):
+        return None
+    return (dashes, bool(key), body[len(text):]) if dashes or key else None
 
 
 class _Yaml:
@@ -78,17 +92,17 @@ class _Yaml:
             if body in ("---", "...") or body.startswith("--- "):
                 raise YamlError("YAML document markers are not supported", number)
             self.lines.append((number, len(content) - len(body), body))
-            opened = re.match(r"((?:-\s+)*)(.*[^\s:]\s*:\s+|)(\|[-+]?)$", body)
-            if opened and (opened[1] or opened[2]):
-                parent = len(content) - len(body) + (len(opened[1]) if opened[2] else len(opened[1].rstrip()) - 1)
-                for _ in range(self._literal(raws, number, parent, opened[3][1:])):
+            if opened := _opens_literal(body):
+                dashes, has_key, chomp = opened
+                parent = len(content) - len(body) + (len(dashes) if has_key else len(dashes.rstrip()) - 1)
+                for _ in range(self._literal(raws, number, parent, chomp)):
                     next(source)
         self.at = 0
 
     def _literal(self, raws: list[str], number: int, parent: int, chomp: str) -> int:
         """Read the lines indented deeper than ``parent`` below line ``number`` as they are; returns how many."""
         lines: list[str] = []
-        for raw in raws[number:]:
+        for raw in map(raws.__getitem__, range(number, len(raws))):
             if raw.strip() and len(raw) - len(raw.lstrip(" ")) <= parent:
                 break
             lines.append(raw)
@@ -147,7 +161,7 @@ class _Yaml:
                 break
             if not match:
                 raise YamlError(f"expected 'key: value', got {body!r}", number)
-            key = self._scalar(match[1], number)
+            key = self._scalar(match[1].rstrip(), number)
             if key in out:
                 raise YamlError(f"key {key!r} is given twice", number)
             rest = body[match.end():]
@@ -252,6 +266,8 @@ class _Yaml:
         if re.fullmatch(r"[-+]?(0|[1-9]\d*)", text):
             return int(text)
         if _FLOAT.match(text):
+            if math.isinf(float(text)):
+                raise ValueError(f"{text} is too large")
             return float(text)
         if re.fullmatch(r"[-+]?\.inf", low):
             return -math.inf if low[0] == "-" else math.inf
@@ -259,7 +275,11 @@ class _Yaml:
 
 
 def parse_yaml(text: str) -> Any:
-    return _Yaml(text).parse()
+    yaml = _Yaml(text)
+    try:
+        return yaml.parse()
+    except (RecursionError, ValueError) as exc:  # nested too deeply, or a number of thousands of digits
+        raise YamlError(f"cannot read the YAML text: {exc}", yaml.lines[min(yaml.at, len(yaml.lines) - 1)][0]) from exc
 
 
 # ---------------------------------------------------------------------------- options
@@ -356,15 +376,15 @@ class ConnectDatabase:
             options = Options(agent, {} if given is None else given)
             options.get("trace", int, 0)
             before = dict(self.container)  # symbols are replaced, never changed
+            files = [str(options.given["file"])] if options.given.get("file") else []
             try:
-                run(options)
-            except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError, ArithmeticError,
-                    re.error, SyntaxError) as exc:
+                with naming(*files):
+                    run(options)
+            except BaseException as exc:  # openpyxl may raise anything on a damaged workbook
                 self.container = before
-                raise OpenGAMSError(f"Connect: {agent} failed: {type(exc).__name__}: {exc}") from exc
-            except BaseException:
-                self.container = before
-                raise
+                if isinstance(exc, OpenGAMSError) or not isinstance(exc, Exception):
+                    raise
+                raise OpenGAMSError(f"Connect: {': '.join([agent, *files])} failed: {type(exc).__name__}: {exc}") from exc
 
     def put(self, name: str, symbol: GdxSymbol, over: bool = False) -> None:
         if not re.fullmatch(r"[A-Za-z]\w{0,62}", name, re.ASCII):
@@ -660,7 +680,7 @@ def _read_symbol(book: Any, name: str, options: Options) -> GdxSymbol:
             if None in above:
                 raise fail(labels[above.index(None)], "is blank, but its row has data")
             key = (*above, *tail)
-            folded = tuple(map(str.lower, key))
+            folded = tuple(map(fold_label, key))
             if folded in seen:
                 raise fail((r, c), f"repeats the record ({', '.join(key)}) of {excel._a1(*seen[folded])}")
             seen[folded] = (r, c)

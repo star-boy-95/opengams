@@ -40,10 +40,22 @@ Five changes give other results without a message:
 
 ### Fixed
 
+- **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. All other messages about a data file name it, too. Fixes #121.
+- **OGDX files keep everything**: `NA`, `UNDF` (both came back as nothing), `EPS` in variables and equations, acronyms by name, set texts, `.scale`, the bounds of equations, singleton sets, and an alias named in `execute_unload`. Older files still load, with the assumptions in [Getting Started](docs/GETTING_STARTED.md); only numbers of 1e301 and more in them are refused unless they fit an acronym of the program, because old files do not tell the two apart.
+- **OGDX files keep the order of the labels**, as GDX files do, in a new entry `labels` that older versions ignore: parameters and variables came back in the order of their data or of the alphabet. Files of older versions are read in the order that they have.
+- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled, unknown or missing entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x. Abbreviated files of other programs, such as variable records with only `key` and `level`, need the missing entries, too.
+- **Labels such as `Ä` and `ä` are different**, as in GAMS. They were taken for the same label, so that one of two records was lost, and MANAGE could confirm a wrong reference. A program that spells such a label in both ways now gets a domain error.
+- **Singleton sets** loaded from a file take one element: more are an error, or with `$offStrictSingleton` (`$load`) and `option strictSingleton = 0` (`execute_load`) only the first is taken. `execute_load` without a list declares them as singleton. As in GAMS, the first is the first in the order of the labels, also in data statements: `Set i /1,2/; Singleton Set s(i) /2,1/;` keeps `1` (it was `2`). GDX files of older versions may hold a singleton set with several elements, of which the first is read, or a set without dimension (`gams.transfer`, empty domain), which is refused.
+- **Several symbols that fill one set**, such as `p(s<), q(s<)` in one `execute_load` or `$loadr`: the set takes the labels of all of them. It kept those of the last one, and the others then had records outside of it. `$load` asks for `$onMulti`, as GAMS does.
+- **`load_ogdx` follows the rules of `execute_loaddc`**: a symbol of another dimension is refused even when it is empty (it cleared the data), and so are subsets with labels outside of their set and names that an acronym or model has.
+- `gams.set` with both `NA` and `UNDF` for one record is an error, as for any two values; the last one used to win.
+- `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
+- Very long lines and many text blocks in Connect instructions are read in linear time.
 - A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 - Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
 - Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
+- **`$load` below a second data statement**: with `Parameter p(*);`, `$onMulti`, `Parameter p(*) / a 1 /;` and then `$load p`, the value 1 replaced the loaded one. The later of the two now counts, as in GAMS, and a loaded zero clears the value.
 - Data statements load faster: 100,000 records of a parameter take 2.3 instead of 11 seconds, because the preprocessor copied the text before every word.
 
 ## [0.4.1] - 2026-12-27

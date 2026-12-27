@@ -12,9 +12,9 @@ import os
 from dataclasses import replace
 from typing import Any, Iterator, Optional, Sequence, Union
 
-from opengams.errors import NotSupportedError, OpenGAMSError
+from opengams.errors import NotSupportedError, OpenGAMSError, naming
 from opengams.gdx.binary import GdxFile, write_gdx
-from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, Key, SymbolTable, is_eps
+from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, Key, SymbolTable, fold_label, is_eps
 
 
 class SpecialValues:
@@ -57,7 +57,7 @@ def _parse(name: str, records: Any, dim: int, is_set: bool) -> dict[Key, Any]:
             value = float(value)
         else:
             raise OpenGAMSError(f"{name}: the value of record {row!r} is not a number")
-        folded = tuple([label.rstrip().lower() for label in key])
+        folded = tuple([fold_label(label.rstrip()) for label in key])
         if folded in seen:
             raise OpenGAMSError(f"{name}: duplicate record {key!r}")
         seen.add(folded)
@@ -148,9 +148,9 @@ class _Symbol:
             if source.dimension != 1:
                 raise OpenGAMSError(f"{self.name}: domain set {item.name} is not one-dimensional")
             source._update()
-            members = {key[0].rstrip().lower() for key in source._records}
+            members = {fold_label(key[0].rstrip()) for key in source._records}
             for key in self._records:
-                if key[at].rstrip().lower() not in members:
+                if fold_label(key[at].rstrip()) not in members:
                     raise OpenGAMSError(f"{self.name}: {key[at]!r} in record {key!r} is not in the domain set {item.name}")
 
     def _export(self, eps_to_zero: bool) -> GdxSymbol:
@@ -301,6 +301,10 @@ class Container:
     def read(self, load_from: Any, symbols: Any = "all", records: bool = True) -> None:
         if not isinstance(load_from, (str, os.PathLike)):
             raise NotSupportedError("gams.transfer: a container can only be read from a GDX file")
+        with naming(os.fspath(load_from)):
+            self._read(load_from, symbols, records)
+
+    def _read(self, load_from: Any, symbols: Any, records: bool) -> None:
         with GdxFile(load_from) as file:
             wanted = list(file.symbols) if symbols == "all" else [symbols] if isinstance(symbols, str) else list(symbols)
             staged = []
@@ -337,5 +341,6 @@ class Container:
             raise NotSupportedError("gams.transfer: a container can only be written to a GDX file")
         names = [symbols] if isinstance(symbols, str) else self.data if symbols is None else symbols
         chosen = {self[name].name.lower() for name in names}
-        table = SymbolTable(s._export(eps_to_zero) for s in self.data.values() if s.name.lower() in chosen)
-        write_gdx(write_to, list(table.values()), compress=compress)
+        with naming(os.fspath(write_to)):
+            table = SymbolTable(s._export(eps_to_zero) for s in self.data.values() if s.name.lower() in chosen)
+            write_gdx(write_to, list(table.values()), compress=compress)

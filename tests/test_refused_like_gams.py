@@ -286,7 +286,9 @@ class DataListTests(Case):
             self.refused(f"Set i / {data} /;", "needs quotes")
             self.refused(f"Parameter p(*) / {data.split()[-1]} 5 /;", "needs quotes")
         self.refused("Table t(*,*)\n    x$y\na   1;", "'x$y'", "needs quotes", line=2)
-        self.refused('Set i / "Ä", "ä" /;', "does not tell")  # two labels in GAMS, one here
+        self.assertEqual(self.run_source('Set i / "Ä", "ä" /;').sets["i"].elements, [("Ä",), ("ä",)])  # two labels
+        self.assertEqual(self.values('Parameter r(*) / "Ä" 1, "ä" 2 /;'), {("Ä",): 1, ("ä",): 2})
+        self.refused('Set i / "Äa", "ÄA" /;', "'Äa'", "more than once")
 
     def test_empty_set_in_the_data_of_another(self):
         """The preprocessor knows the elements of k (as in MANAGE-WB, where $loadDC checks a domain)."""
@@ -525,6 +527,31 @@ class ImplicitSetTests(Case):
                     found = GAMSRuntime(base_dir=folder).run_source(
                         f"$onMulti\nSet j; Parameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
                     self.assertEqual(found.params["b"].values, {("n",): 2, ("o",): EPS})
+
+    def test_data_and_loads_count_in_their_order(self):
+        """All of this happens while GAMS compiles, so the later one of a data statement and a load wins."""
+        with tempfile.TemporaryDirectory() as folder:
+            write_gdx(Path(folder, "z.gdx"), [GdxSymbol("p", "par", 1, domain=["*"], records={("a",): 2.0, ("b",): 0.0})])
+            data, load = "Parameter p(*) / a 1, b 5 /;\n", "$gdxIn z.gdx\n$load p\n$gdxIn\n"
+            for source, expected in ((data + load, {("a",): 2}), (load + data, {("a",): 1, ("b",): 5}),
+                                     (data + load + "Parameter p(*) / b 7 /;", {("a",): 2, ("b",): 7})):
+                with self.subTest(source):
+                    found = GAMSRuntime(base_dir=folder).run_source("Parameter p(*);\n$onMulti\n" + source + "\ndisplay p;")
+                    self.assertEqual(found.params["p"].values, expected)
+
+    def test_loaded_zeros_and_several_contributions(self):
+        """The set has the labels of both items; a zero clears the value at a label that the other item brought."""
+        with tempfile.TemporaryDirectory() as folder:
+            write_gdx(Path(folder, "z.gdx"), [
+                GdxSymbol("q", "par", 1, domain=["*"], records={("m",): 0.0, ("Ä",): 2.0, ("k",): 0.0}),
+                GdxSymbol("p", "par", 1, domain=["*"], records={("m",): 7.0, ("ä",): 1.0})])
+            for load in ("$load b=q c=p", "$loadDC b=q c=p"):
+                with self.subTest(load):
+                    found = GAMSRuntime(base_dir=folder).run_source(
+                        f"$onMulti\nSet j; Parameter b(j<), c(j<);\nParameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
+                    self.assertEqual(sorted(found.sets["j"].elements), [("m",), ("Ä",), ("ä",)])
+                    self.assertEqual(found.params["b"].values, {("Ä",): 2})
+                    self.assertEqual(found.params["c"].values, {("m",): 7, ("ä",): 1})
 
     def test_zeros_clear_values(self):
         for data in ("Parameter p(i<) / b 0 /;", "$onEmbeddedCode Python:\ngams.set('p', [('b', 0.0)])\n$offEmbeddedCode p"):

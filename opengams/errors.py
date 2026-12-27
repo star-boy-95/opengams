@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from contextlib import contextmanager
@@ -53,6 +54,21 @@ class SourceError(OpenGAMSError):
             self.located = True
             self.args = (self._render(),)
         return self
+
+
+@contextmanager
+def naming(*files: str) -> Iterator[None]:
+    """Errors about data files name them, unless they already do."""
+    try:
+        yield
+    except OpenGAMSError as exc:
+        if files and not any(os.path.basename(file) in str(exc) for file in files):
+            if isinstance(exc, SourceError):
+                exc.message += f" ({', '.join(files)})"
+                exc.args = (exc._render(),)
+            else:
+                exc.args = (f"{exc} ({', '.join(files)})",)
+        raise
 
 
 class NotSupportedError(SourceError):

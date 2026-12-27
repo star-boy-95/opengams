@@ -10,6 +10,7 @@ import struct
 import tempfile
 import time
 import unittest
+import zlib
 from unittest import mock
 
 from opengams import run_gams
@@ -17,6 +18,8 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx import binary
 from opengams.gdx.binary import GdxFile, is_gdx, write_gdx
 from opengams.gdx.model import EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol
+from opengams.gdx.ogdx import context_to_ogdx_dict, load_ogdx
+from opengams.lang.runtime import ExecutionContext, ParamSymbol
 
 INF = math.inf
 
@@ -114,15 +117,6 @@ class Temp(unittest.TestCase):
 
 
 class RoundTripTest(Temp):
-    def test_ogdx_load_truncates_set_keys_to_declared_dimension(self):
-        path = os.path.join(self.dir, "sets.json")
-        with open(path, "w", encoding="utf-8") as file:
-            json.dump({"sets": {"i": {"domain": ["*"], "elements": [["a"], ["a", "b"]]}}}, file)
-
-        ctx = run_gams("Set i; execute_load 'sets.json', i;", base_dir=self.dir)
-
-        self.assertEqual(list(ctx.sets["i"].elements), [("a",)])
-
     def test_runtime_unload_uses_variable_default_lower_bound(self):
         run_gams("Binary Variable x; Variable y; x.l = 1; y.l = 1; execute_unload 't.gdx', x,y;", base_dir=self.dir)
 
@@ -243,6 +237,109 @@ class OfficialFileTest(Temp):
         self.assertEqual(200, len(symbols["big"].records))
 
 
+class DamagedOgdxTest(Temp):
+    def test_one_error_names_file_and_place(self):
+        def sets(*elements, domain=("*",)):
+            return {"sets": {"t": {"domain": domain, "elements": elements}}}
+
+        def values(*records, domain=("*",)):
+            return {"parameters": {"p": {"domain": domain, "values": records}}}
+
+        a = {"key": ["a"], "value": 1}
+        for data, message in (
+            (sets(["a", "b"], ["c"], domain=["*", "*"]), r"set 't'.elements\[1\]"),
+            (sets(["a"], ["a", "b"]), r"set 't'.elements\[1\]"),
+            (sets(["a", "b"]), "does not fit the domain"),
+            (sets(["a"], ["A"]), "occurs twice"),
+            (sets([None]), "is not a label"),
+            (sets(domain=["i j"]), "not the name of a set"),
+            (values(a, a), r"parameter 'p'.values\[1\]: key .* occurs twice"),
+            (values({"key": ["a"]}), "has no 'value'"),
+            (values({**a, "valeu": 2}), "unknown entry 'valeu'"),
+            (values({**a, "value": 10**400}), "non-numeric"),
+            ('{"parameters": {"p": {"domain": [], "values": [{"key": [], "value": 1e999}]}}}', "too large"),
+            ('{"sets": {"i": {}, "I": {}}}', "symbol 'I' is given twice"),
+            ('{"sets": {"i": {}, "i": {}}}', "'i' is given twice"),
+            ({"sets": {"i": {}}, "parameters": {"i": {}}}, "'i' is given twice"),
+            ({"sets": {"": {}}}, "not a symbol name"),
+            ({"sets": {"i": {"domain": [], "elements": [], "description": None}}}, "must be a string"),
+            ({"version": "2.0"}, "version '2.0' is not supported"),
+            ({"version": "1.abc"}, "version '1.abc' is not supported"),
+            ({"title": 123}, "title must be a string"),
+            (sets(["a"], ["a "]), "occurs twice"),
+            ({"labels": ["a", "", "A"]}, "labels: 'a' occurs twice"),
+            (sets([], domain=[]), "has no label"),
+            ('{"sets": {"i": {"domain": [], "elements": [["\\ud800"]]}}}', "surrogates not allowed"),
+            ({"sets": {"i": {"domain": ["*"]}}}, "set 'i' has no 'elements'"),
+            ({"parameters": {"p": {"domain": ["*"]}}}, "parameter 'p' has no 'values'"),
+            ({"variables": {"x": {"domain": ["*"], "type": "free"}}}, "variable 'x' has no 'records'"),
+            ({"equations": {"e": {"domain": [], "records": [{"key": [], "level": 1}]}}}, r"records\[0\] has no 'marginal'"),
+            ({"sets": {"i": {"domain": ["*"], "elements": [["a"]], "texts": []}}}, "1 elements, but 0 texts"),
+            ({"acronyms": ["na"]}, "not those of special values"),
+            ({"acronyms": ["1e2"]}, "acronyms must be different names"),
+            ('{"sets":' * 100_000, "recursion"),
+        ):
+            with self.subTest(message=message):
+                with open(self.path, "w", encoding="utf-8") as file:
+                    file.write(data if isinstance(data, str) else json.dumps(data))
+                with self.assertRaisesRegex(OpenGAMSError, "t.gdx.*" + message):
+                    run_gams("Set t; Parameter p; execute_load 't.gdx';", base_dir=self.dir)
+
+    def test_special_values_texts_and_acronyms_survive(self):
+        values = (NA, UNDF, EPS, INF, -INF, 1e301, 2e301, -5.0)
+        keys = [(f"k{n}",) for n in range(len(values))]
+        source = [sym("k", "set", 1, {key: text for key, text in zip(keys, ("", "NA", "é", "", "", "", "", ""))}),
+                  sym("p", "par", 1, dict(zip(keys, values))), sym("s", "par", records={(): NA})]
+        for kind, subtype in (("var", "free"), ("var", "positive"), ("var", "binary"), ("equ", "e"), ("equ", "g")):
+            for field in range(5):
+                source.append(sym(f"{kind}_{subtype}_{field}", kind, 1, {
+                    key: tuple(v if n == field else n + 1.5 for n in range(5)) for key, v in zip(keys, values)}, subtype=subtype))
+        write_gdx(self.path, source, acronyms=("red", "blue"))
+        run_gams("Acronym red, blue; execute_load 't.gdx'; execute_unload 'a.json';", base_dir=self.dir)
+        run_gams("Acronym blue, red; execute_load 'a.json'; execute_unload 'b.gdx';", base_dir=self.dir)
+        with GdxFile(os.path.join(self.dir, "b.gdx")) as g:
+            g.acronyms = ("red", "blue")
+            got = g.load_all()
+        for symbol in source:
+            with self.subTest(symbol=symbol.name):
+                self.assertEqual({k: bits(v) for k, v in got[symbol.name].records.items()},
+                                 {k: bits(v) for k, v in symbol.records.items()})
+        with self.assertRaisesRegex(OpenGAMSError, "a.json, symbol p: acronym blue is not declared"):
+            run_gams("Acronym red; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
+
+    def test_files_of_older_versions(self):
+        records = [{"key": ["a"], "value": None}, {"key": ["b"], "value": "EPS"}, {"key": ["c"], "value": 2e301}]
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"format": "ogdx", "version": "1.0", "title": "", "sets": {}, "variables": {}, "equations": {}, "parameters": {
+                "p": {"domain": ["*"], "description": "", "is_scalar": False, "values": records}}}, file)
+        load = "Parameter p(*); execute_load 't.gdx', p;"
+        ctx = run_gams("Acronym red, blue; " + load, base_dir=self.dir)  # NA, and the second acronym of the reader
+        self.assertEqual([bits(v) for v in ctx.params["p"].values.values()], [bits(v) for v in (NA, EPS, 2e301)])
+        with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared.*do not tell acronyms from numbers"):
+            run_gams("Acronym red; " + load, base_dir=self.dir)
+
+    def test_acronyms_keep_their_names(self):
+        for name, others in (("blue", "red, blue"), ("red", "red, blue"), ("red", "green, blue, red")):
+            run_gams(f"Acronym {name}; Parameter p(*) / a {name} /; execute_unload 'a.json', p;", base_dir=self.dir)
+            ctx = run_gams(f"Acronym {others}; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
+            self.assertEqual(ctx.params["p"].values, {("a",): 1e301 * (ctx.acronyms.index(name) + 1)}, name)
+        fresh = ExecutionContext()  # takes over the acronyms of the file, as its symbols
+        load_ogdx(fresh, os.path.join(self.dir, "a.json"))
+        self.assertEqual((fresh.acronyms, fresh.params["p"].values), (["red"], {("a",): 1e301}))
+        ctx = ExecutionContext(acronyms=["inf", "red"])
+        ctx.params["p"] = ParamSymbol("p", ["*"], values={("a",): 2e301})
+        self.assertEqual(context_to_ogdx_dict(ctx)["acronyms"], ["red"])
+        ctx.params["p"].values["b",] = 1e301
+        with self.assertRaisesRegex(OpenGAMSError, "cannot hold the acronym 'inf'"):
+            context_to_ogdx_dict(ctx)
+
+    def test_infinity_literals_and_byte_order_mark(self):
+        with open(self.path, "w", encoding="utf-8-sig") as file:
+            file.write('{"parameters": {"p": {"domain": ["*"], "values": [{"key": [1], "value": -Infinity}]}}}')
+        ctx = run_gams("Parameter p(*); execute_load 't.gdx', p;", base_dir=self.dir)
+        self.assertEqual(ctx.params["p"].values, {("1",): -INF})
+
+
 class ErrorTest(Temp):
     def fails(self, data, pattern=""):
         with self.assertRaisesRegex(OpenGAMSError, pattern):
@@ -278,6 +375,81 @@ class ErrorTest(Temp):
         self.fails(patch(b"\x05_UEL_" + struct.pack("<i", 2), b"\x05_UEL_" + struct.pack("<i", 2**31 - 1)), "count")
         acronym = patch(struct.pack("<d", 7.5), struct.pack("<d", 3 * 10.0e300))
         self.fails(acronym, "acronym number 3 is not declared")
+
+        self.fails(patch(b"\x01b", b"\x01A"), "symbol p: .*differ only in case")
+        self.fails(patch(b"\x01p", b"\x01\x07"), "bad symbol")
+        self.fails(patch(struct.pack("<d", 7.5), struct.pack("<d", 1.5e301)), "impossible value")
+
+    def test_shifted_element_numbers(self):
+        write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5, ("b",): 8.5})], uels=("a", "b", "c"))
+        with open(self.path, "rb") as f:
+            data = f.read()
+        self.fails(data.replace(struct.pack("<iii", 2, 1, 2), struct.pack("<iii", 2, 2, 2), 1), "above the declared range")
+        records = {("a", "b"): 1.5, ("a", "c"): 2.5, ("b", "b"): 3.5}
+        write_gdx(self.path, [sym("p", "par", 2, records)], uels=("a", "b", "c", "d"))
+        with open(self.path, "rb") as f:
+            data = f.read()
+        bounds = struct.pack("<iiii", 1, 2, 2, 3)
+        self.assertEqual(self.load(data.replace(bounds, struct.pack("<iiii", 1, 200, 2, 200)))["p"].records, records)
+        unsorted = data.replace(b"\x01\x00\x00\x0a", b"\x01\x00\x02\x0a", 1)  # a.b becomes a.d, before a.c
+        self.assertNotEqual(unsorted, data)
+        self.fails(unsorted, "declared range")
+        for damaged in ((1, 1, 2, 3), (1, 2, 2, 2), (1, 2, 3, 3), (2, 2, 2, 3)):
+            with self.subTest(bounds=damaged):
+                self.fails(data.replace(bounds, struct.pack("<iiii", *damaged)), "declared range")
+
+    def test_offsets_below_the_declared_minimum(self):
+        # so many labels that offsets take four bytes, which can be negative
+        uels = [f"k{n}" for n in range(1, 65539)]
+        for dim in (1, 3):
+            write_gdx(self.path, [sym("p", "par", dim, {("k2",) * dim: 11.0, ("k65538",) * dim: 22.0})], uels=uels)
+            with open(self.path, "rb") as f:
+                data = f.read()
+            first = data.index(b"\x06_DATA_") + 8 + 4 + 8 * dim + 1
+            for d in range(dim):
+                at = first + 4 * d
+                self.assertEqual(data[at:at + 4], bytes(4))
+                with self.subTest(dim=dim, position=d):
+                    self.fails(data[:at] + struct.pack("<i", -1) + data[at + 4:], "outside the declared range")
+
+    def test_unknown_types_and_full_singletons(self):
+        for kind, subtype, code in (("equ", "g", 54), ("var", "free", 5), ("set", "singleton", 1)):
+            value = "" if kind == "set" else (1.0,) * 5
+            write_gdx(self.path, [sym("e", kind, 1, {("a",): value}, subtype=subtype)])
+            with open(self.path, "rb") as f:
+                data = f.read()
+            entry = data.index(struct.pack("<iB", 1, binary._KINDS.index(kind)), data.index(b"_SYMB_")) + 5
+            self.assertEqual(data[entry:entry + 4], struct.pack("<i", code))
+            with self.subTest(kind=kind):
+                self.fails(data[:entry] + struct.pack("<i", 999) + data[entry + 4:], "symbol e has the unknown type 999")
+        two = sym("s", "set", 1, {("a",): "", ("b",): ""})
+        write_gdx(self.path, [two])
+        with open(self.path, "rb") as f:
+            data = f.read()
+        entry = data.index(struct.pack("<iB", 1, 0), data.index(b"_SYMB_")) + 5
+        with open(self.path, "wb") as f:
+            f.write(data[:entry] + struct.pack("<i", 1) + data[entry + 4:])
+        with GdxFile(self.path) as gdx:  # OpenGAMS 0.4.1 wrote such files
+            self.assertEqual(gdx.load("s").records, {("a",): ""})
+        two.subtype = "singleton"
+        with self.assertRaisesRegex(OpenGAMSError, "at most one element"):
+            write_gdx(self.path, [two])
+
+    def test_section_offset_beyond_the_file(self):
+        at = OFFICIAL.index(struct.pack("<i", 19510624)) + 4 + 4 * 8  # the fifth offset
+        self.fails(OFFICIAL[:at] + struct.pack("<q", 2**62) + OFFICIAL[at + 8:], "t.gdx: corrupt")
+
+    def test_compressed_block_without_its_end(self):
+        write_gdx(self.path, [sym("p", "par", 1, {(f"k{n}",): 7.0 for n in range(500)})], compress=True)
+        with open(self.path, "rb") as f:
+            data = f.read()
+        at = data.index(b"\x78\x9c")
+        size = struct.unpack(">H", data[at - 2:at])[0]
+        self.assertGreater(len(self.load(data)["p"].records), 0)
+        cut = zlib.compressobj()
+        cut = cut.compress(zlib.decompress(data[at:at + size])) + cut.flush(zlib.Z_SYNC_FLUSH)  # all data, no checksum
+        # with the last bytes of the old block, all offsets stay right
+        self.fails(data[:at - 3] + struct.pack(">BH", 1, len(cut)) + cut + data[at + len(cut):], "corrupt")
 
     def test_zlib_bomb(self):
         write_gdx(self.path, [sym("p", "par", 1, {("a",): 7.5})])
