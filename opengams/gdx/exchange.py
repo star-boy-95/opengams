@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from operator import itemgetter
-from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Protocol, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Optional, Protocol, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile, is_gdx
@@ -167,6 +167,16 @@ def _project(file: DataFile, item: LoadItem, source: GdxSymbol) -> GdxSymbol:
     order = {label: i for i, label in enumerate(file.uels)}
     return GdxSymbol(item.target, "set", 1, domain=["*"],
                      records={key: found[key] for key in sorted(found, key=lambda k: order.get(k[0], len(order)))})
+
+
+def one_element(name: str, records: dict[Key, Any], old: Iterable[Key], strict: bool, switch: str) -> dict[Key, Any]:
+    """The records that a singleton set takes, which holds ``old`` already: more than one element fail, or the first stays."""
+    old = list(old)
+    if len({tuple(map(fold_label, key)) for key in (*old, *records)}) < 2:
+        return records
+    if strict:
+        raise OpenGAMSError(f"singleton set {name!r} cannot take more than one element (see {switch})")
+    return {} if old else dict([next(iter(records.items()))])
 
 
 def in_domain(symbol: GdxSymbol, target: str, members: Members, strict: bool) -> tuple[dict[Key, Any], int]:

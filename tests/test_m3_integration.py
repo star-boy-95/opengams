@@ -358,9 +358,29 @@ class LoadConsistencyTests(DataCase):
                 with self.subTest(fmt=fmt, source=source):
                     self.assertEqual(self.run_gams(source).sets["s"].elements, [("b",)])
         ctx = self.run_gams("Singleton Set s / c /;")
-        with self.assertRaisesRegex(OpenGAMSError, "singleton set 's' cannot take 2"):
+        with self.assertRaisesRegex(OpenGAMSError, "singleton set 's' cannot take more"):
             load_ogdx(ctx, self.path("x.ogdx.json"), ["s"])
         self.assertEqual(ctx.sets["s"].elements, [("c",)])
+
+    def test_a_singleton_set_is_cut_before_it_serves_as_a_domain(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set s / b, a /; Parameter p(s) / b 1, a 2 /; execute_unload 'x.{fmt}', s, p;")
+            for domain, items in (("s", "s, p"), ("s", "p, s"), ("s<", "p")):
+                run_time = f"Singleton Set s; Parameter p({domain}); option strictSingleton = 0; "
+                compile_time = f"$offStrictSingleton\nSingleton Set s; Parameter p({domain});\n$gdxin x.{fmt}\n"
+                for source in (f"{run_time}execute_load 'x.{fmt}', {items};", f"{compile_time}$load {items}\n"):
+                    with self.subTest(source=source):
+                        ctx = self.run_gams(source)
+                        self.assertEqual((ctx.sets["s"].elements, ctx.params["p"].values), ([("b",)], {("b",): 1.0}))
+                for source in (f"{run_time}execute_loaddc 'x.{fmt}', {items};", f"{compile_time}$loaddc {items}\n"):
+                    with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, "Domain violation loading 'p': 'a'"):
+                        self.run_gams(source)
+        merge = ("Singleton Set s / a /; Parameter p(s); option strictSingleton = 0;\nembeddedCode Connect:\n- GDXReader: {file: x.gdx}\n"
+                 "- GAMSWriter: {writeAll: true, mergeType: merge, domainCheckType: %s}\nendEmbeddedCode\n")
+        ctx = self.run_gams(merge % "filtered", allow_exec=True)
+        self.assertEqual((ctx.sets["s"].elements, ctx.params["p"].values), ([("a",)], {("a",): 2.0}))
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation loading 'p': 'b'"):
+            self.run_gams(merge % "checked", allow_exec=True)
 
     def test_alias_in_the_list_is_written_as_a_set(self):
         for fmt in self.FORMATS:

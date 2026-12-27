@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx.excel import checked_parts
 from opengams.gdx.exchange import open_data
 from opengams.gdx.model import fold_label
 from opengams.ir import (
@@ -680,6 +681,7 @@ def _validate_and_classify_sam(
     import openpyxl
 
     try:
+        checked_parts(str(sam_path))
         wb = openpyxl.load_workbook(sam_path, read_only=True, data_only=True)
     except Exception as exc:
         raise RunnerError(f"Failed to open --sam workbook {sam_path}: {exc}") from exc

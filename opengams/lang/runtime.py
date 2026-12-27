@@ -17,7 +17,7 @@ from opengams.errors import EvaluationError, ModelError, NotSupportedError, Open
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, one_element, open_data, select, wants_compression
 )
 from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_eps, is_na
 from opengams.ir import (
@@ -1889,6 +1889,17 @@ class GAMSRuntime:
         staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
         messages: list[str] = []
         uni = bool(self._mode("uni", line)) if line else False
+
+        def taken(name: str, dim: int, records: dict[Key, Any], replace: bool) -> dict[Key, Any]:
+            """The records that a set takes; ``sets`` learns what it holds then, before it serves as a domain."""
+            found = self.ctx.sets.get(name)
+            old = set() if replace or found is None else sets[name][1] if name in sets else found.element_set
+            if found is not None and found.singleton:
+                strict = bool(self.ctx.options.get("strictsingleton", 1))
+                records = one_element(name, records, old, strict, "option strictSingleton")
+            sets[name] = (dim, {tuple(map(fold_label, key)) for key in records} | old)
+            return records
+
         for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
             name = self.ctx.resolve_set_name(item.target)
             if name in fresh:
@@ -1975,11 +1986,7 @@ class GAMSRuntime:
                     kept_dom, _ = (
                         (dom_sym.records, 0) if uni else self._in_domain(dom_sym, dname, strict, sets)
                     )
-                    elements = {tuple(map(fold_label, k)) for k in kept_dom}
-                    if not replace:
-                        elements |= sets[dname][1] if dname in sets else self.ctx.sets[dname].element_set
-                    sets[dname] = (1, elements)
-                    staged.append((dname, dom_sym, kept_dom, replace))
+                    staged.append((dname, dom_sym, taken(dname, 1, kept_dom, replace), replace))
 
             records, dropped = (
                 (symbol.records, 0) if uni else self._in_domain(symbol, name, strict, sets)
@@ -1987,23 +1994,14 @@ class GAMSRuntime:
             if dropped:
                 messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
             if kind == "set":
-                elements = {tuple(map(fold_label, key)) for key in records}
-                if not replace:
-                    elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
-                sets[name] = (symbol.dim, elements)
+                records = taken(name, symbol.dim, records, replace)
             staged.append((name, symbol, records, replace))
-        for name, (_, elements) in sets.items():
-            if name in self.ctx.sets and self.ctx.sets[name].singleton and len(elements) > 1 and (
-                    self.ctx.options.get("strictsingleton", 1)):
-                raise OpenGAMSError(f"Singleton set {name!r} cannot take {len(elements)} elements (see option strictSingleton)")
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
             store(self.ctx, name, symbol, records, self._labels, replace, point)
             self.ctx.assigned.add(name)
             if name in self.ctx.sets:
-                if self.ctx.sets[name].singleton:
-                    self.ctx.sets[name].discard(self.ctx.sets[name].elements[1:])
                 self.ctx.sets[name].arrange(self.rank)
         self._learn_labels()
         for message in messages:

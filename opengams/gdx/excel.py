@@ -286,11 +286,11 @@ def _openpyxl() -> Any:
 def _parts(path: str) -> dict[str, bytes]:
     """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
     if path.lower().endswith(".xls"):
-        raise OpenGAMSError(f"gdxxrw: {path}: the old .xls format is not supported, save it as .xlsx")
+        raise OpenGAMSError(f"{path}: the old .xls format is not supported, save it as .xlsx")
     with warnings.catch_warnings(), zipfile.ZipFile(path) as archive:
         warnings.simplefilter("ignore")  # about parts that overlap; their checksums tell whether they are damaged
         if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
-            raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
+            raise OpenGAMSError(f"{path}: workbook is implausibly large")
         parts, left = {}, _MAX_UNZIPPED
         for info in archive.infolist():  # in pieces, because the stated sizes need not be true
             pieces = []
@@ -299,13 +299,13 @@ def _parts(path: str) -> dict[str, bytes]:
                     pieces.append(piece)
                     left -= len(piece)
                     if left < 0:
-                        raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
+                        raise OpenGAMSError(f"{path}: workbook is implausibly large")
             parts[info.filename] = b"".join(pieces)
     for name, data in parts.items():
         if name.endswith((".xml", ".rels", ".vml")) and (
             b"<!DOCTYPE" in data or b"<!ENTITY" in data or data[:2] in (b"\xff\xfe", b"\xfe\xff")
         ):
-            raise OpenGAMSError(f"gdxxrw: {path}: {name} declares a DTD or is not UTF-8, refusing to read it")
+            raise OpenGAMSError(f"{path}: {name} declares a DTD or is not UTF-8, refusing to read it")
     return parts
 
 
@@ -319,7 +319,7 @@ def checked_parts(path: str) -> dict[str, bytes]:
             c1, r1, c2, r2 = range_boundaries(ref.decode())
             merged += (abs(r2 - r1) + 1) * (abs(c2 - c1) + 1)
     if merged > _MAX_MERGED:
-        raise OpenGAMSError(f"gdxxrw: {path}: merged areas are implausibly large")
+        raise OpenGAMSError(f"{path}: merged areas are implausibly large")
     return parts
 
 

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Iterator, Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import reader_acronym
+from opengams.gdx.exchange import one_element
 from opengams.gdx.model import ACRONYM, EPS, EQU_TYPES, MAX_DIM, NA, UNDF, domain_dimension, fold_label, is_eps, is_na
 from opengams.ir import VarType
 from opengams.lang.arith import acronym_number
@@ -346,12 +347,10 @@ def _load(
         singleton = sdata.get("singleton", False)
         if not isinstance(singleton, bool) or singleton and len(elems) > 1:
             raise OpenGAMSError(f"set {low!r}: singleton must be true or false, and true only with at most one element")
-        if low in ctx.sets and ctx.sets[low].singleton and len(elems) > 1:
-            if ctx.options.get("strictsingleton", 1):
-                raise OpenGAMSError(f"singleton set {low!r} cannot take {len(elems)} elements (see option strictSingleton)")
-            del elems[1:], texts[1:]
-        staged_sets.append((low, dom, desc, singleton, {
-            elem: _require_str(text, f"set {low!r}.texts[{i}]") for i, (elem, text) in enumerate(zip(elems, texts))}))
+        elements = {elem: _require_str(text, f"set {low!r}.texts[{i}]") for i, (elem, text) in enumerate(zip(elems, texts))}
+        if low in ctx.sets and ctx.sets[low].singleton:
+            elements = one_element(low, elements, (), bool(ctx.options.get("strictsingleton", 1)), "option strictSingleton")
+        staged_sets.append((low, dom, desc, singleton, elements))
 
     staged_params: list[tuple[str, list[str], str, bool, dict[tuple[str, ...], float]]] = []
     # Build a temporary set lookup including staged sets for domain validation

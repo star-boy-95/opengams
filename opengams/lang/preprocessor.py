@@ -30,7 +30,7 @@ from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOr
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    DataFile, LoadItem, checked, default_extension, domains_first, in_domain, one_element, open_data, select, wants_compression
 )
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
@@ -1632,7 +1632,7 @@ class Preprocessor:
                     parent_members.append((table.dimension(pdom) or 1, {tuple(map(fold_label, k)) for k in pcontent}))
             dom_sym = GdxSymbol(dlow, "set", 1, domain=["*"], records=extracted)
             kept_dom, _ = in_domain(dom_sym, dlow, parent_members, strict)
-            kept_dom = self._single(dlow, kept_dom, mode, what)
+            kept_dom = self._single(dlow, kept_dom, mode)
             table.store(dlow, kept_dom, replace=mode == "r")
             self.result.loads.append(CompileLoad(dlow, GdxSymbol(dlow, "set", 1, domain=["*"], records=dict(kept_dom)), replace=mode == "r"))
 
@@ -1654,7 +1654,7 @@ class Preprocessor:
             records = {
                 key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
                 for key, value in records.items()}
-        records = self._single(name, records, mode, what)
+        records = self._single(name, records, mode)
         table.store(name, records, replace=mode == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
@@ -1663,16 +1663,12 @@ class Preprocessor:
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
         self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
 
-    def _single(self, name: str, records: dict[Key, Any], mode: Union[bool, str], what: str) -> dict[Key, Any]:
+    def _single(self, name: str, records: dict[Key, Any], mode: Union[bool, str]) -> dict[Key, Any]:
         """The records, of which a singleton set takes one."""
         if name not in self.symbols.singletons:
             return records
         old = {} if mode == "r" else self.symbols.content(name) or {}
-        if len({tuple(map(fold_label, key)) for key in (*old, *records)}) < 2:
-            return records
-        if self.modes.get("strictsingleton", True) is not False:
-            self._fail(f"{what}: singleton set {name!r} with more than one element (see $onStrictSingleton)")
-        return {} if old else dict([next(iter(records.items()))])
+        return one_element(name, records, old, self.modes.get("strictsingleton", True) is not False, "$onStrictSingleton")
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []
