@@ -236,6 +236,8 @@ def copy_scratch(source: str, target: Path) -> None:
 
 def _remove(folder: Path) -> None:
     """Remove a copy of a scratch folder, also what is in read-only folders."""
+    with suppress(OSError):
+        os.chmod(folder, 0o700)
     for path, names, _ in os.walk(folder):  # goes into a folder only after this
         for name in names:
             if not os.path.islink(os.path.join(path, name)):

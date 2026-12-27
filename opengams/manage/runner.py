@@ -317,11 +317,6 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _remove_if_empty(folder: Path) -> None:
-    with suppress(OSError):
-        folder.rmdir()
-
-
 def _record_end(state: dict[str, Any], save_state: Callable[[], None], kind: Any, exc: Any, trace: Any) -> None:
     """Exit function for an ``ExitStack``: a run that was stopped is not running any more."""
     if kind and state.get("status") == "running":
@@ -1671,11 +1666,18 @@ def run_sam_sensitivity(
     """
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
-    for path in reversed([path for path in (rdir, *rdir.parents) if not path.exists()]):
-        path.mkdir(exist_ok=True)
-        _stack.callback(_remove_if_empty, path)  # after a call that wrote nothing
-    check_folder = _check_folder or _stack.enter_context(hold_run(rdir, jobs))
     proj_info = _resolve_project_info(project_dir)
+    base_gdx_path = Path(baseline_gdx).resolve()
+
+    def read_baseline() -> Any:
+        if not base_gdx_path.is_file():
+            raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
+        return _extract_sector_outputs(base_gdx_path, symbol_candidates=sector_symbols)
+
+    if not rdir.exists():
+        read_baseline()  # a call with a wrong input makes no folder, so that none has to be removed
+        rdir.mkdir(parents=True, exist_ok=True)
+    check_folder = _check_folder or _stack.enter_context(hold_run(rdir, jobs))
     state: Any = None
     with suppress(OSError, ValueError):
         state = json.loads((rdir / STATE_FILENAME).read_text(encoding="utf-8"))
@@ -1694,11 +1696,7 @@ def run_sam_sensitivity(
             state["status"] = "completed"
             save(STATE_FILENAME, state)
 
-    base_gdx_path = Path(baseline_gdx).resolve()
-    if not base_gdx_path.is_file():
-        raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
-
-    nominal_outputs = _extract_sector_outputs(base_gdx_path, symbol_candidates=sector_symbols)
+    nominal_outputs = read_baseline()
     if not nominal_outputs:
         report = SamSensitivityReport(
             status="ok",
@@ -2127,7 +2125,7 @@ def run_project(
     run_started_perf = time.perf_counter()
     if resolved_resume_dir is not None and resume_state is not None:
         run_dir = resolved_resume_dir
-        state = {**resume_state, "unfinished": unfinished}
+        state = {**resume_state, "unfinished": unfinished} if any(unfinished.values()) else resume_state
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
         prior_manifest = state.get("manifest_sha256")
@@ -2165,7 +2163,8 @@ def run_project(
         try:
             check_folder = _stack.enter_context(hold_run(run_dir, jobs))
         except BaseException:
-            _remove_if_empty(run_dir)
+            with suppress(OSError):  # made by this call, under a name that no other call knows yet
+                run_dir.rmdir()
             raise
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
@@ -2318,6 +2317,12 @@ def run_project(
         parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
+    def all_results() -> dict[str, StepResult]:
+        """Of this call, and of earlier ones for steps that this call has not come to."""
+        saved = {name: StepResult.from_dict(step) for name, step in state_steps.items() if step.get("status") == "completed"}
+        known = {**{name: replace(result, resumed_from_checkpoint=True) for name, result in saved.items()}, **step_results}
+        return {name: known[name] for name, _, _ in step_plan if name in known}
+
     def current_provenance(sensitivity: Optional[SamSensitivityReport] = None) -> dict[str, Any]:
         return build_provenance(
             run_id=run_id,
@@ -2326,7 +2331,7 @@ def run_project(
             manifest_sha256=live_manifest_sha256,
             input_hashes=input_hashes,
             settings=resolved_settings,
-            steps={k: v.to_dict() for k, v in step_results.items()},
+            steps={k: v.to_dict() for k, v in all_results().items()},
             created_at=created_at,
             applied_patches=project.applied_patches,
             source_mode=project.source_mode,
@@ -2350,13 +2355,16 @@ def run_project(
         if not kind:
             return
         finished = workers.finished() if workers and issubclass(kind, KeyboardInterrupt) else {}
-        for step_name in (name for _, name, _ in parallel_scenarios if name in finished):
-            result, completed_event = finished[step_name]
+        kept = [name for _, name, _ in parallel_scenarios if name in finished]
+        for step_name in kept:
+            result = finished[step_name][0]
             publish(result)
             record_completed(step_name, result)
-            parallel_progress(completed_event)
-        check_folder()
-        write_provenance(run_dir, current_provenance())  # also of a run that did not get to its end
+        if any(not result.resumed_from_checkpoint for result in step_results.values()):  # this call has done a step
+            check_folder()
+            write_provenance(run_dir, current_provenance())
+        for step_name in kept:
+            parallel_progress(finished[step_name][1])
 
     workers: Optional[Workers] = None
     with ExitStack() as stack:
