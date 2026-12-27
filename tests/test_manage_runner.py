@@ -764,23 +764,29 @@ $endif
                        sensitivity_perturbations=4, sensitivity_epsilon=0.05)
         two = run_project(self.project, jobs=2, **options)
 
-        class InlinePool:
-            def submit(self, fn, *args):
-                future = Future()
-                future.set_result(fn(*args))
-                return future
-
-        @contextmanager
-        def inline_pool(jobs):
-            self.assertEqual(jobs, 4)
-            yield InlinePool(), None
-
-        with mock.patch("opengams.manage.runner._worker_pool", inline_pool):
-            four = run_project(self.project, jobs=4, **options)
+        four = run_project(self.project, jobs=4, **options)
+        single = run_project(self.project, jobs=2, **dict(options, sensitivity_perturbations=1))
+        self.assertTrue(single.sam_sensitivity.to_dict()["perturbations"][0]["solved"])
         self.assertTrue(all(d["solved"] for d in two.sam_sensitivity.to_dict()["perturbations"]))
         self.assertEqual(four.sam_sensitivity.to_dict(), two.sam_sensitivity.to_dict())
         self.assertFalse((two.run_dir / ".baseline-scratch").exists())
         self.assertFalse((four.run_dir / ".baseline-scratch").exists())
+
+    def test_scratch_survives_failure_to_commit_final_checkpoint(self) -> None:
+        from opengams.manage import runner
+
+        write = runner._atomic_write_json
+
+        def fail_completion(path, state):
+            if path.name == STATE_FILENAME and state.get("status") == "completed":
+                raise OSError("checkpoint write failed")
+            write(path, state)
+
+        with mock.patch.object(runner, "_atomic_write_json", fail_completion):
+            with self.assertRaisesRegex(OSError, "checkpoint write failed"):
+                run_project(self.project, scenarios=(), jobs=2, **self.options)
+        run_dir, = (self.project / "runs").iterdir()
+        self.assertTrue((run_dir / ".baseline-scratch").is_dir())
 
     def test_parallel_rejects_baseline_scratch_symlink_with_serial_workaround(self) -> None:
         from opengams.lang.preprocessor import scratch_dir

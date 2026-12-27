@@ -632,7 +632,7 @@ def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
     return None
 
 
-def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
+def _compute_workspace_manifest_sha256(run_dir: Path, *, include_scratch: bool = True) -> str:
     """Hash all non-output regular files inside ``run_dir/workspace/`` for ``--resume`` integrity.
 
     Hashes ``run_dir/workspace/`` and any opt-in baseline scratch checkpoint (not transient ``workspace_scenarios/`` copies, which
@@ -664,10 +664,8 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
         raise TrustError(f"Invalid baseline scratch directory {baseline_scratch}. Start a new run with -j 1.")
 
     entries: list[tuple[str, Path]] = []
-    walks = (
-        os.walk(root, onerror=raise_unreadable, followlinks=False)
-        for root in (ws_root, baseline_scratch) if root.is_dir()
-    )
+    roots = (ws_root, baseline_scratch) if include_scratch and baseline_scratch.is_dir() else (ws_root,)
+    walks = (os.walk(root, onerror=raise_unreadable, followlinks=False) for root in roots)
     for dirpath, dirnames, filenames in chain.from_iterable(walks):
         cur = Path(dirpath)
         in_scratch = cur.is_relative_to(baseline_scratch)
@@ -1707,9 +1705,10 @@ def _run_sensitivity_draw(
 def _run_parallel_sensitivity_draw(
     draw: Callable[[int], tuple[dict[str, Any], dict[tuple[str, str], float]]],
     baseline_scratch: Optional[Path],
-    pert_dir: Path,
+    sens_root: Path,
     k: int,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
+    pert_dir = sens_root / f"pert_{k}"
     if pert_dir.exists():
         shutil.rmtree(pert_dir)
     with _isolated_scratch(baseline_scratch):
@@ -1814,20 +1813,15 @@ def run_sam_sensitivity(
     count = int(num_perturbations)
     with ExitStack() as stack:
         parallel = jobs > 1 and count > 1
+        if jobs > 1:
+            scratch = rdir / ".baseline-scratch"
+            draw = partial(_run_parallel_sensitivity_draw, draw, scratch if scratch.is_dir() else None, sens_root)
         if parallel:
             pool, _ = stack.enter_context(_worker_pool(min(jobs, count)))
-            scratch = rdir / ".baseline-scratch"
-            baseline_scratch = scratch if scratch.is_dir() else None
-            futures = [
-                pool.submit(_run_parallel_sensitivity_draw, draw, baseline_scratch, sens_root / f"pert_{k}", k)
-                for k in range(count)
-            ]
+            futures = [pool.submit(draw, k) for k in range(count)]
 
         for k in range(count):
-            if parallel:
-                record, pert_outputs = futures[k].result()
-            else:
-                record, pert_outputs = draw(k)
+            record, pert_outputs = futures[k].result() if parallel else draw(k)
             pert_max_shift = 0.0
             for (sec, yr), nom_val in nominal_outputs.items():
                 if abs(nom_val) < min_level:
@@ -2632,10 +2626,11 @@ def run_project(
     state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
     state["scenario_gdxs"] = {k: str(v) for k, v in scenario_gdxs.items()}
     state["provenance_path"] = str(provenance_path)
-    if baseline_scratch.is_dir():
-        shutil.rmtree(baseline_scratch)
-        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+    if isolated_scratch:
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir, include_scratch=False)
     _atomic_write_json(run_dir / STATE_FILENAME, state)
+    if isolated_scratch and baseline_scratch.is_dir():
+        shutil.rmtree(baseline_scratch)
 
     _emit_progress(
         progress_callback,
