@@ -5,6 +5,12 @@ All notable changes to **OpenGAMS** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.5.1 / Unreleased
+
+### Fixed
+
+- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
+
 ## [Unreleased]
 
 ### Added
@@ -62,7 +68,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
 - **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
 
 ## [0.4.1] - 2026-12-27
