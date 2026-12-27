@@ -199,6 +199,11 @@ def _improves(problem: OptimizationProblem, x: list[float], trial: list[float]) 
     return sign * (base - _objective(problem, trial)) > 1e-9 * max(1.0, abs(base))
 
 
+def _violated(sense: EqSense, residual: float) -> bool:
+    return (not math.isfinite(residual) or (sense != EqSense.GE and residual > 0)
+            or (sense != EqSense.LE and residual < 0))
+
+
 def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf,
                         restart: Optional[list[float]] = None) -> str:
     """Only a priced violation or a feasible improvement can invalidate an incumbent."""
@@ -261,6 +266,16 @@ def _stationary(problem: OptimizationProblem, result: SolveResult) -> bool:
     # Do not grant this allowance to multipliers balancing multiple columns.
     constrained = {j for eq, _ in active for j in grads[eq.row]}
     for j in free:
+        # A horizontal asymptote can have a zero computed slope. Look for a worse value farther out.
+        v = problem.variables[j]
+        if j not in constrained and x[j] and not math.isfinite(v.upper if x[j] > 0 else v.lower):
+            beyond = x[:]
+            beyond[j] += math.copysign(max(1.0, abs(x[j])), x[j])
+            try:
+                if not _improves(problem, beyond, x):
+                    return False
+            except (ArithmeticError, EvaluationError, ValueError):
+                pass  # the function's domain ends in that direction
         if j not in constrained and j in nearby:
             change = abs(nearby[j] - grads[row].get(j, 0.0)) / abs(coef)
             scales[j] = max(scales[j], change * STRICT_TOLERANCE / (step * 1e-4))
@@ -446,8 +461,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
                     magnitude = abs(eq.rhs) + sum(abs(a * trial[j]) for j, a in eq.linear_coeffs.items())
                     if math.isfinite(magnitude) and abs(residual) <= len(eq.linear_coeffs) * math.ulp(magnitude):
                         continue
-                if ((eq.sense != EqSense.GE and residual > 0) or (eq.sense != EqSense.LE and residual < 0)
-                        or not math.isfinite(residual)):
+                if _violated(eq.sense, residual):
                     return None
             if gain > tolerance:
                 trial[problem.objective_col] -= problem.equations[row].eval_residual(trial)[0] / coef
@@ -873,7 +887,7 @@ class SolverRegistry:
                 for eq in sorted(problem.equations, key=lambda e: len(e.linear_coeffs)):
                     if eq.row == row or not eq.is_linear or eq.sense == EqSense.FREE:
                         continue
-                    residual = eq.eval_residual(x)[0]
+                    residual = math.fsum([-eq.rhs] + [a * x[j] for j, a in eq.linear_coeffs.items()])
                     if eq.sense != EqSense.EQ and (residual if eq.sense == EqSense.LE else -residual) < 0:
                         continue
                     for j, a in sorted(eq.linear_coeffs.items(), key=lambda item: -abs(item[1])):
@@ -885,16 +899,27 @@ class SolverRegistry:
                 budget = timer.remaining(problem, used)
                 if budget is None:
                     break
-                used += _on_line(budget, x, row, coef, timer.deadline(problem))
+                trial = x[:]
+                used += _on_line(budget, trial, row, coef, timer.deadline(problem))
+                # A cheaper point off the feasible line must not block a correction.
+                if trial != x and (not _improves(problem, trial, x) or any(
+                    _violated(eq.sense, eq.eval_residual(x)[0])
+                    for eq in problem.equations if eq.row != row and eq.sense != EqSense.FREE
+                )):
+                    x = trial
                 x[problem.objective_col] = 0.0
                 x[problem.objective_col] = -problem.equations[row].eval_residual(x)[0] / coef
-                if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
-                    continue
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
                 if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
                         and _stationary(problem, candidate) and not misjudged_rows(problem, x, local=True)
                         and not _optimality_failure(problem, candidate, timer.deadline(problem))):
                     continue
+                if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
+                    # Recheck apparent descent with the corrected point and its refitted prices.
+                    confirmed, _ = recheck_minimum(problem, candidate, candidate, timer)
+                    used = candidate.iterations
+                    if not confirmed:
+                        continue
                 if first.is_optimal and (restart or not failure) and not _improves(problem, first.primal, x):
                     # A checked solution can supply a missing price at the incumbent.
                     priced = replace(first, duals=candidate.duals)

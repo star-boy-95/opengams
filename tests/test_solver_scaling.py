@@ -82,6 +82,12 @@ def level(context, result, name):
 
 
 class BuiltinStoppingTests(unittest.TestCase):
+    def test_rounding_to_an_asymptote_is_not_a_finite_optimum(self):
+        for sense, sign in (("min", "-"), ("max", "")):
+            _, result = solve(f"Positive Variable x; Variable z; Equation o; o..z=e={sign}(x/(1+x)); "
+                              f"option iterlim=200; Model m/all/; Solve m using nlp {sense} z;", "auglag")
+            self.assertFalse(result.is_optimal)
+
     def test_descent_at_a_kink_is_independent_of_the_offset(self):
         for offset in (0, 1, 1e14):
             for factor in (1, 4):
@@ -217,6 +223,14 @@ class BuiltinStoppingTests(unittest.TestCase):
             self.assertAlmostEqual(level(context, r, "x") / q, 2/3, places=5)
             wrong = replace(r, primal=[cost*q*0.00020003, q*1e-4, q*1e-4, 0] + ([q/2] if chain else []))
             self.assertIn("balance", registry._optimality_failure(context.solves[-1].problem, wrong))
+
+    def test_cheaper_infeasible_point_does_not_block_a_balance_correction(self):
+        context, r = solve("Variables x,y,z; Equations o,a,b; o..z=e=1000*(x+sqr(x)); "
+                           "a..x+y=e=1e-5; b..x-y=g=-1e-5; x.l=1e-5; "
+                           "Model m/all/; Solve m using nlp min z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(level(context, r, "x"), 0, places=12)
+        self.assertAlmostEqual(level(context, r, "y"), 1e-5, places=12)
 
     def test_expensive_bound_written_as_a_row(self):
         context, r = solve("Variables x,y,z; Equations o,b,c; o..z=e=100*(10001*x+y+sqr(x)); "
