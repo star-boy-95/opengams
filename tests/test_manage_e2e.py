@@ -1746,6 +1746,10 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
                 self.assertFalse(report.valid)
                 self.assertIn(code, [issue.code for issue in report.errors])
                 self.assertIn(text, report.format_text())
+        # As in GAMS, Ä and ä are different labels
+        report = validate_sam_workbook(_write_bridge_workbook(self.root / "bad.xlsx", lambda wb: (
+            cell("mapis", "A1", "a-Ä")(wb), cell("SAM0", "A2", "a-Ä")(wb), cell("SAM0", "B1", "a-ä")(wb))))
+        self.assertEqual({issue.account for issue in report.errors if issue.code == "undeclared_account"}, {"a-ä"}, report.format_text())
         few = _write_bridge_workbook(self.root / "few.xlsx", lambda wb: [wb["mapis"].append(["a-agr", "a-agr"]) for _ in range(100)])
         self.assertEqual(validate_sam_workbook(few).issues, [])
         bad = _write_bridge_workbook(self.project / "inputs" / "bad.xlsx", cell("Layout", "F34", 0))

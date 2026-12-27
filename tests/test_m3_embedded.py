@@ -189,6 +189,7 @@ class SetTests(Case):
             ("gams.set('p1', [(1, 2)])", "mapKeys=str"),
             ("gams.set('p1', [('a', '2')])", "numeric value"),
             ("gams.set('p1', [('a', 1), ('A', 2)])", "two different values"),
+            ("gams.set('p1', [('a', float('nan')), ('A', 1e300)])", "two different values"),
             ("gams.set('p0', [1, 2])", "one record"),
             ("gams.set('i', 'abc')", "list of records"),
             ("gams.set('i', [('a', 1)])", "explanatory text"),

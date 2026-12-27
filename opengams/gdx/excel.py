@@ -21,10 +21,9 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any, Callable, Optional
 from xml.dom import minidom
-from xml.parsers.expat import ExpatError
 
-from ..errors import OpenGAMSError
-from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, is_eps, is_na
+from ..errors import OpenGAMSError, naming
+from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, written_name
 
 _log = logging.getLogger(__name__)
 
@@ -33,6 +32,7 @@ _WORD = re.compile(r"""(?:"[^"]*"|'[^']*'|[^\s"'])+""")
 _CELL = re.compile(r"\$?([A-Za-z]{1,3})\$?([0-9]{1,7})$")
 _MAX_ROW, _MAX_COL = 1_048_576, 16_384
 _MAX_UNZIPPED = 1 << 29
+_MAX_MERGED = 1 << 22  # cells
 _NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 _REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 _ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
@@ -286,16 +286,40 @@ def _openpyxl() -> Any:
 def _parts(path: str) -> dict[str, bytes]:
     """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
     if path.lower().endswith(".xls"):
-        raise OpenGAMSError(f"gdxxrw: {path}: the old .xls format is not supported, save it as .xlsx")
-    with zipfile.ZipFile(path) as archive:
+        raise OpenGAMSError(f"{path}: the old .xls format is not supported, save it as .xlsx")
+    with warnings.catch_warnings(), zipfile.ZipFile(path) as archive:
+        warnings.simplefilter("ignore")  # about parts that overlap; their checksums tell whether they are damaged
         if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
-            raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
-        parts = {i.filename: archive.read(i) for i in archive.infolist()}
+            raise OpenGAMSError(f"{path}: workbook is implausibly large")
+        parts, left = {}, _MAX_UNZIPPED
+        for info in archive.infolist():  # in pieces, because the stated sizes need not be true
+            pieces = []
+            with archive.open(info) as part:
+                while piece := part.read(1 << 20):
+                    pieces.append(piece)
+                    left -= len(piece)
+                    if left < 0:
+                        raise OpenGAMSError(f"{path}: workbook is implausibly large")
+            parts[info.filename] = b"".join(pieces)
     for name, data in parts.items():
         if name.endswith((".xml", ".rels", ".vml")) and (
             b"<!DOCTYPE" in data or b"<!ENTITY" in data or data[:2] in (b"\xff\xfe", b"\xfe\xff")
         ):
-            raise OpenGAMSError(f"gdxxrw: {path}: {name} declares a DTD or is not UTF-8, refusing to read it")
+            raise OpenGAMSError(f"{path}: {name} declares a DTD or is not UTF-8, refusing to read it")
+    return parts
+
+
+def checked_parts(path: str) -> dict[str, bytes]:
+    """The parts of an untrusted workbook that openpyxl can open without using up the memory. Call it before openpyxl does."""
+    from openpyxl.utils import range_boundaries
+
+    parts, merged = _parts(path), 0
+    for data in parts.values():  # openpyxl makes an object of every merged cell
+        for ref in re.findall(rb'''<(?:\w+:)?mergeCell\b[^>]*?\bref=["']([^"']*)''', data) if b"mergeCell" in data else ():
+            c1, r1, c2, r2 = range_boundaries(ref.decode())
+            merged += (abs(r2 - r1) + 1) * (abs(c2 - c1) + 1)
+    if merged > _MAX_MERGED:
+        raise OpenGAMSError(f"{path}: merged areas are implausibly large")
     return parts
 
 
@@ -317,7 +341,7 @@ def _sheet_parts(parts: dict[str, bytes]) -> tuple[str, dict[str, str]]:
     sheets = {s.getAttribute("name"): targets[s.getAttributeNS(_REL_NS, "id")]
               for s in _elements(minidom.parseString(parts[book]), "sheet")}
     if not sheets:
-        raise OpenGAMSError("gdxxrw: not a workbook this tool understands (strict Open XML?)")
+        raise ValueError("not a workbook this tool understands (strict Open XML?)")
     return book, sheets
 
 
@@ -1097,7 +1121,7 @@ class _Book:
     def __init__(self, path: str) -> None:
         openpyxl = _openpyxl()
         self.path = path
-        self._parts = _parts(path)
+        self._parts = checked_parts(path)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
@@ -1180,7 +1204,7 @@ def _number(value: Any) -> Optional[float]:
     if isinstance(value, bool):
         return -1.0 if value else 0.0  # GDXXRW's (Visual Basic) truth values
     if isinstance(value, (int, float)):
-        return float(value) + 0.0  # a stored -0.0 is zero, not EPS
+        return float(value) + 0.0 if math.isfinite(value) else None  # a stored -0.0 is zero, not EPS
     if isinstance(value, (dt.date, dt.time, dt.timedelta)):
         from openpyxl.utils.datetime import to_excel
 
@@ -1389,7 +1413,7 @@ def _symbols(book: _Book, command: _Command, entries: list[_Entry], notes: _Note
             raise OpenGAMSError(f"gdxxrw: {entry.name} is listed twice with different type or dimension")
         seen = spellings.setdefault(name, {})
         for key, value in records:
-            folded = tuple(label.lower() for label in key)
+            folded = tuple(fold_label(label) for label in key)
             if folded not in seen:
                 seen[folded] = key
                 symbol.records[key] = value
@@ -1665,7 +1689,7 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
         default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
         if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
             return None
-    if is_eps(value):
+    if written_name(value) == "EPS":
         key = "epsout"
     elif is_na(value):
         key = "naout"
@@ -1702,13 +1726,13 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     top, left = row + cdim, col + rdim
 
     def place(label: str) -> int:
-        return order.get(label.lower(), len(order))
+        return order.get(fold_label(label), len(order))
 
     values = {}
     row_keys, column_keys = {}, {}  # folded key -> key
     for key, record in symbol.records.items():
         head, tail = key[:rdim], key[rdim:]
-        row_fold, column_fold = tuple(map(str.lower, head)), tuple(map(str.lower, tail))
+        row_fold, column_fold = tuple(map(fold_label, head)), tuple(map(fold_label, tail))
         row_keys.setdefault(row_fold, head)
         column_keys.setdefault(column_fold, tail)
         values[row_fold, column_fold] = _cell_value(entry, symbol, record, opts)
@@ -1725,8 +1749,8 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
             cells, skip = found.filled() if opts.get("cmerge") else found.values, opts.get("skipempty", 1)
             columns = _within(cells, left, last_col, 1, range(row, top), skip) if cdim else [left]
             rows = _within(cells, top, last_row, 0, range(col, left), skip) if rdim else [top]
-            rows_at = {tuple(_label(cells.get((r, c))).lower() for c in range(col, left)): r for r in rows}
-            columns_at = {tuple(_label(cells.get((r, c))).lower() for r in range(row, top)): c for c in columns}
+            rows_at = {tuple(fold_label(_label(cells.get((r, c)))) for c in range(col, left)): r for r in rows}
+            columns_at = {tuple(fold_label(_label(cells.get((r, c)))) for r in range(row, top)): c for c in columns}
             if clear:
                 for r in rows:
                     for c in columns:
@@ -1782,7 +1806,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to write (give par=, set=, var= or equ=)")
     with GdxFile(source) as gdx:
-        order = {label.lower(): i for i, label in enumerate(gdx.uels)}
+        order = {fold_label(label): i for i, label in enumerate(gdx.uels)}
         loaded = []
         for entry in entries:
             found = gdx.symbols.follow(entry.name)
@@ -1859,9 +1883,10 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
             raise OpenGAMSError(f"gdxxrw: file not found: {path}")
         return found
 
-    notes = _Notes()
+    notes, files = _Notes(), [command]
     try:
         parsed = _parse(command, existing)
+        files = [parsed.opts[key] for key in ("i", "o") if key in parsed.opts]
         if "i" not in parsed.opts:
             raise OpenGAMSError("gdxxrw: no input file")
         source = existing(parsed.opts["i"])
@@ -1881,9 +1906,10 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
         require_openpyxl("gdxxrw")
-        (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
+        with naming(*files):
+            (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
     except OpenGAMSError:
         raise
-    except (OSError, zipfile.BadZipFile, ExpatError, KeyError, ValueError, IndexError, TypeError) as error:
-        raise OpenGAMSError(f"gdxxrw failed: {type(error).__name__}: {error}") from error
+    except Exception as error:  # openpyxl may raise anything on a damaged workbook
+        raise OpenGAMSError(f"gdxxrw failed: {' to '.join(files)}: {type(error).__name__}: {error}") from error
     return "\n".join(f"gdxxrw: {note}" for note in notes)

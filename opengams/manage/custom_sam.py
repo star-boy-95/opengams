@@ -16,7 +16,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx import excel
-from opengams.gdx.model import is_eps
+from opengams.gdx.model import fold_label, is_eps
 
 REQUIRED_SHEETS: tuple[str, ...] = ("Accounts", "SAM", "Macro Metadata")
 _EXCEL_ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
@@ -476,7 +476,7 @@ def _read_tables(book: Any, entries: Sequence[Any], notes: _Notes) -> tuple[dict
     places: dict[str, dict] = {name: {} for name in symbols}
     repeated = set()
     for entry, key, *cell in cells:
-        if places[entry.name.lower()].setdefault(tuple(label.lower() for label in key), cell) != cell:  # the first one counts
+        if places[entry.name.lower()].setdefault(tuple(map(fold_label, key)), cell) != cell:  # the first one counts
             repeated.add((book.sheet(excel._range(entry.opts["rng"])[0]).name, *cell))
     return symbols, places, repeated
 
@@ -536,7 +536,7 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
     tables = defaultdict(list)
     for entry in entries:
         tables[book.sheet(excel._range(entry.opts["rng"])[0]).name].append(entry)
-    accounts = {label.lower() for key in symbols.get("is", ()) for label in key}
+    accounts = {fold_label(label) for key in symbols.get("is", ()) for label in key}
     for name, on_sheet in tables.items():
         values = book.sheet(name).values
         read = {tuple(cell) for entry in on_sheet for cell in places[entry.name.lower()].values()}
@@ -557,7 +557,7 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
                 outside = [[(row, c) for c in range(left, left + rdim)]] * (row not in rows)
                 outside += [[(r, column) for r in range(top, top + cdim)]] * (column not in columns)
                 for place in outside:
-                    labels = [label for cell in place if (label := excel._label(values.get(cell)).lower())]
+                    labels = [label for cell in place if (label := fold_label(excel._label(values.get(cell))))]
                     if known.issuperset(labels) if labels else row <= end[0] + 1 and column <= end[1] + 1:
                         return True
                 return (name, row, column) in repeated
@@ -630,7 +630,7 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options:
     if missing:
         return report
 
-    accounts = {key[0].lower(): key[0] for key in symbols["is"]}
+    accounts = {fold_label(key[0]): key[0] for key in symbols["is"]}
 
     def similar(name: str, names: Any) -> str:
         close = difflib.get_close_matches(name.lower(), [n.lower() for n in names], 1)
@@ -638,7 +638,7 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options:
 
     for symbol, column in _BRIDGE_ACCOUNT_LISTS:
         for name in sorted({key[column] for key in symbols[symbol.lower()]}):
-            if name.lower() not in accounts:
+            if fold_label(name) not in accounts:
                 sheet_name, location = place(symbol)
                 error("unknown_account", sheet_name, f"{location} ('{name}')",
                       f"'{symbol}' names the account '{name}', which is not in the list 'is' ({place('is')[1]}).",
@@ -647,8 +647,8 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options:
         if not any(name.startswith(prefix) for name in accounts):
             error("missing_account", *place("is"), f"There is no {meaning}: no account in 'is' starts with '{prefix}'.",
                   f"Add the {meaning} account; its name has to start with '{prefix}'.")
-    grouped = Counter(key[1].lower() for key in symbols["mapaagr"])
-    kinds = Counter(key[0].lower() for name in ("l", "cap", "lnd", "natres") for key in symbols[name])
+    grouped = Counter(fold_label(key[1]) for key in symbols["mapaagr"])
+    kinds = Counter(fold_label(key[0]) for name in ("l", "cap", "lnd", "natres") for key in symbols[name])
     for low, name in accounts.items():
         if low.startswith("a-") and grouped[low] != 1:
             error("unmapped_account", *place("mapaagr"), f"The activity '{name}' is in {grouped[low]} groups of 'mapaagr' instead of one.",
@@ -674,7 +674,7 @@ def _check_bridge_sam(
 ) -> None:
     sheet = place("SAM0")[0]
     flows = {key: value for key, value in symbols["sam0"].items() if math.isfinite(value) and not is_eps(value)}
-    display = {name.lower(): name for key in symbols["sam0"] for name in key}
+    display = {fold_label(name): name for key in symbols["sam0"] for name in key}
     report.accounts = list(display.values())
     report.account_count = len(display)
     report.total_transactions = math.fsum(map(abs, flows.values()))
@@ -690,7 +690,7 @@ def _check_bridge_sam(
 
     final: dict[str, list[str]] = defaultdict(list)
     for original, account in symbols["mapis"]:
-        final[original.lower()].append(account.lower())
+        final[fold_label(original)].append(fold_label(account))
     for low, name in display.items():
         if len(final[low]) > 1:
             error("undeclared_account", sheet, location(low), f"'mapis' lists the account '{name}' of the SAM {len(final[low])} times ({place('mapis')[1]}).",
@@ -699,8 +699,8 @@ def _check_bridge_sam(
             error("undeclared_account", sheet, location(low), f"The account '{name}' of the SAM is not in 'mapis' ({place('mapis')[1]}).",
                   f"Correct the name, or add it to 'mapis'.{similar(name, [n for n in final if final[n]])} "
                   "If it is a total or a note, leave two empty rows or columns before it; the model reads on across one.", name)
-    for name in {name.lower(): name for key in symbols["labor0"] for name in key}.values():
-        if not final[name.lower()]:
+    for name in {fold_label(name): name for key in symbols["labor0"] for name in key}.values():
+        if not final[fold_label(name)]:
             error("undeclared_account", *place("labor0"), f"The account '{name}' of 'labor0' is not in 'mapis' ({place('mapis')[1]}).",
                   f"Correct the name.{similar(name, [n for n in final if final[n]])}", name)
 
@@ -725,8 +725,8 @@ def _check_bridge_sam(
     received: dict[str, list[float]] = defaultdict(list)
     paid: dict[str, list[float]] = defaultdict(list)
     for (receiver, payer), value in flows.items():
-        received[(final[receiver.lower()] or [receiver.lower()])[0]].append(value)
-        paid[(final[payer.lower()] or [payer.lower()])[0]].append(value)
+        received[(final[fold_label(receiver)] or [fold_label(receiver)])[0]].append(value)
+        paid[(final[fold_label(payer)] or [fold_label(payer)])[0]].append(value)
     for account, names in members.items():
         difference = math.fsum(received[account] + [-value for value in paid[account]])
         report.max_imbalance = max(report.max_imbalance, abs(difference))
@@ -796,7 +796,7 @@ def validate_sam_workbook(
         )
 
     try:
-        if "layout" in map(str.lower, excel._sheet_parts(excel._parts(str(path)))[1]):
+        if "layout" in map(str.lower, excel._sheet_parts(excel.checked_parts(str(path)))[1]):
             return _validate_bridge_workbook(path, balance_tol, options)
         wb_values = openpyxl.load_workbook(path, data_only=True)
         wb_formulas = openpyxl.load_workbook(path, data_only=False)
@@ -928,7 +928,7 @@ def validate_sam_workbook(
                             )
                         )
                         continue
-                    low = code.lower()
+                    low = fold_label(code)
                     if low in seen_acct_rows:
                         issues.append(
                             SamIssue(
@@ -998,7 +998,7 @@ def validate_sam_workbook(
                     continue
                 if label.lower() in _SUMMARY_LABELS:
                     continue
-                row_entries.append((r, label, label.lower()))
+                row_entries.append((r, label, fold_label(label)))
 
             for c in range(2, max_col + 1):
                 label = _clean_label(ws_sam.cell(1, c).value)
@@ -1006,7 +1006,7 @@ def validate_sam_workbook(
                     continue
                 if label.lower() in _SUMMARY_LABELS:
                     continue
-                col_entries.append((c, label, label.lower()))
+                col_entries.append((c, label, fold_label(label)))
 
             if not row_entries or not col_entries:
                 issues.append(

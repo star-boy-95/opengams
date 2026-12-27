@@ -15,6 +15,7 @@ from itertools import product
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError
+from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -225,8 +226,8 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     if key is None:
         return ()
     if isinstance(key, (tuple, list)):
-        return tuple(str(k).lower() for k in key)
-    return (str(key).lower(),)
+        return tuple(fold_label(str(k)) for k in key)
+    return (fold_label(str(key)),)
 
 
 _SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
@@ -342,7 +343,7 @@ class Set:
         self.domain = list(domain or [])
         self.description = description
         self.records: list[Union[str, tuple[str, ...]]] = [
-            tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
+            tuple(fold_label(str(x)) for x in r) if isinstance(r, (tuple, list)) else fold_label(str(r))
             for r in (records or [])
         ]
         container.sets[self.name] = self

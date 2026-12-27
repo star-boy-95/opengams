@@ -36,6 +36,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.exchange import open_data
+from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -1938,10 +1939,10 @@ def _extract_sector_outputs(
             if not math.isfinite(level):
                 continue
             if len(key) >= 2:
-                sector = str(key[0]).lower()
+                sector = fold_label(str(key[0]))
                 year = str(key[-1])
             elif len(key) == 1:
-                sector = str(key[0]).lower()
+                sector = fold_label(str(key[0]))
                 year = ""
             else:
                 continue
@@ -2215,6 +2216,7 @@ def run_sam_sensitivity(
         save(STATE_FILENAME, state)
         _stack.push(partial(_record_end, state, partial(save, STATE_FILENAME, state)))
 
+    check_folder()
     sens_root = rdir / "sensitivity"
     sens_root.mkdir(parents=True, exist_ok=True)
     pert_records: list[dict[str, Any]] = []

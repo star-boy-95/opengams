@@ -20,11 +20,11 @@ import zlib
 from bisect import bisect_right
 from contextlib import contextmanager
 from itertools import pairwise
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol, SymbolTable, is_na
+from opengams.gdx.model import ACRONYM, EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol, SymbolTable, fold_label, is_na
 
 _VERSION = 7
 _BYTE_ORDER = struct.pack("<BHBiBd", 2, 0x1234, 4, 0x12345678, 8, math.pi)
@@ -34,7 +34,6 @@ _BLOCK = 32 * 1024
 _KINDS = ("set", "par", "var", "equ", "alias")  # file type codes
 _NVALS = (1, 1, 5, 5, 0)
 _EQU_BASE = 53
-_ACRONYM = 10.0e300  # finite values from here on encode acronyms
 # value byte -> value; byte 10 announces a double
 _SPECIAL = (UNDF, NA, math.inf, -math.inf, EPS, 0.0, 1.0, -1.0, 0.5, 2.0)
 _IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,62}")
@@ -117,6 +116,18 @@ class _Cursor:
     def str(self) -> str:
         return _decode(self.raw())
 
+    def strings(self, n: int) -> list[str]:
+        buf, pos = self.buf, self.pos
+        out = []
+        for _ in range(n):  # as str(), in line because files hold many of them
+            end = pos + 1 + buf[pos]
+            out.append(_decode(buf[pos + 1:end]))
+            pos = end
+        if pos > len(buf):
+            raise IndexError("string runs past the end")
+        self.pos = pos
+        return out
+
     def count(self, limit: int = _INT_MAX) -> int:
         n = self.int()
         if not 0 <= n <= limit:
@@ -178,24 +189,26 @@ class GdxFile:
         self._file.seek(start)
         if not packed:
             return self._file.read(min(end - start, budget))
-        raw = self._file.read(end - start)
         parts: list[bytes] = []
-        pos = total = 0
-        while pos + 3 <= len(raw) and total < budget:
-            kind, stop = raw[pos], pos + 3 + (raw[pos + 1] << 8 | raw[pos + 2])
-            if stop > len(raw) or kind > 1:
+        total, left = 0, end - start
+        while left >= 3 and total < budget:
+            kind, size = struct.unpack(">BH", self._file.read(3))
+            left -= 3 + size
+            if left < 0 or kind > 1:
                 break  # stale bytes or truncation: the parser notices if anything is missing
-            part = raw[pos + 3:stop]
+            part = self._file.read(size)
             if kind:
+                stream = zlib.decompressobj()
                 try:
-                    part = zlib.decompressobj().decompress(part, _BLOCK + 1)
+                    part = stream.decompress(part, _BLOCK + 1)
                 except zlib.error:
                     break
+                if len(part) <= _BLOCK and not stream.eof:
+                    break  # without its end, the checksum was not compared
             if len(part) > _BLOCK:
                 raise ValueError("compressed block is larger than the format allows")
             parts.append(part)
             total += len(part)
-            pos = stop
         return b"".join(parts)
 
     def _section(self, start: int, mark: str) -> _Cursor:
@@ -223,7 +236,7 @@ class GdxFile:
             raise ValueError("section index not found")
         symbols_at, uels_at, texts_at, acronyms_at, end_at, domains_at = (cur.int64() for _ in range(6))
         sections = (symbols_at, uels_at, texts_at, acronyms_at)
-        if not all(0 < o < self._size for o in sections) or not 0 <= domains_at < self._size:
+        if not all(0 < o < self._size for o in sections) or not (0 <= domains_at < self._size and 0 <= end_at <= self._size):
             raise ValueError("section offset outside the file")
         self._offsets = sorted({*sections, end_at, domains_at})
         positions = set()
@@ -240,7 +253,7 @@ class GdxFile:
             cur.byte()  # has set texts
             text = cur.str()
             packed = bool(cur.byte())
-            if not (0 <= dim <= 20 and code <= 4 and 0 <= records <= _MAX_RECORDS):
+            if not (_IDENT.fullmatch(name) and (0 if code else 1) <= dim <= 20 and code <= 4 and 0 <= records <= _MAX_RECORDS):
                 raise ValueError(f"bad symbol table entry {name!r}")
             domain_nrs.append([cur.int() for _ in range(dim)] if cur.byte() else [])
             for _ in range(cur.count()):
@@ -248,11 +261,15 @@ class GdxFile:
             symbol = GdxSymbol(name, _KINDS[code], dim, text, ["*"] * dim)
             aliased.append(user if code == 4 else 0)
             if code == 0:
-                symbol.subtype = "singleton" if user == 1 else ""
+                types: Mapping[int, str] = {0: "", 1: "singleton"}
             elif code == 2:
-                symbol.subtype = VAR_TYPES[user] if 0 <= user < len(VAR_TYPES) else "unknown"
-            elif code == 3:
-                symbol.subtype = EQU_TYPES.get(user, "e")
+                types = dict(enumerate(VAR_TYPES))
+            else:
+                types = {0: "e", **EQU_TYPES}  # 0: from programs that leave the type out
+            if code in (0, 2, 3):
+                if user not in types:
+                    raise ValueError(f"symbol {name} has the unknown type {user}")
+                symbol.subtype = types[user]
             if code == 4:
                 records = 0
             elif not 0 < position < self._size:
@@ -272,12 +289,13 @@ class GdxFile:
             raise ValueError("duplicate symbol name")
 
         cur = self._section(texts_at, "_SETT_")
-        self._texts = [cur.str() for _ in range(cur.count(_MAX_UELS))]
+        self._texts = cur.strings(cur.count(_MAX_UELS))
         cur.mark("_SETT_")
 
         cur = self._section(uels_at, "_UEL_")
-        self.uels = [cur.str() for _ in range(cur.count(_MAX_UELS))]
+        self.uels = cur.strings(cur.count(_MAX_UELS))
         cur.mark("_UEL_")
+        self._clashes: bool | None = None  # whether labels differ only in case, once records are read
 
         cur = self._section(acronyms_at, "_ACRO_")
         self._acronyms: dict[int, str] = {}
@@ -291,7 +309,7 @@ class GdxFile:
             names = [cur.str() for _ in range(cur.count(_MAX_SYMBOLS))]
             cur.mark("_DOMS_")
         for symbol, numbers in zip(symbols, domain_nrs):
-            if any(not 0 <= n <= len(symbols) for n in numbers):
+            if any(n and not (0 < n <= len(symbols) and symbols[n - 1].kind in ("set", "alias")) for n in numbers):
                 raise ValueError(f"bad domain of symbol {symbol.name!r}")
             if numbers:
                 symbol.domain = [symbols[n - 1].name if n else "*" for n in numbers]
@@ -322,7 +340,14 @@ class GdxFile:
         if self._file.closed:
             raise OpenGAMSError(f"{self.path}: file is closed, cannot load {symbol.name}")
         with self._guard(symbol.name), _no_gc():
-            symbol.records = self._read_records(symbol.dim, *self._info[key])
+            if self._clashes is None:
+                self._clashes = len(set(map(fold_label, self.uels))) < len(self.uels)
+            records = self._read_records(symbol.dim, *self._info[key])
+            if symbol.subtype == "singleton" and len(records) > 1:
+                records = dict([next(iter(records.items()))])  # OpenGAMS 0.4.1 and older wrote such files
+            if self._clashes and len({tuple(map(fold_label, labels)) for labels in records}) < len(records):
+                raise ValueError("two records differ only in case")
+            symbol.records = records
         self._loaded.add(key)
         return symbol
 
@@ -342,11 +367,13 @@ class GdxFile:
             raise ValueError("dimension differs from the symbol table")
         cur.int()  # record count before duplicates were dropped
 
-        mins, widths = [], []
+        mins, lows, widths, highs = [], [], [], []
         for _ in range(dim):
             low, high = cur.int(), cur.int()
             span = high - low + 1
             mins.append(low)
+            lows.append(max(low, 1))  # some writers declare 0..INT_MAX
+            highs.append(high)
             widths.append(1 if 0 < span <= 255 else 2 if 0 < span <= 65535 else 4)
 
         records: dict = {}
@@ -358,7 +385,7 @@ class GdxFile:
         texts = self._texts
         special = _SPECIAL
         unpack_f64, unpack_i32 = _F64.unpack_from, _I32.unpack_from
-        inf, acronym = math.inf, _ACRONYM
+        inf, acronym = math.inf, ACRONYM
         is_set, one_value, five = code == 0, nvals == 1, range(5)
         values = [0.0] * 5
         # element numbers so far; len(labels) is out of range, so a bogus first record fails
@@ -367,6 +394,7 @@ class GdxFile:
         # None until spelled out, so a first record that skips dimensions fails too
         prefix: tuple | None = () if dim < 2 else None
         pos = cur.pos
+        top = highs[-1] if dim else 0
 
         while True:
             first = buf[pos]
@@ -379,6 +407,8 @@ class GdxFile:
             else:  # dimensions from `first` on are spelled out
                 if not first:
                     raise ValueError("bad record code")
+                if last > top and records:  # it only grew since the last dimension was spelled out
+                    raise ValueError("element number above the declared range")
                 for d in range(first - 1, dim):
                     width = widths[d]
                     if width == 1:
@@ -390,9 +420,9 @@ class GdxFile:
                     else:
                         number = unpack_i32(buf, pos)[0]
                         pos += 4
-                    number += mins[d]  # some writers declare 0..INT_MAX, so check each one
-                    if number < 1:
-                        raise ValueError("element number below 1")
+                    number += mins[d]
+                    if not lows[d] <= number <= highs[d]:
+                        raise ValueError("element number outside the declared range")
                     numbers[d] = number
                 last = numbers[-1]
                 if first < dim:
@@ -432,17 +462,25 @@ class GdxFile:
                     values[field] = value
                 records[key] = tuple(values)
 
+        if last > top and records:
+            raise ValueError("element number above the declared range")
         if len(records) != count:
             raise ValueError(f"{len(records)} records where the symbol table says {count}")
         return records
 
     def _acronym(self, value: float) -> float:
-        """The number that the reading program gave the acronym stored as ``value``."""
-        index = round(value / _ACRONYM)
-        name = self._acronyms.get(index) or f"number {index}"
-        if name.lower() not in self.acronyms:
-            raise OpenGAMSError(f"acronym {name} is not declared by the reading program")
-        return _ACRONYM * (self.acronyms.index(name.lower()) + 1)
+        return reader_acronym(value, self._acronyms, self.acronyms)
+
+
+def reader_acronym(value: float, names: Mapping[int, str], reader: Sequence[str]) -> float:
+    """The number that the reading program gave the acronym stored as ``value``; ``names`` are those of the file."""
+    index = round(value / ACRONYM)
+    if not math.isclose(value, index * ACRONYM):
+        raise ValueError(f"impossible value {value!r}")
+    name = names.get(index) or f"number {index}"
+    if name.lower() not in reader:
+        raise OpenGAMSError(f"acronym {name} is not declared by the reading program")
+    return ACRONYM * (reader.index(name.lower()) + 1)
 
 
 def _string(text: str, what: str, limit: int = 255) -> bytes:
@@ -481,7 +519,7 @@ class _Uels:
         if not isinstance(label, str):
             raise OpenGAMSError(f"{what}: element label is not a string: {label!r}")
         text = label.rstrip(_BLANKS)
-        folded = text.lower()
+        folded = fold_label(text)
         nr = self._folded.get(folded)
         if nr is None:
             raw = _string(text, what, 63)
@@ -500,7 +538,7 @@ def _put_value(out: bytearray, value: float, what: str, acronyms: int) -> None:
         out.append(4 if math.copysign(1.0, value) < 0 else 5)
     elif value != value:
         out.append(1 if is_na(value) else 0)
-    elif value >= _ACRONYM and value not in [_ACRONYM * (n + 1) for n in range(acronyms)]:
+    elif value >= ACRONYM and value not in [ACRONYM * (n + 1) for n in range(acronyms)]:
         raise OpenGAMSError(f"{what}: {value!r} is in the range GDX reserves for acronyms")
     else:
         out += _TAGGED_F64.pack(10, value)
@@ -612,7 +650,7 @@ def _write(
         if symbol.name.lower() in names:
             raise OpenGAMSError(f"{what}: defined twice")
         names.add(symbol.name.lower())
-        if symbol.kind not in _KINDS or not 0 <= symbol.dim <= 20:
+        if symbol.kind not in _KINDS or not (1 if symbol.kind == "set" else 0) <= symbol.dim <= 20:
             raise OpenGAMSError(f"{what}: invalid kind {symbol.kind!r} or dimension {symbol.dim}")
         if symbol.kind == "alias":
             if symbol.records:
@@ -661,6 +699,8 @@ def _write(
                 if symbol.subtype not in ("", "singleton"):
                     raise OpenGAMSError(f"{what}: invalid set subtype {symbol.subtype!r}")
                 user = int(symbol.subtype == "singleton")
+                if user and len(symbol.records) > 1:
+                    raise OpenGAMSError(f"{what}: a singleton set has at most one element")
             elif kind == "var":
                 if (symbol.subtype or "free") not in VAR_TYPES:
                     raise OpenGAMSError(f"{what}: invalid variable type {symbol.subtype!r}")
