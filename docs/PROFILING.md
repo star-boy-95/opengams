@@ -54,7 +54,7 @@ IPOPT backend. It exercises nonlinear generation, level updates and CNS verifica
 It does not reproduce the private model's GDX workload or auxiliary solves.
 
 The [benchmark workflow](../.github/workflows/benchmark.yml) compares the same
-fixture and profiler on the current tree and the pinned v0.4.x source on one
+fixture and profiler on the current tree and the pinned v0.4.1 source on one
 runner. After a warm-up per tree, five pairs alternate starting order, each in
 fresh processes. A median candidate/baseline ratio above 1.20 triggers another
 five pairs with reversed starting order. Two medians above 1.20 fail the job.

@@ -80,7 +80,7 @@ jobs:
       - name: Check synthetic timing against the v0.4.x baseline
         shell: bash
         env:
-          BASELINE_SHA: a521b80854e18c787e9ff3ee86378f460e5b6194 # v0.4.x after #105
+          BASELINE_SHA: 706261e86eab313668fd5b294afd25e4e37370bd # v0.4.1
           OMP_NUM_THREADS: "1"
           OPENBLAS_NUM_THREADS: "1"
           MKL_NUM_THREADS: "1"
