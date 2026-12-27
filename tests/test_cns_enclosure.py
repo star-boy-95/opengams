@@ -5,12 +5,63 @@ from decimal import Decimal, localcontext
 from unittest.mock import patch
 
 from opengams import ir
+from opengams.errors import EvaluationError
 from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.precise import PRECISIONS, _post_order, _Rules, precise_interval
 from opengams.lang.runtime import GAMSRuntime
 
 
 class CNSEnclosureTests(unittest.TestCase):
+    def test_solve_records_follow_replaced_context_list(self):
+        source = "Variable x; equation e; e.. x=e=2; model m /all/; solve m using cns;"
+        for check_only in (False, True):
+            with self.subTest(check_only=check_only):
+                rt = GAMSRuntime(check_only=check_only)
+                ctx = rt.run_source(source)
+                old = ctx.solves
+                ctx.solves = []
+                rt.run_source("solve m using cns;")
+                self.assertEqual((len(ctx.solves), len(old)), (1, 1))
+
+        records = []
+        rt = GAMSRuntime(check_only=True, record_solve=records.append)
+        ctx = rt.run_source(source)
+        self.assertEqual(len(records), 1)
+        self.assertEqual(ctx.solves, [])
+
+    def test_original_join_replans_after_set_sizes_change(self):
+        rt = GAMSRuntime()
+        rt.run_source("""
+            Set i /i1*i3/, k /j1*j3/, j(k) /j3/;
+            Variable x(i,k), y;
+            x.fx(i,k)=1;
+            x.fx('i1','j1')=1e160; x.fx('i2','j1')=-1e160;
+            Equation e;
+            e.. y + sum((i,j),x(i,j)) =e= 7;
+        """)
+
+        def residual():
+            row = rt.original_rows("e", {("y", ()): 0}, None)[()]
+            return precise_interval(row, [0.0])
+
+        self.assertEqual(residual(), (-4.0, -4.0))
+        rt.run_source("j(k)=yes;")
+        low, high = residual()
+        self.assertLess(low, -1e32)
+        self.assertGreater(high, 1e32)
+
+    def test_original_compilation_rechecks_literal_membership(self):
+        rt = GAMSRuntime()
+        rt.run_source("""
+            Set i /i1*i2/, j(i) /i1/; Variable y;
+            Parameter p(j); p('i1')=1; Equation e; e.. y=e=p('i1');
+        """)
+        columns = {("y", ()): 0}
+        rt.original_rows("e", columns, None)
+        rt.run_source("j('i1')=no;")
+        with self.assertRaisesRegex(EvaluationError, "is not a member of set 'j'"):
+            rt.original_rows("e", columns, None)
+
     def test_original_compilation_reuses_code_only(self):
         rt = GAMSRuntime()
         rt.run_source("Scalar p / 2 /; Variables x,y; Equation e; e.. p*x =e= y.l; y.l = 1;")

@@ -76,7 +76,7 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
     if found is None:
         return UNKNOWN
     low, high = found
-    if low is high:
+    if low is high and low.is_finite():
         nearest = float(low)
         exact = Decimal(nearest)
         return (math.nextafter(nearest, -math.inf) if exact > low else nearest,
@@ -707,7 +707,8 @@ class _Rules:
         if a[0] == a[1] and b[0] == b[1]:
             return self.down.multiply(a[0], b[0]), self.up.multiply(a[0], b[0])
         # Positive finite products increase in both operands, and directed rounding is monotone.
-        if 0 < a[0] and 0 < b[0] and a[1].is_finite() and b[1].is_finite():
+        if (a[0].is_finite() and b[0].is_finite() and 0 < a[0] and 0 < b[0]
+                and a[1].is_finite() and b[1].is_finite()):
             return self.down.multiply(a[0], b[0]), self.up.multiply(a[1], b[1])
         pairs = [(p, q) if p and q else (_ZERO, _ZERO) for p in a for q in b]  # 0 times an unbounded range is 0
         return min(self.down.multiply(p, q) for p, q in pairs), max(self.up.multiply(p, q) for p, q in pairs)
@@ -715,10 +716,11 @@ class _Rules:
     def div(self, a: _Range, b: _Range) -> _Range:
         if b[0] <= 0 <= b[1]:
             raise _Undecided("division by an interval around 0")
-        if a[0] is a[1] and b[0] is b[1]:
+        if a[0] is a[1] and b[0] is b[1] and a[0].is_finite() and b[0].is_finite():
             return self.down.divide(a[0], b[0]), self.up.divide(a[0], b[0])
         # Positive finite quotients increase in the numerator and decrease in the denominator.
-        if 0 < a[0] and 0 < b[0] and a[1].is_finite() and b[1].is_finite():
+        if (a[0].is_finite() and b[0].is_finite() and 0 < a[0] and 0 < b[0]
+                and a[1].is_finite() and b[1].is_finite()):
             return self.down.divide(a[0], b[1]), self.up.divide(a[1], b[0])
         return (min(self.down.divide(p, q) for p in a for q in b), max(self.up.divide(p, q) for p in a for q in b))
 
@@ -774,7 +776,7 @@ class _Rules:
     def integer_power(self, a: _Range, n: int) -> _Range:
         if n < 0 and a[0] <= 0 <= a[1]:
             raise _Undecided("division by an interval around 0")
-        if a[0] is a[1]:
+        if a[0] is a[1] and a[0].is_finite():
             return self._point_power(a[0], n)
         ends = [self._point_power(end, n) for end in a]
         low, high = min(end[0] for end in ends), max(end[1] for end in ends)
