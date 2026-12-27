@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+import time
 import unittest
 
 from unittest.mock import patch
 
 from opengams import run_gams
 from opengams.ir import ModelStatus, SolveResult, SolveStatus
-from opengams.solvers import ipopt, registry
+from opengams.solvers import ipopt, nlsystem, registry
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
@@ -342,6 +343,30 @@ class IPOPTUnitTests(unittest.TestCase):
             with self.subTest(source=source):
                 _, result = solve(source, solver)
                 self.assertEqual(result.model_status, status, result.message)
+
+    def test_square_models_with_a_dummy_objective(self):
+        # As MANAGE solves its model again after CNS failed. Every feasible point is optimal, so rounding elsewhere is irrelevant
+        model = ("Variables x, y, dummy; Equations e1, e2, o; e1.. x*x/3 - 2*x*(1/3) =e= 1e5; e2.. y =e= (0.1 + 0.2)*x*y - 0.3*x*y + 5; "
+                 "o.. dummy =e= %s; x.l = 500; y.l = 5; Model m /all/; Solve m using dnlp maximizing dummy;")
+        _, result = solve(model % "0")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        _, result = solve(model % "-sqr(y - 5)")
+        self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+        # The equation as written has no 1 in floats, also at the solution
+        _, result = solve("Variables x, dummy; Equations e1, o; e1.. sqr(x) + 1e16 + 1 - 1e16 =e= 5; o.. dummy =e= 0; x.l = 1; "
+                          "Model m /all/; Solve m using nlp maximizing dummy;")
+        self.assertFalse(result.is_optimal, result.message)
+
+    def test_the_time_limit_starts_after_the_equations_are_compiled(self):
+        compile_ = nlsystem.CompiledNLSystem.__init__
+
+        def slow(self, problem):
+            time.sleep(0.3)
+            compile_(self, problem)
+
+        with patch.object(nlsystem.CompiledNLSystem, "__init__", slow):
+            _, result = solve("Variable x; Equation e; e.. sqr(x) =e= 4; x.l = 1; option reslim = 0.2; Model m /all/; Solve m using cns;", "ipopt")
+        self.assertEqual(result.model_status, ModelStatus.SOLVED, result.message)
 
     def test_results_without_a_point(self):
         empty = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.ERROR_UNKNOWN)

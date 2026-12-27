@@ -1106,8 +1106,9 @@ class IPOPTSolver(SolverBackend):
         if problem.problem_type == ProblemType.MCP:
             return _Attempt(self._solve_mcp(problem, t0))
         is_cns = problem.problem_type == ProblemType.CNS
-        deadline = t0 + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
-        session = _Session(problem, deadline)
+        session = _Session(problem, math.inf)
+        # Compiling the equations is model generation, which reslim does not limit in GAMS either
+        deadline = session.deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         run = session.solve(np.array([v.initial for v in problem.variables]))
         # "Acceptable" can still be polished to full convergence. Never certify that status itself.
         if not is_cns and run.status == _ACCEPTABLE and session.iterations < session.iterlim and time.perf_counter() < deadline:
