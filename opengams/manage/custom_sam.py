@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx.model import fold_label
 
 REQUIRED_SHEETS: tuple[str, ...] = ("Accounts", "SAM", "Macro Metadata")
 _EXCEL_ERRORS = {"#NULL!", "#DIV/0!", "#VALUE!", "#REF!", "#NAME?", "#NUM!", "#N/A"}
@@ -608,7 +609,7 @@ def validate_sam_workbook(
                             )
                         )
                         continue
-                    low = code.lower()
+                    low = fold_label(code)
                     if low in seen_acct_rows:
                         issues.append(
                             SamIssue(
@@ -678,7 +679,7 @@ def validate_sam_workbook(
                     continue
                 if label.lower() in _SUMMARY_LABELS:
                     continue
-                row_entries.append((r, label, label.lower()))
+                row_entries.append((r, label, fold_label(label)))
 
             for c in range(2, max_col + 1):
                 label = _clean_label(ws_sam.cell(1, c).value)
@@ -686,7 +687,7 @@ def validate_sam_workbook(
                     continue
                 if label.lower() in _SUMMARY_LABELS:
                     continue
-                col_entries.append((c, label, label.lower()))
+                col_entries.append((c, label, fold_label(label)))
 
             if not row_entries or not col_entries:
                 issues.append(
