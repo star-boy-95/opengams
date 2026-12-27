@@ -765,6 +765,20 @@ class TestProvenance(unittest.TestCase):
         self.root = Path(self._tmp.name)
         self.proj = _build_synthetic_project(self.root)
 
+    def test_record_without_pending_summary(self) -> None:
+        from opengams.manage import runner
+        from opengams.lang.runtime import GAMSRuntime
+
+        def without_hook(**kwargs):
+            kwargs.pop("solve_callback")
+            return GAMSRuntime(**kwargs)
+
+        with mock.patch.object(runner, "GAMSRuntime", without_hook):
+            result = run_project(self.proj, country="SYN", to_year=2015, scenarios=(),
+                                 trust_model=True, skip_preflight=True)
+        record, = result.steps["baseline"].solves
+        self.assertEqual((record["step"], record["model_name"]), ("baseline", "cge"))
+
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
 
