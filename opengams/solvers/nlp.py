@@ -23,11 +23,12 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    STRICT_TOLERANCE,
     constant_objective,
     verify_primal_feasibility,
     without_large_offsets,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl, remap_columns
 from opengams.solvers.base import SolverBackend
 
 
@@ -50,7 +51,33 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 if result.model_status == ModelStatus.OPTIMAL:
                     result.model_status = ModelStatus.LOCALLY_OPTIMAL
                 return result
-        return _center_objective(problem, lambda p: without_large_offsets(p, self._solve))
+        return _center_objective(problem, lambda p: without_large_offsets(p, self._solve_balances))
+
+    def _solve_balances(self, problem: OptimizationProblem) -> SolveResult:
+        # A small demand can fit entirely inside the absolute feasibility tolerance.
+        sizes = {}
+        start = [v.initial for v in problem.variables]
+        for eq in problem.equations:
+            demand = abs(eq.rhs - eq.level_shift)
+            if not 0 < demand < math.sqrt(STRICT_TOLERANCE) or eq.sense == EqSense.FREE:
+                continue
+            try:
+                slopes = eq.all_slopes(start)
+            except (ArithmeticError, EvaluationError, ValueError):
+                continue
+            if problem.objective_col not in slopes:
+                for j, a in slopes.items():
+                    if a and 0 < demand / abs(a) < math.sqrt(STRICT_TOLERANCE):
+                        sizes[j] = max(sizes.get(j, 0.0), demand / abs(a))
+        if not sizes or constant_objective(problem) or any(eq.nl_node is None and eq.nl_eval for eq in problem.equations):
+            return self._solve(problem)
+        result = self._solve(_in_units(problem, start, sizes))
+        for j, size in sizes.items():
+            if result.primal:
+                result.primal[j] *= size
+            if result.reduced_costs:
+                result.reduced_costs[j] /= size
+        return result
 
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
@@ -996,6 +1023,12 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         has_feasible_large_descent = False
         cur_min_obj = sense_sign * obj_val
         base_vraw, base_vscl = compute_violations(x)
+
+        def relaxation_cost(point: list[float]) -> float:
+            # Charge the trial for relaxing a binding row, even inside feasibility tolerance.
+            return sum(max(0.0, sense_sign * duals[eq.row] * (eq.eval_residual(x)[0] - eq.eval_residual(point)[0]))
+                       for eq, _, _ in active if duals[eq.row])
+
         ray_checks_done = 0
         large_checks_done = 0
 
@@ -1121,7 +1154,10 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                         and (g_big_vec[j] * d_sign) < 0.0
                                         and abs(0.5 * (g_cur_j + g_big_vec[j]) * big_delta) > 1e-5
                                     )
-                                    if val_big_ok or grad_big_ok:
+                                    if (val_big_ok or grad_big_ok) and max(
+                                        cur_min_obj - po_big if val_big_ok else 0.0,
+                                        abs(0.5 * (g_cur_j + g_big_vec[j]) * big_delta) if grad_big_ok else 0.0,
+                                    ) > imp_tol + relaxation_cost(xp_big):
                                         has_feasible_large_descent = True
                                 break
                         except (EvaluationError, OverflowError, ValueError):
@@ -1199,6 +1235,27 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         )
 
 
+def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, float]) -> OptimizationProblem:
+    """The same model with x[col] = sizes[col] * u[col], starting at x. Rows, and so their marginals, are unchanged."""
+    written = {col: NLBinOp("*", NLConst(size), NLVar(col)) for col, size in sizes.items()}
+    rows: list[EquationIR] = []
+    for eq in problem.equations:
+        if eq.nl_node is not None:
+            used = eq.nl_node.referenced_vars()
+            if used & sizes.keys():
+                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
+                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
+        elif eq.linear_coeffs.keys() & sizes.keys():
+            eq = replace(eq, linear_coeffs={col: c * sizes.get(col, 1.0) for col, c in eq.linear_coeffs.items()}, exact=None)
+        rows.append(eq)
+    variables = [
+        replace(v, lower=v.lower / sizes.get(v.col, 1.0), upper=v.upper / sizes.get(v.col, 1.0),
+                initial=x[v.col] / sizes.get(v.col, 1.0))
+        for v in problem.variables
+    ]
+    return replace(problem, variables=variables, equations=rows)
+
+
 def _center_objective(problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]) -> SolveResult:
     """Remove a large additive constant before comparing objectives. Subtracting it after evaluation loses the gain."""
     if not any(eq.nl_node is not None and math.ulp(eq.level_shift - eq.rhs) > 1e-6 for eq in problem.equations):
@@ -1210,19 +1267,7 @@ def _center_objective(problem: OptimizationProblem, solve: Callable[[Optimizatio
     shift = eq.level_shift - eq.rhs
     if math.ulp(shift) <= 1e-6:
         return solve(problem)
-    # Only additive terms contribute to level_shift. Keep constants inside functions and products intact.
-    centered: dict[int, NLNode] = {}
-    for node in eq.nl_node._post_order():
-        if isinstance(node, NLConst):
-            node0: NLNode = NLConst(0.0)
-        elif type(node) is NLBinOp and node.op in ("+", "-"):
-            node0 = NLBinOp(node.op, centered[id(node.left)], centered[id(node.right)])
-        elif type(node) is NLUnaryOp and node.op == "-":
-            node0 = NLUnaryOp("-", centered[id(node.arg)])
-        else:
-            node0 = node
-        centered[id(node)] = node0
-    node = centered[id(eq.nl_node)]
+    node = _without_constant(eq.nl_node)
     equations = list(problem.equations)
     equations[row] = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None, level_shift=0.0, rhs=0.0)
     result = solve(replace(problem, equations=equations))
@@ -1233,6 +1278,22 @@ def _center_objective(problem: OptimizationProblem, solve: Callable[[Optimizatio
         if result.equation_levels:
             result.equation_levels[row] = eq.eval_residual(result.primal)[0] + eq.rhs
     return result
+
+
+def _without_constant(root: NLNode) -> NLNode:
+    """Drop additive constants, keeping those inside functions and products intact."""
+    centered: dict[int, NLNode] = {}
+    for node in root._post_order():
+        if isinstance(node, NLConst):
+            node0: NLNode = NLConst(0.0)
+        elif type(node) is NLBinOp and node.op in ("+", "-"):
+            node0 = NLBinOp(node.op, centered[id(node.left)], centered[id(node.right)])
+        elif type(node) is NLUnaryOp and node.op == "-":
+            node0 = NLUnaryOp("-", centered[id(node.arg)])
+        else:
+            node0 = node
+        centered[id(node)] = node0
+    return centered[id(root)]
 
 
 def _nearby_slopes(eq: EquationIR, x: list[float], problem: OptimizationProblem, step: float, uneven: bool = True) -> dict[int, float]:

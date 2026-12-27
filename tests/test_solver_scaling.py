@@ -82,6 +82,81 @@ def level(context, result, name):
 
 
 class BuiltinStoppingTests(unittest.TestCase):
+    def test_descent_at_a_kink_is_independent_of_the_offset(self):
+        for offset in (0, 1, 1e14):
+            for factor in (1, 4):
+                _, r = solve(f"Variables x,y,w,z; Equations o,g; o.. z=e={offset}+sqr(w)+sqr(y)-max(0,{factor}*w*y); "
+                             "g.. x+y=e=0; w.lo=-1; w.up=1; y.lo=-1; y.up=1; option iterlim=200; "
+                             "Model m /all/; Solve m using dnlp min z;", "auglag")
+                self.assertEqual(r.is_optimal, factor == 1, r.message)
+
+    def test_fallback_checks_the_backend_that_returned_the_point(self):
+        for kind, backend in (("nlp", registry.SCIPSolver), ("qcp", registry.ClarabelSolver)):
+            with (patch.object(IPOPTSolver, "is_available", return_value=False),
+                  patch.object(registry.SCIPSolver, "is_available", return_value=kind == "nlp"),
+                  patch.object(registry.ClarabelSolver, "is_available", return_value=True),
+                  patch.object(backend, "solve", side_effect=SolverError("not supported"))):
+                for factor in (1, 4):
+                    _, r = solve(f"Set i /1*500/; Variables x,y,w,z; Equations o,g(i); "
+                                 f"o.. z=e=sqr(w)+sqr(y)-max(0,{factor}*w*y); g(i).. x+y=e=0; "
+                                 "w.lo=-1; w.up=1; y.lo=-1; y.up=1; option iterlim=200; "
+                                 f"Model m /all/; Solve m using {kind} min z;")
+                    self.assertEqual(r.solver_name, "auglag")
+                    self.assertEqual(r.is_optimal, factor == 1, r.message)
+
+    def test_local_minimum_before_a_barrier(self):
+        for sign in (1, -1):
+            _, r = solve(f"Variables x,y,z; Equations o,g; o.. z=e={sign}*sqr(x-10000)*(1-2*(x-10000)); "
+                         "g.. x+2*y=e=10000; x.l=10000; x.lo=10000; x.up=10005; option iterlim=100; "
+                         "Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertEqual(r.is_optimal and r.objective_value == 0, sign == 1, r.message)
+
+    def test_descent_persists_in_flat_valleys(self):
+        for expression in ("sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,10)+power(y,10)",
+                           "0.001*(cos(x)-1+0.5*sqr(0.5*x))+power(x,4)",
+                           "-0.001*(cos(x)-1+0.5*sqr(x))+power(x,6)+power(y,6)+0.1*power(w,6)"):
+            _, r = solve(f"Variables x,y,w,z; Equation o; o.. z=e={expression}; "
+                         "Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertFalse(r.is_optimal and r.objective_value == 0, r.message)
+
+    def test_cost_of_relaxing_a_binding_production_constraint(self):
+        for production, cost, optimum in (("sqrt(x*y)", "4*x+y", 40000),
+                                          ("sqr(0.4*sqrt(x)+0.6*sqrt(y))", "x+y", 1e4*325/169)):
+            context, r = solve(f"Positive Variables x,y; Variable z; Equations o,b; o.. z=e=1e6*({cost}); "
+                               f"b.. {production}=g=0.01; x.lo=1e-6; y.lo=1e-6; x.l=0.01; y.l=0.01; "
+                               "option iterlim=250; Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(r.objective_value / optimum, 1, places=5)
+            slack = replace(r, primal=[r.objective_value * 2, 0.02, 0.04])
+            self.assertIn("slack", registry._optimality_failure(context.solves[-1].problem, slack))
+
+    def test_large_marginal_on_a_binding_linear_constraint(self):
+        context, r = solve("Variables x,y,z; Equations e,g; e.. z=e=-100*(-power(x,1)*power(x,2)"
+                           "+2*power(x,2)*power(y,1)-0.5*power(x,3)+power(x,2)*power(y,1)"
+                           "+0.1*power(x,4)+0.01*power(y,4)); g.. x+y=g=0; "
+                           "Model m /all/; Solve m using nlp max z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(level(context, r, "x"), 13.5 / 0.44)
+        self.assertAlmostEqual(level(context, r, "y"), -13.5 / 0.44)
+
+    def test_tiny_demand_must_be_met(self):
+        for q in (1e-6, 1e-5):
+            context, r = solve(f"Positive Variables x,y; Variable z; Equations o,b; o.. z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/{q}); "
+                               f"b.. x+y=e={q}; x.lo=1e-10; y.lo=1e-10; x.l={0.4*q}; y.l={0.6*q}; "
+                               "option iterlim=250; Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(level(context, r, "x") / q, 2/3, places=6)
+            self.assertAlmostEqual(r.objective_value / (1e9*q), 5/3, places=6)
+            wrong = replace(r, primal=[0.20003, 1e-10, 1e-10])
+            self.assertIn("balance", registry._optimality_failure(context.solves[-1].problem, wrong))
+
+        context, r = solve("Positive Variables x,y; Variable z; Equations o,b; o.. z=e=4*x+y; "
+                           "b.. sqrt(x*y)=g=1e-6; x.lo=1e-10; y.lo=1e-10; x.l=1e-6; y.l=1e-6; "
+                           "option iterlim=250; Model m /all/; Solve m using nlp min z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(level(context, r, "x") / 1e-6, 0.5, places=5)
+        self.assertAlmostEqual(r.objective_value / 1e-6, 4, places=4)
+
     def test_refit_cancelling_duals_in_the_original_units(self):
         context, r = solve("Variables x,y,z; Equations o,a,b; o.. z=e=1e-6*(sqr(x)+sqr(y)); "
                            "a.. x+y=e=5; b.. 2*x+2*y=e=10; x.l=2.5; y.l=2.5; "
@@ -275,6 +350,22 @@ class BuiltinStoppingTests(unittest.TestCase):
             self.assertEqual(complementarity_failures(p, [1e14, 1.0]), [])
             if r.is_optimal:
                 self.assertAlmostEqual(level(context, r, "x"), 1)
+
+    def test_indirectly_pinned_coordinates_and_nonlinear_rounding(self):
+        for solver in (None, "mcp"):
+            context, r = solve("Positive Variable x; Variables y,v; Equations a,b,c; "
+                               "a.. y+x=e=(1e16+1-1e16)*x+1e-8*(1-x)+1e9; b.. y+v=e=1e9; c.. v=e=0; "
+                               "y.l=1e9; Model m /all/; Solve m using cns;", solver)
+            p = context.solves[-1].problem
+            self.assertEqual(complementarity_failures(p, [1e9, 1, 0]), [])
+            self.assertNotEqual(complementarity_failures(p, [1e9, 0, 0]), [])
+            if r.is_optimal:
+                self.assertAlmostEqual(level(context, r, "x"), 1)
+            for fn, inv in (("sqr", "sqrt"), ("exp", "log")):
+                context, r = solve(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{fn}(y)=e=2; "
+                                   f"b.. x=e=0; y.l={inv}(2); Model m /all/; Solve m using cns;", solver)
+                self.assertTrue(r.is_optimal, r.message)
+                self.assertNotEqual(complementarity_failures(context.solves[-1].problem, [0, r.primal[1]+1e-8]), [])
 
     def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
         context, result = solve(SAVING, "auglag")

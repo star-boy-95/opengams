@@ -34,7 +34,7 @@ from opengams.ir import (
     without_large_offsets,
     zero_tolerance,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.solvers._ipopt_capi import (
     IpoptCProblem,
     IpoptLibraryError,
@@ -43,7 +43,7 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.mcp import mcp_result, start_point
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _nearby_slopes
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _in_units, _nearby_slopes
 
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
@@ -989,27 +989,6 @@ def _variable_sizes(problem: OptimizationProblem, x: list[float]) -> dict[int, f
     if any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
         return {}  # a row without its expression cannot be rewritten
     return {col: size for col, size in sizes.items() if 100.0 < size < math.inf}
-
-
-def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, float]) -> OptimizationProblem:
-    """The same model with x[col] = sizes[col] * u[col], starting at x. Rows, and so their marginals, are unchanged."""
-    written = {col: NLBinOp("*", NLConst(size), NLVar(col)) for col, size in sizes.items()}
-    rows: list[EquationIR] = []
-    for eq in problem.equations:
-        if eq.nl_node is not None:
-            used = eq.nl_node.referenced_vars()
-            if used & sizes.keys():
-                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
-                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
-        elif eq.linear_coeffs.keys() & sizes.keys():
-            eq = replace(eq, linear_coeffs={col: c * sizes.get(col, 1.0) for col, c in eq.linear_coeffs.items()}, exact=None)
-        rows.append(eq)
-    variables = [
-        replace(v, lower=v.lower / sizes.get(v.col, 1.0), upper=v.upper / sizes.get(v.col, 1.0),
-                initial=x[v.col] / sizes.get(v.col, 1.0))
-        for v in problem.variables
-    ]
-    return replace(problem, variables=variables, equations=rows)
 
 
 def recheck_minimum(

@@ -19,6 +19,7 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    accurate_residual,
     check_constant_rows,
     constant_objective,
     misjudged_rows,
@@ -35,7 +36,7 @@ from opengams.solvers.ipopt import IPOPT_FIRST_ITERS, IPOPTSolver, SolveTimer, r
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _least_residual
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _least_residual, _without_constant
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
 
@@ -144,7 +145,15 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> st
             multipliers = [d * scale for d in duals]
             multipliers.insert(row, 1.0 / coef)
     terms = [[float(v.col == problem.objective_col)] for v in problem.variables]
+    relaxation = 0.0
+    objective_scale = 0.0
     for eq, dual in zip(problem.equations, multipliers):
+        if eq.is_linear and eq.rhs and eq.sense == EqSense.EQ and problem.objective_col not in eq.linear_coeffs:
+            error = abs(accurate_residual(eq, x)[0])
+            scale = max(abs(eq.rhs), sum(abs(a * x[j]) for j, a in eq.linear_coeffs.items()))
+            if error > 1e-4 * scale:
+                return f"material balance error on {eq.full_name}"
+            relaxation += abs(dual) * error
         if not dual or eq.sense == EqSense.FREE:
             continue
         if eq.sense != EqSense.EQ:
@@ -152,8 +161,13 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> st
                 return f"wrong multiplier sign on {eq.full_name}"
             if sign * dual * eq.eval_residual(x)[0] > 1e-4 * max(1.0, abs(dual)):
                 return f"nonzero multiplier on slack row {eq.full_name}"
-        for j, slope in eq.all_slopes(x).items():
+        slopes = eq.all_slopes(x)
+        if problem.objective_col in slopes:
+            objective_scale += sum(abs(dual * g * x[j]) for j, g in slopes.items() if j != problem.objective_col)
+        for j, slope in slopes.items():
             terms[j].append(-dual * slope)
+    if relaxation > 1e-4 * max(1.0, objective_scale):
+        return "balance errors materially change the objective"
     for v, column in zip(problem.variables, terms):
         if v.lower == v.upper:
             continue
@@ -173,6 +187,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> 
     row, coef, rest = _find_eliminable_obj_eq(problem)
     if row is None or rest is None:
         return False
+    rest = _without_constant(rest)
     base, grad = rest.eval_and_grad(x, flat=0.0)
     free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
     rows = [eq for eq in problem.equations if eq.row != row and eq.sense != EqSense.FREE]
@@ -197,23 +212,30 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> 
             downhill = sign * sum(slope.get(j, 0.0) * d for j, d in direction.items()) / coef
             if downhill <= 0:
                 return False
-            if sign * (value - base) / coef <= max(64 * math.ulp(base) / abs(coef), 1e-6 * min(1.0, abs(base / coef))):
+            gain = sign * (value - base) / coef
+            if gain <= 0:
                 # On a rounded plateau the derivative can still show a steepening descent.
+                rounding = 64 * math.ulp(max(1.0, abs(value - base))) / abs(coef)
                 start = sign * sum(grad.get(j, 0.0) * d for j, d in direction.items()) / coef
-                if value != base or not 0 < start < downhill:
+                if gain < -rounding or not 0 <= start < downhill:
                     return False
-            trial[problem.objective_col] = -value / coef
+            trial[problem.objective_col] = x[problem.objective_col] - sign * gain
             return all((eq.eval_residual(trial)[0] == 0 if eq.sense == EqSense.EQ else
                         eq.eval_residual(trial)[0] * (1 if eq.sense == EqSense.LE else -1) <= 0) for eq in rows)
         except (ArithmeticError, EvaluationError, ValueError):
             return False
 
+    def descends(direction: dict[int, float]) -> bool:
+        # A farther point may be in another basin. Demand downhill steps back toward x.
+        return all(falls({j: scale * d for j, d in direction.items()}) for scale in (1.0, 0.1, 0.01))
+
     for j in free:
         v = problem.variables[j]
-        step = min(1e-4 * max(1.0, abs(x[j])), (v.upper - v.lower) / 2)
+        step = min(max(1e-4, 128 * math.ulp(x[j])), (v.upper - v.lower) / 2)
         for d in (step, -step):
             # Distinguish a flat power close to its minimum from continued descent.
-            if falls({j: d}) and (not grad.get(j) or x[j] in (v.lower, v.upper) or falls({j: 100 * d})):
+            if descends({j: d}) and (not grad.get(j) or x[j] in (v.lower, v.upper)
+                                    or falls({j: math.copysign(0.01 * max(1.0, abs(x[j])), d)})):
                 return True
     # Use the same angles as IPOPT when the gradient vanishes in a small model.
     if 2 <= len(free) <= 3 and not any(grad.values()):
@@ -221,7 +243,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> 
             for other in free[:k]:
                 for degrees in range(5, 360, 5):
                     angle = math.radians(degrees)
-                    if falls({j: 1e-4 * math.cos(angle), other: 1e-4 * math.sin(angle)}):
+                    if descends({j: 1e-4 * math.cos(angle), other: 1e-4 * math.sin(angle)}):
                         return True
     return False
 
@@ -582,8 +604,8 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        check_nlp = backend.name in ("ipopt", "auglag") and problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
-        initial = _at_kink(problem) if check_nlp and problem.num_vars <= 50 else None
+        nonlinear = problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
+        initial = _at_kink(problem) if nonlinear and problem.num_vars <= 50 and backend.name in ("ipopt", "auglag") else None
         if initial is not None:
             result = initial
         elif is_auto and backend.name == "scip" and problem.problem_type in (
@@ -663,7 +685,7 @@ class SolverRegistry:
                     f"{prefix}Post-solve feasibility gate failed "
                     f"(max violation={max_viol:.3e}): {feas_msg}"
                 )
-            elif check_nlp:
+            elif nonlinear and backend.name in ("ipopt", "auglag"):
                 try:
                     failure = _optimality_failure(problem, result)
                 except (ArithmeticError, EvaluationError, ValueError):

@@ -655,9 +655,31 @@ def _may_lose_coefficient(eq: EquationIR) -> bool:
     return False
 
 
+def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: Interval) -> bool:
+    """Can a last-digit change in an unpinned coordinate bracket zero in the written row?"""
+    pinned = {v.col for v in problem.variables if v.lower == v.upper}
+    rows = [set(row.linear_coeffs) for row in problem.equations
+            if row is not eq and row.is_linear and row.sense == EqSense.EQ]
+    while True:
+        before = len(pinned)
+        for cols in rows:
+            if len(left := cols - pinned) == 1:
+                pinned.update(left)
+        if len(pinned) == before:
+            break
+    for j in eq.all_slopes(list(x)).keys() - pinned:
+        v = problem.variables[j]
+        trial = list(x)
+        for bound in (v.lower, v.upper):
+            trial[j] = math.nextafter(x[j], bound)
+            low, high = residual_interval(eq, trial)
+            if high <= 0 <= residual[0] or residual[1] <= 0 <= low:
+                return True
+    return False
+
+
 def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: bool = False) -> Optional[str]:
     """A lost coefficient may be invisible at x, yet set the tolerance for its own row."""
-    pinned = None
     nearby = []
     for v in problem.variables:
         value = x[v.col]
@@ -677,14 +699,6 @@ def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: 
                     # Only a small move in the column with the lost slope can excuse a residual.
                     tolerance = min(tolerance, STRICT_TOLERANCE * max(0.0, low, -high))
             differs = tolerance < STRICT_TOLERANCE
-            if differs:
-                # A value like 1/3 needs rounding room. A column fixed exactly by
-                # another row cannot move to absorb a lost coefficient.
-                if pinned is None:
-                    pinned = {j for row in problem.equations if row.sense == EqSense.EQ and row.is_linear
-                              and len(row.linear_coeffs) == 1 for j in row.linear_coeffs}
-                tolerance += sum(max(abs(a), abs(b)) * math.ulp(x[j]) for j, (a, b) in affine[1].items()
-                                 if j >= 0 and j not in pinned and problem.variables[j].lower < problem.variables[j].upper)
         else:
             tolerance = 0.0
             try:
@@ -698,8 +712,11 @@ def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: 
             except (OpenGAMSError, ArithmeticError, ValueError):
                 differs = strict
         if differs:
+            if strict:
+                return eq.full_name
             allowed = (-INF if eq.sense == EqSense.LE else -tolerance, INF if eq.sense == EqSense.GE else tolerance)
-            if strict or not _settle(residual_interval(eq, x), allowed):
+            interval = residual_interval(eq, x)
+            if not _settle(interval, allowed) and not _rounds_to_solution(problem, eq, x, interval):
                 return eq.full_name
     return None
 
