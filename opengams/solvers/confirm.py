@@ -22,7 +22,7 @@ _SECONDS, _SHARE = 30.0, 0.05  # a proof may take this share of the time the sol
 _SECONDS_PER_TERM = 2e-5  # that one takes on a slow machine
 _FEASIBLE = Fraction(1, 10**6)  # of the largest term of a row
 _FLOOR = Fraction(1, 10**6)  # rows whose terms are all smaller hold to a millionth of this
-_ROUNDING = Fraction(1, 2**52)  # a unit in the last place, for coefficients and totals that a model calculates
+_ROUNDING = Fraction(1, 2**51)  # 2 units in the last place, for coefficients and totals that a model calculates
 
 _ZERO, _ONE = Fraction(0), Fraction(1)
 _Slopes = dict[int, Fraction]
@@ -350,15 +350,17 @@ class _Proof:
 def _cancels(equations: list[tuple[_Slopes, Fraction]], mix: _Slopes, terms: _Slopes, rhs: Fraction) -> bool:
     """Whether a combination of equations leaves nothing in any coefficient, nor in the constant, but rounding.
 
-    Each rest is compared with the numbers that it is a sum of, so the units of rows and columns do not matter.
+    A rest must be within rounding of each coefficient that it is a sum of, whatever the units of rows and columns. Compared
+    with the largest or with their sum, a large coefficient that cancels anyway could hide a small one that does not.
     """
-    sizes, total = dict.fromkeys(terms, 0.0), 0.0
+    least, total = dict.fromkeys(terms, math.inf), 0.0
     for number, weight in mix.items():
         slopes, constant = equations[number]
         total += abs(float(weight * constant))
-        for col in slopes.keys() & sizes.keys():
-            sizes[col] += abs(float(weight * slopes[col]))
-    return abs(rhs) <= float(_ROUNDING) * total and all(abs(value) <= float(_ROUNDING) * sizes[col] for col, value in terms.items())
+        if weight:
+            for col in slopes.keys() & least.keys():
+                least[col] = min(least[col], abs(float(weight * slopes[col])))
+    return abs(rhs) <= float(_ROUNDING) * total and all(abs(value) <= float(_ROUNDING) * least[col] for col, value in terms.items())
 
 
 def _eliminate(
@@ -503,7 +505,7 @@ def _at_targets(model: _Model, points: tuple[list[float], ...], deadline: float)
         x = [Fraction(float(targets.get(col, value))) for col, value in enumerate(model.bounded(point))]
         sizes = {index: abs(row.constant) + sum(abs(c * x[col]) for col, c in row.slopes.items()) for index, row in model.rows.items()}
         if not all(v.lower <= value <= v.upper for v, value in zip(model.variables, x)) or any(
-            row.violation(x) > min(Fraction(1, 10**13), 4 * _ROUNDING * sizes[index]) for index, row in model.rows.items()
+            row.violation(x) > min(Fraction(1, 10**13), 2 * _ROUNDING * sizes[index]) for index, row in model.rows.items()
         ):
             continue
         try:

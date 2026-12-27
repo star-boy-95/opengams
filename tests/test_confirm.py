@@ -200,6 +200,21 @@ class ProofTests(unittest.TestCase):
                               primal=[v.initial for v in problem.variables])
         self.assertIsNone(confirm.confirm_result(problem, refused, 0.0))
 
+    def test_large_coefficients_that_cancel_hide_no_small_one(self):
+        """y is 2 or 1.85, not its target of 1. The parts that say so are small beside the coefficients of the first two rows."""
+        for rows in (
+            "a.. x + v + y =e= 103; b.. x + (1 + 2**(-13))*v + y =e= 103 + 100*2**(-13); c.. v + y + w =e= 102; "
+            "d.. 2*v + (1 + 2**(-44))*y + w =e= 202 + 2**(-43);",
+            "a.. x + v + 1000*y =e= 1102; b.. x + 2*v + 1000*y =e= 1202; c.. v + 1e-13*y =e= 100 + 1.9e-13; d.. w =e= 1;",
+        ):
+            with self.subTest(rows):
+                problem = instantiate(f"""Variables z, x, v, y, w; Equations e, a, b, c, d; x.l = 2; v.l = 100; y.l = 1; w.l = 1;
+                    e.. z =e= sqr(x - 2) + sqr(v - 100) + 1e6*sqr(y - 1) + sqr(w - 1); {rows}
+                    Model m /all/; option iterlim = 0; Solve m using NLP min z;""")
+                refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                      primal=[v.initial for v in problem.variables])
+                self.assertIsNone(confirm.confirm_result(problem, refused, 0.0))
+
     def test_the_units_of_the_objective_do_not_decide(self):
         for factor in ("1", "1e-10", "1e-6", "1e6"):
             with self.subTest(factor=factor):
