@@ -8,11 +8,12 @@ import io
 import math
 import os
 import re
-import tempfile
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any, Optional, Sequence
+from types import MappingProxyType
+from typing import Any, Mapping, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx import excel
@@ -100,9 +101,6 @@ SMALL_FORM = (
     "workbook, which has a sheet 'Layout'. To get one to fill in: opengams manage sam-template PROJECT/inputs/my_sam.xlsx, "
     "with your project folder as PROJECT."
 )
-
-# Largest difference between row and column total of an account that a model without a scale of its own gets to read
-ACCEPTED_IMBALANCE = 1e-4
 
 _TRUE_TOKENS = {"yes", "y", "true", "1", "allow", "allowed"}
 _FALSE_TOKENS = {"no", "n", "false", "0", "disallow", "disallowed"}
@@ -469,23 +467,36 @@ def _bridge_command() -> Any:
     return excel._parse("gdxxrw i=bridge.xlsx o=bridge.gdx dSetText=Yes index=Layout!B4 MaxDupeErrors=100", str)
 
 
-def read_bridge_workbook(path: Path) -> tuple[dict[str, dict[tuple[str, ...], Any]], list[str]]:
-    """Read a bridge workbook as the model does: ``{symbol: records}`` and the warnings."""
-    from opengams.gdx.exchange import open_data
+def _read_tables(book: Any, entries: Sequence[Any], notes: _Notes) -> tuple[dict[str, dict], dict[str, dict], set]:
+    """Read tables as the model does: ``{table: {labels: value}}``, ``{table: {labels: cell}}`` and the cells whose labels were used before."""
+    symbols: dict[str, dict] = defaultdict(dict)
+    places: dict[str, dict] = defaultdict(dict)
+    repeated = set()
+    for entry in entries:
+        low = entry.name.lower()
+        cells: list[tuple[int, int]] = []
+        records = excel._read(book, entry, {**_bridge_command().opts, **entry.opts}, notes, cells)[1]
+        symbols[low], places[low]  # also if it is empty
+        for (key, value), cell in zip_longest(records, cells):
+            folded = tuple(label.lower() for label in key)
+            if folded not in places[low]:  # the first one counts
+                places[low][folded] = cell
+                symbols[low][key] = value
+            elif cell:
+                repeated.add((book.sheet(excel._range(entry.opts["rng"])[0]).name, *cell))
+    return symbols, places, repeated
 
-    notes = _Notes()
-    with tempfile.TemporaryDirectory(prefix="opengams-bridge-") as work:
-        target = os.path.join(work, "bridge.gdx")
-        excel._to_gdx(str(path), target, _bridge_command(), notes)
-        data = open_data(target)
-        try:
-            return {name.lower(): dict(data.load(name).records) for name in data.symbols}, notes[:-1]  # the last one sums up
-        finally:
-            data.close()
+
+def read_base_year(path: Path) -> Optional[int]:
+    """The year in the table BaseYear of a bridge workbook."""
+    book, command = excel._Book(str(path)), _bridge_command()
+    excel._index(book, command.opts["index"], command, _Notes())
+    years = _read_tables(book, [entry for entry in command.entries if entry.name.lower() == "baseyear"], _Notes())[0]["baseyear"]
+    return int(year) if len(years) == 1 and (year := next(iter(years))[0]).isdigit() else None
 
 
-def _check_layout(book: Any, error: Any) -> list[tuple[Any, int]]:
-    """The tables that the sheet Layout lists, each with its row there, after a check of the cells that describe them."""
+def _check_layout(book: Any, error: Any, notes: _Notes) -> list[Any]:
+    """The tables that the sheet Layout lists, after a check of the cells that describe them."""
     sheet = book.sheet("Layout")
     heads = {_clean_label(sheet.values.get((4, column))).lower(): column for column in range(5, 9)}
     columns = {head: heads[head] for head in ("rdim", "cdim", "dim") if head in heads}
@@ -507,9 +518,12 @@ def _check_layout(book: Any, error: Any) -> list[tuple[Any, int]]:
     if not fine:
         return []
     command = _bridge_command()
-    excel._index(book, command.opts["index"], command, _Notes())
-    tables = [(entry, rows[entry.name.lower()]) for entry in command.entries]
-    for entry, row in tables:
+    excel._index(book, command.opts["index"], command, notes)
+    for entry in command.entries:
+        row = rows[entry.name.lower()]
+        if "rng" not in entry.opts:
+            error("layout_cell", "Layout", _cell_ref("Layout", row, 4), f"The place of '{entry.name}' is missing.",
+                  "Type the sheet and the first cell, as in SAM!A1.")
         wanted = _BRIDGE_SYMBOLS.get(entry.name.lower())
         try:
             given: Any = excel._dimensions(entry)
@@ -520,37 +534,64 @@ def _check_layout(book: Any, error: Any) -> list[tuple[Any, int]]:
             error("layout_cell", "Layout", _cell_ref("Layout", row, (wrong or [5])[0]),
                   f"The numbers of label columns (rdim) and label rows (cdim) do not fit the table '{entry.name}'.",
                   f"Type rdim {wanted[0]} and cdim {wanted[1]}, and leave dim blank." if wanted else "Make dim the sum of rdim and cdim.")
-    return tables
+    return command.entries
 
 
-def _numbers_of(book: Any, entry: Any, records: dict[tuple[str, ...], Any]) -> tuple[dict[tuple[str, ...], tuple[int, int]], set, set]:
-    """Which cell gave each record of a table, and all cells with a number in its area, and those of them that were read."""
-    name, top, left, last_row, last_column = excel._range(entry.opts["rng"])
-    values = book.sheet(name).values
-    rdim, cdim = excel._dimensions(entry)
-    cells: dict[tuple[str, ...], tuple[int, int]] = {}
-    area = set()
-    keys = {tuple(label.lower() for label in key) for key in records}
-    for row, column in sorted(values):
-        if row < top + cdim or column < left + rdim or row > (last_row or row) or column > (last_column or column):
-            continue
-        value = values[row, column]
-        if isinstance(value, (int, float)) and not isinstance(value, bool) and value:
-            area.add((row, column))
-        labels = [(row, c) for c in range(left, left + rdim)] + [(r, column) for r in range(top, top + cdim)]
-        key = tuple(excel._label(values.get(cell)).lower() for cell in labels)
-        if key in keys and (value or isinstance(value, str)):
-            cells.setdefault(key, (row, column))  # of two cells with the same labels, the first one counts
-    return cells, area, area & set(cells.values())
+def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, repeated: set, issues: list[SamIssue]) -> None:
+    """Numbers that the model does not read: an error if they belong to a table, else (a note, a total) a warning."""
+    tables = defaultdict(list)
+    for entry in entries:
+        if entry.kind == "par":
+            tables[book.sheet(excel._range(entry.opts["rng"])[0]).name].append(entry)
+    accounts = {label for key in places["is"] for label in key}
+    for name, on_sheet in tables.items():
+        values = book.sheet(name).values
+        read = {cell for entry in on_sheet for cell in places[entry.name.lower()].values()}
+        lost, beside = [], set()
+        for entry in on_sheet:
+            _, top, left, last_row, last_column = excel._range(entry.opts["rng"])
+            rdim, cdim = excel._dimensions(entry)
+            known = accounts.union(*places[entry.name.lower()])
+            skip = entry.opts.get("skipempty", 1)
+            rows = excel._within(values, top + cdim, last_row, 0, range(left, left + rdim), skip) if rdim else [top]
+            columns = excel._within(values, left + rdim, last_column, 1, range(top, top + cdim), skip) if cdim else [left + rdim]
+            end = max(rows, default=top + cdim - 1), max(columns, default=left + rdim - 1)
+
+            def belongs(row: int, column: int) -> bool:
+                outside = [[(row, c) for c in range(left, left + rdim)]] * (row not in rows)
+                outside += [[(r, column) for r in range(top, top + cdim)]] * (column not in columns)
+                for place in outside:
+                    labels = [label for cell in place if (label := excel._label(values.get(cell)).lower())]
+                    if known.issuperset(labels) if labels else row <= end[0] + 1 and column <= end[1] + 1:
+                        return True
+                return (name, row, column) in repeated
+
+            for (row, column), value in values.items():
+                if (
+                    isinstance(value, (int, float)) and value and (row, column) not in read and row >= top + cdim
+                    and column >= left + rdim and row <= (last_row or row) and column <= (last_column or column)
+                ):
+                    (lost.append if belongs(row, column) else beside.add)((row, column))
+        for severity, found, advice in (
+            ("error", set(lost), "Each needs its own labels in the first row(s) and column(s), without empty rows or columns in between."),
+            ("warning", beside.difference(lost), "This is fine for a note or a total. A number of the table has to stand in it, with its labels."),
+        ):
+            if found:
+                first = sorted(found)[:5]
+                text = ", ".join(f"{_cell_ref(name, *cell)} = {values[cell]:.10g}" for cell in first) + ", ..." * (len(found) > 5)
+                issues.append(SamIssue(
+                    severity, "unread_number", name, _cell_ref(name, *first[0]), None,
+                    f"MANAGE-WB does not read {len(found)} number(s) of this sheet: {text}.", advice,
+                ))
 
 
-def _validate_bridge_workbook(path: Path, balance_tol: Optional[float]) -> SamValidationReport:
+def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options: Mapping[str, Any]) -> SamValidationReport:
     """Check a MANAGE-WB bridge workbook against what ``inc/Base.inc`` of the model stops at."""
     issues: list[SamIssue] = []
     named = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", path.stem, re.IGNORECASE)
     report = SamValidationReport(
         valid=False, path=str(path), country_code=named.group(1) if named else None,
-        balance_tol=ACCEPTED_IMBALANCE if balance_tol is None else balance_tol, workbook_type="manage_bridge", issues=issues,
+        balance_tol=balance_tol or 0.0, workbook_type="manage_bridge", issues=issues,
     )
 
     def error(code: str, sheet: str, location: str, message: str, suggestion: str, account: Optional[str] = None) -> None:
@@ -562,53 +603,32 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float]) -> SamVa
             error("empty_layout_sheet", "Layout", "Layout!A1", f"MANAGE-WB bridge workbook '{path.name}' has an empty 'Layout' sheet.",
                   "Copy the sheet 'Layout' from a bridge workbook that MANAGE-WB made.")
             return report
-        tables = _check_layout(book, error)
+        notes = _Notes()
+        entries = _check_layout(book, error, notes)
         if issues:
             return report
-        symbols, messages = read_bridge_workbook(path)
+        symbols, places, repeated = _read_tables(book, entries, notes)
     except (OpenGAMSError, OSError, KeyError, ValueError, IndexError, TypeError) as exc:
         if not issues:
             error("unreadable_bridge", "Layout", "Layout", f"MANAGE-WB cannot read the workbook: {exc}",
                   "Compare the sheet 'Layout' and the sheets it names with a workbook from: opengams manage sam-template")
         return report
 
-    places: dict[str, tuple[str, str]] = {}
-    sam_cells: dict[tuple[str, ...], tuple[int, int]] = {}
-    numbers: dict[str, set] = defaultdict(set)
-    read: dict[str, set] = defaultdict(set)
-    for entry, row in tables:
-        low = entry.name.lower()
-        if "rng" not in entry.opts:
-            error("layout_cell", "Layout", _cell_ref("Layout", row, 4), f"The place of '{entry.name}' is missing.",
-                  "Type the sheet and the first cell, as in SAM!A1.")
-            return report
+    tops: dict[str, tuple[str, str]] = {}
+    for entry in entries:
         sheet_name, top, left = excel._range(entry.opts["rng"])[:3]
-        sheet = book.sheet(sheet_name)
-        places.setdefault(low, (sheet.name, _cell_ref(sheet.name, top, left)))
-        if entry.kind == "par":
-            cells, area, taken = _numbers_of(book, entry, symbols[low])
-            numbers[sheet.name] |= area
-            read[sheet.name] |= taken
-            if low == "sam0":
-                sam_cells = cells
+        tops.setdefault(entry.name.lower(), ((sheet := book.sheet(sheet_name)).name, _cell_ref(sheet.name, top, left)))
 
     def place(symbol: str) -> tuple[str, str]:
-        return places.get(symbol.lower(), ("Layout", "Layout"))
+        return tops.get(symbol.lower(), ("Layout", "Layout"))
 
-    for sheet_name, area in numbers.items():
-        if unread := sorted(area - read[sheet_name]):
-            named_cells = ", ".join(f"{_cell_ref(sheet_name, *cell)} = {book.sheet(sheet_name).values[cell]:.10g}" for cell in unread[:5])
-            more = f" and {len(unread) - 5} more" if len(unread) > 5 else ""
-            error("unread_number", sheet_name, _cell_ref(sheet_name, *unread[0]), f"MANAGE-WB does not read {len(unread)} number(s) of this sheet: {named_cells}{more}.",
-                  "Each needs its own labels in the first row(s) and column(s), without empty rows or columns in between. Delete what does not belong to the table.")
-
+    _check_unread(book, entries, symbols, places, repeated, issues)
     missing = [name for name in _BRIDGE_NEEDED if name.lower() not in symbols]
     for name in missing:
         error("missing_symbol", "Layout", "Layout", f"The list or table '{name}' is missing, and MANAGE-WB stops without it.",
               f"Add the sheet that holds '{name}', and its line in the sheet 'Layout'.")
-    for message in messages:
-        # sheets that are needed are reported above, numbers with labels used twice as numbers that are not read
-        if not message.startswith("index: no sheet") and "duplicate record(s)" not in message:
+    for message in notes:
+        if not message.startswith("index: no sheet"):  # reported above, if it is needed
             error("unreadable_cell", *place(message.partition(":")[0]), f"MANAGE-WB does not read what the cell shows: {message}.",
                   "Type a number, or leave the cell blank for zero. Paste values instead of formulas.")
     if missing:
@@ -647,14 +667,14 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float]) -> SamVa
         error("base_year", *place("BaseYear"), f"'BaseYear' has to hold one year; it holds: {', '.join(years) or 'nothing'}.",
               "Type the year of your SAM.")
 
-    _check_bridge_sam(symbols, sam_cells, place, balance_tol, report, error, similar)
+    _check_bridge_sam(symbols, places["sam0"], place, balance_tol, options, report, error, similar)
     report.valid = not report.errors
     return report
 
 
 def _check_bridge_sam(
     symbols: dict[str, dict[tuple[str, ...], Any]], cells: dict[tuple[str, ...], tuple[int, int]], place: Any,
-    balance_tol: Optional[float], report: SamValidationReport, error: Any, similar: Any,
+    balance_tol: Optional[float], options: Mapping[str, Any], report: SamValidationReport, error: Any, similar: Any,
 ) -> None:
     sheet = place("SAM0")[0]
     flows = {key: value for key, value in symbols["sam0"].items() if math.isfinite(value) and not is_eps(value)}
@@ -687,14 +707,21 @@ def _check_bridge_sam(
             error("undeclared_account", *place("labor0"), f"The account '{name}' of 'labor0' is not in 'mapis' ({place('mapis')[1]}).",
                   f"Correct the name.{similar(name, [n for n in final if final[n]])}", name)
 
-    # The model scales GDP to 1e5, adds up the accounts that 'mapis' puts together, and stops if one is off by 1e-5
-    gdp = next((value for key, value in symbols["defpar"].items() if key[0].lower() == "gdp"), None)
-    if not isinstance(gdp, (int, float)) or not math.isfinite(gdp) or gdp <= 0:
+    # inc/Base.inc scales GDP to 1e5, adds up the accounts that 'mapis' puts together, and stops if one is off by 1e-5
+    settings = {name.lower(): str(value) for name, value in options.items()}
+    macro = {key[0].lower(): value for key, value in symbols["defpar"].items()}
+    gdp = macro.get("gdp", 0.0)
+    if not (math.isfinite(gdp) and gdp > 0):
         error("missing_gdp", *place("defPar"), "'defPar' has no positive number for 'gdp'; the model scales the SAM with it.",
               "Type the GDP of the base year, in the unit of the SAM.")
-        gdp = None
-    else:
-        report.balance_tol = gdp * 1e-10 if balance_tol is None else min(balance_tol, gdp * 1e-10)
+        return
+    base = settings.get("autoscalebase", "5")
+    scale = macro.get("inscale", 1.0) if settings.get("scalesam", "on").lower() != "on" else float(f"1e{base}") / gdp if base.isdigit() else math.nan
+    if not scale > 0:
+        error("scale", "Layout", "manage.toml", f"The model cannot scale the SAM: autoScaleBase is {base!r}, 'inscale' in 'defPar' is {macro.get('inscale')}.",
+              "Set autoScaleBase in manage.toml to a whole number, or remove it.")
+        return
+    report.balance_tol = min(1e-5 / scale, math.inf if balance_tol is None else balance_tol)
     members: dict[str, list[str]] = defaultdict(list)
     for low in display:
         members[(final[low] or [low])[0]].append(low)
@@ -715,7 +742,7 @@ def _check_bridge_sam(
 
     demand = math.fsum(v for (r, c), v in flows.items() if r[:2].lower() == "c-" and c[:2].lower() in ("h-", "g-", "i-", "w-"))
     imports = math.fsum(v for (r, c), v in flows.items() if r[:2].lower() == "w-" and c[:2].lower() == "c-")
-    if gdp and not report.errors and abs(demand - imports - gdp) > 0.01 * gdp:
+    if not report.errors and abs(demand - imports - gdp) > 0.01 * gdp:
         report.issues.append(SamIssue(
             "warning", "gdp_mismatch", *place("defPar"), None,
             f"'gdp' in 'defPar' is {gdp:,.6g}, but the SAM gives {demand - imports:,.6g}.",
@@ -727,6 +754,7 @@ def validate_sam_workbook(
     sam_path: str | Path,
     *,
     balance_tol: Optional[float] = None,
+    options: Mapping[str, Any] = MappingProxyType({}),
 ) -> SamValidationReport:
     """Validate a custom country SAM `.xlsx` workbook with plain-English diagnostics.
 
@@ -741,13 +769,14 @@ def validate_sam_workbook(
          from invalid negative production, consumption, or factor entries).
       7. Empty / zero-sum orphan accounts.
 
-    A run accepts what is accepted here: rounding in the last digits, in relation to the size of the SAM, and in a
-    bridge workbook what MANAGE-WB itself accepts. ``balance_tol`` can only make the check stricter.
+    A run accepts what is accepted here: rounding in the last digits, in relation to the largest account, and in a
+    bridge workbook what MANAGE-WB itself accepts with ``options``, the ``[globals]`` of the project. ``balance_tol``
+    can only make the check stricter.
     """
     if balance_tol is not None and (not math.isfinite(balance_tol) or balance_tol < 0):
         raise OpenGAMSError("SAM balance tolerance must be finite and nonnegative")
     openpyxl = _require_openpyxl()
-    accepted = ACCEPTED_IMBALANCE if balance_tol is None else min(balance_tol, ACCEPTED_IMBALANCE)
+    accepted = balance_tol or 0.0
     path = Path(sam_path)
     issues: list[SamIssue] = []
 
@@ -770,10 +799,9 @@ def validate_sam_workbook(
         )
 
     try:
+        if "layout" in map(str.lower, excel._sheet_parts(excel._parts(str(path)))[1]):
+            return _validate_bridge_workbook(path, balance_tol, options)
         wb_values = openpyxl.load_workbook(path, data_only=True)
-        if "layout" in (name.strip().lower() for name in wb_values.sheetnames):
-            wb_values.close()
-            return _validate_bridge_workbook(path, balance_tol)
         wb_formulas = openpyxl.load_workbook(path, data_only=False)
     except Exception as exc:
         issues.append(
@@ -1305,8 +1333,7 @@ def validate_sam_workbook(
                                 )
 
                 # Row sum == column sum balance check & orphan account check
-                accepted = max(ACCEPTED_IMBALANCE, 1e-10 * max(sizes.values(), default=0.0))
-                accepted = accepted if balance_tol is None else min(balance_tol, accepted)
+                accepted = min(1e-10 * max(sizes.values(), default=0.0), math.inf if balance_tol is None else balance_tol)
                 for r, disp, low in unique_rows:
                     if low not in col_map:
                         continue

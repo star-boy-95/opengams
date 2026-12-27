@@ -460,7 +460,7 @@ def _cmd_manage_sam_check(args: argparse.Namespace) -> int:
     from opengams.manage.runner import check_sam_for_model
 
     project = _manage_project_of(args.sam_file)
-    report = check_sam_for_model(args.sam_file, project and project / "model", balance_tol=args.balance_tol)
+    report = check_sam_for_model(args.sam_file, project, balance_tol=args.balance_tol)
     if args.json:
         _print_result(json.dumps(report.to_dict(), indent=2))
     else:

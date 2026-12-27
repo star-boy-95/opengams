@@ -1231,8 +1231,9 @@ baseOut('agr') = sum(p$sameas(p,'gdp'), defPar(p)) - 60;
 $include inc/shockFiles/%shk_file%.inc
 Scalar erVal""",
 ).replace("$include fromGuiToRun.gms\n", "$include fromGuiToRun.gms\n"
-    "$if set ownSwitch $log ownSwitch is %ownSwitch%\n$setglobal fixedSwitch 1\n"
-    '$if "%lastSimYear%" == "2099" $setglobal lateSwitch 1\n$log %fixedSwitch% %lateSwitch%\n', 1)
+    "$if set ownSwitch $log ownSwitch is %ownSwitch%\n$log %keptSwitch%\n$setglobal keptSwitch ON\n$log %keptSwitch%\n"
+    '$setglobal fixedSwitch 1\n$log %fixedSwitch%\n$ifthen "%task%" == "other"\n$log %deadSwitch%\n$endif\n'
+    '$setlocal shadowSwitch 2\n$log %shadowSwitch%\n', 1)
 
 _ACCOUNTS = ("a-agr", "c-agr", "f-lab", "h-hhd", "g-gov", "e-ent")
 _FLOWS = (("a-agr", "c-agr"), ("c-agr", "h-hhd"), ("f-lab", "a-agr"), ("h-hhd", "f-lab"))
@@ -1334,9 +1335,15 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         """Take out of state.json what OpenGAMS 0.4.1 did not write."""
         file = run_dir / "state.json"
         state = json.loads(file.read_text(encoding="utf-8"))
-        for name in ("project_settings", "sam_sha256", "sam_read"):
+        for name in ("project_settings", "sam_sha256"):
             state.pop(name, None)
         file.write_text(json.dumps(state), encoding="utf-8")
+
+    def _app(self) -> ManageWebApp:
+        app = ManageWebApp(self.project, preflight_fn=lambda **_kw: {"ok": True, "ready_for_manage": True, "checks": []})
+        info = app.get_project_info()
+        app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        return app
 
     def _settings(self, **changes: Any) -> None:
         settings = load_project(self.project).settings
@@ -1361,9 +1368,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         inputs = self.project / "inputs"
         _write_bridge_workbook(inputs / "mine.xlsx")
         create_sam_template(inputs / "small.xlsx", country_code="GHA", sectors=("agr",))
-        app = ManageWebApp(self.project, preflight_fn=lambda **_kw: {"ok": True, "ready_for_manage": True, "checks": []})
-        info = app.get_project_info()
-        app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        app = self._app()
         choices = {"country": "GHA", "to_year": 2015, "scenarios": ["none"]}
 
         for wrong, text in (
@@ -1393,9 +1398,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         _write_bridge_workbook(folder / "BaseBridge_KEN_GTAP_9.xlsx", gdp=222.0)
         _write_bridge_workbook(folder / "BaseBridge_mine.xlsx", gdp=222.0)
         _write_bridge_workbook(folder / "corrected.xlsx", gdp=222.0)
-        app = ManageWebApp(self.project, preflight_fn=lambda **_kw: {"ok": True, "ready_for_manage": True, "checks": []})
-        info = app.get_project_info()
-        app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        app = self._app()
         choices = {"country": "GHA", "to_year": 2015, "scenarios": ["none"]}
         code, before = app.check_run(choices)
         self.assertEqual(code, 200)
@@ -1409,16 +1412,42 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self._settings(bridge_file="corrected")
         code, now = app.check_run(choices)
         self.assertIn("corrected.xlsx", now["sam"])
-        code, answer = app.start_run({**choices, "shown_sam": before["sam"]})
+        code, answer = app.start_run({**choices, "shown_sam": before["sam_id"]})
         self.assertEqual(code, 409)
         self.assertIn("corrected.xlsx", answer["error"])
-        code, started = app.start_run({**choices, "shown_sam": now["sam"]})
+        code, started = app.start_run({**choices, "shown_sam": now["sam_id"]})
         self.assertEqual(code, 202, started)
         app._worker_threads[started["run_id"]].join(timeout=60)
         (run_dir,) = (self.project / "runs").iterdir()
         read = json.loads((run_dir / "provenance.json").read_text(encoding="utf-8"))["settings"]["sam_read"]
         self.assertEqual(read["text"], now["sam"])
         self.assertEqual(read["sha256"], hashlib.sha256((folder / "corrected.xlsx").read_bytes()).hexdigest())
+
+    def test_run_reads_the_file_that_was_accepted(self) -> None:
+        one, two = (self.project / "inputs" / name / "mine.xlsx" for name in ("one", "two"))
+        for path, gdp in ((one, 100.0), (two, 200.0)):
+            path.parent.mkdir()
+            _write_bridge_workbook(path, gdp=gdp)
+        content, app = one.read_bytes(), self._app()
+        choices = {"country": "GHA", "to_year": 2015, "scenarios": ["none"]}
+        changes = (lambda: self._settings(sam_file="inputs/two/mine.xlsx"), lambda: _write_bridge_workbook(one, gdp=300.0))
+        run = app._execute_run_worker
+        for change, status in zip(changes, ("completed", "failed")):
+            self._settings(sam_file="inputs/one/mine.xlsx")
+            choices["shown_sam"] = app.check_run(choices | {"shown_sam": None})[1]["sam_id"]
+            with (
+                self.subTest(status=status),
+                unittest.mock.patch.object(app, "_execute_run_worker", side_effect=lambda *a, **k: (change(), run(*a, **k))),
+            ):
+                code, started = app.start_run(choices)  # the change comes after the answer and before the run
+                self.assertEqual(code, 202, started)
+                app._worker_threads[started["run_id"]].join(timeout=60)
+                state = app.get_run_status(started["run_id"])[1]["run"]
+                self.assertEqual(state["status"], status, state)
+                self.assertEqual(app.start_run(choices)[0], 409, "changed since the page showed it")
+        self.assertIn("changed after it was checked", state["error"])
+        (read,) = (json.loads(p.read_text(encoding="utf-8"))["settings"]["sam_read"] for p in (self.project / "runs").glob("*/provenance.json"))
+        self.assertEqual(read["sha256"], hashlib.sha256(content).hexdigest())
 
     def test_scenario_names_are_checked_before_anything_runs(self) -> None:
         message = self._refused("Did you mean 'numtest'?", scenarios=("none", "numtset"))
@@ -1444,17 +1473,14 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
             ({"bridge_file": "BaseBridge_mine"}, "bridge_file in manage.toml"),
             ({"extra_globals": {"ownSwich": "1"}}, "no option of this name"),
             ({"extra_globals": {"lastSimYear": "2017"}}, "each step sets"),
-            ({"extra_globals": {"fixedSwitch": "7"}}, "the model itself sets fixedSwitch"),
         ):
             with self.subTest(changes=changes):
                 kept = (self.project / "manage.toml").read_bytes()
                 self._settings(**changes)
                 self._refused(text)
                 (self.project / "manage.toml").write_bytes(kept)
-        self._settings(extra_globals={"ownSwitch": "1", "lateSwitch": "7"})
-        result = self._run(to_year=2015)
-        note, = result.provenance["settings"]["notes"]
-        self.assertIn("sets lateSwitch. It cannot be told", note)
+        self._settings(extra_globals={"ownSwitch": "1"})
+        self._run(to_year=2015)
         # The data step would write over a workbook in the model folder
         folder = self.project / "model" / "reg" / "GHA"
         folder.mkdir(parents=True)
@@ -1476,6 +1502,22 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         with open_data(str(result.scenario_gdxs["none"])) as data:
             self.assertAlmostEqual(data.load("rgdpmp").records[("2015",)], 200.0)
 
+    def test_run_says_which_options_the_model_did_not_use(self) -> None:
+        self._settings(extra_globals={"ownSwitch": "1", "keptSwitch": "on", "fixedSwitch": "7", "shadowSwitch": "7", "deadSwitch": "7"})
+        events: list[Any] = []
+        result = self._run(to_year=2015, progress_callback=events.append)
+        replaced = [
+            "[globals] fixedSwitch = 7 was replaced by the model: 1 (step baseline)",
+            "[globals] shadowSwitch = 7 was replaced by the model: 2 (step baseline)",
+        ]
+        unread = "[globals] deadSwitch = 7 was not read by the model, so it changed nothing"
+        self.assertEqual(result.provenance["settings"]["notes"], [*replaced, unread])
+        said = [event.message for event in events]
+        self.assertLess(said.index(f"Note: {replaced[0]}"), next(n for n, text in enumerate(said) if "Starting step scenario" in text))
+        self.assertEqual(said.count(f"Note: {replaced[0]}"), 1)
+        self.assertEqual([c.title for c in result.checks.caveats if c.code == "option_not_used"], [*replaced, unread])
+        self.assertIn(unread, (result.run_dir / "summary.md").read_text(encoding="utf-8"))
+
     def test_resume_notices_a_changed_copy_of_the_sam(self) -> None:
         own = _write_bridge_workbook(self.root / "mine.xlsx", gdp=200.0)
         run_dir = self._stopped_run(sam_path=own)
@@ -1488,6 +1530,10 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
             for choices in ({}, {"sam_path": own}):
                 with self.subTest(old_state=old_state, choices=choices):
                     self._refused("changed since the run started", resume_dir=run_dir, **choices)
+        workspace = run_dir / "workspace"
+        workspace.rename(run_dir / "away")
+        self._refused("no longer shows with which SAM", resume_dir=run_dir)
+        (run_dir / "away").rename(workspace)
         copy.write_bytes(kept)
         read = self._run(resume_dir=run_dir).provenance["settings"]["sam_read"]
         self.assertEqual(read["sha256"], hashlib.sha256(kept).hexdigest())
@@ -1510,7 +1556,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
                     options = run_dir / "workspace" / "fromGuiToRun.gms"
                     written = options.read_bytes()
                     options.unlink()
-                    self._refused("cannot be shown", resume_dir=run_dir)
+                    self._refused("no longer shows with which SAM and settings", resume_dir=run_dir)
                     options.write_bytes(written)
                     self.assertEqual(self._run(resume_dir=run_dir).status, "completed")
 
@@ -1533,6 +1579,9 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertEqual(setup_project(self.project, source_dir=self.source, skip_preflight=True).end_year, 2016)
 
     def test_template_of_a_project_can_be_run(self) -> None:
+        no_preflight = unittest.mock.patch("opengams.manage.runner._run_preflight")  # it asks for the solvers of MANAGE-WB
+        no_preflight.start()
+        self.addCleanup(no_preflight.stop)
         made = self.project / "inputs" / "my sam.xlsx"
         rc, _, err = _run_cli(["manage", "sam-template", str(made)])
         self.assertEqual(rc, 2)
@@ -1542,23 +1591,18 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("consent", err.lower())
         self._run(to_year=2015)
-        with unittest.mock.patch("opengams.manage.runner._run_preflight"):
-            rc, out, err = _run_cli(["manage", "sam-template", str(made)])
+        rc, out, err = _run_cli(["manage", "sam-template", str(made)])
         self.assertEqual(rc, 0, err)
         self.assertIn(f"--sam {made}", out)
         rc, out, _ = _run_cli(["manage", "sam-check", str(made)])
         self.assertEqual(rc, 0, out)
         self.assertEqual(self._run(sam_path=made, to_year=2015).provenance["settings"]["sam_mode"], "manage_bridge")
-        with unittest.mock.patch("opengams.manage.runner._run_preflight"):
-            rc, _, err = _run_cli(["manage", "sam-template", str(made)])
+        rc, _, err = _run_cli(["manage", "sam-template", str(made)])
         self.assertEqual(rc, 2)
         self.assertIn("--force", err)
 
         failed = OpenGAMSError("hpd failed")
-        with (
-            unittest.mock.patch("opengams.manage.runner._run_preflight"),
-            unittest.mock.patch("opengams.manage.runner._execute_step", side_effect=failed),
-        ):
+        with unittest.mock.patch("opengams.manage.runner._execute_step", side_effect=failed):
             rc, _, err = _run_cli(["manage", "sam-template", str(made.with_name("ken.xlsx")), "--country", "KEN"])
         self.assertEqual(rc, 2)
         self.assertIn("Leave out --country to start from the data of GHA", err)
@@ -1592,10 +1636,10 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
             ("missing_gdp", "gdp", cell("defPar", "A1", "gpd")),
             ("base_year", "BaseYear", cell("BaseYear", "A2", "2015")),
             ("missing_symbol", "'labor0'", lambda wb: wb.remove(wb["labor0"])),
-            ("unread_number", "SAM0!B12 = 12345", cell("SAM0", "B12", 12345)),
+            ("unread_number", "SAM0!B8 = 12345", cell("SAM0", "B8", 12345)),
             ("unread_number", "SAM0!C8 = 12345", lambda wb: wb["SAM0"].append(["a-agr", None, 12345])),
             ("unread_number", "SAM0!H2 = 12345", cell("SAM0", "H2", 12345)),
-            ("unread_number", "labor0!C3 = 5", cell("labor0", "C3", 5)),
+            ("unread_number", "labor0!B2 = 5", cell("labor0", "B2", 5)),
             ("layout_cell", "Layout!F34", cell("Layout", "F34", 0)),
             ("layout_cell", "Layout!F34", cell("Layout", "F34", "x")),
             ("layout_cell", "Layout!D34", cell("Layout", "D34", "SAM0")),
@@ -1609,6 +1653,30 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         _write_bridge_workbook(self.project / "inputs" / "bad.xlsx", cell("Layout", "F34", 0))
         code, answer = ManageWebApp(self.project).validate_sam({"sam_path": "inputs/bad.xlsx"})
         self.assertEqual((code, answer["validation"]["valid"]), (200, False))
+
+    def test_notes_and_totals_beside_the_tables_are_only_warnings(self) -> None:
+        def write(wb: Any) -> None:
+            sam = wb["SAM0"]
+            sam["J3"], sam["K3"] = "Survey year", 2014
+            sam["A11"], sam["B11"], sam["C11"] = "Total", 100, "=SUM(C2:C7)"
+            wb["defPar"]["A5"], wb["defPar"]["B5"] = "Source year", 2014
+
+        report = validate_sam_workbook(_write_bridge_workbook(self.root / "notes.xlsx", write))
+        self.assertTrue(report.valid, report.format_text())
+        self.assertEqual([(issue.severity, issue.location) for issue in report.issues], [("warning", "defPar!B5"), ("warning", "SAM0!K3")])
+        self.assertIn("SAM0!B11 = 100", report.format_text())
+        # but a repeated account below the table is lost data
+        report = validate_sam_workbook(_write_bridge_workbook(self.root / "lost.xlsx", lambda wb: (
+            wb["SAM0"].__setitem__("A11", "c-agr"), wb["SAM0"].__setitem__("B11", 5))))
+        self.assertEqual([issue.location for issue in report.errors], ["SAM0!B11"])
+
+    def test_check_uses_the_scale_of_the_settings(self) -> None:
+        own = _write_bridge_workbook(self.project / "inputs" / "mine.xlsx", lambda wb: wb["SAM0"].__setitem__("C2", 100 + 5e-9))
+        self.assertEqual(_run_cli(["manage", "sam-check", str(own)])[0], 0)
+        self._settings(extra_globals={"autoScaleBase": "6"})
+        rc, out, _ = _run_cli(["manage", "sam-check", str(own)])
+        self.assertEqual(rc, 1)
+        self.assertIn("accepted: 1e-09", out)
 
     def test_check_accepts_the_imbalance_that_a_run_accepts(self) -> None:
         def off_by(amount: float) -> Path:

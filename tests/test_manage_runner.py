@@ -42,7 +42,6 @@ from opengams.manage.runner import (
     RunnerError,
     run_project,
     run_sam_sensitivity,
-    _use_of_option,
 )
 from opengams.manage.trust import (
     TRUST_FILENAME,
@@ -548,33 +547,6 @@ class TestPreflightAndSafety(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 3. Immutable runs, optdir, progress callbacks, auxiliary sub-models & reports
 # ---------------------------------------------------------------------------
-
-    def test_what_the_model_does_with_an_option_of_the_settings(self) -> None:
-        settings = '$include "fromGuiToRun.gms"\n'
-        by_task = '$ifthen.t "%task%"=="baseline"\n{}\n$else.t\n{}\n$endif.t\n'
-        for wanted, model, included in (
-            ("used", settings + "$if set bonus x = 1;", ""),
-            ("used", settings + "$ifthen setglobal bonus\nx = 1;\n$endif", ""),
-            ("used", settings + "$if not set bonus $setglobal bonus 1\nx = %bonus%;", ""),
-            ("used", settings + "$ifthen not set bonus\n$setglobal bonus 1\n$endif\nx = %bonus%;", ""),
-            ("used", "$setglobal bonus 1\n" + settings + "x = %bonus%;", ""),
-            ("used", settings + "$setglobal bonus 2*%bonus%\nx = %bonus%;", ""),
-            ("used", settings + by_task.format("x = %bonus%;", "$setglobal bonus 0"), ""),
-            ("overwritten", settings + "$setglobal bonus 1\nx = %bonus%;", ""),
-            ("overwritten", settings + "$include 'inc%system.dirsep%opt.inc'\nx = %bonus%;", "  $$setGlobal BONUS 1\n"),
-            ("overwritten", settings + by_task.format("$setglobal bonus 1", "$setglobal bonus 2") + "x = %bonus%;", ""),
-            ("unclear", settings + '$if "%other%"=="b" $setglobal bonus 2\nx = %bonus%;', ""),
-            ("unclear", settings + "$include 'inc/%file%.inc'\nx = %bonus%;", "$setglobal bonus 1\n"),
-            ("unclear", settings + "$if set %name% y = 1;", ""),
-            ("unclear", settings + "$setglobal %name% 1", ""),
-            ("unused", settings + "set bonus(i);\n* %bonus%\n$ontext\n%bonus%\n$offtext\nx = %curdir%%system.dirsep%;", ""),
-        ):
-            with self.subTest(wanted=wanted, model=model), tempfile.TemporaryDirectory() as tmp:
-                (Path(tmp) / "inc").mkdir()
-                (Path(tmp) / "run.gms").write_text(model, encoding="utf-8")
-                (Path(tmp) / "inc" / "opt.inc").write_text(included, encoding="utf-8")
-                steps = [("run.gms", "Baseline"), ("run.gms", "Simulation")]
-                self.assertEqual(_use_of_option(Path(tmp), steps, "bonus"), wanted)
 
 
 class TestImmutableRunsAndProgress(unittest.TestCase):

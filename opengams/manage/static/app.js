@@ -296,8 +296,8 @@
       return;
     }
     if (data.ok) {
-      state.shownSam = data.sam;
-      text.textContent = ["This run will use: country " + data.country + ", " + data.sam + ".", ...data.notes].join(" ");
+      state.shownSam = data.sam_id;
+      text.textContent = "This run will use: country " + data.country + ", " + data.sam + ".";
     } else {
       text.textContent = "This run cannot start. " + data.error;
     }

@@ -1065,7 +1065,7 @@ class ManageWebApp:
             try:
                 from opengams.manage.runner import check_sam_for_model
 
-                validator = partial(check_sam_for_model, model_dir=self._model_dir())
+                validator = partial(check_sam_for_model, project=self.project_dir)
             except ImportError:
                 return 501, {
                     "ok": False,
@@ -1176,19 +1176,21 @@ class ManageWebApp:
         return err_resp or self._check_choices(params)
 
     def _check_choices(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-        if self._run_project_fn is not None:
-            sam = params["sam_rel_path"] or "the data that come with the model (no SAM of your own)"
-            return 200, {"ok": True, "country": params["country"], "sam": sam, "notes": []}
-        from opengams.manage.runner import check_run_inputs
+        """The answer for the page; ``params["checked"]`` is what the run then uses."""
+        sam, params["checked"] = params["sam_rel_path"] or "the data that come with the model (no SAM of your own)", None
+        country, sam_id = params["country"], str(params["sam_rel_path"])
+        if self._run_project_fn is None:
+            from opengams.manage.runner import check_run_inputs
 
-        try:
-            checked = check_run_inputs(
-                self.project_dir, country=params["country"], to_year=params["to_year"], scenarios=params["scenarios"],
-                sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
-            )
-        except OpenGAMSError as exc:
-            return 400, {"ok": False, "error": str(exc)}
-        return 200, {"ok": True, **checked}
+            try:
+                checked = params["checked"] = check_run_inputs(
+                    self.project_dir, country=country, to_year=params["to_year"], scenarios=params["scenarios"],
+                    sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
+                )
+            except OpenGAMSError as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            sam, country, sam_id = checked.sam_text, checked.country, f"{checked.sam_file} {checked.sam_sha256}"
+        return 200, {"ok": True, "country": country, "sam": sam, "sam_id": sam_id}
 
     def start_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         err_resp, params = self._validate_run_payload(payload)
@@ -1234,7 +1236,7 @@ class ManageWebApp:
         if not checked["ok"]:
             return status, checked
         sam_text = checked["sam"]
-        if payload.get("shown_sam") not in (None, sam_text):
+        if payload.get("shown_sam") not in (None, checked["sam_id"]):
             return 409, {
                 "ok": False,
                 "error": f"The data for this run have changed since the page showed them. The run would now use {sam_text}. Click Run again to use them.",
@@ -1442,6 +1444,7 @@ class ManageWebApp:
                 scenarios=params["scenarios"],
                 sam_path=params["sam_path"],
                 sam_sensitivity=params["sam_sensitivity"],
+                checked=params["checked"],
                 progress_callback=_progress,
                 trust_model=False,
                 trust_callback=_deny_untrusted_reprompt,

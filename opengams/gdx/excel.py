@@ -1224,8 +1224,8 @@ def _dimensions(entry: _Entry) -> tuple[int, int]:
     return rdim, cdim
 
 
-def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes) -> tuple[int, list[tuple[tuple, Any]]]:
-    """The dimension and records (with duplicates) of one symbol."""
+def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional[list] = None) -> tuple[int, list[tuple[tuple, Any]]]:
+    """The dimension and records (with duplicates) of one symbol; ``cells`` takes the (row, column) of each number."""
     if "rng" in entry.opts:
         sheet_name, row, col, last_row, last_col = _range(entry.opts["rng"])
     else:
@@ -1278,6 +1278,8 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes) -> tuple[int, l
                 if number == 0.0 and not is_eps(number) and squeeze:
                     continue
                 records.append((key, number))
+                if cells is not None:
+                    cells.append((r, c))
                 continue
             text = _label(value)
             if entry.kind == "dset":
