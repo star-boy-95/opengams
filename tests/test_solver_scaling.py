@@ -770,6 +770,17 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertEqual((result.model_status, result.iterations, result.message),
                          (first.model_status, first.iterations, first.message))
 
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_refinement_repeats_a_solve_without_a_large_constant(self):
+        # Beside 1e12, IPOPT cannot see the last gains. The retry removes the constant, so it is not the same model
+        source = ("Variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; Equation o; o.. z =e= 1000*(x - 2*log(x)) + 1e12; "
+                  "Model m /all/; Solve m using nlp min z;")
+        with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
+            self.assertFalse(solve(source, "ipopt")[1].is_optimal)
+        _, result = solve(source, "ipopt")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+        self.assertAlmostEqual(result.primal[1], 2, delta=1e-5)
+
     def test_interrupted_line_search_counts_completed_trials(self):
         p = run_gams("Variables x,z; Equation o; o..z=e=sqr(x-1); option reslim=1; "
                      "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
