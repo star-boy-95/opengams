@@ -403,11 +403,18 @@ class SolverRegistry:
             or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()  # was here as "ipopt"
         ):
             return result
-        proven = confirm_result(problem, result, elapsed)
-        if (
-            proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
-            or misjudged_rows(problem, proven.primal, local=True)
-        ):
+        started = time.perf_counter()
+        try:
+            proven = confirm_result(problem, result, elapsed)
+            if (
+                proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
+                or misjudged_rows(problem, proven.primal, local=True)
+            ):
+                return result
+            proven.solve_time = elapsed + (time.perf_counter() - started)
+            if proven.solve_time > float(problem.options.get("reslim", 60.0)):  # type: ignore[arg-type]
+                return result
+        except Exception:  # an error evaluating the original equations also leaves the refusal in force
             return result
         return proven
 

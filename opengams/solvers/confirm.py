@@ -3,7 +3,7 @@
 It covers models with linear equations and an objective that is a convex, separable quadratic function: a sum of squares
 in which each variable stands by itself, as in the balancing of tables. The proof works with the coefficients of the
 model as fractions, not with values, gradients or curvatures in floats, so rounding cannot hide a violation, a slope or a
-negative curvature. Other models get no proof, and what is not proven stays refused.
+negative curvature. When a row contains ratios, a separate local proof can apply (see ratios.py).
 """
 
 from __future__ import annotations
@@ -411,7 +411,14 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         left = deadline - time.perf_counter()
         if left < terms * _SECONDS_PER_TERM:
             return None
-        model = model or _Model(problem)
+        try:
+            model = model or _Model(problem)
+        except _Unproven:
+            if problem.num_vars > 150 or problem.num_eqs > 150 or terms > 10000:
+                return None
+            from opengams.solvers.ratios import prove
+
+            return prove(problem, result, deadline)
         proof = _prove(model, primal, left) if len(primal) == problem.num_vars and all(map(math.isfinite, primal)) else None
         left = deadline - time.perf_counter()
         if isinstance(proof, _Proof):
