@@ -8,8 +8,10 @@ nothing of an earlier run can still write.
 
 from __future__ import annotations
 
+import errno
 import logging
 import logging.handlers
+import math
 import os
 import pickle
 import queue
@@ -33,6 +35,8 @@ from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
 
+# What disks without file locks answer. Any other error can hide a lock that somebody holds.
+_NO_LOCKS = {errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOLCK, errno.ENOSYS, errno.EINVAL}
 FOLDER = ".opengams-parallel"  # inside the run folder; locks of workers and unpublished results
 
 # The module search path comes from the parent, so that nothing in the current folder is imported by accident.
@@ -64,6 +68,14 @@ def _lock(descriptor: int) -> Optional[int]:
     return descriptor
 
 
+def _is_free(lock: Path) -> bool:
+    with suppress(FileNotFoundError):
+        if (descriptor := _lock(os.open(lock, os.O_RDWR))) is None:
+            return False
+        os.close(descriptor)
+    return True
+
+
 def _lock_run(run_dir: Path) -> Optional[Callable[[], Any]]:
     """Take a run. Returns what gives it up again, or None if another call has it."""
     if os.name != "nt":
@@ -77,7 +89,9 @@ def _lock_run(run_dir: Path) -> Optional[Callable[[], Any]]:
         handle = _winapi.CreateFile(  # type: ignore[attr-defined]
             str(run_dir / ".opengams-run"), 0x40000000, 0, 0, 4, 0x04000000, 0
         )
-    except PermissionError:
+    except PermissionError as exc:
+        if exc.winerror != 32:  # ERROR_SHARING_VIOLATION: another call has it open
+            raise
         return None
     return partial(_winapi.CloseHandle, handle)  # type: ignore[attr-defined]
 
@@ -91,21 +105,23 @@ def _kill_group(pid: int) -> None:
             os.killpg(pid, signal.SIGKILL)
 
 
+def _has_ended(process: subprocess.Popen[bytes]) -> bool:
+    """Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
+    if os.name == "nt":  # the open handle reserves the number
+        return process.poll() is not None
+    if hasattr(os, "waitid"):
+        return os.waitid(os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None
+    # macOS before Python 3.13
+    state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True).stdout
+    return state.startswith("Z")  # ended, but not reaped yet
+
+
 def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
-    """Whether a worker ends by itself. Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
-    if os.name != "nt" and not hasattr(os, "waitid"):  # macOS before Python 3.13
-        time.sleep(0.5)
-        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True).stdout
-        return state.startswith("Z")  # ended, but not reaped yet
+    """Whether a worker ends by itself."""
     deadline = time.monotonic() + seconds
-    while time.monotonic() < deadline:
-        # On Windows, the open handle reserves the number.
-        if process.poll() is not None if os.name == "nt" else os.waitid(
-            os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
-        ):
-            return True
+    while not (ended := _has_ended(process)) and time.monotonic() < deadline:
         time.sleep(0.01)
-    return False
+    return ended
 
 
 def _tie_programs_to_this_process() -> Callable[[], None]:
@@ -142,33 +158,53 @@ def _programs(lock: Path) -> str:
 
 
 @contextmanager
-def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[None]:
-    """Keep every other call out of a run, once nothing of an earlier, killed one can still write there."""
+def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[Callable[[], None]]:
+    """Keep every other call out of a run, once nothing of an earlier, killed one can still write there.
+
+    Gives a function that raises an error if the folder is no longer the one that was locked.
+    """
     folder = run_dir / FOLDER
+    left: list[str] = []
+
+    def check() -> None:
+        with suppress(FileNotFoundError):
+            if os.path.samestat(locked, os.stat(run_dir)):
+                return
+        raise runner.RunnerError(f"{run_dir} was renamed or replaced while OpenGAMS worked on it. Undo that, then use --resume.")
+
+    def clean_up() -> None:
+        with suppress(runner.RunnerError):
+            check()
+            shutil.rmtree(folder, ignore_errors=True)
+
     with ExitStack() as stack:
         try:
+            locked = os.stat(run_dir)
             release = _lock_run(run_dir)
         except OSError as exc:
+            if exc.errno not in _NO_LOCKS:
+                raise runner.RunnerError(f"Cannot find out whether OpenGAMS already works on {run_dir} ({exc}).") from exc
             if jobs > 1:
                 raise runner.RunnerError(f"The disk of {run_dir} has no file locks ({exc}). Run without -j.") from exc
         else:  # otherwise without a lock, as OpenGAMS 0.4.1
             if release is None:
                 raise runner.RunnerError(f"OpenGAMS already works on {run_dir}.")
             stack.callback(release)
+            left = os.listdir(folder) if folder.exists() else []
+        check()
         deadline = time.monotonic() + seconds
-        for name in os.listdir(folder) if folder.exists() else ():
+        for name in left:
             while name.endswith(".lock"):
-                if (free := _lock(os.open(folder / name, os.O_RDWR))) is not None:
-                    os.close(free)
+                if _is_free(folder / name):
                     break
                 if time.monotonic() > deadline:
                     raise runner.RunnerError(
                         f"{_programs(folder / name)} of an earlier run still works in {run_dir}. End it, then try again."
                     )
                 time.sleep(0.05)
-        shutil.rmtree(folder, ignore_errors=True)
-        stack.callback(shutil.rmtree, folder, ignore_errors=True)
-        yield
+        clean_up()
+        stack.callback(clean_up)
+        yield check
 
 
 def copy_scratch(source: str, target: Path) -> None:
@@ -178,18 +214,23 @@ def copy_scratch(source: str, target: Path) -> None:
     for folder, folders, files in os.walk(target):
         original = os.path.join(root, os.path.relpath(folder, target))
         for path in (Path(folder, name) for name in folders + files if os.path.islink(os.path.join(folder, name))):
-            text = goal = os.readlink(path)
-            if not os.path.isabs(text):
-                goal = os.path.join(original, text)
-            inside = [Path(os.path.normpath(goal)).relative_to(top) for top in (root, os.path.abspath(source))
-                      if Path(os.path.normpath(goal)).is_relative_to(top)]
-            if os.path.isabs(text) and inside:
-                goal = str(target / inside[0])
-            elif inside:
+            text = os.readlink(path)
+            new = os.path.join(original, text)
+            goal = Path(os.path.normpath(new))
+            # The folder can have more than one name, such as /var and /private/var on macOS.
+            tops = (top for top in (*reversed(goal.parents), goal) if os.path.exists(top) and os.path.samefile(top, root))
+            if top := next(tops, None):
+                new = str(target / goal.relative_to(top))
+            if text == new or os.path.normpath(os.path.join(folder, text)) == new:
                 continue
-            to_folder = os.path.isdir(goal)
+            to_folder = os.path.isdir(new)
+            if top and not os.path.isabs(text):  # it leaves the folder and comes back by its name
+                new = os.path.relpath(new, folder)
+            mode = os.stat(folder).st_mode
+            os.chmod(folder, mode | 0o200)
             path.unlink()
-            path.symlink_to(goal, target_is_directory=to_folder)
+            path.symlink_to(new, target_is_directory=to_folder)
+            os.chmod(folder, mode)
 
 
 class Workers:
@@ -203,7 +244,7 @@ class Workers:
         self.folder = run_dir / FOLDER  # removed by the caller, who holds the run
         self._jobs = jobs
         self._on_event = on_event
-        self._waiting: deque[tuple[str, bytes]] = deque()
+        self._waiting: deque[tuple[str, Path, bytes]] = deque()
         self._busy: dict[str, subprocess.Popen[bytes]] = {}
         self._outcomes: dict[str, tuple[str, Any]] = {}
         self._messages: queue.SimpleQueue[tuple[str, str, Any]] = queue.SimpleQueue()
@@ -211,6 +252,7 @@ class Workers:
         self._interrupted = self._stopped = False
         self._ending = threading.RLock()  # no worker is reaped while `_stop` uses its number
         self._caller_handler: Any = None
+        self._endings: list[int] = []  # signals that end this process unless they are handled
 
     def __enter__(self) -> Workers:
         self.folder.mkdir(exist_ok=True)
@@ -225,6 +267,12 @@ class Workers:
         self._waiting.clear()  # at once: handling the interrupt can take a while
         self._caller_handler(number, frame)  # raises KeyboardInterrupt, unless the caller has set another one
 
+    def _end(self, number: int, frame: Any) -> None:
+        """End the workers and this process, but clean up first."""
+        self._interrupted = True
+        self._stop()
+        raise KeyboardInterrupt(signal.Signals(number).name)
+
     def _stop(self) -> None:
         self._stopped = True  # first, for a worker that is being started right now
         self._waiting.clear()
@@ -235,13 +283,17 @@ class Workers:
     def add(self, name: str, function: Callable[..., Any], *args: Any) -> None:
         scratch = Path(self._scratch.name) / str(len(self._waiting))
         level = logging.getLogger("opengams").getEffectiveLevel()
-        self._waiting.append((name, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
+        self._waiting.append((name, scratch, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
 
     def start(self) -> None:
-        # Python allows this only in the main thread. A caller that ignores Ctrl-C has no function here.
-        if threading.current_thread() is threading.main_thread() and callable(signal.getsignal(signal.SIGINT)):
-            self._caller_handler = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, self._interrupt)
+        if threading.current_thread() is threading.main_thread():  # Python allows this only there
+            if callable(signal.getsignal(signal.SIGINT)):  # not if the caller ignores Ctrl-C
+                self._caller_handler = signal.getsignal(signal.SIGINT)
+                signal.signal(signal.SIGINT, self._interrupt)
+            for number in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+                if signal.getsignal(number) == signal.SIG_DFL:
+                    self._endings.append(number)
+                    signal.signal(number, self._end)
         # Only these threads start and end workers, so Ctrl-C, which reaches the main thread, never loses one.
         for _ in range(min(self._jobs, len(self._waiting))):
             self._threads.append(threading.Thread(target=self._work, daemon=True))
@@ -261,24 +313,32 @@ class Workers:
             return value
         raise _restore(*value)
 
+    def finished(self) -> dict[str, Any]:
+        """What functions returned whose result nobody has asked for."""
+        return {name: value for name, (kind, value) in self._outcomes.items() if kind == "done"}
+
     def _work(self) -> None:
         while True:
             try:
-                name, task = self._waiting.popleft()
+                name, scratch, task = self._waiting.popleft()
             except IndexError:
                 return
+            # Never the name of an earlier one, which a program in the background can still hold.
+            lock = self.folder / f"{scratch.parent.name}-{scratch.name}.lock"
             try:
-                kind, value = self._run(name, task)
+                kind, value = self._run(name, lock, task)
             except Exception as exc:  # the worker could not be started
                 kind, value = "failed", _pack(exc)
+            finally:
+                # The programs that a worker left in the background can still need the copy; they hold its lock.
+                if _is_free(lock):
+                    shutil.rmtree(scratch, ignore_errors=True)
             if kind == "failed":
                 self._waiting.clear()
             self._messages.put((name, kind, value))
 
-    def _run(self, name: str, task: bytes) -> tuple[str, Any]:
-        lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
-        os.write(lock[0], name.encode())
-        os.close(lock[0])
+    def _run(self, name: str, lock: Path, task: bytes) -> tuple[str, Any]:
+        lock.write_text(name)
         # Entries relative to the current folder may have changed their meaning since this package was imported.
         search_path = [os.path.abspath(str(entry)) for entry in sys.path]
         # This package goes before any other opengams, so that a worker never runs another version.
@@ -286,7 +346,7 @@ class Workers:
         search_path.insert(next(others, len(search_path)), str(Path(__file__).parents[2]))
         process = subprocess.Popen(
             [sys.executable, *subprocess._args_from_interpreter_flags(),  # type: ignore[attr-defined]
-             "-c", _START, lock[1], *search_path],
+             "-c", _START, str(lock), *search_path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, **_OWN_GROUP,
             env={**os.environ, **dict.fromkeys(runner._SINGLE_THREAD_ENV_VARS, "1")},
         )
@@ -310,11 +370,11 @@ class Workers:
                         outcome = kind, value
                     else:
                         self._messages.put((name, kind, value))
-                process.stdout.read()  # nothing after that counts; returns when the worker ends
+            # A worker that sent its result can take its time to end. Otherwise wait only for its own exit code.
+            ended = _wait_for_exit(process, 5 if outcome is None else math.inf)
             if outcome is None:
-                ended = _wait_for_exit(process, 5)  # for its own exit code
                 _kill_group(process.pid)
-        if outcome is None:
+        if outcome is None or (outcome[0] == "done" and process.returncode):
             hint = process.returncode == -9 and ended and not self._stopped
             text = f"The process that ran {name} ended unexpectedly (exit code {process.returncode})."
             text += " The system may have run out of memory: use fewer jobs (-j)." if hint else ""
@@ -344,7 +404,7 @@ class Workers:
             self._waiting.clear()
             self._on_event = lambda event: None
             if self._busy and not self._stopped:
-                logger.warning("Waiting for %s to finish. Press Ctrl-C to stop now.", ", ".join(sorted(self._busy)))
+                logger.warning("Waiting for %s to finish; the results are kept. Press Ctrl-C to stop now.", ", ".join(sorted(self._busy)))
             while any(thread.is_alive() for thread in self._threads) or not self._messages.empty():
                 self._handle_message()
         except BaseException:
@@ -356,6 +416,8 @@ class Workers:
         finally:
             if self._caller_handler and signal.getsignal(signal.SIGINT) == self._interrupt:
                 signal.signal(signal.SIGINT, self._caller_handler)
+            for number in self._endings:
+                signal.signal(number, signal.SIG_DFL)
             self._scratch.cleanup()
 
 
@@ -412,6 +474,9 @@ def _main(lock_path: str) -> None:
     os.dup2(empty, 0)
     os.close(empty)
     os.dup2(2, 1)
+    if hasattr(os, "register_at_fork"):  # a process that the model forks must not keep the pipe open, or write to it
+        nothing = os.open(os.devnull, os.O_WRONLY)
+        os.register_at_fork(after_in_child=lambda: os.dup2(nothing, outbox.fileno(), inheritable=False))
     writing = threading.Lock()
     finished = False
 

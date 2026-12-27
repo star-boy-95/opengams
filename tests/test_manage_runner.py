@@ -8,6 +8,7 @@ fast with zero third-party dependencies.
 from __future__ import annotations
 
 import _thread
+import atexit
 import contextlib
 import errno
 import io
@@ -26,9 +27,11 @@ from typing import Any, Iterator
 from unittest import mock
 
 from opengams._version import __version__
+from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import GdxFile
 from opengams.ir import OptimizationProblem, SolveResult
+from opengams.lang import external
 from opengams.manage.provenance import (
     PROVENANCE_FILENAME,
     load_provenance,
@@ -56,7 +59,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
-from opengams.manage.workers import FOLDER, Workers, _programs, copy_scratch, hold_run
+from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, copy_scratch, hold_run
 from opengams.solvers.registry import solve_problem
 
 
@@ -664,7 +667,35 @@ def _return(value: str, on_event: Any) -> str:
 
 
 def _make_folder(folder: Path, on_event: Any) -> None:
+    """Show that it runs, then wait until the test lets it go."""
     folder.mkdir()
+    while not (folder.parent / "go").exists():
+        time.sleep(0.01)
+
+
+def _leave_a_program(folder: Path, on_event: Any) -> None:
+    code = "import os, sys, time\nfor _ in range(6000):\n    os.path.exists(sys.argv[1]) and sys.exit()\n    time.sleep(0.01)"
+    subprocess.Popen([sys.executable, "-c", code, str(folder.parent / "end")], pass_fds=external.KEPT_OPEN)
+
+
+def _end_after_the_result(how: str, on_event: Any) -> str:
+    atexit.register(os._exit, 3) if how == "exit" else atexit.register(os.kill, os.getpid(), 9)
+    return "result"
+
+
+def _die_with_a_forked_child(project: Path, on_event: Any) -> None:
+    if os.fork() == 0:
+        os.setsid()  # so that nobody ends it together with the worker
+        (project / "forked").touch()
+        for _ in range(3000):
+            if (project / "go").exists():
+                os._exit(0)
+            time.sleep(0.01)
+        (project / "gave up").touch()
+        os._exit(0)
+    while not (project / "forked").exists():
+        time.sleep(0.01)
+    os.kill(os.getpid(), 9)
 
 
 # What models call in these tests, on every system. It lies in the project folder.
@@ -862,6 +893,27 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         (copy / "again" / "active").unlink()
         (copy / "again" / "active").symlink_to("b")
         self.assertEqual([(copy / "again" / name).read_text() for name in ("x", "far")], ["b", "b"])
+        (root / "scratch" / "sub" / "back").symlink_to("../../scratch/a/x")
+        (root / "scratch" / "gone").symlink_to("../scratch/later")
+        copy_scratch(str(root / "scratch"), root / "copies" / "0")
+        self.assertEqual((root / "copies" / "0" / "sub" / "back").resolve(), root / "copies" / "0" / "a" / "x")
+        self.assertEqual(os.path.realpath(root / "copies" / "0" / "gone"), str(root / "copies" / "0" / "later"))
+        self.assertFalse(os.path.isabs(os.readlink(root / "copies" / "0" / "gone")))
+        # a folder that cannot be written, and another name of the folder, as /var and /private/var on macOS
+        (root / "alias").symlink_to("scratch")
+        (root / "scratch" / "locked").mkdir()
+        (root / "scratch" / "locked" / "outside").symlink_to("../../sibling")
+        (root / "scratch" / "locked" / "alias").symlink_to(root / "alias" / "a" / "x")
+        (root / "sibling").write_text("sibling")
+        (root / "scratch" / "locked").chmod(0o555)
+        for name in ("scratch", "alias"):
+            with tempfile.TemporaryDirectory() as folder:
+                copied = Path(folder).resolve() / "0"
+                copy_scratch(str(root / name), copied)
+                self.assertEqual((copied / "locked" / "outside").read_text(), "sibling")
+                self.assertEqual((copied / "locked" / "alias").resolve(), copied / "a" / "x")
+                self.assertEqual((copied / "locked").stat().st_mode & 0o777, 0o555)
+        (root / "scratch" / "locked").chmod(0o755)
         (self.project / "same").symlink_to(root)
         with hold_run(root), self.assertRaisesRegex(RunnerError, "already works on"):
             with hold_run(self.project / "same"):
@@ -1100,7 +1152,7 @@ $endif
         self._ctrl_c(run)
         assert run.stderr is not None
         message = next(line for line in run.stderr if line.startswith("Waiting for"))
-        self.assertIn("scenario:one, scenario:two to finish", message)
+        self.assertIn("scenario:one, scenario:two to finish; the results are kept", message)
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
         rest = self._lines_before(run.stderr, "stopped\n")
@@ -1137,8 +1189,8 @@ $endif
 """)
         run_one = Workers._run
 
-        def run_and_signal(workers: Workers, name: str, task: bytes) -> tuple[str, Any]:
-            outcome = run_one(workers, name, task)
+        def run_and_signal(workers: Workers, name: str, *rest: Any) -> tuple[str, Any]:
+            outcome = run_one(workers, name, *rest)
             if name == "scenario:numtest":
                 (self.project / "dead").touch()  # the first scenario still runs when the second one dies
             return outcome
@@ -1147,7 +1199,7 @@ $endif
             status = main(["manage", "run", str(self.project), "--country", "SYN", "--to", "2015", "--jobs", "2",
                            "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
         self.assertEqual(status, 2)
-        self.assertFalse(self._alive(int((self.project / "program.pids").read_text().split()[1])))
+        self._wait_until(lambda: not self._alive(int((self.project / "program.pids").read_text().split()[1])))
         code = "9)." if os.name == "nt" else "-9). The system may have run out of memory"
         self.assertIn(f"OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code {code}",
                       stderr.getvalue())
@@ -1303,30 +1355,286 @@ $endif
             with self.assertRaisesRegex(RunnerError, "has no file locks"):
                 run_project(self.project, resume_dir=run_dir, jobs=2, **options)
             self.assertFalse((run_dir / FOLDER).exists())
+            (run_dir / FOLDER).mkdir()  # copied from another disk
+            (run_dir / FOLDER / "1.lock").touch()
             self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
             self.assertFalse((run_dir / FOLDER).exists())
         self.assertEqual(run_project(self.project, resume_dir=run_dir, jobs=2, **options).status, "completed")
 
     def test_only_one_call_at_a_time_holds_a_run(self) -> None:
-        holders, most, errors = [], [], []
+        inside, leave = threading.Event(), threading.Event()
 
-        def hold_often() -> None:
+        def hold() -> None:
+            with hold_run(self.project):
+                inside.set()
+                leave.wait(60)
+
+        first = threading.Thread(target=hold)
+        self.addCleanup(first.join)
+        self.addCleanup(leave.set)
+        first.start()
+        self.assertTrue(inside.wait(60))
+        for jobs in (1, 2):
+            with self.assertRaisesRegex(RunnerError, "already works on"), hold_run(self.project, jobs):
+                pass
+        leave.set()
+        first.join()
+        with hold_run(self.project):
+            pass
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "needs permissions that count")
+    def test_folder_without_permission_is_not_taken_for_free(self) -> None:
+        run_dir = run_project(self.project, scenarios=("one",), **self.options).run_dir
+
+        def try_others(event: ProgressEvent) -> None:
+            if event.event != "run_started":
+                return
+            run_dir.chmod(0o311)
             try:
-                for _ in range(300):
-                    with contextlib.suppress(RunnerError), hold_run(self.project):
-                        holders.append(1)
-                        most.append(len(holders))
-                        holders.pop()
-            except BaseException as exc:
-                errors.append(exc)
+                for jobs in (1, 2):
+                    with self.assertRaisesRegex(RunnerError, "Cannot find out whether"):
+                        run_project(self.project, resume_dir=run_dir, jobs=jobs, **self.options)
+                    with self.assertRaisesRegex(RunnerError, "Cannot find out whether"):
+                        run_sam_sensitivity(self.project, run_dir, baseline_gdx=run_dir / "outputs" / "baseline.gdx", jobs=jobs)
+            finally:
+                run_dir.chmod(0o755)
+            tried.append(event)
 
-        threads = [threading.Thread(target=hold_often) for _ in range(3)]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
-        self.assertEqual((errors, max(most)), ([], 1))
-        self.assertFalse((self.project / FOLDER).exists())
+        tried: list[ProgressEvent] = []
+        run_project(self.project, resume_dir=run_dir, jobs=2, progress_callback=try_others, **self.options)
+        self.assertEqual(len(tried), 1)
+
+    @unittest.skipUnless(os.name == "nt", "other systems lock the folder")
+    def test_only_an_open_file_means_that_a_run_is_busy(self) -> None:
+        for number, message in ((32, "already works on"), (5, "Cannot find out whether")):
+            with mock.patch("_winapi.CreateFile", side_effect=PermissionError(errno.EACCES, "no", None, number)):
+                with self.assertRaisesRegex(RunnerError, message), hold_run(self.project):
+                    pass
+
+    def test_sensitivity_holds_a_folder_that_is_not_there_yet(self) -> None:
+        baseline = run_project(self.project, scenarios=(), **self.options).baseline_gdx
+        refused = []
+
+        def try_other(event: ProgressEvent) -> None:
+            if event.event == "sensitivity_started":
+                with self.assertRaisesRegex(RunnerError, "already works on"):
+                    run_sam_sensitivity(self.project, new, baseline_gdx=baseline)
+                refused.append(event)
+
+        for jobs in (1, 2):
+            new = self.project / "elsewhere" / str(jobs)
+            run_sam_sensitivity(self.project, new, baseline_gdx=baseline, country="SYN", to_year=2015, num_perturbations=1,
+                                jobs=jobs, progress_callback=try_other)
+            self.assertTrue((new / "sam_sensitivity.json").exists())
+        self.assertEqual(len(refused), 2)
+
+    @unittest.skipIf(os.name == "nt", "Windows does not rename a folder with an open file in it")
+    def test_run_does_not_write_into_a_folder_that_took_its_place(self) -> None:
+        ours = run_project(self.project, scenarios=("one",), **self.options).run_dir
+        other = run_project(self.project, scenarios=("two",), **self.options).run_dir
+        (other / FOLDER).mkdir()
+
+        def files(folder: Path) -> dict[Path, bytes]:
+            return {path.relative_to(folder): path.read_bytes() for path in folder.rglob("*") if path.is_file()}
+
+        def swap(event: ProgressEvent) -> None:
+            if event.event in ("run_started", "sensitivity_started") and not ours.with_name("moved").exists():
+                ours.rename(ours.with_name("moved"))
+                other.rename(ours)
+
+        before = files(other)
+        calls = [
+            lambda: run_project(self.project, resume_dir=ours, jobs=2, progress_callback=swap, **self.options),
+            lambda: run_sam_sensitivity(self.project, ours, baseline_gdx=ours / "outputs" / "baseline.gdx", country="SYN",
+                                        num_perturbations=1, progress_callback=swap),
+        ]
+        for call in calls:
+            with self.assertRaisesRegex(RunnerError, "was renamed or replaced"):
+                call()
+            self.assertEqual(files(ours), before)
+            self.assertTrue((ours / FOLDER).exists())
+            ours.rename(other)
+            ours.with_name("moved").rename(ours)
+
+    def test_worker_that_does_not_end_normally_has_failed(self) -> None:
+        for how, code in (("exit", 3), *(() if os.name == "nt" else (("kill", -9),))):
+            with self._workers() as workers:
+                workers.add("one", _end_after_the_result, how)
+                workers.start()
+                with self.assertRaisesRegex(RunnerError, rf"ran one ended unexpectedly \(exit code {code}\)"):
+                    workers.result("one")
+
+        self._append_run_code("""
+$iftheni %shk_file%==one
+$onEmbeddedCode Python:
+import atexit, os, sys
+if sys.argv[0] == "-c" and not os.path.exists(os.environ["OPENGAMS_TEST_ONCE"]):  # in a worker, the first time
+    open(os.environ["OPENGAMS_TEST_ONCE"], "w").close()
+    atexit.register(os._exit, 3)
+$offEmbeddedCode
+$endif
+""")
+        with mock.patch.dict(os.environ, OPENGAMS_TEST_ONCE=str(self.project / "once")):
+            with self.assertRaisesRegex(RunnerError, "scenario:one ended unexpectedly"):
+                run_project(self.project, scenarios=("one", "two"), jobs=2, **self.options)
+            run_dir, = (self.project / "runs").iterdir()
+            resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
+        self.assertFalse(resumed.steps["scenario:one"].resumed_from_checkpoint)
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_forked_child_does_not_hide_the_end_of_its_worker(self) -> None:
+        self.addCleanup((self.project / "go").touch)
+        with self._workers() as workers:
+            workers.add("one", _die_with_a_forked_child, self.project)
+            workers.start()
+            with self.assertRaisesRegex(RunnerError, r"ran one ended unexpectedly \(exit code -9\)"):
+                workers.result("one")
+        self.assertFalse((self.project / "gave up").exists())
+
+    def test_interrupted_sensitivity_is_finished_later(self) -> None:
+        from opengams.manage import runner
+
+        write = runner._atomic_write_json
+        options = dict(self.options, to_year=2015)
+        wanted = dict(sensitivity_perturbations=1, sensitivity_epsilon=0.05, sensitivity_threshold=0.2)
+
+        def stop_at_report(path: Path, content: Any) -> None:
+            if path.name == "sam_sensitivity.json":
+                raise KeyboardInterrupt
+            write(path, content)
+
+        for jobs in (1, 2):
+            shutil.rmtree(self.project / "runs", ignore_errors=True)
+            with mock.patch.object(runner, "_atomic_write_json", stop_at_report), self.assertRaises(KeyboardInterrupt):
+                run_project(self.project, scenarios=("one",), jobs=jobs, sam_sensitivity=True, **wanted, **options)
+            run_dir, = (self.project / "runs").iterdir()
+            result = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)  # does not ask for it again
+            report = json.loads((run_dir / "sam_sensitivity.json").read_text())
+            self.assertEqual((report["num_perturbations"], report["epsilon"], report["threshold"]), (1, 0.05, 0.2))
+            self.assertIsNotNone(result.sam_sensitivity)
+            finished = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertNotIn("unfinished", finished)
+            self.assertIsNone(run_project(self.project, resume_dir=run_dir, jobs=jobs, **options).sam_sensitivity)
+
+            def alone() -> None:
+                run_sam_sensitivity(self.project, run_dir, baseline_gdx=result.baseline_gdx, country="SYN", to_year=2015,
+                                    num_perturbations=1, jobs=jobs)
+
+            before = json.loads((run_dir / STATE_FILENAME).read_text())
+            for _ in range(2):
+                with mock.patch.object(runner, "_atomic_write_json", stop_at_report), self.assertRaises(KeyboardInterrupt):
+                    alone()
+                self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
+            alone()
+            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text()), before)
+
+    def test_full_disk_is_reported_as_such(self) -> None:
+        full = OSError(errno.ENOSPC, "No space left on device")
+        with mock.patch.object(Path, "touch", side_effect=full), self.assertRaisesRegex(OSError, "No space left"):
+            run_project(self.project, scenarios=("one",), **self.options)
+        with mock.patch("os.listdir", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            with self.assertRaisesRegex(OSError, "Too many open files"):
+                run_project(self.project, scenarios=("one",), **self.options)
+        self.assertEqual(list((self.project / "runs").iterdir()), [])
+
+    def test_interrupted_write_leaves_no_file(self) -> None:
+        from opengams.manage import runner
+
+        with mock.patch("json.dump", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runner._atomic_write_json(self.project / "new" / "state.json", {})
+        self.assertEqual(list((self.project / "new").iterdir()), [])
+
+    def test_ctrl_c_keeps_the_scenarios_that_were_running(self) -> None:
+        run, _ = self._start_blocked_run()
+        self._ctrl_c(run)
+        assert run.stderr is not None
+        next(line for line in run.stderr if line.startswith("Waiting for"))
+        (self.project / "go").touch()
+        run.communicate(timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        run_dir, = (self.project / "runs").iterdir()
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        statuses = [state["steps"][f"scenario:{name}"]["status"] for name in ("one", "two", "three")]
+        self.assertEqual((state["status"], statuses), ("interrupted", ["completed", "completed", "pending"]))
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        self.assertEqual(provenance["steps"]["scenario:two"]["status"], "completed")
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **dict(self.options, to_year=2015))
+        self.assertEqual([resumed.steps[f"scenario:{name}"].resumed_from_checkpoint for name in ("one", "two", "three")],
+                         [True, True, False])
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a process without asking it")
+    def test_a_run_that_is_told_to_end_cleans_up(self) -> None:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number):
+                run, pids = self._start_blocked_run()
+                os.kill(run.pid, number)
+                run.communicate(timeout=60)
+                self.assertNotEqual(run.returncode, 0)
+                self._wait_until(lambda: not any(map(self._alive, pids)))
+                self.assertEqual(list((self.project / "temporary").glob("opengams-*")), [])
+                run_dir, = (self.project / "runs").iterdir()
+                state = json.loads((run_dir / STATE_FILENAME).read_text())
+                self.assertEqual((state["status"], state["error"]), ("interrupted", number.name))
+                self.assertFalse((run_dir / FOLDER).exists())
+                shutil.rmtree(self.project / "runs")
+                shutil.rmtree(self.project / "temporary")
+                for path in self.project.glob("*.pids"):
+                    path.unlink()
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
+    def test_signals_that_the_caller_handles_stay_with_the_caller(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as nohup does
+        with self._workers() as workers:
+            workers.add("one", print)
+            workers.start()
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_copies_of_the_scratch_folder_go_with_their_worker(self) -> None:
+        with self._workers() as workers:
+            for name in ("first", "second", "third"):
+                workers.add(name, _leave_a_program if name == "second" else _make_folder, self.project / name)
+            (self.project / "go").touch()
+            workers.start()
+            for name in ("first", "second", "third"):
+                workers.result(name)
+            for thread in workers._threads:
+                thread.join()
+            left = [path.name for path in Path(workers._scratch.name).iterdir()]
+            (self.project / "end").touch()
+            self._wait_until(lambda: all(map(_is_free, workers.folder.glob("*.lock"))))
+        # Windows ends such a program with its worker unless the worker lets it go, and it holds no lock there.
+        self.assertEqual(left, [] if os.name == "nt" else ["1"])
+
+    def test_what_a_run_was_asked_for_is_finished_by_a_plain_resume(self) -> None:
+        from opengams.manage import runner
+
+        reference = self.project / "reference"
+        reference.mkdir()
+        (reference / "macro.csv").write_text("variable,year,value\n", encoding="utf-8")
+        options = dict(self.options, to_year=2015)
+        for error, status in ((KeyboardInterrupt, "interrupted"), (MemoryError, "failed")):
+            with mock.patch.object(runner, "_invoke_reports", side_effect=error), self.assertRaises(error):
+                run_project(self.project, scenarios=(), reference_dir=reference, **options)
+            run_dir = max((self.project / "runs").iterdir(), key=lambda path: path.stat().st_ctime_ns)
+            state = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertEqual((state["status"], state["error"]), (status, error.__name__))
+            with mock.patch.object(runner, "_invoke_reports", wraps=runner._invoke_reports) as reports:
+                run_project(self.project, resume_dir=run_dir, **options)
+                run_project(self.project, resume_dir=run_dir, **options)  # it is complete now
+            self.assertEqual([call.kwargs["reference_dir"] for call in reports.call_args_list], [reference.resolve(), None])
+            state = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertEqual((state["status"], state.keys() & {"error", "unfinished"}), ("completed", set()))
+
+    def test_cli_reports_a_lack_of_memory_in_one_line(self) -> None:
+        with mock.patch("opengams.manage.runner.run_project", side_effect=MemoryError):
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(main(["manage", "run", str(self.project)]), 2)
+        self.assertEqual(output.getvalue(), "OpenGAMS Error: not enough memory\n")
 
     def test_unreadable_lock_folder_is_not_taken_for_empty(self) -> None:
         (self.project / FOLDER).mkdir()
@@ -1360,7 +1668,7 @@ $endif
             self.assertRaises(KeyboardInterrupt),
         ):
             run_project(self.project, scenarios=("one", "two"), jobs=2, progress_callback=first, **self.options)
-        self.assertFalse(any(map(self._alive, pids)))
+        self._wait_until(lambda: not any(map(self._alive, pids)))
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
         run_dir, = (self.project / "runs").iterdir()
         self.assertFalse((run_dir / FOLDER).exists())
@@ -1372,9 +1680,10 @@ $endif
             for folder in folders:
                 workers.add(folder.name, _make_folder, folder)
             workers.start()
-            self._wait_until(lambda: len(workers._waiting) == 1)
+            self._wait_until(folders[0].exists)
             with self.assertRaises(KeyboardInterrupt):
                 signal.raise_signal(signal.SIGINT)
+            (self.project / "go").touch()
             for thread in workers._threads:  # the interrupt is still being handled here
                 thread.join()
         self.assertEqual([folder.exists() for folder in folders], [True, False])
@@ -1386,16 +1695,17 @@ $endif
             calls.append(len(workers._waiting))
 
         self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, handler))
-        for interrupts in (1, 2):
+        for interrupts in (2, 1):
             folders = [self.project / f"first{interrupts}", self.project / f"second{interrupts}"]
             with self._workers() as workers:
                 workers.add("first", _make_folder, folders[0])
                 workers.add("second", _make_folder, folders[1])
                 workers.start()
-                self._wait_until(lambda: workers._busy)
+                self._wait_until(folders[0].exists)
                 for _ in range(interrupts):
                     signal.raise_signal(signal.SIGINT)
                 if interrupts == 1:
+                    (self.project / "go").touch()
                     workers.result("first")
                 with self.assertRaises(KeyboardInterrupt):
                     workers.result("second")
@@ -1485,7 +1795,7 @@ $endif
                 self.assertRaises(KeyboardInterrupt),
             ):
                 run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
-            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
+            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")  # not completed any more
             resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
             self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))
             repeated.append(files(run_dir))
@@ -1551,7 +1861,11 @@ $endif
             run_project(self.project, scenarios=("numtest", "extra"), jobs=2,
                         progress_callback=interrupt, **self.options)
         (run_dir,) = (self.project / "runs").iterdir()
-        self._assert_parallel_resume(run_dir, "interrupted")
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual((state["status"], state["steps"]["scenario:numtest"]["status"]), ("interrupted", "completed"))
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
+        self.assertEqual((resumed.status, list(resumed.scenario_gdxs)), ("completed", ["numtest", "extra"]))
+        self.assertTrue(resumed.steps["scenario:numtest"].resumed_from_checkpoint)
 
     def _assert_parallel_resume(self, run_dir: Path, status: str) -> None:
         state = json.loads((run_dir / STATE_FILENAME).read_text())

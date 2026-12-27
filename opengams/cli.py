@@ -694,8 +694,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         return code
     except _OutputClosed:
         return code or 1
-    except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        print(f"OpenGAMS Error: {exc}", file=sys.stderr)
+    except (OpenGAMSError, OSError, RecursionError, MemoryError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        print(f"OpenGAMS Error: {str(exc) or 'not enough memory'}", file=sys.stderr)
     with suppress(_OutputClosed, OSError):  # one error is enough
         _print_result("", end="")
     return 2
