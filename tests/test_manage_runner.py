@@ -782,6 +782,7 @@ $if exist "Thumbs.db" $abort the model saw a file of the system
         self.assertEqual(resumed.status, "completed")
         self.assertFalse([name for name in names if (run_dir / "workspace" / name).exists()])
         self.assertNotIn("error", json.loads((run_dir / STATE_FILENAME).read_text()))
+        self.assertEqual(run_project(self.project, scenarios=(), **options).status, "completed")
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
@@ -1091,13 +1092,14 @@ $endif
         located = EvaluationError("wrong", 3)
         located.locate(SourceOrigin("run.gms", 7))
         errors = [located, UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte"), ImportError("no", name="x"),
-                  SyntaxError("bad", ("f.py", 1, 2, "x y")), FileNotFoundError(errno.ENOENT, "gone", "a.gdx")]
+                  SyntaxError("bad", ("f.py", 1, 2, "x y")), FileNotFoundError(errno.ENOENT, "gone", "a.gdx"),
+                  FileNotFoundError(errno.ENOENT, "gone", "a.gdx", 3)]  # as Windows reports it
         for error in errors:
             with self.subTest(type(error).__name__):
                 restored = _restore(*_pack(error))
                 self.assertIs(type(restored), type(error))
                 self.assertEqual((str(restored), restored.args, vars(restored)), (str(error), error.args, vars(error)))
-                for name in ("filename", "name", "reason", "lineno"):
+                for name in ("errno", "filename", "winerror", "name", "reason", "lineno"):
                     self.assertEqual(getattr(restored, name, None), getattr(error, name, None))
 
     def test_old_workers_block_a_resume(self) -> None:

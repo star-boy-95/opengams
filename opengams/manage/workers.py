@@ -298,8 +298,7 @@ def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseExc
             error = loaded
         else:
             kind, args, attributes = loaded
-            rebuilt = BaseException.__new__(kind)
-            BaseException.__init__(rebuilt, *args)
+            rebuilt = kind.__new__(kind, *args)  # without __init__, which may expect other arguments
             vars(rebuilt).update(attributes)
             error = rebuilt
     if step_result is not None:
@@ -312,8 +311,11 @@ def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseExc
 def _pack(exc: Exception) -> tuple[str, str, Any, bytes]:
     step_result = vars(exc).pop("step_result", None)
     content = b""
+    args = exc.args
+    if isinstance(exc, OSError) and exc.errno is not None:  # its own pickle form drops the Windows error number
+        args = exc.errno, exc.strerror, exc.filename, getattr(exc, "winerror", None), exc.filename2
     with suppress(Exception):  # an attribute may not allow pickling
-        content = pickle.dumps((type(exc), exc.args, vars(exc)))
+        content = pickle.dumps((type(exc), args, vars(exc)))
     with suppress(Exception):
         whole = pickle.dumps(exc)
         # A constructor that expects other arguments than the exception keeps gives another message, or fails.
