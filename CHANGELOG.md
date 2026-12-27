@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `opengams manage sam-template` with a path in a MANAGE-WB project now makes a complete workbook that MANAGE-WB can read, filled with the GTAP data of the country, for you to change. The small form that it wrote before cannot be read by MANAGE-WB; you still get it outside a project, for other models.
+- `opengams manage run` checks all choices before it starts and stops with a message if one of them would not be used: a wrong scenario name (it lists the available ones), a country without GTAP data, a SAM workbook of another country, a `start_year` other than the one the model uses, a misspelled setting or solver in `manage.toml`, `--sam-sensitivity` together with your own SAM, or `--resume` after `manage.toml` or the SAM has changed. `opengams manage setup` with choices for an existing project says that `manage.toml` decides.
 - `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
 - `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
 
@@ -22,6 +24,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Files that macOS and Windows leave in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, and `._*` if macOS wrote it) no longer revoke the consent to run a model or make `--resume` refuse. They are not copied into runs, and a resumed run removes them from its workspace. Your own files with a name like `._draft.inc` count as before. Consent and runs from 0.4.1 stay valid.
 - While a finished run is resumed for new sensitivity draws or reports, its `state.json` no longer says `completed`. A run that completes after an earlier failure no longer keeps the old error message there.
+- **The `manage ui` page could run with other data than those on the screen.** An uploaded SAM was called "ready to run", but the run used the GTAP data unless "Custom Country" was selected. The page now shows the SAM fields only where they count, says which SAM the run will use, and checks the workbook before the run. To see whether an earlier run used your SAM, open its `provenance.json`: with `"sam_path": null` it used the GTAP data.
+- The end of a run, its summaries and `provenance.json` say which SAM was read, with its checksum.
+- `opengams manage sam-check` and the page said PASS for any workbook with a sheet `Layout`, and for the small form that MANAGE-WB cannot read. They now check the balance, the numbers, the account names and the needed sheets of a MANAGE-WB workbook, and say what they do not check.
+- `qcp_solver` in `manage.toml` was not used. It now chooses the solver of the data step.
+- The `manage ui` page listed a running run twice and showed "Custom Country Code" for every country. It now also says why a run failed.
+- Ctrl-C during `opengams manage run` ended with a Python traceback. It now prints the command that goes on with the run, and the exit code is 130. Other commands end with "Stopped."
+- `opengams manage setup --source-dir` recognizes the pinned MANAGE-WB files and records their commit instead of `local-source`.
+- `opengams studio` and `opengams manage ui` print their address at once when the output goes to a file.
+- New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS, and work in a folder with spaces in its name. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
 
 ## [0.4.1] - 2026-12-27
 

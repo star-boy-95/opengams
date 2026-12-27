@@ -780,6 +780,8 @@ def _check_project_settings(project: _ResolvedProject) -> None:
     if project.optdir != "opt" and not (project.model_dir / project.optdir).is_dir():
         raise RunnerError(f"optdir in manage.toml: there is no folder {project.model_dir / project.optdir}")
     settings = getattr(project.project_config, "settings", None)
+    if not getattr(settings, "output_gdx", True):
+        raise RunnerError("output_gdx in manage.toml is false, but a run takes its results from the GDX files. Set it to true.")
     for name in getattr(settings, "extra_globals", {}):
         if name.lower() in STEP_GLOBALS:
             raise RunnerError(
@@ -824,6 +826,11 @@ def _check_inputs(
 
     settings = getattr(project.project_config, "settings", None)
     if settings is not None and _model_references_global(model, "bridgeFile"):
+        regions = _gtap_regions(model / "dat" / f"{settings.gtap_version}.gdx")
+        if country.upper() in regions:
+            country = country.upper()
+        if to_year > settings.last_year:
+            raise RunnerError(f"The last year {to_year} is after the end of the model's data in {settings.last_year} (last_year in manage.toml).")
         if settings.bau_file and settings.bau_file.lower() != f"{country}_BaU".lower():
             raise RunnerError(
                 f"bau_file in manage.toml is {settings.bau_file!r}, but the scenarios of a run always start from its own "
@@ -854,8 +861,7 @@ def _check_inputs(
                     "To use it, move it to the folder inputs of the project and give its path with --sam; otherwise delete it."
                 )
             else:
-                regions = _gtap_regions(model / "dat" / f"{settings.gtap_version}.gdx")
-                if regions and country.upper() not in regions:
+                if regions and country not in regions:
                     raise RunnerError(
                         f"The GTAP data that come with the model have no country {country!r}. For a country of your own give a "
                         f"SAM workbook too (--sam). Countries and regions in the data: {', '.join(regions)}."
@@ -2251,7 +2257,7 @@ def run_project(
         orig_scenarios = tuple(str(s) for s in resume_state.get("scenarios", project.scenarios))  # can be empty
         orig_sam_path = resume_state.get("sam_path")
 
-        if country is not None and country != orig_country:
+        if country is not None and country.lower() != orig_country.lower():
             raise RunnerError(
                 f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
                 f"requested country={country!r} conflicts with original run country={orig_country!r}."
@@ -2305,6 +2311,8 @@ def run_project(
         project, **choices, reference_dir=reference_dir, sam_sensitivity=sam_sensitivity, has_data_step=model_has_data_step,
     )
     safe_country, safe_to_year, safe_scenarios = inputs.country, inputs.to_year, inputs.scenarios
+    if resume_dir is not None:  # its steps and folders have the names as they were typed then
+        safe_country, safe_scenarios = orig_country, orig_scenarios
     resolved_sam, safe_sam_filename, sam_mode, bridge_stem = inputs.sam, inputs.sam_name, inputs.sam_mode, inputs.bridge_stem
     resolved_ref = inputs.reference
 

@@ -1372,6 +1372,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self._refused("Choose the country KEN", sam_path=own)
         self._refused("SAM sensitivity", sam_path=own, country="KEN", sam_sensitivity=True)
         self._refused("before the first simulated year", to_year=2014)
+        self._refused("after the end of the model's data in 2100", to_year=2101)
         self._refused("nothing to compare with", reference_dir=self.root)
         small = create_sam_template(self.root / "small.xlsx", country_code="GHA", sectors=("agr",))
         self._refused("MANAGE-WB cannot read it", sam_path=small)
@@ -1380,6 +1381,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
             ({"solver": "ipotp"}, "solver in manage.toml"),
             ({"qcp_solver": "ipotp"}, "qcp_solver in manage.toml"),
             ({"optdir": "options"}, "optdir in manage.toml"),
+            ({"output_gdx": False}, "output_gdx in manage.toml"),
             ({"bau_file": "other"}, "bau_file in manage.toml"),
             ({"bridge_file": "BaseBridge_mine"}, "bridge_file in manage.toml"),
             ({"extra_globals": {"ownSwich": "1"}}, "no option of this name"),

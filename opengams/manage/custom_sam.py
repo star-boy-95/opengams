@@ -698,7 +698,7 @@ def validate_sam_workbook(
                 sheet="Workbook",
                 location=str(path),
                 message=f"The SAM workbook file could not be found at '{path}'.",
-                suggestion="Check the file path or create a starter template with create_sam_template().",
+                suggestion="Check the path. To get a workbook to fill in: opengams manage sam-template",
             )
         )
         return SamValidationReport(

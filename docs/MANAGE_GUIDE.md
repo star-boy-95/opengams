@@ -69,7 +69,7 @@ opengams manage run ./my-manage-project --trust-model
 Common options:
 - `--country GHA` — override default country/region code
 - `--to 2050` — override final simulation year
-- `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
+- `--scenarios none,numtest` — comma-separated scenario list (runs after baseline). The names are those of the files in `model/inc/shockFiles`, without `.inc`; a wrong name stops the run before it starts
 - `--jobs 2` or `-j 2` — run up to two scenarios at the same time (see [Run Scenarios at the Same Time](#run-scenarios-at-the-same-time--j))
 - `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
 - `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
@@ -82,7 +82,7 @@ Common options:
 Normally, OpenGAMS runs one scenario after the other. With `-j 2` it runs two at the same time, with `-j 3` three, and so on:
 
 ```bash
-opengams manage run ./my-manage-project --trust-model --scenarios none,numtest,carbon -j 2
+opengams manage run ./my-manage-project --trust-model --scenarios none,numtest,redGhg -j 2
 ```
 
 Your model gives the same results either way, except in the cases listed under "Time limits" and "When not to use it".
@@ -131,30 +131,31 @@ Inspect the **Do Not Use / Caveats** section at the top of `summary.html` / `sum
 
 ## 6. Bring Your Own Country SAM (`sam-template`, `sam-check`, `--sam`)
 
-Generate a starter Excel workbook with the required sheets (`Macro Metadata`, `Accounts`, `SAM`):
+MANAGE-WB reads the SAM and the other country data from one Excel file, the *bridge workbook*. Make one in your project:
 
 ```bash
-opengams manage sam-template ./inputs/my_country_sam.xlsx \
-  --country NEW \
-  --sectors agr,ind,srv
+opengams manage sam-template ./my-manage-project/inputs/my_country_sam.xlsx --country GHA
 ```
 
-An existing file is not overwritten unless you add `--force`.
+This runs the data step of the model, takes about half a minute, and needs the same consent as a run. The workbook is complete and holds the GTAP data of the country. Change it in Excel: the sheet `SAM` and `gdp` in the sheet `defPar` first, then labor, `GDPComposition`, `Energy` and the other sheets that belong to your country. Keep all sheets and their layout. If GTAP has no data for your country, the workbook starts from those of the project's country. An existing file is not overwritten unless you add `--force`.
 
-Edit the workbook in Excel, then validate row/column balances, missing/duplicate accounts, non-numeric entries, and unexpected negative values:
+Then check it:
 
 ```bash
-opengams manage sam-check ./inputs/my_country_sam.xlsx --balance-tol 1e-4
+opengams manage sam-check ./my-manage-project/inputs/my_country_sam.xlsx
 ```
 
-Once validation passes, pass the workbook directly to `run`:
+The check finds accounts that do not balance, text instead of numbers, account names that are misspelled or missing from the lists in the sheets `sets` and `maps`, and missing sheets. It does not check the signs in the SAM, whether the other sheets fit your country, or whether the model can be solved with these data; it says so in its answer.
+
+Run with it:
 
 ```bash
-opengams manage run ./my-manage-project \
-  --country NEW \
-  --sam ./inputs/my_country_sam.xlsx \
-  --trust-model
+opengams manage run ./my-manage-project --country GHA --sam ./my-manage-project/inputs/my_country_sam.xlsx
 ```
+
+`--country` is the ISO code of the country in the workbook; the model takes the population projections by this code. The run leaves out the data step. The end of the run, `summary.html` and `provenance.json` (`sam_read`) say which SAM was read, with its checksum.
+
+Outside a project, `sam-template` writes a small form with the sheets `Accounts`, `SAM` and `Macro Metadata`. MANAGE-WB cannot read it; it is for models that read the file name in `%samFile%`.
 
 ## 7. Use the Local Runner Web UI (`ui`)
 
@@ -165,3 +166,5 @@ opengams manage ui ./my-manage-project --port 8766
 ```
 
 Use `--no-open` if you want to open `http://127.0.0.1:8766` manually. The UI binds strictly to loopback (`127.0.0.1` / `localhost` / `::1`), enforces explicit pinned-hash consent via a confirmation modal, validates uploaded `.xlsx` SAMs, streams live step/year progress, displays check badges and caveats, and lets you download `results_summary.xlsx` and `summary.html` from any run.
+
+For your own SAM, choose *Custom Country / SAM Workbook* under *Country*, enter the country code and select the workbook. The line above the button says which country and which SAM the run will use.
