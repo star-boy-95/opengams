@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
-from opengams.manage.trust import compute_manifest_sha256
+from opengams.manage import trust
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -242,7 +242,7 @@ def _sanitize_upload_filename(filename: str) -> str:
 
 def _compute_manifest_sha256_fallback(model_dir: Path) -> str:
     """The digest of ``opengams.manage.trust``; of nothing if there is no model yet."""
-    return compute_manifest_sha256(model_dir) if model_dir.is_dir() else hashlib.sha256(b"").hexdigest()
+    return trust.compute_manifest_sha256(model_dir) if model_dir.is_dir() else hashlib.sha256(b"").hexdigest()
 
 
 def _load_project_fallback(project_dir: Path) -> dict[str, Any]:
@@ -753,23 +753,9 @@ class ManageWebApp:
         model_dir = self._model_dir()
         if self._compute_manifest_fn is not None:
             return str(self._compute_manifest_fn(model_dir))
-        try:
-            from opengams.manage import setup as setup_mod
+        from opengams.manage.setup import compute_manifest_sha256
 
-            fn = getattr(setup_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        try:
-            from opengams.manage import trust as trust_mod
-
-            fn = getattr(trust_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        return _compute_manifest_sha256_fallback(model_dir)
+        return compute_manifest_sha256(model_dir)
 
     def get_preflight(self) -> dict[str, Any]:
         fn = self._preflight_fn
