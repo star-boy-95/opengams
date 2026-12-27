@@ -302,7 +302,7 @@ Table t(s,c,y)  "panels"
         self.assertEqual(table.data, {("r", "u", "v"): 1.0, ("r", "w", "z"): 2.0})
 
     def test_data_errors(self):
-        for source in ("Table t(a,b)\n      set.x\n  r     1\n;", "Variable v(i) / set.i.up 1 /;"):
+        for source in ("Table t(a,b)\n      set.x\n  r     1\n;", "Variable v(i) / set.i.i.upper 1 /;"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 statements(source)
 

@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Programs that are refused now
 
-OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the five changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
+OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the seven changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
 
 - **Indices of another set or in another order** (`Domain violation for 'f': it is declared over 'i', but 'j' is used here`, GAMS errors 171 and 148): labels that did not fit counted as 0. This is checked in the whole text, also in parts that are never executed. A subset, an alias, `*` and `$onUni` work as before.
 - **Data that were never given** (`Parameter 'a' is declared, but has no values at this point`, errors 141 and 66) counted as 0. Often the declaration lost its data to a comma in the text without quotes: `Scalar price of steel, in dollars / 5 /`. As in GAMS, an assignment counts from its place in the text on, even if it is not executed, and `$onImplicitAssign` turns the check off. `Table t(i,j);` only declares `t`; with a header line it has data, all 0.
@@ -22,18 +22,23 @@ OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with 
 - **Text after the quoted text of a set element** (`/ a "first, b "second" /`): the element `b` was lost.
 - **Lags of several terms** (`i+1+1`; write `i+(1+1)`), `ord` and lags on a set that the program assigns (error 198; `$offOrder` allows it), a loop that changes its own set, declarations and equation definitions inside `if`, `loop`, `for`, `while` and `repeat`, a `for` over a name that was never declared, arithmetic with acronyms, `solve` without `using`, `abort.noError(condition)` without `$`, names that do not start with a letter, names and labels of more than 63 characters, more than 20 dimensions, declarations without a name, and unquoted labels with characters other than letters, digits, `+`, `-` and `_` (`R&D` needs quotes).
 
-Five changes give other results without a message:
+Seven changes give other results without a message:
 
 - `or`, `xor`, `imp` and `eqv` now have the same precedence and are evaluated from left to right, as in GAMS (`1 or 1 xor 1` is 0, not 1). Look for conditions that mix them without parentheses.
 - In `loop(p(pp), ... )` an assignment to `p` now changes the element that the loop is at. It changed all elements of `p`, so that after `loop(p(pp), ... solve ...; res(p) = z.l)` every element had the result of the last solve. Look for loops over a set in parentheses after another set.
-- A zero in data adds no element to a set defined by them (`Parameter b(j<) / chicago 0 /`), in lists, tables, `$load` and embedded code; EPS does.
 - `**` comes before a minus sign also at compile time: `$eval x -3**2` gives -9, as `x = -3**2` in the program always did, not 9. Look for powers after a minus sign in `$eval`, `$set.eval` and `$ifE`.
 - `$onEps`, `$onUNDF` and `$onMulti` inside a data list, or in a file included there, count from their line on. The state at the start of the list counted for `$onUNDF` and `$onMulti`, and that at the label for `$onEps`.
+- Embedded Python code loads every symbol that it sets, as GAMS does (`$onECImplicitLoad`). Symbols that were not listed after `$offEmbeddedCode` or `endEmbeddedCode` were lost.
+- `Variable b / up 1000 /` after `Integer Variable b` keeps the type. It made `b` free, with the lower bound -INF.
+- In `$eval`, UNDF stays UNDF in `max`, `min`, `sign`, `ifthen` and conditions (`max(0,undf)` gave 0), `ceil`, `floor` and `trunc` keep INF, and `power(x,n)` is UNDF if `n` is not a whole number. A condition of `$ifE` without a defined value is an error.
 
 ### Added
 
-- `Set Table s(i,j)`, and a `Table` for a set declared before.
-- Constants in data: `Scalar a / [pi/2] /`, also in tables and for variables. They have the operators and precedence of formulas, now with `->` and `<=>`, which `$eval` and `$ifE` also know, and `logit`.
+- `Set Table s(i,j)`, and a `Table` for a set declared before; under `$onMulti`, a cell with `no` or 0 removes the element.
+- Initial values of equations (`Equation e(i) / a.l 3 /`), which were taken for text; `Variable Table`, `Equation Table`, a `Table` for a variable or equation declared before, and `.scale` in all of them. Sets can be used in these data (`#i.up 5`), and with `x(i<)` they also count for `$eval card(i)`.
+- `$offEmbeddedCode i<p.dim1`, which fills a set with the labels of a symbol that the code sets; `$offECImplicitLoad` and `option ECImplicitLoad`.
+- `uniform` and `sameas` in `$eval`; ranges of letters (`a*e`); a declaration or `display` that ends a table without `;`.
+- Constants in data: `Scalar a / [pi/2] /`, also in tables and for variables. They have the operators and precedence of formulas, now with `->` and `<=>`, which `$eval` and `$ifE` also know, and the functions of `$eval`, now with `logit`, but without random numbers. Brackets may be nested, numbers follow the same rules as outside brackets, and after `$onUNDF` an operation without a finite result gives what GAMS gives.
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 - Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current data at every solve. OpenGAMS-created dictionaries for bounds, levels, marginals and parameter records now use one lowercase tuple per key (#115).

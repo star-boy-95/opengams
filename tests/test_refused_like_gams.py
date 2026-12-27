@@ -14,7 +14,7 @@ from pathlib import Path
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
-from opengams.gdx.model import EPS, GdxSymbol
+from opengams.gdx.model import EPS, GdxSymbol, is_eps
 from opengams.lang.runtime import GAMSRuntime
 
 SETS = "Set i / i1*i3 /, j / j1*j3 /, sub(i) / i1, i2 /, deep(sub) / i1 /, ij(i,j) / i1.j2, i2.j3 /; Alias (i,ii);\n"
@@ -120,6 +120,13 @@ class NoDataTests(Case):
         self.refused(source + "Solve m using lp min z;", "'e'", "'a'", "error 66", line=2)
         self.assertEqual(self.run_source(source + "a = 3; Solve m using lp min z;").vars["z"].level[()], 3)
 
+    def test_symbols_as_such_in_an_equation(self):
+        """card(p), and the text and the attributes of a symbol, need no data; the values do."""
+        head = "Set i / a, b /; Parameter price(i) 'Price', q(i); Variable z; Equation e; Model m / e /;\n"
+        self.assertEqual(self.value(
+            head + "e.. z =e= card(price.ts) + card(price) + sum(i, i.val$sameas(i,'x'));\nSolve m using lp min z; Scalar r; r = z.l;"), 5)
+        self.refused(head + "e.. z =e= card(price.ts) + sum(i, price(i));\nSolve m using lp min z;", "'price'", "error 66")
+
     def test_an_assignment_counts_from_its_place_in_the_text(self):
         for source in (
             "Scalar a, r; if(0, a = 1); r = a;",  # never executed
@@ -195,6 +202,17 @@ class TableTests(Case):
 
     def test_column_in_two_parts(self):  # "A specific column can appear only once in the entire table"
         self.refused(self.HEAD + "       x\na      1\n+      x\nb      2;", "column label 'x'", "more than once", line=5)
+
+    def test_a_statement_ends_the_table(self):
+        """As in the test library (eval03, vardat05); such a line is a row if a value follows the word."""
+        head = "Set u / a, b, set, display /; Table t(u,u)\n    a  b\n"
+        for end in ("Scalar r; r = t('a','b');", "Parameters\n q(u) text\n r;\nr = t('a','b');"):
+            with self.subTest(end):
+                source = f"{head}a   1  2\n{end}"
+                self.assertEqual(self.value(source), 2)
+        found = self.run_source(f"{head}set inf 5\ndisplay\nset.a\n;".replace("set.a\n", "")).params["t"].values
+        self.assertEqual(found, {("set", "a"): float("inf"), ("set", "b"): 5})
+        self.assertEqual(self.value("Set i; Table t(i<,*)\n   a\nx  1\ny  2\nSet k / k1 /;\n$eval n card(i)\nScalar r / %n% /;"), 2)
 
     def test_continued_table(self):
         self.assertEqual(self.values(self.HEAD + "       x\na      1\nb      2\n+      y\na      3\nb      4;", "t"),
@@ -323,6 +341,46 @@ class DataListTests(Case):
                 with self.subTest(source):
                     self.assertEqual(self.value(source), expected)
 
+    def test_nested_brackets(self):
+        source = ("Set i / a, b /; Parameter p(i) / a [ [1 + 2] / 3 ], b {[8/2]*2} /;\n$eval n card(i)\n"
+                  "Table t(i,i)\n    a           b\na   [[6]/{3}]   [1/4] ;\nScalar r / [ [ [1] ] / 4 ] /; r = r + %n%;")
+        found = self.run_source(source)
+        self.assertEqual((found.params["p"].values, found.params["t"].values, found.params["r"].get(())),
+                         ({("a",): 1, ("b",): 8}, {("a", "a"): 2, ("a", "b"): 0.25}, 2.25))
+        self.refused("Scalar a / [ [1 + 2 / 3 ] /;", "missing ')'", line=1)
+
+    def test_undefined_constants(self):
+        """The test library of GAMS (eval03, eval04) has the results for UNDF and INF after $onUNDF."""
+        self.refused("Scalar a / [0/0] /;", "division by zero", line=1)
+        self.refused("Scalar a / [inf - inf] /;", "$onUNDF", line=1)
+        for text, expected in (
+            ("0/0", "undf"), ("undf + 5", "undf"), ("5/0", "inf"), ("max(0,undf)", "undf"), ("min(undf,0)", "undf"), ("not undf", "undf"),
+            ("undf and undf", "undf"), ("undf <= inf", "undf"), ("undf = undf", "1"), ("undf <> 1", "1"), ("ceil(-inf)", "-inf"),
+            ("trunc(inf)", "inf"), ("power(3,1.5)", "undf"), ("power(3,2)", "9"), ("ifthen(undf,1,2)", "undf"), ("sign(undf)", "undf"),
+            ("fact(-1)", "undf"), ("fact(167)", "undf"), ("1e200*1e200", "inf"), ("na", "na"), ("eps", "eps")):
+            with self.subTest(text):
+                self.assertEqual(self.value(f"$onUNDF\nScalar a / [{text}] /, b / {expected} /, r;\nr = 1$(a = b and mapval(a) = mapval(b));"), 1)
+
+    def test_functions_at_compile_time(self):  # UG_DollarControlOptions, "$eval" lists sameas and uniform
+        found = self.run_source("$eval a uniform(2,3)\n$eval b uniform(2,3)\n$eval c sameas('X y', \"x Y\") + sameas (u,v)\n"
+                                "Scalars a / %a% /, b / %b% /, c / %c% /;").params
+        a, b = found["a"].get(()), found["b"].get(())
+        self.assertTrue(2 <= a <= 3 and 2 <= b <= 3 and a != b)
+        self.assertEqual(found["c"].get(()), 1)
+        self.refused("Scalar a / [uniform(0,1)] /;", "random numbers", "a = uniform(0,1)", line=1)
+        self.refused("$eval a normal(0,1)", "random numbers", line=1)
+        self.refused("$ifE 0/0 $abort", "undefined", line=1)
+
+    def test_cells_that_remove_elements(self):  # test library, onmulti5
+        rows = "\n    j1  j2  j3\ni1  1   1   yes\ni2  0   1   no\n;\n"
+        later = "\n    j1  j2  j3\ni1  no      1\ni2  1   0\n;\n"
+        for first, second in (("Set Table s(i,j)", "Table s"), ("Set s(i,j); Table s(i,j)", "Set Table s(i,j)")):
+            with self.subTest(first):
+                found = self.run_source(f"{SETS}{first}{rows}$onMulti\n{second}{later}")
+                self.assertEqual(sorted(found.sets["s"].elements), [("i1", "j2"), ("i1", "j3"), ("i2", "j1")])
+        self.assertEqual(self.value(  # the same at compile time
+            "Set s(*,*);\nTable s\n   a  b\na  1  1;\n$onMulti\nTable s\n   a  b\na  0;\n$eval n card(s)\nScalar r / %n% /;"), 1)
+
     def test_set_table(self):  # UG_SetDefinition, "Multi-Dimensional Sets"
         body = "\n      x      y\na     yes    no\nb            1;"
         for head in ("Set Table s(*,*)", "Set s(*,*);\nTable s(*,*)"):
@@ -368,6 +426,14 @@ class NameAndNumberTests(Case):
                 with self.subTest(source, number=number):
                     self.assertEqual(self.value(f"$offDigit\n{source.format(number)} Scalar r; r = mapVal(a);"), kind)
         self.assertEqual(self.value("$offDigit\nScalar r / 1.0e-275 /;"), 1e-275)
+
+    def test_numbers_in_brackets(self):
+        """They follow the rules for numbers outside."""
+        self.refused("Scalar a / [1e400] /;", "too large", "$offDigit", line=1)
+        self.refused("Scalar a /\n [1 + 1e-290] /;", "too close to 0", line=2)
+        found = self.run_source("$offDigit\nScalars a / [1e400 + 1] /, b / [-1e-290] /, c / [1e-280] /, d / [1 + 1e-290] /, r;\n$onUNDF\n"
+                                "r = 1$(mapval(a) = mapval(undf)) + 2$(mapval(b) = mapval(eps));").params
+        self.assertEqual([found[n].get(()) for n in "cdr"], [1e-280, 1, 3])
 
     def test_dimensions(self):
         self.refused(f"Parameter p({','.join('*' * 21)});", "21", "20")
@@ -493,28 +559,121 @@ class FilterTests(Case):
                 self.assertEqual(self.value(self.TREE + source), value)
 
 
+class AttributeDataTests(Case):
+    """UG_Variables, "Variable Attributes", UG_Equations and vardat01 to vardat05 of the test library."""
+
+    @staticmethod
+    def attributes(symbol):
+        return {name: dict(getattr(symbol, name)) for name in ("level", "marginal", "lower", "upper", "scale") if getattr(symbol, name)}
+
+    def test_lists_and_tables(self):
+        """Variables and equations, lists and tables, give the same attributes."""
+        head = "Set i / a, b, c /; Variable x(i); Equation e(i);\n"
+        data = "/ a.l 1, (a,b).up 9, b.scale 5, c.m eps, b.(lo,m) [-1/2], a.lo 0 /;"
+        table = "\n    l   m    up  lo    scale\na   1        9   0\nb       -0.5 9   -0.5  5\nc       eps\n;"
+        for kind, name in (("Variable", "x"), ("Equation", "e")):
+            expected = {"level": {("a",): 1}, "marginal": {("b",): -0.5, ("c",): 0}, "lower": {("a",): 0, ("b",): -0.5},
+                        "upper": {("a",): 9, ("b",): 9}, "scale": {("b",): 5}}
+            if kind == "Equation":
+                del expected["lower"]["a",]  # its default
+            for statement in (f"{kind} {name}(i) text {data}", f"{kind} Table {name}(i) text{table}", f"Table {name}(i){table}"):
+                with self.subTest(statement):
+                    ctx = self.run_source(head + statement)
+                    symbol = (ctx.vars if name == "x" else ctx.eqs)[name]
+                    self.assertEqual(self.attributes(symbol), expected)
+                    self.assertTrue(is_eps(symbol.marginal["c",]))
+        self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
+
+    def test_data_of_an_equation_start_the_solve(self):
+        source = "Variables x, z / fx 3 /; Equation e 'rule' / l 3, m -9, up 0 /; e.. x =g= z; Scalar r; r = e.l + e.m + z.lo + z.up;"
+        self.assertEqual(self.value(source), 0)
+
+    def test_the_type_stays(self):  # vardat01
+        found = self.run_source("Integer Variable b; Variable b / up 1000 /; Positive Variable p; Free Variable p;").vars
+        self.assertEqual((found["b"].var_type.value, found["b"].bounds(()), found["p"].var_type.value), ("integer", (0, 1000), "free"))
+
+    def test_several_statements(self):
+        head = "Equation z / l 30, up=500, m=-9 /;\n"
+        self.refused(head + "Equation z / up 100 /;", "'z' already got its data", "$onMulti", line=2)
+        self.assertEqual(self.attributes(self.run_source(head + "$onMulti\nEquation z / up 100, l 0 /;").eqs["z"]),
+                         {"marginal": {(): -9}, "upper": {(): 100}})
+        self.assertEqual(self.attributes(self.run_source(head + "$onMultiR\nEquation z / up 100 /;").eqs["z"]), {"upper": {(): 100}})
+        self.refused("Variable x; x.l = 3;\n$onMulti\nVariable x / l 5 /;", "follows an assignment", line=3)
+
+    def test_errors(self):
+        head = "Set i / a, b /;\n"
+        self.refused(head + "Variable x(i) /\na.l 1\nb 3 /;", "attribute", "'b'", "a.up 5", line=4)
+        self.refused(head + "Equation e(i) / a.fx 3 /;", "attribute", "equation", line=2)
+        self.refused(head + "Variable Table x(i)\n   l   red\na  1   2;", "attribute", "red", line=4)
+        self.refused(head + "Variable x(i);\nTable x(i,i)\n   a\na  1;", "'x' is declared as one", "attributes")
+        self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
+        self.refused("Integer Variable b / prior 2 /;", ".prior", line=1)
+
+
+class EmbeddedCodeTests(Case):
+    """UG_EmbeddedCode and UG_DollarControlOptions, "$onECImplicitLoad"; embpy03, embpy12 and embpy13 of the test library."""
+
+    SETS = "Set i / a, b, c /, s(i), t(i); Alias (s,ss); Parameter p(i);\n"
+    CODE = "gams.set('ss', ['a', 'b'])\ngams.set('p', [('c', 7)])\n"
+
+    def both(self, code, after="", switch=("", "")):
+        """The program with the code at compile time and at execution time."""
+        yield f"{self.SETS}{switch[0]}\n$onEmbeddedCode Python:\n{code}$offEmbeddedCode {after}\n"
+        yield f"{self.SETS}{switch[1]}\nEmbeddedCode Python:\n{code}endEmbeddedCode {after}\n"
+
+    def test_all_that_the_code_sets_is_loaded(self):
+        for after in ("", "p", "s p"):
+            for source in self.both(self.CODE, after):
+                with self.subTest(source):
+                    self.assertEqual(self.value(source + "Scalar r; r = 10*card(s) + sum(i, p(i));", ), 27)
+
+    def run_source(self, source, **options):
+        return super().run_source(source, allow_exec=True, **options)
+
+    def test_implicit_loading_switched_off(self):
+        off = "$offECImplicitLoad", "option ECImplicitLoad = off;"
+        for source in self.both(self.CODE, "s", off):
+            self.refused(source, "'p'", "not listed")
+        for source in self.both(self.CODE, "s, p", off):
+            self.assertEqual(self.value(source + "Scalar r; r = card(s) + card(p);"), 3)
+
+    def test_listed_but_not_set(self):
+        for source in self.both(self.CODE, "t"):
+            self.refused(source, "'t'", "never stored")
+
+    def test_sets_from_the_labels_of_a_parameter(self):  # implset1, embpy03
+        source = ("Set a / a1, a2 /, b, c; Set xx(a,b<);{}\n$onEmbeddedCode Python:\n"
+                  "gams.set('xx', [('a1', 'b1'), ('a2', 'b1'), ('a3', 'b2')])\n$offEmbeddedCode c<xx.dim2\n"
+                  "Scalar r; r = 100*card(xx) + 10*card(b) + card(c);")
+        self.assertEqual(self.value(source.format("")), 212)  # b takes the labels of the records inside a
+        self.assertEqual(self.value(source.format("\n$offECImplicitLoad").replace("100*card(xx) + 10*card(b) + ", "")), 2)
+
+
 class ImplicitSetTests(Case):
-    """UG_SetDefinition, "Implicit Set Definition": only non-zero elements, and EPS, define a set."""
+    """UG_SetDefinition, "Implicit Set Definition", and program 853 of the GAMS test library (implset2).
+
+    Every record of the data defines an element, also one with the value 0 or the default of an attribute.
+    """
 
     def elements(self, source, name="j", **options):
         return [key for key, in self.run_source(source, **options).sets[name].elements]
 
-    def test_zeros_add_no_element(self):
+    def test_zeros_and_defaults_add_elements(self):
         for source, expected in (
-            ("Set j; Parameter b(j<) / new-york 325, chicago 0, topeka eps /;", ["new-york", "topeka"]),
-            ("Set i, j; Table d(i<,j<)\n    x  y  z\na   1  0\nb   2  0  eps;", ["x", "z"]),
-            ("Set j; $onEps\nParameter b(j<) / a 0, b 1 /;", ["a", "b"]),
-            ("Set j; Positive Variable x(j<) / a.l 0, b.up 3, c.lo 0, d.fx 0 /;", ["b", "d"]),
-            ("Set j; $onMulti\nParameter b(j<) / a 1, b 0 /; Parameter b(j<) / a 0, c 2 /;", ["a", "c"]),
+            ("Set j; Parameter b(j<) / new-york 0, chicago 2, topeka 0, reno eps /;", ["new-york", "chicago", "topeka", "reno"]),
+            ("Set i, j; Table d(i<,j<)\n    x  y  z  u\na   0  0     4\nb   0  1;", ["x", "y", "u"]),  # nothing but blanks below z
+            ("Set j; Variable x(j<) / a.l 0, b.m 0, c.up +inf, d.lo -inf /;", ["a", "b", "c", "d"]),
         ):
             with self.subTest(source):
-                self.assertEqual(self.elements(source.replace("; $", ";\n$")), expected)
+                self.assertEqual(self.elements(source), expected)
+        ctx = self.run_source("Set j; Variable x(j<) / a.l 0, b.up inf /; Parameter n; n = card(x);")
+        self.assertEqual(ctx.params["n"].get(()), 0)  # default records are not stored
 
     def test_other_domains_are_checked(self):
         self.refused("Set a / u /, j;\nParameter p(a,j<) / v.x 0 /;", "'v' is not a member of set 'a'", line=2)
 
     def test_loaded_data(self):
-        """A zero adds no element, but under $onMulti it clears the value that was there (UG_DollarControlOptions, "$onMulti")."""
+        """Case 4 of implset2 with a file of ours. Under $onMulti a zero also clears the value that was there."""
         with tempfile.TemporaryDirectory() as folder:
             zeros = GdxSymbol("q", "par", 1, domain=["*"], records={("m",): 0.0, ("n",): 2.0, ("o",): EPS})
             write_gdx(Path(folder, "z.gdx"), [zeros])
@@ -522,7 +681,7 @@ class ImplicitSetTests(Case):
                 with self.subTest(load):
                     runtime = GAMSRuntime(base_dir=folder)
                     found = runtime.run_source(f"Set j; Parameter b(j<);\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
-                    self.assertEqual(found.sets["j"].elements, [("n",), ("o",)])
+                    self.assertEqual(found.sets["j"].elements, [("m",), ("n",), ("o",)])
                     self.assertEqual(found.params["b"].values, {("n",): 2, ("o",): EPS})
                     found = GAMSRuntime(base_dir=folder).run_source(
                         f"$onMulti\nSet j; Parameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
@@ -549,7 +708,7 @@ class ImplicitSetTests(Case):
                 with self.subTest(load):
                     found = GAMSRuntime(base_dir=folder).run_source(
                         f"$onMulti\nSet j; Parameter b(j<), c(j<);\nParameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
-                    self.assertEqual(sorted(found.sets["j"].elements), [("m",), ("Ä",), ("ä",)])
+                    self.assertEqual(sorted(found.sets["j"].elements), [("k",), ("m",), ("Ä",), ("ä",)])
                     self.assertEqual(found.params["b"].values, {("Ä",): 2})
                     self.assertEqual(found.params["c"].values, {("m",): 7, ("ä",): 1})
 
@@ -565,7 +724,28 @@ class ImplicitSetTests(Case):
         x = self.run_source(source + "Variable x(i,u) / a.u1.lo 0, a.u1.l 0 /;").vars["x"]
         self.assertEqual((x.lower[("a", "u1")], x.level[("a", "u1")], x.upper[("a", "u1")]), (0, 0, 9))
         self.refused(source + "Variable x(i,u) / a.bad.l 0 /;", "'bad' is not a member of set 'u'")
-        self.assertEqual(self.elements(source + "Variable x(i,u) / b.u1.l 0 /;", "i"), ["a"])
+        self.assertEqual(self.elements(source + "Variable x(i,u) / b.u1.l 0 /;", "i"), ["a", "b"])
+
+    def test_zero_updates_reach_the_model(self):
+        with tempfile.TemporaryDirectory() as folder:
+            write_gdx(Path(folder, "z.gdx"), [GdxSymbol("p", "par", 1, domain=["*"], records={("a",): 0.0, ("b",): 0.0})])
+            model = ("Variable z; Equation e; e.. z =e= sum(i, p(i)); Model m / e /; Solve m using lp min z;\n"
+                     "$eval n card(i)\nScalar n / %n% /, r; r = 100*n + 10*card(i) + z.l;")
+            for mode, load in (("$onMulti", "$load p"), ("$onMultiR", "$load p"), ("$onMulti", "$load p(i<)")):
+                with self.subTest(mode=mode, load=load):
+                    found = GAMSRuntime(base_dir=folder).run_source(
+                        f"{mode}\nSet i; Parameter p(i<) / a 1, b 1 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\n{model}")
+                    self.assertEqual(found.params["r"].get(()), 220)
+        for data in ("Set i; Parameter p(i<) / a 0, b 1 /;", "Set i, s(i<) / a 'text', b /;", "Set i; Variable x(i<) / a.l 0, b.up 3 /;", "Set i; Variable Table x(i<)\n   l  up\na  0\nb      3;"):
+            with self.subTest(data):
+                self.assertEqual(self.value(data + "\n$eval n card(i)\nScalar r; r = 10*%n% + card(i);"), 22)
+
+    def test_second_declaration(self):  # test library, implset1
+        self.refused("Set i, p(i);\nSet p(i<) / a /;", "already declared over (i)", "Write p(i<)", line=2)
+
+    def test_set_over_itself(self):  # test library, domain01
+        self.refused("Set i(i) / i1 /, j / j1 /; Parameter p(j);\np(j)$i(j) = 1;", "Domain violation", "error 171", line=2)
+        self.assertEqual(self.value("Set i(i) / i1 /, k(i) / i1 /; Scalar r; r = sum(k, 1$i(k)) + sum(i, 1$i(i));"), 2)
 
     def test_declaration_before_the_data(self):
         """The (i<) of an earlier declaration counts for later data and loads."""

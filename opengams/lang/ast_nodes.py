@@ -134,6 +134,7 @@ class Statement(Node):
 class SetEntry(Node):
     key: tuple[str, ...] = field(default_factory=tuple)
     description: str = ""
+    remove: bool = False  # a cell with "no" or 0 in a table, which takes the element away under $onMulti
 
 
 @dataclass
@@ -227,13 +228,13 @@ class VarDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
-    initial_attrs: list[tuple[tuple[str, ...], str, float]] = field(default_factory=list)
+    initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # key, attribute, value, line
     implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
 class VarDecl(Statement):
-    var_type: str = "free"  # 'free', 'positive', 'negative', 'binary', 'integer'
+    var_type: str = ""  # 'free', 'positive', 'negative', 'binary', 'integer', or '' if the statement names no type
     items: list[VarDeclItem] = field(default_factory=list)
 
 
@@ -242,6 +243,7 @@ class EqDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # as of variables
     implicit_domains: list[int] = field(default_factory=list)
 
 

@@ -12,12 +12,12 @@ from typing import Any, Iterable, Mapping, NoReturn, Optional, Sequence
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError, nesting
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, NA, UNDF, fold_label, is_eps as _is_eps
+from opengams.gdx.model import EPS, NA, UNDF, fold_label, is_eps as _is_eps, is_na
 from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS
 from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
 from opengams.lang.preprocessor import DataSwitches
-from opengams.lang.symbols import APOSTROPHE
+from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
 
@@ -63,7 +63,6 @@ KNOWN_PROBLEM_TYPES = {"mpec", "rmpec", "emp"}  # of GAMS, but not of OpenGAMS
 _UNQUOTED_PATH = re.compile(r"""/[ \t]+([^\s'",;]*\\[^\s'",;]*)[ \t]+/(?=[ \t]*(?:[;,\n]|\Z))""")
 
 # Names of values: as names of symbols they would be read as the value
-RESERVED_VALUES = frozenset({"eps", "inf", "na", "no", "undf", "yes"})
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,62}")
 _DECLARATIONS = (
     ast.SetDecl, ast.AliasDecl, ast.AcronymDecl, ast.FunctionDecl, ast.FileDecl, ast.ScalarDecl, ast.ParamDecl,
@@ -129,7 +128,7 @@ class GAMSParser:
         self.pos = 0
         self.declared: set[str] = set()  # a declared symbol wins over a built-in function of its name
         self.statement = 0  # position of the statement being parsed
-        self.without_value: set[str] = set()  # the variables and equations among them
+        self.without_value: dict[str, str] = {}  # the variables and equations among them, with their kind
         self.dims: dict[str, int] = {}  # of the sets and parameters declared so far, as far as the source tells
         self.set_names: set[str] = set()
         self.files: set[str] = set()
@@ -300,6 +299,14 @@ class GAMSParser:
         if kw in ("parameter", "parameters"):
             return self.parse_param_decl()
         if kw == "table":
+            name = self._name_after_table()
+            if kind := self.without_value.get(name):
+                try:
+                    return self._levels_table(tok.line, kind)
+                except ParseError as exc:
+                    raise ParseError(
+                        f"This is the table of a {kind}, since {name!r} is declared as one, so its last labels "
+                        f"are attributes (l, m, lo, up, ...): {exc.message}", exc.line) from exc
             table = self.parse_table_decl()
             return self._set_table(table) if table.name in self.set_names else table
         if kw in ("variable", "variables") or kw in VAR_TYPE_KEYWORDS:
@@ -555,8 +562,8 @@ class GAMSParser:
     def _set_table(table: ast.TableDecl, singleton: bool = False) -> ast.SetDecl:
         """Set Table s(i,j): the nonzero cells are the elements."""
         elements = [
-            ast.SetEntry(line=line, key=key)
-            for (key, value), line in zip(table.data.items(), table.lines) if value or key in table.eps_keys]
+            ast.SetEntry(line=line, key=key, remove=not value and key not in table.eps_keys)
+            for (key, value), line in zip(table.data.items(), table.lines)]
         return ast.SetDecl(line=table.line, items=[ast.SetDeclItem(
             line=table.line, name=table.name, domain=table.domain, description=table.description, elements=elements,
             has_data=table.has_data, singleton=singleton, implicit_domains=table.implicit_domains)])
@@ -798,8 +805,11 @@ class GAMSParser:
         self._refuse_empty(kw, items)
         return ast.ParamDecl(line=kw.line, items=items)
 
-    def parse_table_decl(self) -> ast.TableDecl:
-        """Table t(i,j) ...; the caller turns it into a set if the name is one."""
+    def parse_table_decl(self, kind: str = "parameter") -> Any:
+        """Table t(i,j) ...; the caller turns it into a set if the name is one.
+
+        The table of a variable or an equation has the attributes (l, up, ...) as its last position.
+        """
         kw = self.advance()
         name_tok = self._expect_name()
         domain, implicit_domains = self._parse_optional_domain()
@@ -809,7 +819,7 @@ class GAMSParser:
         header_line_idx = name_tok.line  # 1-indexed; lines[header_line_idx] is next line
         raw_start_pos = self.pos
         semi_tok: Optional[Token] = None
-        row = 0
+        row = rows = 0
         while self.pos < len(self.tokens):
             t = self.tokens[self.pos]
             if t.kind == "PUNCT" and t.value == ";":
@@ -818,8 +828,12 @@ class GAMSParser:
                 break
             if t.kind == "EOF":
                 break
+            if self.pos == row and rows and self._ends_table():
+                semi_tok = t
+                break
             self.pos += 1
             if t.kind == "NEWLINE":
+                rows += self.pos - row > 1 and row > 0
                 row = self.pos
             elif t.kind == "OP" and t.value in ("=", "..") and row:  # the row "s=5" would pass for blank cells
                 self._reject_statement(row)
@@ -834,11 +848,17 @@ class GAMSParser:
         first_line = self.tokens[raw_start_pos].line
         has_data = bool(raw_table.strip())  # else ";" ended the first line, and the table is only declared
 
+        dim = self._dimension(name_tok.value, domain, kind)
         data, eps_keys, lines = _parse_table_body(
-            raw_table, self._dimension(name_tok.value, domain, "parameter"), first_line, acronyms=self.acronyms,
+            raw_table, dim if kind == "parameter" or not dim else dim + 1, first_line, acronyms=self.acronyms,
             switches=DataSwitches.of(self.pre.modes, first_line, raw_table))
         if has_data and not raw_table.strip().count("\n") and not self.pre.modes.at("empty", first_line):
             raise ParseError("The table has no rows: not allowed after $offEmpty (GAMS error 462)", first_line)
+        if kind != "parameter":
+            self.without_value[name_tok.value.lower()] = kind
+            return (ast.VarDeclItem if kind == "variable" else ast.EqDeclItem)(
+                line=kw.line, name=name_tok.value.lower(), domain=domain, description=desc,
+                initial_attrs=_table_attributes(data, eps_keys, lines, kind), implicit_domains=implicit_domains)
         return ast.TableDecl(
             line=kw.line,
             name=name_tok.value.lower(),
@@ -851,13 +871,22 @@ class GAMSParser:
             has_data=has_data,
         )
 
+    def _ends_table(self) -> bool:
+        """Whether a declaration or display starts here, which ends a table without ";": no row has a name after its label."""
+        word, name, after = (self.tokens[min(self.pos + n, len(self.tokens) - 1)] for n in range(3))
+        if word.kind != "IDENT" or word.value.lower() not in TABLE_ENDS or self.pre.modes.at("delim", word.line):
+            return False
+        if name.kind == "NEWLINE":  # a row may be blank, so look for "p(i)"
+            return after.kind == "IDENT" and self.tokens[self.pos + 3].value == "("
+        return name.kind == "IDENT" and name.value.lower() not in {*RESERVED_VALUES, *self.acronyms}
+
     # ------------------------------------------------------------------
     # Variables & Equations declarations
     # ------------------------------------------------------------------
 
     def parse_var_decl(self) -> ast.VarDecl:
         first = self.advance()
-        var_type = "free"
+        var_type = ""
         if first.value.lower() in VAR_TYPE_KEYWORDS:
             var_type = first.value.lower()
             var_type = {"nonnegative": "positive", "nonpositive": "negative"}.get(var_type, var_type)
@@ -875,7 +904,19 @@ class GAMSParser:
                     nxt.col,
                 )
 
-        items: list[ast.VarDeclItem] = []
+        if self.peek_non_nl().value.lower() == "table":
+            self.skip_newlines()
+            return self._levels_table(first.line, "variable", var_type)
+        return ast.VarDecl(line=first.line, var_type=var_type, items=self._levels_items(first, "variable", ast.VarDeclItem))
+
+    def _levels_table(self, line: int, kind: str, var_type: str = "") -> ast.VarDecl | ast.EqDecl:
+        """``Variable Table x(i)``, or ``Table x(i)`` for a declared variable or equation."""
+        items = [self.parse_table_decl(kind)]
+        return ast.VarDecl(line, var_type, items) if kind == "variable" else ast.EqDecl(line, items)
+
+    def _levels_items(self, kw: Token, kind: str, item: type) -> list[Any]:
+        """The variables or equations of a declaration, with their initial values."""
+        items: list[Any] = []
         while True:
             self.skip_newlines()
             tok = self.peek()
@@ -891,68 +932,32 @@ class GAMSParser:
                 break
 
             name_tok = self._expect_name()
-            self.without_value.add(name_tok.value.lower())
+            self.without_value[name_tok.value.lower()] = kind
             domain, implicit_domains = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
-            initial_attrs: list[tuple[tuple[str, ...], str, float]] = []
+            initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = []
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 data_line = self.peek_non_nl().line
                 raw = self._extract_slash_block(constants=True)
                 switches = self._switches(data_line, raw)
                 if switches.delim:
-                    raise ParseError("Comma delimited data ($onDelim) are not supported for variables", name_tok.line)
-                initial_attrs = _parse_var_data(raw, data_line, switches)
-            items.append(
-                ast.VarDeclItem(
-                    line=name_tok.line,
-                    name=name_tok.value.lower(),
-                    domain=domain,
-                    description=desc,
-                    initial_attrs=initial_attrs,
-                    implicit_domains=implicit_domains,
-                )
-            )
+                    raise ParseError(f"Comma delimited data ($onDelim) are not supported for {kind}s", name_tok.line)
+                initial_attrs = _parse_var_data(raw, data_line, switches, kind)
+            items.append(item(
+                line=name_tok.line, name=name_tok.value.lower(), domain=domain, description=desc,
+                initial_attrs=initial_attrs, implicit_domains=implicit_domains))
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
                 self.advance()
 
-        self._refuse_empty(first, items, "Variable")
-        return ast.VarDecl(line=first.line, var_type=var_type, items=items)
+        self._refuse_empty(kw, items, "Variable" if kind == "variable" else "")
+        return items
 
     def parse_eq_decl(self) -> ast.EqDecl:
         kw = self.advance()
-        items: list[ast.EqDeclItem] = []
-        while True:
+        if self.peek_non_nl().value.lower() == "table":
             self.skip_newlines()
-            tok = self.peek()
-            if tok.kind == "EOF":
-                break
-            if tok.kind == "PUNCT" and tok.value == ";":
-                self.advance()
-                break
-            if tok.kind == "PUNCT" and tok.value == ",":
-                self.advance()
-                continue
-            if tok.kind == "IDENT" and tok.value.lower() in DECL_KEYWORDS and items:
-                break
-
-            name_tok = self._expect_name()
-            self.without_value.add(name_tok.value.lower())
-            domain, implicit_domains = self._parse_optional_domain()
-            desc = self._read_description_until_delim(stop_on_slash=False)
-            items.append(
-                ast.EqDeclItem(
-                    line=name_tok.line,
-                    name=name_tok.value.lower(),
-                    domain=domain,
-                    description=desc,
-                    implicit_domains=implicit_domains,
-                )
-            )
-            if self.peek().kind == "PUNCT" and self.peek().value == ",":
-                self.advance()
-
-        self._refuse_empty(kw, items)
-        return ast.EqDecl(line=kw.line, items=items)
+            return self._levels_table(kw.line, "equation")
+        return ast.EqDecl(line=kw.line, items=self._levels_items(kw, "equation", ast.EqDeclItem))
 
     def parse_eq_def(self) -> ast.EqDef:
         name_tok = self.expect("IDENT")
@@ -2102,19 +2107,35 @@ def _all_of(conds: list[ast.Expr]) -> Optional[ast.Expr]:
 # ----------------------------------------------------------------------
 
 
-def _constant(text: str, line: int) -> float:
+def _constant(text: str, line: int, switches: DataSwitches, row: int) -> float:
     """The value of ``[expression]`` or ``{expression}`` in a data statement (User's Guide, "Constant Evaluation")."""
     inner = " ".join(text[1:-1].split()).translate(str.maketrans("[{]}", "(())"))
+    if _NUMBER.fullmatch(inner) or inner in ("eps", "na", "undf"):
+        return _parse_gams_number(inner, line, switches=switches, row=row)
+    converted: list[float] = []  # numbers out of range under $offDigit
+
+    def number(literal: str) -> float:
+        value = float(literal)
+        if 1e-275 < abs(value) < 1e300:
+            return value
+        value = _in_range(value, literal, line, row in switches.digit)
+        if value != value or _is_eps(value):
+            converted.append(value)
+        return value
+
+    undf = row in switches.undf
     try:
-        expr = CTExpr(inner, lambda name, arg: None, constant=True)
+        expr = CTExpr(inner, lambda name, arg: None, constant=not undf, nonstop=undf, number=number)
         value = expr.evaluate()
         if inner[expr.pos:].strip():
             raise CTExprError(f"unexpected {inner[expr.pos:].strip()!r}")
-        if value != value or math.isinf(value) and "inf" not in inner:
-            raise CTExprError("the result is undefined")
+        if not undf and not converted and not is_na(value) and (value != value or math.isinf(value) and "inf" not in inner):
+            raise CTExprError("the result is undefined, which data can only be after $onUNDF")
     except CTExprError as exc:
         raise ParseError(f"Invalid constant expression {text!r}: {exc}", line) from exc
-    return value or 0.0  # -0.0 stands for EPS
+    if value != value:
+        return NA if is_na(value) else UNDF
+    return value or (EPS if converted else 0.0)  # -0.0 stands for EPS
 
 
 def _in_range(value: float, text: str, line: int, digit: bool) -> float:
@@ -2146,7 +2167,7 @@ def _parse_gams_number(
         value = float(s)
         return value if 1e-275 < abs(value) < 1e300 else _in_range(value, text, line, row in switches.digit)
     if s[:1] in ("[", "{") and s[-1:] == {"[": "]", "{": "}"}[s[0]]:
-        return _constant(s, line)
+        return _constant(s, line, switches, row)
     if s in acronyms:
         return acronyms[s]
     if s in ("inf", "+inf"):
@@ -2167,7 +2188,15 @@ def _parse_gams_number(
 
 
 _NUMBER = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?", re.ASCII)
-_BRACKETS = re.compile(r"\[[^\]\n]*\]|\{[^}\n]*\}")  # a constant expression in data
+
+
+def _nested(depth: int) -> str:
+    """A regular expression for a text in brackets with others inside, down to ``depth``."""
+    inner = _nested(depth - 1) if depth else "(?!)"
+    return rf"(?:\[(?:[^][{{}}\n]|{inner})*\]|\{{(?:[^][{{}}\n]|{inner})*\}})"
+
+
+_BRACKETS = re.compile(_nested(4))  # a constant expression in data
 
 
 def _is_scalar_data(raw: str) -> bool:
@@ -2337,8 +2366,11 @@ def _to_expr_tree(tuples: list[tuple[str, ...]]) -> Any:
 
 
 def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
-    """The labels of ``left*right``, which differ in one number only: t1*t5, 1*10, a1b*a20b or 2010*2000."""
+    """The labels of ``left*right``, which differ in one number only: t1*t5, 1*10, a1b*a20b or 2010*2000; or a*e."""
     token = f"{left}*{right}"
+    if re.fullmatch(r"[a-z]\*[a-z]|[A-Z]\*[A-Z]", token) and left != right:  # only seen in the test library of GAMS, such as vardat02
+        step = 1 if left <= right else -1
+        return [chr(k) for k in range(ord(left), ord(right) + step, step)]
     ends = [re.fullmatch(r"(.*?)(\d+)(\D*)", end, re.DOTALL) for end in (left, right)]
     if None in ends or any(fold_label(ends[0][n]) != fold_label(ends[1][n]) for n in (1, 3)):
         raise ParseError(f"Invalid set range {token!r}: its ends must differ in one number only", line)
@@ -2643,20 +2675,35 @@ def _value_token(raw: str, pos: int) -> tuple[str, int]:
 _VALUE = re.compile(r"[^ \t\r\n,]*")
 
 
-VALID_VAR_DATA_ATTRS = {"lo", "up", "fx", "l", "m"}
+def _data_attribute(key: tuple[str, ...], kind: str, line: int) -> str:
+    """The attribute at the end of a label in the data of a variable or equation, such as ``a.up``."""
+    attr = fold_label(key[-1])
+    if attr not in ("l", "m", "lo", "up", "scale") and (attr != "fx" or kind == "equation"):
+        if attr == "prior":
+            raise ParseError("The attribute .prior is not supported; without it, the solver chooses the order of branching", line)
+        raise ParseError(
+            f"Expected an attribute (l, m, lo, up{'' if kind == 'equation' else ', fx'} or scale) at the end of {_shown(key)!r}: "
+            f"the data of a {kind} are the values of its attributes, for example up 5, or a.up 5 for the element a", line)
+    return attr
+
+
+def _table_attributes(
+    data: Mapping[tuple[str, ...], float], eps_keys: set[tuple[str, ...]], lines: Sequence[int], kind: str
+) -> list[tuple[tuple[str, ...], str, float, int]]:
+    """The cells of ``Variable Table x(i)``, whose last label is an attribute, as ``_parse_var_data`` gives them."""
+    return [(key[:-1], _data_attribute(key, kind, line), EPS if key in eps_keys else value, line)
+            for (key, value), line in zip(data.items(), lines)]
 
 
 def _parse_var_data(
     raw: str,
     line: int,
     switches: DataSwitches = DataSwitches(),
-) -> list[tuple[tuple[str, ...], str, float]]:
-    """Parse contents inside `/ ... /` for a Variable declaration.
-
-    Supports scalar attributes (`up 10`, `lo 1, up 10, l 5, fx 3`) and indexed
-    attributes (`a.lo 1, a.up 5`, `'a'.up 10`, `(a,b).up 10`).
-    """
-    entries: list[tuple[tuple[str, ...], str, float]] = []
+    kind: str = "variable",
+    fold: bool = True,
+) -> list[tuple[tuple[str, ...], str, float, int]]:
+    """The (key, attribute, value, line) in the ``/ ... /`` of a variable or equation, such as ``/ a.lo 1, (a,b).up 5 /``."""
+    entries: list[tuple[tuple[str, ...], str, float, int]] = []
     seen: set[tuple[str, ...]] = set()
     n = len(raw)
     pos = counted = 0
@@ -2669,8 +2716,7 @@ def _parse_var_data(
 
         line += raw.count("\n", counted, pos)
         counted = pos
-        tuples, pos = _consume_label_expr(raw, pos, line)
-        _reject_set_references(tuples, "variable", line)
+        tuples, pos = _consume_label_expr(raw, pos, line, fold)
 
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
             pos += 1
@@ -2682,7 +2728,7 @@ def _parse_var_data(
         val_token, pos = _value_token(raw, pos)
         if not val_token:
             raise ParseError(
-                f"Malformed variable data entry: missing value after {_shown(tuples[0])!r}",
+                f"Malformed {kind} data entry: missing value after {_shown(tuples[0])!r}",
                 line,
             )
 
@@ -2691,16 +2737,11 @@ def _parse_var_data(
         if val == 0.0 and value_line - first_line in switches.eps:
             val = EPS
         for tup in tuples:
-            attr = tup[-1]
-            if attr not in VALID_VAR_DATA_ATTRS:
-                raise ParseError(
-                    f"Unknown variable attribute {attr!r} in variable data block (expected lo, up, fx, l, or m)",
-                    line,
-                )
+            attr = _data_attribute(tup, kind, line)
             if tup in seen and line - first_line not in switches.multi:
                 _repeated("Label", tup, line)
             seen.add(tup)
-            entries.append((tup[:-1], attr, val))
+            entries.append((tup[:-1], attr, val, line))
 
     return entries
 
@@ -2787,7 +2828,7 @@ _FLIPPED = re.compile(  # -eq.var, + -eq.var or (-eq.var)
     r"(?:\+\s*)?(\()?\s*-\s*([A-Za-z_]\w*)\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))(?(1)\s*\))")
 _PAIR = re.compile(r"\s*(?:[.:]\s*([A-Za-z_]\w*)|:\s*\(([^()]*)\))")
 _EQUATION_LIST = re.compile(r"\(([^()]*)\)\s*:\s*([A-Za-z_]\w*)")
-_TABLE_TOKEN_RE = re.compile(r"\[[^\]]*\]|\{[^}]*\}|(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
+_TABLE_TOKEN_RE = re.compile(_BRACKETS.pattern + r"|(?:'(?:[^']|'')*'|\"(?:[^\"]|\"\")*\"|[^\s'\"])+")
 
 
 def _parse_table_body(

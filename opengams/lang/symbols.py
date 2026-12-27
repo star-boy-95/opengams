@@ -37,6 +37,10 @@ _PREFIXES = {
     "singleton": "set", "free": "var", "positive": "var", "nonnegative": "var", "negative": "var", "nonpositive": "var",
     "binary": "var", "integer": "var", "sos1": "var", "sos2": "var", "semicont": "var", "semiint": "var",
 }
+RESERVED_VALUES = frozenset(("eps", "inf", "na", "no", "undf", "yes"))
+# Words that end a table without ";" at the start of a line, unless a value follows, so that they are row labels
+TABLE_ENDS = frozenset((*_KINDS, *_PREFIXES, "display"))
+_TABLE_END = re.compile(r"[ \t]*([a-z]\w*)(?:[ \t]+([a-z_]\w*)|\s*\Z)", re.IGNORECASE)
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
 _NOTHING = "\0"  # stands for the elements of an empty set
@@ -56,7 +60,7 @@ class SymbolScanner:
         self.modes = modes
         self.line = 0  # line of the program being fed
         self._first_line = 0  # of the data statement
-        self._bracket = ""  # what closes the constant expression that the data are in
+        self._bracket = ""  # what closes the brackets of the constant expression that the data are in
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
         self.data: dict[str, Optional[Records]] = {}
@@ -79,6 +83,8 @@ class SymbolScanner:
         self._text: list[str] = []
         self._name: Optional[str] = None
         self._raw: list[str] = []  # tokens of the data statement
+        self._table_word: Optional[tuple[int, str]] = None  # a line of the table that may start a statement
+        self._first_name = True  # no name follows the keyword so far
         self._depth = 0
         self._firsts: list[Optional[str]] = [None]  # first identifier of the statement, per paren level
         self._keyword = ""
@@ -96,7 +102,7 @@ class SymbolScanner:
         """Whether ``text``, fed next, would end inside a data statement."""
         probe = SymbolScanner(self.modes)
         probe.line = self.line
-        for name in ("_state", "_kind", "_table", "_name", "_depth", "_keyword", "_after_name", "_bracket"):
+        for name in ("_state", "_kind", "_table", "_name", "_depth", "_keyword", "_after_name", "_bracket", "_first_name"):
             setattr(probe, name, getattr(self, name))
         probe._firsts = list(self._firsts)
         probe.feed(text, self.line + 1, partial=True)
@@ -223,21 +229,24 @@ class SymbolScanner:
 
     def _add_data(self, name: str, raw: str) -> None:
         kind = self.kinds.get(name)
-        records = self._parse_data(raw) if kind in ("set", "par") else None
-        if records is None and kind in ("set", "par"):
+        records = self._parse_data(raw) if kind in ("set", "par", "var", "equ") else {}
+        if records is None:
             self._unsure = True
-        if records and name in self.implicit_domains:
+        elif name in self.implicit_domains or kind in ("var", "equ"):
             for label in chain.from_iterable(records):
                 self.labels.setdefault(fold_label(label), label)
-            self._populate_implicit_domains(  # a zero adds no element
-                name, {key: value for key, value in records.items() if value != 0.0 or is_eps(value)})
+        if name in self.implicit_domains:
+            self._populate_implicit_domains(
+                name, [key for key, value in records.items() if kind != "set" or value != 0.0] if records is not None else None)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
-        if kind in ("set", "par") or name not in self.data:
+        if kind in ("set", "par"):
             self.store(name, records, replace)
+        else:
+            self.store(name, None)
 
-    def _populate_implicit_domains(self, name: str, records: Records) -> None:
-        """Populate sets referenced with '<' in ``name``'s domain from its compile-time records."""
+    def _populate_implicit_domains(self, name: str, records: Optional[Iterable[Key]]) -> None:
+        """Populate sets referenced with '<' in ``name``'s domain from its compile-time records; None: unknown."""
         doms = self.domains.get(name, ())
         offsets: list[int] = []
         offset = 0
@@ -253,16 +262,16 @@ class SymbolScanner:
                 continue
             coord = offsets[pos]
             bucket = by_target.setdefault(dname, {})
-            for key in records:
+            for key in records or ():
                 if coord < len(key):
                     bucket.setdefault((key[coord],), "")
         for dname, extracted in by_target.items():
-            if extracted:
-                self.store(dname, extracted, replace=self._name_multi == "r")
+            if extracted or records is None:
+                self.store(dname, extracted if records is not None else None, replace=self._name_multi == "r")
 
     def _parse_data(self, raw: str) -> Optional[Records]:
         from opengams.errors import ParseError
-        from opengams.lang.parser import _parse_param_data, _parse_set_data, _parse_table_body, _undelimited
+        from opengams.lang.parser import _parse_param_data, _parse_set_data, _parse_table_body, _parse_var_data, _undelimited
         from opengams.lang.preprocessor import EVERY_ROW, DataSwitches
 
         if "%" in raw:  # unresolved %variables%
@@ -283,15 +292,20 @@ class SymbolScanner:
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
+        levels = self._kind in ("var", "equ")  # its data end with an attribute
         try:
             if self._kind == "set" and not self._table:
                 raw = _undelimited(raw, dim, switches, "set", 0)
                 records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False, switches=switches)}
+            elif levels and not self._table:
+                records = {key: "" for key, _, _, _ in _parse_var_data(raw, 0, switches, fold=False)}
             else:
                 parse = _parse_table_body if self._table else _parse_param_data
-                values, eps, _ = parse(raw, dim, 0, fold=False, switches=switches)
-                if self._kind == "set":
-                    records = {key: "" for key, value in values.items() if value or key in eps}
+                values, eps, _ = parse(raw, dim + 1 if levels and dim else dim, 0, fold=False, switches=switches)
+                if levels:
+                    records = {key[:-1]: "" for key in values}
+                elif self._kind == "set":
+                    records = {key: "" if value or key in eps else 0.0 for key, value in values.items()}  # 0 removes
                 else:
                     records = {key: EPS if key in eps else value for key, value in values.items()}
         except ParseError:
@@ -304,6 +318,8 @@ class SymbolScanner:
         """``number``: of the line in the program; empty lines before it may be left out."""
         end = 0
         self._line_start = True
+        if self._state == "table":
+            self._end_table(line)
         if self._state in ("data", "table"):
             self._raw += ["\n"] * (number - self.line - 1)
         self.line = number
@@ -315,13 +331,31 @@ class SymbolScanner:
             self._scan(token)
             self._line_start = False
 
+    def _end_table(self, line: str) -> None:
+        """End a table before ``line`` or the one above, if a statement starts there; as in the parser."""
+        if (above := self._table_word) and line.strip():
+            self._table_word = None
+            if re.match(r"\s*[A-Za-z_]\w*[ \t]*\(", line):
+                del self._raw[above[0]:]
+                self._in_table(";", ";")
+                self._begin(above[1])
+                return
+        match = _TABLE_END.match(line)
+        if not match or match[1].lower() not in TABLE_ENDS or self.modes.at("delim", self.line + 1) or not "".join(self._raw).strip():
+            return
+        if match[2] is None:
+            self._table_word = len(self._raw), match[1].lower()
+        elif match[2].lower() not in {*RESERVED_VALUES, *self.acronyms}:
+            self._in_table(";", ";")
+
     def _start_data(self, line: int) -> None:
-        self._raw, self._first_line, self._bracket = [], line, ""
+        self._raw, self._first_line, self._bracket, self._table_word = [], line, "", None
 
     def _begin(self, keyword: str) -> None:
         self._kind = _PREFIXES.get(keyword) or _KINDS[keyword]
         self._keyword = keyword
         self._table = keyword == "table"
+        self._first_name = True
         self._state = "alias" if self._kind == "alias" else "prefix" if keyword in _PREFIXES else "name"
         self._alias_names = []
 
@@ -348,15 +382,14 @@ class SymbolScanner:
     def _in_name(self, token: str, low: str) -> None:
         if token == ";":
             self._state = "start"
+        elif low == "table" and self._first_name and self._kind in ("set", "var", "equ"):  # "Set Table s(i,j)"
+            self._table = True
         elif low in _KINDS or low in _PREFIXES:
-            is_set = self._kind == "set" and low == "table"  # "Set Table s(i,j)"
             self._begin(low)
-            if is_set:
-                self._kind = "set"
         elif _IDENT.match(token):
-            if self._table and self.kinds.get(low) == "set":  # "Set s(i,j); Table s(i,j)"
-                self._kind = "set"
-            self._name = low
+            if self._table and self.kinds.get(low) in ("set", "var", "equ"):  # "Set s(i,j); Table s(i,j)"
+                self._kind = self.kinds[low]
+            self._name, self._first_name = low, False
             self._name_multi = self.modes.at("multi", self.line)  # the runtime also reads the switch at the name
             self._after_name = True
             if low not in self.kinds:
@@ -425,11 +458,12 @@ class SymbolScanner:
         if token != "/" or self._bracket:  # "[1/3]" is a number
             self._raw.append(token)
             if self._kind != "set":
-                if self._bracket:
-                    if token == self._bracket or token == "\n":
-                        self._bracket = ""
-                elif token in ("[", "{"):
-                    self._bracket = "]" if token == "[" else "}"
+                if token in ("[", "{"):
+                    self._bracket += "]" if token == "[" else "}"
+                elif token == "\n":
+                    self._bracket = ""
+                elif self._bracket.endswith(token):
+                    self._bracket = self._bracket[:-1]
             return
         if self._name:
             self._add_data(self._name, "".join(self._raw))

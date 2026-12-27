@@ -226,7 +226,7 @@ class LabelTests(Case):
             ("1 * 3", "1 2 3"), ("h01 *h03", "h01 h02 h03"), ("t1* t3", "t1 t2 t3"), ("2002*2000", "2002 2001 2000"),
             ("a1b*a3b", "a1b a2b a3b"), ("x08*x11", "x08 x09 x10 x11"), ("98*101", "98 99 100 101"),
             ("'u 1'*'u 2'", "u 1.u 2"), ("a, 1*2, b", "a 1 2 b"), ("(a,b).1*2", "a.1 a.2 b.1 b.2"),
-            ("1*2.(x,y)", "1.x 1.y 2.x 2.y"), ("(a,b).(c,d)", "a.c a.d b.c b.d"), ("a.(b, c*c).d", None),
+            ("1*2.(x,y)", "1.x 1.y 2.x 2.y"), ("(a,b).(c,d)", "a.c a.d b.c b.d"), ("a*c, F*D", "a b c f e d"), ("a.(b, c*c).d", None),
         ):
             with self.subTest(data):
                 if expected is None:
@@ -235,7 +235,7 @@ class LabelTests(Case):
                     self.assertEqual(self.elements(f"Set s / {data} /;"), ["u 1", "u 2"])
                 else:
                     self.assertEqual(self.elements(f"Set s / {data} /;"), expected.split())
-        for data in ("a1*b3", "a1x1*a9x9", "a*c", "01*0003", "*3", "1*", "1**3"):
+        for data in ("a1*b3", "a1x1*a9x9", "ab*ad", "01*0003", "*3", "1*", "1**3"):
             with self.subTest(data):
                 self.rejects("range|'\\*'", f"Set s / {data} /;", ParseError)
         self.rejects("exceeding maximum", "Set s / 1*2000002 /;", ParseError)

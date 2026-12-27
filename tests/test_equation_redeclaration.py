@@ -374,7 +374,7 @@ class FailedDeclarationTests(Case):
             self.rejects(message, "Variable w; w.m('u') = 7;", f"Positive Variable w(i) 'text' / {data} /;")
         self.rejects("arity mismatch", "Variable w;", "Positive Variable w / u.l 3, m 9 /;")
         self.rejects("Domain violation", "Variable w; w.l('outside') = 7;", "Positive Variable w(i) / u.l 3 /;")
-        self.rejects("arity mismatch", "Variable w, v; v.l = 1;", "Positive Variables v / l 5 /, new, w / u.l 3, m 9 /;")
+        self.rejects("arity mismatch", "Variable w, v; w.l = 1;", "Positive Variables v / m 5 /, new, w / u.l 3, m 9 /;")
         self.assertNotIn("new", self.runtime.ctx.vars)
 
     def test_blanket_values(self):
@@ -451,8 +451,8 @@ class FailedDeclarationTests(Case):
         for kind, firsts in declarations.items():
             for other, seconds in declarations.items():
                 for second in seconds if other != kind else ():
-                    if kind == "set" and second.startswith("Table"):
-                        continue  # a table may give a set its elements: UG_SetDefinition, "Multi-Dimensional Sets"
+                    if kind in ("set", "variable", "equation") and second.startswith("Table"):
+                        continue  # a table may give them data: UG_SetDefinition, "Multi-Dimensional Sets"; UG_Variables
                     with self.subTest(first=firsts[0], second=second):
                         with self.assertRaisesRegex(OpenGAMSError, f"'k' is already declared as {kind}, so it cannot be declared as {other}|"
                                                     "already a set|multiple distinct sets"):

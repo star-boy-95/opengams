@@ -28,7 +28,8 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
 
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx import connect, transfer
-from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, fold_label, is_eps, is_na
+from opengams.gdx.exchange import LoadItem, select
+from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
 SV_EPS = 4.94066e-324
@@ -592,6 +593,23 @@ def _failure(error: BaseException, filename: str, tag: str) -> OpenGAMSError:
     return failure
 
 
+class _Written:
+    """What a block stored, to be read like a data file."""
+
+    path = "the embedded code"
+
+    def __init__(self, records: Mapping[str, GdxSymbol]) -> None:
+        self.symbols = SymbolTable(records.values())
+        self.uels = list(dict.fromkeys(label for s in records.values() for key in s.records for label in key))
+        self.acronyms: list[str] = []
+
+    def load(self, name: str) -> GdxSymbol:
+        return self.symbols[name.lower()]
+
+    def close(self) -> None:
+        pass
+
+
 class EmbeddedPython:
     """One embedded Python interpreter: its namespace lives as long as this object."""
 
@@ -731,6 +749,26 @@ class EmbeddedPython:
         if key not in self._written:
             raise OpenGAMSError(f"'{name}' is listed after the embedded code, but gams.set never stored it")
         return self._written[key]
+
+    def outputs(self, listed: list[LoadItem], implicit: bool) -> list[tuple[str, GdxSymbol, Optional[str], Optional[str]]]:
+        """(target, symbol, merge, domain check) for what the last run stored: the symbols ``listed`` after the
+        code and, unless ``implicit`` loading is off, all others that it set (User's Guide, "$onECImplicitLoad")."""
+        projections = [item for item in listed if item.op != "=" or item.suffix]  # "$offEmbeddedCode i<p.dim1"
+        names = [item.target for item in listed if item not in projections]
+        known = {_follow(item.target, self._meta).name.lower() for item in listed}
+        sources = {_follow(item.source, self._meta).name.lower() for item in projections if self.declared(item.source)}
+        written = _Written(self._written)
+        for key, symbol in self._written.items():
+            if key not in known | sources and not implicit:
+                raise OpenGAMSError(
+                    f"gams.set stored {symbol.name!r}, which is not listed after the embedded code. Add it to the list, or "
+                    "allow implicit loading (ECImplicitLoad)")
+            if key not in known and implicit:
+                names.append(symbol.name)
+        return [
+            *((item.target, select(written, item, info.kind, info.dim), None, None)
+              for item in projections for info in [_follow(item.target, self._meta)]),
+            *((name, *write) for name in names for write in self.writes(name))]
 
     def writes(self, name: str) -> list[tuple[GdxSymbol, Optional[str], Optional[str]]]:
         """What ``output`` is made of, to be stored in this order: (symbol, merge, domain check)."""

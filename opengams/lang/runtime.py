@@ -22,7 +22,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_eps, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -78,7 +78,7 @@ _SHARED: dict[str, tuple[bool, float, float]] = {
 }
 OPTION_NUMBERS = {
     **_SHARED, "asyncsollst": _SWITCH, "checkerrorlevel": _SWITCH, "decimals": (True, 0, 8), "dispwidth": _COUNT,
-    "dualcheck": _SWITCH, "execseed": _COUNT, "forlim": _COUNT, "holdfixedasync": _SWITCH, "maxgenericfiles": _COUNT,
+    "dualcheck": _SWITCH, "ecimplicitload": _SWITCH, "execseed": _COUNT, "forlim": _COUNT, "holdfixedasync": _SWITCH, "maxgenericfiles": _COUNT,
     "profile": _COUNT, "profiletol": _AMOUNT, "seed": _COUNT, "solslack": _SWITCH, "sparserun": _SWITCH,
     "strictsingleton": _SWITCH, "threadsasync": _INTEGER, "work": _COUNT,
     **dict.fromkeys(("sys11", "sys15", "sys16", "sys17", "sys19"), _INTEGER),  # how GAMS stores and sorts records
@@ -93,7 +93,8 @@ OPTION_DEFAULTS = {
     "bratio": 0.25, "limcol": 3, "limrow": 3, "requestmarginals": -1, "solprint": 1, "solvelink": 2, "tolinfrep": 1e-13,
     "workfactor": 1, "solveopt": 1,
 }
-OPTION_WORDS = {"solprint": {"off": 0, "on": 1, "silent": 2}, "sysout": {"off": 0, "on": 1}}
+OPTION_WORDS = {
+    "solprint": {"off": 0, "on": 1, "silent": 2}, "sysout": {"off": 0, "on": 1}, "ecimplicitload": {"off": 0, "on": 1}}
 
 # Set before a solve and meant for the solver, but without effect on those of OpenGAMS
 UNUSED_ATTRS = {
@@ -339,11 +340,6 @@ class LoopControl(Exception):
 
 class NormalAbort(Exception):
     """Clean early termination triggered by ``abort.noError``."""
-
-
-def _without(domain: list[str], implicit: list[int]) -> list[str]:
-    """The domain that a zero in the data must fit: it adds no element to the sets that the data define."""
-    return ["*" if n in implicit else name for n, name in enumerate(domain)] if implicit else domain
 
 
 def _is_elseif(body: list[ast.Statement]) -> bool:
@@ -1105,7 +1101,8 @@ class GAMSRuntime:
             if not deduped:
                 continue
             self._check_data_order(ssym.name, line)
-            if ssym.elements and not multi:
+            below = {key for load in self._loaded.get(ssym.name, ()) if load.line > line for key in load.symbol.records}
+            if not multi and not ssym.element_set <= below:  # what is loaded further down is there already
                 raise EvaluationError(
                     f"Implicit set {ssym.name!r} already has data (use $onMulti to merge or $onMultiR to replace)",
                     line,
@@ -1127,6 +1124,7 @@ class GAMSRuntime:
                 ssym.arrange(self.rank)
                 ssym.discard(ssym.elements[1:])
             ssym.arrange(self.rank, data=True)
+            self._apply_loads(ssym.name, line)
         self._learn_labels()
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
@@ -1160,7 +1158,7 @@ class GAMSRuntime:
                 self._check_data_order(item.name, item.line)
                 records = [
                     (key, entry.description, entry.line)
-                    for entry in item.elements for key in self._expand_key(entry.key, entry.line)
+                    for entry in item.elements if not entry.remove for key in self._expand_key(entry.key, entry.line)
                 ]
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and sym.domain:
@@ -1174,6 +1172,11 @@ class GAMSRuntime:
                     for label in key:
                         self._labels.setdefault(label, label)
                     sym.add(key, text)
+                for entry in item.elements:
+                    if entry.remove:
+                        if sym.domain:
+                            self._validate_key(item.name, sym.domain, entry.key, entry.line)
+                        sym.remove(entry.key)
                 if sym.singleton and len(sym.elements) > 1:
                     if self._mode("strictsingleton", item.line) is not False or not self._switched("strictsingleton"):
                         raise EvaluationError(
@@ -1461,11 +1464,10 @@ class GAMSRuntime:
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and item.domain:
                     self._populate_implicit_domains(
-                        item.domain, implicit, [k for k, v, is_eps_val, _ in expanded_rows if v or is_eps_val], item.line
+                        item.domain, implicit, [k for k, _, _, _ in expanded_rows], item.line
                     )
                 for k, v, is_eps_val, line in expanded_rows:
-                    known = item.domain if v or is_eps_val else _without(item.domain, implicit)
-                    self._validate_key(item.name, known, k, line, is_scalar=sym.is_scalar)
+                    self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name, item.line if item.has_data else None)
@@ -1544,11 +1546,10 @@ class GAMSRuntime:
         implicit = stmt.implicit_domains or sym.implicit_domains
         if implicit and stmt.domain:
             self._populate_implicit_domains(
-                stmt.domain, implicit, [k for k, v, is_eps_val, _ in expanded_rows if v or is_eps_val], stmt.line
+                stmt.domain, implicit, [k for k, _, _, _ in expanded_rows], stmt.line
             )
         for k, v, is_eps_val, line in expanded_rows:
-            known = stmt.domain if v or is_eps_val else _without(stmt.domain, implicit)
-            self._validate_key(stmt.name, known, k, line)
+            self._validate_key(stmt.name, stmt.domain, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name, stmt.line if stmt.has_data else None)
@@ -1567,101 +1568,62 @@ class GAMSRuntime:
         self.ctx.initial_params[stmt.name] = sym.clone()
 
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
-        vtype = VarType(stmt.var_type)
         for item in stmt.items:
-            if item.implicit_domains:
-                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
-            if item.domain:
-                self._validate_domain_sets(item.domain, item.line)
-            existing = self.ctx.vars.get(item.name)
-            if existing is not None:
-                # Re-declaring variable type (e.g. `Positive Variable x;` after `Variables x(i,j);`)
-                self._supply_domain(existing, item.domain, item.line)
-                existing.set_type(vtype)
-                if item.implicit_domains:
-                    existing.implicit_domains = list(item.implicit_domains)
-                if item.description and not existing.description:
-                    existing.description = item.description
-                vsym = existing
-            else:
-                vsym = VarSymbol(
-                    name=item.name,
-                    domain=item.domain,
-                    var_type=vtype,
-                    description=item.description,
-                )
-                vsym.implicit_domains = list(item.implicit_domains)
-                self.ctx.vars[item.name] = vsym
-
-            implicit = item.implicit_domains or vsym.implicit_domains
-            given = {key for key, _, _ in item.initial_attrs}
-            if implicit and vsym.domain and given:  # default values add no element
-                defaults = {"l": 0.0, "m": 0.0, "lo": vsym.lower.base, "up": vsym.upper.base}  # type: ignore[attr-defined]
-                given = {key for key, attr, val in item.initial_attrs if val != defaults.get(attr) or is_eps(val)}
-                self._populate_implicit_domains(
-                    vsym.domain, implicit, [key for key, _, _ in item.initial_attrs if key in given], item.line
-                )
-            for key, attr, val in item.initial_attrs:
-                self.ev.infer_domain(vsym, len(key))
-                if key not in given:
-                    self._validate_key(vsym.name, _without(vsym.domain, implicit), key, item.line)
-                    if not self._is_key(vsym.domain, key):
-                        continue
-                self._validate_key(
-                    vsym.name,
-                    vsym.domain,
-                    key,
-                    item.line,
-                    is_scalar=(len(vsym.domain) == 0),
-                )
-                if math.isnan(val):
-                    raise EvaluationError(f"NaN is not allowed for {vsym.name}.{attr}", item.line)
-                if attr == "fx" and not math.isfinite(val):
-                    raise EvaluationError(
-                        f"Variable bound {vsym.name}.fx must be finite, got {val}",
-                        item.line,
-                    )
-                vsym.always_scalar = not vsym.domain
-                if attr == "l":
-                    vsym.level[key] = val
-                elif attr == "lo":
-                    vsym.lower[key] = val
-                elif attr == "up":
-                    vsym.upper[key] = val
-                elif attr == "fx":
-                    vsym.lower[key] = val
-                    vsym.upper[key] = val
-                    vsym.level[key] = val
-                elif attr == "m":
-                    vsym.marginal[key] = val
-                else:
-                    raise EvaluationError(
-                        f"Unknown variable attribute '.{attr}' on {vsym.name!r}",
-                        item.line,
-                    )
-            self._apply_loads(item.name, item.line if item.initial_attrs else None)
+            symbol = self._declare_levels(
+                self.ctx.vars, item, lambda: VarSymbol(item.name, item.domain, VarType(stmt.var_type or "free"), item.description))
+            if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
+                symbol.set_type(VarType(stmt.var_type))
+            self._store_attributes(symbol, "variable", item)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
-        for item in stmt.items:
-            if item.implicit_domains:
-                self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
-            if item.domain:
-                self._validate_domain_sets(item.domain, item.line)
-            existing = self.ctx.eqs.get(item.name)
-            if existing is not None:  # keeps its definition, attributes and type
-                self._supply_domain(existing, item.domain, item.line)
-                if item.implicit_domains:
-                    existing.implicit_domains = list(item.implicit_domains)
-                existing.description = existing.description or item.description
-            else:
-                esym = EqSymbol(
-                    name=item.name,
-                    domain=item.domain,
-                    description=item.description,
-                )
-                esym.implicit_domains = list(item.implicit_domains)
-                self.ctx.eqs[item.name] = esym
-            self._apply_loads(item.name)
+        for item in stmt.items:  # a declared one keeps its definition, attributes and type
+            symbol = self._declare_levels(self.ctx.eqs, item, lambda: EqSymbol(item.name, item.domain, item.description))
+            self._store_attributes(symbol, "equation", item)
+
+    def _declare_levels(self, table: dict[str, Any], item: ast.VarDeclItem | ast.EqDeclItem, make: Callable[[], Any]) -> Any:
+        """The variable or equation of a declaration, which may be declared already."""
+        if item.implicit_domains:
+            self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
+        if item.domain:
+            self._validate_domain_sets(item.domain, item.line)
+        symbol = table.get(item.name)
+        if symbol is None:
+            symbol = table[item.name] = make()
+        else:
+            self._supply_domain(symbol, item.domain, item.line)
+            symbol.description = symbol.description or item.description
+        if item.implicit_domains:
+            symbol.implicit_domains = list(item.implicit_domains)
+        return symbol
+
+    def _store_attributes(self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem) -> None:
+        """Store the data of a variable or equation, then what was loaded into it."""
+        data = [(key, attr, value, line) for raw, attr, value, line in item.initial_attrs for key in self._expand_key(raw, line)]
+        if data:
+            if symbol.implicit_domains and symbol.domain:
+                self._populate_implicit_domains(
+                    symbol.domain, symbol.implicit_domains, [key for key, _, _, _ in data], item.line)
+            self.ev.infer_domain(symbol, len(data[0][0]))
+            symbol.always_scalar = not symbol.domain
+        for key, attr, value, line in data:
+            self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
+            if math.isnan(value):
+                raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
+            if attr == "fx" and not math.isfinite(value):
+                raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
+        if data and self._mode("multi", item.line) == "r":
+            self._check_data_order(item.name, item.line)
+            symbol.clear()
+        for key, attr, value, line in data:
+            for name in ("lo", "up", "l") if attr == "fx" else (attr,):
+                values = getattr(symbol, FIELD_OPTIONS[name])
+                if key in values:
+                    self._check_data_order(item.name, line)
+                if values.is_base(value):  # not worth a record
+                    values.reset(key)
+                else:
+                    values[key] = value
+        self._apply_loads(item.name, item.line if data else None)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
         eq = self.ctx.eqs.get(stmt.name)
@@ -2218,7 +2180,7 @@ class GAMSRuntime:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
             session = self._session
             changed = session.run(block.body, self._env, args=block.args)
-            staged = [(item.target, *write) for item in block.outputs for write in session.writes(item.target)]
+            staged = session.outputs(block.outputs, bool(self.ctx.options.get("ecimplicitload", 1)))
 
             def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
                 _, symbol, merge, check = staged[int(item.source)]
@@ -2987,13 +2949,6 @@ class GAMSRuntime:
             visited.add(parent_canon)
             cur = self.ctx.sets.get(parent_canon)
         return False
-
-    def _is_key(self, domain: list[str], key: Key) -> bool:
-        try:
-            self._validate_key("", domain, key)
-        except EvaluationError:
-            return False
-        return True
 
     def _validate_key(
         self,

@@ -67,6 +67,7 @@ class Checker:
         self.loaded = {load.name for load in program.loads}
         self.dynamic: set[str] = set()
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
+        self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
         self._needs: dict[int, dict[str, int]] = {}
         self.others: dict[str, str] = {name: "file" for name in files}  # names that are no symbols with records
@@ -163,16 +164,24 @@ class Checker:
             self.statement(stmt)
 
     def _declare(self, kind: str, item: ast.Node, name: str, domain: Sequence[str], has_data: bool, more: bool = False) -> None:
-        old = self.symbols.get(name)
+        old, itself = self.symbols.get(name), False
         if kind == "set" and old is None and name in domain:  # "Set s(s)" occurs
             domain = [UNIVERSE if d == name else d for d in domain]
-        found = self._components(domain) if domain else [] if isinstance(item, ast.ScalarDeclItem) else None
+            itself = len(domain) == 1
+        found = [name] if itself else self._components(domain) if domain else [] if isinstance(item, ast.ScalarDeclItem) else None
         if old is None or old.kind != kind:
             self.symbols[name] = Symbol(kind, found, item.line, more)
         elif domain:
             old.domain = found
         if implicit := getattr(item, "implicit_domains", ()):
+            before = self.over.get(name, ())
+            if name not in self.fills and set(before) - {UNIVERSE}:
+                raise EvaluationError(
+                    f"{name!r} is already declared over ({','.join(before)}); a second declaration cannot add '<'. "
+                    f"Write {name}({','.join(d + '<' * (n in implicit) for n, d in enumerate(domain))}) in the first one", item.line)
             self.fills[name] = [self._root(domain[n]) for n in implicit if n < len(domain)]
+        if domain:
+            self.over.setdefault(name, domain)
         if has_data and self._data(item):
             if name in self.data_at and old is not None and old.kind == kind and not self._mode("multi", item.line):
                 raise EvaluationError(
@@ -196,7 +205,8 @@ class Checker:
         """The data of a declaration, false for the empty list ``/ /``."""
         if isinstance(item, ast.SetDeclItem):
             return item.elements
-        return item.value is not None if isinstance(item, ast.ScalarDeclItem) else getattr(item, "data", None)
+        return item.value is not None if isinstance(item, ast.ScalarDeclItem) else getattr(
+            item, "data" if isinstance(item, (ast.ParamDeclItem, ast.TableDecl)) else "initial_attrs", None)
 
     @staticmethod
     def _dimension(keys: Iterable[tuple[str, ...]]) -> Domain:
@@ -245,7 +255,7 @@ class Checker:
 
     def _EqDecl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:
-            self._declare("equation", item, item.name, item.domain, False)
+            self._declare("equation", item, item.name, item.domain, bool(item.initial_attrs))
 
     def _EqDef(self, stmt: ast.EqDef) -> None:
         symbol = self.symbols.get(stmt.name)
@@ -329,10 +339,14 @@ class Checker:
         """The sets, parameters and variables of an equation, with the line of their first use."""
         if id(definition) not in self._needs:
             names: dict[str, int] = {}
+            as_such: set[int] = set()  # arguments as in card(p), which is 0 without data
             for node in ast.walk(definition):
-                if isinstance(node, ast.SymbolRef):
+                if isinstance(node, ast.FuncCall) and node.name in WITHOUT_INDEX:
+                    as_such.update(id(arg) for arg in node.args if isinstance(arg, ast.SymbolRef) and not arg.indices)
+                elif isinstance(node, ast.SymbolRef):
                     name = self._root(node.name)
-                    if name in self.symbols and self.symbols[name].kind != "equation":
+                    kind = self.symbols[name].kind if name in self.symbols else "equation"
+                    if kind == "variable" or kind != "equation" and node.attr is None and id(node) not in as_such:
                         names.setdefault(name, node.line)
             self._needs[id(definition)] = names
         return self._needs[id(definition)]

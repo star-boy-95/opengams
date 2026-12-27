@@ -19,12 +19,13 @@ import atexit
 import functools
 import logging
 import os
+import random
 import re
 import shutil
 import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin, naming
@@ -350,6 +351,7 @@ class Preprocessor:
 
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
+        self.random = random.Random(3141)  # as at run time; the generator differs from that of GAMS
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -820,6 +822,11 @@ class Preprocessor:
     def _do_evalglobal(self, name: str, tag: str, text: str, end: int) -> None:
         self._evaluate(self.global_vars, name, tag, text, end)
 
+    def _is_true(self, value: float, text: str) -> bool:
+        if value != value:
+            self._fail(f"The value of the condition {text.strip()!r} is undefined")
+        return value != 0.0
+
     def _run_expr(self, text: str, unknown: list[str], embedded: bool = False) -> tuple[float, int]:
         """Evaluate the expression ``text`` starts with; return its value and where it ends.
 
@@ -827,7 +834,7 @@ class Preprocessor:
         """
         pending = [m for m in _UNRESOLVED_ENV.finditer(text) if self._mentioned(m[1])]
         masked = _UNRESOLVED_ENV.sub(lambda m: "0" * len(m[0]) if self._mentioned(m[1]) else m[0], text)
-        parser = CTExpr(masked, self._lookup_into(unknown), embedded)
+        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random)
         try:
             value = parser.evaluate()
         except CTExprError as exc:
@@ -904,10 +911,10 @@ class Preprocessor:
             value, pos = self._run_expr(quoted[2], unknown, embedded=True)
             if quoted[2][pos:].strip():
                 self._fail(f"Invalid compile-time expression {quoted[0]}")
-            result, rest = value != 0.0, body[quoted.end():]
+            result, rest = self._is_true(value, body), body[quoted.end():]
         elif variant == "e":
             value, pos = self._run_expr(body, unknown, embedded=True)
-            result, rest = value != 0.0, body[pos:]
+            result, rest = self._is_true(value, body), body[pos:]
         else:
             word = re.match(r"([A-Za-z]+)(?=\s|\Z)(?!\s*(?:==?|<>|!=))", body)
             if word:
@@ -1555,8 +1562,6 @@ class Preprocessor:
                         if mode == "r" and target in stored:  # by this load: a set takes the labels of all items over it
                             mode = True
                         name = target
-                    else:
-                        symbol = self._without_new_zeros(item, symbol, what)
                     self._store(name, symbol, strict, mode, what)
                     stored.add(name)
         except Exception:
@@ -1588,22 +1593,7 @@ class Preprocessor:
         """The labels that the set ``target`` takes from ``symbol``, whose records are inside its other domains."""
         name, entries = self.symbols.resolve(item.target), self._entries(item, what)
         records, _ = in_domain(symbol, name, self._members(name, what, {d.lower() for d, fills in entries if fills}), strict)
-        if symbol.kind == "par" and not self.modes.get("eps"):  # a zero adds no element
-            records = {key: value for key, value in records.items() if value != 0.0 or is_eps(value)}
         return fill(target, symbol, records, entries, lambda name: self.symbols.dimension(name) or 1)
-
-    def _without_new_zeros(self, item: LoadItem, symbol: GdxSymbol, what: str) -> GdxSymbol:
-        """Zeros clear values under $onMulti; those of labels that the sets filled by ``item`` lack have none to clear."""
-        at, places = 0, []
-        for entry, fills in self._entries(item, what):
-            if fills:
-                places.append((at, {fold_label(label) for label, in self.symbols.content(entry) or ()}))
-            at += 1 if fills or entry == "*" else self.symbols.dimension(entry) or 1
-        if symbol.kind != "par" or not places or self.modes.get("eps"):
-            return symbol
-        return replace(symbol, records={
-            key: value for key, value in symbol.records.items()
-            if value != 0.0 or is_eps(value) or all(fold_label(key[n]) in labels for n, labels in places)})
 
     def _members(self, name: str, what: str, skip: Collection[str] = ()) -> Members:
         """The elements of the domains of ``name``, but for the sets ``skip``."""
@@ -1755,6 +1745,10 @@ class Preprocessor:
         if self.dry_run:
             for item in action.items:
                 self.symbols.mark_loaded(item.target)
+            if self.modes.get("ecimplicitload", True):
+                for word in re.findall(r"\.set\(\s*['\"](\w+)['\"]", action.body):
+                    if self.symbols.resolve(word) in self.symbols.kinds:
+                        self.symbols.mark_loaded(word)
             if re.match(r"connect\b", action.text, re.IGNORECASE):  # GAMSWriter needs no list of outputs
                 for word in dict.fromkeys(re.findall(r"[A-Za-z_]\w*", action.body)):
                     if self.symbols.resolve(word) in self.symbols.kinds:
@@ -1784,7 +1778,7 @@ class Preprocessor:
                                      find_file=functools.partial(self._find_file, extension=""),
                                      default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
             changed = session.run(action.body, self.env, args=args.strip())
-            staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
+            staged = session.outputs(action.items, bool(self.modes.get("ecimplicitload", True)))
 
             def stored(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
                 _, symbol, merge, check = staged[int(item.source)]
