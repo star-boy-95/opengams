@@ -25,7 +25,9 @@ from opengams.ir import (
     accurate_residual,
     check_constant_rows,
     constant_objective,
+    exact_residual,
     misjudged_rows,
+    no_less_feasible,
     validate_problem,
     verify_primal_feasibility,
 )
@@ -193,10 +195,10 @@ def _objective(problem: OptimizationProblem, x: list[float]) -> float:
                       if j != problem.objective_col) / coef
 
 
-def _improves(problem: OptimizationProblem, x: list[float], trial: list[float]) -> bool:
+def _improves(problem: OptimizationProblem, x: list[float], trial: list[float], tolerance: float = 1e-9) -> bool:
     base = _objective(problem, x)
     sign = 1 if problem.sense == ObjSense.MIN else -1
-    return sign * (base - _objective(problem, trial)) > 1e-9 * max(1.0, abs(base))
+    return sign * (base - _objective(problem, trial)) > tolerance * max(1.0, abs(base))
 
 
 def _violated(sense: EqSense, residual: float) -> bool:
@@ -204,9 +206,17 @@ def _violated(sense: EqSense, residual: float) -> bool:
             or (sense != EqSense.LE and residual < 0))
 
 
-def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf,
-                        restart: Optional[list[float]] = None) -> str:
-    """Only a priced violation or a feasible improvement can invalidate an incumbent."""
+def _admissible_trial(problem: OptimizationProblem, x: list[float], trial: list[float], row: int, coef: float) -> bool:
+    """Round the objective to the defining expression before comparing all rows and bounds."""
+    correction = exact_residual(problem.equations[row], trial)
+    if correction is None:
+        return False
+    trial[problem.objective_col] -= correction / coef
+    return no_less_feasible(problem, x, trial, row)
+
+
+def _balance_error(problem: OptimizationProblem, result: SolveResult) -> tuple[float, bool]:
+    """Value of balance violations at the reported prices and whether any priced row is slack."""
     x = result.primal
     sign = 1 if problem.sense == ObjSense.MIN else -1
     relaxation = objective_scale = 0.0
@@ -222,8 +232,17 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadl
         error = abs(residual) if eq.sense == EqSense.EQ else max(0.0, residual if eq.sense == EqSense.LE else -residual)
         relaxation += abs(dual) * error
         slack |= eq.sense != EqSense.EQ and sign * dual * residual > 1e-4 * max(1.0, abs(dual))
-    if relaxation > max(1e-9, 1e-4 * objective_scale):
+    return (relaxation if relaxation > max(1e-9, 1e-4 * objective_scale) else 0.0), slack
+
+
+def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf,
+                        restart: Optional[list[float]] = None) -> str:
+    """Look for a priced violation or a feasible improvement worth refining."""
+    error, slack = _balance_error(problem, result)
+    if error:
         return "balance errors materially change the objective"
+    x = result.primal
+    sign = 1 if problem.sense == ObjSense.MIN else -1
     point = _nearby_descent(problem, x, sign, deadline)
     if point is not None and _improves(problem, x, point):
         if restart is not None:
@@ -418,14 +437,19 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
         nonlocal witness
         if time.perf_counter() >= deadline:
             raise TimeoutError
-        if pivot is not None:
-            direction[pivot] = -(equal[0].eval_residual(x)[0] + sum(coeff.get(j, 0.0) * d for j, d in direction.items())) / coeff[pivot]
         trial = list(x)
         for j, d in direction.items():
             trial[j] += d
             if not problem.variables[j].lower <= trial[j] <= problem.variables[j].upper:
                 return None
         try:
+            if pivot is not None:
+                # Project the coordinates after rounding the requested step.
+                remainder = math.fsum([equal[0].rhs] + [-a * trial[j] for j, a in coeff.items() if j != pivot])
+                trial[pivot] = remainder / coeff[pivot]
+                if not problem.variables[pivot].lower <= trial[pivot] <= problem.variables[pivot].upper:
+                    return None
+                direction[pivot] = trial[pivot] - x[pivot]
             value, slope = evaluate(trial)
             # A valley may bend. On extension only, take a secant step
             # in the steepest transverse coordinate before measuring gain.
@@ -455,13 +479,10 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
                     return None
             trial[problem.objective_col] = x[problem.objective_col] - sign * gain
             for eq in rows:
-                residual = eq.eval_residual(trial)[0]
+                # Check projected equalities as written at the end of the search.
                 if pivot is not None and eq.sense == EqSense.EQ and eq.is_linear:
-                    # Dependent rows can round differently along the same feasible direction.
-                    magnitude = abs(eq.rhs) + sum(abs(a * trial[j]) for j, a in eq.linear_coeffs.items())
-                    if math.isfinite(magnitude) and abs(residual) <= len(eq.linear_coeffs) * math.ulp(magnitude):
-                        continue
-                if _violated(eq.sense, residual):
+                    continue
+                if _violated(eq.sense, eq.eval_residual(trial)[0]):
                     return None
             if gain > tolerance:
                 trial[problem.objective_col] -= problem.equations[row].eval_residual(trial)[0] / coef
@@ -475,6 +496,8 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
     tolerance = 1e-9 * max(1.0, abs(base / coef))
 
     def descends(direction: dict[int, float]) -> bool:
+        nonlocal witness
+        witness = None
         # Require local descent before following the ray to measure its worth.
         for scale in (0.01, 0.1, 1.0):
             gain = improvement({j: scale * d for j, d in direction.items()})
@@ -489,7 +512,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
                 end = step
             else:
                 scale, gain = step, larger
-        return witness is not None
+        return witness is not None and _admissible_trial(problem, x, witness, row, coef)
 
     for j in free:
         v = problem.variables[j]
@@ -514,7 +537,9 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
             try:
                 value, slope = evaluate(start)
                 if not any(slope.values()) and sign * (value - base) / coef >= 0:
-                    return _nearby_descent(problem, start, sign, deadline)
+                    point = _nearby_descent(problem, start, sign, deadline)
+                    if point is not None and no_less_feasible(problem, x, point, row):
+                        return point
             except (ArithmeticError, EvaluationError, ValueError):
                 pass
     # Include the midpoints of IPOPT's angular grid when checking a flat start.
@@ -835,11 +860,23 @@ class SolverRegistry:
         if (first.solve_status not in (SolveStatus.NORMAL_COMPLETION, SolveStatus.TERMINATED_BY_SOLVER)
                 or timer.remaining(problem, first.iterations) is None):
             return first
-        failure = ""
+        material = False
         used = first.iterations
         restart: list[float] = []
+
+        def incumbent() -> SolveResult:
+            if used > first.iterations:
+                first.message += f"; discarded refinement used {used - first.iterations} additional iterations"
+            return first
+
         try:
             failure = _optimality_failure(problem, first, timer.deadline(problem), restart) if first.is_optimal else ""
+            # Smaller gains justify a replacement. Only a material error justifies losing the incumbent.
+            if restart:
+                material = _improves(problem, first.primal, restart, STRICT_TOLERANCE)
+            elif failure:
+                scale = max(1.0, abs(_objective(problem, first.primal)))
+                material = _balance_error(problem, first)[0] > STRICT_TOLERANCE * scale
             sizes = _balance_units(problem, first.primal, first.duals)
             if time.perf_counter() >= timer.deadline(problem) or first.is_optimal and not failure and not sizes:
                 return first
@@ -850,9 +887,21 @@ class SolverRegistry:
             row, coef, _ = _find_eliminable_obj_eq(problem)
             if row is None:
                 return first
+            # Opposite descents along a face can have different multiplier signs.
+            starts = [restart]
+            if first.is_optimal and restart:
+                origin = [v.initial for v in problem.variables]
+                opposite = [2 * a - b for a, b in zip(origin, restart)]
+                try:
+                    if (not any(g for j, g in problem.equations[row].all_slopes(origin).items() if j != problem.objective_col)
+                            and _admissible_trial(problem, first.primal, opposite, row, coef)
+                            and _improves(problem, first.primal, opposite)):
+                        starts.append(opposite)
+                except (EvaluationError, ArithmeticError, ValueError):
+                    pass  # The original start or its reflection can be outside the domain.
             # Try a line or price correction before spending the budget on a second solve.
-            for again in (False, True):
-                if again:
+            for start_point in [*starts, None]:
+                if start_point is None:
                     start = restart or ([v.initial for v in problem.variables] if sizes else first.primal)
                     if not sizes and not problem.is_linear:
                         sizes = _variable_sizes(problem, start)
@@ -866,10 +915,10 @@ class SolverRegistry:
                         retry.solver_name = first.solver_name
                     else:
                         retry = _center_objective(left, backend.solve)
+                    used += retry.iterations
                     if (retry.solve_status == SolveStatus.RESOURCE_INTERRUPT or time.perf_counter() >= timer.deadline(problem)
                             or retry.iterations > int(left.options["iterlim"])):
-                        return first
-                    used += retry.iterations
+                        return incumbent()
                     if retry.primal:
                         if scaled:
                             _restore_objective(model, retry, scaled[1], scaled[2])
@@ -881,8 +930,9 @@ class SolverRegistry:
                 if (not attempt.primal or attempt.solve_status == SolveStatus.ITERATION_INTERRUPT
                         or not (attempt.is_optimal or attempt.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL)):
                     continue
-                x = list(restart if attempt is first and restart else attempt.primal)
+                point = start_point if attempt is first and start_point else attempt.primal
                 # Restore simple bounds before balances so corrections do not undo a tight bound.
+                x = [min(v.upper, max(v.lower, value)) for v, value in zip(problem.variables, point)]
                 pinned = {v.col for v in problem.variables if v.lower == v.upper}
                 for eq in sorted(problem.equations, key=lambda e: len(e.linear_coeffs)):
                     if eq.row == row or not eq.is_linear or eq.sense == EqSense.FREE:
@@ -909,6 +959,8 @@ class SolverRegistry:
                     x = trial
                 x[problem.objective_col] = 0.0
                 x[problem.objective_col] = -problem.equations[row].eval_residual(x)[0] / coef
+                if first.is_optimal and not _admissible_trial(problem, first.primal, x, row, coef):
+                    continue
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
                 if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
                         and _stationary(problem, candidate) and not misjudged_rows(problem, x, local=True)
@@ -923,23 +975,23 @@ class SolverRegistry:
                 if first.is_optimal and (restart or not failure) and not _improves(problem, first.primal, x):
                     # A checked solution can supply a missing price at the incumbent.
                     priced = replace(first, duals=candidate.duals)
-                    if not _optimality_failure(problem, priced, timer.deadline(problem)).startswith("balance"):
+                    if not _balance_error(problem, priced)[0]:
                         continue
                 if time.perf_counter() >= timer.deadline(problem):
-                    return first
+                    return incumbent()
                 candidate.model_status = ModelStatus.LOCALLY_OPTIMAL
                 candidate.solve_status = SolveStatus.NORMAL_COMPLETION
                 candidate.message = "Locally optimal after refinement in original units"
                 candidate.equation_levels = [eq.eval_residual(x)[0] + eq.rhs for eq in problem.equations]
                 return candidate
         except TimeoutError:
-            return first
+            return incumbent()
         except (EvaluationError, ArithmeticError, ValueError, SolverError):
             pass
-        if failure and time.perf_counter() < timer.deadline(problem):
-            return replace(first, solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+        if material and time.perf_counter() < timer.deadline(problem):
+            return replace(incumbent(), solve_status=SolveStatus.TERMINATED_BY_SOLVER,
                            model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL, message=f"{first.message}; {failure}")
-        return first
+        return incumbent()
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
         requested = self._solvers.get((solver_name or "").lower())

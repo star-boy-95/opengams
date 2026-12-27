@@ -1157,14 +1157,47 @@ def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], fl
                     corrections: Optional[list[float]] = None) -> list[float]:
     """The residual less the best combination of the rows, by conjugate gradients.
 
-    Each row has a limit for its factor. If the best combination exceeds one, the residual is returned as it is.
+    When fitting new prices, enforce their signs. For existing prices, keep the original limits on corrections.
     """
     tops = [max(map(abs, row.values()), default=0.0) or 1.0 for row, _ in rows]
     scaled = [{j: a / top for j, a in row.items()} for (row, _), top in zip(rows, tops)]
-    r, factors = list(residual), [0.0] * len(rows)
+    r, factors = _least_squares(residual, scaled)
+    if corrections is None:
+        return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
+    if any(f > limit * top for f, (_, limit), top in zip(factors, rows, tops)):
+        # Dependent active rows can have many fits. Find one with nonpositive inequality multipliers.
+        free = [i for i, (_, limit) in enumerate(rows) if math.isinf(limit)]
+        factors = [0.0] * len(rows)
+        for _ in range(3 * len(rows)):
+            r, trial = _least_squares(residual, [scaled[i] for i in free])
+            blocked = [(factors[i] / (factors[i] - f), i) for i, f in zip(free, trial) if rows[i][1] == 0 and f > 0]
+            if blocked:
+                step, stop = min(blocked)
+                for i, f in zip(free, trial):
+                    factors[i] = min(rows[i][1], factors[i] + step * (f - factors[i]))
+                factors[stop] = 0.0
+                free.remove(stop)
+                continue
+            for i, f in zip(free, trial):
+                factors[i] = f
+            slope, enter = min(((sum(a * r[j] for j, a in row.items()), i)
+                                for i, row in enumerate(scaled) if i not in free), default=(0.0, -1))
+            if slope >= 0 or slope * slope <= 1e-20:
+                break
+            free.append(enter)
+        else:
+            return residual
+    if not all(math.isfinite(f) and f <= limit * top for f, (_, limit), top in zip(factors, rows, tops)):
+        return residual
+    corrections.extend(f / top for f, top in zip(factors, tops))
+    return r
+
+
+def _least_squares(residual: list[float], scaled: list[dict[int, float]]) -> tuple[list[float], list[float]]:
+    r, factors = list(residual), [0.0] * len(scaled)
     slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
     direction, square = slopes, sum(s * s for s in slopes)
-    for _ in range(2 * len(rows)):
+    for _ in range(2 * len(scaled)):
         if square <= 1e-20:
             break
         change = [0.0] * len(r)
@@ -1180,12 +1213,7 @@ def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], fl
         slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
         last, square = square, sum(s * s for s in slopes)
         direction = [s + square / last * d for s, d in zip(slopes, direction)]
-    if corrections is not None:
-        if not all(math.isfinite(f) and f <= limit * top for f, (_, limit), top in zip(factors, rows, tops)):
-            return residual
-        corrections.extend(f / top for f, top in zip(factors, tops))
-        return r
-    return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
+    return r, factors
 
 
 def _estimate_constraint_scale(

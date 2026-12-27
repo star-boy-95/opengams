@@ -704,44 +704,92 @@ def _may_lose_coefficient(eq: EquationIR) -> bool:
     return False
 
 
-def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: Interval) -> bool:
-    """Can a last-digit change in an unpinned coordinate bracket zero in the written row?"""
-    # A wide enclosure can straddle zero even when its center reveals a lost term.
-    center = middle(residual)
-    if (residual[0] <= 0 <= residual[1] and center is not None and abs(center) <= 2.0**-49
-            and _float_residual(eq, x) == 0):
-        return True
-    # A coordinate cannot move if its unit vector is in the span of
-    # the other affine rows, including rows that pin it only jointly.
-    basis: dict[int, dict[int, Fraction]] = {}
+def _violation(sense: EqSense, residual: float) -> float:
+    if sense == EqSense.EQ:
+        return abs(residual)
+    return max(0.0, residual if sense == EqSense.LE else -residual)
 
-    def reduce_row(row: dict[int, Fraction]) -> dict[int, Fraction]:
-        while row and (pivot := min(row)) in basis:
-            factor = row[pivot] / basis[pivot][pivot]
-            for k, a in basis[pivot].items():
-                row[k] = row.get(k, Fraction()) - factor * a
-                if not row[k]:
-                    del row[k]
-        return row
 
-    for other in problem.equations:
-        if other is eq or not other.is_linear or other.sense != EqSense.EQ:
-            continue
-        row = reduce_row({j: Fraction(a) for j, a in other.linear_coeffs.items()
-                          if a and problem.variables[j].lower < problem.variables[j].upper})
-        if row:
-            basis[min(row)] = row
-    for j in eq.all_slopes(list(x)):
-        if problem.variables[j].lower == problem.variables[j].upper or not reduce_row({j: Fraction(1)}):
-            continue
+def _written_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
+    interval = residual_interval(eq, x)
+    value = middle(interval)
+    # Directed rounding can leave a tiny asymmetric interval around an exact zero.
+    if interval[0] <= 0 <= interval[1] and value is not None and abs(value) <= 2.0**-49 and _float_residual(eq, x) == 0:
+        return 0.0
+    return value
+
+
+def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: float,
+                        objective: Optional[int] = None) -> bool:
+    """Can one last-digit correction explain this residual without borrowing slack from other rows?"""
+    columns = [problem.objective_col] if eq.row == objective else eq.all_slopes(list(x))
+    for j in columns:
         v = problem.variables[j]
         trial = list(x)
-        low, high = residual
         for bound in (v.lower, v.upper):
             trial[j] = math.nextafter(x[j], bound)
-            lower, upper = residual_interval(eq, trial)
-            low, high = max(low, lower), min(high, upper)
-            if high <= 0 <= low:
+            if trial[j] == x[j]:
+                continue
+            other = _written_residual(eq, trial)
+            if other is None or (other > 0) == (residual > 0) or abs(other) < abs(residual):
+                continue
+            if eq.row == objective:
+                return True
+            # A shared variable must round the same way in every equation that pins it.
+            for row in problem.equations:
+                if row is eq or row.row == objective or row.sense == EqSense.FREE:
+                    continue
+                before, after = _written_residual(row, x), _written_residual(row, trial)
+                if before is None or after is None:
+                    break
+                if before == after or not (_violation(row.sense, before) or _violation(row.sense, after)):
+                    continue
+                if before / residual != after / other:
+                    break
+            else:
+                return True
+    return False
+
+
+def no_less_feasible(problem: OptimizationProblem, x: Sequence[float], trial: Sequence[float],
+                     objective: Optional[int] = None) -> bool:
+    """Compare absolute violations of the written rows, independently of the solver's scaling."""
+    for v, old, new in zip(problem.variables, x, trial):
+        if not math.isfinite(new) or not min(v.lower, old) <= new <= max(v.upper, old):
+            return False
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        new = _written_residual(eq, trial)
+        if new is None:
+            return False
+        error = _violation(eq.sense, new)
+        if error:
+            old = _written_residual(eq, x)
+            if old is None or (error > _violation(eq.sense, old) and
+                               (objective is None or not _rounds_to_solution(problem, eq, trial, new, objective))):
+                return False
+    return True
+
+
+def _better_square_point(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: float) -> bool:
+    """Try a secant step in a suspect row, checking every other equation at the proposed point."""
+    if not residual or _rounds_to_solution(problem, eq, x, residual):
+        return False
+    for j in eq.all_slopes(list(x)):
+        v = problem.variables[j]
+        trial = list(x)
+        for direction in (1, -1):
+            trial[j] = min(v.upper, max(v.lower, x[j] + direction * max(1.0, abs(x[j]))))
+            if trial[j] == x[j]:
+                continue
+            value = _written_residual(eq, trial)
+            if value is None or value == residual:
+                continue
+            if abs(value) >= abs(residual):
+                trial[j] = min(v.upper, max(v.lower, x[j] - residual * (trial[j] - x[j]) / (value - residual)))
+                value = _written_residual(eq, trial)
+            if value is not None and abs(value) < abs(residual) and no_less_feasible(problem, x, trial):
                 return True
     return False
 
@@ -784,12 +832,12 @@ def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: 
                 return eq.full_name
             allowed = (-INF if eq.sense == EqSense.LE else -tolerance, INF if eq.sense == EqSense.GE else tolerance)
             try:
-                interval = residual_interval(eq, x)
-                if _settle(interval, allowed) or _rounds_to_solution(problem, eq, x, interval):
-                    continue
+                residual = _written_residual(eq, x)
+                if (residual is not None and not allowed[0] <= residual <= allowed[1]
+                        and _better_square_point(problem, eq, x, residual)):
+                    return eq.full_name
             except (OpenGAMSError, ArithmeticError, ValueError):
-                pass
-            return eq.full_name
+                continue
     return None
 
 

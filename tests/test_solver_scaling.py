@@ -321,7 +321,8 @@ class BuiltinStoppingTests(unittest.TestCase):
                 self.assertLessEqual(limited.iterations, 2)
                 with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
                     _, first = solve(source.replace("iterlim=250", "iterlim=2"), solver)
-                self.assertEqual(replace(limited, solve_time=0), replace(first, solve_time=0))
+                message = limited.message.partition("; discarded refinement")[0]
+                self.assertEqual(replace(limited, solve_time=0, message=message), replace(first, solve_time=0))
 
     def test_cost_of_relaxing_a_binding_production_constraint(self):
         for production, cost, optimum in (("sqrt(x*y)", "4*x+y", 40000),
@@ -483,12 +484,53 @@ class BuiltinStoppingTests(unittest.TestCase):
                     _, first = solve(source, solver)
                 self.assertTrue(first.is_optimal, first.message)
                 _, result = solve(source, solver)
-                if result.message != first.message:
+                message = result.message.partition("; discarded refinement")[0]
+                if message != first.message:
                     self.assertTrue(result.is_optimal, result.message)
                     self.assertGreater(abs(first.primal[1] + first.primal[2] if "w+x" in src else first.primal[1]), 1e-9)
                     self.assertAlmostEqual(result.primal[1], 0)
                 else:
-                    self.assertEqual(replace(result, solve_time=0), replace(first, solve_time=0))
+                    self.assertEqual(replace(result, solve_time=0, message=message), replace(first, solve_time=0))
+
+    def test_signed_multipliers_at_a_degenerate_corner(self):
+        for balance, expr, value in (("x+2*y=e=0", "sqr(x-1.35)+sqr(y)", 1.35**2),
+                                     ("x+y=g=0", "1e4*x+2e4*y+sqr(x)", 0)):
+            src = (f"Positive Variables x,y; Variable z; Equations o,b; o.. z=e={expr}; "
+                   f"b.. {balance}; x.l=0.5; y.l=0.5; Model m/all/; Solve m using nlp min z;")
+            context, r = solve(src, "auglag")
+            p = context.solves[-1].problem
+            exact = replace(r, primal=[value, 0, 0])
+            self.assertTrue(registry._stationary(p, exact))
+            self.assertGreaterEqual(min(exact.reduced_costs[1:]), -1e-9)
+            if "=g=" in balance:
+                self.assertGreaterEqual(exact.duals[1], 0)
+            else:
+                self.assertTrue(r.is_optimal, r.message)
+                self.assertAlmostEqual(r.objective_value, value)
+
+    def test_small_feasible_gain_keeps_an_accurate_incumbent(self):
+        for shift, x, y, limit in ((0, 1.18, 1.82, 0.00742209), (100, 1.18, 1.82, 0.00742209), (0, 1.1, 1.9, 0.01)):
+            src = (f"Variables x,y,z; Equations o,b; o..z=e={shift}+0.0001*(sqr(x-{x})+sqr(y-{y})); "
+                   f"b..sqr(x)+sqr(y)=l={limit}; Model m/all/; Solve m using nlp min z;")
+            context, r = solve(src, "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(r.objective_value - shift, 1e-4 * (math.hypot(x, y) - math.sqrt(limit))**2, delta=1e-8)
+            self.assertLessEqual(context.solves[-1].problem.equations[1].eval_residual(r.primal)[0], 0)
+
+    def test_descent_cannot_spend_rounding_on_two_linked_rows(self):
+        for pin in ("y=e=1e10", "y=g=1e10"):
+            src = (f"Variables x,y,z; Equations o,a,b; o.. z=e=sqr(x-1); a.. y+0.001*x=e=1e10; "
+                   f"b..{pin}; y.l=1e10; Model m/all/; Solve m using nlp min z;")
+            p = run_gams(src, check_only=True).solves[-1].problem
+            point = [1, 0, 1e10]
+            first = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 1, point)
+            self.assertFalse(registry._optimality_failure(p, first))
+            for y in (1e10, math.nextafter(1e10, 0.0)):
+                self.assertFalse(registry.no_less_feasible(p, point, [0.998001, 0.001, y], 0))
+            if HAS_IPOPT:
+                _, result = solve(src, "ipopt")
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertEqual(result.primal, point)
 
     def test_optional_checks_cannot_interrupt_an_optimum(self):
         p = run_gams("Positive Variables x,y; Variable z; Equations o,b; o..z=e=sqr(x-y); b..x+y=e=1e-4; "
@@ -510,6 +552,7 @@ class BuiltinStoppingTests(unittest.TestCase):
             self.assertIs(result, first)
             self.assertTrue(result.is_optimal)
             self.assertEqual((result.solve_status, result.iterations), (SolveStatus.NORMAL_COMPLETION, 10))
+            self.assertIn("discarded refinement used 2 additional iterations", result.message)
         with patch.object(registry, "_nearby_descent", side_effect=TimeoutError):
             self.assertIs(registry.SolverRegistry()._refine(p, first, ipopt.SolveTimer()), first)
 
@@ -578,6 +621,15 @@ class BuiltinStoppingTests(unittest.TestCase):
                 self.assertEqual(complementarity_failures(problem, point) == [], x == 1)
             if result.is_optimal:
                 self.assertAlmostEqual(level(context, result, "x"), 1)
+
+    def test_shared_rounding_in_a_square_system(self):
+        for divisor in (3, 7, 10):
+            for target in (0, 1):
+                p = run_gams(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+1e-12*(x-{target})"
+                             f"+{divisor}*y=e=1; b..{divisor}*y=e=1; y.l=1/{divisor}; "
+                             "Model m/all/; Solve m using cns;", check_only=True).solves[-1].problem
+                for x in (0, 1):
+                    self.assertEqual(complementarity_failures(p, [x, 1/divisor]) == [], x == target)
 
     def test_rounding_and_lost_factors_in_square_rows(self):
         for solver in (None, "mcp"):
@@ -682,6 +734,14 @@ class BuiltinStoppingTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
 class IPOPTUnitTests(unittest.TestCase):
+    def test_restore_bounds_before_balances(self):
+        for demand in (1, 1e-6):
+            _, result = solve("Positive Variables x,y,w; Variable z; Equations o,b,c; "
+                              f"o..z=e=1e4*x+1e4*y+sqr(x); b..x+y=g=0; c..w=e={demand}; "
+                              "x.l=0.5; y.l=0.5; w.l=0.5; Model m/all/; Solve m using nlp min z;")
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertEqual(result.primal, [0, 0, 0, demand])
+
     def test_large_sparse_models_keep_the_ordinary_checks(self):
         from opengams import ir
 
