@@ -18,7 +18,7 @@ from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, Optimization
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar
 from opengams.solvers.base import import_in_thread, interruptible
 
-_SECONDS, _SHARE = 10.0, 0.05  # a proof may take this share of the time the solve took, but always this long
+_SECONDS, _SHARE = 30.0, 0.05  # a proof may take this share of the time the solve took, but always this long
 _SECONDS_PER_TERM = 2e-5  # that one takes on a slow machine
 _FEASIBLE = Fraction(1, 10**6)  # of the largest term of a row
 _FLOOR = Fraction(1, 10**6)  # rows whose terms are all smaller hold to a millionth of this
