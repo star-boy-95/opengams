@@ -18,7 +18,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from opengams.errors import EvaluationError
 from opengams.ir import OptimizationProblem, SolveResult
-from opengams.solvers.base import give_back_import_lock, to_the_end
+from opengams.solvers.base import give_back_import_lock, interruptible, to_the_end
 
 GRID, GRID_TEST, THREADS, THREADS_TEST = 3, 4, 6, 7
 ASYNC_LINKS = (GRID, GRID_TEST, THREADS, THREADS_TEST)
@@ -82,8 +82,9 @@ class SolveGrid:
         if len(self._threads) < self._workers:
             self._threads.append((threading.RLock(), []))
             args = self._queue, self._ended, self._given_up, *self._threads[-1]
+            thread = threading.Thread(target=self._work, args=args, name="opengams-solve", daemon=True)
             try:
-                threading.Thread(target=self._work, args=args, name="opengams-solve", daemon=True).start()
+                interruptible(thread.start, bool)  # it has locks that an interrupt can leave in the wrong state
             except Exception:  # no more threads
                 self._threads.pop()
                 raise

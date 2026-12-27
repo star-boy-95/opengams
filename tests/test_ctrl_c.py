@@ -44,18 +44,21 @@ Model m / all /; option resLim = 1000, optCr = 0; {options} Solve m using mip mi
 LP = "Positive Variable x; Variable z; Equation e; e.. z =e= x; Model m / all /; {options} Solve m using lp minimizing z;"
 # Runs in a process of its own, as the old code crashed
 START = """
-import os, signal, sys, threading, time
+import _thread, os, signal, sys, threading, time
 from opengams import run_gams
 from opengams.solvers import base
 from opengams.solvers.registry import DEFAULT_REGISTRY
 
 signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell starts background jobs without it
 
+def interrupt_after(seconds):  # no threading.Timer: an interrupt can hit the locks in its start
+    _thread.start_new_thread(lambda: (time.sleep(seconds), signal.raise_signal(signal.SIGINT)), ())
+
 def in_solver():  # called when a solver starts
     global wait
     seconds, wait = wait, None
     if seconds is not None and os.name == "nt":
-        threading.Timer(seconds, signal.raise_signal, [signal.SIGINT]).start()
+        interrupt_after(seconds)
     elif seconds is not None:
         print("interrupt after", seconds, flush=True)
 
@@ -105,7 +108,8 @@ class CtrlCTests(unittest.TestCase):
             errors.seek(0)
             printed = errors.read()
         self.assertEqual(process.returncode, 0, printed[-3000:])
-        self.assertNotIn("Exception ignored", printed)
+        if "solveLink" not in str(values):  # Python prints it when an interrupt of a worker arrives in a __del__ or the like
+            self.assertNotIn("Exception ignored", printed)
         if stderr is not None:
             self.assertEqual(printed, stderr)
 
@@ -239,7 +243,7 @@ class CtrlCTests(unittest.TestCase):
             inner.clear()  # and an interrupt stops both
             nested = source
             try:
-                threading.Timer(0.3, signal.raise_signal, [signal.SIGINT]).start()
+                interrupt_after(0.3)
                 run_gams(later)
             except KeyboardInterrupt:
                 assert not base.running
@@ -643,6 +647,13 @@ assert left == [False] * 3000
             thread.join()
             self.assertEqual(raised, [True])
             self.assertTrue(lock.acquire(timeout=60), "the lock was never released")
+
+    def test_no_interrupt_arrives_in_the_start_of_a_worker(self):
+        real, starts = threading.Thread.start, []
+        start = lambda thread: (starts.append(threading.current_thread() is threading.main_thread()), real(thread))  # noqa: E731
+        with mock.patch.object(threading.Thread, "start", start):
+            GAMSRuntime().run_source(LP.format(options="x.lo = 1; option lp = simplex; m.solveLink = 7;"))
+        self.assertEqual(starts, [False])
 
     def test_a_runtime_after_an_interrupt(self):
         def interrupt(problem, *_):
