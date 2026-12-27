@@ -672,7 +672,7 @@ def exceptions_recorded(record: Callable[[BaseException], Any]) -> Iterator[None
     handlers: dict[signal.Signals, tuple[Any, Any]] = {}
 
     def stop() -> None:
-        record(KeyboardInterrupt())
+        record(SystemExit())  # ends a thread silently: a traceback on stderr can abort Python while it ends
 
     def recording(handler: Any) -> Any:
         def handle(number: int, frame: Any) -> None:

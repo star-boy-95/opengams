@@ -58,12 +58,14 @@ def interrupted(source, seconds):
 
 
 class CtrlCTests(unittest.TestCase):
-    def child(self, code, **values):
+    def child(self, code, stderr=None, **values):
         header = "".join(f"{name} = {value!r}\n" for name, value in values.items())
         done = subprocess.run([sys.executable, "-c", header + START + textwrap.dedent(code)], cwd=ROOT,
                               capture_output=True, text=True, timeout=120, check=False)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr[-3000:])
         self.assertNotIn("Exception ignored", done.stderr)
+        if stderr is not None:
+            self.assertEqual(done.stderr, stderr)
         for sent in re.findall(r"^sent (.*)", done.stdout, re.M)[-1:]:
             self.assertLess(time.time() - float(sent), 10, "seconds from Ctrl-C to the end of the process")
 
@@ -132,7 +134,7 @@ class CtrlCTests(unittest.TestCase):
                     system.constraints = lambda self, x: (time.sleep(0.001), real(self, x))[1]
                     threading.Thread(target=run_gams, args=[source], daemon=True).start()
                     time.sleep(0.7)
-                """, source=models[solver])
+                """, stderr="", source=models[solver])
 
     @unittest.skipIf(os.name == "nt" or signal.getsignal(signal.SIGINT) is signal.SIG_IGN, "no SIGINT for one process")
     def test_exit_code_of_the_command_line(self):
