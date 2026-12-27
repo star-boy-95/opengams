@@ -19,11 +19,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `opengams manage sam-template` with a path in a MANAGE-WB project now makes a complete workbook that MANAGE-WB can read, filled with the GTAP data of the country, for you to change. The small form that it wrote before cannot be read by MANAGE-WB; you still get it outside a project, for other models.
-- `opengams manage run` checks all choices before it starts and stops with a message if one of them would not be used: a wrong scenario name (it lists the available ones), a country without GTAP data, a SAM workbook of another country, a `start_year` other than the one the model uses, a misspelled setting or solver in `manage.toml`, `--sam-sensitivity` together with your own SAM, or a name in `[globals]` that occurs nowhere in the model. `--resume` stops if `manage.toml` or the SAM has changed since the run started, also for runs from 0.4.1. If the workspace of such a run is gone, start a new one. `opengams manage setup` with choices for an existing project says that `manage.toml` decides.
-- `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
-- `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
-
 **Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b` and the last pass of some `for` loops (see Added and Fixed).
 
 - **`display` follows the layout of the GAMS User's Guide**:
@@ -38,6 +33,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`execute_unload`** writes the names of symbols as declared, and `.tl` and GDX files keep the spelling of labels that only occur in references (`p('Zed') = 1;`). Reading ignores case; order and values are the same.
 - **LP and MPS files have the names of the model**, such as `x(seattle,topeka)` instead of `v3`. Blanks and other characters that the format does not allow become `_`, and names that could be read as a keyword or a number (`bounds`, `free`, `rhs`, `e3`, `nan(a)`) are still written as `v3` or `r3`; a table in the comments at the top gives the real ones. `Model.to_gams()` writes `x('seattle','topeka')`; equations, which GAMS cannot define for a single label, are called `supply_seattle`, with a table as well.
 - **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio all loops of a program together, `loop` included, may make 1,000,000 passes, whatever `option forLim` says; the limit used to be 100,000 for each `while`, `repeat` and `for`.
+- `opengams manage sam-template` with a path in a MANAGE-WB project now makes a complete workbook that MANAGE-WB can read, filled with the GTAP data of the country, for you to change. The small form that it wrote before cannot be read by MANAGE-WB; you still get it outside a project, for other models.
+- `opengams manage run` checks all choices before it starts and stops with a message if one of them would not be used: a wrong scenario name (it lists the available ones), a country without GTAP data, a SAM workbook of another country, a `start_year` other than the one the model uses, a misspelled setting or solver in `manage.toml`, `--sam-sensitivity` together with your own SAM, or a name in `[globals]` that occurs nowhere in the model. `--resume` stops if `manage.toml` or the SAM has changed since the run started, also for runs from 0.4.1. If the workspace of such a run is gone, start a new one. `opengams manage setup` with choices for an existing project says that `manage.toml` decides.
+- `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
+- `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
 
 ### Fixed
 
