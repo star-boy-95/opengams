@@ -2709,6 +2709,12 @@ class GAMSRuntime:
             rows[key] = NLUnaryOp("-", node) if match is not None and match.flipped else node
         return rows
 
+    def _record(self, record: SolveRecord) -> None:
+        if self.record_solve is None:
+            self.ctx.solves.append(record)
+        else:
+            self.record_solve(record)
+
     def _exec_solve(self, stmt: ast.SolveStmt) -> None:
         self._check_execerror(stmt.line)
         started = time.perf_counter()
@@ -2742,7 +2748,7 @@ class GAMSRuntime:
             )
             msym.last_problem, msym.last_result = problem, result
             msym.results = self._solve_results(job, result)
-            (self.record_solve or self.ctx.solves.append)(SolveRecord(stmt.line, stmt.model_name, problem, result))
+            self._record(SolveRecord(stmt.line, stmt.model_name, problem, result))
             return
 
         if job.link in ASYNC_LINKS:
@@ -2782,7 +2788,7 @@ class GAMSRuntime:
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
         if not job.collected:
-            (self.record_solve or self.ctx.solves.append)(SolveRecord(job.line, job.model, problem, result))
+            self._record(SolveRecord(job.line, job.model, problem, result))
         job.collected = True
 
         # Write the solver's final point back into the symbol tables (.l, .m), feasible or not, as GAMS
