@@ -1711,7 +1711,7 @@ class ManageWebApp:
             or state_json.get("manifest_sha256")
         )
 
-        read = settings.get("sam_read")
+        read = settings.get("sam_read") or state_json.get("sam_read")
         if isinstance(read, dict):
             sam = str(read.get("text") or "")
         elif settings:  # a run of OpenGAMS 0.4.1 or earlier
