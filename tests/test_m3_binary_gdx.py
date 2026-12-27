@@ -124,10 +124,11 @@ class RoundTripTest(Temp):
         self.assertEqual(list(ctx.sets["i"].elements), [("a",)])
 
     def test_runtime_unload_uses_variable_default_lower_bound(self):
-        run_gams("Binary Variable x; x.l = 1; execute_unload 't.gdx', x;", base_dir=self.dir)
+        run_gams("Binary Variable x; Variable y; x.l = 1; y.l = 1; execute_unload 't.gdx', x,y;", base_dir=self.dir)
 
         with GdxFile(self.path) as file:
             self.assertEqual(file.load("x").records[()][2], 0.0)
+            self.assertEqual(file.load("y").records[()][2], -math.inf)
 
     def test_multidimensional_record_bytes(self):
         records = {

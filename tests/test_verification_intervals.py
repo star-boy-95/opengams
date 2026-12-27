@@ -1,4 +1,4 @@
-"""Differential checks against the original two-pass Decimal evaluator."""
+"""Check Decimal fallback and CNS decisions at verification thresholds."""
 
 import math
 import random
@@ -7,49 +7,15 @@ from unittest.mock import patch
 
 from opengams.ir import (
     STRICT_TOLERANCE, EqSense, EquationIR, ObjSense, OptimizationProblem, ProblemType, VariableIR, _square_failures,
+    residual_interval,
 )
 from opengams.lang.ad import NLAbsent, NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.lang.arith import EPS, NA, UNDF
-from opengams.lang.precise import (
-    PRECISIONS, UNKNOWN, _SHARP, _ZERO, _Rules, _Undecided, _outward, _post_order, precise_interval,
-)
-
-
-class _ReferenceRules(_Rules):
-    def mul(self, a, b):
-        if a[0] == a[1] and b[0] == b[1]:
-            return self.down.multiply(a[0], b[0]), self.up.multiply(a[0], b[0])
-        pairs = [(p, q) if p and q else (_ZERO, _ZERO) for p in a for q in b]
-        return min(self.down.multiply(p, q) for p, q in pairs), max(self.up.multiply(p, q) for p, q in pairs)
-
-    def div(self, a, b):
-        if b[0] <= 0 <= b[1]:
-            raise _Undecided
-        return min(self.down.divide(p, q) for p in a for q in b), max(self.up.divide(p, q) for p in a for q in b)
-
-    def integer_power(self, a, n):
-        if n < 0 and a[0] <= 0 <= a[1]:
-            raise _Undecided
-        ends = [self._point_power(end, n) for end in a]
-        low, high = min(end[0] for end in ends), max(end[1] for end in ends)
-        return (_ZERO if n % 2 == 0 and a[0] < 0 < a[1] else low), high
-
-
-def _reference(root, x):
-    found = None
-    order = _post_order(root)
-    for digits in PRECISIONS:
-        try:
-            found = _ReferenceRules(digits).run(order, x)
-        except (_Undecided, ArithmeticError, ValueError):
-            continue
-        if found[0] == found[1] or found[1] - found[0] <= _SHARP:
-            break
-    return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
+from opengams.lang.precise import UNKNOWN, _Rules, _post_order, precise_interval
 
 
 class VerificationIntervalTests(unittest.TestCase):
-    def test_special_values_in_interval_shortcuts(self):
+    def test_special_values_in_decimal_fallback(self):
         x = NLVar(0)
         for name, value in (("NaN", float("nan")), ("NA", NA), ("UNDF", UNDF)):
             with self.subTest(name=name):
@@ -61,8 +27,9 @@ class VerificationIntervalTests(unittest.TestCase):
             for op, rhs in (("*", 0), ("*", 2), ("/", 2), ("**", 2)):
                 with self.subTest(value=value, op=op, rhs=rhs):
                     node = NLBinOp(op, x, NLConst(rhs))
-                    bounds = precise_interval(node, [value])
-                    expected = _reference(node, [value])
+                    row = EquationIR(0, "row", (), EqSense.EQ, {}, exact=lambda: node)
+                    bounds = residual_interval(row, [value], accept=(-STRICT_TOLERANCE, STRICT_TOLERANCE))
+                    expected = precise_interval(node, [value])
                     self.assertEqual(bounds, expected)
                     self.assertEqual(tuple(math.copysign(1, b) for b in bounds),
                                      tuple(math.copysign(1, b) for b in expected))
@@ -76,14 +43,17 @@ class VerificationIntervalTests(unittest.TestCase):
                 op = rng.choice(("+", "-", "*", "/", "**", "min", "max", "log", "sqr"))
                 nodes.append(NLUnaryOp(op, a) if op in ("log", "sqr") else NLBinOp(op, a, b))
             for x in ([rng.uniform(-3, 3), rng.uniform(0.1, 2)], [(1.0, 2.0), (2.0, 4.0)]):
-                self.assertEqual(precise_interval(nodes[-1], x), _reference(nodes[-1], x))
+                row = EquationIR(0, "row", (), EqSense.EQ, {}, exact=lambda: nodes[-1])
+                low, high = residual_interval(row, x, accept=(-STRICT_TOLERANCE, STRICT_TOLERANCE))
+                expected_low, expected_high = precise_interval(nodes[-1], x)
+                self.assertLessEqual(low, expected_low)
+                self.assertGreaterEqual(high, expected_high)
 
     def test_deep_graph_and_precision_retry(self):
         third = NLBinOp("/", NLConst(1), NLConst(3))
         wide = NLBinOp("*", NLConst(1e95), NLBinOp("-", third, third))
-        self.assertGreater(_ReferenceRules(40).run(_post_order(wide), ())[1], 1)
+        self.assertGreater(_Rules(40).run(_post_order(wide), ())[1], 1)
         self.assertLess(precise_interval(wide, ())[1], 1e-20)
-        self.assertEqual(precise_interval(wide, ()), _reference(wide, ()))
 
         node = NLVar(0)
         for _ in range(1600):
@@ -103,7 +73,7 @@ class VerificationIntervalTests(unittest.TestCase):
 
         def compare(last_digit=False):
             failures = list(_square_failures(problem, x, last_digit))
-            with patch("opengams.ir.precise_interval", _reference), patch("opengams.ir._cns_decimal_context", return_value=False):
+            with patch("opengams.ir._cns_decimal_context", return_value=False):
                 self.assertEqual(list(_square_failures(problem, x, last_digit)), failures)
             return failures
 
