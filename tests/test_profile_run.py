@@ -14,6 +14,13 @@ from scripts import profile_run
 
 
 class ProfileTests(unittest.TestCase):
+    def test_manage_row_violations_count_as_verification(self):
+        with patch.object(profile_run.provenance, "row_violations", return_value=[]):
+            row, _ = profile_run.Profile().measure(
+                "summary", lambda: profile_run.provenance.row_violations(None, [], 0)
+            )
+        self.assertEqual(row["calls"]["verify"], 1)
+
     def test_report_collisions_rejected_before_running(self):
         with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
             model = Path(folder) / "model.gms"

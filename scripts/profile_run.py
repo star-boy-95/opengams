@@ -141,6 +141,7 @@ class Profile:
                     if hasattr(module, check):
                         hook(module, check, "verify")
             hook(provenance, "compute_max_residual", "verify")
+            hook(provenance, "row_violations", "verify")
             hook(runner, "_invoke_reports", "reporting")
             hook(cli, "generate_listing", "reporting")
             hook(cli, "context_to_dict", "reporting")
