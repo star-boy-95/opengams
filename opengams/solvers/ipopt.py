@@ -1014,6 +1014,13 @@ def recheck_minimum(
     return confirmed and best is run, session.found_descent and moved
 
 
+def strict_retry_options(problem: OptimizationProblem) -> dict[str, object]:
+    # Discourage steps away from bounds that worsen the equations, except during restoration.
+    own = problem.options.get("ipopt_options")
+    strict = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
+    return {"iterlim": 50, "ipopt_options": strict}
+
+
 class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
@@ -1040,15 +1047,11 @@ class IPOPTSolver(SolverBackend):
         started = time.perf_counter()
         equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
         limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
-        # Leave room to restart the usual search. Callers retrying a failed solve can opt in sooner.
-        retry = limit >= (200 if problem.options.get("ipopt_strict_retry") else 1000)
+        retry = limit >= 1000  # Leave room to restart the usual search.
         first = replace(equations, options={**equations.options, "iterlim": 50}) if retry else equations
         result = self._solve_in_units(first).result
         if retry and not result.is_optimal:
-            # Discourage steps away from bounds that worsen the equations, except during restoration.
-            own = problem.options.get("ipopt_options")
-            strict = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
-            attempts: list[dict[str, object]] = [{"iterlim": 50, "ipopt_options": strict}]
+            attempts = [strict_retry_options(problem)]
             if result.iterations >= 50:
                 attempts.append({})  # The first attempt was cut short. Give it the rest if needed.
             for changes in attempts:

@@ -30,7 +30,7 @@ from opengams._version import __version__
 from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import GdxFile
-from opengams.ir import OptimizationProblem, SolveResult
+from opengams.ir import ModelStatus, OptimizationProblem, SolveResult, SolveStatus
 from opengams.lang import external
 from opengams.manage.provenance import (
     PROVENANCE_FILENAME,
@@ -2302,7 +2302,7 @@ class TestProvenance(unittest.TestCase):
         record, = result.steps["baseline"].solves
         self.assertEqual((record["step"], record["model_name"]), ("baseline", "cge"))
 
-    def test_only_the_retry_of_a_failed_year_opts_in_to_strict_search(self) -> None:
+    def test_failed_annual_retry_gets_a_separate_ipopt_attempt(self) -> None:
         extra = """
             Variables amount(all_t), dummy; Equations target, obj;
             target.. sqr(amount('2015')) =e= 4;
@@ -2315,10 +2315,27 @@ class TestProvenance(unittest.TestCase):
         """
         with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + extra):
             project = _build_synthetic_project(self.root / "retry")
-        with mock.patch("opengams.manage.runner.solve_problem", wraps=solve_problem) as solve:
-            run_project(project, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
-        attempts = [call.args[0].options for call in solve.call_args_list if call.args[0].model_name == "probe"]
-        self.assertEqual([(p["iterlim"], p.get("ipopt_strict_retry")) for p in attempts], [(0, None), (200, True), (200, None)])
+        attempts = []
+
+        def solve(problem, solver_name=None):
+            if problem.model_name != "probe":
+                return solve_problem(problem, solver_name=solver_name)
+            attempts.append(problem)
+            if len(attempts) <= 2:
+                return SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN,
+                                   iterations=problem.options["iterlim"], primal=[v.initial for v in problem.variables])
+            return solve_problem(problem)
+
+        with mock.patch("opengams.manage.runner.solve_problem", solve):
+            run = run_project(project, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        self.assertEqual([p.options["iterlim"] for p in attempts], [0, 200, 50, 200])
+        self.assertEqual(attempts[2].variables, attempts[1].variables)
+        self.assertLess(attempts[2].options["reslim"], attempts[1].options["reslim"])
+        self.assertEqual(attempts[2].options["ipopt_options"], {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8})
+        record = load_provenance(run.run_dir)["steps"]["baseline"]["solves"][-2]
+        self.assertGreater(record["iterations"], 200)
+        for path in ("logs/baseline.log", "summary.md"):
+            self.assertIn(record["ipopt_retry"], (run.run_dir / path).read_text(encoding="utf-8"))
 
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
