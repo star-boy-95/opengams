@@ -43,10 +43,10 @@ DECL_KEYWORDS = {
 }
 PUT_ACTIONS = {
     "put": "put", "puttl": "puttl", "puttitle": "puttl", "puthd": "puthd", "putheader": "puthd",
-    "putclose": "putclose", "putpage": "putpage", "put_utility": "put_utility", "put_utilities": "put_utility",
+    "putclose": "putclose", "putpage": "putpage", "putclear": "putclear", "putfmcl": "putclear", "put_utility": "put_utility", "put_utilities": "put_utility",
 }
 # Attributes of set elements and identifiers that take no index: the "(" after them starts another put item
-_UNINDEXED_ATTRS = {"tl", "ts", "tn"}
+_UNINDEXED_ATTRS = {"tl", "ts"}
 
 VAR_TYPE_KEYWORDS = {
     "free", "positive", "nonnegative", "negative", "nonpositive", "binary", "integer", "sos1", "sos2", "semicont", "semiint",
@@ -122,6 +122,7 @@ class GAMSParser:
         self.files: set[str] = set()
         self.functions: dict[str, str] = {}  # declared name -> library.function
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
+        self.literals: dict[str, str] = {}  # quoted labels in references: lower case -> spelling
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
         for index, token in enumerate(tokens):
@@ -233,6 +234,8 @@ class GAMSParser:
             loads=self.pre.loads,
             env=self.pre.env,
             labels=self.pre.labels,
+            names=self.pre.names,
+            literals=self.literals,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
         )
@@ -261,8 +264,6 @@ class GAMSParser:
 
         if kw in PUT_ACTIONS:
             return self.parse_put_stmt()
-        if kw in ("putclear", "putfmcl"):
-            raise ParseError(f"{tok.value} is not supported", tok.line, tok.col)
         if kw == "singleton":
             self.advance()
             nxt = self.peek_non_nl()
@@ -1944,6 +1945,7 @@ class GAMSParser:
         # Quoted literal label like 'seattle' or "new-york"
         if tok.kind == "STRING":
             self.advance()
+            self.literals.setdefault(tok.value.rstrip().lower(), tok.value.rstrip())
             return ast.IndexArg(
                 line=tok.line,
                 expr=ast.StringLit(line=tok.line, value=tok.value.rstrip().lower()),

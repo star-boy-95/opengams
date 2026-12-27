@@ -431,6 +431,7 @@ class SymbolScanner:
     def _in_alias(self, token: str, low: str) -> None:
         if _IDENT.match(token):
             self._alias_names.append(low)
+            self.spelled.setdefault(low, token)
         elif token in ";\n)" and self._alias_names:
             known = [self.resolve(n) for n in self._alias_names if self.resolve(n) in self.kinds]
             root = known[0] if known else self._alias_names[0]
@@ -438,7 +439,6 @@ class SymbolScanner:
                 if name != root:
                     self._alias[name] = root
                     self.kinds.setdefault(name, "set")
-                    self.spelled.setdefault(name, name)
             self._alias_names = []
         if token == ";":
             self._state = "start"

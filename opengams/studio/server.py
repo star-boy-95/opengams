@@ -30,6 +30,7 @@ from opengams.solvers.registry import DEFAULT_REGISTRY
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_TOKEN_PLACEHOLDER = "__OPENGAMS_SESSION_TOKEN__"
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
+STUDIO_ARGS = {"forLim": "100000"}  # nobody can press Ctrl-C on the page, so endless loops end by themselves
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -224,6 +225,7 @@ def handle_run_request(payload: Any) -> tuple[int, dict[str, Any]]:
             check_only=check_only,
             allow_file_io=False,
             allow_exec=False,
+            gams_args=STUDIO_ARGS,
         )
         ctx = rt.run_source(source)
         data = context_to_dict(ctx)
@@ -257,6 +259,7 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
                 check_only=False,
                 allow_file_io=False,
                 allow_exec=False,
+                gams_args=STUDIO_ARGS,
             )
             ctx = rt.run_source(source)
             content = json.dumps(context_to_ogdx_dict(ctx), indent=2)
@@ -271,12 +274,13 @@ def handle_export_request(payload: Any) -> tuple[int, dict[str, Any]]:
                 check_only=check_only,
                 allow_file_io=False,
                 allow_exec=False,
+                gams_args=STUDIO_ARGS,
             )
             ctx = rt.run_source(source)
             if not ctx.solves:
                 return 400, {"ok": False, "error": "No Solve statement found in model"}
             prob = ctx.solves[-1].problem
-            content = export_cplex_lp(prob) if fmt == "lp" else export_mps(prob)
+            content = export_cplex_lp(prob, ctx.full_name) if fmt == "lp" else export_mps(prob, ctx.full_name)
             ext = fmt
         return 200, {"ok": True, "format": fmt, "extension": ext, "content": content}
     except OpenGAMSError as exc:

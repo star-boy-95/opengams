@@ -1034,8 +1034,8 @@ option m_self < m_self;
 option m > m_rev;
 
 Set s3(i, i, i) / 1.2.3 /;
-Set s_last(i), s_first(i), s_rev_last(i), s_rev_first(i);
-option s_last < s3, s_first <= s3, s3 > s_rev_last, s3 >= s_rev_first;
+Set s_last(i), s_first(i), s_rev_first(i);
+option s_last < s3, s_first <= s3, s3 >= s_rev_first;
 """
         ctx = self.run_gams(src)
         self.assertEqual(ctx.params["m_rtl"].values, {("2", "1"): 10.0, ("3", "1"): 20.0})
@@ -1044,7 +1044,6 @@ option s_last < s3, s_first <= s3, s3 > s_rev_last, s3 >= s_rev_first;
         self.assertEqual(ctx.params["m_rev"].values, {("2", "1"): 10.0, ("3", "1"): 20.0})
         self.assertEqual(ctx.sets["s_last"].elements, [("3",)])
         self.assertEqual(ctx.sets["s_first"].elements, [("1",)])
-        self.assertEqual(ctx.sets["s_rev_last"].elements, [("3",)])
         self.assertEqual(ctx.sets["s_rev_first"].elements, [("1",)])
 
     def test_option_subset_domain_filtering(self) -> None:

@@ -317,7 +317,7 @@ class Evaluator:
         def shift(f: Frame) -> None:
             lag = offset(f) if offset is not None else amount
             assert lag is not None
-            if symbol.unordered:
+            if symbol.unordered and self.rt.needs_order(arg.line):
                 raise EvaluationError(f"Lag/lead on {name!r}: set {symbol.name!r} is not ordered", arg.line)
             if not math.isfinite(lag) or abs(lag - round(lag)) > 1e-9:
                 raise EvaluationError(f"Lag/lead offset on {name!r} must be an integer, got {lag}", arg.line)
@@ -366,7 +366,7 @@ class Evaluator:
         if self.rt._mode("uni", line):
             for p in parts:
                 if p.literal is not None:
-                    self.rt._labels.setdefault(p.literal, p.literal)
+                    self.rt._labels.setdefault(p.literal, *self.rt.ctx.spell((p.literal,)))
             self.rt._learn_labels()
             return build
         tests: list[tuple[int, int, SetSymbol, str]] = []
@@ -722,7 +722,7 @@ class Evaluator:
                 raise EvaluationError(f"ord({name}): only 1-dimensional sets are supported", line)
             symbol, slot = bind.set, bind.slots[0]
             assert symbol is not None
-            if symbol.unordered:
+            if symbol.unordered and self.rt.needs_order(line):
                 raise EvaluationError(f"ord({name}): set {symbol.name!r} is not ordered", line)
             return lambda f: symbol.positions().get((f[slot],), -1) + 1.0
         if name in ctx.params:
@@ -792,7 +792,6 @@ class Evaluator:
                 raise EvaluationError(f"{name}.{attr}: index {name!r} is not currently controlled", line)
             slots = bind.slots
             build = lambda f: tuple([f[s] for s in slots])  # noqa: E731
-        spelling = self.rt._labels
 
         def label(f: Frame) -> str:
             key = build(f)
@@ -800,7 +799,7 @@ class Evaluator:
                 return ""
             if attr == "te":
                 return symbol.element_descs.get(key, "")
-            return ".".join([spelling.get(part, part) for part in key])
+            return ".".join(self.rt.ctx.spell(key))
 
         return label
 

@@ -423,5 +423,7 @@ class Program(Node):
     loads: list[CompileLoad] = field(default_factory=list)
     env: dict[str, Optional[str]] = field(default_factory=dict)
     labels: Callable[[], dict[str, str]] = dict
+    names: Callable[[], dict[str, str]] = dict
+    literals: dict[str, str] = field(default_factory=dict)  # quoted labels in references: lower case -> spelling
     aborted_no_error: bool = False
     compile_log: list[str] = field(default_factory=list)

@@ -7,7 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import EPS, EQU_TYPES, MAX_DIM, domain_dimension, is_eps
@@ -43,7 +43,12 @@ def _parse_num(val: Any) -> Optional[float]:
     return out
 
 
-def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:
+def _in_order(ctx: ExecutionContext, keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+    """Keys in the entry order of their labels, as in the listing."""
+    return sorted(sorted(keys), key=ctx.ranking())
+
+
+def _var_record_keys(ctx: ExecutionContext, sym: VarSymbol) -> list[tuple[str, ...]]:
     """Collect all variable keys across levels, marginals, and explicit bounds."""
     keys = (
         set(sym.level.keys())
@@ -54,7 +59,7 @@ def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:
     fixed_map = getattr(sym, "fixed", None)
     if fixed_map:
         keys |= set(fixed_map.keys())
-    return sorted(keys)
+    return _in_order(ctx, keys)
 
 
 def context_to_ogdx_dict(
@@ -79,15 +84,15 @@ def context_to_ogdx_dict(
     def flat(domain: list[str]) -> list[str]:
         """One entry per position: the file may lack the multi-dimensional sets of the domain."""
         dim = ctx.dimension(domain)
-        return domain if dim == len(domain) else ["*"] * dim
+        return [ctx.names.get(d, d) for d in domain] if dim == len(domain) else ["*"] * dim
 
     for name, sym in ctx.sets.items():
         if want is not None and name not in want:
             continue
-        payload["sets"][name] = {
+        payload["sets"][ctx.names.get(name, name)] = {
             "domain": flat(sym.domain),
             "description": sym.description,
-            "elements": [list(e) for e in sym.elements],
+            "elements": [list(ctx.spell(e)) for e in sym.elements],
         }
 
     for name, sym in ctx.params.items():
@@ -95,12 +100,12 @@ def context_to_ogdx_dict(
             continue
         entries = [
             {
-                "key": list(k),
+                "key": list(ctx.spell(k)),
                 "value": 0.0 if (eps_to_zero and is_eps(v)) else (_clean_num(v) if v else "EPS"),
             }
-            for k, v in sym.values.items()
+            for k, v in ((k, sym.values[k]) for k in sorted(sym.values, key=ctx.ranking()))
         ]
-        payload["parameters"][name] = {
+        payload["parameters"][ctx.names.get(name, name)] = {
             "domain": flat(sym.domain),
             "description": sym.description,
             "is_scalar": sym.is_scalar,
@@ -111,14 +116,14 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        keys = _var_record_keys(sym)
-        payload["variables"][name] = {
+        keys = _var_record_keys(ctx, sym)
+        payload["variables"][ctx.names.get(name, name)] = {
             "domain": flat(sym.domain),
             "type": sym.var_type.value,
             "description": sym.description,
             "records": [
                 {
-                    "key": list(k),
+                    "key": list(ctx.spell(k)),
                     "level": _clean_num(sym.level.get(k, 0.0)),
                     "marginal": _clean_num(sym.marginal.get(k, 0.0)),
                     "lower": _clean_num(sym.effective_bounds(k)[0]),
@@ -132,14 +137,14 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
-        payload["equations"][name] = {
+        keys = _in_order(ctx, {*sym.level, *sym.marginal})
+        payload["equations"][ctx.names.get(name, name)] = {
             "domain": flat(sym.domain),
             "type": sym.type_letter,
             "description": sym.description,
             "records": [
                 {
-                    "key": list(k),
+                    "key": list(ctx.spell(k)),
                     "level": _clean_num(sym.level.get(k, 0.0)),
                     "marginal": _clean_num(sym.marginal.get(k, 0.0)),
                 }
@@ -486,8 +491,8 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         p = ctx.params[name]
         headers = list(p.domain) + ["value"]
         writer.writerow(headers)
-        for k, v in p.values.items():
-            writer.writerow(list(k) + [v or "EPS"])
+        for k, v in ((k, p.values[k]) for k in sorted(p.values, key=ctx.ranking())):
+            writer.writerow(list(ctx.spell(k)) + [v or "EPS"])
         return buf.getvalue()
 
     if name in ctx.vars:
@@ -495,10 +500,10 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         v.expand(ctx.members)
         headers = list(v.domain) + ["lower", "level", "upper", "marginal"]
         writer.writerow(headers)
-        keys = _var_record_keys(v)
+        keys = _var_record_keys(ctx, v)
         for k in keys:
             lo, up = v.effective_bounds(k)
-            writer.writerow(list(k) + [lo, v.level.get(k, 0.0), up, v.marginal.get(k, 0.0)])
+            writer.writerow(list(ctx.spell(k)) + [lo, v.level.get(k, 0.0), up, v.marginal.get(k, 0.0)])
         return buf.getvalue()
 
     if name in ctx.eqs:
@@ -506,9 +511,9 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         e.expand(ctx.members)
         headers = list(e.domain) + ["level", "marginal"]
         writer.writerow(headers)
-        keys = sorted(set(e.level.keys()) | set(e.marginal.keys()))
+        keys = _in_order(ctx, {*e.level, *e.marginal})
         for k in keys:
-            writer.writerow(list(k) + [e.level.get(k, 0.0), e.marginal.get(k, 0.0)])
+            writer.writerow(list(ctx.spell(k)) + [e.level.get(k, 0.0), e.marginal.get(k, 0.0)])
         return buf.getvalue()
 
     raise OpenGAMSError(f"Unknown symbol {symbol_name!r} for CSV export")

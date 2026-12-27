@@ -224,7 +224,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             print("Error: model file contains no Solve statement to export", file=sys.stderr)
             return 1
         prob = ctx.solves[-1].problem
-        out_text = export_cplex_lp(prob) if fmt == "lp" else export_mps(prob)
+        out_text = export_cplex_lp(prob, ctx.full_name) if fmt == "lp" else export_mps(prob, ctx.full_name)
 
     if args.output:
         Path(args.output).write_text(out_text, encoding="utf-8")

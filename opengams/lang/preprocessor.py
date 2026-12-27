@@ -207,6 +207,7 @@ class PreprocessedSource:
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
     # Unique elements the source introduces, in order: lower case -> spelling
     labels: Callable[[], dict[str, str]] = dict
+    names: Callable[[], dict[str, str]] = dict  # the same for declared symbols
 
     @property
     def pending(self) -> list[CompileAction]:
@@ -332,6 +333,7 @@ class Preprocessor:
             self._close_gdx("gdxin")
         self.frames.pop()
         self.result.labels = lambda: self.symbols.labels
+        self.result.names = lambda: self.symbols.spelled
         self.result.text = "\n".join(self.out)
         self.result.eolcom = self.eolcom
         return self.result

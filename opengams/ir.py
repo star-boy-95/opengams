@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
@@ -190,6 +190,36 @@ class EquationIR:
         if self.nl_node is not None:
             return self.nl_node.eval_and_grad(x, flat=0.0)[1]
         return self.eval_residual(x)[1]
+
+
+def quoted_label(label: str) -> str:
+    """A set element between quotes, as in x('seattle')."""
+    return f'"{label}"' if "'" in label else f"'{label}'"
+
+
+def export_names(wanted: Sequence[str], legal: Callable[[str], str], taken: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+    """Distinct names for a file, and a table of those that differ from the wanted ones.
+
+    ``legal`` returns a name that the file format allows as it is, and changes any other.
+    """
+    used = {name.lower() for name in taken}
+    free = []
+    for name in wanted:
+        free.append(legal(name) == name and name.lower() not in used)
+        if free[-1]:
+            used.add(name.lower())
+    names, table, count = [], [], dict[str, int]()
+    for name, stays in zip(wanted, free):
+        new = name
+        if not stays:
+            new = base = legal(name)
+            while new.lower() in used:
+                count[base] = count.get(base, 1) + 1
+                new = f"{base}_{count[base]}"
+            used.add(new.lower())
+            table.append(f"{new} = {' '.join(name.splitlines())}")
+        names.append(new)
+    return names, table
 
 
 @dataclass

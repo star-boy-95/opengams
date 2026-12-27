@@ -11,6 +11,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
+- Put files: `k.tn(i,j)` (name with labels), `m.tModStat`, `m.tSolStat`, `system.page` and further `system` texts, `.tf` 4 to 6, `.nr` 4, `.pdir`, `putclear` and `putfmcl`.
+- `option all > a;` computes all permutations of a set or parameter, as in the GAMS User's Guide. It used to replace `a` by a projection of `all`, so that `a` was empty.
+- The JSON output has a list `labels` (entry order) and the `text` of every display as in the listing.
+
+### Changed
+
+**Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)` (see Fixed).
+
+- **`display` follows the layout of the GAMS User's Guide**:
+  - `option decimals`, `option a:d` and `option a:d:r:c` count from their place in the program on. The last `option decimals` used to apply to all displays, and `a:d:r:c` had no effect.
+  - A number that would show as zero or needs more than 11 characters is shown with an exponent: `1.300000E-4`, not `0.000`. Only an exact zero shows as `0.000`.
+  - Rows and columns are in the entry order of the labels (`t1, t2, t10`, not `t1, t10, t2`), and labels and symbols are spelled as where they first occur (`Seattle`, not `seattle`).
+  - One-dimensional data is a list (`a 1.000,    b 2.000`); data with three or more dimensions is shown as tables, with `INDEX 1 = a` above from four dimensions on.
+  - Headings are cut to `dispWidth` (10 to 31) with a `~`. `--gams-arg pageWidth=80` limits the lines; without it they can be 32767 characters long, as in GAMS.
+  - Elements with the default value are left out; data without any other value shows `( EMPTY )` or `( ALL       0.000 )`.
+- **Listing of a solve**: single equations and variables in entry order with the spelling of the program, and always three decimals. The part with the displays is headed `E x e c u t i o n`.
+- **JSON output, Studio, OGDX JSON and CSV** use the same order and spelling: `"Need"` instead of `"need"` for a parameter declared as `Need`. OGDX files load as before.
+- **`execute_unload`** writes the names of symbols as declared, and `.tl` and GDX files keep the spelling of labels that only occur in references (`p('Zed') = 1;`). Reading ignores case; order and values are the same.
+- **LP and MPS files have the names of the model**, such as `x(seattle,topeka)` instead of `v3`. Names that the format does not allow are changed; a table in the comments at the top gives the real ones. `Model.to_gams()` writes `x('seattle','topeka')`; equations, which GAMS cannot define for a single label, are called `supply_seattle`, with a table as well.
+- **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio the limit of 100,000 remains.
+
+### Fixed
+
+- `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
+- **`option a(i,j:k)`** matched `k` anew for every `i`. It now matches the pairs `i.j`, from left to right, as documented: `i2.j1.k4` instead of `i2.j1.k1`.
 
 ## [0.4.1] - 2026-12-27
 

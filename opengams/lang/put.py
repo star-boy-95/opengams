@@ -9,21 +9,23 @@ from __future__ import annotations
 
 import math
 import os
+from decimal import Decimal
 from typing import Any, Callable, Optional
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import is_eps, is_na
 from opengams.lang import ast_nodes as ast
+from opengams.lang.preprocessor import scratch_dir
 
 _DEFAULTS = {
     "ap": 0, "bm": 0, "case": 0, "lcase": 0, "lj": 2, "lm": 0, "lw": 12, "nd": 2, "nj": 1, "nr": 1,
-    "nw": 12, "nz": 1e-10, "pc": 2, "ps": 60, "pw": 32767, "sj": 1, "sw": 12, "tf": 2, "tj": 2,
+    "nw": 12, "nz": 1e-10, "pc": 2, "pdir": 0, "ps": 60, "pw": 32767, "sj": 1, "sw": 12, "tf": 2, "tj": 2,
     "tm": 0, "tw": 0,
 }
 _RANGES = {
     "ap": (0, 1), "bm": (0, 1000), "case": (0, 2), "lcase": (0, 2), "lj": (1, 3), "lm": (0, 1000),
-    "lw": (0, 32767), "nd": (0, 20), "nj": (1, 3), "nr": (0, 3), "nw": (0, 32767), "pc": (0, 8),
-    "ps": (1, 1_000_000), "pw": (1, 32767), "sj": (1, 3), "sw": (0, 32767), "tf": (0, 3), "tj": (1, 3),
+    "lw": (0, 32767), "nd": (0, 20), "nj": (1, 3), "nr": (0, 4), "nw": (0, 32767), "pc": (0, 8),
+    "pdir": (0, 32767), "ps": (1, 1_000_000), "pw": (1, 32767), "sj": (1, 3), "sw": (0, 32767), "tf": (0, 6), "tj": (1, 3),
     "tm": (0, 1000), "tw": (0, 32767),
 }
 # Cursor attributes: name -> (area, what)
@@ -32,6 +34,7 @@ _CURSOR = {
     "hdcc": ("header", "col"), "hdcr": ("header", "row"), "hdll": ("header", "last"),
     "tlcc": ("title", "col"), "tlcr": ("title", "row"), "tlll": ("title", "last"),
 }
+PAGE_MARK = "\ue000"  # stands for system.page until the page is finished
 _AREAS = {"puttl": "title", "puthd": "header"}
 _DELIMITERS = {4: " ", 5: ",", 6: "\t", 8: " "}
 _PAGED = (0, 1, 3)  # print controls that break pages at .ps
@@ -171,6 +174,9 @@ class PutFiles:
             for name, items in stmt.files or [("", [])]:
                 f = self._file(name, stmt.line)
                 self.current = f.name
+                if stmt.action == "putclear":
+                    for kind in _AREAS.values():
+                        f.areas[kind] = _Area()
                 self._open(f)
                 area = _AREAS.get(stmt.action, "window")
                 for item in items:
@@ -202,7 +208,8 @@ class PutFiles:
 
     def _open(self, f: _File) -> None:
         if f.target is None:
-            f.target = self.open_path(f.path) if f.path else ""
+            path = os.path.join(scratch_dir(), f.path) if f.attrs["pdir"] else f.path
+            f.target = self.open_path(path) if f.path else ""
 
     def _put(self, f: _File, kind: str, item: ast.PutItem, env: Any) -> None:
         area = f.areas[kind]
@@ -314,7 +321,7 @@ class PutFiles:
             pc = f.attrs["pc"]
             if pc in _PAGED and len(page) > f.attrs["ps"]:
                 raise EvaluationError(f"Put page of file {f.name!r} overflows .ps", self._line)
-            page = [""] * f.attrs["tm"] + page
+            page = [""] * f.attrs["tm"] + [ln.replace(PAGE_MARK, str(int(f.page_count) + 1)) for ln in page]
             if pc == 0:
                 page += [""] * (f.attrs["tm"] + f.attrs["ps"] - len(page) + f.attrs["bm"])
             margin = " " * f.attrs["lm"]
@@ -463,6 +470,16 @@ def _format_finite(value: float, width: int, decimals: int, rounding: int) -> st
             return fitted(16)
         out = f"{value:.{max(width - integer - 1, 0)}f}"
         return out if len(out) <= width else f"{value:.{max(width - len(out.split('.')[0]) - 1, 0)}f}"
+
+    if rounding == 4:  # as many significant digits as fit, in the shorter of the two formats
+        out = ""
+        for digits in range(len(Decimal(repr(value)).normalize().as_tuple().digits), 0, -1):
+            rounded = Decimal(f"{value:.{digits - 1}E}").normalize()
+            mantissa, exponent = f"{rounded:E}".split("E")
+            out = min(f"{rounded:f}", f"{mantissa}E{int(exponent):+d}", key=len)
+            if not width or len(out) <= width:
+                break
+        return out
 
     # .nr 0 and 1: fixed format, giving up decimals to fit; 0 also prefers E to showing only zeros
     for digits in range(decimals, -1, -1):
