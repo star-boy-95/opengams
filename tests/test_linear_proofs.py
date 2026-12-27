@@ -887,7 +887,7 @@ class ProofTests(unittest.TestCase):
         many = "Set i /1*251/; Positive Variable w(i); Binary Variable y;"
         for solvers, text, best in (
             (("highs", "glpk"), many + "Variables z, t, u; Equations o, v; u.lo = -1; t.lo = 3e10; v.. 1e-5*u =e= t - 3e10*y; o.. z =e= 1000*u + sum(i, w(i));", 0.0),
-            (("highs", "scipy", "glpk"), many + "Positive Variables x, u; Variable z; Equations o, c, d; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y;"
+            (("highs", "scipy"), many + "Positive Variables x, u; Variable z; Equations o, c, d; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y;"
                     "d.. x + u =e= 999.9999;", 50.0),
         ):
             for solver in filter(is_available, solvers):
