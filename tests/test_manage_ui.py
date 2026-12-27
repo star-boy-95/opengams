@@ -6,11 +6,10 @@ from __future__ import annotations
 
 import ast
 import base64
-import html
 import http.client
 import json
 import os
-import re
+import queue
 import shutil
 import subprocess
 import sys
@@ -1260,7 +1259,9 @@ _PAGE_SCRIPT = """
   el("refreshRunsBtn").click();
   await until(() => el("pastRunsList").textContent.includes("SYN"));
   seen.runs = el("pastRunsList").textContent.split("20261227-101112-SYN-abc123").length - 1;
-  document.body.append(Object.assign(document.createElement("pre"), { id: "seen", textContent: JSON.stringify(seen) }));
+  await fetch("/api/sam/validate", { method: "POST", body: JSON.stringify({ seen }), headers: {
+    "Content-Type": "application/json",
+    "X-OpenGAMS-Manage-Token": document.querySelector('meta[name="opengams-manage-token"]').content } });
 })();
 """
 
@@ -1298,16 +1299,27 @@ class TestManagePageInBrowser(unittest.TestCase):
         app = ManageWebApp(project, preflight_fn=_ok_preflight, validate_sam_fn=check, run_project_fn=run)
         info = app.get_project_info()
         app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        told: queue.Queue[dict[str, Any]] = queue.Queue()
+        validate = app.validate_sam
+
+        def validate_or_tell(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            if "seen" not in payload:
+                return validate(payload)
+            told.put(payload["seen"])
+            return 200, {}
+
+        app.validate_sam = validate_or_tell  # type: ignore[method-assign]
         with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv:
-            page = subprocess.run(
+            page = subprocess.Popen(
                 [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/profile",
-                 "--virtual-time-budget=20000", "--dump-dom", f"http://127.0.0.1:{srv.port}/"],
-                capture_output=True, text=True, timeout=60,
-            ).stdout
-            done.set()
-        found = re.search(r'<pre id="seen">(.*?)</pre>', page, re.S)
-        self.assertIsNotNone(found, page[-2000:])
-        seen = json.loads(html.unescape(found[1]))
+                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                seen = told.get(timeout=60)  # it comes as soon as the page is through, however long that takes
+            finally:
+                done.set()
+                page.terminate()
+                page.wait()
         self.assertEqual(seen["start"][:2], [False, False])
         self.assertIn("no SAM of your own", seen["start"][2])
         self.assertIn("no run was started", seen["bad"][0])

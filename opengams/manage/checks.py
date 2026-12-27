@@ -1527,7 +1527,7 @@ def check_run_results(
             )
         )
 
-    caveats += [CaveatItem("option_not_used", "warn", "all", note, "The results do not use the value in manage.toml.") for note in option_notes]
+    caveats += [CaveatItem("option_not_used", "warn", "all", note, "Check this option in manage.toml.") for note in option_notes]
     do_not_use_count = sum(1 for c in caveats if c.severity == "do_not_use")
     warn_caveat_count = sum(1 for c in caveats if c.severity == "warn")
     if do_not_use_count or warn_caveat_count:

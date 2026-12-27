@@ -1225,7 +1225,7 @@ def _dimensions(entry: _Entry) -> tuple[int, int]:
 
 
 def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional[list] = None) -> tuple[int, list[tuple[tuple, Any]]]:
-    """The dimension and records (with duplicates) of one symbol; ``cells`` takes the (row, column) of each number."""
+    """The dimension and records (with duplicates) of one symbol; ``cells`` takes the entry, labels, row and column of each number."""
     if "rng" in entry.opts:
         sheet_name, row, col, last_row, last_col = _range(entry.opts["rng"])
     else:
@@ -1279,7 +1279,7 @@ def _read(book: _Book, entry: _Entry, opts: dict, notes: _Notes, cells: Optional
                     continue
                 records.append((key, number))
                 if cells is not None:
-                    cells.append((r, c))
+                    cells.append((entry, key, r, c))
                 continue
             text = _label(value)
             if entry.kind == "dset":
@@ -1365,6 +1365,13 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
     entries = _without_unranged(command.entries, notes)
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to read (give par=, set=, dset= or index=)")
+    symbols = _symbols(book, command, entries, notes)
+    write_gdx(target, symbols)
+    notes.append(f"read {len(symbols)} symbol(s) from {source} into {target}")
+
+
+def _symbols(book: _Book, command: _Command, entries: list[_Entry], notes: _Notes, cells: Optional[list] = None) -> list[GdxSymbol]:
+    """The symbols as they go into the GDX file; ``cells`` as in :func:`_read`."""
     symbols: dict[str, GdxSymbol] = {}
     spellings: dict[str, dict] = {}
     duplicates: dict[str, int] = {}
@@ -1374,7 +1381,7 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
         if any(entry.opts.get(k) for k in ("merge", "clear")):
             raise OpenGAMSError("gdxxrw: merge and clear apply to writing only")
         opts = {**command.opts, **entry.opts}
-        dim, records = _read(book, entry, opts, notes)
+        dim, records = _read(book, entry, opts, notes, cells)
         kind = "par" if entry.kind == "par" else "set"
         name = entry.name.lower()
         symbol = symbols.setdefault(name, GdxSymbol(entry.name, kind, dim, domain=["*"] * dim))
@@ -1395,8 +1402,7 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
                     )
     for name, count in duplicates.items():
         notes.warn(f"{symbols[name].name}: {count} duplicate record(s), first one kept")
-    write_gdx(target, list(symbols.values()))
-    notes.append(f"read {len(symbols)} symbol(s) from {source} into {target}")
+    return list(symbols.values())
 
 
 # ---------------------------------------------------------------------------------- writing a workbook

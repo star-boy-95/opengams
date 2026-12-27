@@ -666,7 +666,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--balance-tol",
         type=float,
         default=None,
-        help="Largest difference between row and column total, if the check is to be stricter than a run (default: what a run accepts)",
+        help="Largest difference between row and column total (default: what a run accepts; a workbook for MANAGE-WB can only be checked more strictly)",
     )
     p_m_chk.add_argument("--json", action="store_true", help="Print structured JSON validation report")
     p_m_chk.set_defaults(func=_cmd_manage_sam_check)

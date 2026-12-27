@@ -654,8 +654,9 @@ class Preprocessor:
 
     def _value(self, name: str) -> Optional[str]:
         """What ``name`` stands for here, noted in ``values_read``."""
-        scope = self.frame.local if name in self.frame.local else self._scope_of(name) or self.global_vars
-        value = scope.get(name)
+        if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
+            return self.frame.local[name]
+        value = (self._scope_of(name) or self.global_vars).get(name)
         if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
             read.append(value)
         return value

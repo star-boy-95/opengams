@@ -1072,6 +1072,7 @@ class ManageWebApp:
                     "error": "SAM validator module (opengams.manage.custom_sam) is not installed.",
                 }
 
+        report = None
         try:
             raw_report = validator(target_path)
             report = _normalize_sam_report(raw_report, sam_rel_path=sam_rel_path)
@@ -1080,6 +1081,9 @@ class ManageWebApp:
             return 400, {"ok": False, "error": str(exc)}
         except Exception as exc:
             return 500, {"ok": False, "error": f"SAM validation failed: {exc}"}
+        finally:
+            if has_upload and not (report and report["valid"]):  # nothing can use it
+                target_path.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Run validation, execution, live status & past runs
@@ -1189,7 +1193,9 @@ class ManageWebApp:
                 )
             except OpenGAMSError as exc:
                 return 400, {"ok": False, "error": str(exc)}
-            sam, country, sam_id = checked.sam_text, checked.country, f"{checked.sam_file} {checked.sam_sha256}"
+            country = params["country"] = checked.country
+            params["scenarios"] = checked.scenarios
+            sam, sam_id = checked.sam_text, f"{checked.sam} {checked.sam_sha256}"
         return 200, {"ok": True, "country": country, "sam": sam, "sam_id": sam_id}
 
     def start_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1436,15 +1442,11 @@ class ManageWebApp:
                     "(pinned commit or manifest hash changed or trust was revoked)."
                 )
 
+            names = ("checked",) if params["checked"] else ("country", "to_year", "scenarios", "sam_path", "sam_sensitivity")
             result = _call_with_accepted_kwargs(
                 runner_fn,
                 self.project_dir,
-                country=params["country"],
-                to_year=params["to_year"],
-                scenarios=params["scenarios"],
-                sam_path=params["sam_path"],
-                sam_sensitivity=params["sam_sensitivity"],
-                checked=params["checked"],
+                **{name: params[name] for name in names},
                 progress_callback=_progress,
                 trust_model=False,
                 trust_callback=_deny_untrusted_reprompt,
@@ -1826,7 +1828,6 @@ class ManageWebApp:
                 "year": summary["to_year"],
                 "progress_pct": 100.0 if summary["status"] in ("completed", "failed") else 0.0,
                 "log_tail": log_tail,
-                "error": None,
             },
         }
 

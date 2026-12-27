@@ -738,7 +738,7 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
         source = self._create_syn_sam()
         path = source.with_name("scaled.xlsx")
         for unit in (1e-6, 1.0, 1e9):
-            for share, valid in ((1e-12, True), (1e-7, False)):
+            for share, valid, note in ((1e-12, True, False), (1e-6, True, True), (1e-3, False, False)):
                 wb = openpyxl.load_workbook(source)
                 cells = [c for row in wb["SAM"].iter_rows(min_row=2, min_col=2) for c in row if isinstance(c.value, (int, float)) and c.value]
                 for cell in cells:
@@ -747,7 +747,13 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
                 wb.save(path)
                 wb.close()
                 with self.subTest(unit=unit, share=share):
-                    self.assertEqual(validate_sam_workbook(path).valid, valid)
+                    report = validate_sam_workbook(path)
+                    self.assertEqual((report.valid, [i.code for i in report.warnings]), (valid, ["rounding"] * note))
+                    if note:
+                        self.assertIn(f"The largest difference is {report.max_imbalance:.6g}", report.format_text())
+                    # no model of its own stands behind this form, so the option decides alone
+                    self.assertTrue(validate_sam_workbook(path, balance_tol=report.max_imbalance).valid)
+                    self.assertFalse(validate_sam_workbook(path, balance_tol=report.max_imbalance / 2).valid and note)
 
     def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
         import openpyxl

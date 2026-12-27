@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import hashlib
 import importlib
 import json
 import math
@@ -68,7 +69,7 @@ from opengams.manage.trust import (
 )
 from opengams.manage.setup import sha256_file, shock_files
 from opengams.manage.workers import Workers, hold_run
-from opengams.manage.xml_settings import STEP_GLOBALS
+from opengams.manage.xml_settings import STEP_GLOBALS, loads_manage_toml, sanitize_gams_value
 from opengams.solvers.registry import (
     DEFAULT_REGISTRY,
     IPOPT_STANDS_IN_FOR,
@@ -412,6 +413,7 @@ class _ResolvedProject:
     qcp_solver: str = ""
     project_config: Optional[Any] = None
     xml_schema: Optional[Any] = None
+    config_files: dict[str, dict[str, Any]] = field(default_factory=dict)  # as they were read, for the provenance
 
 
 def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
@@ -420,18 +422,21 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
         raise RunnerError(f"Project directory does not exist: {project_dir}")
 
     # Validate manage.toml strictly whenever present — never swallow syntax/validation errors
-    toml_path = proj / "manage.toml"
-    toml_settings: Optional[Any] = None
-    if toml_path.is_file():
-        xml_mod = importlib.import_module("opengams.manage.xml_settings")
-        toml_settings = xml_mod.read_manage_toml(toml_path)
+    try:
+        raw = {name: (proj / name).read_bytes() for name in ("manage.toml", "project.json") if (proj / name).is_file()}
+    except OSError as exc:
+        raise RunnerError(f"Cannot read the settings of the project: {exc}") from exc
+    config_files = {
+        name: {"path": str(proj / name), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)} for name, data in raw.items()
+    }
+    toml_settings = loads_manage_toml(raw["manage.toml"].decode("utf-8")) if "manage.toml" in raw else None
 
     meta_path = proj / "project.json"
     raw_meta: Optional[dict[str, Any]] = None
-    if meta_path.is_file():
+    if "project.json" in raw:
         try:
-            loaded = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            loaded = json.loads(raw["project.json"])
+        except ValueError as exc:
             raise RunnerError(f"Failed to read {meta_path}: {exc}") from exc
         if not isinstance(loaded, Mapping):
             raise RunnerError(f"Invalid {meta_path}: expected JSON object")
@@ -448,6 +453,8 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
     if has_full_setup_meta:
         setup_mod = importlib.import_module("opengams.manage.setup")
         cfg = setup_mod.load_project(proj)
+        if toml_settings is not None:
+            cfg = replace(cfg, settings=toml_settings)
         patches = [
             p.get("name", p.get("id", str(p))) if isinstance(p, Mapping) else str(p)
             for p in (getattr(cfg, "applied_patches", None) or [])
@@ -473,6 +480,7 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
             qcp_solver=cfg.settings.qcp_solver,
             project_config=cfg,
             xml_schema=getattr(cfg, "xml_schema", None),
+            config_files=config_files,
         )
 
     meta = raw_meta or {}
@@ -506,6 +514,7 @@ def _resolve_project_info(project_dir: Union[Path, str]) -> _ResolvedProject:
         scenarios=tuple(toml_settings.scenarios if toml_settings else meta.get("scenarios", ("none", "numtest"))),
         sam_file=toml_settings.sam_file if toml_settings else meta.get("sam_file"),
         qcp_solver=toml_settings.qcp_solver if toml_settings else "",
+        config_files=config_files,
     )
 
 
@@ -722,10 +731,10 @@ def _options(project: Optional[_ResolvedProject]) -> dict[str, Any]:
     return getattr(getattr(project and project.project_config, "settings", None), "extra_globals", {})
 
 
-def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tuple[str, Optional[str], Optional[int]]:
+def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tuple[str, Optional[int]]:
     """Validate ``sam_path`` upfront and classify how it wires into the model of the project.
 
-    Returns ``(sam_mode, bridge_stem, base_year)`` where ``sam_mode`` is one of:
+    Returns ``(sam_mode, base_year)`` where ``sam_mode`` is one of:
       - ``"manage_bridge"``: MANAGE-WB bridge workbook (has ``Layout`` sheet) wired via ``bridgeFile``
       - ``"model_samFile"``: model explicitly references ``%samFile%``
     Raises :class:`RunnerError` if the workbook is invalid or incompatible with the model.
@@ -741,32 +750,64 @@ def _validate_and_classify_sam(sam_path: Path, project: _ResolvedProject) -> tup
                 f"Cannot use GDX custom SAM {sam_path.name!r}: this model does not reference %samFile%. "
                 "For MANAGE-WB models, supply a bridge workbook (.xlsx containing a Layout sheet)."
             )
-        return "model_samFile", None, None
+        return "model_samFile", None
 
     report = check_sam_for_model(sam_path, project)
     if not report.valid:
         raise RunnerError(f"Custom SAM workbook failed validation:\n{report.format_text()}")
     if report.workbook_type == "manage_bridge" and _model_references_global(model_dir, "bridgeFile"):
-        return "manage_bridge", _validate_safe_identifier(sam_path.stem, "bridge workbook name"), report.base_year
-    return "model_samFile", None, None
+        return "manage_bridge", report.base_year
+    return "model_samFile", None
 
 
 @dataclass(frozen=True)
 class RunInputs:
-    """The choices for a run after their check: what the steps will really use, and nothing else is looked up again."""
+    """All that a run is made from, found and checked once. No step reads manage.toml or looks for a workbook again."""
 
     project: _ResolvedProject
+    manifest_sha256: str  # of the files of the model
     country: str
     to_year: int
     scenarios: tuple[str, ...]
-    sam: Optional[Path]
-    sam_name: Optional[str]
-    sam_mode: Optional[str]
-    bridge_stem: Optional[str]
     reference: Optional[Path]
+    sam_sensitivity: bool
+    data_step: bool
+    reads_bridge: bool  # whether the model reads a bridge workbook
     sam_text: str
-    sam_file: Optional[Path]  # the workbook that is read; None for one that the data step makes
+    sam: Optional[Path]  # a finished SAM; None if the data step makes one
     sam_sha256: Optional[str]
+    sam_mode: Optional[str]
+
+    @property
+    def bridge_stem(self) -> Optional[str]:
+        return self.sam.stem if self.sam is not None and self.sam_mode == "manage_bridge" else None
+
+    @property
+    def sam_file(self) -> Optional[str]:
+        """What the model gets as ``%samFile%``."""
+        return f"inputs/{self.sam.name}" if self.sam is not None and self.sam_mode == "model_samFile" else None
+
+    @property
+    def read_from(self) -> Optional[str]:
+        """The file from which the baseline takes its SAM, in the folder that holds the workspace."""
+        if self.sam_file:
+            return f"workspace/{self.sam_file}"
+        if not self.reads_bridge:
+            return None
+        stem = self.bridge_stem or self.project.project_config.settings.resolved_bridge_file(self.country)  # type: ignore[union-attr]
+        return f"workspace/reg/{self.country}/{stem}.xlsx"
+
+    def sam_bytes(self) -> Optional[bytes]:
+        """The SAM as it was checked."""
+        if self.sam is None:
+            return None
+        try:
+            data = self.sam.read_bytes()
+        except OSError as exc:
+            raise RunnerError(f"Cannot read the SAM: {exc}") from exc
+        if hashlib.sha256(data).hexdigest() != self.sam_sha256:
+            raise RunnerError(f"{self.sam} changed after it was checked, so it was not used. Start the run again.")
+        return data
 
 
 def _pick(name: str, known: Sequence[str], what: str, where: str) -> str:
@@ -827,33 +868,26 @@ def _check_inputs(
     sam: Optional[Path],
     reference_dir: Optional[Union[Path, str]] = None,
     sam_sensitivity: bool = False,
-    has_data_step: bool = True,
 ) -> RunInputs:
     """Check every choice for a run before anything is written, so that none is found wrong late or silently not used."""
-    _check_project_settings(project)
     model = project.model_dir
+    manifest = compute_manifest_sha256(model)  # first, so that a later change is noticed
+    _check_project_settings(project)
     country = _validate_safe_identifier(country, "country")
     to_year = int(to_year)
     if to_year < 1900 or to_year > 2200:
         raise RunnerError(f"Target year out of valid range: {to_year}")
     scenarios = tuple(dict.fromkeys(_validate_safe_identifier(s, "scenario") for s in scenarios))
 
-    sam_name = sam_mode = bridge_stem = checksum = None
-    source = sam
+    data_step = _detect_step_entry_file(model, "data") is not None
+    sam_mode = checksum = None
     base_year: Optional[int] = None
     base_from = ""
-    sam_text = "the data that come with the model (no SAM of your own)"
-    if sam is not None:
-        if not sam.is_file():
-            raise RunnerError(f"Custom SAM file not found: {sam}")
-        sam_name = _validate_safe_identifier(sam.name, "SAM filename")
-        checksum = sha256_file(sam)  # first, so that a later change is noticed
-        sam_mode, bridge_stem, base_year = _validate_and_classify_sam(sam, project)
-        base_from = sam.name
-        sam_text = f"your own file {sam.name}"
+    sam_text = f"your own file {sam.name}" if sam is not None else "the data that come with the model (no SAM of your own)"
 
     settings = getattr(project.project_config, "settings", None)
-    if settings is not None and _model_references_global(model, "bridgeFile"):
+    reads_bridge = _model_references_global(model, "bridgeFile")
+    if settings is not None and reads_bridge:
         regions = _gtap_regions(model / "dat" / f"{settings.gtap_version}.gdx")
         if country.upper() in regions:
             country = country.upper()
@@ -864,39 +898,42 @@ def _check_inputs(
                 f"bau_file in manage.toml is {settings.bau_file!r}, but the scenarios of a run always start from its own "
                 f"baseline, {country}_BaU. Remove bau_file."
             )
-        if sam is not None:
-            if project.sam_file and settings.bridge_file:
-                raise RunnerError("manage.toml names both sam_file and bridge_file. A run reads only one SAM: remove one of them.")
-            _check_country_of(sam, country)
-        elif has_data_step:
-            built = replace(settings, bridge_file=None).resolved_bridge_file(country)
-            chosen = settings.resolved_bridge_file(country)
-            folder = model / "reg" / country
-            if chosen.lower() != built.lower():
-                source = folder / f"{chosen}.xlsx"
-                if not source.is_file():
-                    raise RunnerError(f"bridge_file in manage.toml: there is no workbook {source}. To use a SAM of your own, give its path with --sam.")
-                _check_country_of(source, country)
-                checksum = sha256_file(source)
-                base_year, base_from = _validate_and_classify_sam(source, project)[2], source.name
-                sam_text = f"the workbook {source.name} in the folder model/reg/{country} (bridge_file in manage.toml)"
-            elif (folder / f"{built}.xlsx").is_file():
+        folder = model / "reg" / country
+        built = replace(settings, bridge_file=None).resolved_bridge_file(country)
+        if sam is not None and project.sam_file and settings.bridge_file:
+            raise RunnerError("manage.toml names both sam_file and bridge_file. A run reads only one SAM: remove one of them.")
+        if sam is None and settings.bridge_file:
+            named = folder / f"{settings.bridge_file}.xlsx"
+            if named.is_file():
+                sam = named
+                sam_text = f"the workbook {named.name} in the folder model/reg/{country} (bridge_file in manage.toml)"
+            elif settings.bridge_file.lower() != built.lower():
+                raise RunnerError(f"bridge_file in manage.toml: there is no workbook {named}. To use a SAM of your own, give its path with --sam.")
+        if sam is None and data_step:
+            if (folder / f"{built}.xlsx").is_file():
                 raise RunnerError(
                     f"The model folder has a SAM workbook {folder / built}.xlsx, which a run would replace by GTAP data. "
                     "To use it, move it to the folder inputs of the project and give its path with --sam; otherwise delete it."
                 )
-            else:
-                if regions and country not in regions:
-                    raise RunnerError(
-                        f"The GTAP data that come with the model have no country {country!r}. For a country of your own give a "
-                        f"SAM workbook too (--sam). Countries and regions in the data: {', '.join(regions)}."
-                    )
-                template = model / "dat" / f"BridgeFile{built.removeprefix(f'BaseBridge_{country}')}_template.xlsx"
-                if template.is_file():
-                    base_year, base_from = read_base_year(template), template.name
-                sam_text = f"the GTAP data of {country} that come with the model (no SAM of your own)"
+            if regions and country not in regions:
+                raise RunnerError(
+                    f"The GTAP data that come with the model have no country {country!r}. For a country of your own give a "
+                    f"SAM workbook too (--sam). Countries and regions in the data: {', '.join(regions)}."
+                )
+            template = model / "dat" / f"BridgeFile{built.removeprefix(f'BaseBridge_{country}')}_template.xlsx"
+            if template.is_file():
+                base_year, base_from = read_base_year(template), template.name
+            sam_text = f"the GTAP data of {country} that come with the model (no SAM of your own)"
+    if sam is not None:
+        if not sam.is_file():
+            raise RunnerError(f"Custom SAM file not found: {sam}")
+        _validate_safe_identifier(sam.name, "SAM filename")
+        checksum = sha256_file(sam)  # first, so that a later change is noticed
+        (sam_mode, base_year), base_from = _validate_and_classify_sam(sam, project), sam.name
+        if settings is not None and reads_bridge:
+            _check_country_of(sam, country)
     own_workbook = sam_mode == "manage_bridge"
-    if sam_sensitivity and (own_workbook or (sam is None and settings is not None and settings.bridge_file)):
+    if sam_sensitivity and own_workbook:
         raise RunnerError(
             "The SAM sensitivity check changes how the model balances the GTAP data. This run reads a finished SAM workbook "
             "instead, so the check cannot say anything about it. Leave the check out (--sam-sensitivity)."
@@ -924,7 +961,8 @@ def _check_inputs(
         if not any((reference / name).is_file() for name in ("macro.csv", "sector_output_xp.csv")):
             raise RunnerError(f"The reference folder {reference} has neither macro.csv nor sector_output_xp.csv, so there is nothing to compare with.")
     return RunInputs(
-        project, country, to_year, scenarios, sam, sam_name, sam_mode, bridge_stem, reference, sam_text, source, checksum,
+        project, manifest, country, to_year, scenarios, reference, sam_sensitivity, data_step and not own_workbook,
+        settings is not None and reads_bridge or own_workbook, sam_text, sam, checksum, sam_mode,
     )
 
 
@@ -958,25 +996,38 @@ def check_run_inputs(
     :class:`RunnerError` if one of them cannot be used.
     """
     project = _resolve_project_info(project_dir)
+    if sam_path is None and project.sam_file:
+        sam_path = project.project_dir / project.sam_file
     return _check_inputs(
-        project, **_new_run_choices(project, country, to_year, scenarios, sam_path),
+        project,
+        country=country if country is not None else project.country,
+        to_year=to_year if to_year is not None else project.end_year,
+        scenarios=scenarios if scenarios is not None else project.scenarios,
+        sam=Path(sam_path).resolve() if sam_path is not None else None,
         reference_dir=reference_dir, sam_sensitivity=sam_sensitivity,
-        has_data_step=_detect_step_entry_file(project.model_dir, "data") is not None,
     )
 
 
-def _new_run_choices(
-    project: _ResolvedProject, country: Optional[str], to_year: Optional[int], scenarios: Optional[Sequence[str]],
-    sam_path: Optional[Union[Path, str]],
-) -> dict[str, Any]:
-    if sam_path is None and project.sam_file:
-        sam_path = project.project_dir / project.sam_file
-    return {
-        "country": country if country is not None else project.country,
-        "to_year": to_year if to_year is not None else project.end_year,
-        "scenarios": tuple(scenarios) if scenarios is not None else project.scenarios,
-        "sam": Path(sam_path).resolve() if sam_path is not None else None,
-    }
+def _prepare_workspace(inputs: RunInputs, workspace: Path) -> None:
+    """A clean copy of the model, with the SAM where the model reads it. Stops if one of them is not what was checked."""
+    model, sam = inputs.project.model_dir, inputs.sam_bytes()
+    _copy_clean_workspace(model, workspace)
+    if not is_unchanged(model, inputs.manifest_sha256):
+        raise RunnerError(f"The files in {model} changed after they were checked. Start the run again.")
+    if sam is None or inputs.read_from is None:
+        return
+    target = workspace.parent / inputs.read_from
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(sam)
+    if inputs.sam_mode == "manage_bridge":  # the data step would also copy the shocks
+        sim = target.parent / "sim"
+        sim.mkdir(exist_ok=True)
+        for shocks in (workspace / "inc" / "shockFiles", workspace / "inc" / "shockfiles"):
+            if shocks.is_dir():
+                for file in shocks.glob("*.inc"):
+                    if not (sim / file.name).exists():
+                        shutil.copy2(file, sim / file.name)
+                break
 
 
 def _write_step_gui_file(
@@ -1512,13 +1563,14 @@ def _options_not_used(project: _ResolvedProject, steps: Sequence[StepResult], *,
     """What to tell about options of ``[globals]`` that the model replaced, or did not read in the whole run."""
     notes = []
     for name, value in _options(project).items():
-        given, used = str(value), False
+        given, used = sanitize_gams_value(value, field_name=name), False
         for step in steps:
             values = step.options_read.get(name, []) if step.options_read is not None else [given]  # not recorded: say nothing
-            place = next((n for n, read in enumerate(values) if read.lower() == given.lower()), -1)
+            place = values.index(given) if given in values else -1
             used |= place >= 0
-            if other := [read for read in values[place + 1:] if read.lower() != given.lower()]:
-                notes.append(f"[globals] {name} = {given} was replaced by the model: {other[-1]} (step {step.step})")
+            if other := [read for read in values[place + 1:] if read != given]:
+                until = f"was used until step {step.step}, then replaced" if used else "was replaced"
+                notes.append(f"[globals] {name} = {given} {until} by the model: {other[-1]}" + f" (step {step.step})" * (not used))
                 break
         else:
             if finished and not used:
@@ -1528,8 +1580,8 @@ def _options_not_used(project: _ResolvedProject, steps: Sequence[StepResult], *,
 
 def _sam_checksum(run_dir: Path, state: Mapping[str, Any], country: str, name: str) -> Optional[str]:
     """The checksum of the SAM with which a run started, or None if it was stopped before it made its copies."""
-    if state.get("sam_sha256"):
-        return str(state["sam_sha256"])
+    if isinstance(state.get("sam_read"), dict):
+        return state["sam_read"].get("sha256")
     # 0.4.1 did not note it, but the copy in the workspace is under the checksum of the workspace
     copies = (run_dir / "workspace" / "reg" / country / name, run_dir / "workspace" / "inputs" / name)
     return next((sha256_file(copy) for copy in copies if copy.is_file()), None)
@@ -1578,6 +1630,60 @@ def _changed_settings(project: _ResolvedProject, run_dir: Path, state: Mapping[s
     settings = record.get("settings") if isinstance(record, dict) else None
     known = {name: settings[name] for name in ("solver", "optdir", "sam_tol") if name in settings} if isinstance(settings, dict) else {}
     return differences(then, now) + differences(known, {name: getattr(project, name) for name in known})
+
+
+def _read_state(run_dir: Path) -> dict[str, Any]:
+    path = run_dir / STATE_FILENAME
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RunnerError(f"Cannot resume: unreadable {path}: {exc}") from exc
+    if not isinstance(state, dict):
+        raise RunnerError(f"Cannot resume: malformed {path}")
+    return state
+
+
+def _inputs_of_run(
+    project: _ResolvedProject, run_dir: Path, state: Mapping[str, Any], *, country: Optional[str] = None, to_year: Optional[int] = None,
+    scenarios: Optional[Sequence[str]] = None, sam_path: Optional[Union[Path, str]] = None,
+    reference_dir: Optional[Union[Path, str]] = None, sam_sensitivity: bool = False,
+) -> RunInputs:
+    """The inputs with which a run started. Stops if they are not there any more, or if the caller asks for others."""
+    cannot = f"Cannot resume run {state.get('run_id', run_dir.name)}: "
+    orig_country = str(state.get("country") or project.country)
+    orig_to_year = int(state.get("to_year") or project.end_year)
+    orig_scenarios = tuple(str(s) for s in state.get("scenarios", project.scenarios))  # can be empty
+    original = Path(str(state["sam_path"])).resolve() if state.get("sam_path") else None
+    if country is not None and country.lower() != orig_country.lower():
+        raise RunnerError(f"{cannot}requested country={country!r} conflicts with original run country={orig_country!r}.")
+    if to_year is not None and int(to_year) != orig_to_year:
+        raise RunnerError(f"{cannot}requested to_year={to_year} conflicts with original run to_year={orig_to_year}.")
+    if scenarios is not None and [s.lower() for s in dict.fromkeys(scenarios)] != [s.lower() for s in orig_scenarios]:
+        raise RunnerError(f"{cannot}requested scenarios={list(scenarios)!r} conflicts with original run scenarios={list(orig_scenarios)!r}.")
+    if sam_path is not None and Path(sam_path).resolve() != original:
+        raise RunnerError(f"{cannot}requested sam_path={sam_path!r} conflicts with original run sam_path={state.get('sam_path')!r}.")
+    if changed := _changed_settings(project, run_dir, state, orig_country, orig_to_year):
+        raise RunnerError(f"{cannot}manage.toml changed since the run started ({'; '.join(changed)}). Undo the change, or start a new run.")
+
+    # The run goes on with its own copy of the SAM, whatever became of the original
+    copy = run_dir / "inputs" / original.name if original is not None else None
+    inputs = _check_inputs(
+        project, country=orig_country, to_year=orig_to_year, scenarios=orig_scenarios,
+        sam=copy if copy is not None and copy.is_file() else original,
+        reference_dir=reference_dir if reference_dir is not None else state.get("reference_dir"),
+        sam_sensitivity=sam_sensitivity or bool(state.get("sam_sensitivity")),
+    )
+    if inputs.sam is not None:
+        started_with = _sam_checksum(run_dir, state, orig_country, inputs.sam.name) or inputs.sam_sha256
+        files = {inputs.sam: inputs.sam_sha256}
+        if sam_path is not None and original is not None and original.is_file():
+            files[original] = sha256_file(original)
+        for file, checksum in files.items():
+            if checksum != started_with:
+                raise RunnerError(f"{cannot}{file} changed since the run started. Start a new run instead.")
+    text = (state.get("sam_read") or {}).get("text") or inputs.sam_text
+    # its steps and folders have the names as they were typed then
+    return replace(inputs, country=orig_country, scenarios=orig_scenarios, sam_text=text)
 
 
 def reads_bridge_workbook(project_dir: Union[Path, str]) -> bool:
@@ -1826,9 +1932,7 @@ def _extract_sector_outputs(
 
 
 def _run_sensitivity_draw(
-    k: int, *, seed: int, sens_root: Path, proj_info: _ResolvedProject,
-    sam_path: Optional[Union[Path, str]], sam_file_arg: Optional[str],
-    country: str, to_year: int, run_id: str, started: float,
+    k: int, *, seed: int, sens_root: Path, inputs: RunInputs, run_id: str, started: float,
     epsilon: float, obj_rel_tol: float, sector_symbols: Sequence[str], on_event: Any = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
     pert_seed = int(seed) + k * 997
@@ -1837,14 +1941,6 @@ def _run_sensitivity_draw(
     pert_ws = pert_dir / "workspace"
     pert_logs = pert_dir / "logs"
     pert_out = pert_dir / "outputs"
-    _copy_clean_workspace(proj_info.model_dir, pert_ws)
-
-    if sam_path is not None:
-        spath = Path(sam_path).resolve()
-        if spath.is_file():
-            (pert_ws / "inputs").mkdir(parents=True, exist_ok=True)
-            shutil.copy2(spath, pert_ws / "inputs" / spath.name)
-
     sam_obj_delta_rel: Optional[float] = None
     applied_eta: Optional[float] = None
     balanced_feasible = True
@@ -1858,8 +1954,8 @@ def _run_sensitivity_draw(
         # First get nominal optimum cleanly under single-threaded deterministic tolerances
         tight_prob = _with_tight_sam_options(
             problem,
-            sam_tol=proj_info.sam_tol,
-            sam_constr_viol_tol=proj_info.sam_constr_viol_tol,
+            sam_tol=inputs.project.sam_tol,
+            sam_constr_viol_tol=inputs.project.sam_constr_viol_tol,
         )
         with _single_thread_blas_openmp():
             nom_res = solve_problem(tight_prob, solver_name=solver_pref)
@@ -1924,6 +2020,7 @@ def _run_sensitivity_draw(
     solved_ok = False
     pert_err: Optional[str] = None
     try:
+        _prepare_workspace(inputs, pert_ws)
         _execute_step(
             run_id=run_id,
             step_name="data",
@@ -1933,11 +2030,11 @@ def _run_sensitivity_draw(
             workdir=pert_ws,
             logs_dir=pert_logs,
             outputs_dir=pert_out,
-            project=proj_info,
-            country=country,
-            to_year=to_year,
+            project=inputs.project,
+            country=inputs.country,
+            to_year=inputs.to_year,
             scenario=None,
-            sam_file=sam_file_arg,
+            sam_file=inputs.sam_file,
             progress_callback=None,
             run_started_perf=started,
             custom_solve_wrapper=_pert_solve,
@@ -1951,11 +2048,11 @@ def _run_sensitivity_draw(
             workdir=pert_ws,
             logs_dir=pert_logs,
             outputs_dir=pert_out,
-            project=proj_info,
-            country=country,
-            to_year=to_year,
+            project=inputs.project,
+            country=inputs.country,
+            to_year=inputs.to_year,
             scenario=None,
-            sam_file=sam_file_arg,
+            sam_file=inputs.sam_file,
             progress_callback=None,
             run_started_perf=started,
         )
@@ -1981,14 +2078,29 @@ _Function = TypeVar("_Function", bound=Callable[..., Any])
 
 
 def _holds_run(function: _Function) -> _Function:
-    """Every public call holds the run it works on, from its call of ``_hold`` until it returns."""
+    """Every public call holds the run it works on, and what else it enters with ``_hold``, until it returns."""
     @wraps(function)
     def call(*args: Any, **options: Any) -> Any:
         with ExitStack() as stack:
-            options.setdefault("_hold", lambda *run: stack.enter_context(hold_run(*run)))
+            options.setdefault("_hold", stack.enter_context)
             return function(*args, **options)
 
     return call  # type: ignore[return-value]
+
+
+@contextmanager
+def _failure_in_state(run_dir: Path) -> Iterator[None]:
+    """Whatever stops the work on a run, its state.json does not go on saying that it is running."""
+    try:
+        yield
+    except BaseException as exc:
+        with suppress(Exception):
+            state = _read_state(run_dir)
+            if state.get("status") == "running":
+                status = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+                state.update(status=status, error=str(exc) or exc.__class__.__name__, updated_at=_utc_now_iso())
+                _atomic_write_json(run_dir / STATE_FILENAME, state)
+        raise
 
 
 @_holds_run
@@ -1997,8 +2109,8 @@ def run_sam_sensitivity(
     run_dir: Union[Path, str],
     *,
     baseline_gdx: Union[Path, str],
-    country: str = "GHA",
-    to_year: int = 2050,
+    country: Optional[str] = None,
+    to_year: Optional[int] = None,
     sam_path: Optional[Union[Path, str]] = None,
     num_perturbations: int = DEFAULT_SENSITIVITY_PERTURBATIONS,
     epsilon: float = DEFAULT_SENSITIVITY_EPSILON,
@@ -2010,6 +2122,7 @@ def run_sam_sensitivity(
     progress_callback: Optional[Callable[[ProgressEvent], Any]] = None,
     run_id: str = "",
     jobs: int = 1,
+    _inputs: Optional[RunInputs] = None,
     _hold: Any = None,
 ) -> SamSensitivityReport:
     """Probe flat-valley SAM sensitivity with deterministic near-optimal perturbations.
@@ -2019,11 +2132,14 @@ def run_sam_sensitivity(
     objective within ``obj_rel_tol`` of optimal), re-runs the baseline CGE model on each
     perturbed balanced SAM, and flags sectors whose baseline output shifts beyond
     ``threshold`` (default 5%) as an informational data-flatness finding (never an error).
+    The draws use the country, years, SAM and settings of the run; it stops if they are not there any more.
     """
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
-    _hold(rdir, jobs)
-    proj_info = _resolve_project_info(project_dir)
+    _hold(hold_run(rdir, jobs))
+    inputs = _inputs or _inputs_of_run(
+        _resolve_project_info(project_dir), rdir, _read_state(rdir), country=country, to_year=to_year, sam_path=sam_path, sam_sensitivity=True,
+    )
     base_gdx_path = Path(baseline_gdx).resolve()
     if not base_gdx_path.is_file():
         raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
@@ -2040,8 +2156,7 @@ def run_sam_sensitivity(
         _atomic_write_json(rdir / SENSITIVITY_FILENAME, report.to_dict())
         return report
 
-    data_entry = _detect_step_entry_file(proj_info.model_dir, "data")
-    if data_entry is None:
+    if not inputs.data_step:
         report = SamSensitivityReport(
             status="ok",
             threshold=threshold,
@@ -2069,31 +2184,21 @@ def run_sam_sensitivity(
     )
 
     state_path = rdir / STATE_FILENAME
-    state: Any = None
-    with suppress(OSError, ValueError):
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-    finished = isinstance(state, dict) and state.get("status") == "completed"  # not while its draws change
+    state = _read_state(rdir)
+    finished = state.get("status") == "completed"  # not while its draws change
     if finished:
+        _hold(_failure_in_state(rdir))
         _atomic_write_json(state_path, {**state, "status": "running"})
 
     sens_root = rdir / "sensitivity"
     sens_root.mkdir(parents=True, exist_ok=True)
-    sam_file_arg: Optional[str] = None
-    if sam_path is not None:
-        spath_check = Path(sam_path).resolve()
-        if not spath_check.is_file():
-            raise RunnerError(f"Custom SAM file not found: {sam_path}")
-        safe_sam_name = _validate_safe_identifier(spath_check.name, "SAM filename")
-        sam_file_arg = f"inputs/{safe_sam_name}"
-
     pert_records: list[dict[str, Any]] = []
     worst_per_sector: dict[str, tuple[float, Optional[str], float, float, int]] = {}
     all_sectors = sorted({sec for sec, _ in nominal_outputs})
     sector_shifts: dict[str, float] = {sec: 0.0 for sec in all_sectors}
 
     draw = partial(
-        _run_sensitivity_draw, seed=seed, sens_root=sens_root, proj_info=proj_info,
-        sam_path=sam_path, sam_file_arg=sam_file_arg, country=country, to_year=to_year,
+        _run_sensitivity_draw, seed=seed, sens_root=sens_root, inputs=inputs,
         run_id=run_id or rdir.name, started=started, epsilon=epsilon, obj_rel_tol=obj_rel_tol,
         sector_symbols=tuple(sector_symbols),
     )
@@ -2317,106 +2422,49 @@ def run_project(
 ) -> RunResult:
     """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one).
 
-    With ``checked``, from :func:`check_run_inputs`, a new run uses those choices and does not read manage.toml again.
+    ``checked``, from :func:`check_run_inputs`, holds all choices for a new run, so it is given without others.
     """
     _validate_jobs(jobs)
     proj_path = Path(project_dir).resolve()
+    if checked is not None and (
+        sam_sensitivity or checked.project.project_dir != proj_path
+        or any(choice is not None for choice in (country, to_year, scenarios, sam_path, reference_dir, resume_dir))
+    ):
+        raise RunnerError("'checked' already holds the project and all choices of a new run. Leave out the others, or 'checked'.")
 
     # 1. Fail-fast preflight BEFORE touching any files
     _run_preflight(proj_path, skip_preflight=skip_preflight, preflight_fn=preflight_fn)
 
-    # 2. Load project metadata (strict on manage.toml and project.json)
-    project = checked.project if checked is not None else _resolve_project_info(proj_path)
-
-    # 3. Handle --resume validation, path confinement, and original settings recovery FIRST
+    # 2. Find and check all inputs, once (read-only): those of the run to resume, or the choices for a new one
     resume_state: Optional[dict[str, Any]] = None
-    resolved_resume_dir: Optional[Path] = None
     if resume_dir is not None:
+        project = _resolve_project_info(proj_path)
         raw_resume = Path(resume_dir)
         if raw_resume.is_symlink():
             raise RunnerError(f"Cannot resume: symlinked run directory is not permitted: {resume_dir}")
         runs_root = project.runs_dir.resolve()
-        cand_resume = raw_resume.resolve()
-        if not cand_resume.is_relative_to(runs_root) or cand_resume == runs_root:
+        run_dir = raw_resume.resolve()
+        if not run_dir.is_relative_to(runs_root) or run_dir == runs_root:
             raise RunnerError(
                 f"Cannot resume: run directory {resume_dir!r} must reside strictly inside {runs_root}"
             )
-        state_path = cand_resume / STATE_FILENAME
-        if not cand_resume.is_dir() or not state_path.is_file() or state_path.is_symlink():
+        state_path = run_dir / STATE_FILENAME
+        if not run_dir.is_dir() or not state_path.is_file() or state_path.is_symlink():
             raise RunnerError(f"Cannot resume: missing run directory or {STATE_FILENAME} in {resume_dir}")
-        _hold(cand_resume, jobs)
-        try:
-            loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise RunnerError(f"Cannot resume: unreadable {state_path}: {exc}") from exc
-        if not isinstance(loaded_state, dict):
-            raise RunnerError(f"Cannot resume: malformed {state_path}")
-        resume_state = loaded_state
-        resolved_resume_dir = cand_resume
-
-        orig_country = str(resume_state.get("country") or project.country)
-        orig_to_year = int(resume_state.get("to_year") or project.end_year)
-        orig_scenarios = tuple(str(s) for s in resume_state.get("scenarios", project.scenarios))  # can be empty
-        orig_sam_path = resume_state.get("sam_path")
-
-        if country is not None and country.lower() != orig_country.lower():
-            raise RunnerError(
-                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
-                f"requested country={country!r} conflicts with original run country={orig_country!r}."
-            )
-        if to_year is not None and int(to_year) != orig_to_year:
-            raise RunnerError(
-                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
-                f"requested to_year={to_year} conflicts with original run to_year={orig_to_year}."
-            )
-        if scenarios is not None and [s.lower() for s in dict.fromkeys(scenarios)] != [s.lower() for s in orig_scenarios]:
-            raise RunnerError(
-                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
-                f"requested scenarios={list(scenarios)!r} conflicts with original run scenarios={list(orig_scenarios)!r}."
-            )
-        if sam_path is not None:
-            cand_sam_str = str(Path(sam_path).resolve())
-            if orig_sam_path is None or cand_sam_str != str(Path(str(orig_sam_path)).resolve()):
-                raise RunnerError(
-                    f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: "
-                    f"requested sam_path={sam_path!r} conflicts with original run sam_path={orig_sam_path!r}."
-                )
-
-        changed = _changed_settings(project, cand_resume, resume_state, orig_country, orig_to_year)
-        if changed:
-            raise RunnerError(
-                f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: manage.toml changed since the run started "
-                f"({'; '.join(changed)}). Undo the change, or start a new run."
-            )
-        choices: dict[str, Any] = {"country": orig_country, "to_year": orig_to_year, "scenarios": orig_scenarios, "sam": None}
-        if orig_sam_path is not None:
-            # The run goes on with its own copy of the SAM, whatever became of the original
-            original = Path(str(orig_sam_path))
-            copy = cand_resume / "inputs" / original.name
-            choices["sam"] = copy if copy.is_file() else original.resolve()
-            started_with = _sam_checksum(cand_resume, resume_state, orig_country, original.name)
-            for file in (choices["sam"], original) if sam_path is not None else (choices["sam"],):
-                if started_with and file.is_file() and sha256_file(file) != started_with:
-                    raise RunnerError(f"Cannot resume run {cand_resume.name}: {file} changed since the run started. Start a new run instead.")
-        sam_sensitivity = sam_sensitivity or bool(resume_state.get("sam_sensitivity"))
-        if reference_dir is None:
-            reference_dir = resume_state.get("reference_dir")
+        _hold(hold_run(run_dir, jobs))
+        resume_state = _read_state(run_dir)
+        inputs = _inputs_of_run(
+            project, run_dir, resume_state, country=country, to_year=to_year, scenarios=scenarios, sam_path=sam_path,
+            reference_dir=reference_dir, sam_sensitivity=sam_sensitivity,
+        )
     else:
-        choices = _new_run_choices(project, country, to_year, scenarios, sam_path)
+        inputs = checked or check_run_inputs(
+            proj_path, country=country, to_year=to_year, scenarios=scenarios, sam_path=sam_path, reference_dir=reference_dir,
+            sam_sensitivity=sam_sensitivity,
+        )
+    project, safe_country, safe_to_year, safe_scenarios = inputs.project, inputs.country, inputs.to_year, inputs.scenarios
 
-    # 4. Check every choice upfront (read-only)
-    model_has_data_step = _detect_step_entry_file(project.model_dir, "data") is not None
-    inputs = checked or _check_inputs(
-        project, **choices, reference_dir=reference_dir, sam_sensitivity=sam_sensitivity, has_data_step=model_has_data_step,
-    )
-    safe_country, safe_to_year, safe_scenarios = inputs.country, inputs.to_year, inputs.scenarios
-    if resume_dir is not None:  # its steps and folders have the names as they were typed then
-        safe_country, safe_scenarios = orig_country, orig_scenarios
-    resolved_sam, safe_sam_filename, sam_mode, bridge_stem = inputs.sam, inputs.sam_name, inputs.sam_mode, inputs.bridge_stem
-    resolved_ref = inputs.reference
-
-    # 5. Verify pinned execution consent BEFORE creating any run folder or executing code
-    live_manifest_sha256 = compute_manifest_sha256(project.model_dir)
+    # 3. Verify pinned execution consent BEFORE creating any run folder or executing code
     ensure_trusted(
         proj_path,
         pinned_commit=project.pinned_commit,
@@ -2426,19 +2474,19 @@ def run_project(
         trust_callback=trust_callback,
     )
 
-    # 6. Determine ordered step plan
-    has_data_step = model_has_data_step and sam_mode != "manage_bridge"
+    # 4. Determine ordered step plan
     step_plan: list[tuple[str, str, Optional[str]]] = []
-    if has_data_step:
+    if inputs.data_step:
         step_plan.append(("data", "data", None))
     step_plan.append(("baseline", "baseline", None))
     for sc in safe_scenarios:
         step_plan.append((f"scenario:{sc}", "scenario", sc))
 
-    # 7. Allocate fresh immutable run folder OR verify existing workspace for --resume
+    # 5. Allocate fresh immutable run folder OR verify existing workspace for --resume
     run_started_perf = time.perf_counter()
-    if resolved_resume_dir is not None and resume_state is not None:
-        run_dir = resolved_resume_dir
+    sam_data = inputs.sam_bytes()
+    fresh = True  # whether the workspace is a new one, on which no step has worked
+    if resume_state is not None:
         state = resume_state
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
@@ -2446,14 +2494,12 @@ def run_project(
         if prior_manifest and not is_unchanged(project.model_dir, str(prior_manifest)):
             raise RunnerError(
                 f"Cannot resume run {run_id}: model manifest changed since the run started "
-                f"({str(prior_manifest)[:12]} != {live_manifest_sha256[:12]}). Start a new run instead."
+                f"({str(prior_manifest)[:12]} != {inputs.manifest_sha256[:12]}). Start a new run instead."
             )
         workspace_dir = run_dir / "workspace"
-        if not workspace_dir.is_dir():
-            _copy_clean_workspace(project.model_dir, workspace_dir)
-            ws_hash = _compute_workspace_manifest_sha256(run_dir)
-            state["workspace_manifest_sha256"] = ws_hash
-        else:
+        # None: the run was stopped while it made its workspace
+        fresh = not workspace_dir.is_dir() or state.get("workspace_manifest_sha256", "") is None
+        if not fresh:
             expected_ws_hash = state.get("workspace_manifest_sha256")
             live_ws_hash = _compute_workspace_manifest_sha256(run_dir)
             # OpenGAMS 0.4.1 also counted the files of the system
@@ -2465,28 +2511,28 @@ def run_project(
                     "after the checkpoint was recorded (or workspace hash is missing). "
                     "Stored execution consent has been revoked; inspect the workspace or start a fresh run."
                 )
-            state["manifest_sha256"], state["workspace_manifest_sha256"] = live_manifest_sha256, live_ws_hash
-            if resolved_sam is not None and not state.get("sam_sha256"):  # a run of 0.4.1, just checked
-                state["sam_sha256"] = inputs.sam_sha256
-            state.setdefault("project_settings", project.project_config.settings.to_dict() if project.project_config is not None else None)
-            _atomic_write_json(run_dir / STATE_FILENAME, state)
+            state["workspace_manifest_sha256"] = live_ws_hash
             for path in list(workspace_dir.rglob("*")):
                 if path.is_file() and is_system_file(path):
                     path.chmod(0o600)  # Windows does not delete a file that is read-only
                     path.unlink()
+        elif any(not isinstance(step, dict) or step.get("status") != "completed" for step in state.get("steps", {}).values()):
+            state["steps"] = {}  # the steps that are left need what the others wrote into the workspace
+        state["manifest_sha256"] = inputs.manifest_sha256
+        state.setdefault("project_settings", project.project_config.settings.to_dict() if project.project_config is not None else None)
+        state["status"] = "running"
+        state.pop("completed_at", None)
     else:
         _check_scenario_names(project.runs_dir, safe_scenarios)
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
         try:
-            _hold(run_dir, jobs)
+            _hold(hold_run(run_dir, jobs))
         except BaseException:
             with suppress(OSError):
                 run_dir.rmdir()
             raise
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
-        _copy_clean_workspace(project.model_dir, workspace_dir)
-        ws_hash = _compute_workspace_manifest_sha256(run_dir)
         state = {
             "schema_version": "1.0",
             "run_id": run_id,
@@ -2496,100 +2542,21 @@ def run_project(
             "country": safe_country,
             "to_year": safe_to_year,
             "scenarios": list(safe_scenarios),
-            "sam_path": str(resolved_sam) if resolved_sam else None,
-            "sam_mode": sam_mode,
-            "sam_sha256": inputs.sam_sha256,
-            "sam_sensitivity": bool(sam_sensitivity),
-            "reference_dir": str(resolved_ref) if resolved_ref else None,
+            "sam_path": str(inputs.sam) if inputs.sam else None,
+            "sam_mode": inputs.sam_mode,
+            "sam_sensitivity": inputs.sam_sensitivity,
+            "reference_dir": str(inputs.reference) if inputs.reference else None,
             "project_settings": project.project_config.settings.to_dict() if project.project_config is not None else None,
             "pinned_commit": project.pinned_commit,
-            "manifest_sha256": live_manifest_sha256,
-            "workspace_manifest_sha256": ws_hash,
+            "manifest_sha256": inputs.manifest_sha256,
+            "workspace_manifest_sha256": None,
             "steps": {name: {"step": name, "status": "pending"} for name, _, _ in step_plan},
         }
-        _atomic_write_json(run_dir / STATE_FILENAME, state)
-
-    logs_dir = run_dir / "logs"
-    outputs_dir = run_dir / "outputs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-
-    # Snapshot custom SAM into immutable run inputs/ and stage into workspace according to sam_mode
-    staged_sam_name: Optional[str] = None
-    if resolved_sam is not None and safe_sam_filename is not None:
-        run_inputs_dir = run_dir / "inputs"
-        run_inputs_dir.mkdir(parents=True, exist_ok=True)
-        snap_sam = run_inputs_dir / safe_sam_filename
-        if not snap_sam.exists():
-            shutil.copy2(resolved_sam, snap_sam)
-        resolved_sam = snap_sam
-        if sam_mode == "manage_bridge" and bridge_stem is not None:
-            ws_reg = workspace_dir / "reg" / safe_country
-            ws_reg.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(snap_sam, ws_reg / f"{bridge_stem}.xlsx")
-            ws_sim = ws_reg / "sim"
-            ws_sim.mkdir(parents=True, exist_ok=True)
-            for cand_shock_dir in (workspace_dir / "inc" / "shockFiles", workspace_dir / "inc" / "shockfiles"):
-                if cand_shock_dir.is_dir():
-                    for inc_file in cand_shock_dir.glob("*.inc"):
-                        dest_inc = ws_sim / inc_file.name
-                        if not dest_inc.exists():
-                            shutil.copy2(inc_file, dest_inc)
-                    break
-            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
-            _atomic_write_json(run_dir / STATE_FILENAME, state)
-        else:
-            ws_inputs = workspace_dir / "inputs"
-            ws_inputs.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(snap_sam, ws_inputs / safe_sam_filename)
-            staged_sam_name = f"inputs/{safe_sam_filename}"
-            state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
-            _atomic_write_json(run_dir / STATE_FILENAME, state)
-
-    # Collect SHA-256 of every input file (including --sam and reference files)
-    extra_input_files: list[Path] = []
-    if resolved_sam is not None:
-        extra_input_files.append(resolved_sam)
-    if resolved_ref is not None:
-        for ref_file in sorted(resolved_ref.iterdir()):
-            if ref_file.is_file():
-                extra_input_files.append(ref_file)
-    input_hashes = collect_input_hashes(
-        proj_path,
-        model_dir=project.model_dir,
-        extra_files=extra_input_files,
-    )
-    ipopt_info = detect_ipopt_info()
-
-    resolved_settings: dict[str, Any] = {
-        "country": safe_country,
-        "start_year": project.start_year,
-        "to_year": safe_to_year,
-        "last_year": max(project.last_year, safe_to_year),
-        "scenarios": list(safe_scenarios),
-        "sam_path": state.get("sam_path"),
-        "sam_mode": sam_mode,
-        "sam_read": {"text": inputs.sam_text, "file": None, "sha256": None},
-        "bridge_file": bridge_stem,
-        "reference_dir": str(resolved_ref) if resolved_ref else None,
-        "solver": project.solver,
-        "qcp_solver": project.qcp_solver or project.solver,
-        "optdir": project.optdir,
-        "sam_tol": project.sam_tol,
-        "sam_constr_viol_tol": project.sam_constr_viol_tol,
-        "sam_single_thread": True,
-        "sam_sensitivity": bool(sam_sensitivity),
-        "resumed": resume_dir is not None,
-        "notes": [],
-    }
-
+    if not isinstance(state.get("sam_read"), dict):
+        state["sam_read"] = {"text": inputs.sam_text, "file": None, "sha256": inputs.sam_sha256}
+    _atomic_write_json(run_dir / STATE_FILENAME, state)
+    _hold(_failure_in_state(run_dir))
     total_steps = len(step_plan)
-    step_results: dict[str, StepResult] = {}
-    baseline_gdx: Optional[Path] = None
-    scenario_gdxs: dict[str, Path] = {}
-    run_error: Optional[str] = None
-    final_status = "completed"
-
     _emit_progress(
         progress_callback,
         ProgressEvent(
@@ -2609,20 +2576,75 @@ def run_project(
         ),
     )
 
+    # From here on the run has its own copy of the SAM
+    if inputs.sam is not None and sam_data is not None:
+        copy = run_dir / "inputs" / inputs.sam.name
+        if inputs.sam != copy:
+            copy.parent.mkdir(exist_ok=True)
+            copy.write_bytes(sam_data)
+        inputs = replace(inputs, sam=copy)
+    if fresh:
+        _prepare_workspace(inputs, workspace_dir)
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+        _atomic_write_json(run_dir / STATE_FILENAME, state)
+
+    logs_dir = run_dir / "logs"
+    outputs_dir = run_dir / "outputs"
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    outputs_dir.mkdir(parents=True, exist_ok=True)
+
+    # Collect SHA-256 of every input file (including --sam and reference files)
+    extra_input_files: list[Path] = []
+    if inputs.sam is not None:
+        extra_input_files.append(inputs.sam)
+    if inputs.reference is not None:
+        for ref_file in sorted(inputs.reference.iterdir()):
+            if ref_file.is_file():
+                extra_input_files.append(ref_file)
+    input_hashes = collect_input_hashes(
+        proj_path,
+        model_dir=project.model_dir,
+        extra_files=extra_input_files,
+    )
+    input_hashes.update(project.config_files)
+    ipopt_info = detect_ipopt_info()
+
+    resolved_settings: dict[str, Any] = {
+        "country": safe_country,
+        "start_year": project.start_year,
+        "to_year": safe_to_year,
+        "last_year": max(project.last_year, safe_to_year),
+        "scenarios": list(safe_scenarios),
+        "sam_path": state.get("sam_path"),
+        "sam_mode": inputs.sam_mode,
+        "sam_read": state["sam_read"],
+        "bridge_file": inputs.bridge_stem,
+        "reference_dir": str(inputs.reference) if inputs.reference else None,
+        "solver": project.solver,
+        "qcp_solver": project.qcp_solver or project.solver,
+        "optdir": project.optdir,
+        "sam_tol": project.sam_tol,
+        "sam_constr_viol_tol": project.sam_constr_viol_tol,
+        "sam_single_thread": True,
+        "sam_sensitivity": inputs.sam_sensitivity,
+        "resumed": resume_dir is not None,
+        "notes": [],
+    }
+
+    step_results: dict[str, StepResult] = {}
+    baseline_gdx: Optional[Path] = None
+    scenario_gdxs: dict[str, Path] = {}
+    run_error: Optional[str] = None
+    final_status = "completed"
+
     def note_sam_read() -> None:
         """Record the file from which the baseline takes its SAM. It has to be the one that was checked."""
-        file = run_dir / "inputs" / (safe_sam_filename or "")
-        if project.project_config is not None and sam_mode != "model_samFile" and _model_references_global(project.model_dir, "bridgeFile"):
-            stem = bridge_stem or project.project_config.settings.resolved_bridge_file(safe_country)
-            file = workspace_dir / "reg" / safe_country / f"{stem}.xlsx"
-        checksum = sha256_file(file) if file.is_file() else None
-        if inputs.sam_sha256 not in (None, checksum):
-            raise RunnerError(f"{inputs.sam_file} changed after it was checked. Nothing was run; start the run again.")
-        if checksum:
-            resolved_settings["sam_read"].update(file=file.relative_to(run_dir).as_posix(), sha256=checksum)
-
-    if inputs.sam_sha256 is not None:
-        note_sam_read()
+        file = run_dir / inputs.read_from if inputs.read_from else None
+        if file is not None and file.is_file():
+            checksum = sha256_file(file)
+            if inputs.sam_sha256 not in (None, checksum):
+                raise RunnerError(f"The model changed {file}, so the baseline would not read {inputs.sam_text}.")
+            state["sam_read"].update(file=inputs.read_from, sha256=checksum)
 
     def note_options(finished: bool = False) -> None:
         notes = _options_not_used(project, list(step_results.values()), finished=finished)
@@ -2669,10 +2691,10 @@ def run_project(
     workers: Optional[Workers] = None
     with ExitStack() as stack:
         for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
-            if step_kind == "baseline":
-                note_sam_read()
             prior = completed_checkpoint(step_name)
             if prior is not None:
+                if step_kind == "baseline" and not state["sam_read"]["file"]:  # of a run of 0.4.1
+                    note_sam_read()
                 prior_gdx_raw = prior.get("output_gdx")
                 prior_gdx = Path(prior_gdx_raw) if prior_gdx_raw else None
                 restored = StepResult.from_dict(prior)
@@ -2718,17 +2740,13 @@ def run_project(
                 if not parallel_step:
                     _copy_clean_workspace(workspace_dir, step_workdir)
             else:
-                if step_kind == "data" and resume_dir is not None:
-                    _copy_clean_workspace(project.model_dir, workspace_dir)
-                    if resolved_sam is not None:
-                        ws_inputs = workspace_dir / "inputs"
-                        ws_inputs.mkdir(parents=True, exist_ok=True)
-                        snap_sam = run_dir / "inputs" / resolved_sam.name
-                        if snap_sam.is_file():
-                            shutil.copy2(snap_sam, ws_inputs / snap_sam.name)
+                if step_kind == "data" and not fresh:
+                    _prepare_workspace(inputs, workspace_dir)
                 step_workdir = workspace_dir
 
             try:
+                if step_kind == "baseline":
+                    note_sam_read()
                 step_args = dict(
                     run_id=run_id,
                     step_name=step_name,
@@ -2739,8 +2757,8 @@ def run_project(
                     country=safe_country,
                     to_year=safe_to_year,
                     scenario=scenario_name,
-                    sam_file=staged_sam_name,
-                    bridge_file=bridge_stem,
+                    sam_file=inputs.sam_file,
+                    bridge_file=inputs.bridge_stem,
                     run_started_perf=run_started_perf,
                 )
                 completed_event = None
@@ -2818,7 +2836,7 @@ def run_project(
                     run_id=run_id,
                     project_dir=proj_path,
                     pinned_commit=project.pinned_commit,
-                    manifest_sha256=live_manifest_sha256,
+                    manifest_sha256=inputs.manifest_sha256,
                     input_hashes=input_hashes,
                     settings=resolved_settings,
                     steps={k: v.to_dict() for k, v in step_results.items()},
@@ -2844,27 +2862,20 @@ def run_project(
                 )
                 raise
 
-    if state.get("status") != "running":  # a resumed run whose steps are complete; its other files change from here on
-        state["status"] = "running"
-        state.pop("completed_at", None)
-        _atomic_write_json(run_dir / STATE_FILENAME, state)
-
     # 6. Optional flat-valley SAM sensitivity (informational finding only)
     sensitivity_report: Optional[SamSensitivityReport] = None
-    if sam_sensitivity and baseline_gdx is not None and baseline_gdx.is_file():
+    if inputs.sam_sensitivity and baseline_gdx is not None and baseline_gdx.is_file():
         sensitivity_report = run_sam_sensitivity(
             proj_path,
             run_dir,
             baseline_gdx=baseline_gdx,
-            country=safe_country,
-            to_year=safe_to_year,
-            sam_path=resolved_sam,
             num_perturbations=sensitivity_perturbations,
             epsilon=sensitivity_epsilon,
             threshold=sensitivity_threshold,
             progress_callback=progress_callback,
             run_id=run_id,
             jobs=jobs,
+            _inputs=inputs,
             _hold=lambda *_: None,  # held already
         )
 
@@ -2874,7 +2885,7 @@ def run_project(
         run_id=run_id,
         project_dir=proj_path,
         pinned_commit=project.pinned_commit,
-        manifest_sha256=live_manifest_sha256,
+        manifest_sha256=inputs.manifest_sha256,
         input_hashes=input_hashes,
         settings=resolved_settings,
         steps={k: v.to_dict() for k, v in step_results.items()},
@@ -2912,7 +2923,7 @@ def run_project(
         baseline_gdx=baseline_gdx,
         scenario_gdxs=scenario_gdxs,
         solve_records_by_step=solve_records_by_step,
-        reference_dir=resolved_ref,
+        reference_dir=inputs.reference,
         sam_sensitivity=sensitivity_report,
         provenance=provenance,
         reports_fn=reports_fn,

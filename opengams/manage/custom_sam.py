@@ -10,7 +10,6 @@ import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
-from itertools import zip_longest
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
@@ -455,6 +454,9 @@ def create_sam_template(
     return out_path
 
 
+_ROUNDING = 1e-4  # of the total of an account: published tables are rounded
+
+
 class _Notes(excel._Notes):
     """What gdxxrw has to say about a workbook, kept for the report instead of logged."""
 
@@ -469,21 +471,13 @@ def _bridge_command() -> Any:
 
 def _read_tables(book: Any, entries: Sequence[Any], notes: _Notes) -> tuple[dict[str, dict], dict[str, dict], set]:
     """Read tables as the model does: ``{table: {labels: value}}``, ``{table: {labels: cell}}`` and the cells whose labels were used before."""
-    symbols: dict[str, dict] = defaultdict(dict)
-    places: dict[str, dict] = defaultdict(dict)
+    cells: list[tuple[Any, tuple[str, ...], int, int]] = []
+    symbols = {symbol.name.lower(): symbol.records for symbol in excel._symbols(book, _bridge_command(), list(entries), notes, cells)}
+    places: dict[str, dict] = {name: {} for name in symbols}
     repeated = set()
-    for entry in entries:
-        low = entry.name.lower()
-        cells: list[tuple[int, int]] = []
-        records = excel._read(book, entry, {**_bridge_command().opts, **entry.opts}, notes, cells)[1]
-        symbols[low], places[low]  # also if it is empty
-        for (key, value), cell in zip_longest(records, cells):
-            folded = tuple(label.lower() for label in key)
-            if folded not in places[low]:  # the first one counts
-                places[low][folded] = cell
-                symbols[low][key] = value
-            elif cell:
-                repeated.add((book.sheet(excel._range(entry.opts["rng"])[0]).name, *cell))
+    for entry, key, *cell in cells:
+        if places[entry.name.lower()].setdefault(tuple(label.lower() for label in key), cell) != cell:  # the first one counts
+            repeated.add((book.sheet(excel._range(entry.opts["rng"])[0]).name, *cell))
     return symbols, places, repeated
 
 
@@ -491,7 +485,7 @@ def read_base_year(path: Path) -> Optional[int]:
     """The year in the table BaseYear of a bridge workbook."""
     book, command = excel._Book(str(path)), _bridge_command()
     excel._index(book, command.opts["index"], command, _Notes())
-    years = _read_tables(book, [entry for entry in command.entries if entry.name.lower() == "baseyear"], _Notes())[0]["baseyear"]
+    years = _read_tables(book, [entry for entry in command.entries if entry.name.lower() == "baseyear"], _Notes())[0].get("baseyear", ())
     return int(year) if len(years) == 1 and (year := next(iter(years))[0]).isdigit() else None
 
 
@@ -541,20 +535,22 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
     """Numbers that the model does not read: an error if they belong to a table, else (a note, a total) a warning."""
     tables = defaultdict(list)
     for entry in entries:
-        if entry.kind == "par":
-            tables[book.sheet(excel._range(entry.opts["rng"])[0]).name].append(entry)
-    accounts = {label for key in places["is"] for label in key}
+        tables[book.sheet(excel._range(entry.opts["rng"])[0]).name].append(entry)
+    accounts = {label.lower() for key in symbols.get("is", ()) for label in key}
     for name, on_sheet in tables.items():
         values = book.sheet(name).values
-        read = {cell for entry in on_sheet for cell in places[entry.name.lower()].values()}
+        read = {tuple(cell) for entry in on_sheet for cell in places[entry.name.lower()].values()}
         lost, beside = [], set()
-        for entry in on_sheet:
+        for entry in sorted(on_sheet, key=lambda entry: entry.kind == "par"):  # first the lists: their labels can be numbers
             _, top, left, last_row, last_column = excel._range(entry.opts["rng"])
             rdim, cdim = excel._dimensions(entry)
             known = accounts.union(*places[entry.name.lower()])
             skip = entry.opts.get("skipempty", 1)
             rows = excel._within(values, top + cdim, last_row, 0, range(left, left + rdim), skip) if rdim else [top]
             columns = excel._within(values, left + rdim, last_column, 1, range(top, top + cdim), skip) if cdim else [left + rdim]
+            if entry.kind != "par":
+                read.update((r, c) for r in (*range(top, top + cdim), *rows) for c in (*range(left, left + rdim), *columns))
+                continue
             end = max(rows, default=top + cdim - 1), max(columns, default=left + rdim - 1)
 
             def belongs(row: int, column: int) -> bool:
@@ -568,7 +564,7 @@ def _check_unread(book: Any, entries: Sequence[Any], symbols: Any, places: Any, 
 
             for (row, column), value in values.items():
                 if (
-                    isinstance(value, (int, float)) and value and (row, column) not in read and row >= top + cdim
+                    isinstance(value, (int, float)) and value and value is not True and (row, column) not in read and row >= top + cdim
                     and column >= left + rdim and row <= (last_row or row) and column <= (last_column or column)
                 ):
                     (lost.append if belongs(row, column) else beside.add)((row, column))
@@ -628,7 +624,7 @@ def _validate_bridge_workbook(path: Path, balance_tol: Optional[float], options:
         error("missing_symbol", "Layout", "Layout", f"The list or table '{name}' is missing, and MANAGE-WB stops without it.",
               f"Add the sheet that holds '{name}', and its line in the sheet 'Layout'.")
     for message in notes:
-        if not message.startswith("index: no sheet"):  # reported above, if it is needed
+        if not message.startswith("index: no sheet") and " duplicate record(s)" not in message:  # reported where they matter
             error("unreadable_cell", *place(message.partition(":")[0]), f"MANAGE-WB does not read what the cell shows: {message}.",
                   "Type a number, or leave the cell blank for zero. Paste values instead of formulas.")
     if missing:
@@ -701,7 +697,8 @@ def _check_bridge_sam(
                   "Keep one of them.", name)
         elif not final[low]:
             error("undeclared_account", sheet, location(low), f"The account '{name}' of the SAM is not in 'mapis' ({place('mapis')[1]}).",
-                  f"Correct the name, or add it to 'mapis'.{similar(name, [n for n in final if final[n]])}", name)
+                  f"Correct the name, or add it to 'mapis'.{similar(name, [n for n in final if final[n]])} "
+                  "If it is a total or a note, leave two empty rows or columns before it; the model reads on across one.", name)
     for name in {name.lower(): name for key in symbols["labor0"] for name in key}.values():
         if not final[name.lower()]:
             error("undeclared_account", *place("labor0"), f"The account '{name}' of 'labor0' is not in 'mapis' ({place('mapis')[1]}).",
@@ -769,9 +766,9 @@ def validate_sam_workbook(
          from invalid negative production, consumption, or factor entries).
       7. Empty / zero-sum orphan accounts.
 
-    A run accepts what is accepted here: rounding in the last digits, in relation to the largest account, and in a
-    bridge workbook what MANAGE-WB itself accepts with ``options``, the ``[globals]`` of the project. ``balance_tol``
-    can only make the check stricter.
+    A run accepts what is accepted here: in a bridge workbook what MANAGE-WB itself accepts with ``options``, the
+    ``[globals]`` of the project, where ``balance_tol`` can only make the check stricter; in the small form a difference
+    of one ten-thousandth of the total of the account, or ``balance_tol`` if it is given.
     """
     if balance_tol is not None and (not math.isfinite(balance_tol) or balance_tol < 0):
         raise OpenGAMSError("SAM balance tolerance must be finite and nonnegative")
@@ -1333,7 +1330,7 @@ def validate_sam_workbook(
                                 )
 
                 # Row sum == column sum balance check & orphan account check
-                accepted = min(1e-10 * max(sizes.values(), default=0.0), math.inf if balance_tol is None else balance_tol)
+                worst, rounded = (0.0, accepted), (0.0, "")
                 for r, disp, low in unique_rows:
                     if low not in col_map:
                         continue
@@ -1343,7 +1340,11 @@ def validate_sam_workbook(
                         r_tot, c_tot = math.fsum(rows[low]), math.fsum(cols[low])
                     except OverflowError as exc:
                         raise OpenGAMSError(f"SAM totals overflow for account {disp!r}") from exc
-                    max_imbalance = max(max_imbalance, abs(imbalance))
+                    if balance_tol is None:
+                        accepted = _ROUNDING * sizes[low]
+                    worst = max(worst, (abs(imbalance), accepted))
+                    if 1e-10 * sizes[low] < abs(imbalance) <= accepted:  # less is the error of adding up
+                        rounded = max(rounded, (abs(imbalance), disp))
 
                     if abs(imbalance) > accepted:
                         issues.append(
@@ -1355,8 +1356,8 @@ def validate_sam_workbook(
                                 account=disp,
                                 message=(
                                     f"Account '{disp}' does not balance: row total (receipts) is "
-                                    f"{r_tot:,.4f}, column total (expenditures) is {c_tot:,.4f} "
-                                    f"(difference: {imbalance:+,.4f}, exceeds tolerance {accepted:.1e})."
+                                    f"{r_tot:,.10g}, column total (expenditures) is {c_tot:,.10g} "
+                                    f"(difference: {imbalance:+.6g}; accepted: {accepted:.3g})."
                                 ),
                                 suggestion=(
                                     f"Check entries in row {r} and column {_col_letter(col_map[low][0])} "
@@ -1385,6 +1386,12 @@ def validate_sam_workbook(
                                 suggestion=f"Either populate transactions for '{disp}' or remove it from both 'SAM' and 'Accounts'.",
                             )
                         )
+                max_imbalance, accepted = worst
+                if rounded[1]:
+                    issues.append(SamIssue(
+                        "warning", "rounding", sam_name, sam_name, rounded[1],
+                        f"Row and column totals differ a little, which is accepted as rounding. The largest difference is {rounded[0]:.6g} (account '{rounded[1]}').",
+                    ))
     finally:
         wb_values.close()
         wb_formulas.close()

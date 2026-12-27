@@ -1485,7 +1485,7 @@ $endif
                 self.assertRaises(KeyboardInterrupt),
             ):
                 run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
-            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "running")  # not completed any more
+            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
             resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
             self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))
             repeated.append(files(run_dir))
