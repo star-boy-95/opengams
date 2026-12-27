@@ -14,6 +14,41 @@ from scripts import profile_run
 
 
 class ProfileTests(unittest.TestCase):
+    def test_report_collisions_rejected_before_running(self):
+        with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
+            model = Path(folder) / "model.gms"
+            model.write_text("scalar foo /42/;", encoding="utf-8")
+            link = model.with_suffix(".link")
+            link.hardlink_to(model)
+            output = model.with_suffix(".json")
+            for args in (
+                [model, "--json-out", model],
+                [model, "--markdown-out", link],
+                [model, "--lst", output, "--markdown-out", output],
+                [model, "--ogdx", "profile.json"],
+                ["--builtin", "--json-out", model, "--markdown-out", link],
+                ["--manage", folder, "--sam", model, "--json-out", link],
+            ):
+                with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                    profile_run.main(list(map(str, args)))
+                self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+            self.assertEqual(model.read_text(encoding="utf-8"), "scalar foo /42/;")
+            self.assertFalse(output.exists())
+
+    def test_report_cannot_alias_future_listing(self):
+        with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
+            listing = Path(folder) / "future.lst"
+            alias = listing.with_suffix(".link")
+            try:
+                alias.symlink_to(listing)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            with self.assertRaises(SystemExit) as error:
+                profile_run.main(["model.gms", "--lst", str(listing), "--json-out", str(alias)])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
+
     def test_exclusive_phases_and_restoration(self):
         source = """
             variable z; equation e; e.. z =e= 1; model m /all/;
