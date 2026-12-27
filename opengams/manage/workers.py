@@ -1,8 +1,9 @@
 """Child processes for ``opengams manage run -j N``: one per scenario or sensitivity draw.
 
 The parent keeps the stdin pipe of each worker open. The pipe ends when the parent is gone, however it
-died, and the worker then ends itself and the programs it started. A worker also locks a file for as long
-as it lives, before it is given any work, so that ``--resume`` can tell when no old worker can still write.
+died, and the worker then ends itself and the programs it started. A worker also locks a file before it is
+given any work. The lock lasts as long as the worker and its programs, so that ``--resume`` can tell when
+nothing of an earlier run can still write.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import pickle
 import queue
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -21,11 +23,12 @@ import threading
 import time
 import traceback
 from collections import deque
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import quote, unquote
 
-from opengams.lang import preprocessor
+from opengams.lang import external, preprocessor
 from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
@@ -62,21 +65,63 @@ def _kill_group(pid: int) -> None:
     """End a worker and the programs it started."""
     with suppress(OSError):
         if os.name == "nt":
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, stdin=subprocess.DEVNULL)
+            os.kill(pid, signal.SIGTERM)  # ends it at once; its job ends the programs
         else:
             os.killpg(pid, signal.SIGKILL)
 
 
+def _tie_programs_to_this_process() -> Callable[[], None]:
+    """Windows ends the programs this process starts together with it, until the returned function is called."""
+    import ctypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel.CreateJobObjectW.restype = kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    job = ctypes.c_void_p(kernel.CreateJobObjectW(None, None))  # closed by the end of this process, whatever ends it
+
+    def limit(flags: int) -> bool:
+        # JOBOBJECT_EXTENDED_LIMIT_INFORMATION with nothing but LimitFlags
+        information = ctypes.create_string_buffer(144 if ctypes.sizeof(ctypes.c_void_p) == 8 else 112)
+        struct.pack_into("<L", information, 16, flags)
+        return bool(kernel.SetInformationJobObject(job, 9, information, len(information)))
+
+    # 0x2000 is JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not (limit(0x2000) and kernel.AssignProcessToJobObject(job, ctypes.c_void_p(kernel.GetCurrentProcess()))):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    return lambda: None if limit(0) else None
+
+
 def remove_old_workers(run_dir: Path, seconds: float = 30.0) -> None:
-    """Wait until no worker of an earlier, killed run can still write, then remove what they left."""
-    folder = run_dir / FOLDER
+    """Wait until nothing of an earlier, killed run can still write, then remove what it left."""
     deadline = time.monotonic() + seconds
-    for path in folder.glob("*.lock"):
+    for path in (run_dir / FOLDER).glob("*.lock"):
         while (held := _lock(path)) is None:
             if time.monotonic() > deadline:
-                raise runner.RunnerError(f"Another process still works in {run_dir}. End it, then try again.")
+                raise runner.RunnerError(
+                    f"A program of another or an earlier run still works in {run_dir}. End it, then try again."
+                )
             time.sleep(0.05)
         os.close(held)
+    _remove_folder(run_dir)
+
+
+def replace_together(run_dir: Path, new: Mapping[str, Path]) -> None:
+    """Put new files and folders in place. An interruption leaves what ``_remove_folder`` needs to undo it."""
+    old = run_dir / FOLDER / "old"
+    old.mkdir()
+    for name, source in new.items():
+        if (run_dir / name).exists():
+            (run_dir / name).replace(old / quote(name, safe=""))
+        source.replace(run_dir / name)
+    old.replace(run_dir / FOLDER / "replaced")  # from here on the new ones count
+
+
+def _remove_folder(run_dir: Path) -> None:
+    folder = run_dir / FOLDER
+    for saved in (folder / "old").glob("*"):
+        target = run_dir / unquote(saved.name)
+        if target.exists():
+            target.replace(folder / f"undone-{saved.name}")
+        saved.replace(target)
     shutil.rmtree(folder, ignore_errors=True)
 
 
@@ -97,26 +142,21 @@ class Workers:
         self._messages: queue.SimpleQueue[tuple[str, str, Any]] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._interrupted = self._stopped = False
+        self._caller_handler: Any = None
 
     def __enter__(self) -> Workers:
         remove_old_workers(self.folder.parent)
         self.folder.mkdir(exist_ok=True)  # Windows can delay the removal
         self._scratch = tempfile.TemporaryDirectory(prefix="opengams-", ignore_cleanup_errors=True)
-        self._own_signal = (
-            threading.current_thread() is threading.main_thread()
-            and signal.getsignal(signal.SIGINT) is signal.default_int_handler
-        )
-        if self._own_signal:
-            signal.signal(signal.SIGINT, self._interrupt)
         return self
 
-    def _interrupt(self, *_: object) -> None:
+    def _interrupt(self, number: int, frame: Any) -> None:
         """Ctrl-C. The second one ends the workers, wherever this process is in handling the first."""
         if self._interrupted:
             self._stop()
         self._interrupted = True
         self._waiting.clear()  # at once: handling the interrupt can take a while
-        raise KeyboardInterrupt
+        self._caller_handler(number, frame)  # raises KeyboardInterrupt, unless the caller has set another one
 
     def _stop(self) -> None:
         self._stopped = True  # first, for a worker that is being started right now
@@ -130,6 +170,10 @@ class Workers:
         self._waiting.append((name, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
 
     def start(self) -> None:
+        # Python allows this only in the main thread. A caller that ignores Ctrl-C has no function here.
+        if threading.current_thread() is threading.main_thread() and callable(signal.getsignal(signal.SIGINT)):
+            self._caller_handler = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, self._interrupt)
         # Only these threads start and end workers, so Ctrl-C, which reaches the main thread, never loses one.
         for _ in range(min(self._jobs, len(self._waiting))):
             self._threads.append(threading.Thread(target=self._work, daemon=True))
@@ -140,9 +184,11 @@ class Workers:
         while name not in self._outcomes:
             ended = not any(thread.is_alive() for thread in self._threads)
             if ended and self._messages.empty():
-                raise runner.RunnerError(f"{name} did not run")
+                raise KeyboardInterrupt if self._interrupted else runner.RunnerError(f"{name} did not run")
             self._handle_message()
         kind, value = self._outcomes.pop(name)
+        if kind == "failed" and self._stopped:
+            raise KeyboardInterrupt
         if kind == "done":
             return value
         raise _restore(*value)
@@ -181,7 +227,9 @@ class Workers:
             _kill_group(process.pid)
         outcome: Optional[tuple[str, Any]] = None
         killed = False
-        with suppress(OSError), process:  # closes the pipes, which can fail for a dead worker, and waits for the end
+        # Leaving `process` closes the pipes, which can fail for a dead worker, and waits for the end.
+        with suppress(OSError), process, ExitStack() as stack:
+            stack.callback(self._busy.pop, name)
             with suppress(Exception):  # a worker that dies can leave half a message
                 pickle.load(process.stdout)  # it holds its lock now
                 process.stdin.write(task)
@@ -199,7 +247,6 @@ class Workers:
                 except subprocess.TimeoutExpired:
                     killed = True
                 _kill_group(process.pid)  # the programs it started keep the number of the group in use
-            del self._busy[name]
         if outcome is None:
             hint = process.returncode == -9 and not (killed or self._stopped)
             text = f"The process that ran {name} ended unexpectedly (exit code {process.returncode})."
@@ -236,10 +283,10 @@ class Workers:
                     thread.join(5)
             raise
         finally:
-            if self._own_signal:
-                signal.signal(signal.SIGINT, signal.default_int_handler)
-            shutil.rmtree(self.folder, ignore_errors=True)
+            if self._caller_handler and signal.getsignal(signal.SIGINT) == self._interrupt:
+                signal.signal(signal.SIGINT, self._caller_handler)
             self._scratch.cleanup()
+            _remove_folder(self.folder.parent)
 
 
 def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseException:
@@ -277,8 +324,14 @@ def _pack(exc: Exception) -> tuple[str, str, Any, bytes]:
 
 def _main(lock_path: str) -> None:
     """Run one function for the parent, in a process of its own."""
-    if _lock(Path(lock_path)) is None:  # held until this process ends
+    lock = _lock(Path(lock_path))  # held until this process ends
+    if lock is None:
         return
+    release = None
+    if os.name == "nt":
+        release = _tie_programs_to_this_process()
+    else:
+        external.KEPT_OPEN = (lock,)  # programs that outlive this process keep the lock
     # Programs and solvers of the model get an empty input, and what they print goes to stderr.
     inbox, outbox = os.fdopen(os.dup(0), "rb"), os.fdopen(os.dup(1), "wb")
     empty = os.open(os.devnull, os.O_RDONLY)
@@ -324,3 +377,5 @@ def _main(lock_path: str) -> None:
         send("failed", _pack(exc))
     else:
         send("done", value)
+    if release is not None:  # a program left in the background goes on, as after a run without -j
+        release()

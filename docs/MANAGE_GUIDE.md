@@ -103,7 +103,7 @@ Your model gives the same results either way, except in the cases listed under "
 
 **Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). These files are gone when OpenGAMS ends, with or without `-j`, so a run that you continue with `--resume` no longer has them.
 
-**Programs in the background.** A program that a scenario starts with `execute.async` and does not wait for keeps running after the scenario has finished, with or without `-j`.
+**Programs in the background.** A program that a scenario starts with `execute.async` and does not wait for keeps running after the scenario has finished, with or without `-j`. If OpenGAMS itself was killed and a program of that run still works in its folder, `--resume` waits for it for half a minute, then stops and says so.
 
 Details for programmers: each scenario or draw is a separate process with one BLAS/OpenMP thread. Asynchronous solves (`solvelink = 3`) can start further threads in it. Sensitivity draws are reported in seed order, are all repeated on resume, and send a `sensitivity_draw_completed` progress event each. If the main process is killed, its scenarios end too, and `--resume` waits until they have.
 

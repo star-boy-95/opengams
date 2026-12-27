@@ -7,14 +7,18 @@ fast with zero third-party dependencies.
 
 from __future__ import annotations
 
+import _thread
+import contextlib
 import errno
 import io
+import itertools
 import json
 import os
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -656,6 +660,34 @@ def _make_folder(folder: Path, on_event: Any) -> None:
     folder.mkdir()
 
 
+# What models call in these tests, on every system. It lies in the project folder.
+MODEL_TOOL = """
+import os, sys, time
+from pathlib import Path
+
+project = Path(__file__).parent
+
+def wait_for(*names):
+    deadline = time.monotonic() + 60
+    while not any((project / name).exists() for name in names) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+verb, name = sys.argv[1:]
+if verb == "touch":
+    (project / name).touch()
+elif verb == "wait":
+    wait_for(name)
+elif verb == "block" and not (project / "go").exists():  # says which processes run, then stays
+    (project / (name + ".tmp")).write_text(f"{os.getppid()} {os.getpid()}")
+    (project / (name + ".tmp")).replace(project / (name + ".pids"))
+    wait_for("go")
+elif verb == "die":  # ends the worker, but not itself
+    (project / name).write_text(str(os.getpid()))
+    os.kill(os.getppid(), 9)
+    wait_for("go")
+"""
+
+
 class TestParallelManage(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -663,6 +695,10 @@ class TestParallelManage(unittest.TestCase):
         # Many models do not quote the paths they build, so a space must not reach them.
         self.project = _build_synthetic_project(Path(tmp.name) / "my dir", flat_curv="1e-4")
         self.options = dict(country="SYN", to_year=2016, trust_model=True, skip_preflight=True)
+        tool = self.project / "model_tool.py"
+        tool.write_text(MODEL_TOOL)
+        # "=" calls the program without a shell, so its parent is the worker.
+        self.call = f'$call ="{Path(sys.executable).as_posix()}" "{tool.as_posix()}"'
 
     def _append_run_code(self, code: str) -> None:
         with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + code):
@@ -697,21 +733,57 @@ $endif
                 self.assertTrue(all(d["solved"] for d in draws))
 
     def test_parallel_preserves_filesystem_error(self) -> None:
-        errors = []
-        runs = self.project / "runs"
-        for jobs in (1, 2):
-            prior_runs = set(runs.glob("*"))
-            with self.assertRaises(OSError) as caught:
-                run_project(self.project, scenarios=("a" * 256, "extra"), jobs=jobs, **self.options)
-            error = caught.exception
-            self.assertEqual(error.errno, errno.ENAMETOOLONG)
-            run_dir, = set(runs.iterdir()) - prior_runs
-            self.assertEqual(error.filename, str(run_dir.resolve() / "workspace_scenarios" / ("a" * 256)))
-            errors.append(error)
-        self.assertIs(type(errors[0]), type(errors[1]))
-        self.assertEqual(errors[0].strerror, errors[1].strerror)
+        def block_folder(event: ProgressEvent) -> None:
+            if event.event == "step_completed" and event.step == "baseline":
+                run_dir, = (p for p in (self.project / "runs").iterdir() if not (p / "workspace_scenarios").exists())
+                (run_dir / "workspace_scenarios").touch()
 
-    @unittest.skipIf(os.name == "nt", "needs a POSIX shell")
+        errors = []
+        for jobs in (1, 2):
+            with self.assertRaises(OSError) as caught:
+                run_project(self.project, scenarios=("one", "two"), jobs=jobs, progress_callback=block_folder, **self.options)
+            errors.append(caught.exception)
+        self.assertIs(type(errors[0]), type(errors[1]))
+        self.assertEqual((errors[0].errno, errors[0].strerror), (errors[1].errno, errors[1].strerror))
+        self.assertIsNotNone(errors[1].errno)
+        for error in errors:
+            self.assertIn("workspace_scenarios", str(error.filename))
+
+    def test_impossible_scenario_names_leave_no_run(self) -> None:
+        for jobs in (1, 2):
+            with self.assertRaisesRegex(RunnerError, "Scenario name 'a+' cannot be a file name here"):
+                run_project(self.project, scenarios=("one", "a" * 250), jobs=jobs, **self.options)
+        self.assertEqual(list((self.project / "runs").iterdir()), [])
+
+    def test_system_files_do_not_count_and_no_run_sees_them(self) -> None:
+        self._append_run_code("""
+$if exist "._note.inc" $abort the model saw a file of the system
+$if exist "Thumbs.db" $abort the model saw a file of the system
+""")
+        names = (".DS_Store", "._note.inc", "Thumbs.db", "desktop.ini")
+
+        def leave_files(folder: Path) -> None:
+            for name in names:
+                (folder / name).write_text(str(time.monotonic_ns()))
+
+        def interrupt(event: ProgressEvent) -> None:
+            if event.event == "step_started" and event.step == "baseline":
+                raise KeyboardInterrupt
+
+        run_project(self.project, scenarios=(), **self.options)
+        leave_files(self.project / "model")
+        options = dict(self.options, trust_model=False)  # the consent of the first run still holds
+        with self.assertRaises(KeyboardInterrupt):
+            run_project(self.project, scenarios=("one",), progress_callback=interrupt, **options)
+        run_dir = max((self.project / "runs").iterdir(), key=lambda p: p.stat().st_mtime_ns)
+        leave_files(self.project / "model")
+        leave_files(run_dir / "workspace")
+        resumed = run_project(self.project, resume_dir=run_dir, **options)
+        self.assertEqual(resumed.status, "completed")
+        self.assertFalse([name for name in names if (run_dir / "workspace" / name).exists()])
+        self.assertNotIn("error", json.loads((run_dir / STATE_FILENAME).read_text()))
+
+    @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
         from opengams.lang.preprocessor import use_scratch_dir
 
@@ -783,7 +855,7 @@ $endif
 
     def test_results_are_published_in_order_and_resumed_after_a_failure(self) -> None:
         # Each scenario waits for the file of the next one, so they finish in reverse order.
-        self._append_run_code("""
+        self._append_run_code(f"""
 $iftheni %task%==Baseline
 $call echo 7 > %gams.scrdir%probe.txt
 $else
@@ -792,14 +864,15 @@ $include %gams.scrdir%probe.txt
 /;
 $endif
 $iftheni %shk_file%==first
-$call sh -c 'i=0; until [ -e ../../../../middle ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done'
+{self.call} wait middle
 $endif
 $iftheni %shk_file%==numtest
-$call sh -c 'i=0; until [ -e ../../../../last ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done; touch ../../../../middle'
+{self.call} wait last
+{self.call} touch middle
 $if not exist "../../../../fixed" $abort synthetic scenario failure
 $endif
 $iftheni %shk_file%==extra
-$call touch ../../../../last
+{self.call} touch last
 $endif
 """)
         with self.assertRaisesRegex(OpenGAMSError, "synthetic scenario failure"):
@@ -824,14 +897,7 @@ $endif
 
     def _block_scenarios(self) -> None:
         """Scenarios write the numbers of their worker and of a program it started, then wait."""
-        # $PPID is the worker only in the shell that runs $call itself, not in one started from there.
-        self._append_run_code("""
-$iftheni not %task%==Baseline
-$ifthen not exist "../../../../go"
-$call echo $PPID $$ > ../../../../%shk_file%.tmp; mv ../../../../%shk_file%.tmp ../../../../%shk_file%.pids; exec sleep 100
-$endif
-$endif
-""")
+        self._append_run_code(f"\n$iftheni not %task%==Baseline\n{self.call} block %shk_file%\n$endif\n")
 
     def _blocked_pids(self) -> list[int]:
         files = [self.project / "one.pids", self.project / "two.pids"]
@@ -843,20 +909,32 @@ $endif
         self._block_scenarios()
         script = self.project / "run_it.py"  # without a __main__ guard, on purpose
         script.write_text(
-            f"import sys; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\ntry:\n"
+            f"import sys, threading, _thread; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\n"
+            # Windows cannot send Ctrl-C to a single process, so a line of input stands for it there.
+            "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\ntry:\n"
             f"    main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
             "          '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
-            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    sys.stdin.read()\n    raise\n"
+            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    keys.join()\n    raise\n"
         )
         temporary = self.project / "temporary"
         temporary.mkdir()
         run = subprocess.Popen(
             [sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-            start_new_session=True, env={**os.environ, "TMPDIR": str(temporary)},
+            start_new_session=os.name != "nt",
+            env={**os.environ, **dict.fromkeys(("TMPDIR", "TEMP", "TMP"), str(temporary))},
         )
         self.addCleanup(run.communicate)
         self.addCleanup(run.kill)
         return run, self._blocked_pids()
+
+    @staticmethod
+    def _ctrl_c(run: subprocess.Popen[str]) -> None:
+        if os.name == "nt":
+            assert run.stdin is not None
+            run.stdin.write("\n")
+            run.stdin.flush()
+        else:
+            os.killpg(run.pid, signal.SIGINT)
 
     def _wait_until(self, condition) -> None:
         deadline = time.monotonic() + 60
@@ -866,10 +944,11 @@ $endif
 
     @staticmethod
     def _alive(pid: int) -> bool:
+        if os.name == "nt":
+            return str(pid) in subprocess.run(["tasklist", "/NH", "/FI", f"PID eq {pid}"], capture_output=True, text=True).stdout
         status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
         return bool(status) and not status.startswith("Z")
 
-    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
     def test_workers_end_with_a_killed_parent_and_the_run_resumes(self) -> None:
         run, pids = self._start_blocked_run()
         run.kill()
@@ -882,35 +961,53 @@ $endif
         self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
         self.assertFalse((run_dir / FOLDER).exists())
 
-    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_programs_of_killed_workers_block_a_resume(self) -> None:
+        from opengams.manage.workers import remove_old_workers
+
+        run, pids = self._start_blocked_run()
+        if os.name != "nt":
+            os.kill(run.pid, signal.SIGSTOP)  # so that it cannot clean up after the workers
+        workers, programs = pids[::2], pids[1::2]
+        for pid in (*workers, run.pid):
+            os.kill(pid, 9)
+        run_dir, = (self.project / "runs").iterdir()
+        self._wait_until(lambda: not any(map(self._alive, workers)))
+        if os.name != "nt":  # Windows ends them with the workers
+            self.assertTrue(all(map(self._alive, programs)))
+            with self.assertRaisesRegex(RunnerError, "still works in"):
+                remove_old_workers(run_dir, seconds=0)
+        (self.project / "go").touch()
+        self._wait_until(lambda: not any(map(self._alive, programs)))
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **dict(self.options, to_year=2015))
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
+
     def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
         run, pids = self._start_blocked_run()
-        os.killpg(run.pid, signal.SIGINT)
+        self._ctrl_c(run)
         assert run.stderr is not None
         message = next(line for line in run.stderr if line.startswith("Waiting for"))
         self.assertIn("scenario:one, scenario:two to finish", message)
         self.assertTrue(all(map(self._alive, pids)))
-        os.killpg(run.pid, signal.SIGINT)
+        self._ctrl_c(run)
         self.assertIn("stopped\n", run.stderr)
         self.assertFalse(any(map(self._alive, pids)))
         run.communicate(timeout=30)
-        self.assertEqual(run.returncode, -signal.SIGINT)
+        self.assertEqual(run.returncode, 0xC000013A if os.name == "nt" else -signal.SIGINT)
         self.assertFalse((self.project / "three.pids").exists())
         self.assertEqual(list((self.project / "temporary").iterdir()), [])
         run_dir, = (self.project / "runs").iterdir()
         self.assertFalse((run_dir / FOLDER).exists())
         self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
 
-    @unittest.skipIf(os.name == "nt", "needs a POSIX shell")
     def test_cli_names_the_scenario_whose_worker_died(self) -> None:
         from opengams.cli import main
 
-        self._append_run_code("""
+        self._append_run_code(f"""
 $iftheni %shk_file%==numtest
-$call [ -d ../../.opengams-parallel ] || exit 0; echo $$ > ../../../../program; kill -9 $PPID; exec sleep 100
+{self.call} die program
 $endif
 $iftheni %shk_file%==first
-$call [ -d ../../.opengams-parallel ] || exit 0; i=0; until [ -e ../../.opengams-parallel/dead ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done
+{self.call} wait dead
 $endif
 """)
         from opengams.manage.workers import Workers
@@ -920,7 +1017,7 @@ $endif
         def run_and_signal(workers: Workers, name: str, task: bytes) -> tuple[str, Any]:
             outcome = run_one(workers, name, task)
             if name == "scenario:numtest":
-                (workers.folder / "dead").touch()  # the first scenario still runs when the second one dies
+                (self.project / "dead").touch()  # the first scenario still runs when the second one dies
             return outcome
 
         with mock.patch.object(Workers, "_run", run_and_signal), mock.patch("sys.stderr", io.StringIO()) as stderr:
@@ -928,8 +1025,8 @@ $endif
                            "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
         self.assertEqual(status, 2)
         self.assertFalse(self._alive(int((self.project / "program").read_text())))
-        self.assertIn("OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code -9). "
-                      "The system may have run out of memory",
+        code = "9)." if os.name == "nt" else "-9). The system may have run out of memory"
+        self.assertIn(f"OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code {code}",
                       stderr.getvalue())
         run_dir, = (self.project / "runs").iterdir()
         state = json.loads((run_dir / STATE_FILENAME).read_text())
@@ -955,12 +1052,22 @@ $endif
     def test_worker_that_exits_or_never_ran_gives_an_error(self) -> None:
         from opengams.manage import workers
 
-        with mock.patch.object(workers, "_START", "import os; os._exit(1)"):
+        # This worker ends its messages first, and itself only when the parent waits for that.
+        waited = self.project / "waited"
+        start = f"import os, time\nos.close(1)\nwhile not os.path.exists({str(waited)!r}): time.sleep(0.01)\nos._exit(1)"
+        wait = subprocess.Popen.wait
+
+        def wait_and_tell(process: subprocess.Popen[bytes], timeout: Any = None) -> int:
+            waited.touch()
+            return wait(process, timeout)
+
+        with mock.patch.object(workers, "_START", start), mock.patch.object(subprocess.Popen, "wait", wait_and_tell):
             with workers.Workers(self.project, 1, print) as pool:
                 pool.add("one", print)
                 pool.start()
                 with self.assertRaisesRegex(RunnerError, r"ran one ended unexpectedly \(exit code 1\)\.$"):
                     pool.result("one")
+                self.assertEqual(pool._busy, {})
                 with self.assertRaisesRegex(RunnerError, "two did not run"):
                     pool.result("two")
 
@@ -1006,7 +1113,6 @@ $endif
         remove_old_workers(self.project, seconds=0)
         self.assertFalse(folder.exists())
 
-    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
     def test_two_quick_ctrl_c_end_the_workers(self) -> None:
         from opengams.manage import runner
 
@@ -1036,7 +1142,6 @@ $endif
         run_dir, = (self.project / "runs").iterdir()
         self.assertFalse((run_dir / FOLDER).exists())
 
-    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
     def test_first_ctrl_c_empties_the_queue_at_once(self) -> None:
         from opengams.manage.workers import Workers
 
@@ -1053,6 +1158,82 @@ $endif
                 thread.join()
         self.assertEqual([folder.exists() for folder in folders], [True, False])
 
+    def test_ctrl_c_with_a_handler_of_the_caller(self) -> None:
+        from opengams.manage.workers import Workers
+
+        calls = []
+
+        def handler(*_: Any) -> None:  # as in a program that only takes a note
+            calls.append(len(workers._waiting))
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, handler))
+        for interrupts in (1, 2):
+            folders = [self.project / f"first{interrupts}", self.project / f"second{interrupts}"]
+            with Workers(self.project, 1, print) as workers:
+                workers.add("first", _make_folder, folders[0])
+                workers.add("second", _make_folder, folders[1])
+                workers.start()
+                self._wait_until(lambda: workers._busy)
+                for _ in range(interrupts):
+                    signal.raise_signal(signal.SIGINT)
+                if interrupts == 1:
+                    workers.result("first")
+                with self.assertRaises(KeyboardInterrupt):
+                    workers.result("second")
+            self.assertFalse(folders[1].exists())
+            self.assertIs(signal.getsignal(signal.SIGINT), handler)
+        self.assertEqual(calls, [0, 0, 0])
+
+    def test_workers_run_in_a_background_thread(self) -> None:
+        results = []
+
+        def run() -> None:
+            results.append(run_project(self.project, scenarios=("one", "two"), jobs=2, **self.options))
+
+        before = signal.getsignal(signal.SIGINT)
+        thread = threading.Thread(target=run)
+        thread.start()
+        thread.join()
+        self.assertEqual(list(results[0].scenario_gdxs), ["one", "two"])
+        self.assertIs(signal.getsignal(signal.SIGINT), before)
+
+    def test_interrupted_replacement_of_files_is_undone(self) -> None:
+        from opengams.manage.workers import remove_old_workers, replace_together
+
+        names = ["sensitivity/pert_0", "sensitivity/pert_1", "sam_sensitivity.json"]
+        replace = Path.replace
+        left = 0
+
+        def stop_later(path: Path, target: Path) -> Path:
+            nonlocal left
+            if left == 0:
+                raise KeyboardInterrupt
+            left -= 1
+            return replace(path, target)
+
+        # Every rename can be the last one before a kill, and so can every rename of the repair.
+        for stop, stop_again in itertools.product(range(8), range(7)):
+            with self.subTest(stop=stop, stop_again=stop_again), tempfile.TemporaryDirectory() as folder:
+                run_dir = Path(folder)
+                for name in names[:2]:
+                    (run_dir / name).mkdir(parents=True)
+                    (run_dir / FOLDER / name).mkdir(parents=True)
+                    (run_dir / name / "a").write_text("old")
+                    (run_dir / FOLDER / name / "a").write_text("new")
+                (run_dir / names[2]).write_text("old")
+                (run_dir / FOLDER / names[2]).write_text("new")
+                with mock.patch.object(Path, "replace", stop_later):
+                    left = stop
+                    with contextlib.suppress(KeyboardInterrupt):
+                        replace_together(run_dir, {name: run_dir / FOLDER / name for name in names})
+                    left = stop_again
+                    with contextlib.suppress(KeyboardInterrupt):
+                        remove_old_workers(run_dir)
+                remove_old_workers(run_dir)
+                contents = [(run_dir / name / "a").read_text() for name in names[:2]] + [(run_dir / names[2]).read_text()]
+                self.assertEqual(contents, ["new" if stop == 7 else "old"] * 3)
+                self.assertFalse((run_dir / FOLDER).exists())
+
     def test_worker_that_starts_during_an_interrupt_is_ended(self) -> None:
         from opengams.manage.workers import Workers
 
@@ -1062,7 +1243,7 @@ $endif
         def start(*args: Any, **options: Any) -> subprocess.Popen[bytes]:
             started.append(popen(*args, **options))
             for done in (lambda: workers._interrupted, lambda: workers._stopped):  # Ctrl-C twice
-                os.kill(os.getpid(), signal.SIGINT)
+                _thread.interrupt_main()
                 self._wait_until(done)
             return started[0]
 
@@ -1072,7 +1253,7 @@ $endif
                 workers.add("one", print)
                 workers.start()
                 workers.result("one")
-        self.assertEqual([process.returncode for process in started], [-signal.SIGKILL])
+        self.assertEqual([process.returncode for process in started], [15 if os.name == "nt" else -9])
 
     def test_interrupted_baseline_resumes(self) -> None:
         def interrupt(event: ProgressEvent) -> None:
@@ -1114,6 +1295,7 @@ $endif
         ):
             run_project(self.project, resume_dir=run_dir, jobs=2, **options)
         self.assertEqual(draws(), before)
+        self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "running")  # not completed any more
         for jobs in (1, 2):
             resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
             self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))

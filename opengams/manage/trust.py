@@ -150,6 +150,11 @@ def raise_unreadable(exc: OSError) -> None:
     raise TrustError(f"Cannot read every file: {exc}") from exc
 
 
+def is_system_file(name: str) -> bool:
+    """Files that macOS and Windows leave in any folder. Checksums skip them, so no run may ever see them."""
+    return name.lower() in {".ds_store", "thumbs.db", "desktop.ini"} or name.startswith("._")
+
+
 def _iter_manifest_files(
     model_dir: Path,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
@@ -185,7 +190,7 @@ def _iter_manifest_files(
             candidate = current / name
             if candidate.is_symlink():
                 raise TrustError(f"Refusing to hash symlinked model file in manifest: {candidate}")
-            if ext_set is not None and candidate.suffix.lower() not in ext_set:
+            if is_system_file(name) or (ext_set is not None and candidate.suffix.lower() not in ext_set):
                 continue
             if not candidate.is_file():
                 continue
@@ -204,7 +209,7 @@ def compute_manifest_sha256(
     """Compute a deterministic SHA-256 digest over all regular files under ``model_dir``.
 
     Matches the canonical length-framed format used by ``opengams.manage.setup.compute_manifest_sha256``:
-    hashes every regular file (excluding ``.git/`` and ``__pycache__/``) so modifying any
+    hashes every regular file (excluding ``.git/``, ``__pycache__/`` and system files) so modifying any
     ``.gms``, ``.inc``, ``.xml``, ``.py``, or option file invalidates recorded trust.
     """
     root = Path(model_dir)
