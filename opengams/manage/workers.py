@@ -81,7 +81,9 @@ def _lock_run(run_dir: Path) -> Optional[Callable[[], Any]]:
         handle = _winapi.CreateFile(  # type: ignore[attr-defined]
             str(run_dir / ".opengams-run"), 0x40000000, 0, 0, 4, 0x04000000, 0
         )
-    except PermissionError:
+    except PermissionError as exc:
+        if exc.winerror != 32:  # ERROR_SHARING_VIOLATION: another call has it open
+            raise
         return None
     return partial(_winapi.CloseHandle, handle)  # type: ignore[attr-defined]
 
@@ -154,6 +156,7 @@ def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[Ca
     Gives a function that raises an error if the folder is no longer the one that was locked.
     """
     folder = run_dir / FOLDER
+    left: list[str] = []
 
     def check() -> None:
         with suppress(FileNotFoundError):
@@ -179,9 +182,10 @@ def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[Ca
             if release is None:
                 raise runner.RunnerError(f"OpenGAMS already works on {run_dir}.")
             stack.callback(release)
+            left = os.listdir(folder) if folder.exists() else []
         check()
         deadline = time.monotonic() + seconds
-        for name in os.listdir(folder) if folder.exists() else ():
+        for name in left:
             while name.endswith(".lock"):
                 if (free := _lock(os.open(folder / name, os.O_RDWR))) is not None:
                     os.close(free)
@@ -203,20 +207,23 @@ def copy_scratch(source: str, target: Path) -> None:
     for folder, folders, files in os.walk(target):
         original = os.path.join(root, os.path.relpath(folder, target))
         for path in (Path(folder, name) for name in folders + files if os.path.islink(os.path.join(folder, name))):
-            text = goal = os.readlink(path)
-            if not os.path.isabs(text):
-                goal = os.path.join(original, text)
-            inside = [Path(os.path.normpath(goal)).relative_to(top) for top in (root, os.path.abspath(source))
-                      if Path(os.path.normpath(goal)).is_relative_to(top)]
-            if inside:
-                goal = str(target / inside[0])
-                if os.path.normpath(os.path.join(folder, text)) == goal:
-                    continue
-            to_folder = os.path.isdir(goal)
-            if inside and not os.path.isabs(text):  # it leaves the folder and comes back by its name
-                goal = os.path.relpath(goal, folder)
+            text = os.readlink(path)
+            new = os.path.join(original, text)
+            goal = Path(os.path.normpath(new))
+            # The folder can have more than one name, such as /var and /private/var on macOS.
+            tops = (top for top in (*reversed(goal.parents), goal) if os.path.exists(top) and os.path.samefile(top, root))
+            if top := next(tops, None):
+                new = str(target / goal.relative_to(top))
+            if text == new or os.path.normpath(os.path.join(folder, text)) == new:
+                continue
+            to_folder = os.path.isdir(new)
+            if top and not os.path.isabs(text):  # it leaves the folder and comes back by its name
+                new = os.path.relpath(new, folder)
+            mode = os.stat(folder).st_mode
+            os.chmod(folder, mode | 0o200)
             path.unlink()
-            path.symlink_to(goal, target_is_directory=to_folder)
+            path.symlink_to(new, target_is_directory=to_folder)
+            os.chmod(folder, mode)
 
 
 class Workers:

@@ -1654,6 +1654,7 @@ def run_sam_sensitivity(
     """
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
+    rdir.mkdir(parents=True, exist_ok=True)
     check_folder = _hold(rdir, jobs)
     proj_info = _resolve_project_info(project_dir)
     state: Any = None

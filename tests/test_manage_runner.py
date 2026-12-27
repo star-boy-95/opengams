@@ -892,6 +892,21 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         self.assertEqual((root / "copies" / "0" / "sub" / "back").resolve(), root / "copies" / "0" / "a" / "x")
         self.assertEqual(os.path.realpath(root / "copies" / "0" / "gone"), str(root / "copies" / "0" / "later"))
         self.assertFalse(os.path.isabs(os.readlink(root / "copies" / "0" / "gone")))
+        # a folder that cannot be written, and another name of the folder, as /var and /private/var on macOS
+        (root / "alias").symlink_to("scratch")
+        (root / "scratch" / "locked").mkdir()
+        (root / "scratch" / "locked" / "outside").symlink_to("../../sibling")
+        (root / "scratch" / "locked" / "alias").symlink_to(root / "alias" / "a" / "x")
+        (root / "sibling").write_text("sibling")
+        (root / "scratch" / "locked").chmod(0o555)
+        for name in ("scratch", "alias"):
+            with tempfile.TemporaryDirectory() as folder:
+                copied = Path(folder).resolve() / "0"
+                copy_scratch(str(root / name), copied)
+                self.assertEqual((copied / "locked" / "outside").read_text(), "sibling")
+                self.assertEqual((copied / "locked" / "alias").resolve(), copied / "a" / "x")
+                self.assertEqual((copied / "locked").stat().st_mode & 0o777, 0o555)
+        (root / "scratch" / "locked").chmod(0o755)
         (self.project / "same").symlink_to(root)
         with hold_run(root), self.assertRaisesRegex(RunnerError, "already works on"):
             with hold_run(self.project / "same"):
@@ -1121,7 +1136,7 @@ $endif
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
         self.assertIn("stopped\n", run.stderr)
-        self.assertFalse(any(map(self._alive, pids)))
+        self._wait_until(lambda: not any(map(self._alive, pids)))
         run.communicate(timeout=30)
         self.assertEqual(run.returncode, 0xC000013A if os.name == "nt" else -signal.SIGINT)
         self.assertFalse((self.project / "three.pids").exists())
@@ -1161,7 +1176,7 @@ $endif
             status = main(["manage", "run", str(self.project), "--country", "SYN", "--to", "2015", "--jobs", "2",
                            "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
         self.assertEqual(status, 2)
-        self.assertFalse(self._alive(int((self.project / "program.pids").read_text().split()[1])))
+        self._wait_until(lambda: not self._alive(int((self.project / "program.pids").read_text().split()[1])))
         code = "9)." if os.name == "nt" else "-9). The system may have run out of memory"
         self.assertIn(f"OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code {code}",
                       stderr.getvalue())
@@ -1317,6 +1332,8 @@ $endif
             with self.assertRaisesRegex(RunnerError, "has no file locks"):
                 run_project(self.project, resume_dir=run_dir, jobs=2, **options)
             self.assertFalse((run_dir / FOLDER).exists())
+            (run_dir / FOLDER).mkdir()  # copied from another disk
+            (run_dir / FOLDER / "1.lock").touch()
             self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
             self.assertFalse((run_dir / FOLDER).exists())
         self.assertEqual(run_project(self.project, resume_dir=run_dir, jobs=2, **options).status, "completed")
@@ -1363,6 +1380,30 @@ $endif
         tried: list[ProgressEvent] = []
         run_project(self.project, resume_dir=run_dir, jobs=2, progress_callback=try_others, **self.options)
         self.assertEqual(len(tried), 1)
+
+    @unittest.skipUnless(os.name == "nt", "other systems lock the folder")
+    def test_only_an_open_file_means_that_a_run_is_busy(self) -> None:
+        for number, message in ((32, "already works on"), (5, "Cannot find out whether")):
+            with mock.patch("_winapi.CreateFile", side_effect=PermissionError(errno.EACCES, "no", None, number)):
+                with self.assertRaisesRegex(RunnerError, message), hold_run(self.project):
+                    pass
+
+    def test_sensitivity_holds_a_folder_that_is_not_there_yet(self) -> None:
+        baseline = run_project(self.project, scenarios=(), **self.options).baseline_gdx
+        refused = []
+
+        def try_other(event: ProgressEvent) -> None:
+            if event.event == "sensitivity_started":
+                with self.assertRaisesRegex(RunnerError, "already works on"):
+                    run_sam_sensitivity(self.project, new, baseline_gdx=baseline)
+                refused.append(event)
+
+        for jobs in (1, 2):
+            new = self.project / "elsewhere" / str(jobs)
+            run_sam_sensitivity(self.project, new, baseline_gdx=baseline, country="SYN", to_year=2015, num_perturbations=1,
+                                jobs=jobs, progress_callback=try_other)
+            self.assertTrue((new / "sam_sensitivity.json").exists())
+        self.assertEqual(len(refused), 2)
 
     @unittest.skipIf(os.name == "nt", "Windows does not rename a folder with an open file in it")
     def test_run_does_not_write_into_a_folder_that_took_its_place(self) -> None:
@@ -1518,7 +1559,7 @@ $endif
             self.assertRaises(KeyboardInterrupt),
         ):
             run_project(self.project, scenarios=("one", "two"), jobs=2, progress_callback=first, **self.options)
-        self.assertFalse(any(map(self._alive, pids)))
+        self._wait_until(lambda: not any(map(self._alive, pids)))
         self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
         run_dir, = (self.project / "runs").iterdir()
         self.assertFalse((run_dir / FOLDER).exists())
