@@ -233,9 +233,8 @@ class GAMSParser:
             modes=self.pre.modes,
             loads=self.pre.loads,
             env=self.pre.env,
-            labels=self.pre.labels,
+            labels=lambda: self.pre.labels(self.literals),
             names=self.pre.names,
-            literals=self.literals,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
         )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
@@ -48,6 +49,7 @@ class SymbolScanner:
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
+        self.references: dict[str, int] = {}  # quoted text within parentheses -> number of labels before its first occurrence
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
         self.delim = self.eps = False  # states of $onDelim, $onEps for the line being fed
         self._delim_lines: set[int] = set()  # lines of _raw under these switches
@@ -163,6 +165,19 @@ class SymbolScanner:
             return True
         return None if self._unsure or label.lower() in self.quoted else False
 
+    def labels_with(self, literals: Mapping[str, str]) -> dict[str, str]:
+        """The labels of the data and of references such as p('a'), in the order and spelling of their first occurrence."""
+        order = {text: n for n, text in enumerate(self.references)}
+        waiting = sorted(literals.items(), key=lambda item: order.get(item[1], len(order)), reverse=True)
+        out: dict[str, str] = {}
+        for n, (low, label) in enumerate(self.labels.items()):
+            while waiting and self.references.get(waiting[-1][1], len(self.labels)) <= n:
+                out.setdefault(*waiting.pop())
+            out.setdefault(low, label)
+        while waiting:
+            out.setdefault(*waiting.pop())
+        return out
+
     def scalar(self, name: str) -> Optional[float]:
         if self.kinds.get(name) != "par" or self.domains.get(name) or name not in self.data:
             return None
@@ -216,14 +231,14 @@ class SymbolScanner:
         records = self._parse_data(raw) if kind in ("set", "par") else None
         if records is None and kind in ("set", "par"):
             self._unsure = True
+        for label in chain.from_iterable(records or ()):
+            self.labels.setdefault(label.lower(), label)
         if records and name in self.implicit_domains:
             self._populate_implicit_domains(name, records)
         if records and kind == "par":  # a zero erases, and is not stored
             zeros = [key for key, value in records.items() if value == 0.0 and not is_eps(value)]
             for key in zeros:
                 del records[key]
-                for label in key:
-                    self.labels.setdefault(label.lower(), label)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:
@@ -447,6 +462,8 @@ class SymbolScanner:
         firsts = self._firsts
         if token[0] in "'\"":
             self.quoted.add(low[1:-1])
+            if len(firsts) > 1:
+                self.references.setdefault(token[1:-1].rstrip(), len(self.labels))
         if token in "([{":
             firsts.append(None)
         elif token in ")]}":

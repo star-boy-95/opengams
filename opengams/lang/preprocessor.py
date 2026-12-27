@@ -205,8 +205,8 @@ class PreprocessedSource:
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
-    # Unique elements the source introduces, in order: lower case -> spelling
-    labels: Callable[[], dict[str, str]] = dict
+    # Unique elements the source introduces, in order: lower case -> spelling. Takes the quoted ones in references
+    labels: Callable[[dict[str, str]], dict[str, str]] = dict
     names: Callable[[], dict[str, str]] = dict  # the same for declared symbols
 
     @property
@@ -332,7 +332,7 @@ class Preprocessor:
         finally:
             self._close_gdx("gdxin")
         self.frames.pop()
-        self.result.labels = lambda: self.symbols.labels
+        self.result.labels = lambda literals: self.symbols.labels_with(literals)
         self.result.names = lambda: self.symbols.spelled
         self.result.text = "\n".join(self.out)
         self.result.eolcom = self.eolcom

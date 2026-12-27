@@ -8,7 +8,7 @@ from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
 from enum import Enum
 from fractions import Fraction
-from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
 from opengams.errors import ModelError, OpenGAMSError
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, remap_columns
@@ -16,6 +16,7 @@ from opengams.lang.precise import Interval, absent_bounds, affine_intervals, los
 
 
 INF = float("inf")
+_T = TypeVar("_T")
 
 
 class VarType(str, Enum):
@@ -193,14 +194,30 @@ class EquationIR:
 
 
 def quoted_label(label: str) -> str:
-    """A set element between quotes, as in x('seattle')."""
-    return f'"{label}"' if "'" in label else f"'{label}'"
+    """A set element between quotes, as in x('seattle'), so that it can be read again."""
+    if "'" in label and '"' not in label:
+        return f'"{label}"'
+    return "'" + label.replace("'", "''") + "'"
 
 
-def export_names(wanted: Sequence[str], legal: Callable[[str], str], taken: Iterable[str] = ()) -> tuple[list[str], list[str]]:
+def distinct(items: Sequence[_T], plain: Callable[[_T], str], quoted: Callable[[_T], str]) -> list[str]:
+    """The plain names, but quoted ones where several items have the same."""
+    names = [plain(item) for item in items]
+    count = Counter(names)
+    if len(count) < len(names):
+        names = [name if count[name] == 1 else quoted(item) for name, item in zip(names, items)]
+        if len(set(names)) < len(names):
+            names = [quoted(item) for item in items]
+    return names
+
+
+def export_names(
+    wanted: Sequence[str], legal: Callable[[str], str], taken: Iterable[str] = (), spare: str = "",
+) -> tuple[list[str], list[str]]:
     """Distinct names for a file, and a table of those that differ from the wanted ones.
 
-    ``legal`` returns a name that the file format allows as it is, and changes any other.
+    ``legal`` returns a name that the file format allows as it is, and changes any other. Where it returns nothing,
+    the name becomes ``spare`` and its number, such as v0.
     """
     used = {name.lower() for name in taken}
     free = []
@@ -209,10 +226,10 @@ def export_names(wanted: Sequence[str], legal: Callable[[str], str], taken: Iter
         if free[-1]:
             used.add(name.lower())
     names, table, count = [], [], dict[str, int]()
-    for name, stays in zip(wanted, free):
+    for number, (name, stays) in enumerate(zip(wanted, free)):
         new = name
         if not stays:
-            new = base = legal(name)
+            new = base = legal(name) or f"{spare}{number}"
             while new.lower() in used:
                 count[base] = count.get(base, 1) + 1
                 new = f"{base}_{count[base]}"

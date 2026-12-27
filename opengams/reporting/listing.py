@@ -8,7 +8,7 @@ from typing import Any, Callable, Mapping, Sequence, TypeVar
 
 from opengams._version import __version__
 from opengams.gdx.model import is_eps, is_na
-from opengams.ir import EqSense, EquationIR, ModelStatus, SolveStatus, VariableIR
+from opengams.ir import EqSense, EquationIR, ModelStatus, SolveStatus, VariableIR, distinct, quoted_label
 from opengams.lang.arith import acronym_number
 from opengams.lang.runtime import DisplayRecord, ExecutionContext, SolveRecord
 
@@ -124,7 +124,7 @@ def _format_solve_record(
     prob = sr.problem
     res = sr.result
     lines: list[str] = []
-    var_names = [ctx.full_name(v) for v in prob.variables]
+    var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
     equations = _in_order(ctx, prob.equations)
 
     lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line})")
@@ -139,7 +139,7 @@ def _format_solve_record(
             cur_block = eq.symbol
             desc = f"  {eq.description}" if eq.description else ""
             lines.append(f"---- {eq.symbol.upper()}  ={eq.sense.value[1].upper()}={desc}")
-        lines.append(f"  {ctx.full_name(eq)}..  {_format_eq_expr(eq, var_names)} ;")
+        lines.append(f"  {eq_names[eq.row]}..  {_format_eq_expr(eq, var_names)} ;")
         shown += 1
     lines.append("")
 
@@ -198,7 +198,7 @@ def _format_solve_record(
         lvl = res.equation_levels[eq.row] - eq.level_shift if eq.row < len(res.equation_levels) else 0.0
         mrg = res.duals[eq.row] if eq.row < len(res.duals) else 0.0
         lines.append(
-            f"{ctx.full_name(eq):<28} {_cell(lo, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
+            f"{eq_names[eq.row]:<28} {_cell(lo, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
             f"{_cell(up, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
         )
     lines.append("")
@@ -210,7 +210,7 @@ def _format_solve_record(
         lvl = res.primal[v.col] if v.col < len(res.primal) else 0.0
         mrg = res.reduced_costs[v.col] if v.col < len(res.reduced_costs) else 0.0
         lines.append(
-            f"{ctx.full_name(v):<28} {_cell(v.lower, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
+            f"{var_names[v.col]:<28} {_cell(v.lower, ctx.acronyms):>12} {_cell(lvl, ctx.acronyms):>12} "
             f"{_cell(v.upper, ctx.acronyms):>12} {_cell(mrg, ctx.acronyms):>12}"
         )
     lines.append("")
@@ -344,9 +344,15 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
     def _name(name: str) -> str:
         return ctx.names.get(name, name)
 
+    def _joined(keys: Sequence[Any]) -> list[str]:
+        """Labels joined by dots, quoted where keys such as a.b, c and a, b.c would look the same."""
+        spelled = [ctx.spell(key) for key in keys]
+        return distinct(spelled, ".".join, lambda key: ".".join(map(quoted_label, key)))
+
     def _by_label(values: Mapping[Any, Any]) -> dict[str, Any]:
         """Values in the order and spelling of the listing."""
-        return {".".join(ctx.spell(k)): _safe_float(values[k]) for k in sorted(values, key=rank)}
+        keys = sorted(values, key=rank)
+        return {name: _safe_float(values[k]) for name, k in zip(_joined(keys), keys)}
 
     def _serialize_params(pmap: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -381,7 +387,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         _name(name): {
             "description": s.description,
             "domain": [_name(d) for d in s.domain],
-            "elements": [".".join(ctx.spell(e)) for e in s.elements],
+            "elements": _joined(s.elements),
         }
         for name, s in ctx.sets.items()
     }
@@ -393,7 +399,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
     for sr in ctx.solves:
         prob = sr.problem
         res = sr.result
-        var_names = [ctx.full_name(v) for v in prob.variables]
+        var_names, eq_names = ctx.full_names(prob.variables), ctx.full_names(prob.equations)
         var_rows = []
         for v in _in_order(ctx, prob.variables):
             var_rows.append({
@@ -418,7 +424,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
                 lo, up = float("-inf"), float("inf")
             eq_rows.append({
                 "symbol": _name(eq.symbol),
-                "name": ctx.full_name(eq),
+                "name": eq_names[eq.row],
                 "indices": list(ctx.spell(eq.indices)),
                 "sense": eq.sense.value,
                 "lower": _safe_float(lo),
@@ -462,7 +468,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         if isinstance(d.data, dict):
             data_val: Any = _by_label(d.data)
         elif isinstance(d.data, list):
-            data_val = [".".join(ctx.spell(e)) for e in sorted(d.data, key=rank)]
+            data_val = _joined(sorted(d.data, key=rank))
         elif isinstance(d.data, float):
             data_val = _safe_float(d.data)
         else:
@@ -471,7 +477,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
 
     return {
         "title": ctx.title,
-        "labels": list(ctx.spell(tuple(ctx.labels | ctx.literals))),  # in entry order
+        "labels": list(ctx.labels.values()),  # in entry order
         "sets": sets_out,
         "parameters": params_out,
         "initial_parameters": initial_params_out,

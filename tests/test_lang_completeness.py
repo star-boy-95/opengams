@@ -1030,8 +1030,8 @@ m_self(i, ip) = m(i, ip);
 option m_rtl < m, m_ltr <= m;
 * In-place transpose
 option m_self < m_self;
-* > projects left source into right target (right-to-left); >= left-to-right
-option m > m_rev;
+* > makes permutations; >= projects the left source into the right target, left-to-right
+option m >= m_rev;
 
 Set s3(i, i, i) / 1.2.3 /;
 Set s_last(i), s_first(i), s_rev_first(i);
@@ -1041,7 +1041,7 @@ option s_last < s3, s_first <= s3, s3 >= s_rev_first;
         self.assertEqual(ctx.params["m_rtl"].values, {("2", "1"): 10.0, ("3", "1"): 20.0})
         self.assertEqual(ctx.params["m_ltr"].values, {("1", "2"): 10.0, ("1", "3"): 20.0})
         self.assertEqual(ctx.params["m_self"].values, {("2", "1"): 10.0, ("3", "1"): 20.0})
-        self.assertEqual(ctx.params["m_rev"].values, {("2", "1"): 10.0, ("3", "1"): 20.0})
+        self.assertEqual(ctx.params["m_rev"].values, {("1", "2"): 10.0, ("1", "3"): 20.0})
         self.assertEqual(ctx.sets["s_last"].elements, [("3",)])
         self.assertEqual(ctx.sets["s_first"].elements, [("1",)])
         self.assertEqual(ctx.sets["s_rev_first"].elements, [("1",)])

@@ -6,6 +6,7 @@ Those made with 80 characters a line are run with ``pageWidth=80``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import re
@@ -15,7 +16,9 @@ import sys
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from opengams import context_to_dict, generate_listing, run_gams
 from opengams.api import Container, Equation, Model, Set, Sum, Variable
@@ -304,6 +307,21 @@ display 'x', one, D, THREE;"""
         text = shown("Set T / t1, t2, t10 /; Parameter Five(t,t,t,t,t); Five(t,t,t,t,t) = 2; display five;")
         self.assertIn("INDEX 1 = t2  INDEX 2 = t2\n\n               t2\n\nt2.t2       2.000\n\nINDEX 1 = t10", text)
 
+    def test_derived_attributes(self) -> None:
+        """UG_Variables: "the default for range (which won't be displayed) is +inf", so the 0 of a fixed variable is shown."""
+        program = """Set i / 1*3 /; Free variable x(i); Positive variable p(i); Binary variable b(i); Equation e(i), g(i);
+e(i).. x(i) =e= 0; g(i).. x(i) =g= 0;
+x.fx('2') = 2; p.up(i) = 5; p.l('1') = 5; p.l('2') = 7; b.fx('3') = 1; x.up('3') = 4; x.l('3') = 5; g.l('2') = -3; e.up('1') = 2;
+"""
+        for name, expected in {
+            "x.range": "2 0.000", "p.range": "1 5.000,    2 5.000,    3 5.000", "b.range": "3 0.000",
+            "x.slack": "2 0.000,    3 0.000", "p.slack": " " * 54 + "( ALL       0.000 )", "p.slacklo": "1 5.000,    2 7.000",
+            "p.slackup": "1 0.000,    2 0.000,    3 5.000", "x.slackup": "2 0.000,    3 0.000", "x.slacklo": "2 0.000",
+            "x.infeas": "3 1.000", "p.infeas": "2 2.000", "e.range": "1 2.000", "g.infeas": "2 3.000",
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(shown(f"{program}display {name};").split("\n", 2)[2], expected)
+
     def test_nothing_to_show(self) -> None:
         """Also UG_DynamicSets."""
         text = shown("""Set i / a /, e(i); e(i) = no; Parameter p(i); p(i) = 0; Variable x(i); x.up(i) = inf;
@@ -357,6 +375,22 @@ p4           2           3           1
 p5           3           1           2
 p6           3           2           1""", text)
 
+    def test_a_product_is_made_as_far_as_it_is_matched(self) -> None:
+        """UG_OptionStatement, "Index Matching": hijk_1(i,j:k). The whole product would have 10^10 elements."""
+        ctx = run_gams("Set i / i1*i100000 /, j / j1*j100000 /, k / k1*k3 /, ijk(i,j,k); option ijk(i,j:k);")
+        self.assertEqual(ctx.sets["ijk"].elements, [("i1", f"j{n}", f"k{n}") for n in (1, 2, 3)])
+
+    def test_only_permutations_of_the_same_indices(self) -> None:
+        """UG_OptionStatement, "Permutation of Sets and Parameters"."""
+        declared = """Set i / i1, i2 /, k / k1, k2 /, n / n1*n9 /, sub(k) / k1 /, ijk(i,i,k) / i1.i1.k1 /, pk(n,i,k) / n1.i1.k1 /,
+two(i,k) / i1.k1 /, few(n,k,k) / n9.k1.k1 /; Parameter a(k) / k1 1 /, m(i,k) / i1.k1 1 /, b(n,k) / n9.k1 1 /, s / 1 /; {}"""
+        for refused in ("ijk > sub", "pk > sub", "two > k", "b > sub", "few > a", "a > s", "s > a", "few > two", "two > two"):
+            with self.subTest(refused), self.assertRaisesRegex(OpenGAMSError, "lists permutations"):
+                run_gams(declared.format(f"option {refused};"))
+        ctx = run_gams(declared.format("option few > sub, b > a;"))
+        self.assertEqual(ctx.sets["few"].elements, [("n1", "k1", "k1")])
+        self.assertEqual(ctx.params["b"].values, {("n1", "k1"): 1})
+
 
 ORDER = """Set T / t1, t2, t10 /, City / 'New York', Boston /; Alias (T,Tt);
 Parameter Need(T) / t1 1, t2 2, t10 3 /;
@@ -402,6 +436,50 @@ execute_unload 'all.gdx'; file f / 'out.txt' /; put f; loop((city,t), put city.t
         self.assertIn('"Need"', json.dumps(studio))
         self.assertIn("t1  1.000,    t2  2.000,    t10 3.000", json.dumps(studio))
 
+    def test_the_first_occurrence_counts(self) -> None:
+        """UG_OrderedSets: the entry order is the order in which labels first appear; UG_GAMSPrograms: so is their spelling."""
+        for program, expected in {
+            "Parameter P(*); P('ZeD') = 2; Set i / A, zed /; P('a') = 1; display i, P;": ["ZeD,    A", "ZeD 2.000,    A   1.000"],
+            "Parameter P(*) / A 1, B 0, C 3 /; Set i / a, b, c /; display i;": ["A,    B,    C"],
+            "Parameter P(*); Set i / A, zed /; P('ZED') = 2; P('new') = 1; Set j / Last, New /; display j;": ["new ,    Last"],
+            "display 'Total'; Set i / a, total /; Parameter P(i); P('Total') = 1; display i;": ["a    ,    total"],
+        }.items():
+            with self.subTest(program):
+                text = shown(program)
+                for line in expected:
+                    self.assertIn(f"\n\n{line}", text)
+        program = "Parameter P(*); P('ZeD') = 2; Set i / A, zed /; Parameter q(i); q(i) = 1; "
+        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "ZeD A\n")
+        self.assertEqual(list(context_to_dict(run_gams(program))["parameters"]["q"]["values"]), ["ZeD", "A"])
+        self.assertEqual(context_to_dict(run_gams(program))["labels"], ["ZeD", "A"])
+        with tempfile.TemporaryDirectory() as folder:
+            run_gams(program + "execute_unload 'a.gdx', i, q;", base_dir=folder)
+            with GdxFile(Path(folder, "a.gdx")) as gdx:
+                self.assertEqual(list(gdx.load_all()["i"].records), [("ZeD",), ("A",)])
+        with self.assertRaisesRegex(OpenGAMSError, "not ordered"):
+            run_gams(program + "q(i) = ord(i);")
+
+    def test_keys_that_look_the_same(self) -> None:
+        """Labels may contain the dots and commas that join them (UG_SetDefinition, "Elements")."""
+        ctx = run_gams("""Set i / x, a, 'a.b', 'a,b' /, j / x, 'b.c', c, 'b,c' /, ij(i,j); ij(i,j) = yes;
+Parameter p(i,j); p(i,j) = ord(i) * 10 + ord(j); Variable z, X(i,j); Equation e(i,j), o; e(i,j).. X(i,j) =g= p(i,j);
+o.. z =e= sum(ij, X(ij)); Model m / all /; solve m using lp min z; display p, ij;""")
+        result = context_to_dict(ctx)
+        values = result["parameters"]["p"]["values"]
+        self.assertEqual(len(values), 16)
+        self.assertEqual((values["'a'.'b.c'"], values["'a.b'.'c'"], values["x.x"], values["a.x"]), (22, 33, 11, 21))
+        for names in (result["sets"]["ij"]["elements"], result["displays"][0]["data"], result["displays"][1]["data"]):
+            self.assertEqual(sorted(names), sorted(values))
+        for kind in ("variables", "equations"):
+            names = [row["name"] for row in result["solves"][0][kind]]
+            self.assertEqual(len(set(names)), 17)
+        self.assertIn("e('a','b,c')", names)
+        self.assertIn("e(x,x)", names)
+        self.assertIn("\nX('a,b','c') ", generate_listing(ctx))
+        quoted = context_to_dict(run_gams("""Set i / "'a'", a, 'a.b' /, j / "'b.c'", 'b.c', c /;
+Parameter p(i,j); p(i,j) = 1;"""))
+        self.assertEqual(len(quoted["parameters"]["p"]["values"]), 9)
+
     def test_ogdx_and_csv(self) -> None:
         data = context_to_ogdx_dict(self.ctx)
         self.assertEqual([r["key"] for r in data["variables"]["X"]["records"]][:4],
@@ -438,9 +516,10 @@ Model m / all /; solve m using mip min z;"""
         """T_CONVERT names the single variables x(seattle) as well."""
         ctx = run_gams(self.MIXED)
         problem = ctx.solves[0].problem
-        lp, mps = export_cplex_lp(problem, ctx.full_name), export_mps(problem, ctx.full_name)
+        lp, mps = export_cplex_lp(problem, ctx.full_names), export_mps(problem, ctx.full_names)
         self.assertIn(" Cap(Seattle): 1.0 X(Seattle) + 9.0 b(Seattle) >= 1.0", lp)
-        for line in ("\\ X(San_Diego) = X(San-Diego)", "\\ _e3 = e3", "\\ _Bounds = Bounds", "\\ y(a_b)_2 = y(a-b)", "\\ y(a_b)_3 = y(a b)"):
+        for line in ("\\ X(San_Diego) = X(San-Diego)", "\\ v12 = e3", "\\ v13 = Bounds", "\\ y(a_b)_2 = y(a-b)",
+                     "\\ y(a_b)_3 = y(a b)"):
             self.assertIn(line + "\n", lp)
         self.assertIn("* X(New_York) = X(New York)\n", mps)
         self.assertNotIn("* X(San-Diego)", mps)
@@ -461,6 +540,43 @@ Model m / all /; solve m using mip min z;"""
                 self.assertEqual(solver.readModel(str(path)), highspy.HighsStatus.kOk)
                 solver.run()
                 self.assertAlmostEqual(solver.getObjectiveValue(), ctx.solves[0].result.objective_value)
+
+    def test_no_name_is_read_as_a_keyword(self) -> None:
+        """As the name of a variable and of an equation, in small and in capital letters."""
+        try:
+            import highspy
+        except ImportError:
+            self.skipTest("needs highspy")
+        words = """name rows columns rhs ranges bounds endata objsense objsection objname max min maximize minimise sos
+            sos1 sos2 s1 quadobj qmatrix qsection qcmatrix csection lazycons usercuts indicators gencons pwlobj scenarios
+            refrow marker intorg intend up lo fx fr mi pl bv li ui sc si free inf infinity nan st such subject to end e e1 e9 bin binary binaries gen
+            general generals int integer integers semi obj rhs1 bnd1 mark0000 v1 r1""".split() + list("abcdfghijklmnopqrstuvwxyz")
+        with tempfile.TemporaryDirectory() as folder:
+            for spell, role in itertools.product((str.lower, str.upper), ("variable", "equation")):
+                names = [spell(word) for word in words]
+                columns = names if role == "variable" else [f"x_{n}" for n in range(len(names))]
+                rows = names if role == "equation" else [f"x_{n}" for n in range(len(names))]
+                c = Container()
+                cost, total = Variable(c, "cost"), Equation(c, "total")
+                variables = [Variable(c, f"x_{n}", ("free", "positive", "integer", "binary")[n % 4]) for n in range(len(names))]
+                for n, x in enumerate(variables):
+                    Equation(c, f"x_{n}")[()] = 3 * x >= 1.5
+                total[()] = cost == sum((n % 7 + 1) * x for n, x in enumerate(variables))
+                problem = Model(c, "m", list(c.equations.values()), "mip", "min", cost).build_ir()
+                for item in (*problem.variables, *problem.equations):
+                    if item.symbol.startswith("x_"):
+                        item.symbol = (columns if item in problem.variables else rows)[int(item.symbol[2:])]
+                best = sum((n % 7 + 1) * (0.5 if n % 4 < 2 else 1) for n in range(len(names)))
+                for kind, text in (("lp", export_cplex_lp(problem)), ("mps", export_mps(problem))):
+                    with self.subTest(kind=kind, role=role, case=spell.__name__):
+                        path = Path(folder, f"m.{kind}")
+                        path.write_text(text, encoding="utf-8")
+                        solver = highspy.Highs()
+                        solver.setOptionValue("output_flag", False)
+                        self.assertEqual(solver.readModel(str(path)), highspy.HighsStatus.kOk)
+                        self.assertEqual(len(solver.getLp().a_matrix_.value_), 2 * len(names) + 1)
+                        solver.run()
+                        self.assertAlmostEqual(solver.getObjectiveValue(), best)
 
     def test_names_in_files_are_distinct(self) -> None:
         self.assertEqual(export_names(["x(a,b)", "x(a,b)", "X-1", "x_1", "OBJ"], lambda name: name.replace("-", "_"), ["obj"]),
@@ -493,6 +609,42 @@ Model m / all /; solve m using mip min z;"""
             self.assertAlmostEqual(run_gams(text).solves[0].result.objective_value, 13)
 
 
+    def test_gms_file_with_labels_that_gams_takes_for_one(self) -> None:
+        """UG_GAMSPrograms: labels that differ in case or in the blanks at the end are the same."""
+        for pair in (["a", "a "], ["a", "A"], ["", " "]):
+            c = Container()
+            i = Set(c, "i", records=pair)
+            x, z = Variable(c, "x", "positive", [i]), Variable(c, "z")
+            low, total = Equation(c, "low", [i]), Equation(c, "total")
+            for n, label in enumerate(pair):
+                low[label] = x[label] >= n + 1
+            total[()] = z == Sum(x[label] for label in i)
+            model = Model(c, "m", [low, total], "lp", "min", z)
+            text, best = model.to_gams(), model.solve().objective_value
+            self.assertAlmostEqual(run_gams(text).solves[0].result.objective_value, best, msg=text)
+            self.assertAlmostEqual(best, 4 if pair[1] == "A" else 3)  # the API ignores the case of labels, too
+
+    def test_gms_file_is_complete(self) -> None:
+        """A line may have 80,000 characters (UG_GAMSPrograms)."""
+        c = Container()
+        i = Set(c, "i", records=[f"label {n}" for n in range(101)])
+        x, z = Variable(c, "x", "positive", [i, i]), Variable(c, "z")
+        total, small = Equation(c, "total"), Equation(c, "small")
+        total[()] = z == Sum(x[a, b] for a in i for b in i)
+        small[()] = z >= 1e-16
+        model = Model(c, "m", [total, small], "lp", "min", z)
+        text = model.to_gams()
+        self.assertNotIn("more terms", text)
+        self.assertLess(max(map(len, text.split("\n"))), 80_000)
+        problem = run_gams(text.partition("Solve")[0] + "Solve m using lp min z;").solves[0].problem
+        self.assertEqual(sorted(len(eq.linear_coeffs) for eq in problem.equations), [1, 10_202])
+        self.assertIn(1e-16, [eq.rhs for eq in problem.equations])
+        with mock.patch.object(Model, "build_ir") as build:
+            build.return_value = replace(problem, equations=[replace(problem.equations[0], is_linear=False, nl_node=None)])
+            with self.assertRaisesRegex(OpenGAMSError, "cannot be written"):
+                model.to_gams()
+
+
 class RefusedTest(unittest.TestCase):
     """Valid programs that were refused."""
 
@@ -505,6 +657,21 @@ class RefusedTest(unittest.TestCase):
             with self.assertRaisesRegex(OpenGAMSError, "(?i)forLim"):
                 run_gams(f"Scalar n /0/, k; {loop};", gams_args={"forLim": "9"})
 
+    def test_passes_of_a_for_loop(self) -> None:
+        """UG_FlowControl, "The For Statement": from the start value by the increment, not beyond the end value."""
+        for bounds, passes, last in (
+            ("-3.8 to -0.1 by 1.4", 3, -1.0), ("3.4 downto 0.3 by 1.4", 3, 0.6), ("0 to 100 by 0.01", 10001, 100.0),
+            ("0 to 2e-13 by 1e-13", 3, 2e-13), ("1e16 to 1e16 by 0.5", 1, 1e16), ("1e16 downto 1e16 by 0.5", 1, 1e16),
+            ("0 to 1 by 0.1", 11, 1.0), ("1 downto 0 by 0.1", 11, 0.0), ("0 to 0.99999 by 0.1", 10, 0.9), ("2 to 1", 0, None),
+        ):
+            with self.subTest(bounds):
+                params = run_gams(f"Scalar n /0/, k, last; option forLim = 20000; for(k = {bounds}, n = n + 1; last = k);").params
+                self.assertEqual(params["n"].get(()), passes)
+                if passes:
+                    self.assertAlmostEqual(params["last"].get(()) / (abs(last) or 1), last / (abs(last) or 1), places=12)
+        changed = run_gams("Scalar n /0/, k; for(k = 1 to 5, k = k + 2; n = n + 1);").params
+        self.assertEqual(changed["n"].values[()], 5)  # the page does not say that assignments to the counter have an effect
+
     @unittest.skipIf(sys.platform == "win32", "sends SIGINT")
     def test_an_endless_loop_can_be_interrupted(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
@@ -516,6 +683,7 @@ class RefusedTest(unittest.TestCase):
                 deadline = time.monotonic() + 60
                 while not Path(folder, "started.txt").exists() and run.poll() is None and time.monotonic() < deadline:
                     time.sleep(0.05)
+                self.assertTrue(Path(folder, "started.txt").exists(), "the program did not reach its loop")
                 time.sleep(0.3)
                 self.assertIsNone(run.poll())
                 run.send_signal(signal.SIGINT)
@@ -526,9 +694,16 @@ class RefusedTest(unittest.TestCase):
                 run.wait()
 
     def test_studio_stops_an_endless_loop(self) -> None:
-        """Nobody can press Ctrl-C there."""
-        _, answer = handle_run_request({"source": "Scalar n /0/; while(1, n = n + 1);"})
-        self.assertIn("forlim", json.dumps(answer).lower())
+        """Nobody can press Ctrl-C there, so option forLim cannot raise the limit."""
+        for option in ("", "option forLim = 1000000000;"):
+            source = f"Scalar n /0/; {option} while(1, n = n + 1);"
+            _, answer = handle_run_request({"source": source})
+            self.assertIn("(100000), see option forlim", json.dumps(answer).lower())
+            for kind in ("lp", "json"):
+                _, answer = handle_export_request({"source": source, "format": kind})
+                self.assertIn("(100000), see option forlim", json.dumps(answer).lower())
+        _, answer = handle_run_request({"source": "Scalar n /0/; option forLim = 9; while(1, n = n + 1);"})
+        self.assertIn("(9)", json.dumps(answer))
 
     def test_offorder(self) -> None:
         """UG_DollarControlOptions, $offOrder; UG_OrderedSets, "Ordered and Unordered Sets"."""
@@ -564,6 +739,12 @@ File out / out.txt /; put out m.tmodstat / m.tsolstat /;"""), "1 Optimal\n1 Norm
         text = "Set i / i1 Seattle, i2 /, j / a /; File out / out.txt /; put out; {} loop((i,j), put i.tl, i.te(i) /);"
         for fill, last in ((0, "i2"), (2, "i2          i2")):
             self.assertEqual(put(text.format(f"out.tf = {fill};")).split("\n")[:2], ["i1          Seattle", last])
+        quotes = """Set i / "it's", 'say "a"', 'b''s "c"' /, j / a /; File out / out.txt /; out.tf = 5; put out;
+loop((i,j), put i.te(i) /);"""
+        labels = put(quotes).split("\n")[:3]
+        self.assertEqual(labels, ['"it\'s"', "'say \"a\"'", """'b''s "c"'"""])
+        again = run_gams(f"Set i / {', '.join(labels)} /;").sets["i"].elements
+        self.assertEqual(again, [("it's",), ('say "a"',), ("b's \"c\"",)])
 
     def test_numbers_as_short_as_possible(self) -> None:
         """UG_Put, .nr: the last line of the table of examples."""
@@ -575,6 +756,21 @@ File out / out.txt /; put out m.tmodstat / m.tsolstat /;"""), "1 Optimal\n1 Norm
         text = put("File out / out.txt /; out.ps = 5; put out; puttl 'title' /; putclear; puttl 'p. ' system.page /; put 'a' / #4 'b' / 'c';")
         self.assertNotIn("title", text)
         self.assertIn("p. 1", text)
+
+    def test_page_numbers_of_two_digits(self) -> None:
+        """UG_Put, system.page: only the number changes, and what follows it without a column of its own moves."""
+        text = put("""Set i / 1*10 /; File out / out.txt /; out.ps = 4; put out;
+puttl 'P' system.page ' of 10' @20 'A' @30 system.page:<4 'B' @40 system.page:>4 'C' /; puthd '\ue000 stays' /;
+loop(i, put i.tl '\ue000' system.page; putpage);""").split("\n")
+        self.assertEqual(text[0], "P1 of 10           A         1   B        1C")
+        self.assertEqual(text[27], "P10 of 10          A         10  B       10C")
+        self.assertEqual(text[1], "\ue000 stays")
+        self.assertEqual((text[2], text[29]), ("1           \ue0001", "10          \ue00010"))
+        text = put("""Set i / 1*10 /; File out / out.txt /; out.ps = 4; put out; puttl 'Page' system.page ' of 10';
+loop(i, put i.tl:0; if(ord(i) = 5, out.tlcc = 1; puttl 'Side'; out.tlcc = 11; puttl '!'); putpage);
+puttl #1 @1 'Nothing but this title';  put 'end';""").split("\n")
+        self.assertEqual([text[n] for n in (0, 8, 10, 18, 20)],
+                         ["Page1 of 10", "Page5 of 10", "Side6 of 1!", "Side10 of !0", "Nothing but this title"])
 
 
 if __name__ == "__main__":

@@ -366,7 +366,7 @@ class Evaluator:
         if self.rt._mode("uni", line):
             for p in parts:
                 if p.literal is not None:
-                    self.rt._labels.setdefault(p.literal, *self.rt.ctx.spell((p.literal,)))
+                    self.rt._labels.setdefault(p.literal, p.literal)
             self.rt._learn_labels()
             return build
         tests: list[tuple[int, int, SetSymbol, str]] = []

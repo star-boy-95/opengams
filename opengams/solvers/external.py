@@ -10,9 +10,8 @@ import shutil
 import subprocess
 import tempfile
 import time
-from operator import attrgetter
 from pathlib import Path
-from typing import Any, Callable, Optional, Union
+from typing import Any, Callable, Optional, Sequence, Union
 
 from opengams.errors import SolverError
 from opengams.ir import (
@@ -128,37 +127,48 @@ def _lp_row_order(problem: OptimizationProblem) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-# Words with a meaning in LP files, and names that could be read as the exponent of the number before them
-_LP_RESERVED = re.compile(
-    r"(?i)(?:e(?![a-df-z_]).*|st|s\.t\.|such|subject|bounds?|free|inf(?:inity)?|min(?:imi[sz]e|imum)?|max(?:imi[sz]e|imum)?"
-    r"|bin(?:ary|aries)?|gen(?:erals?)?|int(?:egers?)?|semi(?:s|-continuous)?|sos[12]?|end)\Z")
-_Names = Callable[[Union[VariableIR, EquationIR]], str]
+# Names that LP or MPS files give a meaning: section names and other keywords, bound types, numbers, and what could be
+# read as the exponent of the number before it. Both formats avoid all of them, in any case.
+_NOT_PLAIN = re.compile(
+    r"(?i)(?:e(?![a-df-z_]).*|st\.?|s\.t\.?|such|subject|to|that|bounds?|free|fixed|inf(?:inity)?|nan"
+    r"|min(?:imi[sz]e|imum)?|max(?:imi[sz]e|imum)?|bin(?:ary|aries)?|gen(?:erals?)?|int(?:egers?)?"
+    r"|semis?|semi.?continuous|semi.?integers?|sos[12]?|s[12]|sets?|sec|end|lazy|user|cuts?|constraints?|lazycons|usercuts"
+    r"|multi.?objectives?|pwl(?:obj|nam|con)?|gencons?|scenarios?|name|rows|columns|rhs|ranges|endata"
+    r"|obj(?:sense|sensemax|sensemin|section|name)|marker|intorg|intend|refrow"
+    r"|quad(?:obj|s|ratic)?|qmatrix|qsection|qcmatrix|csection|indicators?|branch|priorities"
+    r"|[negl]|up|lo|fx|fr|mi|pl|bv|li|ui|sc|si)\Z")
+_Names = Callable[[Sequence[Union[VariableIR, EquationIR]]], list[str]]
+
+
+def _full_names(items: Sequence[Union[VariableIR, EquationIR]]) -> list[str]:
+    return [item.full_name for item in items]
 
 
 def _lp_file_name(name: str) -> str:
-    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_(),.]{0,254}", name):
+    if len(name) > 255 or re.search(r"[^A-Za-z0-9_(),.]", name):
         name = re.sub(r"[^A-Za-z0-9_(),.]", "_", name)[:240]
-    return f"_{name}" if _LP_RESERVED.match(name) or not re.match("[A-Za-z_]", name) else name
+    return "" if _NOT_PLAIN.match(name) or not re.match("[A-Za-z]", name) else name
 
 
 def _mps_file_name(name: str) -> str:
-    return name if re.fullmatch(r"[A-Za-z_][!-~]{0,254}", name) else "_" * (not re.match("[A-Za-z_]", name)) + re.sub(
-        r"[^!-~]", "_", name)[:240]
+    if len(name) > 255 or re.search("[^!-~]", name):
+        name = re.sub("[^!-~]", "_", name)[:240]
+    return "" if _NOT_PLAIN.match(name) or not re.match("[A-Za-z]", name) else name
 
 
 def _named(
     problem: OptimizationProblem, names: _Names, legal: Callable[[str], str]
 ) -> tuple[list[str], list[str], str, list[str]]:
     """Names of the columns and rows of an export, one for the objective row, and the table of changed names."""
-    columns, changed = export_names([names(v) for v in problem.variables], legal, ("MARK0000", "MARK0001"))
-    rows, changed_rows = export_names([names(eq) for eq in problem.equations], legal, ("RHS1",))
+    columns, changed = export_names(names(problem.variables), legal, ("MARK0000", "MARK0001", "RHS1", "BND1"), "v")
+    rows, changed_rows = export_names(names(problem.equations), legal, ("RHS1", "BND1"), "r")
     objective = "obj"
     while objective in map(str.lower, rows):
         objective += "_"
     return columns, rows, objective, changed + changed_rows
 
 
-def export_cplex_lp(problem: OptimizationProblem, names: _Names = attrgetter("full_name")) -> str:
+def export_cplex_lp(problem: OptimizationProblem, names: _Names = _full_names) -> str:
     """Export a linear/MIP OptimizationProblem to standard CPLEX .lp format.
 
     Names that the format does not allow are changed; a table at the top gives the real ones.
@@ -233,7 +243,7 @@ def export_cplex_lp(problem: OptimizationProblem, names: _Names = attrgetter("fu
     return "\n".join(lines) + "\n"
 
 
-def export_mps(problem: OptimizationProblem, names: _Names = attrgetter("full_name")) -> str:
+def export_mps(problem: OptimizationProblem, names: _Names = _full_names) -> str:
     """Export a linear/MIP OptimizationProblem to free MPS format (with OBJSENSE).
 
     Names that the format does not allow are changed; a table at the top gives the real ones.
@@ -1278,7 +1288,7 @@ class GLPKCliSolver(LinearSolver):
             lp_path = Path(tmp) / "model.lp"
             sol_path = Path(tmp) / "solution.txt"
             out_path = Path(tmp) / "report.txt"
-            lp_path.write_text(export_cplex_lp(tight_problem, attrgetter("lp_name")), encoding="utf-8")
+            lp_path.write_text(export_cplex_lp(tight_problem, lambda items: [item.lp_name for item in items]), encoding="utf-8")
 
             cmd = ["glpsol", "--lp", str(lp_path), "-w", str(sol_path), "-o", str(out_path)]
             if "reslim" in opts and opts["reslim"] is not None:

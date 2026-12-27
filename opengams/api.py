@@ -255,14 +255,29 @@ def _gams_identifier(name: str) -> str:
     return f"{name}_" if _GAMS_RESERVED.match(name) else name
 
 
+def _wrapped(statement: str) -> list[str]:
+    """The lines of a statement. GAMS reads up to 80,000 characters a line ("GAMS Programs" in the User's Guide)."""
+    lines = [""]
+    if len(statement) <= 80_000:
+        return [statement]
+    for word in re.findall(r"""(?:'[^']*'|"[^"]*"|[^ '"])+""", statement):
+        if len(lines[-1]) + len(word) > 78:
+            lines.append("   ")
+        lines[-1] += f" {word}" if lines[-1] else word
+    return lines
+
+
 def _gams_names(prob: OptimizationProblem, taken: Iterable[str], flat: bool) -> tuple[list[str], list[str], list[str]]:
     """Names of the variables and the equations in the exported program, and the table of changed names.
 
     Variables keep their labels, as in x('seattle'). GAMS cannot define an equation for one label, so equations
-    become scalar ones; so do variables with ``flat``, because matches cannot name a label either.
+    become scalar ones; so do variables with ``flat``, because matches cannot name a label either, and variables with
+    labels that GAMS does not allow or takes for one: it ignores the case and the blanks at the end.
     """
     labels = {label for v in prob.variables for label in v.indices}
-    if flat or any(len(label) > 63 or "'" in label and '"' in label or not label.isprintable() for label in labels):
+    if flat or len({label.rstrip().lower() for label in labels}) < len(labels) or any(
+        len(label) > 63 or not label.strip() or "'" in label and '"' in label or not label.isprintable() for label in labels
+    ):
         names, table = export_names([v.full_name for v in prob.variables], _gams_identifier, taken)
         symbols = names
     else:
@@ -873,7 +888,7 @@ class Model:
                         else _quote_gams_label(str(r))
                         for r in s.records
                     )
-                    lines.append(f"   {s.name}{dom}  '{desc}' / {elems} /")
+                    lines += _wrapped(f"   {s.name}{dom}  '{desc}' / {elems} /")
                 else:
                     lines.append(f"   {s.name}{dom}  '{desc}'")
             lines.append(";\n")
@@ -930,19 +945,19 @@ class Model:
                     eq.rhs,
                     eq.sense.value,
                     names,
-                    max_terms=10000,
+                    max_terms=len(eq.linear_coeffs),
                     full_precision=True,
                 )
-                lines.append(f"{row}..  {txt} ;")
+                lines += _wrapped(f"{row}..  {txt} ;")
             elif eq.nl_node is not None:
                 nl_txt = eq.nl_node.to_gams_str(names)
-                lines.append(f"{row}..  {nl_txt} {eq.sense.value} 0 ;")
+                lines += _wrapped(f"{row}..  {nl_txt} {eq.sense.value} 0 ;")
             else:
-                lines.append(f"{row}..  {eq.expr_text} ;")
+                raise ModelError(f"Equation {eq.full_name} cannot be written as GAMS source: its expression is not known")
 
         pairs = ", ".join(
             row + (f".{names[eq.pair_col]}" if eq.pair_col >= 0 else "") for eq, row in zip(prob.equations, rows))
-        lines.append(f"\nModel {self.name} / {pairs if self.matches else 'all'} / ;")
+        lines += ["", *_wrapped(f"Model {self.name} / {pairs if self.matches else 'all'} / ;")]
         goal = f" {self.sense.value} {names[prob.objective_col]}" if self.objective is not None else ""
         lines.append(f"Solve {self.name} using {self.problem_type.value.upper()}{goal} ;")
         return "\n".join(lines) + "\n"

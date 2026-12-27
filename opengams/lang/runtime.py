@@ -8,10 +8,11 @@ import json
 import logging
 import math
 import os
+import sys
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.binary import write_gdx
@@ -33,6 +34,7 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    distinct,
     holds,
     match_pairs,
     quoted_label,
@@ -55,7 +57,7 @@ from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
-from opengams.lang.put import PAGE_MARK, PutFiles
+from opengams.lang.put import PAGE_NUMBER, PutFiles
 from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
@@ -292,24 +294,31 @@ class ExecutionContext:
     log: list[str] = field(default_factory=list)  # output of put_utility, execute and embedded code
     acronyms: list[str] = field(default_factory=list)
     labels: dict[str, str] = field(default_factory=dict)  # in entry order: lower case -> spelling
-    literals: dict[str, str] = field(default_factory=dict)  # labels of references such as p('a'), in the same way
     names: dict[str, str] = field(default_factory=dict)  # of declared symbols: lower case -> spelling
     page_width: int = 32767  # of the listing
 
     def spell(self, key: Key) -> Key:
         """The labels of a key as GAMS shows them: in the spelling of their first occurrence."""
-        labels, others = self.labels, self.literals
-        return tuple([labels.get(label) or others.get(label, label) for label in key])
+        labels = self.labels
+        return tuple([labels.get(label, label) for label in key])
 
     def ranking(self) -> Callable[[Sequence[str]], list[int]]:
         """Sorts keys by the entry order of their labels, the first index varying slowest."""
-        ranks = {label: n for n, label in enumerate(self.labels | self.literals)}
+        ranks = {label: n for n, label in enumerate(self.labels)}
         return lambda key: [ranks.get(label, len(ranks)) for label in key]
 
     def full_name(self, item: Union[VariableIR, EquationIR]) -> str:
         """x(i,j) of a single variable or equation, as spelled in the program."""
         name = self.names.get(item.symbol, item.symbol)
         return f"{name}({','.join(self.spell(item.indices))})" if item.indices else name
+
+    def full_names(self, items: Sequence[Union[VariableIR, EquationIR]]) -> list[str]:
+        """Their full names; those that look the same have quoted labels."""
+        def quoted(item: Union[VariableIR, EquationIR]) -> str:
+            name = self.names.get(item.symbol, item.symbol)
+            return f"{name}({','.join(map(quoted_label, self.spell(item.indices)))})" if item.indices else name
+
+        return distinct(items, self.full_name, quoted)
 
     def members(self, name: str) -> list[Key]:
         """Elements of a declared domain set, for output."""
@@ -385,6 +394,7 @@ class GAMSRuntime:
         gams_args: Optional[Mapping[str, str]] = None,
         filename: Optional[str] = None,
         record_solve: Optional[Callable[[SolveRecord], None]] = None,
+        max_passes: float = math.inf,
     ) -> None:
         self.solve_callback = solve_callback
         self.forced_solver = forced_solver
@@ -394,6 +404,7 @@ class GAMSRuntime:
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
         self.gams_args = gams_args
+        self.max_passes = max_passes  # of a loop statement, whatever forLim says
         self.filename = filename
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
@@ -431,7 +442,7 @@ class GAMSRuntime:
         self._modes = program.modes
         self._env = dict(program.env)
         self._source_labels = program.labels
-        self.ctx.labels, self.ctx.names, self.ctx.literals = self._labels, program.names(), program.literals
+        self.ctx.labels, self.ctx.names = self._labels, program.names()
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
@@ -643,7 +654,7 @@ class GAMSRuntime:
     @property
     def _loop_limit(self) -> float:
         """Passes that a while, repeat or for statement may make; no limit by default."""
-        return self.ctx.options.get("forlim", self._call_option(math.inf, 0, math.inf, "forlim"))
+        return min(self.max_passes, self.ctx.options.get("forlim", self._call_option(math.inf, 0, math.inf, "forlim")))
 
     def _exec_while(self, stmt: ast.WhileStmt, env: IndexEnv) -> None:
         max_iters = self._loop_limit
@@ -706,11 +717,17 @@ class GAMSRuntime:
         if step_val <= 0.0:
             raise EvaluationError(f"for(...) 'by' step must be positive, got {step_val}", stmt.line)
 
-        cur = start_val
+        if stmt.downto:
+            step_val = -step_val
+        # Steps to the end value. They are counted once, because neighbours of 1e16 are more than a step of 0.5 apart;
+        # the tolerance is the rounding error of the three numbers, so that 0 to 100 by 0.01 reaches 100.
+        steps = (end_val - start_val) / step_val
+        size = (abs(start_val) + abs(end_val)) / abs(step_val)
+        steps += min(4 * sys.float_info.epsilon * (size + 1), 1e-6)
         max_iters = self._loop_limit
         iters = 0
-        tol = 1e-12
-        while (cur >= end_val - tol) if stmt.downto else (cur <= end_val + tol):
+        while iters <= steps:
+            cur = start_val + iters * step_val
             iters += 1
             if iters > max_iters:
                 raise EvaluationError(
@@ -720,7 +737,6 @@ class GAMSRuntime:
             psym.set((), cur)
             if not self._run_body(stmt.body, env):
                 break
-            cur = (cur - step_val) if stmt.downto else (cur + step_val)
 
     def _exec_option(self, stmt: ast.OptionStmt) -> None:
         entries = stmt.items if stmt.items else [(k, "assign", v) for k, v in stmt.options.items()]
@@ -842,7 +858,7 @@ class GAMSRuntime:
         return True
 
     def _exec_option_project(self, lhs_name: str, op: str, rhs_name: str, line: int) -> None:
-        """Execute ``option a < b;``, ``option a <= b;``, ``option a > b;``, ``option a >= b;``."""
+        """Execute the projections ``option a < b;``, ``option a <= b;``, ``option b >= a;`` and ``option all > a;``."""
         left_to_right = op in ("<=", ">=")
         target_name, source_name = (lhs_name, rhs_name) if op in ("<", "<=") else (rhs_name, lhs_name)
         target: Optional[Union[SetSymbol, ParamSymbol]] = (
@@ -863,7 +879,7 @@ class GAMSRuntime:
         tgt_dom = self._symbol_atomic_domain(target, line)
         src_dom = self._symbol_atomic_domain(source, line)
         tgt_dim, src_dim = len(tgt_dom), len(src_dom)
-        if op == ">" and type(source) is type(target) and src_dim == 1 + tgt_dim * (1 + isinstance(target, SetSymbol)):
+        if op == ">":
             return self._permute(source, target, line)
         if tgt_dim > src_dim:
             raise EvaluationError(
@@ -946,17 +962,31 @@ class GAMSRuntime:
 
     def _permute(self, out: Union[SetSymbol, ParamSymbol], given: Union[SetSymbol, ParamSymbol], line: int) -> None:
         """``option all > a;``: all permutations of a set or of the values of a parameter, counted by the first index."""
+        domain = self._symbol_atomic_domain(out, line)
+        places = [self._root_set_name(d) for d in domain[1:]]
+        wanted = [self._root_set_name(d) for d in self._symbol_atomic_domain(given, line)]
+        if isinstance(given, SetSymbol):
+            if len(wanted) == 1:
+                wanted = [self._root_set_name(given.name)]
+            wanted = wanted * 2 if places[: len(wanted)] == places[len(wanted):] else []
+        if type(out) is not type(given) or not wanted or len(places) != len(wanted) or any(
+            place not in ("*", root) and root != "*" for place, root in zip(places, wanted)
+        ):
+            raise EvaluationError(
+                f"option {out.name} > {given.name} lists permutations: {out.name!r} needs an index to count them, and then "
+                f"the indices of {given.name!r}, twice for a set. A projection is written with <, <= or >=", line)
         keys = sorted(given.elements if isinstance(given, SetSymbol) else given.values, key=self.rank)
-        numbers = self.ctx.members(self._symbol_atomic_domain(out, line)[0])
-        out.clear()
-        for number, order in zip(numbers, itertools.permutations(keys)):
+        new: list[tuple[Key, Key]] = []
+        for number, order in zip(self.ctx.members(domain[0]), itertools.permutations(keys)):
             for key, other in zip(keys, order):
-                new = number + key + (other if isinstance(out, SetSymbol) else ())
-                self._validate_key(out.name, out.domain, new, line)
-                if isinstance(out, SetSymbol):
-                    out.add(new)
-                elif isinstance(given, ParamSymbol):
-                    out.values[new] = given.values[other]
+                new.append((number + key + (other if isinstance(out, SetSymbol) else ()), other))
+                self._validate_key(out.name, out.domain, new[-1][0], line)
+        out.clear()
+        if isinstance(out, SetSymbol):
+            for key, _ in new:
+                out.add(key)
+        elif isinstance(given, ParamSymbol):
+            out.update((key, given.values[other]) for key, other in new)
         self.ctx.assigned.add(out.name)
 
     def _exec_option_match(self, target_name: str, groups: list[list[str]], line: int) -> None:
@@ -966,7 +996,14 @@ class GAMSRuntime:
             raise EvaluationError(
                 f"Option index matching {target_name}(...) requires a declared set", line
             )
-        result_tuples: list[Key] = [()]  # built from left to right: a comma multiplies, a colon matches
+        def product(left: Iterable[Key], right: list[Key]) -> Iterator[Key]:
+            return (a + b for a in left for b in right)
+
+        def match(left: Iterable[Key], right: list[Key]) -> Iterator[Key]:
+            return (a + b for a, b in zip(left, right))
+
+        # Built from left to right: a comma multiplies, a colon matches. Of a product, only what is matched is made
+        result: Iterable[Key] = [()]
         total_dim = 0
         for chain in groups:
             for n, sname in enumerate(chain):
@@ -976,8 +1013,7 @@ class GAMSRuntime:
                         f"Unknown set {sname!r} in option {target_name}(...)", line
                     )
                 total_dim += self.ctx.set_dimension(ssym)
-                pairs = zip(result_tuples, ssym.elements) if n else itertools.product(result_tuples, ssym.elements)
-                result_tuples = [left + right for left, right in pairs]
+                result = (match if n else product)(result, ssym.elements)
 
         if target.domain:
             expected_dim = self._domain_expanded_dim(target.domain, line)
@@ -992,6 +1028,7 @@ class GAMSRuntime:
                 line,
             )
 
+        result_tuples = list(result)
         if target.domain:
             for tup in result_tuples:
                 self._validate_key(target.name, target.domain, tup, line)
@@ -2174,7 +2211,7 @@ class GAMSRuntime:
         if isinstance(expr, ast.SymbolRef) and expr.attr in ("tmodstat", "tsolstat") and expr.name in self.ctx.models:
             return self._status_text(self.ctx.models[expr.name], expr.attr)
         if isinstance(expr, ast.SymbolRef) and expr.name == "system" and expr.attr == "page":
-            return PAGE_MARK
+            return PAGE_NUMBER
         text = self.ev.string(expr, env)
         if isinstance(expr, ast.SymbolRef) and expr.attr == "te" and self.put.current is not None:
             fill = self.put.get_attr("file", "tf")
@@ -2186,7 +2223,7 @@ class GAMSRuntime:
                     return self.ev.string(label, env)
                 key = [self.ev.string(ast.SymbolRef(expr.line, expr.name, attr="tl"), env)] if not expr.indices \
                     else self._key_labels(expr, env)
-                return {4: ",", 5: ".", 6: " "}[int(fill)].join(f"'{part}'" for part in key if part is not None)
+                return {4: ",", 5: ".", 6: " "}[int(fill)].join(quoted_label(part) for part in key if part is not None)
         if text is None:
             number = acronym_number(self._eval_numeric(expr, env))
             text = self.ctx.acronyms[number - 1] if 1 <= number <= len(self.ctx.acronyms) else None
@@ -2483,7 +2520,7 @@ class GAMSRuntime:
         """What ``display`` shows for an attribute of a variable or equation."""
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
-            return {k: value for k in keys if (value := symbol.derived(attr, k)) or not symbol.domain}
+            return {k: symbol.derived(attr, k) for k in keys}
         if (attr or "l") not in FIELD_OPTIONS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
         values = getattr(symbol, FIELD_OPTIONS[attr or "l"])
@@ -2502,11 +2539,15 @@ class GAMSRuntime:
             low, up = symbol.lower.base, symbol.upper.base
             if kind == "EQUATION":
                 low, up = {"g": (0.0, INF), "l": (-INF, 0.0), "n": (-INF, INF)}.get(symbol.type_letter, (0.0, 0.0))
-            default = {"lo": low, "up": up, "scale": 1.0, "range": up - low, "fx": None}.get(attr or "l", 0.0)
+            default = {"lo": low, "up": up, "scale": 1.0, "fx": None}.get(attr or "l", 0.0)
+            if attr in DERIVED_ATTRS:  # of a record without any assignment
+                default = symbol.derive(attr, 0.0, low, up)
             if attr == "fx" and name in ctx.vars:
                 table = {k: lo for k, lo in symbol.lower.items() if k in symbol.upper and symbol.upper[k] == lo}
             else:
                 table = self._attribute_table(symbol, attr, line)
+                if attr in DERIVED_ATTRS and symbol.domain and not default:
+                    table = {k: value for k, value in table.items() if value}
             if not symbol.domain:
                 return DisplayRecord(line, label, table.get((), 0.0), 0, kind, text)
             return DisplayRecord(
@@ -2644,7 +2685,7 @@ class GAMSRuntime:
         originals.columns.update({(v.symbol, v.indices): v.col for v in var_list})
 
         # Populate human-readable equation text (skip expensive rendering for huge nonlinear DAGs)
-        var_names = [self.ctx.full_name(v) for v in var_list]
+        var_names = self.ctx.full_names(var_list)
         for eq in equations_ir:
             if eq.is_linear:
                 eq.expr_text = format_affine_equation(eq.linear_coeffs, eq.rhs, eq.sense.value, var_names)
