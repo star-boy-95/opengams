@@ -267,6 +267,7 @@ class DamagedOgdxTest(Temp):
             ({"version": "1.abc"}, "version '1.abc' is not supported"),
             ({"title": 123}, "title must be a string"),
             (sets(["a"], ["a "]), "occurs twice"),
+            ({"labels": ["a", "", "A"]}, "labels: 'a' occurs twice"),
             (sets([], domain=[]), "has no label"),
             ('{"sets": {"i": {"domain": [], "elements": [["\\ud800"]]}}}', "surrogates not allowed"),
             ({"sets": {"i": {"domain": ["*"]}}}, "set 'i' has no 'elements'"),

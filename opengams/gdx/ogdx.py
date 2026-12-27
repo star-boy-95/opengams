@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+from collections import Counter
 from dataclasses import replace
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Iterable, Optional, Sequence, Union
@@ -119,7 +120,7 @@ def context_to_ogdx_dict(
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
     if ctx.labels:  # in the order in which the program met them, which sets do not always tell
-        payload["labels"] = list(ctx.labels)
+        payload["labels"] = list(dict.fromkeys(map(str.rstrip, ctx.labels)))
     rank = {label: n for n, label in enumerate(ctx.labels)}
 
     def ordered(keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
@@ -433,7 +434,10 @@ def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str
         given = set().union(*edata["records"])
         out[-1].absent = [n for n, name in enumerate(("lower", "upper", "scale"), 2) if name not in given]
 
-    return out, domains, acronyms, list(_parse_key(data.get("labels", []), "labels"))
+    labels = _parse_key(data.get("labels", []), "labels")
+    if len(set(labels)) < len(labels):
+        raise OpenGAMSError(f"labels: {Counter(labels).most_common(1)[0][0]!r} occurs twice")
+    return out, domains, acronyms, list(labels)
 
 
 def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
