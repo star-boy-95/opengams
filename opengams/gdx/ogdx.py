@@ -430,6 +430,8 @@ def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str
         bounds = equation_bounds(etype)
         _records("equ", low, edata, "records", {"key", "level", "marginal"}, {"lower", "upper", "scale"}, lambda rec: (
             rec["level"], rec["marginal"], rec.get("lower", bounds[0]), rec.get("upper", bounds[1]), rec.get("scale", 1.0)), etype or "e")
+        given = set().union(*edata["records"])
+        out[-1].absent = [n for n, name in enumerate(("lower", "upper", "scale"), 2) if name not in given]
 
     return out, domains, acronyms, list(_parse_key(data.get("labels", []), "labels"))
 

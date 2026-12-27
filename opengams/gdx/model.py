@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterable, Optional, Sequence
+from typing import Any, Callable, Collection, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 
@@ -137,6 +137,7 @@ class GdxSymbol:
     subtype: str = ""  # var: one of VAR_TYPES; equ: a value of EQU_TYPES; set: "singleton" or ""
     records: dict[Key, Any] = field(default_factory=dict)
     alias_of: str = ""
+    absent: Collection[int] = ()  # fields of an equation that no record of an OGDX file gives, by their place in the records
 
     def labels(self) -> Iterable[str]:
         for key in self.records:

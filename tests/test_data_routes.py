@@ -392,6 +392,28 @@ class OrderTest(LoadCase):
         for values, expected in ((x.level, [0.0, 1.0]), (x.marginal, [0.0, 0.0]), (x.lower, [0.0, 1.0]), (x.upper, [0.0, 1.0])):
             self.assertEqual(list(values.items()), [(("a",), expected[0]), (("b",), expected[1])])
 
+    def test_what_an_old_file_does_not_say_of_an_equation_stays(self):
+        old = """{"format": "ogdx", "version": "1.0", "title": "", "sets": {"i": {"domain": [], "description": "", "elements": [["a"], ["b"]]}},
+          "parameters": {}, "variables": {"x": {"domain": ["i"], "type": "free", "description": "", "records": [
+            {"key": ["a"], "level": 2.0, "marginal": 0.0, "lower": "-INF", "upper": 4.0}]}},
+          "equations": {"e": {"domain": ["i"], "type": "g", "description": "", "records": [
+            {"key": ["a"], "level": 3.0, "marginal": 0.5}]}}}"""  # as OpenGAMS 0.4.1 wrote it
+        new = old.replace('"marginal": 0.5', '"marginal": 0.5, "scale": 5.0')
+        source = ("Set i / a, b /; Variable x(i); Equation e(i); e(i).. x(i) =g= 0; e.l(i) = 9; e.m(i) = 9; e.lo(i) = 1; e.scale(i) = 7;"
+                  "x.up(i) = 9; x.scale(i) = 7;")
+        for text, scale in ((old, {("a",): 7.0, ("b",): 7.0}), (new, {("a",): 5.0})):
+            with open(self.path("old.json"), "w", encoding="utf-8") as file:
+                file.write(text)
+            ctx = self.run_gams(source)
+            load_ogdx(ctx, self.path("old.json"))
+            e, x = ctx.eqs["e"], ctx.vars["x"]
+            self.assertEqual((dict(e.level), dict(e.marginal), dict(e.lower), dict(e.scale)),
+                             ({("a",): 3.0}, {("a",): 0.5}, {("a",): 1.0, ("b",): 1.0}, scale))
+            self.assertEqual((dict(x.level), dict(x.upper), dict(x.scale)), ({("a",): 2.0}, {("a",): 4.0}, {}))
+        # execute_load replaces everything, as for GDX files
+        ctx = self.run_gams(f"{source} execute_load 'old.json', e; Parameter lo(i); lo(i) = e.lo(i);")
+        self.assertEqual((dict(ctx.eqs["e"].scale), ctx.params["lo"].values), ({("a",): 5.0}, {}))
+
     def test_a_selection_does_not_mind_the_other_symbols(self):
         self.write("Set i / a, b /; Parameter p(i) / a 1, b 2 /; Scalar z / 7 /; i('b') = no;", "i, p, z")
         ctx = ExecutionContext()

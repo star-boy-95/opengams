@@ -58,7 +58,8 @@ def store(
     """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels.
 
     With ``point``, a variable or equation takes only levels and marginals, also those that are 0. With
-    ``exact``, all levels, marginals and fixed values of the records are listed, also defaults.
+    ``exact``, all levels, marginals and fixed values of the records are listed, also defaults, and what
+    the file does not give of an equation stays.
     """
     name = ctx.resolve_set_name(name)
     folded = {label: fold_label(label) for label in dict.fromkeys(chain.from_iterable(records))}
@@ -91,9 +92,10 @@ def store(
     else:
         if isinstance(target, EqSymbol) and (replace or not target.loaded_type):
             target.loaded_type = symbol.subtype
-        fields = target.fields()
+        fields = tuple({} if exact and n in symbol.absent else values for n, values in enumerate(target.fields()))
         if replace:
-            target.clear()
+            for values in fields:
+                values.clear()
         low, up = target.default_bounds() if isinstance(target, VarSymbol) else (None, None)
         defaults = (0.0, 0.0, low, up, 1.0)
         if point:
