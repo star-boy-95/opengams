@@ -74,6 +74,22 @@ def _kill_group(pid: int) -> None:
             os.killpg(pid, signal.SIGKILL)
 
 
+def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
+    """Whether a worker ends by itself. Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
+    if os.name != "nt" and not hasattr(os, "waitid"):  # macOS before Python 3.13
+        time.sleep(0.5)
+        return True
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        # On Windows, the open handle reserves the number.
+        if process.poll() is not None if os.name == "nt" else os.waitid(
+            os.P_PID, process.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG
+        ):
+            return True
+        time.sleep(0.01)
+    return False
+
+
 def _tie_programs_to_this_process() -> Callable[[], None]:
     """Windows ends the programs this process starts together with it, until the returned function is called."""
     import ctypes
@@ -183,6 +199,7 @@ class Workers:
         self._messages: queue.SimpleQueue[tuple[str, str, Any]] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
         self._interrupted = self._stopped = False
+        self._ending = threading.RLock()  # no worker is reaped while `_stop` uses its number
         self._caller_handler: Any = None
 
     def __enter__(self) -> Workers:
@@ -202,8 +219,9 @@ class Workers:
     def _stop(self) -> None:
         self._stopped = True  # first, for a worker that is being started right now
         self._waiting.clear()
-        for process in list(self._busy.values()):
-            _kill_group(process.pid)
+        with self._ending:
+            for process in self._busy.values():
+                _kill_group(process.pid)
 
     def add(self, name: str, function: Callable[..., Any], *args: Any) -> None:
         scratch = Path(self._scratch.name) / str(len(self._waiting))
@@ -264,14 +282,15 @@ class Workers:
             env={**os.environ, **dict.fromkeys(runner._SINGLE_THREAD_ENV_VARS, "1")},
         )
         assert process.stdin and process.stdout
-        self._busy[name] = process
+        with self._ending:
+            self._busy[name] = process
         if self._stopped:
             _kill_group(process.pid)
         outcome: Optional[tuple[str, Any]] = None
-        killed = False
+        ended = False
         # Leaving `process` closes the pipes, which can fail for a dead worker, and waits for the end.
         with suppress(OSError), process, ExitStack() as stack:
-            stack.callback(self._busy.pop, name)
+            stack.callback(self._forget, name)
             with suppress(Exception):  # a worker that dies can leave half a message
                 pickle.load(process.stdout)  # it holds its lock now
                 process.stdin.write(task)
@@ -284,17 +303,18 @@ class Workers:
                         self._messages.put((name, kind, value))
                 process.stdout.read()  # nothing after that counts; returns when the worker ends
             if outcome is None:
-                try:
-                    process.wait(5)  # for its own exit code
-                except subprocess.TimeoutExpired:
-                    killed = True
-                _kill_group(process.pid)  # the programs it started keep the number of the group in use
+                ended = _wait_for_exit(process, 5)  # for its own exit code
+                _kill_group(process.pid)
         if outcome is None:
-            hint = process.returncode == -9 and not (killed or self._stopped)
+            hint = process.returncode == -9 and ended and not self._stopped
             text = f"The process that ran {name} ended unexpectedly (exit code {process.returncode})."
             text += " The system may have run out of memory: use fewer jobs (-j)." if hint else ""
             return "failed", (text, "", None, b"")
         return outcome
+
+    def _forget(self, name: str) -> None:
+        with self._ending:
+            del self._busy[name]
 
     def _handle_message(self) -> None:
         try:

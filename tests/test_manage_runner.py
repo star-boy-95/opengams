@@ -679,10 +679,6 @@ elif verb == "block" and not (project / "go").exists():  # says which processes 
     (project / (name + ".tmp")).write_text(f"{os.getppid()} {os.getpid()}")
     (project / (name + ".tmp")).replace(project / (name + ".pids"))
     wait_for("go")
-elif verb == "die":  # ends the worker, but not itself
-    (project / name).write_text(str(os.getpid()))
-    os.kill(os.getppid(), 9)
-    wait_for("go")
 """
 
 
@@ -1061,7 +1057,15 @@ $endif
 
         self._append_run_code(f"""
 $iftheni %shk_file%==numtest
-{self.call} die program
+$onEmbeddedCode Python:
+import os, subprocess, sys, time
+tool = {str(self.project / "model_tool.py")!r}
+if sys.argv[0] == "-c":  # in a worker, not in the process of the tests
+    subprocess.Popen([sys.executable, tool, "block", "program"])
+    while not os.path.exists(os.path.join(os.path.dirname(tool), "program.pids")):
+        time.sleep(0.01)
+    os.kill(os.getpid(), 9)  # the worker, but not the program it has started
+$offEmbeddedCode
 $endif
 $iftheni %shk_file%==first
 {self.call} wait dead
@@ -1081,7 +1085,7 @@ $endif
             status = main(["manage", "run", str(self.project), "--country", "SYN", "--to", "2015", "--jobs", "2",
                            "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
         self.assertEqual(status, 2)
-        self.assertFalse(self._alive(int((self.project / "program").read_text())))
+        self.assertFalse(self._alive(int((self.project / "program.pids").read_text().split()[1])))
         code = "9)." if os.name == "nt" else "-9). The system may have run out of memory"
         self.assertIn(f"OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code {code}",
                       stderr.getvalue())
@@ -1112,19 +1116,28 @@ $endif
         # This worker ends its messages first, and itself only when the parent waits for that.
         waited = self.project / "waited"
         start = f"import os, time\nos.close(1)\nwhile not os.path.exists({str(waited)!r}): time.sleep(0.01)\nos._exit(1)"
-        wait = subprocess.Popen.wait
+        wait, kill, reserved = workers._wait_for_exit, workers._kill_group, []
 
-        def wait_and_tell(process: subprocess.Popen[bytes], timeout: Any = None) -> int:
+        def wait_and_tell(process: subprocess.Popen[bytes], seconds: float) -> bool:
             waited.touch()
-            return wait(process, timeout)
+            return wait(process, seconds)
 
-        with mock.patch.object(workers, "_START", start), mock.patch.object(subprocess.Popen, "wait", wait_and_tell):
+        def kill_and_look(pid: int) -> None:
+            if hasattr(os, "waitid"):  # fails if the number is free, and may belong to another process
+                reserved.append(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None)
+            kill(pid)
+
+        with (
+            mock.patch.object(workers, "_START", start), mock.patch.object(workers, "_wait_for_exit", wait_and_tell),
+            mock.patch.object(workers, "_kill_group", kill_and_look),
+        ):
             with workers.Workers(self.project, 1, print) as pool:
                 pool.add("one", print)
                 pool.start()
                 with self.assertRaisesRegex(RunnerError, r"ran one ended unexpectedly \(exit code 1\)\.$"):
                     pool.result("one")
                 self.assertEqual(pool._busy, {})
+                self.assertEqual(reserved, [True] if hasattr(os, "waitid") else [])
                 with self.assertRaisesRegex(RunnerError, "two did not run"):
                     pool.result("two")
 
