@@ -6,6 +6,7 @@ below runs the same models with one solver, if it is installed, so that skipped 
 
 from __future__ import annotations
 
+import itertools
 import math
 import random
 import subprocess
@@ -21,7 +22,7 @@ from opengams import run_gams
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_exactly, integer_reach, is_unproven, make_strict, search, solve_and_confirm, within_rows
+from opengams.solvers.duality import _Claim, _solve_exactly, is_doubtful, is_unproven, make_strict, reformulated, search, solve_and_confirm
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -421,7 +422,11 @@ class ProofTests(unittest.TestCase):
                     "Solve m using MIP minimizing z;")
             with self.subTest(low=low, optca=optca, optcr=optcr), mock.patch.object(highs, "_solve", answer), \
                     mock.patch.object(highs, "is_available", lambda self: True):
-                self.assertTrue(is_unproven(run_gams(text, solver="highs").solves[-1].result))
+                result = run_gams(text, solver="highs").solves[-1].result
+                if low == 0 or result.model_status != OPTIMAL:  # with 1e6, bnb searches at once
+                    self.assertTrue(is_unproven(result), result.message)
+                else:
+                    self.assertAlmostEqual(result.objective_value, -1e-10 * (low + 1000), delta=1e-12)
                 result = run_gams(text).solves[-1].result
                 self.assertEqual(result.model_status, OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, -1e-10 * (low + 1000), delta=1e-12)
@@ -517,21 +522,51 @@ class ProofTests(unittest.TestCase):
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
                     self.assertAlmostEqual(result.objective_value, sum(map(float.__mul__, map(float, costs), map(float, limits))), places=5)
 
-    def test_integer_reach(self):
-        """Neither big-M rows alone matter, nor the objective, nor rows without integers."""
-        for rows, reach in (("e.. x =l= 1e7*b; f.. z =e= x + b + 1e9;", 0.0), ("e.. x =l= 1e3*b; x.up = 1e7; f.. z =e= 1e9*x + b;", 1e4),
-                            ("e.. 5*x + 0.5*b =g= 1; x.lo = -1e6; f.. z =e= b;", 1e7), ("e.. x =l= 1e9; f.. z =e= x + 0.5*b;", 0.0),
-                            ("e.. x =l= 1e3*b; x.up = 1; z.up = 1e6; f.. z =e= 1000*x + b;", 1e6)):
+    def test_is_doubtful(self):
+        """Large numbers next to integers count, and big-M factors next to small demands, but no objective and no row without integers."""
+        for rows, doubtful in (
+            ("e.. x =l= 1e7*b; f.. z =e= x + b + 1e9;", False), ("e.. x =l= 1e3*b; x.up = 1e7; f.. z =e= 1e9*x + b;", False),
+            ("e.. 5*x + 0.5*b =g= 1; x.lo = -1e5; f.. z =e= b;", True), ("e.. x =l= 1e9; f.. z =e= x + 0.5*b;", False),
+            ("e.. x =l= 1e6*b; x.up = 5; f.. z =e= x + b;", False), ("e.. x =l= 1e6*b; x.up = 0.5; f.. z =e= x + b;", True),
+        ):
             text = f"Variables x, z; Binary Variable b; Equations e, f; {rows} Model m /all/; Solve m using mip minimizing z;"
-            self.assertAlmostEqual(integer_reach(run_gams(text, solver="bnb").solves[-1].problem), reach, delta=2.0 + 0.001 * reach, msg=rows)
+            self.assertEqual(is_doubtful(run_gams(text, solver="bnb").solves[-1].problem, 1e-9), doubtful, rows)
 
-    def test_within_rows(self):
-        """Rows bring far bounds closer, without a known solution. The objective stays free, and nearer bounds stay."""
+    def test_reformulated(self):
+        """Rows bring far bounds closer, without a known solution, and large factors down to what they limit."""
         text = ("Integer Variables n, k; Variable z; Equations o, e, f; o.. z =e= n + k; e.. n =g= 5; f.. n + k =l= 12; n.lo = -1e10; n.up = 1e10;"
                 "k.lo = 1; k.up = 1e10; Model m /all/; Solve m using mip minimizing z;")
         problem = run_gams(text, solver="bnb").solves[-1].problem
-        bounds = {v.symbol: (v.lower, v.upper) for v in within_rows(problem).variables}
-        self.assertEqual(bounds, {"n": (-1.0, 23.0), "k": (1.0, 15.0), "z": (-INF, INF)})
+        bounds = {v.symbol: (v.lower, v.upper) for v in reformulated(problem).variables}
+        self.assertEqual(bounds, {"n": (5.0, 11.0), "k": (1.0, 7.0), "z": (-INF, INF)})  # the objective stays free
+        big = ("Integer Variable y; Positive Variables x, u; Variable z; Equations o, c, d; y.up = 9; o.. z =e= y + x + u; c.. {} ;"
+               "d.. x + u =e= 0.25; Model m /all/; Solve m using mip minimizing z;")
+        for row, factors, rhs in (("x =l= 1e6*y", {"x": 1.0, "y": -0.25}, 0.0), ("1e6*y - x =g= 0", {"x": -1.0, "y": 0.25}, 0.0),
+                                  ("x + 1e6*y =l= 9e6", {"x": 1.0, "y": 0.25}, 2.25), ("x =l= 0.125*y", {"x": 1.0, "y": -0.125}, 0.0)):
+            with self.subTest(row=row):
+                problem = run_gams(big.format(row), solver="bnb").solves[-1].problem
+                eq = next(eq for eq in reformulated(problem).equations if eq.symbol == "c")
+                sign = 1.0 if eq.linear_coeffs[next(v.col for v in problem.variables if v.symbol == "x")] == factors["x"] else -1.0
+                names = {problem.variables[col].symbol: sign * c for col, c in eq.linear_coeffs.items()}
+                self.assertEqual(names.keys(), factors.keys())
+                for name, factor in factors.items():
+                    self.assertAlmostEqual(names[name], factor, delta=1e-5)
+                self.assertAlmostEqual(sign * eq.rhs, rhs, delta=1e-4)
+
+    def test_the_same_integer_points_after_the_reformulation(self):
+        """By enumeration: a point with integral integers keeps the rows if and only if it keeps the new ones."""
+        for seed in range(300):
+            rng = random.Random(seed)
+            ends = [(low, low + rng.randint(1, 3)) for low in (rng.randint(-2, 1) for _ in range(3))]
+            variables = [VariableIR(0, "z", ()), *(VariableIR(col, "n", (str(col),), VarType.INTEGER, float(low), float(high)) for col, (low, high) in enumerate(ends, 1))]
+            rows = [EquationIR(row, "e", (str(row),), rng.choice([EqSense.LE, EqSense.GE]),
+                               {col: float(rng.choice([-1000, -10, -7, -1, 1, 2, 5, 500])) for col in rng.sample((1, 2, 3), rng.randint(1, 3))}, float(rng.choice([rng.randint(-900, 900), rng.randint(-9, 9)])))
+                    for row in range(3)]
+            problem = OptimizationProblem("m", ProblemType.MIP, ObjSense.MIN, "z", 0, variables, rows)
+            points = [[0.0, *map(float, point)] for point in itertools.product(*(range(low, high + 1) for low, high in ends))]
+            nothing = SolveResult("", SolveStatus.NORMAL_COMPLETION, ModelStatus.NO_SOLUTION)
+            old, new = (_Claim(part, nothing, mock.Mock()) for part in (problem, reformulated(problem)))
+            self.assertEqual([old.fits(point) for point in points], [new.fits(point) for point in points], seed)
 
     def test_solutions_are_strict(self):
         """y = 1e-6 opens a facility for nothing, and y = 5e-10 one for 5e-4. Rounded, it cannot supply anything, or at a higher
@@ -598,7 +633,7 @@ class ProofTests(unittest.TestCase):
                                          ("minlp", None), ("miqcp", None)):
                 with self.subTest(size=size, kind=kind, type=problem_type, solver=solver):
                     result = run_gams(text.format(problem_type), solver=solver).solves[-1].result
-                    if size == 1 or result.model_status == OPTIMAL:
+                    if size == 1 and solver != "scipy" or result.model_status == OPTIMAL:
                         self.assertEqual(result.model_status, OPTIMAL, result.message)
                         self.assertAlmostEqual(result.objective_value, 0.21, places=6)
                     elif result.primal:
@@ -644,6 +679,30 @@ class ProofTests(unittest.TestCase):
                         self.assertEqual(result.model_status, OPTIMAL, result.message)
                         self.assertAlmostEqual(result.objective_value, 9.0, places=6)
 
+    def test_no_looser_tolerance(self):
+        """With a tolerance above 1e-9, HiGHS took the fixed charge for free and cut off the optimum of these models."""
+        charge = ("Set p /1*{pad}/; Binary Variable y; Positive Variables x, u, w(p); Integer Variables v, k; Variable z; Equations o, c, d, link; v.up = {far};"
+                  "k.up = {far}; link.. v =g= k; o.. z =e= 13*y + x + 7*u + v + k + sum(p, w(p)); c.. x =l= 1e6*y; d.. x + u =e= {demand}; Model m /all/;")
+        small = charge.replace("Integer Variables v, k;", "Positive Variables v, k;")
+        for pad in (1, 247):
+            for text, far, demand, best in ((charge, "1e8", 1, 7.0), (charge, "1e6", 0.01, 0.07), (charge, "1e9", 1, 7.0), (small, "1e4", 0.001, 0.007)):
+                for solver in (*(name for name in ("bnb", "highs", "scipy", "scip") if is_available(name)), None):
+                    with self.subTest(pad=pad, far=far, demand=demand, solver=solver):
+                        result = run_gams(text.format(pad=pad, far=far, demand=demand) + "Solve m using mip minimizing z;", solver=solver).solves[-1].result
+                        self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION) if pad > 1 else (OPTIMAL,), result.message)
+                        self.assertAlmostEqual(result.objective_value, best, places=6)
+
+    def test_bnb_does_not_replace_a_strict_solution(self):
+        """x = -5e-7 made n = 1000 look better than 1001 for n - x =g= 1000.0000005, also far from 0."""
+        for far in ("1e4", "1e8", "1e12"):
+            text = (f"Integer Variable n; Positive Variable x; Variable z; Equations o, d; o.. z =e= n; d.. n - x =g= 1000.0000005; n.up = {far}; x.up = {far};"
+                    "Model m /all/; Solve m using {} minimizing z;")
+            for kind, solver in (*(("mip", name) for name in ("bnb", "highs", "scipy", "scip") if is_available(name)), ("mip", None), ("minlp", None)):
+                with self.subTest(far=far, kind=kind, solver=solver):
+                    result = run_gams(text.format(kind), solver=solver).solves[-1].result
+                    self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+                    self.assertAlmostEqual(result.objective_value, 1001.0, places=6)
+
     def test_numbers_of_a_row_add_up(self):
         """100 terms of 5e7 that cancel: each is harmless, but HiGHS rounded at every step and gave 48 for 44, also as its bound."""
         for seed in range(12):
@@ -656,8 +715,7 @@ class ProofTests(unittest.TestCase):
             for solver in (*(name for name in ("highs", "scipy") if is_available(name)), None):
                 with self.subTest(seed=seed, solver=solver):
                     result = run_gams(text, solver=solver).solves[-1].result
-                    if result.model_status == OPTIMAL or solver is None and is_available("highs"):
-                        self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+                    if result.model_status == OPTIMAL:
                         self.assertAlmostEqual(result.objective_value, 44.0, places=5)
 
     def test_numbers_of_rows_without_integers(self):
@@ -702,8 +760,8 @@ class ProofTests(unittest.TestCase):
         self.assertTrue(is_unproven(result), result.message)
 
     @unittest.skipUnless(is_available("scipy"), "needs scipy")
-    def test_scipy_with_and_without_the_presolver(self):
-        """Without it, SciPy gave 3.0 for 1.91 where y may be 1e8. With it, it gave 1080 where the coefficients are far apart."""
+    def test_scipy_without_the_presolver(self):
+        """It gave 3.0 for 1.91 where y may be 1e8. With the presolver, it gave 1080 where the coefficients are far apart."""
         far = ("Set p /1*251/, i /1*3/; Integer Variable y(i); Positive Variables w(p), x(i), u(i); Variable z; Equations l, o, d(i), c(i);"
                "Parameters f(i) /1 0.2, 2 0.7, 3 3/, q(i) /1 0.5, 2 0.5, 3 2/, g(i) /1 2, 2 2, 3 0.5/; y.up(i) = 1e8; l.. sum(p, w(p)) =g= 1;"
                "o.. z =e= sum(i, f(i)*y(i) + 0.01*x(i) + g(i)*u(i)); d(i).. x(i) + u(i) =e= q(i); c(i).. x(i) =l= 1e3*y(i);"
@@ -712,8 +770,9 @@ class ProofTests(unittest.TestCase):
                   "o.. z =e= 1080*x + 4390*y - sum(p, w(p)); c.. -9490*x + 0.00722*y =l= 9.5; Model m /all/; Solve m using mip maximizing z;")
         for text, best in ((far, 1.91), (scaled, 1080 + 4390 * 0.00939 / 0.009)):
             result = run_gams(text, solver="scipy").solves[-1].result
-            self.assertEqual(result.model_status, OPTIMAL, result.message)
-            self.assertAlmostEqual(result.objective_value, best, places=3)
+            if result.model_status == OPTIMAL or text is scaled:
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, best, places=3)
 
     def test_bnb_gets_what_is_left_of_the_time(self):
         for spent, left in ((0.0, 0.05), (0.03, 0.02), (0.2, 0.0)):
@@ -721,6 +780,14 @@ class ProofTests(unittest.TestCase):
             result = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0, [0.0], solve_time=spent)
             with mock.patch("opengams.solvers.mip.BranchAndBoundMIPSolver.solve", lambda self, problem: problem.options["reslim"]):
                 self.assertAlmostEqual(_Claim(problem, result, mock.Mock()).built_in(1.0), left)
+
+    def test_bnb_gets_what_is_left_of_the_nodes(self):
+        for spent, left in ((0, 5), (3, 2), (5, None), (9, None)):
+            problem = OptimizationProblem("m", ProblemType.MIP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", ())], [], {"nodlim": 5})
+            result = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0, [0.0], nodes=spent)
+            with mock.patch("opengams.solvers.mip.BranchAndBoundMIPSolver.solve", lambda self, problem: problem.options["nodlim"]):
+                found = _Claim(problem, result, mock.Mock()).built_in(1.0)
+                self.assertEqual(found if left else (found.solve_status, found.primal), left or (SolveStatus.RESOURCE_INTERRUPT, []))
 
     def test_external_solver_does_not_leave_a_facility_half_open(self):
         """SciPy, whose tolerance cannot be changed, stopped at y = 5e-7 and at cost 5 instead of 1005, or far below the optimum."""

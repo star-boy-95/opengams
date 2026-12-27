@@ -24,7 +24,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
-from opengams.solvers.duality import REACH, LinearSolver, integer_reach
+from opengams.solvers.duality import LinearSolver
 
 
 def _fmt_float(val: float) -> str:
@@ -575,9 +575,6 @@ class HiGHSSolver(LinearSolver):
 
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
         ruiz_r, ruiz_c = _compute_ruiz_scales(problem, tight_bounds)
-        # The presolver of HiGHS 1.16 cuts off optima if the rounding of large numbers exceeds the tolerance, which was
-        # seen from 1e-15 of them on
-        integer_tolerance = min(1e-6, 1e-9 * max(1.0, integer_reach(problem) / REACH)) if is_mip else 1e-9
 
         def _build_and_run_highs(
             r_scales: list[float], c_scales: list[float]
@@ -586,7 +583,7 @@ class HiGHSSolver(LinearSolver):
             h.silent()
             h.setOptionValue("primal_feasibility_tolerance", 1e-9)
             h.setOptionValue("dual_feasibility_tolerance", 1e-9)
-            h.setOptionValue("mip_feasibility_tolerance", integer_tolerance)
+            h.setOptionValue("mip_feasibility_tolerance", 1e-9)
             # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
             h.setOptionValue("small_matrix_value", 1e-12)
             if "reslim" in opts and opts["reslim"] is not None:
@@ -929,6 +926,7 @@ class SciPySolver(LinearSolver):
     name = "scipy"
     description = "SciPy HiGHS LP/MIP solver (via scipy.optimize)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
+    integer_tolerance = 1e-6  # milp has no option for it
     is_builtin = False
 
     def is_available(self) -> bool:
@@ -959,7 +957,8 @@ class SciPySolver(LinearSolver):
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
         has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
 
-        # For SciPy MIPs, bypass Ruiz scaling on well-conditioned models and apply Ruiz only when extreme
+        # For SciPy MIPs, bypass Ruiz scaling on well-conditioned models (presolve=False handles
+        # ordinary 1e+-3 MIPs cleanly without scaling distortion) and apply Ruiz only when extreme
         # coefficients or bounds are present (e.g. k=1e6 / k=1e9 MIPs).
         use_ruiz = True
         if has_int:
@@ -1052,29 +1051,22 @@ class SciPySolver(LinearSolver):
                 1 if v.var_type in (VarType.BINARY, VarType.INTEGER) else 0
                 for v in problem.variables
             ])
-            # With a tolerance of 1e-6, the presolver cuts off optima of badly scaled models. Without it, the bound was wrong
-            # for integers with bounds from 1e8 on
-            is_far = any(1e6 < abs(end) < math.inf for v, ends in zip(problem.variables, tight_bounds) for end in ends
-                         if v.var_type == VarType.INTEGER)
-            mip_options: dict[str, Any] = {}
+            mip_options: dict[str, Any] = {"presolve": False}
+            if "reslim" in opts and opts["reslim"] is not None:
+                mip_options["time_limit"] = float(opts["reslim"])
             if "optcr" in opts and opts["optcr"] is not None:
                 mip_options["mip_rel_gap"] = float(opts["optcr"])
             if opts.get("nodlim"):
                 mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
-            for presolve in (True, False) if is_far else (False,):
-                if "reslim" in opts and opts["reslim"] is not None:
-                    mip_options["time_limit"] = max(0.0, float(opts["reslim"]) - (time.perf_counter() - t0))
-                res = milp(
-                    c=c,
-                    integrality=integrality,
-                    bounds=Bounds(lo, up),
-                    constraints=constraints,
-                    options={**mip_options, "presolve": presolve},
-                )
-                if "unbounded or infeasible" not in str(res.message):  # the presolver does not say which
-                    break
+            res = milp(
+                c=c,
+                integrality=integrality,
+                bounds=Bounds(lo, up),
+                constraints=constraints,
+                options=mip_options,
+            )
             return _interpret_scipy_mip_result(
                 problem,
                 res,
@@ -1210,6 +1202,7 @@ class GLPKCliSolver(LinearSolver):
     name = "glpk"
     description = "GNU Linear Programming Kit (via glpsol CLI)"
     supported_types = (ProblemType.LP, ProblemType.MIP, ProblemType.RMIP)
+    integer_tolerance = 1e-5
     is_builtin = False
 
     def is_available(self) -> bool:

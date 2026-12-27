@@ -135,7 +135,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
 
         def _keeps_rows(primal: list[float]) -> bool:
             """Within the usual tolerance, but n = 1000 does not keep n =g= 1000.0000005."""
-            return verify_primal_feasibility(problem, primal, feas_tol=1e-6, int_tol=1e-7, check_integrality=True)[0] and claim.fits(primal, 1e-6)
+            return verify_primal_feasibility(problem, primal, feas_tol=1e-6, int_tol=1e-7, check_integrality=True)[0] and claim.fits(primal)
 
         def _proof_tol(value: float) -> float:
             """The gap that still counts as none."""

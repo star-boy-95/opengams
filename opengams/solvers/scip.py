@@ -32,7 +32,7 @@ from opengams.ir import (
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar, sigmoid
 from opengams.solvers.base import SolverBackend
-from opengams.solvers.duality import LIMIT, solve_and_confirm
+from opengams.solvers.duality import solve_and_confirm
 from opengams.solvers.external import (
     _clean_zero,
     _compute_obj_shift,
@@ -674,8 +674,7 @@ class SCIPSolver(SolverBackend):
         if not self.is_available():
             raise SolverError("pyscipopt is not installed (pip install 'opengams[scip]')")
         if problem.problem_type in _LINEAR_TYPES:
-            # Its tolerance is always 1e-9
-            result = solve_and_confirm(problem, self._solve_raw, 1e-3 * LIMIT) if self.prove else self._solve_raw(problem)
+            result = solve_and_confirm(problem, self._solve_raw, tolerance=1e-8) if self.prove else self._solve_raw(problem)
             return self._apply_misjudged_gate(problem, result)
         return without_large_offsets(problem, self._solve_nonlinear_gated)
 
