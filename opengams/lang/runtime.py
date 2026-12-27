@@ -371,7 +371,7 @@ class GAMSRuntime:
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
-        self.record_solve = (lambda record: self.ctx.solves.append(record)) if record_solve is None else record_solve
+        self.record_solve = record_solve
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
         self.grid = SolveGrid(self._load_solution, self._count_error)
@@ -2742,7 +2742,7 @@ class GAMSRuntime:
             )
             msym.last_problem, msym.last_result = problem, result
             msym.results = self._solve_results(job, result)
-            self.record_solve(SolveRecord(stmt.line, stmt.model_name, problem, result))
+            (self.record_solve or self.ctx.solves.append)(SolveRecord(stmt.line, stmt.model_name, problem, result))
             return
 
         if job.link in ASYNC_LINKS:
@@ -2782,7 +2782,7 @@ class GAMSRuntime:
         # another solve may have been submitted meanwhile
         msym.results = {**self._solve_results(job, result), **{k: msym.results[k] for k in ("number", "handle")}}
         if not job.collected:
-            self.record_solve(SolveRecord(job.line, job.model, problem, result))
+            (self.record_solve or self.ctx.solves.append)(SolveRecord(job.line, job.model, problem, result))
         job.collected = True
 
         # Write the solver's final point back into the symbol tables (.l, .m), feasible or not, as GAMS
