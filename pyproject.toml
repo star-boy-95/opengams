@@ -61,7 +61,7 @@ clarabel = [
     "scipy>=1.11",
 ]
 ipopt = [
-    "opengams-ipopt>=0.4.0; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "opengams-ipopt>=0.4.1; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     "cyipopt>=1.4; (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')) and (sys_platform != 'win32' or platform_machine != 'AMD64')",
     "numpy>=1.24",
 ]
@@ -71,7 +71,7 @@ excel = [
 manage = [
     "scipy>=1.11",
     "highspy>=1.7",
-    "opengams-ipopt>=0.4.0; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "opengams-ipopt>=0.4.1; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     "cyipopt>=1.4; (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')) and (sys_platform != 'win32' or platform_machine != 'AMD64')",
     "numpy>=1.24",
     "openpyxl>=3.1",
@@ -86,7 +86,7 @@ all = [
     "highspy>=1.7",
     "pyscipopt>=5.0",
     "clarabel>=0.9",
-    "opengams-ipopt>=0.4.0; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
+    "opengams-ipopt>=0.4.1; (sys_platform == 'darwin' and platform_machine == 'arm64') or (sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')) or (sys_platform == 'win32' and platform_machine == 'AMD64')",
     "cyipopt>=1.4; (sys_platform != 'darwin' or platform_machine != 'arm64') and (sys_platform != 'linux' or (platform_machine != 'x86_64' and platform_machine != 'aarch64')) and (sys_platform != 'win32' or platform_machine != 'AMD64')",
     "numpy>=1.24",
     "openpyxl>=3.1",

@@ -1,6 +1,6 @@
 # Getting Started with OpenGAMS
 
-This guide walks through installing **OpenGAMS (`v0.4.0`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
+This guide walks through installing **OpenGAMS (`v0.4.1`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
 
 For exact compatibility notes on every directive, option, and model status code, see [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md).
 
@@ -23,7 +23,7 @@ Install optional extras when you want faster external solvers, Excel support, or
 | `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
 | `opengams[scip]` | `pyscipopt>=5.0` | Global LP, MIP, QCP, NLP, MIQCP, and MINLP models |
 | `opengams[clarabel]` | `clarabel>=0.9`, `scipy>=1.11` | Interior-point LP, RMIP, and convex QCP (including SOC quadratic constraints) |
-| `opengams[ipopt]` | `opengams-ipopt>=0.4.0` (`cyipopt>=1.4` where no wheel exists), `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations |
+| `opengams[ipopt]` | `opengams-ipopt>=0.4.1` (`cyipopt>=1.4` where no wheel exists), `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations |
 | `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
 | `opengams[manage]` | `solvers` + `ipopt` + `excel` | MANAGE-WB workflow stack |
 | `opengams[all]` | `solvers` + `scip` + `clarabel` + `ipopt` + `excel` | All optional solver and Excel extras |

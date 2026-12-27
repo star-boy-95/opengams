@@ -10,13 +10,13 @@ An open-source, MIT-licensed, zero-dependency implementation of the **General Al
 ## Why OpenGAMS?
 
 - **Run existing `.gms` models with zero core dependencies.** Requires only Python 3.10+ for parsing, preprocessing, sparse execution, binary GDX v7, built-in solvers, `.lst` listings, and Studio.
-- **Zero silent wrong answers.** Every `LP`, `MIP`, `NLP`, `CNS`, `MCP`, and `MINLP` result is verified against the model as written — using exact rational arithmetic and outward-rounded interval arithmetic rather than trusting floating-point solver tolerances.
+- **Results are checked, not trusted.** Every `LP`, `MIP`, `NLP`, `CNS`, `MCP`, and `MINLP` solution is verified against the model as written — using exact rational arithmetic and outward-rounded interval arithmetic rather than trusting floating-point solver tolerances. For nonlinear models, that a feasible point is also a *local optimum* is a numerical check, not a proof, and [can fail in rare cases](https://github.com/star-boy-95/opengams/blob/main/docs/FEATURE_SUPPORT.md#ipopt-local-minima).
 - **Opt-in scale when you need it.** Drop in `highspy`, `scipy`, `pyscipopt`, `clarabel`, `glpsol`, `ipopt`, `bonmin`, or `openpyxl` extras whenever models grow into thousands of variables and equations.
 - **Safe by default.** External execution (`$call`, `execute`, embedded Python/Connect) requires explicit `--allow-exec`, and **OpenGAMS Studio** runs sandboxed on loopback with CSRF and DNS-rebinding defenses.
 
 ## Feature Overview
 
-| Capability | OpenGAMS `v0.4.0` |
+| Capability | OpenGAMS `v0.4.1` |
 | --- | --- |
 | **Model Types** | `LP`, `MIP`, `RMIP`, `NLP`, `DNLP`, `QCP`, `CNS`, `MCP`, `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP` |
 | **Built-in Solvers (zero deps)** | Two-Phase Simplex (`simplex`), Branch-and-Bound MIP (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`), Branch-and-Bound MINLP/MIQCP (`minlp`), Semismooth Newton MCP/CNS (`mcp`) |
