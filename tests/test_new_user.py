@@ -118,7 +118,8 @@ class ClosedPipeTests(TempDirTest):
                 raise self.error
 
         class NoFileno(Broken):
-            fileno = None
+            def fileno(self) -> int:
+                raise io.UnsupportedOperation("fileno")
 
         for platform, error, expected in (
             (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
