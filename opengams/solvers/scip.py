@@ -32,7 +32,7 @@ from opengams.ir import (
     without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar, sigmoid
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.base import SolverBackend, interruptible
 from opengams.solvers.duality import confirm
 from opengams.solvers.external import (
     _clean_zero,
@@ -835,11 +835,16 @@ class SCIPSolver(SolverBackend):
             scip_cons[eq.row] = cons
 
         try:
-            model.optimize()
+            if hasattr(model, "optimizeNogil"):
+                # SCIP's own handler of Ctrl-C prints, which can crash if it interrupts malloc
+                _set_param_safe(model, "setBoolParam", "misc/catchctrlc", False)
+                interruptible(model.optimizeNogil, stop=model.interruptSolve)
+            else:  # PySCIPOpt before 5.5 lets nothing else run
+                model.optimize()
         except Exception as exc:
             raise SolverError(f"SCIP optimization failed: {exc}") from exc
         if model.getStatus() == "userinterrupt":
-            signal.raise_signal(signal.SIGINT)  # SCIP takes Ctrl-C for itself while it works
+            signal.raise_signal(signal.SIGINT)  # there SCIP takes Ctrl-C for itself
 
         return _interpret_scip_result(
             problem=problem,
