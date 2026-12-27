@@ -149,10 +149,14 @@ def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[No
                 break
             except FileNotFoundError:  # the last holder is removing the folder
                 continue
-            except (OSError, runner.RunnerError) as exc:
+            except OSError:
+                with suppress(OSError):  # unless there is anything in it
+                    folder.rmdir()
+                raise
+            except runner.RunnerError:
                 if fresh:
                     _remove(own)
-                if jobs > 1 or isinstance(exc, OSError):
+                if jobs > 1:
                     raise
                 yield  # without a lock, as OpenGAMS 0.4.1
                 return
