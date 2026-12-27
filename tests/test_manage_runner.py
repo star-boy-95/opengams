@@ -9,16 +9,16 @@ from __future__ import annotations
 
 import errno
 import hashlib
+import io
 import json
-import multiprocessing
 import os
-import queue
 import signal
+import subprocess
+import sys
 import tempfile
+import time
 import tracemalloc
 import unittest
-from concurrent.futures import Future
-from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -653,7 +653,8 @@ class TestParallelManage(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.project = _build_synthetic_project(Path(tmp.name), flat_curv="1e-4")
+        # Many models do not quote the paths they build, so a space must not reach them.
+        self.project = _build_synthetic_project(Path(tmp.name) / "my dir", flat_curv="1e-4")
         self.options = dict(country="SYN", to_year=2016, trust_model=True, skip_preflight=True)
 
     def _append_run_code(self, code: str) -> None:
@@ -831,69 +832,209 @@ $endif
         self.assertNotIn("jobs", provenance["settings"])
         self.assertNotIn("scenario:extra", provenance["steps"])
 
-    def test_mock_pool_commits_in_order_and_resumes_after_failure(self) -> None:
+    def test_results_are_published_in_order_and_resumed_after_a_failure(self) -> None:
+        # Each scenario waits for the file of the next one, so they finish in reverse order.
+        self._append_run_code("""
+$iftheni %task%==Baseline
+$call echo 7 > %gams.scrdir%probe.txt
+$else
+scalar probe /
+$include %gams.scrdir%probe.txt
+/;
+$endif
+$iftheni %shk_file%==first
+$call sh -c 'i=0; until [ -e ../../../../middle ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done'
+$endif
+$iftheni %shk_file%==numtest
+$call sh -c 'i=0; until [ -e ../../../../last ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done; touch ../../../../middle'
+$if not exist "../../../../fixed" $abort synthetic scenario failure
+$endif
+$iftheni %shk_file%==extra
+$call touch ../../../../last
+$endif
+""")
+        with self.assertRaisesRegex(OpenGAMSError, "synthetic scenario failure"):
+            run_project(self.project, scenarios=("first", "numtest", "extra"), jobs=3, **self.options)
+        run_dir, = (self.project / "runs").iterdir()
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual(state["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:first"]["status"], "completed")
+        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
+        self.assertFalse((run_dir / "outputs" / "scenario_extra.gdx").exists())
+        self.assertFalse((run_dir / ".workers").exists())
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        self.assertEqual(provenance["settings"]["jobs"], 3)
+        self.assertNotIn("scenario:extra", provenance["steps"])
+
+        (self.project / "fixed").touch()
+        resumed = run_project(self.project, resume_dir=run_dir, **self.options)
+        self.assertEqual(list(resumed.scenario_gdxs), ["first", "numtest", "extra"])
+        self.assertTrue(resumed.steps["scenario:first"].resumed_from_checkpoint)
+        self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
+
+    def _start_blocked_run(self) -> tuple[subprocess.Popen[str], list[int]]:
+        """Start three scenarios with two workers from a plain script; return it and the processes of both workers."""
+        self._append_run_code("""
+$iftheni not %task%==Baseline
+$ifthen not exist "../../../../go"
+$call sh -c 'echo $PPID $$ > ../../../../%shk_file%.tmp; mv ../../../../%shk_file%.tmp ../../../../%shk_file%.pids; exec sleep 100'
+$endif
+$endif
+""")
+        script = self.project / "run_it.py"  # without a __main__ guard, on purpose
+        script.write_text(
+            f"import sys; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\ntry:\n"
+            f"    main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
+            "          '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
+            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    sys.stdin.read()\n    raise\n"
+        )
+        temporary = self.project / "temporary"
+        temporary.mkdir()
+        run = subprocess.Popen(
+            [sys.executable, str(script)], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            start_new_session=True, env={**os.environ, "TMPDIR": str(temporary)},
+        )
+        self.addCleanup(run.communicate)
+        self.addCleanup(run.kill)
+        files = [self.project / "one.pids", self.project / "two.pids"]
+        self._wait_until(lambda: run.poll() is not None or all(f.exists() for f in files))
+        return run, [int(pid) for f in files for pid in f.read_text().split()]
+
+    def _wait_until(self, condition) -> None:
+        deadline = time.monotonic() + 60
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, "condition not met in time")
+            time.sleep(0.01)
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        status = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+        return bool(status) and not status.startswith("Z")
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_workers_end_with_a_killed_parent_and_the_run_resumes(self) -> None:
+        run, pids = self._start_blocked_run()
+        run.kill()
+        self._wait_until(lambda: not any(map(self._alive, pids)))
+        self.assertFalse((self.project / "three.pids").exists())
+        run_dir, = (self.project / "runs").iterdir()
+        self.assertTrue(list((run_dir / ".workers").glob("*.lock")))
+        (self.project / "go").touch()
+        resumed = run_project(self.project, resume_dir=run_dir, **dict(self.options, to_year=2015))
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
+        self.assertFalse((run_dir / ".workers").exists())
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
+        run, pids = self._start_blocked_run()
+        os.killpg(run.pid, signal.SIGINT)
+        assert run.stderr is not None
+        message = next(line for line in run.stderr if line.startswith("Waiting for"))
+        self.assertIn("scenario:one, scenario:two to finish", message)
+        self.assertTrue(all(map(self._alive, pids)))
+        os.killpg(run.pid, signal.SIGINT)
+        self.assertIn("stopped\n", run.stderr)
+        self.assertFalse(any(map(self._alive, pids)))
+        run.communicate(timeout=30)
+        self.assertEqual(run.returncode, -signal.SIGINT)
+        self.assertFalse((self.project / "three.pids").exists())
+        self.assertEqual(list((self.project / "temporary").iterdir()), [])
+        run_dir, = (self.project / "runs").iterdir()
+        self.assertFalse((run_dir / ".workers").exists())
+        self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
+
+    @unittest.skipIf(os.name == "nt", "needs a POSIX shell")
+    def test_cli_names_the_scenario_whose_worker_died(self) -> None:
+        from opengams.cli import main
+
+        self._append_run_code("""
+$iftheni %shk_file%==numtest
+$call sh -c '[ -d ../../.workers ] || exit 0; echo $$ > ../../../../program; kill -9 $PPID; exec sleep 100'
+$endif
+$iftheni %shk_file%==first
+$call sh -c '[ -d ../../.workers ] || exit 0; i=0; until [ -e ../../.workers/dead ] || [ $i -gt 3000 ]; do i=$((i+1)); sleep 0.01; done'
+$endif
+""")
+        from opengams.manage import workers
+
+        lost = workers._lost
+
+        def signal_death(name: str, code: int) -> str:
+            run_dir, = (self.project / "runs").iterdir()
+            (run_dir / ".workers" / "dead").touch()  # the first scenario still runs when the second one dies
+            return lost(name, code)
+
+        with mock.patch.object(workers, "_lost", signal_death), mock.patch("sys.stderr", io.StringIO()) as stderr:
+            status = main(["manage", "run", str(self.project), "--country", "SYN", "--to", "2015", "--jobs", "2",
+                           "--scenarios", "first,numtest,extra", "--trust-model", "--skip-preflight"])
+        self.assertEqual(status, 2)
+        self.assertFalse(self._alive(int((self.project / "program").read_text())))
+        self.assertIn("OpenGAMS Error: The process that ran scenario:numtest ended unexpectedly (exit code -9).",
+                      stderr.getvalue())
+        run_dir, = (self.project / "runs").iterdir()
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual({name: step["status"] for name, step in state["steps"].items() if ":" in name},
+                         {"scenario:first": "completed", "scenario:numtest": "failed", "scenario:extra": "pending"})
+        self.assertFalse((run_dir / "workspace_scenarios" / "extra").exists())  # not started after the failure
+        self.assertFalse((run_dir / ".workers").exists())
+
+    def test_old_workers_block_a_resume(self) -> None:
+        from opengams.manage.workers import _lock, remove_old_workers
+
+        folder = self.project / ".workers"
+        folder.mkdir()
+        held = _lock(folder / "1.lock")
+        assert held is not None
+        with self.assertRaisesRegex(RunnerError, "still works in"):
+            remove_old_workers(self.project, seconds=0)
+        os.close(held)
+        remove_old_workers(self.project, seconds=0)
+        self.assertFalse(folder.exists())
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX permissions")
+    def test_finished_parallel_run_can_be_resumed(self) -> None:
         from opengams.manage import runner
 
         self._append_run_code("""
 $iftheni %task%==Baseline
-execute_unload '%gams.scrdir%probe.gdx', shock_val;
-$else
-$if not exist "%gams.scrdir%probe.gdx" $abort missing scratch on resume
+$call sh -c 'mkdir %gams.scrdir%fixed; echo 1 > %gams.scrdir%fixed/f; chmod 555 %gams.scrdir%fixed'
 $endif
 """)
-        events = queue.Queue()
-        submissions = []
-        execution_order = []
-        real_execute = runner._execute_step
+        options = dict(self.options, to_year=2015, jobs=2)
+        replace = runner._replace_folder
 
-        class ReversePool:
-            def submit(self, fn, *args):
-                future = Future()
-                submissions.append((future, fn, args))
-                if len(submissions) == 3:
-                    for pending, work, worker_args in reversed(submissions):
-                        execution_order.append(worker_args[-1]["step_name"])
-                        pending.set_result(work(*worker_args))
-                return future
+        def stop(folder: Path, source: Any = None) -> None:
+            state = json.loads((folder.parent / STATE_FILENAME).read_text())
+            if state["status"] == "completed":
+                (folder / "late.txt").touch()
+                raise KeyboardInterrupt
+            replace(folder, source)
 
-        @contextmanager
-        def pool(jobs):
-            self.assertEqual(jobs, 2)
-            run_dir = next((self.project / "runs").iterdir())
-            state = json.loads((run_dir / STATE_FILENAME).read_text())
-            self.assertEqual(state["steps"]["baseline"]["status"], "completed")
-            with mock.patch.object(runner, "_worker_events", events):
-                yield ReversePool(), events
+        for interrupted in (False, True):
+            prior = set((self.project / "runs").glob("*"))
+            if interrupted:
+                with mock.patch.object(runner, "_replace_folder", stop), self.assertRaises(KeyboardInterrupt):
+                    run_project(self.project, **options)
+            else:
+                run_project(self.project, **options)
+            run_dir, = set((self.project / "runs").iterdir()) - prior
+            self.assertEqual((run_dir / ".baseline-scratch").exists(), interrupted)
+            resumed = run_project(self.project, resume_dir=run_dir, **dict(options, trust_model=False))
+            self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))
+            self.assertEqual([p.name for p in run_dir.glob(".*")], [])
 
-        def fail_middle(**kwargs):
-            if kwargs["step_name"] == "scenario:numtest":
-                raise RunnerError("synthetic scenario failure")
-            return real_execute(**kwargs)
+    def test_names_that_differ_only_in_case_run_one_after_the_other(self) -> None:
+        with mock.patch("opengams.manage.runner.Workers", side_effect=AssertionError("ran in parallel")):
+            result = run_project(self.project, scenarios=("extra", "Extra"), jobs=2, **self.options)
+        self.assertEqual(list(result.scenario_gdxs), ["extra", "Extra"])
 
-        with (
-            mock.patch.object(runner, "_worker_pool", pool),
-            mock.patch.object(runner, "_execute_step", side_effect=fail_middle),
-            self.assertRaisesRegex(RunnerError, "synthetic scenario failure"),
-        ):
-            run_project(self.project, scenarios=("none", "numtest", "extra"), jobs=2, **self.options)
-
-        self.assertEqual(execution_order, ["scenario:extra", "scenario:numtest", "scenario:none"])
-        run_dir = next((self.project / "runs").iterdir())
-        state = json.loads((run_dir / STATE_FILENAME).read_text())
-        self.assertEqual(state["status"], "failed")
-        self.assertEqual(state["steps"]["scenario:none"]["status"], "completed")
-        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
-        self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
-        self.assertFalse((run_dir / "outputs" / "scenario_extra.gdx").exists())
-        self.assertFalse(list(run_dir.glob(".scenarios-*")))
-        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
-        self.assertEqual(provenance["settings"]["jobs"], 2)
-        self.assertNotIn("scenario:extra", provenance["steps"])
-
-        resumed = run_project(self.project, resume_dir=run_dir, **self.options)
-        self.assertEqual(list(resumed.scenario_gdxs), ["none", "numtest", "extra"])
-        self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
-        self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
+    def test_log_of_the_model_arrives_in_the_parent(self) -> None:
+        self._append_run_code("\n$log note from %task% %shk_file%\n")
+        with self.assertLogs("opengams", "INFO") as logs:
+            run_project(self.project, scenarios=("one", "two"), jobs=2, **dict(self.options, to_year=2015))
+        notes = {record.getMessage() for record in logs.records}
+        self.assertLessEqual({"note from Simulation one", "note from Simulation two"}, notes)
 
     def test_parallel_failure_preserves_source_error_and_resumes(self) -> None:
         marker = self.project.parent / "abort-scenario"
@@ -929,11 +1070,9 @@ $endif
 
         previous = signal.signal(signal.SIGINT, signal.default_int_handler)
         self.addCleanup(signal.signal, signal.SIGINT, previous)
-        children = {child.pid for child in multiprocessing.active_children()}
         with self.assertRaises(KeyboardInterrupt):
             run_project(self.project, scenarios=("numtest", "extra"), jobs=2,
                         progress_callback=interrupt, **self.options)
-        self.assertFalse({child.pid for child in multiprocessing.active_children()} - children)
         (run_dir,) = (self.project / "runs").iterdir()
         self._assert_parallel_resume(run_dir, "interrupted")
 
@@ -942,7 +1081,7 @@ $endif
         self.assertEqual(state["status"], status)
         self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
         self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
-        self.assertFalse(list(run_dir.glob(".scenarios-*")))
+        self.assertFalse((run_dir / ".workers").exists())
         self.assertTrue((run_dir / ".baseline-scratch").is_dir())
         resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
         self.assertEqual(resumed.status, "completed")
@@ -952,7 +1091,7 @@ $endif
         for scenario in resumed.scenario_gdxs:
             self.assertFalse(resumed.steps[f"scenario:{scenario}"].resumed_from_checkpoint)
 
-    def test_real_spawn_matches_serial_scenarios_and_sensitivity(self) -> None:
+    def test_parallel_matches_serial_scenarios_and_sensitivity(self) -> None:
         events = []
         serial_events = []
         options = dict(
@@ -1001,12 +1140,17 @@ $endif
         self.assertEqual(parallel.sam_sensitivity.to_dict(), serial.sam_sensitivity.to_dict())
 
     def test_jobs_option_and_validation(self) -> None:
-        from opengams.cli import build_parser
+        from opengams.cli import build_parser, main
 
         parser = build_parser()
         self.assertEqual(parser.parse_args(["manage", "run", "."]).jobs, 1)
         for flag in ("-j", "--jobs"):
-            self.assertEqual(parser.parse_args(["manage", "run", ".", flag, "1"]).jobs, 1)
+            self.assertEqual(parser.parse_args(["manage", "run", ".", flag, "3"]).jobs, 3)
+        self.assertTrue(parser.parse_args(["manage", "run", ".", "--j"]).json)  # accepted for --json before --jobs
+        with mock.patch("opengams.manage.runner.run_project", side_effect=RunnerError("stop")) as run:
+            with mock.patch("sys.stderr"):
+                main(["manage", "run", str(self.project), "-j", "3"])
+        self.assertEqual(run.call_args.kwargs["jobs"], 3)
         with self.assertRaisesRegex(RunnerError, "positive integer"):
             run_project(self.project, jobs=0, **self.options)
         self.assertFalse((self.project / "runs").exists())

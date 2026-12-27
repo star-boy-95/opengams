@@ -10,7 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
-- MANAGE runs serially by default. Opt in to multiple processes for independent scenarios and sensitivity draws with `--jobs 2` or higher. Parallel scenarios retain baseline-relative paths and receive isolated copies of baseline scratch files. Refs #91.
+- `opengams manage run --jobs 2` (or `-j 2`) runs independent scenarios and sensitivity draws at the same time, each in its own process with its own copy of the baseline scratch files. The default stays one after the other. See the [guide](docs/MANAGE_GUIDE.md#run-scenarios-at-the-same-time--j). Refs #91.
 
 ## [0.4.1] - 2026-12-27
 

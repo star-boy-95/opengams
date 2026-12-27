@@ -580,9 +580,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m_run.add_argument(
         "-j", "--jobs", type=int, default=1,
-        help="Maximum workers for scenarios and sensitivity draws (default: 1). "
-             "Use 2 or more only for independent scenarios. On failure, later scenarios "
-             "may have already run and their side effects can repeat on resume.",
+        help="Run up to this many scenarios or sensitivity draws at the same time (default: 1). "
+             "Use 2 or more only if no scenario needs the results of another. On failure, later "
+             "scenarios may have run already, and --resume runs them again.",
     )
     p_m_run.add_argument("--sam", default=None, help="Path to a custom country SAM (.xlsx or .gdx)")
     p_m_run.add_argument("--reference-dir", default=None, help="Directory with optional reference macro.csv / sector_output_xp.csv")
@@ -599,6 +599,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_m_run.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
     p_m_run.add_argument("--json", action="store_true", help="Print structured JSON run result")
+    # --jobs would otherwise make this accepted abbreviation of --json ambiguous.
+    p_m_run.add_argument("--j", dest="json", action="store_true", help=argparse.SUPPRESS)
     p_m_run.set_defaults(func=_cmd_manage_run)
 
     p_m_tpl = manage_sub.add_parser("sam-template", help="Generate a starter Excel SAM workbook template")

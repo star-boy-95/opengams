@@ -70,34 +70,40 @@ Common options:
 - `--country GHA` — override default country/region code
 - `--to 2050` — override final simulation year
 - `--scenarios none,numtest` — comma-separated scenario list (runs after baseline)
-- `--jobs 2` or `-j 2` — opt in to up to two worker processes for scenarios and sensitivity draws
+- `--jobs 2` or `-j 2` — run up to two scenarios at the same time (see [Run Scenarios at the Same Time](#run-scenarios-at-the-same-time--j))
 - `--sam ./inputs/my_country_sam.xlsx` — run with a custom country SAM
 - `--reference-dir ./ref_csvs` — compare outputs against reference `macro.csv` / `sector_output_xp.csv`
 - `--resume ./my-manage-project/runs/<run_id>` — resume an interrupted run from completed step checkpoints (resumes cleanly after interruption during scenarios or failed steps; if a run was hard-killed with `SIGKILL` mid-`data` or mid-`baseline` leaving partial workspace outputs, `--resume` refuses and revokes stored consent, so start a fresh run and re-confirm consent)
 - `--sam-sensitivity` — run optional deterministic flat-valley SAM perturbation diagnostics (informational)
 - `--json` — emit structured JSON output for automation
 
-MANAGE runs serially by default. Data preparation and the main baseline also
-run serially when you opt in with `--jobs 2` or higher. Workers use one
-BLAS/OpenMP thread each. Asynchronous solves with `solvelink = 3` can still
-start their own solve threads inside each worker. Only use multiple workers
-for independent scenarios.
-Each parallel scenario and sensitivity draw gets its own temporary copy of the
-files this run's data and baseline steps left in `%gams.scrdir%`. If your model
-creates symlinks in baseline scratch, start a new run with `-j 1`.
-MANAGE keeps the baseline scratch checkpoint after a failure or interruption
-and removes it when the run completes. An earlier serial run's process scratch is unavailable
-when switching to parallel mode on resume. Start the run in parallel mode if
-the scenarios need those files.
+### Run Scenarios at the Same Time (`-j`)
 
-The parent publishes scenario artifacts and checkpoints in the requested order.
-With multiple workers, later scenarios may already have run and populated
-their workspaces when an earlier scenario fails. Resume reuses
-completed checkpoints and reruns unpublished scenarios, so their side effects
-can repeat. After a failure or normal interruption, shutdown waits for workers
-that have already started. Sensitivity draws are reported in their original
-seed order and are rerun together on resume. When draws run in parallel,
-progress callbacks also receive a `sensitivity_draw_completed` event per draw.
+Normally, OpenGAMS runs one scenario after the other. With `-j 2` it runs two at the same time, with `-j 3` three, and so on:
+
+```bash
+opengams manage run ./my-manage-project --trust-model --scenarios none,numtest,carbon -j 2
+```
+
+Your model gives the same results either way, except in the cases listed under "Time limits" and "When not to use it".
+
+**When it helps.** Only scenarios and the draws of `--sam-sensitivity` run at the same time. Data preparation and the baseline always run one after the other. With a single scenario and no sensitivity draws, `-j` saves nothing. Two scenarios of equal length take about half as long together, if the computer has the cores and memory for both.
+
+**Which number to choose.** Start with `-j 2`.
+
+- *Cores:* do not use more than the number of processor cores in your computer. More makes every scenario slower.
+- *Memory:* each scenario running at the same time needs as much memory as a whole run of its own. If one run needs 3 GB, `-j 4` needs about 12 GB. If memory runs out, the system can end one of the scenarios. OpenGAMS then names it and stops. Continue with `--resume` and a smaller number.
+- *Time limits:* `reslim`, the time limit of a solve, counts time on the clock, not work done. When scenarios share cores, each solve takes longer and can hit a limit that it meets when it runs alone. Its result is then different. If your model sets a tight `reslim`, raise it or do not use `-j`.
+
+**When not to use it.** Every scenario must depend only on the baseline. Do not use `-j` if a scenario reads what another scenario wrote, or if several scenarios write to the same file outside their own folder.
+
+**If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again.
+
+**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`.
+
+**Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). OpenGAMS keeps these files in the run folder until the run is complete. A run started without `-j` does not keep them. If your scenarios need them, do not add `-j` when you resume such a run; start a new one. If your model creates symbolic links in the scratch folder, `-j` stops with a message; use `-j 1`.
+
+Details for programmers: each scenario or draw is a separate process with one BLAS/OpenMP thread. Asynchronous solves (`solvelink = 3`) can start further threads in it. Sensitivity draws are reported in seed order, are all repeated on resume, and send a `sensitivity_draw_completed` progress event each. If the main process is killed, its scenarios end too, and `--resume` waits until they have.
 
 ### Pinned Execution Consent (`--trust-model`)
 

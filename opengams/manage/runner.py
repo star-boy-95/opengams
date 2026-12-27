@@ -17,19 +17,13 @@ import ctypes
 import importlib
 import json
 import math
-import multiprocessing
 import os
-import pickle
-import queue
 import random
 import re
 import secrets
 import shutil
-import signal
 import tempfile
-import threading
 import time
-from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -70,6 +64,7 @@ from opengams.manage.trust import (
     raise_unreadable,
     revoke_trust,
 )
+from opengams.manage.workers import Workers, remove_old_workers
 from opengams.solvers.registry import solve_problem
 
 STATE_FILENAME = "state.json"
@@ -361,65 +356,6 @@ def _single_thread_blas_openmp() -> Iterator[None]:
 def _validate_jobs(jobs: int) -> None:
     if type(jobs) is not int or jobs < 1:
         raise RunnerError("--jobs must be a positive integer")
-
-
-_worker_events: Any = None
-
-
-def _initialize_worker(events: Any) -> None:
-    global _worker_events
-    _worker_events = events
-    signal.signal(signal.SIGINT, signal.SIG_IGN)
-    for var in _SINGLE_THREAD_ENV_VARS:
-        os.environ[var] = "1"
-
-
-@contextmanager
-def _worker_pool(jobs: int) -> Iterator[tuple[ProcessPoolExecutor, Any]]:
-    context = multiprocessing.get_context("spawn")
-    events = context.Queue()
-    try:
-        pool = ProcessPoolExecutor(
-            max_workers=jobs, mp_context=context, initializer=_initialize_worker, initargs=(events,)
-        )
-        try:
-            yield pool, events
-        finally:
-            # Keep draining while the child queue feeders and executor shut down.
-            # Unread events can otherwise block worker exit.
-            def drain() -> None:
-                while events.get() is not None:
-                    pass
-
-            drainer = threading.Thread(target=drain)
-            drainer.start()
-            try:
-                pool.shutdown(wait=True, cancel_futures=True)
-            finally:
-                events.put(None)
-                drainer.join()
-    finally:
-        events.close()
-
-
-def _await_scenario(
-    future: Future, events: Any, on_progress: Callable[[ProgressEvent], Any],
-    step_name: str, delivered: set[str],
-) -> tuple[StepResult, Optional[ProgressEvent], Optional[bytes]]:
-    # A result can arrive before its progress events on the separate queue.
-    while step_name not in delivered:
-        if future.done():
-            future.result()  # Surface executor failures even if no marker was sent.
-        try:
-            event = events.get(timeout=0.1)
-        except queue.Empty:
-            continue
-        if isinstance(event, str):
-            delivered.add(event)
-        else:
-            on_progress(event)
-    delivered.remove(step_name)
-    return future.result()
 
 
 def _validate_safe_identifier(value: str, label: str) -> str:
@@ -1340,64 +1276,56 @@ def _execute_step(
 
 
 @contextmanager
-def _isolated_scratch(baseline_scratch: Optional[Path]) -> Iterator[None]:
-    with tempfile.TemporaryDirectory(prefix="opengams-worker-") as scratch:
-        if baseline_scratch is not None:
-            shutil.copytree(baseline_scratch, scratch, dirs_exist_ok=True)
+def _isolated_scratch(checkpoint: Path, parent: Optional[Path] = None) -> Iterator[str]:
+    """Run the model with a temporary scratch folder of its own that starts as a copy of ``checkpoint``."""
+    with tempfile.TemporaryDirectory(prefix="opengams-", dir=parent) as scratch:
+        if checkpoint.is_dir():
+            shutil.copytree(checkpoint, scratch, dirs_exist_ok=True)
         with preprocessor.use_scratch_dir(scratch):
-            yield
+            yield scratch
+
+
+def _replace_folder(folder: Path, source: Optional[Path] = None) -> None:
+    """Make ``folder`` a copy of ``source``, or remove it. An interruption never leaves half a folder in place."""
+    if source is None and not folder.exists():
+        return
+    with tempfile.TemporaryDirectory(prefix=".discarded-", dir=folder.parent, ignore_cleanup_errors=True) as aside:
+        new, old = Path(aside) / "new", Path(aside) / "old"
+        if source is not None:
+            shutil.copytree(source, new, symlinks=True)  # a symlink is refused later, by name
+        if folder.exists():
+            folder.replace(old)
+        if source is not None:
+            new.replace(folder)
 
 
 def _run_scenario_worker(
-    source: Path, workdir: Path, artifacts: Path, baseline_scratch: Path, step_args: dict[str, Any]
-) -> tuple[StepResult, Optional[ProgressEvent], Optional[bytes]]:
-    completed = None
-    failure = None
+    source: Path, workdir: Path, artifacts: Path, baseline_scratch: Path, scratch: Path,
+    step_args: dict[str, Any], *, on_event: Callable[[ProgressEvent], Any],
+) -> tuple[StepResult, ProgressEvent]:
+    events: list[ProgressEvent] = []
 
     def progress(event: ProgressEvent) -> None:
-        nonlocal completed
-        if event.event == "step_completed":
-            completed = event
-        else:
-            _worker_events.put(event)
+        # The parent reports the end of a step after it has published the results.
+        (events.append if event.event == "step_completed" else on_event)(event)
 
-    try:
-        _copy_clean_workspace(source, workdir)
-        with _isolated_scratch(baseline_scratch):
-            result, _, _ = _execute_step(
-                **step_args, workdir=workdir, logs_dir=artifacts / "logs",
-                outputs_dir=artifacts / "outputs", progress_callback=progress,
-            )
-    except Exception as exc:
-        result = getattr(exc, "step_result", None)
-        if result is None:
-            result = StepResult(step=step_args["step_name"], status="failed", wall_seconds=0.0,
-                                error=str(exc) or type(exc).__name__)
-        if isinstance(exc, OpenGAMSError):
-            attributes = vars(exc).copy()
-            attributes.pop("step_result", None)
-            # Keep the rendered args and source details without pickling the exception itself.
-            # Its constructor may expect different arguments, and custom state may be unpicklable.
-            with suppress(Exception):
-                failure = pickle.dumps((type(exc), exc.args, attributes))
-        elif isinstance(exc, OSError):
-            # OSError's pickle format preserves filesystem details outside of args.
-            with suppress(Exception):
-                failure = pickle.dumps(exc.with_traceback(None))
-    finally:
-        _worker_events.put(step_args["step_name"])
-    return result, completed, failure
+    _copy_clean_workspace(source, workdir)
+    with _isolated_scratch(baseline_scratch, scratch):
+        result, _, _ = _execute_step(
+            **step_args, workdir=workdir, logs_dir=artifacts / "logs",
+            outputs_dir=artifacts / "outputs", progress_callback=progress,
+        )
+    return result, events[0]
 
 
-def _publish_worker_file(path: Optional[str], directory: Path) -> Optional[str]:
-    if path is None:
-        return None
-    source = Path(path)
-    target = directory / source.name
-    if not source.is_file():
-        return None
-    source.replace(target)
-    return str(target)
+def _publish_worker_files(result: StepResult, run_dir: Path) -> None:
+    for field_name, folder in (("log_path", "logs"), ("output_gdx", "outputs")):
+        path = getattr(result, field_name)
+        if path is not None:
+            source = Path(path)
+            # A failed step can name a log that could not be written.
+            published = source.is_file() or result.status == "completed"
+            setattr(result, field_name, str(source.replace(run_dir / folder / source.name)) if published else None)
 
 
 # ---------------------------------------------------------------------------
@@ -1702,16 +1630,18 @@ def _run_sensitivity_draw(
     }, pert_outputs
 
 
-def _run_parallel_sensitivity_draw(
+def _run_isolated_sensitivity_draw(
     draw: Callable[[int], tuple[dict[str, Any], dict[tuple[str, str], float]]],
-    baseline_scratch: Optional[Path],
+    baseline_scratch: Path,
     sens_root: Path,
     k: int,
+    scratch: Optional[Path] = None,
+    on_event: Any = None,
 ) -> tuple[dict[str, Any], dict[tuple[str, str], float]]:
     pert_dir = sens_root / f"pert_{k}"
     if pert_dir.exists():
         shutil.rmtree(pert_dir)
-    with _isolated_scratch(baseline_scratch):
+    with _isolated_scratch(baseline_scratch, scratch):
         return draw(k)
 
 
@@ -1814,14 +1744,15 @@ def run_sam_sensitivity(
     with ExitStack() as stack:
         parallel = jobs > 1 and count > 1
         if jobs > 1:
-            scratch = rdir / ".baseline-scratch"
-            draw = partial(_run_parallel_sensitivity_draw, draw, scratch if scratch.is_dir() else None, sens_root)
+            draw = partial(_run_isolated_sensitivity_draw, draw, rdir / ".baseline-scratch", sens_root)
+        names = [f"sensitivity draw {k + 1}" for k in range(count)]
         if parallel:
-            pool, _ = stack.enter_context(_worker_pool(min(jobs, count)))
-            futures = [pool.submit(draw, k) for k in range(count)]
+            workers = stack.enter_context(Workers(rdir, jobs, lambda event: None))
+            for k, name in enumerate(names):
+                workers.add(name, draw, k, workers.scratch)
 
-        for k in range(count):
-            record, pert_outputs = futures[k].result() if parallel else draw(k)
+        for k, name in enumerate(names):
+            record, pert_outputs = workers.result(name) if parallel else draw(k)
             pert_max_shift = 0.0
             for (sec, yr), nom_val in nominal_outputs.items():
                 if abs(nom_val) < min_level:
@@ -2160,6 +2091,11 @@ def run_project(
                 f"Cannot resume run {run_id}: model manifest changed since the run started "
                 f"({str(prior_manifest)[:12]} != {live_manifest_sha256[:12]}). Start a new run instead."
             )
+        remove_old_workers(run_dir)
+        for leftover in run_dir.glob(".discarded-*"):
+            shutil.rmtree(leftover, ignore_errors=True)
+        if state.get("status") == "completed":
+            _replace_folder(run_dir / ".baseline-scratch")  # the run was stopped while it removed this
         workspace_dir = run_dir / "workspace"
         if not workspace_dir.is_dir():
             _copy_clean_workspace(project.model_dir, workspace_dir)
@@ -2329,8 +2265,8 @@ def run_project(
 
     baseline_scratch = run_dir / ".baseline-scratch"
     isolated_scratch = baseline_scratch.is_dir() or jobs > 1
-    futures: dict[str, Future] = {}
-    delivered: set[str] = set()
+    own_scratch: Optional[str] = None  # of the data and baseline steps
+    workers: Optional[Workers] = None
     with ExitStack() as stack:
         for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
             prior = completed_checkpoint(step_name)
@@ -2406,52 +2342,38 @@ def run_project(
                 )
                 completed_event = None
                 if parallel_step:
-                    if not futures:
-                        baseline_scratch.mkdir(mode=0o700, exist_ok=True)
-                        staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".scenarios-", dir=run_dir)))
-                        pool, events = stack.enter_context(_worker_pool(min(jobs, len(parallel_scenarios))))
+                    if workers is None:
+                        workers = stack.enter_context(Workers(run_dir, jobs, parallel_progress))
                         for planned_index, name, scenario in parallel_scenarios:
-                            args = dict(step_args, step_index=planned_index, step_name=name, scenario=scenario)
                             # Models can refer to their own workspace by name as well as by depth.
                             assert scenario is not None
-                            futures[name] = pool.submit(
-                                _run_scenario_worker, workspace_dir, run_dir / "workspace_scenarios" / scenario,
-                                staging / str(planned_index), baseline_scratch, args,
+                            workers.add(
+                                name, _run_scenario_worker, workspace_dir, run_dir / "workspace_scenarios" / scenario,
+                                workers.folder / str(planned_index), baseline_scratch, workers.scratch,
+                                dict(step_args, step_index=planned_index, step_name=name, scenario=scenario),
                             )
-                    sres, completed_event, failure = _await_scenario(
-                        futures[step_name], events, parallel_progress, step_name, delivered
-                    )
-                    sres.log_path = _publish_worker_file(sres.log_path, logs_dir)
-                    sres.output_gdx = _publish_worker_file(sres.output_gdx, outputs_dir)
-                    if sres.status == "failed":
-                        if failure is None:
-                            error = RunnerError(sres.error or f"Step {step_name} failed")
-                        else:
-                            payload = pickle.loads(failure)
-                            if isinstance(payload, OSError):
-                                error = payload
-                            else:
-                                error_type, args, attributes = payload
-                                error = BaseException.__new__(error_type)
-                                BaseException.__init__(error, *args)
-                                vars(error).update(attributes)
-                        error.step_result = sres
-                        raise error
+                    try:
+                        sres, completed_event = workers.result(step_name)
+                    except BaseException as exc:
+                        if isinstance(partial_result := getattr(exc, "step_result", None), StepResult):
+                            _publish_worker_files(partial_result, run_dir)
+                        raise
+                    _publish_worker_files(sres, run_dir)
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
                 else:
                     with ExitStack() as step_stack:
-                        if isolated_scratch:
-                            if step_kind == "data" and resume_dir is not None and baseline_scratch.exists():
-                                shutil.rmtree(baseline_scratch)
-                            baseline_scratch.mkdir(mode=0o700, exist_ok=True)
-                            if step_kind == "scenario":
-                                step_stack.enter_context(_isolated_scratch(baseline_scratch))
-                            else:
-                                step_stack.enter_context(preprocessor.use_scratch_dir(str(baseline_scratch)))
+                        if isolated_scratch and step_kind == "scenario":
+                            step_stack.enter_context(_isolated_scratch(baseline_scratch))
+                        elif isolated_scratch and own_scratch is None:
+                            if step_kind == "data":
+                                _replace_folder(baseline_scratch)
+                            own_scratch = stack.enter_context(_isolated_scratch(baseline_scratch))
                         sres, _, out_gdx = _execute_step(
                             **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
                             progress_callback=progress_callback,
                         )
+                        if own_scratch is not None and step_kind != "scenario":
+                            _replace_folder(baseline_scratch, Path(own_scratch))
                 step_results[step_name] = sres
                 if step_kind == "baseline" and out_gdx is not None:
                     baseline_gdx = out_gdx
@@ -2629,8 +2551,8 @@ def run_project(
     if isolated_scratch:
         state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir, include_scratch=False)
     _atomic_write_json(run_dir / STATE_FILENAME, state)
-    if isolated_scratch and baseline_scratch.is_dir():
-        shutil.rmtree(baseline_scratch)
+    if isolated_scratch:
+        _replace_folder(baseline_scratch)
 
     _emit_progress(
         progress_callback,
