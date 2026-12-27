@@ -7,6 +7,7 @@ import atexit
 import contextvars
 import importlib
 import os
+import sys
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -96,8 +97,13 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
 
 
 def import_in_thread(name: str) -> Any:
-    """Import a module without Ctrl-C in between, which compiled ones turn into an ImportError, as if they were not installed."""
-    return interruptible(lambda: importlib.import_module(name), bool)
+    """Import a module so that no Ctrl-C arrives in it.
+
+    Compiled modules can turn that into an ImportError, as if they were not installed, and NumPy cannot be loaded twice.
+    """
+    if name not in sys.modules:
+        interruptible(lambda: importlib.import_module(name), bool)
+    return importlib.import_module(name)
 
 
 class InterruptibleLock:

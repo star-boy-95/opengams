@@ -39,7 +39,7 @@ from opengams.solvers._ipopt_capi import (
     ipopt_backend_info,
     load_ipopt_library,
 )
-from opengams.solvers.base import InterruptibleLock, SolverBackend, interruptible, remaining
+from opengams.solvers.base import InterruptibleLock, SolverBackend, import_in_thread, interruptible, remaining
 from opengams.solvers.mcp import mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
 
@@ -1020,6 +1020,7 @@ class IPOPTSolver(SolverBackend):
         return bool(ipopt_backend_info()["available"])
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
+        import_in_thread("numpy")
         with _LOCK:
             if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
                 return self._solve_in_units(problem).result

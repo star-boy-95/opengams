@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from unittest import mock
 
+from opengams.ir import ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers import base
 from opengams.solvers._ipopt_capi import load_ipopt_library
@@ -48,11 +49,11 @@ signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell starts backg
 
 def in_solver():  # called when a solver starts
     global wait
-    if wait is not None and os.name == "nt":
-        threading.Timer(wait, signal.raise_signal, [signal.SIGINT]).start()
-    elif wait is not None:
-        print("interrupt after", wait, flush=True)
-    wait = None
+    seconds, wait = wait, None
+    if seconds is not None and os.name == "nt":
+        threading.Timer(seconds, signal.raise_signal, [signal.SIGINT]).start()
+    elif seconds is not None:
+        print("interrupt after", seconds, flush=True)
 
 class Running(set):
     def add(self, stop):
@@ -198,7 +199,8 @@ class CtrlCTests(unittest.TestCase):
                    later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
     def test_a_program_that_ends_during_a_solve_in_a_thread(self):
-        models = {"ipopt": NLP.format(options="option nlp = ipopt;"), "highs": MIP.format(options="option mip = highs;")}
+        models = {solver: MIP.format(options=f"option mip = {solver};") for solver in ("highs", "scipy", "scip")}
+        models["ipopt"] = NLP.format(options="option nlp = ipopt;")
         for solver in SOLVERS & set(models):
             with self.subTest(solver):  # Studio solves in such threads
                 self.child("""
@@ -325,6 +327,39 @@ class InterruptibleTests(unittest.TestCase):
             with mock.patch.object(external.sys, "_current_frames", frames):
                 stops[0]()
         frames.assert_not_called()
+
+    def test_old_scip_that_takes_the_interrupt(self):
+        from opengams.solvers import scip
+
+        model = mock.Mock(spec=["addVar", "setObjective", "optimize", "getStatus"], **{"getStatus.return_value": "userinterrupt"})
+        problem = OptimizationProblem("m", ProblemType.LP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", (), VarType.FREE, 0.0, 9.0)], [])
+        with mock.patch.dict(sys.modules, pyscipopt=mock.Mock(spec=["Model"], Model=lambda *_: model)), \
+                mock.patch.object(scip, "_check_pyscipopt_available", return_value=True), \
+                mock.patch.object(scip.signal, "raise_signal") as again, self.assertRaises(KeyboardInterrupt):
+            scip.SCIPSolver().solve(problem)
+        model.optimize.assert_called_once()
+        again.assert_called_once_with(signal.SIGINT)
+
+    def test_first_imports_are_in_another_thread(self):
+        code = """
+import sys, threading
+from opengams import run_gams
+class Finder:
+    def find_spec(self, name, path=None, target=None):
+        if name.partition(".")[0] in ("numpy", "scipy", "highspy", "clarabel", "pyscipopt"):
+            frame = sys._getframe()  # find_spec of importlib asks as well, but does not run the module
+            while frame and frame.f_code.co_name != "_find_and_load":
+                frame = frame.f_back
+            assert not frame or threading.current_thread() is not threading.main_thread(), name
+sys.meta_path.insert(0, Finder())
+run_gams(source)
+"""
+        for solver in SOLVERS & {"ipopt", "highs", "scipy", "scip", "clarabel"}:
+            with self.subTest(solver):
+                kind = "nlp" if solver == "ipopt" else "lp"
+                source = LP.replace("using lp", f"using {kind}").format(options=f"x.lo = 1; option {kind} = {solver};")
+                done = subprocess.run([sys.executable, "-c", f"source = {source!r}\n{code}"], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(done.returncode, 0, done.stderr[-2000:])
 
     def test_interrupt_when_the_solver_has_just_ended(self):
         real, stop = base._thread.allocate_lock, mock.Mock()

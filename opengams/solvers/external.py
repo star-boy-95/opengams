@@ -26,7 +26,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
-from opengams.solvers.base import interruptible
+from opengams.solvers.base import import_in_thread, interruptible
 from opengams.solvers.duality import LinearSolver
 
 
@@ -557,7 +557,7 @@ class HiGHSSolver(LinearSolver):
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
-        import highspy  # type: ignore
+        highspy = import_in_thread("highspy")
 
         t0 = time.perf_counter()
         tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
@@ -967,6 +967,7 @@ class SciPySolver(LinearSolver):
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("scipy/numpy is not installed (pip install scipy)")
+        import_in_thread("scipy.optimize")
         import numpy as np  # type: ignore
         from scipy.optimize import Bounds, LinearConstraint, linprog, milp  # type: ignore
 

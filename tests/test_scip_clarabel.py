@@ -452,19 +452,16 @@ class TestSCIPUnit(unittest.TestCase):
         # Broken shared library (OSError / ImportError after find_spec succeeds) must return False cleanly & cache
         orig_scip = scip_mod._PYSCIPOPT_AVAILABLE
         orig_clar = clarabel_mod._CLARABEL_AVAILABLE
-        real_import = __import__
 
-        def _failing_import(name, *args, **kwargs):
-            if name in ("pyscipopt", "clarabel"):
-                raise OSError(f"broken shared library for {name}")
-            return real_import(name, *args, **kwargs)
+        def _failing_import(name):
+            raise OSError(f"broken shared library for {name}")
 
         try:
             scip_mod._PYSCIPOPT_AVAILABLE = None
             clarabel_mod._CLARABEL_AVAILABLE = None
             with (
                 mock.patch("importlib.util.find_spec", return_value=object()),
-                mock.patch("builtins.__import__", side_effect=_failing_import),
+                mock.patch("opengams.solvers.base.importlib.import_module", side_effect=_failing_import),
             ):
                 self.assertFalse(SCIPSolver().is_available())
                 self.assertFalse(ClarabelSolver().is_available())

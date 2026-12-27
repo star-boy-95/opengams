@@ -838,7 +838,8 @@ class SCIPSolver(SolverBackend):
             if hasattr(model, "optimizeNogil"):
                 # SCIP's own handler of Ctrl-C prints, which can crash if it interrupts malloc
                 _set_param_safe(model, "setBoolParam", "misc/catchctrlc", False)
-                interruptible(model.optimizeNogil, stop=model.interruptSolve)
+                # In stage 8, SCIP_STAGE_INITSOLVE, it refuses to stop, and prints that
+                interruptible(model.optimizeNogil, stop=lambda: model.getStage() == 8 or model.interruptSolve())
             else:  # PySCIPOpt before 5.5 lets nothing else run
                 model.optimize()
                 taken = model.getStatus() == "userinterrupt"  # SCIP took Ctrl-C for itself
