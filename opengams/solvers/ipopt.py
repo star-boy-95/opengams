@@ -27,6 +27,7 @@ from opengams.ir import (
     VariableIR,
     accurate_residual,
     complementarity_failures,
+    constant_objective,
     solves_mcp,
     verify_primal_feasibility,
     without_large_offsets,
@@ -1018,7 +1019,30 @@ class IPOPTSolver(SolverBackend):
         with _LOCK:
             if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
                 return self._solve_in_units(problem).result
-            return without_large_offsets(problem, self._solve_in_scale)
+            row = constant_objective(problem)
+            if row is None:
+                return without_large_offsets(problem, self._solve_in_scale)
+            return self._solve_equations(problem, row)
+
+    def _solve_equations(self, problem: OptimizationProblem, row: EquationIR) -> SolveResult:
+        """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
+        started = time.perf_counter()
+        result = self._solve_in_units(replace(problem, problem_type=ProblemType.CNS)).result
+        if result.is_optimal:
+            result.model_status = ModelStatus.LOCALLY_OPTIMAL
+            result.objective_value = result.primal[problem.objective_col]
+            result.duals = [0.0] * problem.num_eqs
+            result.duals[row.row] = dual = 1.0 / row.linear_coeffs[problem.objective_col]
+            result.reduced_costs = [0.0 if v.col == problem.objective_col else -dual * row.linear_coeffs.get(v.col, 0.0)
+                                    for v in problem.variables]
+            return result
+        left = remaining(problem, started, result.iterations)
+        if left is None:
+            return result
+        second = without_large_offsets(left, self._solve_in_scale)
+        second.iterations += result.iterations
+        second.solve_time = time.perf_counter() - started
+        return second
 
     def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
         """Solve again with a tiny objective scaled up: what IPOPT reported for it as it was proves nothing.

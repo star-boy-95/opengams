@@ -350,6 +350,12 @@ class IPOPTUnitTests(unittest.TestCase):
                  "o.. dummy =e= %s; x.l = 500; y.l = 5; Model m /all/; Solve m using dnlp maximizing dummy;")
         _, result = solve(model % "0")
         self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        context, result = solve("Variables x, p, dummy; Equations e, o; e.. sqr(x) =e= 4; o.. 2*dummy =e= 6*p; p.fx = 3; x.l = 1; "
+                                "Model m /all/; Solve m using nlp minimizing dummy;")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, 9)
+        self.assertAlmostEqual(level(context, result, "x"), 2)
+        self.check_marginals(context, result)
         _, result = solve(model % "-sqr(y - 5)")
         self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
         # Floats lose the 1, and with it a variable, the objective or a violation that a bound does not let x repair
@@ -359,6 +365,9 @@ class IPOPTUnitTests(unittest.TestCase):
             "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - x); o.. dummy =e= 0;",
             "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - sqr(x)); o.. dummy =e= 0;",
             "e.. y =e= 1; o.. dummy =e= (1e16 + 1 - 1e16)*dummy + 1e-8*(1 - dummy); dummy.up = 0.5;",
+            # Another variable is so large, or so steep, that it hides the difference from a tolerance
+            "e.. y + x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - x) + 1e9; o.. dummy =e= 0; y.fx = 1e9;",
+            "e.. y + 1e-6*x =e= (1e16 + 1 - 1e16)*1e-6*x + 1e-10*(1 - x); o.. dummy =e= 0; y.fx = 0; x.up = 0.5;",
             "e.. x + (1e16 + 1 - 1e16)*5e-10*x =e= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
             "e.. x + (1e16 + 1 - 1e16)*5e-10*x =l= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
         ):

@@ -511,7 +511,7 @@ def misjudged_rows(
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
-    if local and solved and _has_constant_objective(problem, fixed) and _solves_square(problem, x):
+    if local and solved and constant_objective(problem) is not None and _solves_square(problem, x):
         return []
     rows = Counter(col for eq in problem.equations
                    for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
@@ -528,16 +528,17 @@ def misjudged_rows(
     return found
 
 
-def _has_constant_objective(problem: OptimizationProblem, fixed: Mapping[int, float]) -> bool:
-    """Whether a linear equation such as ``dummy =e= 0``, as written, leaves the objective variable one value."""
+def constant_objective(problem: OptimizationProblem) -> Optional[EquationIR]:
+    """The linear equation, such as ``dummy =e= 0``, that as written leaves the objective variable only one value."""
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     for eq in problem.equations:
         if eq.sense == EqSense.EQ and eq.nl_node is None and problem.objective_col in eq.linear_coeffs:
             row = exact_row(eq, fixed)
             if row is not None and row[1].keys() == {problem.objective_col}:
                 low, high = row[1][problem.objective_col]
                 if low > 0.0 or high < 0.0:
-                    return True
-    return False
+                    return eq
+    return None
 
 
 def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
@@ -550,10 +551,16 @@ def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
         value = x[v.col]
         step = (0.05 + 0.05 * (0.618 * v.col % 1.0)) * max(1.0, abs(value))  # uneven, so that errors do not cancel
         nearby.append(min(value + step, v.upper) if v.upper - value >= value - v.lower else max(value - step, v.lower))
-    return all(
-        exact_residual(eq, nearby) is not None and _float_residual(eq, nearby) is not None
-        and _slack_unless_different(eq, nearby) is not None
-        for eq in problem.equations if eq.sense != EqSense.FREE)
+    for eq in problem.equations:
+        if eq.sense != EqSense.FREE:
+            try:
+                value, grad = eq.eval_residual(nearby)  # type: ignore[arg-type]
+                exact = exact_residual(eq, nearby)
+                if exact is None or abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby):  # more than rounding
+                    return False
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                return False
+    return True
 
 
 def _nonlinear_row_differs(
