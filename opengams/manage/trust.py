@@ -211,19 +211,22 @@ def compute_manifest_sha256(
     *,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
     system_files: bool = False,
+    files: Optional[dict[str, dict[str, Any]]] = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest over all regular files under ``model_dir``.
 
     Matches the canonical length-framed format used by ``opengams.manage.setup.compute_manifest_sha256``:
     hashes every regular file (excluding ``.git/``, ``__pycache__/`` and system files) so modifying any
     ``.gms``, ``.inc``, ``.xml``, ``.py``, or option file invalidates recorded trust.
+    ``files`` receives the entry of each file for the provenance, from the same reading.
     """
     root = Path(model_dir)
-    files = _iter_manifest_files(root, extensions=extensions, system_files=system_files)
     hasher = hashlib.sha256()
-    for rel_posix, path in files:
+    for rel_posix, path in _iter_manifest_files(root, extensions=extensions, system_files=system_files):
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
+        if files is not None:
+            files[f"model/{rel_posix}"] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
         hasher.update(
             f"{len(rel)}:".encode("ascii")
             + rel

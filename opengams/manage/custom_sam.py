@@ -10,6 +10,7 @@ import os
 import re
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Mapping, Optional, Sequence
@@ -1158,6 +1159,7 @@ def validate_sam_workbook(
                 rows: dict[str, list[float]] = {low: [] for low in row_map}
                 cols: dict[str, list[float]] = {low: [] for low in col_map}
                 sizes = dict.fromkeys(row_map, 0.0)
+                decimals = 0  # of the numbers in the table
                 row_nonzero: dict[str, bool] = {low: False for low in row_map}
                 col_nonzero: dict[str, bool] = {low: False for low in col_map}
 
@@ -1290,6 +1292,7 @@ def validate_sam_workbook(
                             col_nonzero[c_low] = True
                             rows[r_low].append(num)
                             cols[c_low].append(num)
+                            decimals = max(decimals, -int(Decimal(repr(num)).as_tuple().exponent))
                             if r_low != c_low:  # what an account pays to itself does not make it larger
                                 sizes[r_low] += abs(num)
                         total_transactions += abs(num)
@@ -1331,6 +1334,7 @@ def validate_sam_workbook(
 
                 # Row sum == column sum balance check & orphan account check
                 worst, rounded = (0.0, accepted), (0.0, "")
+                negligible = _ROUNDING * max(sizes.values(), default=0.0)
                 for r, disp, low in unique_rows:
                     if low not in col_map:
                         continue
@@ -1341,7 +1345,9 @@ def validate_sam_workbook(
                     except OverflowError as exc:
                         raise OpenGAMSError(f"SAM totals overflow for account {disp!r}") from exc
                     if balance_tol is None:
-                        accepted = _ROUNDING * sizes[low]
+                        # In a small account, half a unit of the last decimal in each number can be more than its share.
+                        unit = min(0.5 * 10.0**-decimals * (len(rows[low]) + len(cols[low])), negligible)
+                        accepted = max(_ROUNDING * sizes[low], unit + 1e-10 * sizes[low])
                     worst = max(worst, (abs(imbalance), accepted))
                     if 1e-10 * sizes[low] < abs(imbalance) <= accepted:  # less is the error of adding up
                         rounded = max(rounded, (abs(imbalance), disp))

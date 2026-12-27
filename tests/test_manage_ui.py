@@ -1256,8 +1256,8 @@ _PAGE_SCRIPT = """
   el("runBtn").click();
   await until(() => el("liveSamText").textContent);
   seen.live = el("liveSamText").textContent;
-  el("refreshRunsBtn").click();
-  await until(() => el("pastRunsList").textContent.includes("SYN"));
+  // the run has its folder a moment after its start
+  await until(() => el("pastRunsList").textContent.includes("20261227-101112-SYN-abc123") || el("refreshRunsBtn").click());
   seen.runs = el("pastRunsList").textContent.split("20261227-101112-SYN-abc123").length - 1;
   await fetch("/api/sam/validate", { method: "POST", body: JSON.stringify({ seen }), headers: {
     "Content-Type": "application/json",

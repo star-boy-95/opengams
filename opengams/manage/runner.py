@@ -60,12 +60,12 @@ from opengams.manage.provenance import (
     write_provenance,
 )
 from opengams.manage.trust import (
+    _IGNORED_DIRS,
     TrustError,
     TrustPrompt,
     compute_manifest_sha256,
     ensure_trusted,
     is_system_file,
-    is_unchanged,
     raise_unreadable,
     revoke_trust,
 )
@@ -107,7 +107,6 @@ _OPENBLAS_LIBS: tuple[str, ...] = (
     "libopenblas.dylib",
     "libblas.3.dylib",
 )
-_IGNORED_WORKSPACE_PATTERNS = (".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".DS_Store")
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
 _FORBIDDEN_GAMS_CHARS = frozenset("\r\n\"';$%`\\\x00")
 
@@ -570,11 +569,9 @@ def _create_immutable_run_dir(runs_dir: Path, country: str) -> tuple[str, Path]:
 def _copy_clean_workspace(src_dir: Path, dst_dir: Path) -> None:
     if dst_dir.exists():
         shutil.rmtree(dst_dir)
-    ignored = shutil.ignore_patterns(*_IGNORED_WORKSPACE_PATTERNS)
 
-    def ignore(folder: str, names: list[str]) -> set[str]:
-        system = {n for n in names if (path := Path(folder, n)).is_file() and is_system_file(path)}
-        return system | set(ignored(folder, names))
+    def ignore(folder: str, names: list[str]) -> set[str]:  # what the checksum of the model leaves out, no more
+        return {n for n in names if (is_system_file(path) if (path := Path(folder, n)).is_file() else n in _IGNORED_DIRS)}
 
     shutil.copytree(src_dir, dst_dir, ignore=ignore, symlinks=False)
 
@@ -788,6 +785,7 @@ class RunInputs:
 
     project: _ResolvedProject
     manifest_sha256: str  # of the files of the model
+    model_files: Mapping[str, dict[str, Any]]  # the same files one by one, for the provenance
     country: str
     to_year: int
     scenarios: tuple[str, ...]
@@ -893,7 +891,8 @@ def _check_inputs(
 ) -> RunInputs:
     """Check every choice for a run before anything is written, so that none is found wrong late or silently not used."""
     model = project.model_dir
-    manifest = compute_manifest_sha256(model)  # first, so that a later change is noticed
+    model_files: dict[str, dict[str, Any]] = {}
+    manifest = compute_manifest_sha256(model, files=model_files)  # first, so that a later change is noticed
     _check_project_settings(project)
     country = _validate_safe_identifier(country, "country")
     to_year = int(to_year)
@@ -983,7 +982,7 @@ def _check_inputs(
         if not any((reference / name).is_file() for name in ("macro.csv", "sector_output_xp.csv")):
             raise RunnerError(f"The reference folder {reference} has neither macro.csv nor sector_output_xp.csv, so there is nothing to compare with.")
     return RunInputs(
-        project, manifest, country, to_year, scenarios, reference, sam_sensitivity, data_step and not own_workbook,
+        project, manifest, model_files, country, to_year, scenarios, reference, sam_sensitivity, data_step and not own_workbook,
         settings is not None and reads_bridge or own_workbook, sam_text, sam, checksum, sam_mode,
     )
 
@@ -1034,7 +1033,7 @@ def _prepare_workspace(inputs: RunInputs, workspace: Path) -> None:
     """A clean copy of the model, with the SAM where the model reads it. Stops if one of them is not what was checked."""
     model, sam = inputs.project.model_dir, inputs.sam_bytes()
     _copy_clean_workspace(model, workspace)
-    if not is_unchanged(model, inputs.manifest_sha256):
+    if compute_manifest_sha256(workspace) != inputs.manifest_sha256:
         raise RunnerError(f"The files in {model} changed after they were checked. Start the run again.")
     if sam is None or inputs.read_from is None:
         return
@@ -1300,6 +1299,7 @@ def _execute_step(
     progress_callback: Optional[Callable[[ProgressEvent], Any]],
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
+    last_check: Optional[Callable[[], None]] = None,
 ) -> tuple[StepResult, ExecutionContext, Optional[Path]]:
     step_started = time.perf_counter()
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
@@ -1342,6 +1342,8 @@ def _execute_step(
         ),
     )
 
+    if last_check is not None:
+        last_check()
     before_mtimes = _snapshot_gdx_mtimes(workdir)
     solve_counter = 0
     year_counter = 0
@@ -1665,6 +1667,13 @@ def _read_state(run_dir: Path) -> dict[str, Any]:
     return state
 
 
+def _has_results(step: Any) -> bool:
+    """Whether a step in state.json is complete and its results are still there, so that a resume need not repeat it."""
+    return isinstance(step, dict) and step.get("status") == "completed" and (
+        not step.get("output_gdx") or Path(step["output_gdx"]).is_file()
+    )
+
+
 def _inputs_of_run(
     project: _ResolvedProject, run_dir: Path, state: Mapping[str, Any], *, country: Optional[str] = None, to_year: Optional[int] = None,
     scenarios: Optional[Sequence[str]] = None, sam_path: Optional[Union[Path, str]] = None,
@@ -1705,6 +1714,18 @@ def _inputs_of_run(
     text = (state.get("sam_read") or {}).get("text") or inputs.sam_text
     # its steps and folders have the names as they were typed then
     return replace(inputs, country=orig_country, scenarios=orig_scenarios, sam_text=text)
+
+
+def _check_model_of_run(inputs: RunInputs, run_dir: Path, state: Mapping[str, Any]) -> None:
+    started_from = state.get("manifest_sha256")
+    # OpenGAMS 0.4.1 also counted the files of the system
+    if started_from and started_from not in (
+        inputs.manifest_sha256, compute_manifest_sha256(inputs.project.model_dir, system_files=True),
+    ):
+        raise RunnerError(
+            f"Cannot resume run {state.get('run_id', run_dir.name)}: model manifest changed since the run started "
+            f"({str(started_from)[:12]} != {inputs.manifest_sha256[:12]}). Start a new run instead."
+        )
 
 
 def reads_bridge_workbook(project_dir: Union[Path, str]) -> bool:
@@ -2151,6 +2172,7 @@ def run_sam_sensitivity(
         inputs = _inputs_of_run(
             _resolve_project_info(project_dir), rdir, state, country=country, to_year=to_year, sam_path=sam_path, sam_sensitivity=True,
         )
+        _check_model_of_run(inputs, rdir, state)
     else:  # a folder of the caller
         inputs = check_run_inputs(project_dir, country=country, to_year=to_year, scenarios=(), sam_path=sam_path, sam_sensitivity=True)
     # An interrupted call has left the second one.
@@ -2530,12 +2552,7 @@ def run_project(
         state = {**resume_state, "unfinished": unfinished}
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
-        prior_manifest = state.get("manifest_sha256")
-        if prior_manifest and not is_unchanged(project.model_dir, str(prior_manifest)):
-            raise RunnerError(
-                f"Cannot resume run {run_id}: model manifest changed since the run started "
-                f"({str(prior_manifest)[:12]} != {inputs.manifest_sha256[:12]}). Start a new run instead."
-            )
+        _check_model_of_run(inputs, run_dir, state)
         workspace_dir = run_dir / "workspace"
         # None: the run was stopped while it made its workspace
         fresh = not workspace_dir.is_dir() or state.get("workspace_manifest_sha256", "") is None
@@ -2556,7 +2573,7 @@ def run_project(
                 if path.is_file() and is_system_file(path):
                     path.chmod(0o600)  # Windows does not delete a file that is read-only
                     path.unlink()
-        elif any(not isinstance(step, dict) or step.get("status") != "completed" for step in state.get("steps", {}).values()):
+        elif not all(map(_has_results, state.get("steps", {}).values())):
             state["steps"] = {}  # the steps that are left need what the others wrote into the workspace
         state["manifest_sha256"] = inputs.manifest_sha256
         state.setdefault("project_settings", project.project_config.settings.to_dict() if project.project_config is not None else None)
@@ -2644,7 +2661,7 @@ def run_project(
                 extra_input_files.append(ref_file)
     input_hashes = collect_input_hashes(
         proj_path,
-        model_dir=project.model_dir,
+        model_files=inputs.model_files,
         extra_files=extra_input_files,
     )
     input_hashes.update(project.config_files)
@@ -2684,7 +2701,7 @@ def run_project(
         if file is not None and file.is_file():
             checksum = sha256_file(file)
             if inputs.sam_sha256 not in (None, checksum):
-                raise RunnerError(f"The model changed {file}, so the baseline would not read {inputs.sam_text}.")
+                raise RunnerError(f"{file} changed after the start of the run, so the baseline would not read {inputs.sam_text}.")
             state["sam_read"].update(file=inputs.read_from, sha256=checksum)
 
     def note_options(finished: bool = False) -> None:
@@ -2701,11 +2718,7 @@ def run_project(
 
     def completed_checkpoint(step_name: str) -> Optional[Mapping[str, Any]]:
         prior = state_steps.get(step_name)
-        if resume_dir is not None and isinstance(prior, Mapping) and prior.get("status") == "completed":
-            output = prior.get("output_gdx")
-            if not output or Path(output).is_file():
-                return prior
-        return None
+        return prior if resume_dir is not None and _has_results(prior) else None
 
     parallel_scenarios = []
     if jobs > 1:
@@ -2824,8 +2837,6 @@ def run_project(
                 step_workdir = workspace_dir
 
             try:
-                if step_kind == "baseline":
-                    note_sam_read()
                 step_args = dict(
                     run_id=run_id,
                     step_name=step_name,
@@ -2866,7 +2877,7 @@ def run_project(
                 else:
                     sres, _, out_gdx = _execute_step(
                         **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
-                        progress_callback=progress_callback,
+                        progress_callback=progress_callback, last_check=note_sam_read if step_kind == "baseline" else None,
                     )
                 if step_kind == "baseline" and out_gdx is not None:
                     baseline_gdx = out_gdx

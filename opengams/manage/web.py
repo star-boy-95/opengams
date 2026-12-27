@@ -1428,7 +1428,11 @@ class ManageWebApp:
         try:
             # Re-verify pinned commit, live manifest hash, and trust right before
             # invoking runner_fn to close TOCTOU races between start_run and start.
-            live_proj = self.get_project_info()
+            # The run does not read manage.toml again, so this does not either.
+            live_proj = (
+                {"repo": "", "pinned_commit": params["checked"].project.pinned_commit, "manifest_sha256": self._compute_live_manifest()}
+                if params["checked"] else self.get_project_info()
+            )
             live_commit = str(live_proj["pinned_commit"])
             live_hash = str(live_proj["manifest_sha256"])
             live_trust = self.get_trust_status(live_proj)

@@ -657,7 +657,9 @@ class Preprocessor:
         """What ``name`` stands for here, noted in ``values_read``."""
         if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
             return self.frame.local[name]
-        value = (self._scope_of(name) or self.global_vars).get(name)
+        return self._note(name, (self._scope_of(name) or self.global_vars).get(name))
+
+    def _note(self, name: str, value: Optional[str]) -> Optional[str]:
         if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
             read.append(value)
         return value
@@ -946,7 +948,7 @@ class Preprocessor:
         elif name == "setlocal":
             found = low in self.frame.local
         elif name == "setglobal":
-            found = low in self.global_vars and self._value(low) is not None
+            found = self._note(low, self.global_vars.get(low)) is not None  # also where another $set hides it
         elif name == "setenv":
             found = self._environment(arg) is not None
         elif name == "defined":

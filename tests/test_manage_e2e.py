@@ -1236,7 +1236,7 @@ Scalar erVal""",
 ).replace("$include fromGuiToRun.gms\n", "$include fromGuiToRun.gms\n"
     "$if set ownSwitch $log ownSwitch is %ownSwitch%\n$log %keptSwitch%\n$setglobal keptSwitch ON\n$log %keptSwitch%\n"
     '$setglobal fixedSwitch 1\n$log %fixedSwitch%\n$ifthen "%task%" == "other"\n$log %deadSwitch%\n$endif\n'
-    '$setlocal shadowSwitch 2\n$log %shadowSwitch%\n', 1)
+    '$setlocal shadowSwitch 2\n$log %shadowSwitch%\n$setlocal askedSwitch 2\n$if setglobal askedSwitch $log asked\n', 1)
 
 _ACCOUNTS = ("a-agr", "c-agr", "f-lab", "h-hhd", "g-gov", "e-ent")
 _FLOWS = (("a-agr", "c-agr"), ("c-agr", "h-hhd"), ("f-lab", "a-agr"), ("h-hhd", "f-lab"))
@@ -1446,6 +1446,7 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         def change_model(*args: Any) -> None:
             shock.write_text(shock_text + "* changed\n", encoding="utf-8")
             copy(*args)
+            shock.write_text(shock_text, encoding="utf-8")  # so only the copy shows it
 
         run = app._execute_run_worker
         for change, error in (  # after the answer of the page and before the run
@@ -1479,6 +1480,21 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
                     provenance = json.loads((*made,)[0].joinpath("provenance.json").read_text(encoding="utf-8"))
                     self.assertEqual(provenance["settings"]["sam_read"]["sha256"], hashlib.sha256(content).hexdigest())
 
+    def test_page_run_does_not_read_the_settings_again(self) -> None:
+        app, settings = self._app(), self.project / "manage.toml"
+        used, run = settings.read_bytes(), app._execute_run_worker
+
+        def while_edited(*args: Any) -> None:
+            settings.write_text("half a line", encoding="utf-8")
+            run(*args)
+            settings.write_bytes(used)
+
+        with unittest.mock.patch.object(app, "_execute_run_worker", while_edited):
+            started = app.start_run({"country": "GHA", "to_year": 2015, "scenarios": ["none"]})[1]
+            app._worker_threads[started["run_id"]].join(timeout=60)
+        state = app.get_run_status(started["run_id"])[1]["run"]
+        self.assertEqual((state["status"], state["error"]), ("completed", None))
+
     def test_choices_of_a_run_come_from_one_place(self) -> None:
         checked = runner.check_run_inputs(self.project, to_year=2015)
         run_dir = self._stopped_run()
@@ -1506,6 +1522,41 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
                 self.assertEqual(result.provenance["inputs"]["manage.toml"]["sha256"], hashlib.sha256(used).hexdigest())
         with self.assertRaisesRegex(OpenGAMSError, "bridge_file was 'BaseBridge_GHA_GTAP_9', is 'corrected'"):
             runner.run_sam_sensitivity(self.project, result.run_dir, baseline_gdx=result.baseline_gdx)
+        (self.project / "manage.toml").write_bytes(used)
+        _write_bridge_workbook(self.project / "model" / "dat" / "filled.xlsx", gdp=444.0)
+        for again in (
+            lambda: runner.run_sam_sensitivity(self.project, result.run_dir, baseline_gdx=result.baseline_gdx),
+            lambda: self._run(resume_dir=result.run_dir),
+        ):
+            with self.assertRaisesRegex(OpenGAMSError, "model manifest changed since the run started"):
+                again()
+
+    def test_provenance_names_the_model_files_that_were_copied(self) -> None:
+        model = self.project / "model"
+        shock = model / "inc" / "shockFiles" / "none.inc"
+        (model / ".pytest_cache").mkdir()
+        (model / ".pytest_cache" / "README.md").write_text("no reason to refuse the run", encoding="utf-8")
+        used, copy = hashlib.sha256(shock.read_bytes()).hexdigest(), runner._copy_clean_workspace
+
+        def change_after(*args: Any) -> None:
+            copy(*args)
+            shock.write_text("* changed after the copy\n", encoding="utf-8")
+
+        with unittest.mock.patch.object(runner, "_copy_clean_workspace", change_after):
+            result = self._run(to_year=2015)
+        self.assertEqual(result.provenance["inputs"]["model/inc/shockFiles/none.inc"]["sha256"], used)
+        self.assertEqual(hashlib.sha256((result.run_dir / "workspace" / "inc" / "shockFiles" / "none.inc").read_bytes()).hexdigest(), used)
+
+    def test_sam_changed_by_hand_before_the_baseline_reads_it(self) -> None:
+        own = _write_bridge_workbook(self.root / "mine.xlsx")
+
+        def change(event: Any) -> None:
+            if event.event == "step_started" and event.step == "baseline":
+                file, = (self.project / "runs" / event.run_id / "workspace" / "reg" / "GHA").glob("*.xlsx")
+                _write_bridge_workbook(file, gdp=444.0)
+
+        with self.assertRaisesRegex(OpenGAMSError, "changed after the start of the run"):
+            self._run(sam_path=own, to_year=2015, progress_callback=change)
 
     def test_scenario_names_are_checked_before_anything_runs(self) -> None:
         message = self._refused("Did you mean 'numtest'?", scenarios=("none", "numtset"))
@@ -1594,9 +1645,13 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         result = self._run(resume_dir=run_dir)
         self.assertTrue(all(step.resumed_from_checkpoint for step in result.steps.values()))
         self.assertEqual(result.provenance["settings"]["sam_read"], read)
+        shutil.rmtree(run_dir / "workspace")
+        Path(result.steps["baseline"].output_gdx).unlink()
+        result = self._run(resume_dir=run_dir)  # the baseline needs the workbook of the data step
+        self.assertFalse(any(step.resumed_from_checkpoint for step in result.steps.values()))
 
     def test_run_says_which_options_the_model_did_not_use(self) -> None:
-        self._settings(extra_globals={"ownSwitch": "1", "keptSwitch": "on", "fixedSwitch": "7", "shadowSwitch": "7", "deadSwitch": "7"})
+        self._settings(extra_globals={"ownSwitch": "1", "keptSwitch": "on", "fixedSwitch": "7", "shadowSwitch": "7", "deadSwitch": "7", "askedSwitch": "7"})
         events: list[Any] = []
         result = self._run(to_year=2015, progress_callback=events.append)
         replaced = [
