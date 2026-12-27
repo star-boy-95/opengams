@@ -139,6 +139,17 @@ class HandoffTests(WorkDir):
                     if not check_only:
                         self.assertAlmostEqual(record.result.primal[0], target)
 
+    def test_empty_callable_recorder_is_used(self):
+        class Sink(list):
+            __call__ = list.append
+
+        for check_only in (False, True):
+            with self.subTest(check_only=check_only):
+                sink = Sink()
+                ctx = GAMSRuntime(check_only=check_only, record_solve=sink).run_source(
+                    "Variable x; Equation e; e.. x =e= 1; Model m /e/; solve m using lp minimizing x;")
+                self.assertEqual((len(sink), len(ctx.solves)), (1, 0))
+
     def test_everything_survives_and_past_years_can_be_released(self):
         self.run_gams(
             "Set t / 2014*2016 /; Singleton Set t0(t) / 2014 /; Alias (t, tf);\n"
