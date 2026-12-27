@@ -94,6 +94,19 @@ class ProofTests(unittest.TestCase):
             for name, value in {"x": 0, "y": 5 * sign, "z": 0}.items():
                 self.assertAlmostEqual(costs[name], value)
 
+    def test_only_binding_bounds_have_a_marginal(self):
+        problem = instantiate("""Variables z, x; Positive Variables y, w; Equations obj, eq1; w.up = 5;
+            obj.. z =e= 1e8*sqr(x - 1) + 1e8*sqr(y - 2) + sqr(w + 1) - 1; eq1.. x + y =e= 3;
+            Model m /all/; Solve m using NLP min z;""")
+        point = {"x": 1 + 1e-8, "y": 2 - 1e-8, "w": 0, "z": 2e-8}
+        result = confirm.confirm_result(problem, SolveResult(
+            "ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+            primal=[point[v.symbol] for v in problem.variables]), 0.1)
+        self.assertIsNotNone(result)
+        marginals = {v.symbol: result.reduced_costs[v.col] for v in problem.variables}
+        self.assertEqual((marginals["x"], marginals["y"]), (0, 0))
+        self.assertAlmostEqual(marginals["w"], 2)
+
     def test_multipliers_of_dependent_rows_are_found(self):
         self.check("Equations e, a, b, c; e.. z =e= sqr(x) + sqr(y); a.. x + y =e= 2; b.. 3*x + 3*y =e= 6; c.. x + y =g= 2;",
                    {"x": 1, "y": 1, "z": 2}, True)
@@ -218,7 +231,7 @@ class SolveTests(unittest.TestCase):
         """IPOPT scales a row with such coefficients down until any gap in it looks closed."""
         for tiny in ("2e-12, 2 7e-12", "2e-8, 2 7e-8"):
             with self.subTest(tiny=tiny):
-                self.solve(TINY_CELLS.format(tiny=tiny))
+                self.solve(TINY_CELLS.format(tiny=tiny).replace("iterlim = 1000", "iterlim = 10000"))
 
     def test_what_the_solver_confirms_is_not_touched(self):
         problem = instantiate("Variables z, x; Equation e; e.. z =e= sqr(x-1); Model m /all/; Solve m using NLP min z;")
@@ -235,6 +248,11 @@ class SolveTests(unittest.TestCase):
         result = solve_problem(replace(problem, options={**problem.options, "iterlim": 2}), solver_name="ipopt")
         self.assertFalse(result.is_optimal)
         self.assertLessEqual(result.iterations, 2)
+        problem = instantiate("""Set i /1*6/; Parameter a(i) /1 1e-6, 2 1e-4, 3 1e-2, 4 1, 5 100, 6 1e4/;
+            Variables z, x(i); x.lo(i) = 1e-6; x.l(i) = 1000; Equations obj, bal;
+            obj.. z =e= sum(i, sqr((x(i) - a(i))/a(i))); bal.. sum(i, x(i)) =e= sum(i, a(i));
+            Model m /all/; option iterlim = 20; Solve m using NLP min z;""")
+        self.assertLessEqual(solve_problem(problem, solver_name="ipopt").iterations, 20)
 
     def test_an_explicit_ipopt_limit_is_preserved(self):
         problem = instantiate("Variables z,x; Equation e; e.. z =e= sqr(x-3); Model m /all/; solve m using nlp min z;")

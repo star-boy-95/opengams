@@ -205,16 +205,21 @@ class _Model:
         return (np.array([float(value - Fraction(v.lower)) if v.lower > -math.inf else math.inf for value, v in pairs]),
                 np.array([float(Fraction(v.upper) - value) if v.upper < math.inf else math.inf for value, v in pairs]))
 
+    def room(self, x: list[Fraction], col: int, slope: Fraction) -> Optional[Fraction]:
+        """How far a bound lets the variable go against the slope. None if the curvature ends the descent before."""
+        bound = self.variables[col].lower if slope > 0 else self.variables[col].upper
+        if not math.isfinite(bound):
+            return None
+        distance = abs(x[col] - Fraction(bound))
+        return distance if 2 * self.squares.get(col, _ZERO) * distance <= abs(slope) else None
+
     def gain(self, x: list[Fraction], col: int, slope: Fraction) -> Fraction:
         """Maximum decrease of the Lagrangian in this coordinate over its entire interval."""
         if not slope:
             return _ZERO
-        steep, square = abs(slope), self.squares.get(col, _ZERO)
-        bound = self.variables[col].lower if slope > 0 else self.variables[col].upper
-        if math.isfinite(bound):
-            distance = abs(x[col] - Fraction(bound))
-            if 2 * square * distance <= steep:
-                return distance * (steep - square * distance)
+        steep, square, distance = abs(slope), self.squares.get(col, _ZERO), self.room(x, col, slope)
+        if distance is not None:
+            return distance * (steep - square * distance)
         if not square:
             raise _Unproven  # the Lagrangian is unbounded in the direction of descent
         return steep * steep / (4 * square)
@@ -526,7 +531,7 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         return None
     deadline = time.perf_counter() + budget
     terms = sum(len(eq.linear_coeffs) + (len(eq.nl_node._post_order()) if eq.nl_node is not None else 0) for eq in problem.equations)
-    iterations = min(int(problem.options.get("iterlim", 100000)) // 20, 100)  # type: ignore[call-overload]
+    limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
     needed = max(0.1, terms * _SECONDS_PER_TERM)
     if deadline - time.perf_counter() < needed:
         return None
@@ -553,19 +558,20 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         if proof is not None and repairs:
             primal, repairs = proof, repairs - 1
             continue
-        if not iterations or left < needed or solves == len(starts):
+        iterations = min(limit // 20, 100, limit - result.iterations)
+        if iterations < 1 or left < needed or solves == len(starts):
             return None
         found, used = _solve_sharply(problem, *starts[solves], iterations, deadline)
         primal, repairs, solves = found, 3, solves + 1
         result.iterations += used
-    if left < needed / 4:
-        return None
     x = _rounded(model, proof)
     duals, costs = [0.0] * problem.num_eqs, [0.0] * problem.num_vars
-    for row, value in [*proof.multipliers.items(), (model.home, model.sign / model.factor)]:
+    duals[model.home] = float(1 / model.factor)
+    for row, value in proof.multipliers.items():
         duals[row] = float(model.sign * value)
     for col, value in proof.reduced_costs.items():
-        costs[col] = float(model.sign * value)
+        if model.room(proof.x, col, value) is not None:  # else a rest of slope at an inexact point, not the price of a bound
+            costs[col] = float(model.sign * value)
     answer = replace(
         result, solve_status=SolveStatus.NORMAL_COMPLETION, model_status=ModelStatus.LOCALLY_OPTIMAL,
         objective_value=x[model.col], primal=x, duals=duals, reduced_costs=costs, iterations=result.iterations,

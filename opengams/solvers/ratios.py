@@ -18,6 +18,8 @@ from opengams.lang.ad import NLBinOp, NLConst, NLUnaryOp, NLVar
 from opengams.solvers.base import import_in_thread
 from opengams.solvers.confirm import _linear, _Model, _terms, _Unproven
 
+_STEPS = 6  # Newton steps from the point of the solver, part of the proof and not counted as iterations
+
 
 @dataclass(eq=False)
 class _Constraint:
@@ -227,8 +229,6 @@ def _stationary_point(
     active: list[_Constraint],
     cols: list[int],
     x: list[Q],
-    result: SolveResult,
-    steps: int,
     deadline: float,
 ) -> list[Q]:
     """Refine the primal and dual variables, then certify a local minimum near them."""
@@ -236,16 +236,14 @@ def _stationary_point(
 
     n = len(cols)
     dual = [Q(0)] * len(active)
-    for it in range(steps + 1):
+    for it in range(_STEPS + 1):
         if time.perf_counter() >= deadline:
             raise _Unproven
         g, h = _system(model, active, cols, x, dual)
         if sum(map(abs, g)) < 1e-28:
             break
-        if it == steps:
+        if it == _STEPS:
             raise _Unproven
-        # Charge each Newton step even if a later check keeps the refusal.
-        result.iterations += 1
         step = list(map(Q, np.linalg.solve(np.array(h, float), np.array(g, float)).tolist()))
         for i, d in zip(cols, step):
             x[i] -= d
@@ -292,9 +290,7 @@ def prove(problem: OptimizationProblem, result: SolveResult, deadline: float) ->
         or not all(map(math.isfinite, result.primal))
     ):
         return None
-    limit = int(problem.options.get("iterlim", 100000)) // 20
-    steps = min(6, limit)
-    if steps < 1 or deadline - time.perf_counter() < 0.5:
+    if deadline - time.perf_counter() < 0.5:
         return None
     model, rows, weights = _normalize(problem)
     x = model.bounded(result.primal)
@@ -321,19 +317,16 @@ def prove(problem: OptimizationProblem, result: SolveResult, deadline: float) ->
             active.append(row)
     if len(active) > n or time.perf_counter() >= deadline:
         raise _Unproven
-    start, before = x.copy(), result.iterations
+    start = x.copy()
     try:
-        dual = _stationary_point(model, weights, rows, active, cols, x, result, steps, deadline)
+        dual = _stationary_point(model, weights, rows, active, cols, x, deadline)
     except _WrongSign as invalid:
         # A small coefficient can make a slack look small far from a bound.
         # Try once without those inequalities. They must now hold strictly
         # throughout the new enclosure, just like every other inactive row.
-        steps = min(6, limit - (result.iterations - before))
-        if steps < 1:
-            raise
         active = [row for row in active if row not in invalid.rows]
         x = start
-        dual = _stationary_point(model, weights, rows, active, cols, x, result, steps, deadline)
+        dual = _stationary_point(model, weights, rows, active, cols, x, deadline)
     # Choose the original scale if possible. Both ends of the interval
     # coincide when a pair of opposite bounds is active.
     scale = min(

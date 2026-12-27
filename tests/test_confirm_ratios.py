@@ -39,7 +39,7 @@ class RatioTests(unittest.TestCase):
             result = confirm.confirm_result(problem, point(problem, x + 1e-6, y, u, v), 0.1)
             self.assertIsNotNone(result)
             self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
-            self.assertGreater(result.iterations, 17)
+            self.assertEqual(result.iterations, 17)  # the refinement of the proof does not count
             self.assertAlmostEqual(result.objective_value, (x - 1) ** 2 + (y - target) ** 2)
             costs = {var.symbol: result.reduced_costs[var.col] for var in problem.variables}
             self.assertAlmostEqual(costs["v"], 0 if target == 0.25 else 0.36)
@@ -72,15 +72,10 @@ class RatioTests(unittest.TestCase):
     def test_a_small_row_can_suggest_an_inactive_inequality(self):
         problem = fit(extra="Equation small; small.. 1e-4*y =g= 2.4e-5;")
         # A first attempt at y = 0.24 has a negative multiplier. The second
-        # attempt must certify strict slack and charge both sets of iterations.
+        # attempt must certify strict slack.
         result = confirm.confirm_result(problem, point(problem, x=1.001), 0.1)
         self.assertIsNotNone(result)
         self.assertAlmostEqual(result.primal[next(v.col for v in problem.variables if v.symbol == "y")], 0.25)
-        self.assertGreater(result.iterations, 18)
-        limited = replace(problem, options={"iterlim": 20})
-        refused = point(limited, x=1.001)
-        self.assertIsNone(confirm.confirm_result(limited, refused, 0.1))
-        self.assertEqual(refused.iterations, 18)
 
     def test_saddles_and_singular_or_undefined_rows(self):
         for objective in ("sqr(x)+sqr(y)", "sqr(x)+sqr(y-1)", "sqr(x)+sqr(y-1e-9)"):
@@ -131,12 +126,10 @@ class RatioTests(unittest.TestCase):
 
     def test_no_proof_past_a_limit_or_after_an_error(self):
         problem = fit()
-        for options in ({"reslim": 0.1}, {"iterlim": 0}, {"ipopt_options": {"max_iter": 0}}):
+        for options in ({"reslim": 0.1}, {"ipopt_options": {"max_iter": 0}}):
             self.assertIsNone(confirm.confirm_result(replace(problem, options=options), point(problem), 0.1))
         with mock.patch.object(ratios, "_positive", side_effect=RuntimeError):
-            refused = point(problem, x=1.001)
-            self.assertIsNone(confirm.confirm_result(problem, refused, 0.1))
-            self.assertGreater(refused.iterations, 17)
+            self.assertIsNone(confirm.confirm_result(problem, point(problem, x=1.001), 0.1))
         with (
             mock.patch.object(ratios, "_positive", side_effect=KeyboardInterrupt),
             self.assertRaises(KeyboardInterrupt),
