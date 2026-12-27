@@ -41,6 +41,7 @@ Seven changes give other results without a message:
 - Constants in data: `Scalar a / [pi/2] /`, also in tables and for variables. They have the operators and precedence of formulas, now with `->` and `<=>`, which `$eval` and `$ifE` also know, and the functions of `$eval`, now with `logit`, but without random numbers. Brackets may be nested, numbers follow the same rules as outside brackets, and after `$onUNDF` an operation without a finite result gives what GAMS gives.
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
+- `opengams manage run --jobs 2` (or `-j 2`) runs independent scenarios and sensitivity draws at the same time, each in its own process with its own copy of the baseline scratch files. The default stays one after the other. See the [guide](docs/MANAGE_GUIDE.md#run-scenarios-at-the-same-time--j). Refs #91.
 - Put files: `k.tn(i,j)` (name with labels), `m.tModStat`, `m.tSolStat`, `system.page` and further `system` texts, `.tf` 4 to 6, `.nr` 4, `.pdir`, `putclear` and `putfmcl`.
 - `option all > a;` computes all permutations of a set or parameter, as in the GAMS User's Guide. It used to replace `a` by a projection of `all`, so that `a` was empty. It is an error if `all` does not have an index for the count and then the indices of `a` (twice for a set); projections are written with `<`, `<=` or `>=`.
 - The JSON output has a list `labels` (entry order) and the `text` of every display as in the listing.
@@ -62,9 +63,16 @@ Seven changes give other results without a message:
 - **`execute_unload`** writes the names of symbols as declared, and `.tl` and GDX files keep the spelling of labels that only occur in references (`p('Zed') = 1;`). Reading ignores case; order and values are the same.
 - **LP and MPS files have the names of the model**, such as `x(seattle,topeka)` instead of `v3`. Blanks and other characters that the format does not allow become `_`, and names that could be read as a keyword or a number (`bounds`, `free`, `rhs`, `e3`, `nan(a)`) are still written as `v3` or `r3`; a table in the comments at the top gives the real ones. `Model.to_gams()` writes `x('seattle','topeka')`; equations, which GAMS cannot define for a single label, are called `supply_seattle`, with a table as well.
 - **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio all loops of a program together, `loop` included, may make 1,000,000 passes, whatever `option forLim` says; the limit used to be 100,000 for each `while`, `repeat` and `for`.
+- `opengams manage run` refuses a scenario name that the disk or the system cannot use, such as one that is too long, before it creates a run folder. Before, it failed later with a system error.
+- `opengams manage run --resume` stops with a message while another call still works on the same run. Before, both wrote into the same files.
 
 ### Fixed
 
+- Files that macOS and Windows leave in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, and `._*` if macOS wrote it) no longer revoke the consent to run a model or make `--resume` refuse. They are not copied into runs, and a resumed run removes them from its workspace. Your own files with a name like `._draft.inc` count as before. Consent and runs from 0.4.1 stay valid.
+- While a finished run is resumed for new sensitivity draws or reports, its `state.json` no longer says `completed`. A run that completes after an earlier failure no longer keeps the old error message there.
+- `opengams manage run --resume` also finishes the `--sam-sensitivity` and `--reference-dir` parts of an interrupted run. Before, the run became `completed` without them, and without a message.
+- A run that is interrupted or fails during sensitivity draws or reports no longer stays `running` in its `state.json`.
+- `opengams` reports a lack of memory in one line instead of a traceback, and an interrupted run no longer leaves a `.state.json-*.tmp` file.
 - **`for` loops** count exactly with the start, the end and the step: numbers of up to 16 digits as the decimal numbers that were written, longer ones as they are stored: `for(k = 0 to 100 by 0.01, ...)` reaches exactly 100, `1 to 1+1/131072 by 1/131072` its end, steps smaller than 1e-12 count, and there is no pass beyond the end. The counter is start + n * step, without the rounding errors of repeated additions. Bounds that are themselves computed, such as `0.1 + 0.7`, count with their rounding error (0.7999999999999999).
 - `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`. Names that OpenGAMS itself reads as a keyword or function (`nonpositive`, `log`) get a `_` as well, and variables with labels that the preprocessor would change (`%system.date%`) become scalar ones; sets with such labels are written without elements.
 - `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
@@ -86,6 +94,10 @@ Seven changes give other results without a message:
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
 - **`$load` below a second data statement**: with `Parameter p(*);`, `$onMulti`, `Parameter p(*) / a 1 /;` and then `$load p`, the value 1 replaced the loaded one. The later of the two now counts, as in GAMS, and a loaded zero clears the value.
 - Data statements load faster: 100,000 records of a parameter take 2.3 instead of 11 seconds, because the preprocessor copied the text before every word.
+
+### Fixed
+
+- **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
 
 ## [0.4.1] - 2026-12-27
 

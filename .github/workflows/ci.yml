@@ -59,6 +59,24 @@ jobs:
       - name: Verify opengams CLI entrypoint
         run: opengams solvers
 
+  test-manage-systems:
+    name: MANAGE Runs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ["windows-latest", "macos-latest"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Run MANAGE runner tests
+        run: python -m unittest tests.test_manage_runner -v
+
   test-ipopt:
     name: Test with IPOPT
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}

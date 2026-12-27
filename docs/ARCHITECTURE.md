@@ -85,7 +85,7 @@ opengams/
 │   ├── connect.py       # GAMS Connect YAML subset & Excel/GAMS agents
 │   ├── etl.py           # GAMS Connect CSV, GDX, RawExcel & transform agents
 │   └── transfer.py      # gams.transfer subset for embedded Python
-├── manage/              # Turnkey MANAGE-WB runner (setup, xml_settings, runner, trust, provenance, checks, reports, custom_sam, web UI)
+├── manage/              # Turnkey MANAGE-WB runner (setup, xml_settings, runner, workers, trust, provenance, checks, reports, custom_sam, web UI)
 ├── reporting/
 │   └── listing.py       # Authentic GAMS-style .lst listing & JSON serializer
 ├── studio/

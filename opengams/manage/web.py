@@ -40,7 +40,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
-from opengams.manage.trust import raise_unreadable
+from opengams.manage import trust
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -87,7 +87,6 @@ _CONTENT_TYPES: dict[str, str] = {
 }
 
 _TRUST_FILENAME = ".opengams-trust.json"
-_MANIFEST_IGNORED_DIRS = frozenset({".git", "__pycache__"})
 _DEFAULT_SCENARIOS = ("none", "numtest")
 
 
@@ -242,50 +241,8 @@ def _sanitize_upload_filename(filename: str) -> str:
 
 
 def _compute_manifest_sha256_fallback(model_dir: Path) -> str:
-    """Compute canonical SHA-256 over all regular files under ``model_dir``.
-
-    Excludes only ``.git/`` and ``__pycache__/`` and rejects any symlinked file
-    or directory, matching ``opengams.manage.setup.compute_manifest_sha256``
-    and ``opengams.manage.trust.compute_manifest_sha256`` byte-for-byte.
-    """
-    root = Path(model_dir).resolve()
-    hasher = hashlib.sha256()
-    if not root.is_dir():
-        return hasher.hexdigest()
-
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dname in sorted(dirnames):
-            if dname in _MANIFEST_IGNORED_DIRS:
-                continue
-            dpath = current / dname
-            if dpath.is_symlink():
-                raise OpenGAMSError(f"Refusing to traverse symlinked model directory: {dpath}")
-            kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            fpath = current / fname
-            if fpath.is_symlink():
-                raise OpenGAMSError(f"Refusing to hash symlinked model file: {fpath}")
-            if fpath.is_file():
-                files.append(fpath)
-
-    files.sort(key=lambda p: p.relative_to(root).as_posix())
-    for fpath in files:
-        rel_posix = fpath.relative_to(root).as_posix().encode("utf-8")
-        data = fpath.read_bytes()
-        hasher.update(
-            f"{len(rel_posix)}:".encode("ascii")
-            + rel_posix
-            + b"\x00"
-            + f"{len(data)}:".encode("ascii")
-            + data
-            + b"\n"
-        )
-    return hasher.hexdigest()
+    """The digest of ``opengams.manage.trust``; of nothing if there is no model yet."""
+    return trust.compute_manifest_sha256(model_dir) if model_dir.is_dir() else hashlib.sha256(b"").hexdigest()
 
 
 def _load_project_fallback(project_dir: Path) -> dict[str, Any]:
@@ -796,23 +753,9 @@ class ManageWebApp:
         model_dir = self._model_dir()
         if self._compute_manifest_fn is not None:
             return str(self._compute_manifest_fn(model_dir))
-        try:
-            from opengams.manage import setup as setup_mod
+        from opengams.manage.setup import compute_manifest_sha256
 
-            fn = getattr(setup_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        try:
-            from opengams.manage import trust as trust_mod
-
-            fn = getattr(trust_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        return _compute_manifest_sha256_fallback(model_dir)
+        return compute_manifest_sha256(model_dir)
 
     def get_preflight(self) -> dict[str, Any]:
         fn = self._preflight_fn

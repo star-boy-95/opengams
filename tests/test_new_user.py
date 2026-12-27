@@ -208,6 +208,13 @@ class OverwriteTests(TempDirTest):
         self.assertEqual(run_cli(*argv)[0], 0)
         (project / "model" / ".DS_Store").write_bytes(b"y")
         self.assertEqual(run_cli(*argv)[0], 0)
+        # only the content tells a file of macOS from one of the user
+        (project / "model" / "._run.gms").write_bytes(b"\x00\x05\x16\x07")
+        self.assertEqual(run_cli(*argv)[0], 0)
+        (project / "model" / "._draft.inc").write_text("my draft", encoding="utf-8")
+        code, err = run_cli(*argv)
+        self.assertEqual((code, (project / "model" / "._draft.inc").is_file()), (2, True))
+        self.assertIn("--force", err)
 
     def test_setup_keeps_a_file_named_model(self) -> None:
         project, argv = self.make_project()
