@@ -1,36 +1,36 @@
-# Tutorial 4: Formulating, Diagnosing, and Solving Economic MCP Equilibrium Models
+# Tutorial 4: Equilibrium models (MCP)
 
-A **Mixed Complementarity Problem (MCP)** models equilibrium systems directly — without needing an artificial objective function. Instead of minimizing or maximizing a scalar objective, each equation $F_i(x)$ is paired with a bounded variable $x_i \in [\ell_i, u_i]$ (`eq.var` in GAMS, or `matches={eq: var}` in `OpenGAMSPy`) so that:
+A **mixed complementarity problem (MCP)** describes an equilibrium without an objective. Each equation is paired with a variable (`eq.var` in the model list). With `F` = left side minus right side of the equation:
 
-- $F_i(x) = 0$ whenever $\ell_i < x_i < u_i$ (interior solution),
-- $F_i(x) \ge 0$ whenever $x_i = \ell_i$ (lower bound active, e.g., unprofitable activity at $x_i = 0$),
-- $F_i(x) \le 0$ whenever $x_i = u_i$ (upper bound active, e.g., binding quota or price ceiling).
+- `F = 0` if the variable lies between its bounds,
+- `F >= 0` if the variable is at its lower bound, for example an activity at 0 that makes a loss,
+- `F <= 0` if the variable is at its upper bound, for example a binding quota.
 
-In OpenGAMS, $F(x)$ is always defined as **`lhs - rhs`**. Equation senses obey GAMS's standard MCP rules:
+The type of the equation must fit the bounds of the variable:
 
-| Variable Bounds | Allowed Equation Senses | Typical Economic Meaning |
+| Variable | Use | Example |
 | --- | --- | --- |
-| Lower bound only (`x.lo = 0`, `Positive Variable`) | `=g=` or `=n=` | Zero-profit ($\text{cost} - \text{price} \ge 0 \perp x \ge 0$) or market clearing ($\text{supply} - \text{demand} \ge 0 \perp p \ge 0$) |
-| Upper bound only (`x.up = u`) | `=l=` or `=n=` | Upper-capped decision |
-| Double-bounded (`x.lo = 0`, `x.up = q`) | `=n=` (recommended), `=g=`, `=l=`, `=e=` | Export/import quota or price band (`=n=` avoids redefined-row counts `m.numRedef`) |
-| Free (`-inf < x < +inf`) | `=e=` or `=n=` (or unmatched `=e=` in a square block) | Accounting identity (e.g., household income) |
-| Fixed (`x.fx = c`) | Any (obviates its matched equation) | Numeraire price normalization (`w.fx('labor') = 1`) |
+| Lower bound only (`Positive Variable`) | `=g=` | Zero profit: cost - price >= 0 with output >= 0. Market: supply - demand >= 0 with price >= 0 |
+| Upper bound only | `=l=` | |
+| Both bounds | `=n=` | Quota, price band |
+| No bounds | `=e=` | Household income |
+| Fixed (`x.fx`) | any; the equation is not used | Numeraire: `w.fx('labor') = 1` |
 
-> **Built-in solver & verification:** OpenGAMS's zero-dependency `mcp` solver handles up to 500 equations using sparse semismooth Newton and certifies every returned solution on the unscaled equations as written using **outward-rounded interval arithmetic** (up to 128 digits).
+The [complete rules](../FEATURE_SUPPORT.md#mcp-rules) are in the feature list.
 
 ---
 
-## 1. Tax-Distorted Spatial Price Equilibrium with Export Quota (`=n=` & `=g=`)
+## 1. Trade with a tariff and an export quota
 
-Consider two producing regions (`north`, `south`) supplying two consuming markets (`east`, `west`). Each region has a linear supply schedule and capacity limit, each market has a linear demand schedule, cross-border trade incurs both a per-unit transport cost `t(r,m)` and an ad-valorem tariff `tau(r,m)`, and the lane `north -> west` is subject to a binding export quota (`x.up('north','west') = 15`).
+Two regions (`north`, `south`) sell to two markets (`east`, `west`). Supply and demand are linear. Trade has transport costs `trn(r,m)` and a tariff `tau(r,m)`, and exports from `north` to `west` are limited to 15 (`x.up`).
 
-Notice the complementarity pairs:
-- `arb(r,m)` uses **`=n=`** paired with the double-bounded shipment `x(r,m)` (`0 <= x(r,m) <= quota(r,m)`):
-  - When `x = 0`, delivered cost exceeds market price (`x.m > 0`).
-  - When `0 < x < quota`, zero-arbitrage holds (`x.m = 0`).
-  - When `x = quota`, the quota binds and **`-x.m > 0`** equals the per-unit **quota rent**!
-- `cap_bal(r)` uses **`=g=`** paired with the regional congestion/capacity shadow price `mu(r) >= 0`.
-- `sup_eq(r)` and `dem_eq(m)` pair supply/demand balances with producer and consumer prices `ps(r)` and `pd(m)`.
+The equation `arb` is paired with the shipments `x`. It compares the cost of a delivered unit with the market price:
+
+- `x = 0`: the cost is higher than the price (`x.m > 0`).
+- `x` between 0 and the quota: the cost equals the price (`x.m = 0`).
+- `x` at the quota: the price is higher than the cost. The difference, `-x.m`, is the **quota rent** per unit.
+
+`origin_bal` and `dest_bal` are paired with the prices `ps` and `pd`, and `cap_bal` with the scarcity price `mu` of capacity.
 
 ```gams
 $title Tax-Distorted Spatial Price Equilibrium with Export Quota (MCP)
@@ -114,17 +114,15 @@ abort$(trade_bal > 1e-6) 'Aggregate quantity balance failed', trade_bal ;
 Display mstat, nredef, ps.l, pd.l, qs.l, qd.l, x.l, x.m, mu.l, quota_rent, tariff_rev ;
 ```
 
-Check the diagnostics printed in the `.lst` listing:
-- `mstat = 1` (`1 Optimal`) and `nredef = 0` (using `=n=` on `arb` keeps `m.numRedef = 0` even when `x('north','west')` hits its upper bound `15`).
-- `quota_rent = -x.m('north','west') > 0` gives the exact per-unit scarcity rent captured by holders of the export quota.
+In the results, `north` ships 15 to `west`, the quota rent is 5.15 per unit and the tariff revenue 9. `nredef = 0` means that no equation was *redefined*, that is, all equations also hold as written. With `=g=` instead of `=n=` in `arb`, the binding quota would count as a redefined equation.
 
 ---
 
-## 2. General Equilibrium (Arrow-Debreu / Scarf Style) with Tax & Walras' Law
+## 2. General equilibrium with a tax
 
-In a closed general equilibrium model, prices are homogeneous of degree zero — only relative prices matter. Fixing one factor price as the **numeraire** (`w.fx('labor') = 1`) normalizes the price level and drops the labor market-clearing equation from the active residual check. By **Walras' law**, if every other market clears and the household budget constraint holds with equality, the numeraire market must clear automatically (`abs(w.m('labor')) < 1e-6`)!
+Only relative prices matter in this model, so the wage is fixed as the **numeraire** (`w.fx('labor') = 1`). The equation of the labor market is then not used. By **Walras' law**, the labor market must still clear if all other markets do. The model tests this with `w.m('labor')`.
 
-This model includes two sectors (`mfg`, `srv`), two primary factors (`capital`, `labor`), a competing legacy technology (`legacy_mfg`) that is priced out of equilibrium (`y_leg = 0`, positive unit loss), and an ad-valorem output tax `tax(i)` rebated lump-sum to the household:
+There are two sectors (`mfg`, `srv`) and two factors (`capital`, `labor`). An old technology for `mfg` (`y_leg`) is too expensive and is not used. The revenue of the output tax goes back to the household.
 
 ```gams
 $title Tax-Distorted General Equilibrium MCP with Walras' Law Check
@@ -219,17 +217,17 @@ abort$(leg_loss <= 0)  'Priced-out legacy tech must have positive unit loss', le
 Display p.l, w.l, y.l, y_leg.l, leg_loss, income.l, walras_residual, gdp_gap ;
 ```
 
-Notice four key general-equilibrium checks verified directly inside the `.gms` model:
-1. **Complementarity on inactive activity**: `y_leg.l == 0` while its unit loss `y_leg.m > 0`.
-2. **Walras' law**: `abs(w.m('labor')) < 1e-5` even though `w('labor')` was fixed as the numeraire.
-3. **National accounting identity**: expenditure GDP (`sum(i, p*y)`) equals income GDP (`factor income + rebated tax revenue`).
-4. **Exact interval verification**: OpenGAMS checks every equation residual at the returned point using `opengams/lang/precise.py` before reporting `ModelStatus.OPTIMAL`.
+The `abort$` lines are checks that are useful in any general equilibrium model:
+
+1. The old technology is not used (`y_leg.l = 0`), and one unit of it would lose money (`y_leg.m > 0`).
+2. The labor market clears, although its equation was not used (Walras' law).
+3. GDP by expenditure equals GDP by income.
 
 ---
 
-## 3. Building, Verifying, and Diagnosing MCPs in `OpenGAMSPy`
+## 3. The same in Python, and common errors
 
-You can also construct MCP models directly in Python using `Model(..., problem="MCP", matches={eq: var})`, inspect exact residual diagnostics via `opengams.ir.complementarity_failures`, and see how OpenGAMS's pre-solve validator rejects malformed complementarity pairs before solving.
+In Python, give the pairs with `matches={eq: var}`. The function `complementarity_failures` lists the conditions that a point violates. The second part of the example shows two common errors and their messages: an equation type that does not fit the bounds, and a model with more free variables than equations.
 
 ```python
 from opengams import (
@@ -335,23 +333,6 @@ except ModelError as exc:
 
 ---
 
-## 4. Scaling Up: Optional IPOPT for Large-Scale CGE & MCP Models
+## 4. Larger models
 
-OpenGAMS's built-in `mcp` solver requires zero optional dependencies and is ideal for small-to-medium complementarity models (up to 500 equations).
-
-When your CGE or multi-region equilibrium model exceeds **500 equations** (for example, national dynamic CGE models such as MANAGE-WB with ~9,500 equations per year):
-
-1. Install the optional IPOPT extra (on platforms without an `opengams-ipopt` wheel it also needs the system IPOPT library, e.g., `coinor-libipopt-dev >= 3.12`):
-   ```bash
-   pip install "opengams[ipopt]"
-   ```
-2. OpenGAMS's `auto` solver router automatically selects `ipopt` for MCP models above 500 equations (and falls back to `ipopt` if built-in `mcp` does not converge on a difficult smaller model), supplying exact sparse Jacobians and Hessians from OpenGAMS's automatic differentiation engine.
-3. Even when IPOPT solves the system, OpenGAMS still runs the exact same outward-rounded interval verification (`complementarity_failures`) on the unscaled equations before returning `ModelStatus.OPTIMAL`.
-
----
-
-## Further Reading
-
-- [Tutorials Index](README.md)
-- [Getting Started](../GETTING_STARTED.md)
-- [Feature Support Matrix — MCP & Verification](../FEATURE_SUPPORT.md)
+The built-in solver `mcp` is meant for models of up to 500 equations. For larger ones, such as national CGE models, [install IPOPT](../GETTING_STARTED.md#1-installation). OpenGAMS then uses it without a change in the model and checks the solution in the same way.

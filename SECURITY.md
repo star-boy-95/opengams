@@ -4,9 +4,8 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.3.x` | Yes (active) |
-| `0.2.x` | Security fixes only |
-| `0.1.x` | Security fixes only |
+| The [newest release](https://pypi.org/project/opengams/) | Yes |
+| Older releases | Security fixes only |
 
 ## Reporting a Vulnerability
 
