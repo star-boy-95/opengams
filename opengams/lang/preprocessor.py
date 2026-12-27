@@ -19,13 +19,15 @@ import atexit
 import functools
 import logging
 import os
+import random
 import re
 import shutil
 import tempfile
+from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Iterator, Mapping, NoReturn, Optional, Union
+from typing import Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin, naming
 from opengams.gdx.binary import write_gdx
@@ -56,7 +58,7 @@ MODES = frozenset(
     "symlist symxref troll uellist uelxref undf uni upper verbatim warning".split()
 )
 _DEFAULT_ON = frozenset(
-    "digit ecimplicitload empty filtered idcprotect include listing local log macro order "
+    "ecimplicitload empty filtered idcprotect include listing local log macro order "
     "strictsingleton suffixalgebravars symlist".split()
 )
 _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
@@ -136,20 +138,65 @@ class SourceMap:
         return self.origins[min(line, len(self.origins)) - 1]
 
 
+EVERY_ROW: Container[int] = range(1 << 60)
+NO_ROW: Container[int] = range(0)
+
+
 class ModeLog:
     """State of the $on/$off switches at every preprocessed line (True, False, or 'r' for $onMultiR)."""
 
     def __init__(self) -> None:
         self.events: list[tuple[int, str, Union[bool, str]]] = []
+        self._read = 0  # events that _by_name knows
+        self._by_name: dict[str, tuple[list[int], list[Union[bool, str]]]] = {}
+
+    def _changes(self, name: str) -> tuple[list[int], list[Union[bool, str]]]:
+        """Lines from which on a switch has a new state, and these states."""
+        for event_line, event_name, value in self.events[self._read:]:
+            lines, values = self._by_name.setdefault(event_name, ([], []))
+            lines.append(event_line)
+            values.append(value)
+        self._read = len(self.events)
+        return self._by_name.get(name, ([], []))
 
     def at(self, name: str, line: int) -> Union[bool, str]:
-        value: Union[bool, str] = name in _DEFAULT_ON
-        for event_line, event_name, event_value in self.events:
-            if event_line > line:
-                break
-            if event_name == name:
-                value = event_value
-        return value
+        lines, values = self._changes(name)
+        n = bisect_right(lines, line)
+        return values[n - 1] if n else name in _DEFAULT_ON
+
+    def within(self, name: str, first: int, rows: int) -> Container[int]:
+        """The rows, counted from 0, of ``rows`` lines from ``first`` on where a switch is on. False if there are none."""
+        lines, values = self._changes(name)
+        start, end = bisect_right(lines, first), bisect_right(lines, first + rows - 1)
+        state = values[start - 1] if start else name in _DEFAULT_ON
+        if start == end:
+            return EVERY_ROW if state else NO_ROW
+        out: set[int] = set()
+        row = 0
+        for line, value in [*zip(lines[start:end], values[start:end]), (first + rows, False)]:
+            if state:
+                out.update(range(row, line - first))
+            row, state = line - first, value
+        return frozenset(out)
+
+
+class DataSwitches(NamedTuple):
+    """Rows of a data statement, counted from 0, under the switches that change how data are read.
+
+    A value goes by the switch at its own row, which may change inside the statement and by an include file.
+    """
+
+    delim: Container[int] = NO_ROW
+    eps: Container[int] = NO_ROW  # zeros are EPS
+    multi: Container[int] = NO_ROW  # $onMulti[R]: a later value replaces an earlier one
+    undf: Container[int] = NO_ROW  # UNDF may be entered
+    digit: Container[int] = NO_ROW  # UG_GamsCall: digit defaults to off
+
+    @classmethod
+    def of(cls, modes: ModeLog, first_line: int, raw: str) -> DataSwitches:
+        """For the data ``raw`` that start in ``first_line`` of the program."""
+        rows = raw.count("\n") + 1
+        return cls(*[modes.within(name, first_line, rows) for name in cls._fields])
 
 
 @dataclass
@@ -159,6 +206,7 @@ class CompileLoad:
     name: str
     symbol: GdxSymbol
     replace: bool
+    line: int  # after which it stands
 
 
 @dataclass
@@ -323,9 +371,7 @@ class Preprocessor:
 
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
-        self._scanner = SymbolScanner()
-        # Line number, code and states of $onMulti, $onDelim, $onEps
-        self._unscanned: list[tuple[int, str, tuple[Any, bool, bool]]] = []
+        self.random = random.Random(3141)  # as at run time; the generator differs from that of GAMS
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -335,6 +381,10 @@ class Preprocessor:
         self.frames: list[_Frame] = []
         self.out: list[str] = []
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
+        if self.gams_args.get("digit", "").lower() == "on":
+            self._switch("digit", True)
+        self._scanner = SymbolScanner(self.result.modes)
+        self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}
         self.gdx_open = {"gdxin": False, "gdxout": False}
         self.gdx_in: Optional[DataFile] = None
@@ -382,7 +432,7 @@ class Preprocessor:
     def _run_frame(self) -> None:
         frame = self.frame
         if any("\0" in line for line in frame.lines):
-            self._fail("Source contains NUL characters", 1)
+            self._fail("Source contains NUL characters: a file in UTF-16, perhaps? Save it as UTF-8", 1)
         while frame.pos < len(frame.lines):
             text = self._next_line()
             if frame.skip_next:
@@ -409,14 +459,13 @@ class Preprocessor:
         self.out.append(text)
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
-            get = self.modes.get
-            self._unscanned.append((len(self.out), text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
+            self._unscanned.append((text, len(self.out)))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for number, text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
-            self._scanner.feed(text, number=number)
+        for text, line in self._unscanned:
+            self._scanner.feed(text, line)
         self._unscanned.clear()
         return self._scanner
 
@@ -520,8 +569,7 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                assigned = "".join(f"; {item.target} = 0" for item in outputs) + ";"
-                self._unscanned.append((len(self.out), assigned, (False, False, False)))
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", len(self.out) + 1))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -807,6 +855,11 @@ class Preprocessor:
     def _do_evalglobal(self, name: str, tag: str, text: str, end: int) -> None:
         self._evaluate(self.global_vars, name, tag, text, end)
 
+    def _is_true(self, value: float, text: str) -> bool:
+        if value != value:
+            self._fail(f"The value of the condition {text.strip()!r} is undefined")
+        return value != 0.0
+
     def _run_expr(self, text: str, unknown: list[str], embedded: bool = False) -> tuple[float, int]:
         """Evaluate the expression ``text`` starts with; return its value and where it ends.
 
@@ -814,7 +867,7 @@ class Preprocessor:
         """
         pending = [m for m in _UNRESOLVED_ENV.finditer(text) if self._mentioned(m[1])]
         masked = _UNRESOLVED_ENV.sub(lambda m: "0" * len(m[0]) if self._mentioned(m[1]) else m[0], text)
-        parser = CTExpr(masked, self._lookup_into(unknown), embedded)
+        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random)
         try:
             value = parser.evaluate()
         except CTExprError as exc:
@@ -891,10 +944,10 @@ class Preprocessor:
             value, pos = self._run_expr(quoted[2], unknown, embedded=True)
             if quoted[2][pos:].strip():
                 self._fail(f"Invalid compile-time expression {quoted[0]}")
-            result, rest = value != 0.0, body[quoted.end():]
+            result, rest = self._is_true(value, body), body[quoted.end():]
         elif variant == "e":
             value, pos = self._run_expr(body, unknown, embedded=True)
-            result, rest = value != 0.0, body[pos:]
+            result, rest = self._is_true(value, body), body[pos:]
         else:
             word = re.match(r"([A-Za-z]+)(?=\s|\Z)(?!\s*(?:==?|<>|!=))", body)
             if word:
@@ -1621,7 +1674,7 @@ class Preprocessor:
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
-        self.result.loads.append(CompileLoad(name, loaded, replace))
+        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out)))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []
@@ -1725,6 +1778,10 @@ class Preprocessor:
         if self.dry_run:
             for item in action.items:
                 self.symbols.mark_loaded(item.target)
+            if self.modes.get("ecimplicitload", True):
+                for word in re.findall(r"\.set\(\s*['\"](\w+)['\"]", action.body):
+                    if self.symbols.resolve(word) in self.symbols.kinds:
+                        self.symbols.mark_loaded(word)
             if re.match(r"connect\b", action.text, re.IGNORECASE):  # GAMSWriter needs no list of outputs
                 for word in dict.fromkeys(re.findall(r"[A-Za-z_]\w*", action.body)):
                     if self.symbols.resolve(word) in self.symbols.kinds:
@@ -1754,7 +1811,7 @@ class Preprocessor:
                                      find_file=functools.partial(self._find_file, extension=""),
                                      default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
             changed = session.run(action.body, self.env, args=args.strip())
-            staged = [(item.target, *write) for item in action.items for write in session.writes(item.target)]
+            staged = session.outputs(action.items, bool(self.modes.get("ecimplicitload", True)))
 
             def stored(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, Union[bool, str]]:
                 _, symbol, merge, check = staged[int(item.source)]

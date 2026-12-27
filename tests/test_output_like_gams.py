@@ -12,6 +12,7 @@ import importlib.util
 import io
 import itertools
 import json
+import math
 import os
 import re
 import signal
@@ -26,7 +27,7 @@ from unittest import mock
 
 from opengams import context_to_dict, generate_listing, run_gams
 from opengams.api import Container, Equation, Model, Set, Sum, Variable, log
-from opengams.errors import OpenGAMSError
+from opengams.errors import ModelError, OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
@@ -279,9 +280,9 @@ display$(x-y < 0) "display if x minus y is less than 0", x, y;"""), block("""
 """))
 
     def test_a_small_number_never_looks_like_zero(self) -> None:
-        text = shown("""Set i /a, b, c, d, e/; Parameter p(i) /a 0.0004, b 1e-13, c -1e-300, d 0.0006, e 1e-3/, q(i,i) /a.a 1e-13/;
+        text = shown("""Set i /a, b, c, d, e/; Parameter p(i) /a 0.0004, b 1e-13, c -1e-270, d 0.0006, e 1e-3/, q(i,i) /a.a 1e-13/;
 Scalar s /1e-13/, z /0/; display p, q, s, z; option decimals = 0; display p;""")
-        self.assertIn("a 4.000000E-4,    b 1.00000E-13,    c -1.000E-300,    d 6.000000E-4,    e       0.001", text)
+        self.assertIn("a 4.000000E-4,    b 1.00000E-13,    c -1.000E-270,    d 6.000000E-4,    e       0.001", text)
         self.assertIn("a 1.00000E-13", text)
         self.assertIn("PARAMETER s                    =  1.00000E-13", text)
         self.assertIn("PARAMETER z                    =        0.000", text)
@@ -304,6 +305,9 @@ display 'x', one, D, THREE;"""
         self.assertIn("----      4 PARAMETER One\n\nt1  1.000,    t2  1.000,    t10 1.000", text)
         self.assertIn("D\n\n                 t1          t2         t10\n\nSeattle       1.000       1.000       1.000\nBoston ", text)
         self.assertIn("Three\n\n                     t1          t2         t10\n\nSeattle.t1        1.000\n", text)
+        text = shown("""Parameter r(*); r('beta') = 1; Variable x(*) / Zeta.l 1, alpha.up 5 /;
+r('gamma') = 1; Set k / gamma, zeta, delta /; r(k) = 2; display r;""")  # labels of initial values count, too
+        self.assertIn("r\n\nbeta  1.000,    Zeta  2.000,    gamma 2.000,    delta 2.000", text)
         text = shown("Set i / a, b /; Parameter r(i,*), s(*); r(i,'Zed') = 1; r(i,'Early') = 2; s(\"It's\") = 3; display r, s;")
         self.assertIn("r\n\n          Zed       Early\n\na       1.000       2.000\nb       1.000       2.000\n", text)
         self.assertIn("s\n\nIt's 3.000", text)
@@ -758,6 +762,49 @@ Model m / all /; solve m using mip min z;"""
             self.assertAlmostEqual(run_gams(text).solves[0].result.objective_value, best, msg=text)
             self.assertAlmostEqual(best, 4 if pair[1] == "A" else 3)  # the API ignores the case of labels, too
 
+    def test_gms_file_is_not_refused(self) -> None:
+        """Numbers (UG_GAMSPrograms, "Numbers"), indices, elements and domains that a GAMS program cannot have."""
+        def model(labels: list, up: float = math.inf, level: float = 0.0, lo: float = 0.0) -> Model:
+            c = Container()
+            i = Set(c, "i", records=labels)
+            empty = Set(c, "empty")
+            Set(c, "part", records=labels[:1], domain=[i])
+            Set(c, "other", records=["q"], domain=[i] if isinstance(labels[0], str) else [empty])
+            Set(c, "late", records=["q", "Q"], domain=[empty])
+            x, z = Variable(c, "x", "positive", [i]), Variable(c, "z")
+            low, total = Equation(c, "low", [i]), Equation(c, "total")
+            for n, label in enumerate(labels):
+                x.lo[label], x.up[label], x.l[label] = lo, up, level
+                low[label] = x[label] >= n + 1
+            total[()] = z == Sum(x[label] for label in labels)
+            return Model(c, "m", [low, total], "lp", "min", z)
+
+        many = [("a",) * 21, ("b",) * 21]
+        for case in (model(["a", "b"]), model(many), model([label[1:] for label in many]), model(["a", "b"], up=1e300),
+                     model(["a", "b"], up=1.7e308, level=1e-290), model(["a", "b"], lo=-1e305), model(["a", "b"], lo=1e-280),
+                     model(["yes", "eps"]), model(["1e-290", "1e+301"], level=1e-290)):
+            text = case.to_gams()
+            with self.subTest(text):
+                self.assertAlmostEqual(run_gams(text).solves[0].result.objective_value, 3)
+        for case in (model(["a", "b"], level=1e301), model(["a", "b"], lo=1e300)):
+            with self.assertRaisesRegex(ModelError, "numbers must be smaller than 1e300"):
+                case.to_gams()
+
+    def test_gms_file_leaves_room_for_suffixes(self) -> None:
+        for name in ("a" * 62, "b" * 63, "execute_" + "t" * 55):
+            with self.subTest(name=name):
+                c = Container()
+                for n in range(2, 12):
+                    suffix = f"_{n}"
+                    Set(c, name[:63 - len(suffix)].upper() + suffix, records=["a"])
+                z = Variable(c, name, "positive")
+                e = Equation(c, name.upper())
+                e[()] = z >= 3
+                text = Model(c, name, [e], "lp", "min", z).to_gams()
+                ctx = run_gams(text)
+                self.assertAlmostEqual(ctx.solves[0].result.objective_value, 3)
+                self.assertTrue(all(len(n) <= 63 for n in ctx.names))
+
     def test_gms_file_with_names_that_gams_does_not_allow(self) -> None:
         c = Container()
         i = Set(c, "my set", records=["a", "b"], description="two\nlines")
@@ -884,7 +931,7 @@ class RefusedTest(unittest.TestCase):
             ("0 to 2e-13 by 1e-13", 3, 2e-13), ("1e16 to 1e16 by 0.5", 1, 1e16),
             ("1e15 to 1000000000000000.875 by 1", 1, 1e15), ("1e16 downto 1e16 by 0.5", 1, 1e16),
             ("0 to 1 by 0.1", 11, 1.0), ("1 downto 0 by 0.1", 11, 0.0), ("0 to 0.99999 by 0.1", 10, 0.9), ("2 to 1", 0, None),
-            ("-1e308 to 1e308 by 1e308", 3, 1e308), ("1e308 downto -1e308 by 1e308", 3, -1e308),
+            ("-1e299 to 1e299 by 1e299", 3, 1e299), ("1e299 downto -1e299 by 1e299", 3, -1e299),
             ("1e15 to 1000000000999999 by 1e6", 1, 1e15), ("1e15 downto 999999999000001 by 1e6", 1, 1e15),
             ("1e9 to 1000000000.9999995 by 1", 1, 1e9), ("1e9 downto 999999999.0000005 by 1", 1, 1e9),
             ("3e15 to 3000000000000009 by 10", 1, 3e15), ("1e5 to 100001-1/68719476736", 1, 1e5),

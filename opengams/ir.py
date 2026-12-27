@@ -212,7 +212,7 @@ def distinct(items: Sequence[_T], plain: Callable[[_T], str], quoted: Callable[[
 
 
 def export_names(
-    wanted: Sequence[str], legal: Callable[[str], str], taken: Iterable[str] = (), spare: str = "",
+    wanted: Sequence[str], legal: Callable[[str], str], taken: Iterable[str] = (), spare: str = "", *, limit: Optional[int] = None,
 ) -> tuple[list[str], list[str]]:
     """Distinct names for a file, and a table of those that differ from the wanted ones.
 
@@ -232,7 +232,8 @@ def export_names(
             new = base = legal(name) or f"{spare}{number}"
             while new.lower() in used:
                 count[base] = count.get(base, 1) + 1
-                new = f"{base}_{count[base]}"
+                suffix = f"_{count[base]}"
+                new = (base if limit is None else base[:limit - len(suffix)]) + suffix
             used.add(new.lower())
             table.append(f"{new} = {' '.join(name.splitlines())}")
         names.append(new)

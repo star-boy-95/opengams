@@ -269,8 +269,8 @@ class DataTests(unittest.TestCase):
     def test_set_layout(self):
         self.assertEqual(self.keys("1990*1992"), [("1990",), ("1991",), ("1992",)])
         self.assertEqual(self.keys("(a,\n b).c\n d . e"), [("a", "c"), ("b", "c"), ("d", "e")])
-        elements = statements('Set s / a  first element\n b "second, quoted"\n c (see a, b) /;')[0].items[0].elements
-        self.assertEqual([e.key for e in elements], [("a",), ("b",), ("c",), ("b",)])
+        elements = statements('Set s / a  first element\n b "second, quoted"\n c (see a, d) /;')[0].items[0].elements
+        self.assertEqual([e.key for e in elements], [("a",), ("b",), ("c",), ("d",)])
         for empty in ("Set s / /;", "Set s //;"):
             item = statements(empty)[0].items[0]
             self.assertEqual((item.elements, item.has_data), ([], True))
@@ -302,7 +302,7 @@ Table t(s,c,y)  "panels"
         self.assertEqual(table.data, {("r", "u", "v"): 1.0, ("r", "w", "z"): 2.0})
 
     def test_data_errors(self):
-        for source in ("Table t(a,b)\n      set.x\n  r     1\n;", "Variable v(i) / set.i.up 1 /;"):
+        for source in ("Table t(a,b)\n      set.x\n  r     1\n;", "Variable v(i) / set.i.i.upper 1 /;"):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 statements(source)
 

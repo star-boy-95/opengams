@@ -553,7 +553,8 @@ class Generator:
             return "/ " + ", ".join(entries) + " /"
 
         sets = self.oracle.sets
-        out = [f"Set {x} {data(sets[x])};" for x in "ijk"]
+        out = ["$onImplicitAssign"]  # many symbols stay empty, which would be GAMS error 141
+        out += [f"Set {x} {data(sets[x])};" for x in "ijk"]
         out += ["Alias (i,ii);"]
         out += [f"Set {x}(i) {data(sets[x])};" for x in ("s", "d", "e")]
         out += [f"Singleton Set sg(i) {data(sets['sg'])};"]
@@ -1204,7 +1205,7 @@ class Speed(unittest.TestCase):
     def test_loop_over_a_map_that_the_body_shrinks(self):  # 0.1 s
         ctx = self.timed(
             "Set i /i1*i400/, j /j1*j400/, k /k1*k100/; Singleton Set s(k) /k1/;\n"
-            f"Set m(i,j,k) / {self.records((400, 400, 100), 2000)} /, n(i,j,k); n(i,j,s) = yes$(ord(i) = ord(j)); Scalar c, e;\n"
+            f"Set m(i,j,k) / {self.records((400, 400, 100), 2000)} /, n(i,j,k); n(i,j,s) = yes$(ord(i) = ord(j)); Scalar c / 0 /, e / 0 /;\n"
             "loop((i,j,k)$m(i,j,k), c = c + 1; m(i,j,k) = no;); loop((i,j)$n(i,j,s), e = e + 1;);", limit=10.0)
         self.assertEqual([ctx.params[n].values[()] for n in "ce"], [2000.0, 400.0])
 

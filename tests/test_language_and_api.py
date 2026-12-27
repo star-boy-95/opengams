@@ -57,13 +57,13 @@ class MissingSemicolonTest(unittest.TestCase):
             "Scalar q units are $ per ton ... roughly / 2 /;",
             "Parameter q(i) text = here /a 1/;",
             "Parameter q(i) (USD) = price /a 3/;",
-            "Parameter p(i) (USD) = price /a 3/;",
+            "Parameter d(i) (USD) = price /a 3/;",
             "Parameter q(i) (1000 t) = supply / a 1 /;",
             "Parameter q(i) $ millions = 2020 base / a 1 /;",
             "Scalar x (USD) = price / 1 /;",
             "Scalar x [USD] = price / 1 /;",
             "Scalar x $ per ton = cost / 5 /;",
-            "Scalar s $(USD) = price / 5 /;",
+            "Scalar w $(USD) = price / 5 /;",
             "Scalar s O&M = it's;",
             "Table t(i,i) (1000 t) = output\n   a b\na  1 2;",
             "Equation e1 ... enforces x =e= 1 ;",
@@ -92,7 +92,7 @@ class MissingSemicolonTest(unittest.TestCase):
 class LocalTest(unittest.TestCase):
     def test_local_controls_a_set_anew(self):
         ctx = run("""
-            Set h /l, k/; Parameter x(h) /l 1, k 2/, r(h), t(h); Scalar s;
+            Set h /l, k/; Parameter x(h) /l 1, k 2/, r(h), t(h); Scalar s; t(h) = 0;
             s = sum(h.local, x(h));
             r(h) = sum(h.local, x(h)) + x(h);
             loop(h, loop(h.local, t(h) = t(h) + 1); t(h) = t(h) * 10);
@@ -134,7 +134,7 @@ class AttributeTest(unittest.TestCase):
         self.assertEqual(shown["c.up"], {("a",): 3, ("b",): 3})
 
     def test_display_of_default_bounds(self):
-        shown = [d.data for d in run("Variable f; Binary Variable b; display f.lo, f.up, b.up, f.l;").displays]
+        shown = [d.data for d in run("Variable f; Binary Variable b; f.l = 0; display f.lo, f.up, b.up, f.l;").displays]
         self.assertEqual(shown, [-math.inf, math.inf, 1, 0])
 
     def test_nonlinear_levels_keep_constants_on_the_right(self):
