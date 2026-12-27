@@ -1074,24 +1074,19 @@ class Evaluator:
         for cond in conds:
             test, atom = self.cond(cond, sc), self._atom(cond, sc)
             # Do not skip an earlier residual test to apply a level guard.
-            level = self._level_atom(cond, sc) if safe and not out.tests else None
-            if level is not None:
-                atom, values = level
-                out.later.append(atom)
-                out.level = values
-                out.tests.append(test)
-                continue
+            if safe and not out.tests and not atoms:
+                out.level = self._level_atom(cond, sc)
             exact = atom is not None  # the atom says all that the condition says
             atom = atom or self._atom(_implied(cond), sc)
             if atom is not None and safe:
-                if params or out.level is not None:
+                if params:
                     out.later.append(atom)
                     out.finite = list(params)
                 else:
                     atoms.append(atom)
             if not (exact and safe):
                 out.rest.append(test)
-            if not (exact and safe and not params and out.level is None):
+            if not (exact and safe and not params):
                 out.tests.append(test)
             safe = safe and self.is_safe_condition(cond, params)
         out.filters = atoms[:filters_only]
@@ -1785,7 +1780,7 @@ class Domain:
     finite: list[Records] = field(default_factory=list)
     rest: list[Test] = field(default_factory=list)  # conditions to test besides atoms and later
     tests: list[Test] = field(default_factory=list)  # conditions to test besides atoms alone
-    level: Optional[Field] = None  # a truthy blanket cannot use explicit keys
+    level: Optional[tuple[Atom, Field]] = None
 
     def walk(self, drivers: Sequence[Atom] = (), finite: Sequence[Records] = (), ordered: bool = False) -> Step:
         """Compile an iterator that fills the slots of the indices, tuple by tuple.
@@ -1799,15 +1794,35 @@ class Domain:
             walk = plan.compile()
             return _filtered(_sorted(walk, self.free) if ordered and not plan.in_order else walk, tests)
 
-        sparse = join([*self.later, *drivers], self.rest)
+        atoms = [*self.later, *drivers]
+        if self.level is not None and not (self.atoms or atoms):
+            atom, values = self.level
+            # Without other joins, a covering index can replay the original scans in their order.
+            slots = {p.slot for p in atom.parts}
+            if all(len(bind.slots) == 1 and bind.slots[0] in slots
+                   for _, bind in self.free):
+                plan = _Plan(self.free, [], self.rank)
+                scan = plan.compile()
+                if ordered and not plan.in_order:
+                    scan = _sorted(scan, self.free)
+                free = self.free if ordered else plan.chosen
+                unbound = {slot for _, bind in free for slot in bind.slots}
+                lookup = _lookup(atom, unbound, dict(free), self.rank)
+                indexed = _sorted(lookup, free)
+
+                def level_walk(f: Frame) -> Iterator[None]:
+                    return scan(f) if is_true(values.default) else indexed(f)
+
+                return _filtered(level_walk, self.rest)
+
+        sparse = join(atoms, self.rest)
         params = [*self.finite, *(finite if drivers else ())]
-        level = self.level
-        if not params and level is None:
+        if not params:
             return sparse
         dense = join([], self.tests)
 
         def choose(f: Frame) -> Iterator[None]:
-            return dense(f) if special(params) or (level is not None and is_true(level.default)) else sparse(f)
+            return dense(f) if special(params) else sparse(f)
 
         return choose
 
@@ -1824,6 +1839,7 @@ class _Plan:
         self.rank = rank
         self.atoms = atoms
         self.in_order = True
+        self.chosen: list[tuple[str, Bind]] = []
 
     def compile(self) -> Step:
         waiting = {name: bind for name, bind in self.free}
@@ -1835,7 +1851,6 @@ class _Plan:
         # Outer indices often rule out every tuple: test that before iterating
         checks = [] if dense < 30 else [
             check for atom in open_atoms if (check := _has_match(atom, unbound)) is not None]
-        chosen: list[str] = []
         while waiting:
             best: Optional[tuple[float, int, Any]] = None
             for n, (name, bind) in enumerate(waiting.items()):
@@ -1860,13 +1875,12 @@ class _Plan:
                 bound = list(dict.fromkeys(p.index for p in atom.parts if p.slot in unbound))
                 step = _lookup(atom, unbound, {name: waiting[name] for name in bound}, self.rank)
             for name in bound:
-                unbound.difference_update(waiting.pop(name).slots)
-            chosen += bound
+                bind = waiting.pop(name)
+                self.chosen.append((name, bind))
+                unbound.difference_update(bind.slots)
             steps.append(_filtered(step, self._ready(open_atoms, unbound)))
         # Sets and matching records are both visited in label order
-        self.in_order = chosen == [name for name, _ in self.free] and not any(
-            isinstance(atom.symbol, ActiveKeys) for atom in self.atoms
-        )
+        self.in_order = [name for name, _ in self.chosen] == [name for name, _ in self.free]
         return _nest(steps, [*before, *checks])
 
     @staticmethod

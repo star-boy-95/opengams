@@ -1121,6 +1121,76 @@ class Regressions(unittest.TestCase):
 
 
 class IndexedLevels(unittest.TestCase):
+    def test_transposed_level_guard_preserves_symbolic_cancellation(self):
+        ctx = run_gams("""
+            Set i /i1*i6/; Alias(i,j);
+            Variable g(i,j), x;
+            g.l('i1','i1') = 1e16;
+            g.l('i2','i1') = -1e16;
+            g.l('i1','i2') = 1;
+            Equation e;
+            e.. sum((i,j)$g.l(j,i), g.l(j,i)*x) =e= 1;
+            Model m /e/;
+            solve m using cns;
+        """)
+        self.assertEqual(ctx.solves[0].problem.equations[0].linear_coeffs, {0: 1.0})
+        self.assertEqual(ctx.vars["x"].level[()], 1.0)
+
+    def test_level_guard_keeps_seeded_assignment_and_record_order(self):
+        for fn in ("uniform", "normal"):
+            for extra in ("", " and p(j,i)"):
+                with self.subTest(fn=fn, extra=extra):
+                    source = """
+                        Set i /i1*i6/, t /first,second/; Alias(i,j);
+                        Variable g(i,j);
+                        Parameters p(i,j), a(t,i,j);
+                        g.l('i2','i1') = 1;
+                        g.l('i1','i2') = 1;
+                        p('i2','i1') = 1;
+                        p('i1','i2') = 1;
+                        option seed=957;
+                        loop(t,
+                            a(t,i,j)$({guard}{extra}) = {fn}(0,1);
+                            g.l(i,j) = 1;
+                            p(i,j) = 1;
+                        );
+                    """
+                    sparse = run_gams(source.format(guard="g.l(j,i)", extra=extra, fn=fn))
+                    scan = run_gams(source.format(guard="g.l(j,i) <> 0", extra=extra, fn=fn))
+                    self.assertEqual(list(sparse.params["a"].values.items()),
+                                     list(scan.params["a"].values.items()))
+
+    def test_level_guard_keeps_smaller_set_first_in_unordered_walk(self):
+        ctx = run_gams("""
+            Sets i /i1*i6/, j /j1*j3/;
+            Variable g(i,j); Parameter a(i,j);
+            g.l('i1','j2') = 1;
+            g.l('i2','j1') = 1;
+            a(i,j)$g.l(i,j) = 1;
+        """)
+        self.assertEqual(list(ctx.params["a"].values), [("i2", "j1"), ("i1", "j2")])
+
+    def test_copy_and_pickle_after_building_level_index(self):
+        from copy import copy
+        from pickle import dumps, loads
+
+        from opengams.lang.runtime import GAMSRuntime
+
+        rt = GAMSRuntime()
+        source = "s = sum(j$g.l('i1',j), 1);"
+        ctx = rt.run_source("Set i /i1*i6/; Alias(i,j); Variable g(i,j);"
+                            "Scalar s; g.l('i1','i2') = 1;" + source)
+        level = ctx.vars["g"].level
+        self.assertIn((0,), level.active.keys.maps)
+        copied = copy(level)
+        copied["i1", "i2"] = 0.0
+        rt.run_source(source)
+        self.assertEqual(ctx.params["s"].get(()), 1.0)
+        restored = loads(dumps(level))
+        self.assertIsNone(restored._active)
+        self.assertEqual(restored, level)
+        self.assertEqual(restored.active.values, {("i1", "i2")})
+
     def test_eps_aliases_and_solve_writeback(self):
         from opengams.ir import ModelStatus, SolveResult, SolveStatus
         from opengams.lang.runtime import GAMSRuntime

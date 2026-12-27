@@ -362,6 +362,16 @@ class Field(dict[Key, float]):
         out.default, out.blanket, out.special = self.default, self.blanket, self.special
         return out
 
+    __copy__ = copy
+
+    def __getstate__(self) -> tuple[None, dict[str, Any]]:
+        return None, {name: getattr(self, name) for name in ("base", "default", "blanket", "special")}
+
+    def __setstate__(self, state: tuple[None, dict[str, Any]]) -> None:
+        for name, value in state[1].items():
+            setattr(self, name, value)
+        self._active = None
+
     def clear(self) -> None:
         super().clear()
         if self._active is not None:

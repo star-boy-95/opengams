@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Equation listings render expressions on demand. Sparse variable-level conditions now use indexed lookups and retain EPS truth values. Refs #89.
+- `limrow=0` omits equation rows from the listing and reports how many were omitted.
 
 ## [0.4.1] - 2026-12-27
 
