@@ -126,7 +126,7 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
     check_declarable(symbol)
     name, domain = symbol.name.lower(), ["*"] * symbol.dim
     if symbol.kind == "set":
-        ctx.sets[name] = SetSymbol(name, domain, symbol.text)
+        ctx.sets[name] = SetSymbol(name, domain, symbol.text, singleton=symbol.subtype == "singleton")
     elif symbol.kind == "par":
         ctx.params[name] = ParamSymbol(name, domain, symbol.text, is_scalar=not domain)
     elif symbol.kind == "var":

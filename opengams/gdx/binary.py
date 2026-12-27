@@ -189,14 +189,14 @@ class GdxFile:
         self._file.seek(start)
         if not packed:
             return self._file.read(min(end - start, budget))
-        raw = self._file.read(end - start)
         parts: list[bytes] = []
-        pos = total = 0
-        while pos + 3 <= len(raw) and total < budget:
-            kind, stop = raw[pos], pos + 3 + (raw[pos + 1] << 8 | raw[pos + 2])
-            if stop > len(raw) or kind > 1:
+        total, left = 0, end - start
+        while left >= 3 and total < budget:
+            kind, size = struct.unpack(">BH", self._file.read(3))
+            left -= 3 + size
+            if left < 0 or kind > 1:
                 break  # stale bytes or truncation: the parser notices if anything is missing
-            part = raw[pos + 3:stop]
+            part = self._file.read(size)
             if kind:
                 stream = zlib.decompressobj()
                 try:
@@ -209,7 +209,6 @@ class GdxFile:
                 raise ValueError("compressed block is larger than the format allows")
             parts.append(part)
             total += len(part)
-            pos = stop
         return b"".join(parts)
 
     def _section(self, start: int, mark: str) -> _Cursor:
@@ -254,7 +253,7 @@ class GdxFile:
             cur.byte()  # has set texts
             text = cur.str()
             packed = bool(cur.byte())
-            if not (_IDENT.fullmatch(name) and 0 <= dim <= 20 and code <= 4 and 0 <= records <= _MAX_RECORDS):
+            if not (_IDENT.fullmatch(name) and (0 if code else 1) <= dim <= 20 and code <= 4 and 0 <= records <= _MAX_RECORDS):
                 raise ValueError(f"bad symbol table entry {name!r}")
             domain_nrs.append([cur.int() for _ in range(dim)] if cur.byte() else [])
             for _ in range(cur.count()):
@@ -262,11 +261,15 @@ class GdxFile:
             symbol = GdxSymbol(name, _KINDS[code], dim, text, ["*"] * dim)
             aliased.append(user if code == 4 else 0)
             if code == 0:
-                symbol.subtype = "singleton" if user == 1 else ""
+                types: Mapping[int, str] = {0: "", 1: "singleton"}
             elif code == 2:
-                symbol.subtype = VAR_TYPES[user] if 0 <= user < len(VAR_TYPES) else "unknown"
-            elif code == 3:
-                symbol.subtype = EQU_TYPES.get(user, "e")
+                types = dict(enumerate(VAR_TYPES))
+            else:
+                types = {0: "e", **EQU_TYPES}  # 0: from programs that leave the type out
+            if code in (0, 2, 3):
+                if user not in types:
+                    raise ValueError(f"symbol {name} has the unknown type {user}")
+                symbol.subtype = types[user]
             if code == 4:
                 records = 0
             elif not 0 < position < self._size:
@@ -292,7 +295,7 @@ class GdxFile:
         cur = self._section(uels_at, "_UEL_")
         self.uels = cur.strings(cur.count(_MAX_UELS))
         cur.mark("_UEL_")
-        self._clashes = len(set(map(fold_label, self.uels))) < len(self.uels)
+        self._clashes: bool | None = None  # whether labels differ only in case, once records are read
 
         cur = self._section(acronyms_at, "_ACRO_")
         self._acronyms: dict[int, str] = {}
@@ -337,7 +340,11 @@ class GdxFile:
         if self._file.closed:
             raise OpenGAMSError(f"{self.path}: file is closed, cannot load {symbol.name}")
         with self._guard(symbol.name), _no_gc():
+            if self._clashes is None:
+                self._clashes = len(set(map(fold_label, self.uels))) < len(self.uels)
             records = self._read_records(symbol.dim, *self._info[key])
+            if symbol.subtype == "singleton" and len(records) > 1:
+                raise ValueError(f"singleton set with {len(records)} elements")
             if self._clashes and len({tuple(map(fold_label, labels)) for labels in records}) < len(records):
                 raise ValueError("two records differ only in case")
             symbol.records = records
@@ -386,6 +393,7 @@ class GdxFile:
         # None until spelled out, so a first record that skips dimensions fails too
         prefix: tuple | None = () if dim < 2 else None
         pos = cur.pos
+        top = highs[-1] if dim else 0
 
         while True:
             first = buf[pos]
@@ -398,6 +406,8 @@ class GdxFile:
             else:  # dimensions from `first` on are spelled out
                 if not first:
                     raise ValueError("bad record code")
+                if last > top and records:  # it only grew since the last dimension was spelled out
+                    raise ValueError("element number above the declared range")
                 for d in range(first - 1, dim):
                     width = widths[d]
                     if width == 1:
@@ -410,8 +420,8 @@ class GdxFile:
                         number = unpack_i32(buf, pos)[0]
                         pos += 4
                     number += mins[d]  # some writers declare 0..INT_MAX, so check each one
-                    if number < 1:
-                        raise ValueError("element number below 1")
+                    if not 0 < number <= highs[d]:
+                        raise ValueError("element number outside the declared range")
                     numbers[d] = number
                 last = numbers[-1]
                 if first < dim:
@@ -451,7 +461,7 @@ class GdxFile:
                     values[field] = value
                 records[key] = tuple(values)
 
-        if records and dim and (last if dim == 1 else numbers[0]) > highs[0]:  # the last record has the highest
+        if last > top and records:
             raise ValueError("element number above the declared range")
         if len(records) != count:
             raise ValueError(f"{len(records)} records where the symbol table says {count}")
@@ -639,7 +649,7 @@ def _write(
         if symbol.name.lower() in names:
             raise OpenGAMSError(f"{what}: defined twice")
         names.add(symbol.name.lower())
-        if symbol.kind not in _KINDS or not 0 <= symbol.dim <= 20:
+        if symbol.kind not in _KINDS or not (1 if symbol.kind == "set" else 0) <= symbol.dim <= 20:
             raise OpenGAMSError(f"{what}: invalid kind {symbol.kind!r} or dimension {symbol.dim}")
         if symbol.kind == "alias":
             if symbol.records:
@@ -688,6 +698,8 @@ def _write(
                 if symbol.subtype not in ("", "singleton"):
                     raise OpenGAMSError(f"{what}: invalid set subtype {symbol.subtype!r}")
                 user = int(symbol.subtype == "singleton")
+                if user and len(symbol.records) > 1:
+                    raise OpenGAMSError(f"{what}: a singleton set has at most one element")
             elif kind == "var":
                 if (symbol.subtype or "free") not in VAR_TYPES:
                     raise OpenGAMSError(f"{what}: invalid variable type {symbol.subtype!r}")

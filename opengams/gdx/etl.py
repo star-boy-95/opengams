@@ -27,7 +27,7 @@ from opengams.gdx import excel
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import ConnectDatabase, Literal, Options, substitutions, symbol_options
 from opengams.gdx.exchange import default_extension, open_data, stored
-from opengams.gdx.model import EPS, FIELDS, NA, UNDF, GdxSymbol, Key, fold_label, is_eps, special_name
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, GdxSymbol, Key, fold_label, is_eps, special_name, written_name
 from opengams.gdx.transfer import Container, column_names
 
 logger = logging.getLogger(__name__)
@@ -345,7 +345,7 @@ def write_csv(db: ConnectDatabase, options: Options) -> None:
         raise OpenGAMSError(f"Connect: {where}: unstack does not fit a symbol of {symbol.dim} dimension(s) with values")
 
     def shown(value: Any) -> Any:
-        value = special_name(value) or value if symbol.kind == "par" else value
+        value = written_name(value) or value if symbol.kind == "par" else value
         for old, new in given.items():
             if type(old) is not bool and old == value:
                 value = "" if new is None or new != new else new
@@ -493,7 +493,7 @@ def project(db: ConnectDatabase, options: Options) -> None:
 
         def insert(match: re.Match[str]) -> str:
             if match[1] == "element_text":
-                return value if kind == "set" else special_name(value) or str(value) if kind == "par" else ""
+                return value if kind == "set" else written_name(value) or str(value) if kind == "par" else ""
             return key[indices.index(match[1])]
 
         return re.sub(r"\{(\w+)\}", insert, text)
@@ -840,19 +840,19 @@ def write_raw_excel(db: ConnectDatabase, options: Options) -> None:
     spelling: dict[str, str] = {}  # Excel does not tell Data from DATA
     for sheet, title in records("ws", "set", 2, True):
         title = spelling.setdefault(title.lower(), title)
-        if sheets.setdefault(sheet.lower(), title) != title or not title:
-            raise fail(f"{names['ws']} must have one name for sheet {sheet!r}, not {sheets[sheet.lower()]!r} and {title!r}")
+        if sheets.setdefault(fold_label(sheet), title) != title or not title:
+            raise fail(f"{names['ws']} must have one name for sheet {sheet!r}, not {sheets[fold_label(sheet)]!r} and {title!r}")
 
     def place(key: Key) -> tuple[str, int, int]:
         at = []
         for prefix, label, most in ((labels["r"], key[1], excel._MAX_ROW), (labels["c"], key[2], excel._MAX_COL)):
             digits = label[len(prefix):]
-            if label[:len(prefix)].lower() != prefix.lower() or not digits.isdigit() or not 1 <= int(digits) <= most:
+            if fold_label(label[:len(prefix)]) != fold_label(prefix) or not digits.isdigit() or not 1 <= int(digits) <= most:
                 raise fail(f"{label!r} is not {prefix} and a number of the sheet")
             at.append(int(digits))
-        if key[0].lower() not in sheets:
+        if fold_label(key[0]) not in sheets:
             raise fail(f"{names['ws']} has no name for sheet {key[0]!r}")
-        return sheets[key[0].lower()], at[0], at[1]
+        return sheets[fold_label(key[0])], at[0], at[1]
 
     def by_cell(records: dict[Key, Any]) -> dict[tuple[str, int, int], tuple[Key, Any]]:
         """The records by the cell they stand for, which R1 and R01 share."""
@@ -865,7 +865,7 @@ def write_raw_excel(db: ConnectDatabase, options: Options) -> None:
     texts, numbers = by_cell(records("vs", "set", 3, False)), by_cell(records("vf", "par", 3, False))
     cells: list[tuple[str, int, int, Any]] = []
     for at, (key, value) in numbers.items():
-        special = special_name(value)
+        special = written_name(value)
         text = texts.get(at, (key, None))[1]
         if special and text is not None and text.upper() in _SPECIAL and special_name(_SPECIAL[text.upper()]) == special:
             continue  # a text such as INF, which stands for the number

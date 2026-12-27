@@ -23,7 +23,7 @@ from typing import Any, Callable, Optional
 from xml.dom import minidom
 
 from ..errors import OpenGAMSError, naming
-from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, special_name
+from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, written_name
 
 _log = logging.getLogger(__name__)
 
@@ -287,15 +287,39 @@ def _parts(path: str) -> dict[str, bytes]:
     """All parts of an untrusted workbook; refuses bombs and DTDs (entity expansion)."""
     if path.lower().endswith(".xls"):
         raise OpenGAMSError(f"gdxxrw: {path}: the old .xls format is not supported, save it as .xlsx")
-    with zipfile.ZipFile(path) as archive:
+    with warnings.catch_warnings(), zipfile.ZipFile(path) as archive:
+        warnings.simplefilter("ignore")  # about parts that overlap; their checksums tell whether they are damaged
         if sum(i.file_size for i in archive.infolist()) > _MAX_UNZIPPED:
             raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
-        parts = {i.filename: archive.read(i) for i in archive.infolist()}
+        parts, left = {}, _MAX_UNZIPPED
+        for info in archive.infolist():  # in pieces, because the stated sizes need not be true
+            pieces = []
+            with archive.open(info) as part:
+                while piece := part.read(1 << 20):
+                    pieces.append(piece)
+                    left -= len(piece)
+                    if left < 0:
+                        raise OpenGAMSError(f"gdxxrw: {path}: workbook is implausibly large")
+            parts[info.filename] = b"".join(pieces)
     for name, data in parts.items():
         if name.endswith((".xml", ".rels", ".vml")) and (
             b"<!DOCTYPE" in data or b"<!ENTITY" in data or data[:2] in (b"\xff\xfe", b"\xfe\xff")
         ):
             raise OpenGAMSError(f"gdxxrw: {path}: {name} declares a DTD or is not UTF-8, refusing to read it")
+    return parts
+
+
+def checked_parts(path: str) -> dict[str, bytes]:
+    """The parts of an untrusted workbook that openpyxl can open without using up the memory. Call it before openpyxl does."""
+    from openpyxl.utils import range_boundaries
+
+    parts, merged = _parts(path), 0
+    for data in parts.values():  # openpyxl makes an object of every merged cell
+        for ref in re.findall(rb'''<(?:\w+:)?mergeCell\b[^>]*?\bref=["']([^"']*)''', data) if b"mergeCell" in data else ():
+            c1, r1, c2, r2 = range_boundaries(ref.decode())
+            merged += (abs(r2 - r1) + 1) * (abs(c2 - c1) + 1)
+    if merged > _MAX_MERGED:
+        raise OpenGAMSError(f"gdxxrw: {path}: merged areas are implausibly large")
     return parts
 
 
@@ -1097,14 +1121,7 @@ class _Book:
     def __init__(self, path: str) -> None:
         openpyxl = _openpyxl()
         self.path = path
-        self._parts = _parts(path)
-        merged = 0
-        for data in self._parts.values():  # openpyxl makes an object of every merged cell
-            for ref in re.findall(rb'''<(?:\w+:)?mergeCell\b[^>]*?\bref=["']([^"']*)''', data) if b"mergeCell" in data else ():
-                c1, r1, c2, r2 = openpyxl.utils.range_boundaries(ref.decode())
-                merged += (r2 - r1 + 1) * (c2 - c1 + 1)
-        if merged > _MAX_MERGED:
-            raise OpenGAMSError(f"gdxxrw: {path}: merged areas are implausibly large")
+        self._parts = checked_parts(path)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")  # openpyxl warns about extensions that reading does not need
             self._book = openpyxl.load_workbook(path, data_only=True, keep_links=False)
@@ -1664,7 +1681,7 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
         default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
         if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
             return None
-    if special_name(value) == "EPS":
+    if written_name(value) == "EPS":
         key = "epsout"
     elif is_na(value):
         key = "naout"

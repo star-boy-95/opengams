@@ -243,8 +243,20 @@ opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
 | `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
 | Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |
 
-  The two zeros for `EPS` are the defaults of GAMS.
+  The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e300 and `EPS` as 5e-324, as GAMS does, so `gams.set` reads these two numbers as `UNDF` and `EPS`.
+
+  `CSVReader` counts `NA` as a blank cell. `NA: NA` therefore has no effect; `.nan`, which stands for blank cells, keeps such records (and turns cells that are really blank into `NA`, too):
+
+  ```yaml
+  - CSVReader:
+      file: p.csv
+      name: p
+      indexColumns: 1
+      valueColumns: 2
+      valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
+  ```
 - **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers and are assumed to be declared in the same order in the reading program. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
+- **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
 
 ### Built-in `gdxxrw` (requires `opengams[excel]` + `--allow-exec`)
 

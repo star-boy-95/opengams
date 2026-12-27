@@ -293,6 +293,19 @@ class ReadTests(_Excel):
         self.assertFails("gdxxrw junk.xlsx par=p", "junk.xlsx.*BadZipFile")
         self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", '</sheetData><mergeCells><mergeCell ref="C1:XFD1048576"/></mergeCells>')
         self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx: merged areas are implausibly large")
+        self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", '<mergeCell ref="C1:XFD1048576"/>',
+                       '<mergeCell ref="Z1:A500000"/><mergeCell ref="A1:Z500000"/>')
+        self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx: merged areas are implausibly large")
+        self.book(S=[["a" * 9000, 1]])
+        with open(self.path("in.xlsx"), "rb") as handle:
+            data = bytearray(handle.read())
+        at = -1  # the sizes that the directory states need not be true
+        while (at := data.find(b"PK\x01\x02", at + 1)) >= 0:
+            data[at + 24:at + 28] = bytes(4)
+        with open(self.path("in.xlsx"), "wb") as handle:
+            handle.write(data)
+        with mock.patch.object(excel, "_MAX_UNZIPPED", 5000):
+            self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx.*(implausibly large|BadZipFile)")
         self.book(S=[["a", 1]])
         self.patch_xml("in.xlsx", "xl/worksheets/sheet1.xml", "</sheetData>", "")
         self.assertFails("gdxxrw in.xlsx par=p", "in.xlsx: ParseError")

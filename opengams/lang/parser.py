@@ -2228,7 +2228,7 @@ def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
     """The labels of ``left*right``, which differ in one number only: t1*t5, 1*10, a1b*a20b or 2010*2000."""
     token = f"{left}*{right}"
     ends = [re.fullmatch(r"(.*?)(\d+)(\D*)", end, re.DOTALL) for end in (left, right)]
-    if None in ends or ends[0][1].lower() != ends[1][1].lower() or ends[0][3].lower() != ends[1][3].lower():
+    if None in ends or any(fold_label(ends[0][n]) != fold_label(ends[1][n]) for n in (1, 3)):
         raise ParseError(f"Invalid set range {token!r}: its ends must differ in one number only", line)
     prefix, suffix, digits = ends[0][1], ends[0][3], [end[2] for end in ends]
     start, end = map(int, digits)

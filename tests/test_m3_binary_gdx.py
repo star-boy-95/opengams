@@ -18,6 +18,8 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx import binary
 from opengams.gdx.binary import GdxFile, is_gdx, write_gdx
 from opengams.gdx.model import EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol
+from opengams.gdx.ogdx import context_to_ogdx_dict, load_ogdx
+from opengams.lang.runtime import ExecutionContext, ParamSymbol
 
 INF = math.inf
 
@@ -262,6 +264,10 @@ class DamagedOgdxTest(Temp):
             ({"sets": {"": {}}}, "not a symbol name"),
             ({"sets": {"i": {"domain": [], "elements": [], "description": None}}}, "must be a string"),
             ({"version": "2.0"}, "version '2.0' is not supported"),
+            ({"version": "1.abc"}, "version '1.abc' is not supported"),
+            ({"title": 123}, "title must be a string"),
+            (sets(["a"], ["a "]), "occurs twice"),
+            (sets([], domain=[]), "has no label"),
             ('{"sets": {"i": {"domain": [], "elements": [["\\ud800"]]}}}', "surrogates not allowed"),
             ({"sets": {"i": {"domain": ["*"]}}}, "set 'i' has no 'elements'"),
             ({"parameters": {"p": {"domain": ["*"]}}}, "parameter 'p' has no 'values'"),
@@ -309,6 +315,21 @@ class DamagedOgdxTest(Temp):
         self.assertEqual([bits(v) for v in ctx.params["p"].values.values()], [bits(v) for v in (NA, EPS, 2e301)])
         with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared"):
             run_gams("Acronym red; " + load, base_dir=self.dir)
+
+    def test_acronyms_keep_their_names(self):
+        for name, others in (("straße", "straße, strasse"), ("strasse", "straße, strasse"), ("µ", "μ, µ")):
+            run_gams(f"Acronym {name}; Parameter p(*) / a {name} /; execute_unload 'a.json', p;", base_dir=self.dir)
+            ctx = run_gams(f"Acronym {others}; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
+            self.assertEqual(ctx.params["p"].values, {("a",): 1e301 * (ctx.acronyms.index(name) + 1)}, name)
+        fresh = ExecutionContext()  # takes over the acronyms of the file, as its symbols
+        load_ogdx(fresh, os.path.join(self.dir, "a.json"))
+        self.assertEqual((fresh.acronyms, fresh.params["p"].values), (["µ"], {("a",): 1e301}))
+        ctx = ExecutionContext(acronyms=["inf", "red"])
+        ctx.params["p"] = ParamSymbol("p", ["*"], values={("a",): 2e301})
+        self.assertEqual(context_to_ogdx_dict(ctx)["acronyms"], ["red"])
+        ctx.params["p"].values["b",] = 1e301
+        with self.assertRaisesRegex(OpenGAMSError, "cannot hold the acronym 'inf'"):
+            context_to_ogdx_dict(ctx)
 
     def test_infinity_literals_and_byte_order_mark(self):
         with open(self.path, "w", encoding="utf-8-sig") as file:
@@ -362,6 +383,38 @@ class ErrorTest(Temp):
         with open(self.path, "rb") as f:
             data = f.read()
         self.fails(data.replace(struct.pack("<iii", 2, 1, 2), struct.pack("<iii", 2, 2, 2), 1), "above the declared range")
+        records = {("a", "b"): 1.5, ("a", "c"): 2.5, ("b", "b"): 3.5}
+        write_gdx(self.path, [sym("p", "par", 2, records)], uels=("a", "b", "c", "d"))
+        with open(self.path, "rb") as f:
+            data = f.read()
+        bounds = struct.pack("<iiii", 1, 2, 2, 3)
+        self.assertEqual(self.load(data.replace(bounds, struct.pack("<iiii", 1, 200, 2, 200)))["p"].records, records)
+        unsorted = data.replace(b"\x01\x00\x00\x0a", b"\x01\x00\x02\x0a", 1)  # a.b becomes a.d, before a.c
+        self.assertNotEqual(unsorted, data)
+        self.fails(unsorted, "declared range")
+        for damaged in ((1, 1, 2, 3), (1, 2, 2, 2), (1, 2, 3, 3), (2, 2, 2, 3)):
+            with self.subTest(bounds=damaged):
+                self.fails(data.replace(bounds, struct.pack("<iiii", *damaged)), "declared range")
+
+    def test_unknown_types_and_full_singletons(self):
+        for kind, subtype, code in (("equ", "g", 54), ("var", "free", 5), ("set", "singleton", 1)):
+            value = "" if kind == "set" else (1.0,) * 5
+            write_gdx(self.path, [sym("e", kind, 1, {("a",): value}, subtype=subtype)])
+            with open(self.path, "rb") as f:
+                data = f.read()
+            entry = data.index(struct.pack("<iB", 1, binary._KINDS.index(kind)), data.index(b"_SYMB_")) + 5
+            self.assertEqual(data[entry:entry + 4], struct.pack("<i", code))
+            with self.subTest(kind=kind):
+                self.fails(data[:entry] + struct.pack("<i", 999) + data[entry + 4:], "symbol e has the unknown type 999")
+        two = sym("s", "set", 1, {("a",): "", ("b",): ""})
+        write_gdx(self.path, [two])
+        with open(self.path, "rb") as f:
+            data = f.read()
+        entry = data.index(struct.pack("<iB", 1, 0), data.index(b"_SYMB_")) + 5
+        self.fails(data[:entry] + struct.pack("<i", 1) + data[entry + 4:], "singleton set with 2 elements")
+        two.subtype = "singleton"
+        with self.assertRaisesRegex(OpenGAMSError, "at most one element"):
+            write_gdx(self.path, [two])
 
     def test_section_offset_beyond_the_file(self):
         at = OFFICIAL.index(struct.pack("<i", 19510624)) + 4 + 4 * 8  # the fifth offset

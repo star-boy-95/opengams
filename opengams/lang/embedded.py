@@ -15,6 +15,7 @@ import io
 import math
 import numbers
 import os
+import struct
 import sys
 import threading
 import traceback
@@ -84,6 +85,11 @@ def _write(value: Any) -> float:
     if result == SV_EPS:
         return EPS
     return result + 0.0  # a plain -0.0 from Python is zero, not EPS
+
+
+def _bits(value: Any) -> bytes:
+    """Tells NA from UNDF and EPS from 0."""
+    return b"".join(struct.pack("<d", number) for number in (value if isinstance(value, tuple) else (value,)))
 
 
 def _defaults(info: GdxSymbol) -> tuple[float, ...]:
@@ -465,7 +471,7 @@ def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -
             value = _write(rest[0]) if kind == "par" else tuple(map(_write, rest))
         keys = tuple(str(k) for k in keys)
         key = spellings.setdefault(tuple(fold_label(k) for k in keys), keys)  # first spelling wins
-        if kind != "set" and key in records and repr(records[key]) != repr(value):
+        if kind != "set" and key in records and _bits(records[key]) != _bits(value):
             raise error(f"two different values for record {key}")
         records[key] = value
     return records

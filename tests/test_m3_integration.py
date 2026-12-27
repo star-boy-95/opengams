@@ -337,8 +337,30 @@ class LoadConsistencyTests(DataCase):
                     self.assertEqual(ctx.sets["i"].element_descs, {("Ä",): "upper", ("ä",): "lower"})
         ctx = self.run_gams(data + "p(i)$sameas(i,'Ä') = 7; p('BB') = 8;")
         self.assertEqual(ctx.params["p"].values, {**expected, ("Ä",): 7.0, ("bb",): 8.0})
+        with self.assertRaisesRegex(OpenGAMSError, "ends must differ in one number"):
+            self.run_gams("Set i / 'Ä1'*'ä3' /;")
+        self.assertEqual(self.run_gams("Set i / 'ÄA1'*'Äa2' /;").sets["i"].elements, [("Äa1",), ("Äa2",)])
         with self.assertRaisesRegex(EvaluationError, "'ä' is not a member"):
             self.run_gams("Set i / 'Ä' /; Parameter p(i); p('ä') = 1;")
+
+    def test_singleton_sets_take_one_element(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set s / b, a /; Singleton Set one / b /; execute_unload 'x.{fmt}';")
+            ctx = self.run_gams(f"execute_load 'x.{fmt}'; one('c') = yes;")
+            self.assertEqual((ctx.sets["one"].elements, ctx.sets["s"].singleton), ([("c",)], False), fmt)
+            head, load = "Singleton Set s;\n", f"\n$gdxin x.{fmt}\n$load s\n"
+            for source, message in ((f"{head}execute_load 'x.{fmt}', s;", "option strictSingleton"), (head + load, "onStrictSingleton"),
+                                    (f"Singleton Set s / c /;\n$onMulti{load.replace('$load', '$loadm')}", "onStrictSingleton"),
+                                    (f"{head}Set d(s); execute_loaddc 'x.{fmt}', s, d=one;", "option strictSingleton")):
+                with self.subTest(fmt=fmt, source=source), self.assertRaisesRegex(OpenGAMSError, f"(?i)singleton set 's' .*{message}"):
+                    self.run_gams(source)
+            for source in (f"{head}option strictSingleton = 0; execute_load 'x.{fmt}', s;", f"$offStrictSingleton\n{head}{load}"):
+                with self.subTest(fmt=fmt, source=source):
+                    self.assertEqual(self.run_gams(source).sets["s"].elements, [("b",)])
+        ctx = self.run_gams("Singleton Set s / c /;")
+        with self.assertRaisesRegex(OpenGAMSError, "singleton set 's' cannot take 2"):
+            load_ogdx(ctx, self.path("x.ogdx.json"), ["s"])
+        self.assertEqual(ctx.sets["s"].elements, [("c",)])
 
     def test_alias_in_the_list_is_written_as_a_set(self):
         for fmt in self.FORMATS:
@@ -355,6 +377,8 @@ class LoadConsistencyTests(DataCase):
         for source in ("Parameter q; execute_load 'data.gdx', q;", "Parameter i; execute_load 'data.gdx', i;",
                        "Set i / a /; Parameter p(i); execute_loaddc 'data.gdx', p;", "Set q;\n$gdxin data.gdx\n$load q\n",
                        "Set i / a /; Parameter p(i);\n$gdxin data.gdx\n$loaddc p\n", "execute_unload 'data.gdx', nosuch;",
+                       "Parameter p(*) / a 1 /;\n$gdxout data.gdx\n$unload nosuch\n$gdxout\n",
+                       "Acronym red; Parameter p(*) / a red /;\n$gdxout data.gdx\n$unload p\n$gdxout\n",
                        "embeddedCode Python:\ngams.ws.add_database_from_gdx('data.gdx')['q']\nendEmbeddedCode\n",
                        "embeddedCode Python:\nimport gams.transfer as gt\ngt.Container('data.gdx').read('data.gdx', 'q')\nendEmbeddedCode\n"):
             with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, "data.gdx"):

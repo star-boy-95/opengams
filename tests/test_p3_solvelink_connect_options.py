@@ -652,6 +652,9 @@ class CSV(ConnectCase):
         self.assertIn("in.csv: cells with NA count as blank", logged.output[0])
         self.refused("- GAMSReader: {symbols: [{name: p}]}\n- CSVWriter: {name: p, file: out.csv}", "acronyms .*out.csv",
                      head="Acronym red; Parameter p(*) / a red /;")
+        ctx = self.gams("Acronym red; Parameter p(*) / a red, b 5, c 0.5 /, q(*);\nembeddedCode Connect:\n- GAMSReader: {symbols: [{name: p}]}\n"
+                        "- Filter: {name: p, newName: q, valueFilters: [{rule: 'x > 1'}]}\n- GAMSWriter: {symbols: [{name: q}]}\nendEmbeddedCode\n")
+        self.assertEqual(self.values(ctx, "q"), {("a",): 1e301, ("b",): 5.0})
         (self.dir / "in.csv").write_bytes(b"i,v\n\xe9,1\n")
         self.refused("- CSVReader: {file: in.csv, name: p, indexColumns: 1, valueColumns: 2}", "in.csv failed: UnicodeDecodeError")
         self.refused("- CSVReader: {file: none.csv, name: p, valueColumns: 1}", "file not found: none.csv")

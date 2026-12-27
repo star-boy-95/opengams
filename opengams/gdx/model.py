@@ -60,11 +60,16 @@ def is_na(value: float) -> bool:
 
 def special_name(value: float) -> str:
     """How GAMS Connect writes a special value; empty for an ordinary number."""
-    if ACRONYM <= value < math.inf:
-        raise OpenGAMSError("acronyms can only be written to GDX and OGDX files")
     if value != value:
         return "NA" if is_na(value) else "UNDEF"
     return "EPS" if is_eps(value) else "INF" if value == math.inf else "-INF" if value == -math.inf else ""
+
+
+def written_name(value: float) -> str:
+    """``special_name`` of a value that becomes text or a cell, where an acronym would turn into the number 1e301."""
+    if ACRONYM <= value < math.inf:
+        raise OpenGAMSError("only GDX and OGDX files can hold acronyms")
+    return special_name(value)
 
 
 def domain_dimension(

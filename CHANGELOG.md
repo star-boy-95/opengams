@@ -15,9 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. All other messages about a data file name it, too. Fixes #121.
-- **OGDX files keep everything**: `NA`, `UNDF` (both came back as nothing), `EPS` in variables and equations, acronyms by name, set texts, `.scale`, the bounds of equations, and an alias named in `execute_unload`. Older files still load; see [Getting Started](docs/GETTING_STARTED.md) for what is assumed.
-- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled, unknown or missing entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x.
-- **Labels such as `Ä` and `ä` are different**, as in GAMS. They were taken for the same label, so that one of two records was lost. A program that spells such a label in both ways now gets a domain error.
+- **OGDX files keep everything**: `NA`, `UNDF` (both came back as nothing), `EPS` in variables and equations, acronyms by name, set texts, `.scale`, the bounds of equations, singleton sets, and an alias named in `execute_unload`. Older files still load; see [Getting Started](docs/GETTING_STARTED.md) for what is assumed.
+- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled, unknown or missing entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x. Abbreviated files of other programs, such as variable records with only `key` and `level`, need the missing entries, too.
+- **Labels such as `Ä` and `ä` are different**, as in GAMS. They were taken for the same label, so that one of two records was lost, and MANAGE could confirm a wrong reference. A program that spells such a label in both ways now gets a domain error.
+- **Singleton sets** loaded from a file take one element: more are an error, or with `$offStrictSingleton` (`$load`) and `option strictSingleton = 0` (`execute_load`) only the first is taken. `execute_load` without a list declares them as singleton.
+- `gams.set` with both `NA` and `UNDF` for one record is an error, as for any two values; the last one used to win.
 - `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
 - Very long lines and many text blocks in Connect instructions are read in linear time.
 

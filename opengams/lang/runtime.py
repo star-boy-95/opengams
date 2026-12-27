@@ -1992,12 +1992,18 @@ class GAMSRuntime:
                     elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
                 sets[name] = (symbol.dim, elements)
             staged.append((name, symbol, records, replace))
+        for name, (_, elements) in sets.items():
+            if name in self.ctx.sets and self.ctx.sets[name].singleton and len(elements) > 1 and (
+                    self.ctx.options.get("strictsingleton", 1)):
+                raise OpenGAMSError(f"Singleton set {name!r} cannot take {len(elements)} elements (see option strictSingleton)")
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
             store(self.ctx, name, symbol, records, self._labels, replace, point)
             self.ctx.assigned.add(name)
             if name in self.ctx.sets:
+                if self.ctx.sets[name].singleton:
+                    self.ctx.sets[name].discard(self.ctx.sets[name].elements[1:])
                 self.ctx.sets[name].arrange(self.rank)
         self._learn_labels()
         for message in messages:

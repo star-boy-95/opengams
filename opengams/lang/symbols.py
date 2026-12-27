@@ -64,6 +64,7 @@ class SymbolScanner:
         self.domains: dict[str, list[str]] = {}
         self.implicit_domains: dict[str, list[int]] = {}  # domain positions declared with '<'
         self.scalars: set[str] = set()
+        self.singletons: set[str] = set()
         self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
         self._unsure = False  # some data could not be read, so labels may be missing
         self._name_multi: Union[bool, str] = False
@@ -358,6 +359,8 @@ class SymbolScanner:
                     "nonpositive": "negative"}.get(
                     self._keyword, self._keyword
                 )
+            elif self._keyword == "singleton":
+                self.singletons.add(low)
             elif self._keyword in ("scalar", "scalars"):
                 self.scalars.add(low)
             self._depth = 0

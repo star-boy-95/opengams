@@ -21,11 +21,11 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.model import GdxSymbol
 from opengams.ir import ModelStatus, SolveStatus
-from opengams.manage.checks import CaveatItem, _evaluate_record, check_run_results
+from opengams.manage.checks import CaveatItem, _check_reference, _evaluate_record, check_run_results, read_gdx_levels
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
 from opengams.manage.provenance import compute_max_residual, summarize_solve_record
 from opengams.manage.reports import generate_reports
-from opengams.manage.runner import _step_has_failure
+from opengams.manage.runner import _extract_sector_outputs, _step_has_failure
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -384,6 +384,17 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(report.metrics["core_solves"], 1)
         self.assertIn("do_not_use", {c.severity for c in report.caveats if "m_ghginv" in c.scope})
 
+    def test_sectors_that_differ_only_in_the_case_of_other_letters(self) -> None:
+        for name in ("sectors.gdx", "sectors.json"):
+            run_gams(f"Parameter xp(*,*) / 'É'.2025 11, 'é'.2025 22, Agr.2025 5 /; execute_unload '{name}', xp;", base_dir=self.run_dir)
+            data, _ = read_gdx_levels(self.run_dir / name, ["xp"])
+            self.assertEqual(_extract_sector_outputs(self.run_dir / name), {("É", "2025"): 11.0, ("é", "2025"): 22.0, ("agr", "2025"): 5.0})
+            for upper, status in ((22, "FAIL"), (11, "PASS")):
+                (self.run_dir / "sector_output_xp.csv").write_text(
+                    f"activity,year,level\nÉ,2025,{upper}\né,2025,22\nAGR,2025,5\n", encoding="utf-8")
+                result = _check_reference(self.run_dir, data, macro_tol=0.01, sector_tol=0.01)
+                self.assertEqual(result.status.upper(), status, (name, upper, result))
+
     def test_reads_solve_records_from_provenance_json_and_supports_ogdx(self) -> None:
         ogdx_path = self.run_dir / "SYN_BaU.ogdx"
         rest = {"marginal": 0.0, "lower": 0.0, "upper": "+INF"}
@@ -674,6 +685,20 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
             base_year=2022,
             sectors=("agr", "ind", "srv", "ene"),
         )
+
+    @unittest.skipUnless(importlib.util.find_spec("openpyxl"), "requires openpyxl")
+    def test_accounts_that_differ_only_in_the_case_of_other_letters(self) -> None:
+        import openpyxl
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "sam.xlsx"
+            create_sam_template(path, country_code="GHA")
+            book = openpyxl.load_workbook(path)
+            for sheet in book:
+                for cell in (cell for row in sheet.iter_rows() for cell in row):
+                    cell.value = {"a_agr": "É", "a_ind": "é"}.get(cell.value, cell.value)
+            book.save(path)
+            self.assertEqual(validate_sam_workbook(path).issues, [])
 
     def test_valid_synthetic_sam_template_passes_cleanly(self) -> None:
         sam_path = self._create_syn_sam()

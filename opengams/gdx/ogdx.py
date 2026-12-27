@@ -21,9 +21,7 @@ if TYPE_CHECKING:
     from opengams.gdx.context import OgdxFile
 
 
-_NAME = re.compile(r"[^\W\d]\w*")
-
-
+_NAME = re.compile(r"[^\W\d]\w*")  # what the language accepts, or some files it writes could not be read
 _SPECIAL = {"NA": NA, "UNDF": UNDF, "EPS": EPS, "+INF": math.inf, "INF": math.inf, "-INF": -math.inf}
 
 
@@ -40,11 +38,13 @@ def _written(val: float, acronyms: Sequence[str], eps_to_zero: bool = False) -> 
     number = acronym_number(val)
     if number > len(acronyms) or val != ACRONYM * number:
         raise OpenGAMSError(f"{val!r} is in the range OGDX reserves for acronyms")
+    if acronyms[number - 1].upper() in _SPECIAL:
+        raise OpenGAMSError(f"OGDX files cannot hold the acronym {acronyms[number - 1]!r}, which has the name of a special value")
     return acronyms[number - 1]
 
 
 def _parse_num(val: Any, where: str, acronyms: Sequence[str], adopt: Callable[[float], float]) -> float:
-    """``acronyms`` are those of the file, in capitals; ``adopt`` gives the reader's number of one."""
+    """``acronyms`` are those of the file, in lower case; ``adopt`` gives the reader's number of one."""
     if val is None:  # how OpenGAMS 0.4.1 and older wrote both NA and UNDF
         return NA
     if isinstance(val, bool):
@@ -53,8 +53,8 @@ def _parse_num(val: Any, where: str, acronyms: Sequence[str], adopt: Callable[[f
         up = val.strip().upper()
         if up in _SPECIAL:
             return _SPECIAL[up]
-        if up in acronyms:
-            val = ACRONYM * (acronyms.index(up) + 1)
+        if val.strip().lower() in acronyms:
+            val = ACRONYM * (acronyms.index(val.strip().lower()) + 1)
     try:
         out = float(val)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -74,8 +74,9 @@ def _parse_num(val: Any, where: str, acronyms: Sequence[str], adopt: Callable[[f
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out = dict(pairs)
     if len(out) < len(pairs):
-        names = [name for name, _ in pairs]
-        raise OpenGAMSError(f"{next(name for name in names if names.count(name) > 1)!r} is given twice in one object")
+        for name, _ in pairs:
+            if out.pop(name, pairs) is pairs:
+                raise OpenGAMSError(f"{name!r} is given twice in one object")
     return out
 
 
@@ -104,7 +105,7 @@ def context_to_ogdx_dict(
     }
 
     if ctx.acronyms:
-        payload["acronyms"] = list(ctx.acronyms)
+        payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
     def number(value: float) -> Any:
         return _written(value, ctx.acronyms, eps_to_zero)
@@ -128,6 +129,8 @@ def context_to_ogdx_dict(
         }
         if any(sym.element_descs.values()):
             payload["sets"][name]["texts"] = [sym.element_descs.get(e, "") for e in sym.elements]
+        if sym.singleton:
+            payload["sets"][name]["singleton"] = True
 
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
@@ -247,7 +250,9 @@ def _load(
 
     sections = ("sets", "parameters", "variables", "equations")
     _require_dict(data, "root JSON value", set(), {"format", "version", "title", "acronyms", *sections})
-    if data.get("format", "ogdx") != "ogdx" or str(data.get("version", "1")).split(".")[0] != "1":
+    if not isinstance(data.get("title", ""), str):
+        raise OpenGAMSError("title must be a string")
+    if data.get("format", "ogdx") != "ogdx" or not re.fullmatch(r"1(\.\d+)?", str(data.get("version", "1"))):
         raise OpenGAMSError(f"format {data.get('format')!r}, version {data.get('version')!r} is not supported (only ogdx 1.x)")
     all_available: set[str] = set()
     maps: list[dict[str, Any]] = []
@@ -290,20 +295,20 @@ def _load(
         for x in raw_k:
             if type(x) is not str and type(x) is not int:
                 raise OpenGAMSError(f"{ctx_msg}: {str(x)[:80]!r} is not a label")
-        return tuple([fold_label(x) if type(x) is str else str(x) for x in raw_k])
+        return tuple([fold_label(x.rstrip()) if type(x) is str else str(x) for x in raw_k])  # as labels in a program
 
-    acronyms = [_require_str(name, "acronyms").upper() for name in _require_list(data.get("acronyms", []), "acronyms")]
-    if len({*acronyms, *_SPECIAL}) < len(acronyms) + len(_SPECIAL):
+    acronyms = [_require_str(name, "acronyms").lower() for name in _require_list(data.get("acronyms", []), "acronyms")]
+    if len({*acronyms, *map(str.lower, _SPECIAL)}) < len(acronyms) + len(_SPECIAL):
         raise OpenGAMSError("acronyms must be different names, and not those of special values")
     if _file is not None:
-        ctx.acronyms = [name.lower() for name in acronyms]
+        ctx.acronyms = acronyms
 
     def adopt(value: float) -> float:
         if _file is not None:  # which learns later what the reading program declares
             _file.has_acronyms = True
             return value
         # OpenGAMS 0.4.1 and older wrote only the numbers: assume that the reader declares the same acronyms in the same order
-        return reader_acronym(value, dict(enumerate(acronyms or ctx.acronyms, 1)), ctx.acronyms)
+        return reader_acronym(value, dict(enumerate(acronyms or ctx.acronyms, 1)), ctx.acronyms or acronyms)
 
     def _number(val: Any, where: str) -> float:
         return _parse_num(val, where, acronyms, adopt)
@@ -316,11 +321,11 @@ def _load(
         return names
 
     # Stage all validated symbol payloads BEFORE mutating ctx (fully transactional load)
-    staged_sets: list[tuple[str, list[str], str, dict[tuple[str, ...], str]]] = []
+    staged_sets: list[tuple[str, list[str], str, bool, dict[tuple[str, ...], str]]] = []
     for low, sdata_raw in sets_map.items():
         if want is not None and low not in want:
             continue
-        sdata = _require_dict(sdata_raw, f"set {low!r}", {"domain", "elements"}, {"description", "texts"})
+        sdata = _require_dict(sdata_raw, f"set {low!r}", {"domain", "elements"}, {"description", "texts", "singleton"})
         dom = _parse_domain(sdata["domain"], f"set {low!r}.domain")
         desc = _require_str(sdata.get("description", ""), f"set {low!r}.description")
         elems_raw = _require_list(sdata["elements"], f"set {low!r}.elements")
@@ -329,6 +334,8 @@ def _load(
             raise OpenGAMSError(f"Set {low!r} has elements with more than {MAX_DIM} index positions")
         first_at: dict[tuple[str, ...], int] = {}
         for i, elem in enumerate(elems):
+            if not elem:
+                raise OpenGAMSError(f"set {low!r}.elements[{i}] has no label")
             if len(elem) != len(elems[0]):
                 raise OpenGAMSError(f"set {low!r}.elements[{i}]: {elem!r} has {len(elem)} label(s), {elems[0]!r} has {len(elems[0])}")
             if first_at.setdefault(elem, i) != i:
@@ -336,13 +343,20 @@ def _load(
         texts = _require_list(sdata.get("texts", [""] * len(elems)), f"set {low!r}.texts")
         if len(texts) != len(elems):
             raise OpenGAMSError(f"set {low!r} has {len(elems)} elements, but {len(texts)} texts")
-        staged_sets.append((low, dom, desc, {
+        singleton = sdata.get("singleton", False)
+        if not isinstance(singleton, bool) or singleton and len(elems) > 1:
+            raise OpenGAMSError(f"set {low!r}: singleton must be true or false, and true only with at most one element")
+        if low in ctx.sets and ctx.sets[low].singleton and len(elems) > 1:
+            if ctx.options.get("strictsingleton", 1):
+                raise OpenGAMSError(f"singleton set {low!r} cannot take {len(elems)} elements (see option strictSingleton)")
+            del elems[1:], texts[1:]
+        staged_sets.append((low, dom, desc, singleton, {
             elem: _require_str(text, f"set {low!r}.texts[{i}]") for i, (elem, text) in enumerate(zip(elems, texts))}))
 
     staged_params: list[tuple[str, list[str], str, bool, dict[tuple[str, ...], float]]] = []
     # Build a temporary set lookup including staged sets for domain validation
-    staged_set_elems = {low: elems for low, _, _, elems in staged_sets}
-    staged_domains = {low: ctx.sets[low].domain if low in ctx.sets else dom for low, dom, _, _ in staged_sets}
+    staged_set_elems = {low: elems for low, *_, elems in staged_sets}
+    staged_domains = {low: ctx.sets[low].domain if low in ctx.sets else dom for low, dom, *_ in staged_sets}
 
     def _size_and_domain(name: str) -> Optional[tuple[int, list[str]]]:
         name = ctx.resolve_set_name(name)
@@ -461,24 +475,25 @@ def _load(
         staged_eqs.append((low, dom, desc, etype, erecs))
 
     # Every domain must have a size, in the file itself and together with the sets of ctx
-    file_domains = {low: dom for low, dom, _, _ in staged_sets}
+    file_domains = {low: dom for low, dom, *_ in staged_sets}
     file_sizes: dict[str, int] = {}
     set_dims: dict[str, int] = {}
     for staged in (*staged_sets, *staged_params, *staged_vars, *staged_eqs):
         domain_dimension(staged[1], lambda name: (0, file_domains.get(name, ())), file_sizes)
         dim = domain_dimension(staged[1], _size_and_domain, sizes)
         set_dims.setdefault(staged[0], dim)  # sets come first
-    for low, dom, _, elems in staged_sets:
+    for low, dom, *_, elems in staged_sets:
         dom = ctx.sets[low].domain or dom if low in ctx.sets else dom
         first = next(iter(elems), None)
         if dom and first is not None and len(first) != domain_dimension(dom, _size_and_domain, sizes):
             raise OpenGAMSError(f"set {low!r}.elements[0]: {first!r} does not fit the domain {dom}")
 
     # Commit staged symbols atomically now that all validation succeeded
-    for low, dom, desc, elems in staged_sets:
+    ctx.acronyms = ctx.acronyms or acronyms  # like symbols, those of the file are declared in a context without any
+    for low, dom, desc, singleton, elems in staged_sets:
         sym = ctx.sets.get(low)
         if sym is None:
-            sym = SetSymbol(name=low, domain=dom, description=desc)
+            sym = SetSymbol(name=low, domain=dom, description=desc, singleton=singleton)
         else:
             sym.clear()
             if not sym.domain and set_dims[low] > 1:

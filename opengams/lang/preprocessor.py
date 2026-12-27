@@ -32,7 +32,7 @@ from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import EPS, GdxSymbol, fold_label, is_eps
+from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, read_source, run_command
@@ -1442,7 +1442,9 @@ class Preprocessor:
                 for item in action.items if name != "unload" else ():
                     self.symbols.mark_loaded(item.target)
             elif name == "unload":
-                self._unload(action.items)
+                assert self.gdx_out is not None
+                with naming(self.gdx_out[0]):
+                    self._unload(action.items)
             else:
                 assert self.gdx_in is not None
                 self.gdx_in.acronyms = self.symbols.acronyms
@@ -1630,6 +1632,7 @@ class Preprocessor:
                     parent_members.append((table.dimension(pdom) or 1, {tuple(map(fold_label, k)) for k in pcontent}))
             dom_sym = GdxSymbol(dlow, "set", 1, domain=["*"], records=extracted)
             kept_dom, _ = in_domain(dom_sym, dlow, parent_members, strict)
+            kept_dom = self._single(dlow, kept_dom, mode, what)
             table.store(dlow, kept_dom, replace=mode == "r")
             self.result.loads.append(CompileLoad(dlow, GdxSymbol(dlow, "set", 1, domain=["*"], records=dict(kept_dom)), replace=mode == "r"))
 
@@ -1651,6 +1654,7 @@ class Preprocessor:
             records = {
                 key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
                 for key, value in records.items()}
+        records = self._single(name, records, mode, what)
         table.store(name, records, replace=mode == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
@@ -1658,6 +1662,17 @@ class Preprocessor:
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
         self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
+
+    def _single(self, name: str, records: dict[Key, Any], mode: Union[bool, str], what: str) -> dict[Key, Any]:
+        """The records, of which a singleton set takes one."""
+        if name not in self.symbols.singletons:
+            return records
+        old = {} if mode == "r" else self.symbols.content(name) or {}
+        if len({tuple(map(fold_label, key)) for key in (*old, *records)}) < 2:
+            return records
+        if self.modes.get("strictsingleton", True) is not False:
+            self._fail(f"{what}: singleton set {name!r} with more than one element (see $onStrictSingleton)")
+        return {} if old else dict([next(iter(records.items()))])
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []
