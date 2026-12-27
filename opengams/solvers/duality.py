@@ -670,9 +670,13 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
-                # Relative to the fixed costs: a constant, here or in another definition, can offset them.
-                size = max((sum(abs(c * result.primal[j]) for j, c in eq.linear_coeffs.items() if j in self.integers)
-                            / abs(eq.linear_coeffs.get(goal) or 1.0) for eq in self.used if eq.sense == EqSense.EQ), default=0.0)
+                # Relative to all fixed costs, also those in definitions of their own: constants can offset them.
+                unit, size = min((abs(eq.linear_coeffs[goal]) for eq in rows), default=1.0), 0.0
+                for eq in self.used:
+                    if eq.sense == EqSense.EQ:
+                        line = eq.linear_coeffs
+                        defined = unit if goal in line else unit * min((abs(c) for j, c in line.items() if c and j not in self.integers), default=1.0)
+                        size += sum(abs(c * result.primal[j]) for j, c in line.items() if j in self.integers) / defined
                 fake = (abs(best[goal] - value) > max(tolerance, self.optcr * size) if best else
                         not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
             except (ArithmeticError, SolverError, ValueError):

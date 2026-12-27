@@ -898,6 +898,10 @@ class ProofTests(unittest.TestCase):
                          "o.. z =e= -1900 + sum(k, 1000*y(k) + 2*u(k)) + 1000*h; c(k).. x(k) =l= 1000*y(k); d(k).. x(k) + u(k) =e= 999.9991;", 100.0),
             (("scipy",), many + "Positive Variables x, u; Variable z; Equations o, c, d;"
                          "o.. 0.01*z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y; d.. x + u =e= 999.9999;", 5000.0),
+            (("scipy",), "Set k /1*2/, j /1*64/; Positive Variables x(k,j), u(k,j); Binary Variables a(k), b(k); Variables t(k), z;"
+                         "Equations o, c(k), d(k,j), e(k), g(k); g(k).. 0.1*t(k) =e= 100*a(k); c(k).. sum(j, x(k,j)) =l= 1000*a(k);"
+                         "d(k,j).. x(k,j) + u(k,j) =e= 15.6249859375; e(k).. a(k) + b(k) =e= 1;"
+                         "o.. z =e= -1900 + sum(k, t(k) + 2*sum(j, u(k,j)) + 10*b(k));", 100.0),
         ):
             for solver in filter(is_available, solvers):
                 with self.subTest(text=text, solver=solver):
