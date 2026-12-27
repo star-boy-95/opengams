@@ -45,7 +45,7 @@ from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
 from opengams.lang.precise import loses_constants, precise_interval
-from opengams.lang.storage import EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
+from opengams.lang.storage import FIELD_NAMES, EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
@@ -79,7 +79,6 @@ SYMBOLIC_ARGS = {
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
-FIELD_NAMES = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
 MAX_DIRECT_CHAIN = 4  # longer operator chains are evaluated in a loop, so recursion stays bounded
 

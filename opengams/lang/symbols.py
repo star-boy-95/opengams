@@ -181,12 +181,13 @@ class SymbolScanner:
         records = dict(loaded)
         lo, up = equation_bounds(self.types.get(name) or self.loaded_types.get(name, "e"))
         for key, attrs in self._equation_data[name].items():
+            if key in loaded:  # Compile-time loads supply all five attributes, even defaults.
+                continue
             # Like Field.is_base, omit default values but keep EPS.
             values = {a: v for a, v in attrs.items() if v != (1.0 if a == "scale" else 0.0) or is_eps(v)}
-            if key not in loaded and not values:
-                continue
-            level, marginal, lower, upper, scale = loaded.get(key, (values.get("l", 0.0), values.get("m", 0.0), lo, up, 1.0))
-            records[key] = (level, marginal, values.get("lo", lower), values.get("up", upper), values.get("scale", scale))
+            if values:
+                records[key] = (values.get("l", 0.0), values.get("m", 0.0), values.get("lo", lo),
+                                values.get("up", up), values.get("scale", 1.0))
         return records
 
     def card(self, name: str) -> Optional[int]:

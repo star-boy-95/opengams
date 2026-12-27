@@ -636,19 +636,29 @@ class AttributeDataTests(Case):
                     self.assertEqual([s.result.objective_value for s in ctx.solves], [1, 1])
 
     def test_equation_data_keep_assigned_records(self):
-        for mode in ("$onMulti", "$onMultiR"):
-            for value in (0, 5):
-                with self.subTest(mode=mode, value=value):
-                    source = (f"Set i /a,b/; Equation e(i) /a.l 1/; e.l('a') = {value}; e.m('b') = {value};\n"
-                              f"{mode}\nEquation e(i) /a.l 2,b.l 3,a.m 4,b.m 6/;")
-                    e = self.run_source(source).eqs["e"]
-                    self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(value, 4), (3, value)])
+        attrs = ("l", "m", "lo", "up", "scale")
+        data = "a.(l,m,lo,up,scale) 3, b.(l,m,lo,up,scale) 6"
+        for mode, attr, default in itertools.product(("$onMulti", "$onMultiR"), attrs, (True, False)):
+            value = int(attr == "scale") if default else 5
+            with self.subTest(mode=mode, attr=attr, value=value):
+                source = (f"Set i /a,b/; Equation e(i) /a.l 1/; e.{attr}('a') = {value};\n"
+                          f"{mode}\nEquation e(i) /{data}/;")
+                e = self.run_source(source).eqs["e"]
+                for name, field in zip(attrs, e.fields()):
+                    self.assertEqual((field["a",], field["b",]), (value if name == attr else 3, 6))
 
     def test_equation_data_keep_solved_records(self):
         source = ("Set i /a,b/; Variable z; Equation e(i); e('a').. z =e= 1; Model m /e/; "
-                  "solve m using lp min z;\n$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 4,b.m 6/;")
+                  "solve m using lp min z;\n$onMultiR\nEquation e(i) /(a,b).(l,m,lo,up,scale) 3/;")
         e = self.run_source(source).eqs["e"]
-        self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(1, 1), (3, 6)])
+        self.assertEqual([tuple(f[k,] for f in e.fields()) for k in "ab"], [(1, 1, 1, 1, 3), (3, 3, 3, 3, 3)])
+
+    def test_equation_data_keep_derived_values(self):
+        source = ("Equation e; e.l = 5; e.lo = 2; e.up = 9; Equation e /l 1, lo 0, up 3/; "
+                  "Scalar r; r = 10*e.range + e.slack;")
+        self.assertEqual(self.value(source), 73)
+        for attr in ("range", "slack"):
+            self.refused(f"Equation e /{attr} 3/;", "Expected an attribute")
 
     def test_equation_data_after_a_bulk_assignment(self):
         runtime = GAMSRuntime()
@@ -659,26 +669,43 @@ class AttributeDataTests(Case):
 
     def test_equation_data_fill_only_unloaded_records(self):
         with tempfile.TemporaryDirectory() as folder:
-            for indexed in (False, True):
+            attrs = ("l", "m", "lo", "up", "scale")
+            for indexed, attr in itertools.product((False, True), attrs):
                 head, domain, key, index = ("Set i /a,b/; ", "(i)", "a.", "('a')") if indexed else ("", "", "", "")
                 head += f"Equation e{domain};\n"
                 GAMSRuntime(base_dir=folder).run_source(
-                    f"{head} Variable x; e{domain}.. x =e= 8; e.l{index} = 8; execute_unload 'level.gdx', e;")
-                data = f"Equation e{domain} /{key}l 3, {key}m 4" + (", b.l 5, b.m 6" if indexed else "") + "/;\n"
+                    f"{head} Variable x; e{domain}.. x =e= 8; e.{attr}{index} = 8; execute_unload 'level.gdx', e;")
+                data = f"Equation e{domain} /{key}(l,m,lo,up,scale) 3" + (", b.(l,m,lo,up,scale) 5" if indexed else "") + "/;\n"
                 for directive, first in itertools.product(("$load", "$loadM", "$loadR", "$loadDC"), (True, False)):
-                    with self.subTest(indexed=indexed, directive=directive, load_first=first):
+                    with self.subTest(indexed=indexed, attr=attr, directive=directive, load_first=first):
                         load = f"$gdxin level.gdx\n{directive} e\n$gdxin\n"
                         source = (head + "$onMulti\n" + (load + data if first else data + load)
                                   + "$gdxout out.gdx\n$unload e\n$gdxout\n"
-                                  + f"Variables x, y; Equation price; e{domain}.. x =e= 8; Scalar r; r = e.l{index}; "
-                                  "price.. y =e= r; Model report /price/; solve report using lp minimizing y;")
+                                  + f"Variables x, y; Equation price; e{domain}.. x =e= 8; Scalar r; r = e.{attr}{index}; "
+                                  "price.. y =e= r; Model report /price/; solve report using lp minimizing y; "
+                                  "execute_unload 'runtime.gdx', e;")
                         ctx = GAMSRuntime(base_dir=folder).run_source(source)
                         self.assertEqual((ctx.params["r"].get(()), ctx.solves[0].result.objective_value), (8, 8))
-                        expected = {("a",): (8, 0), ("b",): (5, 6)} if indexed else {(): (8, 0)}
-                        e = ctx.eqs["e"]
-                        self.assertEqual({k: (e.level[k], e.marginal[k]) for k in expected}, expected)
-                        with GdxFile(Path(folder, "out.gdx")) as gdx:
-                            self.assertEqual({k: v[:2] for k, v in gdx.load("e").records.items()}, expected)
+                        expected = {("a",) if indexed else (): tuple(8 if a == attr else int(a == "scale") for a in attrs)}
+                        if indexed:
+                            expected["b",] = (5,) * 5
+                        for file in ("out.gdx", "runtime.gdx"):
+                            with GdxFile(Path(folder, file)) as gdx:
+                                self.assertEqual(gdx.load("e").records, expected)
+
+    def test_equation_defaults_do_not_reset_loaded_values(self):
+        with tempfile.TemporaryDirectory() as folder:
+            row = (0, 8, 2, 10, 5)
+            write_gdx(Path(folder, "input.gdx"), [
+                GdxSymbol("e", "equ", 1, domain=["i"], subtype="e", records={("a",): row})])
+            ctx = GAMSRuntime(base_dir=folder).run_source(
+                "Set i /a,b/; Equation e(i) /a.l 3, a.lo 0, a.scale 1, b.l 5/;\n"
+                "$gdxin input.gdx\n$loadR e\n$gdxin\n$gdxout out.gdx\n$unload e\n$gdxout\n"
+                "execute_unload 'runtime.gdx', e;")
+            self.assertEqual(tuple(f["a",] for f in ctx.eqs["e"].fields()), row)
+            for file in ("out.gdx", "runtime.gdx"):
+                with GdxFile(Path(folder, file)) as gdx:
+                    self.assertEqual(gdx.load("e").records, {("a",): row, ("b",): (5, 0, 0, 0, 1)})
 
     def test_replacing_load_leaves_other_equation_table_rows(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -700,8 +727,9 @@ class AttributeDataTests(Case):
             for load in ("execute_load", "execute_loadpoint"):
                 with self.subTest(load=load):
                     ctx = GAMSRuntime(base_dir=folder).run_source(
-                        f"Equation e; {load} 'level.gdx', e;\n$onMultiR\nEquation e /l 3, m 4/;")
-                    self.assertEqual((ctx.eqs["e"].level[()], ctx.eqs["e"].marginal[()]), (0, 8))
+                        f"Equation e; {load} 'level.gdx', e;\n$onMultiR\nEquation e /l 3, m 4, lo 5, up 6, scale 7/;")
+                    bounds = (0, 0, 1) if load == "execute_load" else (5, 6, 7)
+                    self.assertEqual(tuple(f[()] for f in ctx.eqs["e"].fields()), (0, 8, *bounds))
 
     def test_compile_load_is_consumed_once(self):
         for indexed in (False, True):

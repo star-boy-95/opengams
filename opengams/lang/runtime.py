@@ -62,7 +62,7 @@ from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, 
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PAGE_NUMBER, PutFiles
-from opengams.lang.storage import EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
+from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -134,9 +134,6 @@ def check_number(name: str, value: Any, limits: tuple[bool, float, float], what:
         allowed = "non-negative" if most == _ANY else f"between {least} and {most}"
         raise EvaluationError(f"{what} must be {allowed}, got {value!r}", line)
     return int(value) if whole else float(value)
-
-
-FIELD_OPTIONS = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 
 
 def _nl_preview_stats(root: NLNode, max_nodes: int = 250) -> tuple[int, int]:
@@ -1136,8 +1133,8 @@ class GAMSRuntime:
             raise EvaluationError(f"Cannot {op} undeclared symbol {sym_name!r}", line)
         if not attr:
             levels.clear()
-        elif attr in FIELD_OPTIONS:
-            getattr(levels, FIELD_OPTIONS[attr]).clear()
+        elif attr in FIELD_NAMES:
+            getattr(levels, FIELD_NAMES[attr]).clear()
         else:
             raise EvaluationError(f"Cannot {op} attribute '.{attr}' of {sym_name!r}", line)
 
@@ -1766,18 +1763,16 @@ class GAMSRuntime:
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
         if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
-            for name, field in FIELD_OPTIONS.items():
+            for name, field in FIELD_NAMES.items():
                 values = getattr(symbol, field)
                 for key in list(values):
-                    if key in symbol.loaded or name in ("lo", "up") and key in symbol.solved:
-                        continue
                     if not symbol.has_result(name, key):
                         values.reset(key)
         for key, attr, value, line in data:
             for name in ("lo", "up", "l") if attr == "fx" else (attr,):
                 if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
                     continue
-                values = getattr(symbol, FIELD_OPTIONS[name])
+                values = getattr(symbol, FIELD_NAMES[name])
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
                 else:
@@ -2533,9 +2528,9 @@ class GAMSRuntime:
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
             return {k: symbol.derived(attr, k) for k in keys}
-        if (attr or "l") not in FIELD_OPTIONS:
+        if (attr or "l") not in FIELD_NAMES:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
-        values = getattr(symbol, FIELD_OPTIONS[attr or "l"])
+        values = getattr(symbol, FIELD_NAMES[attr or "l"])
         if symbol.domain:
             return values
         return {(): symbol.bounds(())[attr == "up"] if attr in ("lo", "up") else values[()]}
@@ -2957,7 +2952,6 @@ class GAMSRuntime:
 
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
-                esym.solved.add(eq.indices)
                 if result.equation_levels and eq.row < len(result.equation_levels):
                     esym.level[eq.indices] = result.equation_levels[eq.row] - eq.level_shift + 0.0
                 else:
@@ -2979,6 +2973,7 @@ class GAMSRuntime:
 
         for eq in problem.equations:
             esym = self.ctx.eqs[eq.symbol]
+            esym.solved.add(eq.indices)
             # Record equation bounds for reporting
             rhs = eq.rhs - eq.level_shift
             if eq.sense == EqSense.EQ:
