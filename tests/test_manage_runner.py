@@ -1041,6 +1041,7 @@ $endif
     def test_workers_end_with_a_killed_parent_and_the_run_resumes(self) -> None:
         run, pids = self._start_blocked_run()
         run.kill()
+        run.wait()  # it holds the run until it is gone
         self._wait_until(lambda: not any(map(self._alive, pids)))
         self.assertFalse((self.project / "three.pids").exists())
         run_dir, = (self.project / "runs").iterdir()
@@ -1057,6 +1058,7 @@ $endif
         workers, programs = pids[::2], pids[1::2]
         for pid in (*workers, run.pid):
             os.kill(pid, 9)
+        run.wait()  # it holds the run until it is gone
         run_dir, = (self.project / "runs").iterdir()
         self._wait_until(lambda: not any(map(self._alive, workers)))
         if os.name != "nt":  # Windows ends them with the workers
