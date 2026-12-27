@@ -394,12 +394,12 @@ class SolverRegistry:
     def _confirm(
         self, problem: OptimizationProblem, solver_name: Optional[str], result: SolveResult, elapsed: float
     ) -> SolveResult:
-        """What the solver found, but could not confirm, is accepted with a proof only. All other results stay as they are."""
+        """What IPOPT found, but could not confirm, is accepted with a proof only. All other results stay as they are."""
         if (
             problem.problem_type not in NONLINEAR_TYPES or problem.problem_type in NO_OBJECTIVE_TYPES
             or result.is_optimal or result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.UNBOUNDED)
             or not result.primal or result.solve_status == SolveStatus.RESOURCE_INTERRUPT
-            or not self._solvers["ipopt"].is_available()
+            or result.solver_name != "ipopt" or not self._solvers["ipopt"].is_available()
             or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()  # was here as "ipopt"
         ):
             return result

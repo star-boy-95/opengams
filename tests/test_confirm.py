@@ -198,6 +198,11 @@ class SolveTests(unittest.TestCase):
         with mock.patch("opengams.solvers.registry.confirm_result", side_effect=AssertionError):
             self.assertTrue(solve_problem(problem).is_optimal)
 
+    def test_points_of_other_solvers_stay_refused(self):
+        problem = instantiate(table())
+        with mock.patch("opengams.solvers.registry.confirm_result", side_effect=AssertionError):
+            solve_problem(replace(problem, options={**problem.options, "iterlim": 5}), solver_name="auglag")
+
     def test_a_solve_that_was_cut_short_gets_no_more_iterations(self):
         problem = instantiate(table())
         result = solve_problem(replace(problem, options={**problem.options, "iterlim": 2}), solver_name="ipopt")
