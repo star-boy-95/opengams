@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from opengams import run_gams
 from opengams.ir import ModelStatus, SolveResult, SolveStatus
-from opengams.solvers import ipopt, nlsystem, registry
+from opengams.solvers import ipopt, registry
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
@@ -358,6 +358,8 @@ class IPOPTUnitTests(unittest.TestCase):
         self.assertFalse(result.is_optimal, result.message)
 
     def test_the_time_limit_starts_after_the_equations_are_compiled(self):
+        from opengams.solvers import nlsystem  # needs numpy
+
         compile_ = nlsystem.CompiledNLSystem.__init__
 
         def slow(self, problem):
