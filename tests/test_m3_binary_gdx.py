@@ -426,7 +426,10 @@ class ErrorTest(Temp):
         with open(self.path, "rb") as f:
             data = f.read()
         entry = data.index(struct.pack("<iB", 1, 0), data.index(b"_SYMB_")) + 5
-        self.fails(data[:entry] + struct.pack("<i", 1) + data[entry + 4:], "singleton set with 2 elements")
+        with open(self.path, "wb") as f:
+            f.write(data[:entry] + struct.pack("<i", 1) + data[entry + 4:])
+        with GdxFile(self.path) as gdx:  # OpenGAMS 0.4.1 wrote such files
+            self.assertEqual(gdx.load("s").records, {("a",): ""})
         two.subtype = "singleton"
         with self.assertRaisesRegex(OpenGAMSError, "at most one element"):
             write_gdx(self.path, [two])

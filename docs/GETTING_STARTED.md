@@ -228,6 +228,7 @@ opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
 
 - **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
 - **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
+- **Implicit sets**: `p(s<)`, in the declaration or in the list, fills `s` with the labels of `p`. If one `execute_load` or `$loadr` has several such symbols, or `s` itself, `s` takes the labels of all of them; `$load` needs `$onMulti` for that. (GAMS fills sets this way only at compile time.)
 - **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
 - **Acronyms & special values**: Which values come back when data is written and read again:
 

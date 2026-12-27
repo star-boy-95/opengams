@@ -6,13 +6,14 @@ import math
 import os
 from itertools import chain
 from operator import itemgetter
+from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import ACRONYM, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps
-from opengams.gdx.ogdx import adopted, load_ogdx, save_ogdx
+from opengams.gdx.model import ACRONYM, GdxSymbol, Key, SymbolTable, equation_bounds, fold_label, is_eps
+from opengams.gdx.ogdx import adopted, read_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -24,35 +25,30 @@ class OgdxFile:
 
     def __init__(self, path: str) -> None:
         self.path = path
-        ctx = ExecutionContext()
-        self.param_records: dict[str, dict[Key, float]] = {}
-        self.has_acronyms = False
-        load_ogdx(ctx, path, _file=self)
-        exported = export_symbols(ctx, {})
-        for sym in exported:
-            if sym.kind == "par" and sym.name.lower() in self.param_records:
-                raw = self.param_records[sym.name.lower()]  # with zeros, which a parameter does not store
-                sym.records = raw
-                if raw and sym.dim == 0:
-                    sym.dim = len(next(iter(raw)))
-                    sym.domain = ["*"] * sym.dim
-        self._acronyms = ctx.acronyms
+        symbols, self.domains, self.names = read_ogdx(Path(path))
         self._loaded: set[str] = set()
-        self.symbols = SymbolTable(exported)
+        self.symbols = SymbolTable(symbols)
         self.uels = list(dict.fromkeys(label for s in self.symbols.values() for label in s.labels()))
+        self._rank = {label: n for n, label in enumerate(self.uels)}
 
     def load(self, name: str) -> GdxSymbol:
         symbol = self.symbols[name.lower()]
-        if self.has_acronyms and symbol.name.lower() not in self._loaded and symbol.kind != "set":
-            def adopt(value: float) -> float:
-                return adopted(value, self._acronyms, self.acronyms) if ACRONYM <= value < math.inf else value
+        if symbol.name in self._loaded:
+            return symbol
 
+        def adopt(value: float) -> float:
+            return adopted(value, self.names, self.acronyms) if ACRONYM <= value < math.inf else value
+
+        records = symbol.records
+        if symbol.kind != "set":
             try:
-                symbol.records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value)
-                                  for key, value in symbol.records.items()}
+                records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value) for key, value in records.items()}
             except OpenGAMSError as exc:
                 raise OpenGAMSError(f"{self.path}, symbol {symbol.name}: {exc}") from exc
-            self._loaded.add(symbol.name.lower())
+        if symbol.dim:  # in the order of the labels, as in GDX files
+            records = {key: records[key] for key in sorted(records, key=lambda key: [self._rank[label] for label in key])}
+        symbol.records = records
+        self._loaded.add(symbol.name)
         return symbol
 
     def close(self) -> None:
@@ -118,10 +114,11 @@ def check_declarable(symbol: GdxSymbol) -> None:
         raise OpenGAMSError(f"Variable type {symbol.subtype!r} of {symbol.name!r} is not supported")
 
 
-def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
+def declare(ctx: ExecutionContext, symbol: GdxSymbol, domain: Optional[list[str]] = None) -> None:
     """Declare a symbol that only the file knows (execute_load without a symbol list)."""
     check_declarable(symbol)
-    name, domain = symbol.name.lower(), ["*"] * symbol.dim
+    inferred = domain is None
+    name, domain = symbol.name.lower(), ["*"] * symbol.dim if domain is None else domain
     if symbol.kind == "set":
         ctx.sets[name] = SetSymbol(name, domain, symbol.text, singleton=symbol.subtype == "singleton")
     elif symbol.kind == "par":
@@ -131,7 +128,7 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
     declared = ctx.params.get(name) or ctx.vars.get(name) or ctx.eqs.get(name)
-    if declared is not None and domain:
+    if declared is not None and domain and inferred:
         declared.domain_inferred = True
 
 
@@ -172,8 +169,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
             low, up = variable.default_bounds()
         else:
             out.subtype = variable.type_letter
-            low, up = {"g": (0.0, VAR_DEFAULTS["free"][3]), "l": (VAR_DEFAULTS["free"][2], 0.0),
-                       "n": VAR_DEFAULTS["free"][2:4]}.get(out.subtype, (0.0, 0.0))
+            low, up = equation_bounds(out.subtype)
         if records:
             variable.expand(ctx.members)
             fields = variable.fields()

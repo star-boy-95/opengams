@@ -58,6 +58,17 @@ def is_na(value: float) -> bool:
     return value != value and struct.pack("<d", value) == _NA_BITS
 
 
+def equation_bounds(letter: str) -> tuple[float, float]:
+    """The bounds of an equation of this type unless a record says otherwise."""
+    return -math.inf if letter in ("l", "n") else 0.0, math.inf if letter in ("g", "n") else 0.0
+
+
+def first_key(keys: Iterable[Key], labels: Iterable[str]) -> Key:
+    """The element that a singleton set takes: the first in the order in which the program met its ``labels``."""
+    rank = {label: n for n, label in enumerate(labels)}
+    return min(keys, key=lambda key: [rank.get(fold_label(label), len(rank)) for label in key])
+
+
 def special_name(value: float) -> str:
     """How GAMS Connect writes a special value; empty for an ordinary number."""
     if value != value:

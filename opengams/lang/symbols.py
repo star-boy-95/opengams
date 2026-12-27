@@ -13,7 +13,7 @@ from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, fold_label, is_eps
+from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, first_key, fold_label, is_eps
 
 # In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
 APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
@@ -148,6 +148,9 @@ class SymbolScanner:
                 old.pop(key, None)
             elif value != "" or key not in old:  # an element without text keeps the old text
                 old[key] = value
+        if name in self.singletons and len(old) > 1:  # the runtime refuses this, or does the same
+            first = first_key(old, self.labels)
+            old = {first: old[first]}
         self.data[name] = old
 
     def content(self, name: str) -> Optional[Records]:

@@ -344,7 +344,7 @@ class GdxFile:
                 self._clashes = len(set(map(fold_label, self.uels))) < len(self.uels)
             records = self._read_records(symbol.dim, *self._info[key])
             if symbol.subtype == "singleton" and len(records) > 1:
-                raise ValueError(f"singleton set with {len(records)} elements")
+                records = dict([next(iter(records.items()))])  # OpenGAMS 0.4.1 and older wrote such files
             if self._clashes and len({tuple(map(fold_label, labels)) for labels in records}) < len(records):
                 raise ValueError("two records differ only in case")
             symbol.records = records

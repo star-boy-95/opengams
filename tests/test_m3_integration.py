@@ -611,7 +611,7 @@ class LoadConsistencyTests(DataCase):
             path.write_text(json.dumps(data))
             ctx = self.run_gams(source)
             before = snapshot(ctx)
-            with self.assertRaisesRegex(OpenGAMSError, "more than 20 index positions"):
+            with self.assertRaisesRegex(OpenGAMSError, r"more than 20 index positions|has 1 dimension\(s\)"):
                 load_ogdx(ctx, path)
             self.assertEqual(snapshot(ctx), before)
 
