@@ -830,7 +830,23 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
                 self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
         (model / "sectors.inc").write_text(SYNTHETIC_INC + "* changed\n")
         with self.assertRaises(TrustError):
-            run_project(self.project, resume_dir=finished, **options)
+            run_project(self.project, resume_dir=finished, trust_callback=lambda prompt: False, **options)
+
+    @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
+    def test_links_to_folders_above_and_a_run_by_two_names(self) -> None:
+        from opengams.manage.workers import copy_scratch, hold_run
+
+        root = self.project.resolve() / "root"
+        (root / "scratch" / "sub").mkdir(parents=True)
+        (root / "scratch" / "up").symlink_to("..")
+        (root / "scratch" / "sub" / "top").symlink_to("..")
+        copy = self.project.resolve() / "copy"
+        copy_scratch(str(root / "scratch"), copy)
+        self.assertEqual((copy / "up").resolve(), root)
+        self.assertEqual((copy / "sub" / "top").resolve(), copy)
+        (self.project / "same").symlink_to(root)
+        with hold_run(root), hold_run(self.project / "same"):
+            pass
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:

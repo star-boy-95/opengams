@@ -78,7 +78,8 @@ def _wait_for_exit(process: subprocess.Popen[bytes], seconds: float) -> bool:
     """Whether a worker ends by itself. Its number stays reserved, so that ``_kill_group`` cannot hit another process."""
     if os.name != "nt" and not hasattr(os, "waitid"):  # macOS before Python 3.13
         time.sleep(0.5)
-        return True
+        state = subprocess.run(["ps", "-o", "stat=", "-p", str(process.pid)], capture_output=True, text=True).stdout
+        return state.startswith("Z")  # ended, but not reaped yet
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         # On Windows, the open handle reserves the number.
@@ -110,9 +111,16 @@ def _tie_programs_to_this_process() -> Callable[[], None]:
     return lambda: None if limit(0) else None
 
 
+def _read(lock: Path) -> str:
+    """The content of a lock file; its owner can remove it at any moment."""
+    with suppress(OSError):
+        return lock.read_text()
+    return ""
+
+
 def _programs(lock: Path) -> str:
     """What holds the lock of a worker: its name and process numbers."""
-    name, _, worker = lock.read_text().partition("\n")
+    name, _, worker = _read(lock).partition("\n")
     programs: list[str] = []
     if os.name != "nt":  # the programs a worker started are in its process group
         with suppress(OSError):
@@ -124,6 +132,7 @@ def _programs(lock: Path) -> str:
 @contextmanager
 def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
     """Keep other calls out of a run, once nothing of an earlier, killed one can still write there."""
+    run_dir = run_dir.resolve()
     if _held_run.get() == run_dir:  # by the caller already
         yield
         return
@@ -132,7 +141,8 @@ def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
     parent = folder / "parent.lock"
     held = _lock(parent)
     if held is None:
-        raise runner.RunnerError(f"OpenGAMS already works on {run_dir} (process {''.join(parent.read_text().split()[-1:])}).")
+        process = "".join(_read(parent).split()[-1:]) or "unknown"
+        raise runner.RunnerError(f"OpenGAMS already works on {run_dir} (process {process}).")
     try:
         deadline = time.monotonic() + seconds
         for path in set(folder.glob("*.lock")) - {parent}:
@@ -168,10 +178,13 @@ def copy_scratch(source: str, target: Path) -> None:
             path = os.path.join(folder, name)
             if os.path.islink(path):
                 goal = os.path.join(os.path.realpath(folder), os.readlink(path))
+                if os.path.basename(goal) in (".", ".."):
+                    goal = os.path.realpath(goal)
                 goal = os.path.join(os.path.realpath(os.path.dirname(goal)), os.path.basename(goal))
-                if Path(goal).is_relative_to(root):
+                inside = Path(goal).is_relative_to(root)
+                if inside or Path(root).is_relative_to(os.path.realpath(path)):  # the latter would copy itself for ever
                     copied = target / os.path.relpath(path, source)
-                    links.append((copied, os.path.relpath(goal, os.path.realpath(folder)), os.path.isdir(path)))
+                    links.append((copied, os.path.relpath(goal, os.path.realpath(folder)) if inside else goal, os.path.isdir(path)))
                     skipped.add(name)
                 elif not os.path.exists(path):
                     skipped.add(name)
