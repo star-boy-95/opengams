@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Put files: `k.tn(i,j)` (name with labels), `m.tModStat`, `m.tSolStat`, `system.page` and further `system` texts, `.tf` 4 to 6, `.nr` 4, `.pdir`, `putclear` and `putfmcl`.
 - `option all > a;` computes all permutations of a set or parameter, as in the GAMS User's Guide. It used to replace `a` by a projection of `all`, so that `a` was empty. It is an error if `all` does not have an index for the count and then the indices of `a` (twice for a set); projections are written with `<`, `<=` or `>=`.
 - The JSON output has a list `labels` (entry order) and the `text` of every display as in the listing.
+- Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current data at every solve. OpenGAMS-created dictionaries for bounds, levels, marginals and parameter records now use one lowercase tuple per key (#115).
 
 ### Changed
 
@@ -38,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`.
 - `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
 - **`option a(i,j:k)`** matched `k` anew for every `i`. It now matches the pairs `i.j`, from left to right, as documented: `i2.j1.k4` instead of `i2.j1.k1`.
+- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 
 ## [0.4.1] - 2026-12-27
 
