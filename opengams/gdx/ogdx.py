@@ -9,7 +9,7 @@ import math
 import re
 from dataclasses import replace
 from pathlib import Path
-from typing import AbstractSet, Any, Callable, Optional, Sequence, Union
+from typing import AbstractSet, Any, Callable, Iterable, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError, naming
 from opengams.gdx.binary import reader_acronym
@@ -118,6 +118,14 @@ def context_to_ogdx_dict(
     if ctx.acronyms:
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
+    if ctx.labels:  # in the order in which the program met them, which sets do not always tell
+        payload["labels"] = list(ctx.labels)
+    rank = {label: n for n, label in enumerate(ctx.labels)}
+
+    def ordered(keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
+        """In the order of the labels, as in GDX files."""
+        return sorted(keys, key=lambda key: [rank.get(label, len(rank)) for label in key])
+
     def number(value: float) -> Any:
         return _written(value, ctx.acronyms, eps_to_zero)
 
@@ -146,7 +154,7 @@ def context_to_ogdx_dict(
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
-        entries = [{"key": list(k), "value": number(v)} for k, v in sym.values.items()]
+        entries = [{"key": list(k), "value": number(sym.values[k])} for k in ordered(sym.values)]
         payload["parameters"][name] = {
             "domain": flat(sym.domain),
             "description": sym.description,
@@ -171,7 +179,7 @@ def context_to_ogdx_dict(
                     "upper": number(sym.upper[k]),
                     **({"scale": number(sym.scale[k])} if k in sym.scale else {}),
                 }
-                for k in _record_keys(sym)
+                for k in ordered(_record_keys(sym))
             ],
         }
 
@@ -191,7 +199,7 @@ def context_to_ogdx_dict(
                     # the defaults of the bounds depend on the type of the equation
                     **{field: number(getattr(sym, field)[k]) for field in ("lower", "upper", "scale") if k in getattr(sym, field)},
                 }
-                for k in _record_keys(sym)
+                for k in ordered(_record_keys(sym))
             ],
         }
 
@@ -216,8 +224,9 @@ def save_ogdx(
 def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[str]] = None) -> set[str]:
     """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext.
 
-    The rules are those of ``execute_loaddc``, but symbols that ``ctx`` does not have are declared as in the
-    file, and so are its acronyms if ``ctx`` has none. Returns the names of the loaded sets and parameters.
+    The rules are those of ``execute_loaddc``, but the order of the file stays, and symbols that ``ctx`` does not
+    have are declared as in the file, and so are its acronyms if ``ctx`` has none. Returns the names of the loaded
+    sets and parameters.
     """
     from opengams.gdx.context import OgdxFile, declare
     from opengams.lang.runtime import GAMSRuntime
@@ -226,7 +235,7 @@ def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[st
         file = OgdxFile(str(path))
         # New symbols go into a copy first: a load that fails changes nothing
         trial = replace(ctx, sets={**ctx.sets}, params={**ctx.params}, vars={**ctx.vars}, eqs={**ctx.eqs},
-                        acronyms=ctx.acronyms or file.names)
+                        acronyms=ctx.acronyms or file.names, labels={**ctx.labels})
         file.acronyms = trial.acronyms
         runtime = GAMSRuntime()
         runtime.ctx = trial
@@ -236,16 +245,23 @@ def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[st
         for name in trial.acronyms if not ctx.acronyms else ():
             runtime.check_free(name, "acronym")
         loaded = [file.symbols[name] for name in names]
-        for symbol in runtime.undeclared(loaded):
+        new = runtime.undeclared(loaded)
+        for symbol in new:
             declare(trial, symbol, file.domains[symbol.name])
-            if runtime.in_domain(symbol, symbol.name, False, {}, names)[1]:  # the program has another set of this name
-                declare(trial, symbol)
-        runtime.store_all([LoadItem(name, name) for name in names], lambda item, kind, dim: (select(file, item, kind, dim), True, True), "load_ogdx")
-        for symbol in loaded:  # callers list the levels and marginals of a file, also those that are 0
-            for target in (trial.vars.get(symbol.name), trial.eqs.get(symbol.name)):
-                for key, record in symbol.records.items() if target else ():
-                    target.level.setdefault(key, record[0])
-                    target.marginal.setdefault(key, record[1])
+        sizes = {symbol.name: (symbol.dim, None) for symbol in loaded if symbol.kind == "set"}  # their elements are checked below
+        for symbol in new:
+            domain = file.domains[symbol.name]
+            if domain and trial.dimension(domain, sizes) != symbol.dim or runtime.in_domain(symbol, symbol.name, False, sizes)[1]:
+                declare(trial, symbol)  # the program has another set of this name
+        if file.labels:
+            used = {label for symbol in loaded for label in symbol.labels()}
+            for label in file.uels:
+                if label in used:
+                    trial.labels.setdefault(label, label)
+        runtime.store_all([LoadItem(name, name) for name in names],
+                          lambda item, kind, dim: (select(file, item, kind, dim), True, True), "load_ogdx", exact=True)
+        if file.labels:  # older files do not tell the order of the labels
+            ctx.labels.update(trial.labels)
         ctx.sets.update(trial.sets)
         ctx.params.update(trial.params)
         ctx.vars.update(trial.vars)
@@ -254,15 +270,15 @@ def load_ogdx(ctx: ExecutionContext, path: str | Path, symbols: Optional[list[st
     return {symbol.name for symbol in loaded if symbol.kind in ("set", "par")}
 
 
-def read_ogdx(path: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str]]:
-    """The symbols of an OGDX file, their domains (with multi-dimensional sets), and the acronyms."""
+def read_ogdx(path: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str], list[str]]:
+    """The symbols of an OGDX file, their domains (with multi-dimensional sets), the acronyms and the labels in their order."""
     try:
         return _read(path)
     except OpenGAMSError as exc:
         raise OpenGAMSError(f"OGDX file {path}: {exc}") from exc
 
 
-def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str]]:
+def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str], list[str]]:
     if not target.exists():
         raise OpenGAMSError("file not found")
     try:
@@ -285,7 +301,7 @@ def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str
         return val
 
     sections = ("sets", "parameters", "variables", "equations")
-    _require_dict(data, "root JSON value", set(), {"format", "version", "title", "acronyms", *sections})
+    _require_dict(data, "root JSON value", set(), {"format", "version", "title", "acronyms", "labels", *sections})
     if not isinstance(data.get("title", ""), str):
         raise OpenGAMSError("title must be a string")
     if data.get("format", "ogdx") != "ogdx" or not re.fullmatch(r"1(\.\d+)?", str(data.get("version", "1"))):
@@ -388,12 +404,6 @@ def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str
             key = _parse_key(rec["key"], where)
             if len(key) != out[-1].dim:
                 raise OpenGAMSError(f"{where} expects {out[-1].dim} index(es) for domain {dom}, got {key!r}")
-            end = 0
-            for name in dom:
-                start, end = end, end + sizes[name]
-                if name in sets and key[start:end] not in sets[name]:
-                    raise OpenGAMSError(f"Domain violation loading {KIND_NAMES[kind]} {low!r}: "
-                                        f"element {'.'.join(key[start:end])!r} is not in set {name!r}")
             if key in records:
                 raise OpenGAMSError(f"{where}: key {key!r} occurs twice")
             records[key] = value({name: _parse_num(number, where, acronyms) for name, number in rec.items() if name != "key"})
@@ -421,7 +431,7 @@ def _read(target: Path) -> tuple[list[GdxSymbol], dict[str, list[str]], list[str
         _records("equ", low, edata, "records", {"key", "level", "marginal"}, {"lower", "upper", "scale"}, lambda rec: (
             rec["level"], rec["marginal"], rec.get("lower", bounds[0]), rec.get("upper", bounds[1]), rec.get("scale", 1.0)), etype or "e")
 
-    return out, domains, acronyms
+    return out, domains, acronyms, list(_parse_key(data.get("labels", []), "labels"))
 
 
 def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:

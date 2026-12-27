@@ -25,11 +25,10 @@ class OgdxFile:
 
     def __init__(self, path: str) -> None:
         self.path = path
-        symbols, self.domains, self.names = read_ogdx(Path(path))
+        symbols, self.domains, self.names, self.labels = read_ogdx(Path(path))
         self._loaded: set[str] = set()
         self.symbols = SymbolTable(symbols)
-        self.uels = list(dict.fromkeys(label for s in self.symbols.values() for label in s.labels()))
-        self._rank = {label: n for n, label in enumerate(self.uels)}
+        self.uels = list(dict.fromkeys(chain(self.labels, *(s.labels() for s in symbols))))
 
     def load(self, name: str) -> GdxSymbol:
         symbol = self.symbols[name.lower()]
@@ -39,15 +38,12 @@ class OgdxFile:
         def adopt(value: float) -> float:
             return adopted(value, self.names, self.acronyms) if ACRONYM <= value < math.inf else value
 
-        records = symbol.records
         if symbol.kind != "set":
             try:
-                records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value) for key, value in records.items()}
+                symbol.records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value)
+                                  for key, value in symbol.records.items()}
             except OpenGAMSError as exc:
                 raise OpenGAMSError(f"{self.path}, symbol {symbol.name}: {exc}") from exc
-        if symbol.dim:  # in the order of the labels, as in GDX files
-            records = {key: records[key] for key in sorted(records, key=lambda key: [self._rank[label] for label in key])}
-        symbol.records = records
         self._loaded.add(symbol.name)
         return symbol
 
@@ -57,11 +53,12 @@ class OgdxFile:
 
 def store(
     ctx: ExecutionContext, name: str, symbol: GdxSymbol, records: dict[Key, Any], labels: dict[str, str], replace: bool = True,
-    point: bool = False,
+    point: bool = False, exact: bool = False,
 ) -> None:
     """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels.
 
-    With ``point``, a variable or equation takes only levels and marginals, also those that are 0.
+    With ``point``, a variable or equation takes only levels and marginals, also those that are 0. With
+    ``exact``, all levels, marginals and fixed values of the records are listed, also defaults.
     """
     name = ctx.resolve_set_name(name)
     folded = {label: fold_label(label) for label in dict.fromkeys(chain.from_iterable(records))}
@@ -101,8 +98,10 @@ def store(
         defaults = (0.0, 0.0, low, up, 1.0)
         if point:
             fields, defaults = fields[:2], (None, None)
+        elif exact:
+            defaults = (None, None, low, up, 1.0)
         for key, record in data:
-            for values, value, default in zip(fields, record, defaults):
+            for values, value, default in zip(fields, record, (None,) * 4 + (1.0,) if exact and record[2] == record[3] else defaults):
                 if value != default or (is_eps(value) and not default):
                     values[key] = value
                 elif not replace:  # a merged record takes the place of the old one

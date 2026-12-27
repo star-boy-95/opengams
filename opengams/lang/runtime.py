@@ -406,6 +406,7 @@ class GAMSRuntime:
         self._modes = program.modes
         self._env = dict(program.env)
         self._source_labels = program.labels
+        self._labels  # files list them in this order
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
@@ -1880,12 +1881,13 @@ class GAMSRuntime:
         new: Sequence[GdxSymbol] = (),
         point: bool = False,
         line: int = 0,
+        exact: bool = False,
     ) -> None:
         """Check the records of all items, then store them: a failure changes nothing.
 
         ``fetch`` gives an item's records, whether the domain is enforced, and whether they
         replace the old ones. ``new`` symbols are declared first. Of variables and equations, a
-        ``point`` holds only the levels and marginals.
+        ``point`` holds only the levels and marginals. ``exact`` keeps the order of the file and defaults.
         """
         from opengams.gdx.context import check_declarable, declare, store
 
@@ -1952,16 +1954,18 @@ class GAMSRuntime:
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
-            store(self.ctx, name, symbol, records, self._labels, replace, point)
+            store(self.ctx, name, symbol, records, self._labels, replace, point, exact)
             self.ctx.assigned.add(name)
-            if name in self.ctx.sets:
+            if name in self.ctx.sets and not exact:
                 self.ctx.sets[name].arrange(self.rank)
-        self._learn_labels()
+        if not exact:
+            self._learn_labels()
         for message in messages:
             self._print(message)
 
     def in_domain(
-        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, set[Key]]], skip: Collection[str] = (),
+        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, Optional[set[Key]]]],
+        skip: Collection[str] = (),
     ) -> tuple[dict[Key, Any], int]:
         """Records inside the declared domain of ``name``, but for the sets ``skip``; ``sets`` holds sets about to change."""
         members: list[Optional[tuple[int, Optional[set[Key]]]]] = []

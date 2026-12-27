@@ -108,11 +108,15 @@ def domains_first(
     """
     waiting: dict[str, list[LoadItem]] = {}
     fillers: dict[str, dict[LoadItem, list[str]]] = {}  # with the other sets of their domains
+    parents: dict[str, list[str]] = {}
     for item in items:
-        waiting.setdefault(root(item.target), []).append(item)
-        filled = {root(name) for name, fills in entries(item) if fills}
+        target, over = root(item.target), entries(item)
+        waiting.setdefault(target, []).append(item)
+        filled = dict.fromkeys(root(name) for name, fills in over if fills)
+        parents.setdefault(target, []).extend(filled)  # which the declared domain may not have
         for name in filled:
-            fillers.setdefault(name, {})[item] = [d for d in domain(root(item.target)) if root(d) not in filled]
+            fillers.setdefault(name, {})[item] = [
+                d for d in (*domain(target), *(entry for entry, _ in over)) if root(d) not in filled]
     steps: list[tuple[LoadItem, str]] = []
     done: dict[str, bool] = {}
     todo = [(name, "", False) for name in reversed(waiting)]
@@ -125,8 +129,8 @@ def domains_first(
         elif name not in done:
             done[name] = False
             todo.append((name, "", True))
-            for parents in (*fillers.get(name, {}).values(), domain(name)):
-                todo.extend((root(parent), name, False) for parent in reversed(parents))
+            for names in (*fillers.get(name, {}).values(), parents.get(name, ()), domain(name)):
+                todo.extend((root(parent), name, False) for parent in reversed(names))
         elif fillers and not done[name] and (child in waiting or child in fillers):
             raise OpenGAMSError(f"the labels of the sets {name!r} and {child!r} would depend on each other: load them one by one")
     return steps

@@ -6,6 +6,7 @@ OGDX files, embedded Python and Connect; CSV, Excel, gdxxrw, projections and exe
 
 import contextlib
 import io
+import json
 import os
 import tempfile
 import unittest
@@ -61,13 +62,13 @@ class Routes(unittest.TestCase):
 
     def check(self, name, symbols, lost=()):
         """The file holds the symbols as in EXPECTED; those in ``lost`` were declared over ``*``."""
-        file = open_data(self.path(name))
-        self.addCleanup(file.close)
-        file.acronyms = ["blue", "red"]
+        with contextlib.closing(open_data(self.path(name))) as file:
+            file.acronyms = ["blue", "red"]
+            loaded = [file.load(symbol) for symbol in symbols]
         found = {symbol.name.lower(): (symbol.kind, symbol.subtype if symbol.kind != "par" else "", [d.lower() for d in symbol.domain], [
             (".".join(map(fold_label, key)), value if isinstance(value, str) else [
                 special_name(v) or v for v in (value if isinstance(value, tuple) else (value,))])
-            for key, value in symbol.records.items()]) for symbol in map(file.load, symbols)}
+            for key, value in symbol.records.items()]) for symbol in loaded}
         expected = {symbol: EXPECTED[symbol] for symbol in symbols}
         for symbol in lost:
             kind, subtype, _, records = expected[symbol]
@@ -281,10 +282,12 @@ class ConsistentTest(LoadCase):
                     self.assertEqual((sorted(ctx.sets["s"].elements), ctx.sets["t"].elements), ([("a",), ("b",), ("c",)], [("c",)]))
                     self.assertEqual((ctx.params["p"].values, ctx.params["q"].values), ({("b",): 1.0}, {("a",): 4.0, ("c",): 3.0}))
         # GAMS wants $onMulti for it at compile time
-        head = "Set s; Parameter p(s<), q(s<);\n$gdxin data.gdx\n"
-        with self.assertRaisesRegex(OpenGAMSError, "implicit set 's' already has data"):
-            self.run_gams(f"{head}$load p q\n")
-        self.assertEqual(len(self.run_gams(f"{head}$onMulti\n$load p q\n").sets["s"].elements), 3)
+        for head, items in (("Set s; Parameter p(s<), q(s<);", "p q"), ("Set s; Parameter p(*), q(*);", "p(s<) q(s<)")):
+            for file in ("data.gdx", "data.json"):
+                with self.subTest(items=items, file=file):
+                    with self.assertRaisesRegex(OpenGAMSError, "implicit set 's' already has data"):
+                        self.run_gams(f"{head}\n$gdxin {file}\n$load {items}\n")
+                    self.assertEqual(len(self.run_gams(f"{head}\n$gdxin {file}\n$onMulti\n$load {items}\n").sets["s"].elements), 3)
 
     def test_several_symbols_that_fill_a_singleton_set(self):
         self.write("Parameter p(*) / a 1 /, q(*) / b 2 /;", "p, q")
@@ -301,17 +304,102 @@ class ConsistentTest(LoadCase):
                     ctx = self.run_gams(source + "\nexecute_unload 'out.json'; execute_loaddc 'out.json';")
                     self.assertEqual((ctx.sets["s"].elements, ctx.params["p"].values, ctx.params["q"].values), ([("a",)], {("a",): 1.0}, {}))
 
+    def test_the_list_fills_sets_that_the_declaration_does_not_name(self):
+        self.write("Parameter p(*) / a 1, b 2 /, q(*,*) / a.x 1, a.y 2 /;", "p, q")
+        for declared, item, filled in (
+            ("Set s; Parameter p(*);", "p(s<)", {"s": "ab"}),
+            ("Set s, t; Parameter q(*,*);", "q(s<, t<)", {"s": "a", "t": "xy"}),
+            ("Set i / a /; Set u; Parameter q(i,*);", "q(i, u<)", {"u": "xy"}),
+            ("Set i / a, b /, s; Parameter p(i);", "p(s<)", {"s": "ab"}),
+            ("Set s; Set d(s); Parameter p(*), q(s,*);", "q, p(s<)", {"s": "ab"}),
+        ):
+            for file in ("data.gdx", "data.json"):
+                for load in ("execute_load", "execute_loaddc", "$load", "$loaddc", "$loadr", "$loadm"):
+                    call = f"\n$gdxin {file}\n{load} {item}\n" if load[0] == "$" else f"{load} '{file}', {item};"
+                    with self.subTest(declared=declared, file=file, load=load):
+                        ctx = self.run_gams(declared + call)
+                        self.assertEqual({name: "".join(label for label, in ctx.sets[name].elements) for name in filled}, filled)
+                        for name in item.replace(" ", "").split("("):  # nothing is dropped from the symbols, either
+                            for symbol in set(name.split(",")) & {"p", "q"}:
+                                self.assertEqual(len(ctx.params[symbol].values), 2)
+
     def test_sets_that_would_filter_each_other(self):
         self.write("Parameter p(*,*) / a.x 1 /, q(*,*) / b.x 1 /;", "p, q")
         for load in ("execute_load 'data.gdx', p, q;", "\n$gdxin data.gdx\n$loadr p q\n"):
             with self.subTest(load=load), self.assertRaisesRegex(OpenGAMSError, "depend on each other"):
                 self.run_gams(f"Set i, j; Parameter p(i,j<), q(i<,j); {load}")
 
+    def test_a_new_symbol_over_a_set_of_another_dimension(self):
+        for data in ("", " / a 1 /"):
+            self.write(f"Set i / a /; Parameter p(i){data};", "p")
+            ctx = self.run_gams("Set i / a.a /;")
+            with self.subTest(data=data):
+                load_ogdx(ctx, self.path("data.json"))
+                self.assertEqual(ctx.params["p"].domain, ["*"])
+        self.run_gams("Set ij / a.b /; Parameter p(ij) / a.b 1 /; execute_unload 'data.json';")
+        ctx = self.run_gams("Set ij;")
+        load_ogdx(ctx, self.path("data.json"))
+        self.assertEqual(ctx.params["p"].values, {("a", "b"): 1.0})
+
     def test_a_new_symbol_over_a_set_with_other_elements(self):
         self.write("Set i / a, b /; Parameter p(i) / a 1 /, q(i) / b 2 /;", "i, p, q")
         ctx = self.run_gams("Set i / a /;")
         load_ogdx(ctx, self.path("data.json"), ["p", "q"])
         self.assertEqual([(ctx.params[n].domain, ctx.params[n].values) for n in "pq"], [(["i"], {("a",): 1.0}), (["*"], {("b",): 2.0})])
+
+
+class OrderTest(LoadCase):
+    """Files keep the order of the writing program, which a reader without labels of its own takes over."""
+
+    SOURCE = "Set i / a, b, c /, j(i) / b, c /, k(i) / a, b, c /; Parameter p(i) / c 30, b 20, a 10 /;"
+
+    def files(self):
+        self.write(self.SOURCE, "j, k, p")
+        with open(self.path("data.json"), encoding="utf-8") as file:
+            data = json.load(file)
+        self.assertEqual(data.pop("labels"), ["a", "b", "c"])
+        with open(self.path("old.json"), "w", encoding="utf-8") as file:  # as OpenGAMS 0.4.1 wrote it
+            json.dump(data, file)
+        return "data.gdx", "data.json", "old.json"
+
+    def test_ord_and_lags(self):
+        use = "Parameter n(k), lag(k); n(k) = ord(k); lag(k) = p(k-1);"
+        head = "Set k; Parameter p(k);"
+        for file in self.files():
+            for source in (f"{head} execute_load '{file}', k, p; {use}", f"{head}\n$gdxin {file}\n$load k p\n{use}"):
+                with self.subTest(source=source):
+                    ctx = self.run_gams(source)
+                    self.assertEqual((ctx.sets["k"].elements, ctx.params["n"].values, ctx.params["lag"].values), (
+                        [("a",), ("b",), ("c",)], {("a",): 1.0, ("b",): 2.0, ("c",): 3.0}, {("b",): 10.0, ("c",): 20.0}))
+            single = self.run_gams(f"Singleton Set k; option strictSingleton = 0; execute_load '{file}', k;")
+            self.assertEqual(single.sets["k"].elements, [("a",)])
+
+    def test_load_ogdx(self):
+        for file in self.files()[1:]:
+            ctx = ExecutionContext()
+            load_ogdx(ctx, self.path(file))
+            save_ogdx(ctx, self.path("again.json"))
+            load_ogdx(ExecutionContext(), self.path("again.json"))
+            with self.subTest(file=file), open(self.path("again.json"), encoding="utf-8") as again:
+                self.assertEqual(ctx.sets["k"].elements, [("a",), ("b",), ("c",)])
+                self.assertEqual(json.load(again)["sets"]["k"]["elements"], [["a"], ["b"], ["c"]])
+
+    def test_load_ogdx_keeps_zeros_and_fixed_values_in_their_place(self):
+        self.write("Binary Variable x(*); x.fx('a') = 0; x.fx('b') = 1;", "x")
+        ctx = ExecutionContext()
+        load_ogdx(ctx, self.path("data.json"))
+        x = ctx.vars["x"]
+        for values, expected in ((x.level, [0.0, 1.0]), (x.marginal, [0.0, 0.0]), (x.lower, [0.0, 1.0]), (x.upper, [0.0, 1.0])):
+            self.assertEqual(list(values.items()), [(("a",), expected[0]), (("b",), expected[1])])
+
+    def test_a_selection_does_not_mind_the_other_symbols(self):
+        self.write("Set i / a, b /; Parameter p(i) / a 1, b 2 /; Scalar z / 7 /; i('b') = no;", "i, p, z")
+        ctx = ExecutionContext()
+        load_ogdx(ctx, self.path("data.json"), ["z"])
+        self.assertEqual(ctx.params["z"].get(()), 7.0)
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation loading 'p'"):
+            load_ogdx(ctx, self.path("data.json"))
+        self.assertEqual((list(ctx.params), ctx.sets), (["z"], {}))
 
 
 class SingletonOrderTest(LoadCase):
@@ -344,9 +432,8 @@ class SingletonOrderTest(LoadCase):
         for out in ("$gdxout off.gdx\n$unload ii\n$gdxout\n", "execute_unload 'off.gdx', ii;"):
             with self.subTest(out=out):
                 self.run_gams(f"set i /1,2/;\n$offStrictSingleton\nsingleton set ii(i) /2,1/;\n{out}")
-                file = open_data(self.path("off.gdx"))
-                self.addCleanup(file.close)
-                self.assertEqual((file.load("ii").subtype, file.load("ii").records), ("singleton", {("1",): ""}))
+                with contextlib.closing(open_data(self.path("off.gdx"))) as file:
+                    self.assertEqual((file.load("ii").subtype, file.load("ii").records), ("singleton", {("1",): ""}))
 
 
 if __name__ == "__main__":
