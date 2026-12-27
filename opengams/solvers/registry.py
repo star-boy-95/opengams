@@ -760,6 +760,14 @@ def _is_better(problem: OptimizationProblem, result: SolveResult, than: SolveRes
     return (gain if problem.sense == ObjSense.MIN else -gain) > 1e-6 + worth
 
 
+def _refinement_limit(problem: OptimizationProblem, solver: str) -> OptimizationProblem:
+    """A solve that only refines a result gets no more than IPOPT's own default iterations, whatever iterlim allows."""
+    if solver != "ipopt":  # auglag stops by itself, after 20,000 iterations at most
+        return problem
+    limit = min(int(problem.options.get("iterlim", 100000)), IPOPT_FIRST_ITERS)  # type: ignore[call-overload]
+    return replace(problem, options={**problem.options, "iterlim": limit})
+
+
 class SolverRegistry:
     def __init__(self) -> None:
         self._solvers: dict[str, SolverBackend] = {}
@@ -1071,6 +1079,7 @@ class SolverRegistry:
             left = timer.remaining(problem, candidate.iterations)
             if left is None:
                 return None
+            left = _refinement_limit(left, other.name)
             model = _in_units(left, start, sizes)
             if other.name == "ipopt" and any(
                 v.lower < v.upper and (cost or v.lower < v.initial < v.upper)
@@ -1173,9 +1182,12 @@ class SolverRegistry:
                         sizes = _variable_sizes(problem, start)
                     model = _in_units(problem, start, sizes)
                     scaled = _scaled_objective(model, [v.initial for v in model.variables])
+                    if not (first.is_optimal or restart or sizes or scaled) and backend.name == "ipopt":
+                        break  # IPOPT has just given up at this very point of this very model
                     left = timer.remaining(scaled[0] if scaled else model, used)
                     if left is None:
                         break
+                    left = _refinement_limit(left, backend.name)
                     if first.solver_name == "auglag" and model.is_linear and is_small(model):
                         retry = SimplexLPSolver().solve(replace(left, problem_type=ProblemType.LP))
                         retry.solver_name = first.solver_name

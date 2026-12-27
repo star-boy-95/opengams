@@ -737,6 +737,39 @@ class BuiltinStoppingTests(unittest.TestCase):
         with patch.object(registry, "_nearby_descent", side_effect=TimeoutError):
             self.assertIs(registry.SolverRegistry()._refine(p, first, ipopt.SolveTimer()), first)
 
+    def test_refinement_solves_have_their_own_iteration_limit(self):
+        p = run_gams("Variables x,z; Equation o; o..z=e=sqr(x-1000); x.l=1000; Model m/all/; Solve m using nlp min z;",
+                     check_only=True).solves[-1].problem
+        refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                              1, [1, 999], iterations=10)
+        limits = []
+
+        def endless(_, model):
+            limits.append(model.options["iterlim"])
+            return SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                               iterations=model.options["iterlim"])
+
+        with patch.object(IPOPTSolver, "solve", endless), patch.object(IPOPTSolver, "is_available", return_value=True), \
+                patch.object(registry, "_nearby_descent", return_value=None):
+            with patch.object(registry, "_stationary", return_value=False):  # no correction settles it, so it solves again
+                registry.SolverRegistry()._refine(p, replace(refused), ipopt.SolveTimer())
+            # IPOPT confirming the built-in solver's point has the same limit
+            self.assertIsNone(registry.SolverRegistry()._confirm_refinement(
+                p, AugmentedLagrangianNLPSolver(), replace(refused, solver_name="auglag"), ipopt.SolveTimer()))
+        self.assertEqual(limits, [registry.IPOPT_FIRST_ITERS] * 2)
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_refinement_does_not_repeat_the_solve_that_gave_up(self):
+        # IPOPT stops at x = 0, where the slope is unbounded. From there, on the same model, it only runs out of its limits
+        source = ("Variables x,z; x.lo=0; x.up=5; Equation o; o.. z =e= x**0.3 - x + 1e6; option iterlim=1000; "
+                  "Model m /all/; Solve m using nlp min z;")
+        with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
+            _, first = solve(source, "ipopt")
+        self.assertEqual(first.model_status, ModelStatus.ERROR_UNKNOWN)
+        _, result = solve(source, "ipopt")
+        self.assertEqual((result.model_status, result.iterations, result.message),
+                         (first.model_status, first.iterations, first.message))
+
     def test_interrupted_line_search_counts_completed_trials(self):
         p = run_gams("Variables x,z; Equation o; o..z=e=sqr(x-1); option reslim=1; "
                      "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
