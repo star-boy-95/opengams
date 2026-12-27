@@ -262,6 +262,214 @@ class GlpkTests(LinearCase, unittest.TestCase):
     lp = mip = "glpk"
 
 
+def integer_thresholds():
+    yield ("Integer Variables n,k; Variable z; Equations o,d,c; n.lo=-1e7; n.up=1e7; k.lo=-1e7; k.up=1e7;"
+           "o.. z =e= 4*n+6*k; d.. n =g= 5; c.. k =g= 4;"), 44
+    yield ("Positive Variables x,u; Binary Variable y; Variable z; Equations o,d,c; o.. z =e= 59*y+2.3*x+2e5*u;"
+           "d.. x+u =g= 5e-4; c.. x =l= 1e6*y;"), 59.00115
+    for far in ("1e4", "1e7", "1e8"):
+        for scale, part in ((1, "1e-5"), (1, "5e-7"), (10, "5e-7")):
+            yield (f"Integer Variable n; Variable z; Equations o,d; n.up={far}; o.. z =e= n;"
+                   f"d.. {scale}*n =g= {scale}*(1000+{part});"), 1001
+    for far, c, rhs, best in (("1e8", 1, "1000.0000005", 1001), ("1e9", 1, "1000.0000005", 1001),
+                              ("1e7", 1000, "3.0000005", 4), ("1e7", 3, "3.000000002", 4)):
+        yield (f"Integer Variable y; Positive Variable x; Variable z; Equations o,d; y.up={far}; x.up={far};"
+               f"o.. z =e= y; d.. y-{c}*x =g= {rhs};"), best
+
+
+def integer_minima():
+    yield from integer_thresholds()
+    for size, kind in ((250, "Integer"), (1, "Integer"), (1, "Binary")):
+        yield (f"Set i /1*{size}/; {kind} Variable y; Positive Variables w(i),x,u; Variable z; Equations o,d,c,l;"
+               f"{'y.up=1e8;' if kind == 'Integer' else ''} l.. sum(i,w(i)) =g= 1; d.. x+u =e= 1; c.. x =l= 1e6*y;"
+               "o.. z =e= 1e6*sum(i,w(i))-1e6+0.2*y+0.01*x+u;"), 0.21
+    for size in (1, 84):
+        for constant in (0, 1000000000):
+            yield (f"Set i /1*{size}/; Integer Variable y(i); Positive Variables x(i),u(i); Variable z; Equations o,d(i),c(i);"
+                   f"x.up(i)=1e10; u.up(i)=1e10; y.up(i)=1e10; o.. z =e= {constant}+sum(i,y(i)+0.01*x(i)+5*u(i));"
+                   "d(i).. x(i)+u(i) =g= 1; c(i).. x(i) =l= 1e6*y(i);"), constant + size * 1.01
+    for constant in (0, 1000000000):
+        yield ("Set i /1*250/; Integer Variable n(i); Variable z; Equation o; n.lo(i)=1; n.up(i)=1e10;"
+               f"o.. z =e= {constant}+sum(i,n(i));"), constant + 250
+    for pad in ("", "Set i /1*247/; Positive Variable w(i);"):
+        for far, d in (("1e8", 1), ("1e6", 0.01)):
+            yield (pad + "Binary Variable y; Positive Variables x,u; Integer Variables v,k; Variable z; Equations o,c,d,link;"
+                   f"v.up={far}; k.up={far}; link.. v =g= k; o.. z =e= 13*y+x+7*u+v+k{'+sum(i,w(i))' if pad else ''};"
+                   f"c.. x =l= 1e6*y; d.. x+u =e= {d};"), 7 * d
+    yield ("Binary Variable y; Positive Variables x,u; Variable z; Equations o,c,d; x.up=1e4; u.up=1e4;"
+           "o.. z =e= 13*y+x+7*u; c.. x =l= 1e6*y; d.. x+u =e= 0.001;"), 0.007
+    for size in (0, 251):
+        pad = f"Set i /1*{size}/; Positive Variable w(i);" if size else ""
+        cost = "+sum(i,w(i))" if size else ""
+        for kind in ("Integer", "Free"):
+            yield (pad + f"Integer Variable y; {kind} Variable x; Variable z; Equations o,c; x.lo=-inf; x.up=1;"
+                   f"y.lo=0.5; y.up=2; o.. z =e= 3*y-x{cost}; c.. x =l= 1e7*(y-0.5);"), 2
+        yield (pad + "Integer Variable y; Positive Variables x,u; Variable z; Equations o,c,d; x.up=1;"
+               f"y.lo=0.5; y.up=2; o.. z =e= 3*y+u{cost}; c.. x =l= 1e7*(y-0.5); d.. x+u =e= 1;"), 3
+    yield ("Set i /1*260/; Positive Variable w(i); Integer Variables n,k; Variable z; Equations o,d,c;"
+           "w.up(i)=10; n.lo=-5e5; n.up=5e5; k.lo=-5e5; k.up=5e5; o.. z =e= 1000+13*n+k+sum(i,w(i));"
+           "d.. n =g= 10; c.. 0.01*k =g= 0.1;"), 1140
+    yield ("Integer Variables n,k; Variable z; Equations o,d,c; n.lo=-1e5; n.up=1e5; k.up=1e5;"
+           "o.. z =e= 5*n+5*k; d.. 10000*n =g= 20000; c.. 0.01*k =g= 0.07;"), 45
+    yield ("Positive Variables x1,x2; Binary Variable y; Variable z; Equations o,c; x1.up=1e308; x2.up=1e308;"
+           "o.. z =e= 1000*y+x1+x2; c.. x1+x2-1e10*y =l= 0;"), 0
+    yield ("Set i /1*260/; Integer Variable n; Positive Variable w(i); Variables x,y,z; Equations o,a,b,e;"
+           "n.up=100; o.. z =e= 4*n+24+sum(i,w(i)); b.. x-y =e= 1e8; a.. 3*x =e= 300000001; e.. n+3*y =g= 16;"), 84
+    for seed in range(3):
+        rng = random.Random(seed)
+        half = [round(5e7 * rng.uniform(0.9, 1), rng.choice([1, 3])) for _ in range(50)]
+        data = ", ".join(f"{i} {v}" for i, v in enumerate([*half, *(-v for v in half)], 1))
+        yield (f"Set i /1*100/, p /1*200/; Parameter a(i) /{data}/; Integer Variables n,k; Variables x(i),z; Positive Variable w(p);"
+               "Equations o,e,g,h(i); x.lo(i)=-6e7; x.up(i)=6e7; o.. z =e= 4*n+6*k+sum(p,w(p)); e.. n+sum(i,x(i)) =g= 5;"
+               "g.. k =g= 4; h(i).. x(i) =e= a(i);"), 44
+
+
+def integer_maxima():
+    yield ("Integer Variables n,k; Variable z; Equations o,d,c,e; n.lo=-1e4; n.up=1e4; k.lo=-1e4; k.up=1e4;"
+           "o.. z =e= -9*n-6*k; d.. 10000*n =g= 60000; c.. 0.1*k =g= 1.1; e.. 10000*n+0.1*k =g= 60001.3;"), -129
+    for size in (0, 260):
+        pad = f"Set i /1*{size}/; Positive Variable w(i);" if size else ""
+        yield (pad + "Integer Variable y; Variables x,z; Equations o,c; x.lo=-4.5e5; x.up=10; y.lo=0.4; y.up=5;"
+               f"o.. z =e= x-1000*y{'-sum(i,w(i))' if size else ''}; c.. x-1e6*y =l= -399995;"), -990
+    for n in (1000, 1500, 2500):
+        yield (f"Set i /1*{n}/; Binary Variables x(i),y; Variable z; Equations o,c;"
+               f"o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= {50*n+50};"), n // 2 + 1
+    yield ("Set i /1*250/; Binary Variables x(i),a,b; Variable z; Equations o,c;"
+           "o.. z =e= sum(i,x(i))+251*(a+b); c.. sum(i,x(i))+1100*(a+b) =l= 1150;"), 301
+
+
+class IntegerSolutionTests(unittest.TestCase):
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_integer_optima(self):
+        for sense, cases in (("minimizing", integer_minima()), ("maximizing", integer_maxima())):
+            for text, best in cases:
+                with self.subTest(model=text, best=best):
+                    answer = run_gams(f"{text} Model m /all/; Solve m using mip {sense} z;", solver="highs").solves[-1].result
+                    self.assertIn(answer.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), answer.message)
+                    self.assertAlmostEqual(answer.objective_value, best, delta=1e-5)
+
+    def test_all_routes(self):
+        for text, best in integer_thresholds():
+            for kind, solver in (*(("mip", name) for name in ("highs", "scipy", "scip", "glpk") if is_available(name)),
+                                 ("mip", None), ("minlp", None), ("miqcp", None)):
+                with self.subTest(model=text, solver=solver, kind=kind):
+                    answer = run_gams(f"{text} Model m /all/; Solve m using {kind} minimizing z;", solver=solver).solves[-1].result
+                    if solver == "glpk" and best == 59.00115 and answer.model_status == ModelStatus.ERROR_UNKNOWN:
+                        continue  # GLPK may already have failed the feasibility check
+                    self.assertIn(answer.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), answer.message)
+                    self.assertAlmostEqual(answer.objective_value, best, delta=1e-6)
+                    if answer.model_status == ModelStatus.INTEGER_SOLUTION:
+                        self.assertIsNone(answer.mip_gap)
+                        self.assertIsNone(answer.best_bound)
+                        self.assertIn("tighter bounds", answer.message)
+
+    def test_linear_minlp_routes(self):
+        text, best = next(integer_thresholds())
+        for solver in ("highs", "scipy", "glpk"):
+            if is_available(solver):
+                for kind in ("minlp", "miqcp"):
+                    answer = run_gams(f"{text} Model m /all/; Solve m using {kind} minimizing z;", solver=solver).solves[-1].result
+                    self.assertEqual((answer.model_status, answer.objective_value), (OPTIMAL, best))
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_only_a_strict_improvement_counts(self):
+        text = ("Integer Variable y; Positive Variable x; Variable z; Equations o,d; y.up=1e7; x.up=1e7;"
+                "o.. z =e= y; d.. y-1000*x =g= 3.0000005; Model m /all/; Solve m using mip minimizing z;")
+        backend = type(DEFAULT_REGISTRY.get("highs"))
+        for candidate in ([3.0, 3.0, -5e-10], [4.0, 4.0, 0.0001], [5.0, 5.0, 0.0], []):
+            primary = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 4.0, [4.0, 4.0, 0.0], best_bound=4.0,
+                                  mip_gap=0.0, nodes=1, iterations=4, equation_levels=[0.0, 4.0], message="first")
+            other = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, candidate[0] if candidate else None,
+                                candidate, nodes=2, iterations=7)
+            expected = replace(primary, nodes=3, iterations=11)
+            with self.subTest(candidate=candidate), mock.patch.object(backend, "_solve", side_effect=[primary, other]):
+                result = run_gams(text, solver="highs").solves[-1].result
+                self.assertEqual(replace(result, solve_time=0.0), expected)
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_ordinary_knapsack_needs_one_solve(self):
+        backend = DEFAULT_REGISTRY.get("highs")
+        text = ("Set i /1*1000/; Binary Variables x(i),y; Variable z; Equations o,c;"
+                "o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= 50050; Model m /all/; Solve m using mip maximizing z;")
+        with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
+            result = run_gams(text, solver="highs").solves[-1].result
+            self.assertEqual((result.model_status, result.objective_value), (OPTIMAL, 501.0))
+            self.assertEqual(solve.call_count, 1)
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_an_open_gap_stays_open(self):
+        rng = random.Random(101)
+        a, b, c = [[rng.randint(low, high) for _ in range(45)] for low, high in ((100, 300), (100, 300), (1, 99))]
+
+        def data(values):
+            return ", ".join(f"{i} {v}" for i, v in enumerate(values, 1))
+
+        text = (f"Set i /1*45/, j /1*260/; Parameter a(i) /{data(a)}/, b(i) /{data(b)}/, c(i) /{data(c)}/;"
+                "Binary Variable x(i); Integer Variable n; Variables u,v1,z; Positive Variable w(j);"
+                "n.lo=-1e8; n.up=1e8; u.lo=-1e8; u.up=1e8; v1.lo=-1e8; v1.up=1e8; Equations o,r1,r2,d,e;"
+                "o.. z =e= sum(i,(a(i)+b(i)+c(i)/10000)*x(i))-sum(j,w(j));"
+                f"r1.. sum(i,a(i)*x(i)) =l= {sum(a)//2}; r2.. sum(i,b(i)*x(i)) =l= {sum(b)//2};"
+                "d.. u-v1 =e= n; e.. n =g= 5; Model m /all/; Solve m using mip maximizing z;")
+        backend = DEFAULT_REGISTRY.get("highs")
+        with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
+            result = run_gams(text, solver="highs").solves[-1].result
+            self.assertEqual(solve.call_count, 1)
+            if result.model_status == OPTIMAL:
+                self.assertGreater(result.objective_value, 8869.159)
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_lost_incumbent_at_node_limit(self):
+        text = ("Binary Variable y; Positive Variable x; Variable z; Equations o,d,c; o.. z =e= 59*y+x;"
+                "d.. x =g= 5e-4; c.. x =l= 1e6*y; Model m /all/; m.nodLim=1; Solve m using mip minimizing z;")
+        backend = type(DEFAULT_REGISTRY.get("highs"))
+        primary = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 0.0005, [0.0005, 5e-10, 0.0005], nodes=1, mip_gap=0.0)
+        fixed = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE)
+        with mock.patch.object(backend, "_solve", side_effect=[primary, fixed]):
+            result = run_gams(text, solver="highs").solves[-1].result
+        self.assertEqual((result.solve_status, result.model_status), (SolveStatus.RESOURCE_INTERRUPT, ModelStatus.NO_SOLUTION))
+        self.assertEqual((result.primal, result.objective_value, result.mip_gap, result.best_bound), ([], None, None, None))
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_integer_rows_are_exact_even_on_large_models(self):
+        text = ("Set i /1*250/; Positive Variable w(i); Integer Variable n; Variable z; Equations o,d; n.up=1e8;"
+                "o.. z =e= n+sum(i,w(i)); d.. n =g= 1000.0000000001; Model m /all/; Solve m using mip minimizing z;")
+        backend = type(DEFAULT_REGISTRY.get("highs"))
+
+        def answer(self, part):
+            n = 1000.0 if part.options.get("_without_presolve") else 1001.0
+            return SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, n, [n, n] + [0.0] * 250)
+
+        with mock.patch.object(backend, "_solve", answer):
+            result = run_gams(text, solver="highs").solves[-1].result
+            self.assertEqual((result.model_status, result.objective_value), (OPTIMAL, 1001.0))
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_challenger_limits_and_interrupt(self):
+        text, _ = next(integer_thresholds())
+        text += " Model m /all/; m.resLim=0.3; m.nodLim=3; Solve m using mip minimizing z;"
+        backend = type(DEFAULT_REGISTRY.get("highs"))
+        primary = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 44.0, [44.0, 5.0, 4.0], nodes=2)
+        with mock.patch.object(backend, "_solve", side_effect=[primary, KeyboardInterrupt]) as solve:
+            with self.assertRaises(KeyboardInterrupt):
+                run_gams(text, solver="highs")
+            options = solve.call_args.args[0].options
+            self.assertLessEqual(options["reslim"], 0.3)
+            self.assertEqual(options["nodlim"], 1)
+
+    @unittest.skipUnless(is_available("scipy"), "needs SciPy")
+    def test_node_budget(self):
+        text = ("Integer Variable y; Positive Variables x,u; Variable z; Equations o,d,c; x.up=1e10; u.up=1e10; y.up=1e10;"
+                "o.. z =e= y+0.01*x+5*u; d.. x+u =g= 1; c.. x =l= 1e6*y; Model m /all/; m.nodLim={}; Solve m using mip minimizing z;")
+        for limit in (1, 2, 3):
+            result = run_gams(text.format(limit), solver="scipy").solves[-1].result
+            self.assertLessEqual(result.nodes, limit)
+            if result.model_status == OPTIMAL:
+                self.assertAlmostEqual(result.objective_value, 1.01, places=6)
+            elif result.primal:
+                self.assertEqual(result.model_status, ModelStatus.INTEGER_SOLUTION)
+                self.assertIn(result.objective_value, (1.01, 5.0))
+
+
 def random_lp(seed, size):
     """An LP with a feasible point x and multipliers y that satisfy the conditions of optimality without any rounding."""
     rng = random.Random(seed)

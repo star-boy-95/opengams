@@ -26,7 +26,7 @@ from opengams.ir import (
 from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
-from opengams.solvers.duality import is_small, is_unproven
+from opengams.solvers.duality import _Claim, is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver, recheck_minimum
 from opengams.solvers.mcp import SemismoothMCPSolver
@@ -388,9 +388,21 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
+        if (result.model_status == ModelStatus.OPTIMAL and problem.problem_type in (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
+                and problem.is_linear and problem.has_discrete_vars and result.primal and (is_auto or result.solver_name != "bnb")):
+            mip = replace(problem, problem_type=ProblemType.MIP)
+            highs = HiGHSSolver(prove=False)
+            result.solve_time = time.perf_counter() - started
+            check = _Claim(mip, result, highs.solve if highs.is_available() else SimplexLPSolver(prove=False).solve)
+            try:
+                result = check.recheck(highs)
+            except (ArithmeticError, SolverError, ValueError):
+                pass  # no contradiction
+            result.solve_time = time.perf_counter() - started
         return result
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
+        started = time.perf_counter()
         requested = self._solvers.get((solver_name or "").lower())
         if (
             solver_name
@@ -442,8 +454,9 @@ class SolverRegistry:
         is_auto = not solver_name or solver_name.lower() == "auto"
         if is_auto and problem.problem_type == ProblemType.MCP:
             return self._solve_mcp(problem)
-        if is_auto and problem.problem_type in (ProblemType.MINLP, ProblemType.MIQCP) and problem.is_linear:
-            return self._solve(replace(problem, problem_type=ProblemType.MIP), None)
+        if problem.problem_type in (ProblemType.MINLP, ProblemType.MIQCP) and problem.is_linear:
+            if is_auto or (requested and requested.name in ("highs", "scipy", "glpk")):
+                return self._solve(replace(problem, problem_type=ProblemType.MIP), solver_name)
         if not is_auto:
             backend = self.get(solver_name)  # type: ignore[arg-type]
             if not backend.supports(problem.problem_type):
@@ -488,6 +501,16 @@ class SolverRegistry:
             and is_small(problem)
             and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
         )
+
+        def fallback(name: str) -> SolveResult:
+            if name != "bnb":
+                return self.solve(problem, name)
+            result.solve_time = time.perf_counter() - started
+            claim = _Claim(problem, result, self.solve)
+            other = claim.attempt(problem, lambda part: self.solve(part, name))
+            other.nodes, other.iterations = result.nodes, result.iterations
+            return other
+
         # In auto mode, fall back to built-in exact solver when an external backend returns an
         # ambiguous ERROR_UNKNOWN (e.g. HiGHS kUnboundedOrInfeasible MIP or dropped small coeff),
         # or when SciPy returns INFEASIBLE/UNBOUNDED (confirming upstream linprog edge cases).
@@ -501,10 +524,10 @@ class SolverRegistry:
             fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
-                return self.solve(problem, solver_name=fallback_name)
+                return fallback(fallback_name)
         # Where the tolerances of an external solver prove nothing, the built-in one may settle it in rational numbers
         if can_fallback and is_unproven(result) and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP):
-            settled = self.solve(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
+            settled = fallback("bnb" if problem.problem_type == ProblemType.MIP else "simplex")
             return settled if settled.model_status in _DEFINITE else result
         if (
             result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
@@ -521,7 +544,7 @@ class SolverRegistry:
                     fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
                     fb = self._solvers.get(fallback_name)
                     if fb and fb.supports(problem.problem_type):
-                        return self.solve(problem, solver_name=fallback_name)
+                        return fallback(fallback_name)
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.ERROR_UNKNOWN
                 prefix = f"{result.message}; " if result.message else ""
