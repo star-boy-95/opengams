@@ -566,22 +566,39 @@ class _Claim:
                 return False
         return True
 
-    def strict_rows(self, x: Sequence[float]) -> bool:
-        """Only continuous terms can excuse rounding, and only if a change of any variable by 1e-9 makes up for it.
+    def repaired(self, x: Sequence[float]) -> Optional[list[Fraction]]:
+        """A point close to x that keeps all rows and bounds exactly, or None. The integers stay.
 
-        In 1e-5*u =e= t - 3e10*y an error of 1e-5 is one unit of u.
+        No tolerance would do instead: through a chain of definitions an error of 1e-10 can become any improvement.
         """
-        values = list(map(Fraction, x))
-        for sense, (const, line) in self.cuts:
+        values = [Fraction(int(v)) if j in self.integers else as_written(v) for j, v in enumerate(x)]
+        low = [as_written(v) if v > -INF else -INF for v in self.low]
+        high = [as_written(v) if v < INF else INF for v in self.high]
+        if any(not lo <= v <= hi for v, lo, hi in zip(values, low, high)):
+            return None
+        rows_of: dict[int, list[int]] = {}
+        for i, (_, (_, line)) in enumerate(self.cuts):
+            for j in line:
+                rows_of.setdefault(j, []).append(i)
+        queue, changed = list(range(len(self.cuts))), set()
+        while queue:
+            sense, (const, line) = self.cuts[queue.pop()]
             error = const + sum(c * values[j] for j, c in line.items())
             if not error or sense != EqSense.EQ and _has_valid_sign(sense, -error):
                 continue
-            continuous = sum(abs(c * values[j]) for j, c in line.items() if j not in self.integers)
-            smallest = min((abs(c) for c in line.values() if c), default=0)
-            # Four machine epsilons are 2**-50. Keep both comparisons rational. An error of the objective is counted in recheck.
-            if abs(error) * 2**50 > continuous or self.goal not in line and abs(error) * 10**9 > smallest:
-                return False
-        return True
+            if time.perf_counter() >= self.deadline:
+                return None
+            # The objective takes up errors, then what the fewest rows use. Each variable changes once, so this ends.
+            for j in sorted(line, key=lambda j: (j != self.goal, len(rows_of[j]))):
+                value = values[j] - error / line[j] if line[j] else values[j]
+                if line[j] and j not in self.integers and j not in changed and low[j] <= value <= high[j]:
+                    values[j] = value
+                    changed.add(j)
+                    queue.extend(rows_of[j])
+                    break
+            else:
+                return None
+        return values
 
     def verified(self, other: SolveResult, strict: bool) -> Optional[list[float]]:
         if not other.has_feasible_solution or len(other.primal) != len(self.low) or not all(map(math.isfinite, other.primal)):
@@ -592,8 +609,8 @@ class _Claim:
         if self.is_small:
             exact = self.snapped(x)
             return list(map(float, exact)) if exact else None
-        inside = all(lo <= v <= hi for v, lo, hi in zip(x, self.low, self.high))
-        return x if inside and self.strict_rows(x) else None
+        exact = self.repaired(x)
+        return list(map(float, exact)) if exact else None
 
     def large_numbers(self) -> bool:
         """A single large term can hide a step of an integer. A long row of ordinary terms need not."""
@@ -624,15 +641,13 @@ class _Claim:
         value = result.primal[goal]
         moves = {j: round(result.primal[j]) - result.primal[j] for j in self.integers if result.primal[j] != round(result.primal[j])}
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
-        floor, varying = 1e-9 * max(1.0, abs(value)), 0.0
+        floor = 1e-9 * max(1.0, abs(value))
         if len(rows) == 1 and rows[0].sense == EqSense.EQ and goal not in self.integers:
             line = rows[0].linear_coeffs
             moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
-            # An improvement must exceed the rounding of the objective's own terms, and what strict_rows allows the variables.
+            # A constant does not hide a difference, but the rounding of the objective's own terms is none.
             terms = abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())
-            cost = max((abs(c) for j, c in line.items() if j != goal), default=0.0)
-            varying = abs(value - rows[0].rhs / line[goal])
-            floor = max(1e-9 * max(1.0, varying), (4e-15 * terms + 1e-8 * cost) / abs(line[goal]))
+            floor = max(1e-9 * max(1.0, abs(value - rows[0].rhs / line[goal])), 4e-15 * terms / abs(line[goal]))
         rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
         tolerance = max(self.optca, self.optcr * abs(value), floor)
         fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > 1e-6
@@ -648,8 +663,10 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
-                # A constant that offsets the costs does not make their rounding a contradiction.
-                fake = abs(best[goal] - value) > max(tolerance, self.optcr * varying) if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
+                # Relative to what was rounded: 49.9999 is close enough to 50 = 1000*y - 950.
+                size = max((abs(c * result.primal[j]) for eq in self.used for j, c in eq.linear_coeffs.items()
+                            if j in moves and j in self.integers), default=0.0)
+                fake = abs(best[goal] - value) > max(tolerance, self.optcr * size) if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
         if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:

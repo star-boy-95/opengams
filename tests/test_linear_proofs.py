@@ -889,12 +889,31 @@ class ProofTests(unittest.TestCase):
             (("highs", "glpk"), many + "Variables z, t, u; Equations o, v; u.lo = -1; t.lo = 3e10; v.. 1e-5*u =e= t - 3e10*y; o.. z =e= 1000*u + sum(i, w(i));", 0.0),
             (("highs", "scipy"), many + "Positive Variables x, u; Variable z; Equations o, c, d; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y;"
                     "d.. x + u =e= 999.9999;", 50.0),
+            (("highs", "scipy", "glpk"), many + "Variables z, t, u, v, r; Equations o, d, e, f; t.lo = 3e5; u.lo = -0.0001; d.. v =e= t - 3e5*y;"
+                                                "e.. r =e= 1000*v; f.. u =e= 1000*r; o.. z =e= 1000*u + sum(i, w(i));", 0.0),
+            (("scipy",), many + "Positive Variables x, u; Variable z; Equations o, c, d, g; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i));"
+                                "c.. x =l= 1000*y; d.. x + u =e= 999.9999; g.. z =g= 0;", 50.0),
         ):
             for solver in filter(is_available, solvers):
                 with self.subTest(text=text, solver=solver):
                     result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
                     self.assertAlmostEqual(result.objective_value, best, delta=1e-3)
+
+    def test_better_solution_of_a_large_model(self):
+        """More than 250 columns, so without the rational simplex method: the point is repaired and checked exactly."""
+        many = "Set i /1*260/; Positive Variable w(i); Equation p(i); p(i).. w(i) =g= 0.1*(1 + 0.01*ord(i));"
+        for text, best in (
+            ("Integer Variables n, k; Variable z; Equations o, a, b; n.lo = -1e7; n.up = 1e7; k.lo = -1e7; k.up = 1e7; a.. n =g= 5; b.. k =g= 4;"
+             "o.. z =e= 4*n + 6*k + sum(i, 0.1*w(i));", 49.993),
+            ("Binary Variable y; Positive Variables x, u; Variable z; Equations o, c, d; c.. x =l= 1e5*y; d.. x + u =e= 0.0005;"
+             "o.. z =e= 59*y + 2.3*x + 1e6*u + sum(i, 0.1*w(i));", 64.99415),
+        ):
+            for solver in (name for name in ("highs", "scipy") if is_available(name)):
+                with self.subTest(text=text, solver=solver):
+                    result = run_gams(many + text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
+                    self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+                    self.assertAlmostEqual(result.objective_value, best, places=6)
 
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""
