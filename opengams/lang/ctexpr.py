@@ -10,8 +10,11 @@ NAN = math.nan
 
 _NUMBER = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
 _IDENT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
+_BEFORE_ARGUMENTS = re.compile(r"(?:[ \t]+(?=\())?")
 _RELATIONS = ("==", "<>", "!=", "<=", ">=", "=", "<", ">")
-_WORD_RELATIONS = {"eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+WORD_RELATIONS = {"eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
+# These bind equally, from left to right, and looser than "and" (User's Guide, "Mixed Logical Conditions", Table 5)
+LOGICAL = {"or": "or", "xor": "xor", "imp": "imp", "->": "imp", "eqv": "eqv", "<=>": "eqv"}
 _CONSTANTS = {"inf": math.inf, "eps": 0.0, "na": NAN, "undf": NAN, "yes": 1.0, "no": 0.0, "pi": math.pi}
 
 
@@ -53,21 +56,28 @@ def _log(x: float, base: Optional[float] = None) -> float:
     return math.log(x) if base is None else {2.0: math.log2, 10.0: math.log10}[base](x)
 
 
+def _fact(x: float) -> float:
+    if x < 0 or x != math.floor(x):
+        raise CTExprError(f"fact() needs a whole number that is not negative, not {format_number(x)}")
+    return float(math.factorial(int(x))) if x <= 170 else math.gamma(x + 1.0)
+
+
 # name -> (min args, max args, implementation)
 _FUNCTIONS: dict[str, tuple[int, int, Callable[..., float]]] = {
     "abs": (1, 1, abs),
     "ceil": (1, 1, lambda x: float(math.ceil(x))),
     "cos": (1, 1, math.cos),
     "exp": (1, 1, math.exp),
-    "fact": (1, 1, lambda x: float(math.factorial(int(x)) if x <= 170 else math.gamma(x + 1.0))),
+    "fact": (1, 1, _fact),
     "floor": (1, 1, lambda x: float(math.floor(x))),
     "frac": (1, 1, lambda x: x - math.trunc(x)),
     "ifthen": (3, 3, lambda c, a, b: a if c != 0.0 else b),
     "log": (1, 1, _log),
     "log10": (1, 1, lambda x: _log(x, 10.0)),
     "log2": (1, 1, lambda x: _log(x, 2.0)),
-    "max": (1, 999, max),
-    "min": (1, 999, min),
+    "logit": (1, 1, lambda x: math.inf if x == 1.0 else _log(x / (1.0 - x))),
+    "max": (2, 999, max),
+    "min": (2, 999, min),
     "mod": (2, 2, lambda x, y: x if y == 0.0 else math.fmod(x, y)),
     "power": (2, 2, _power),
     "round": (1, 2, _round),
@@ -96,6 +106,7 @@ class CTExpr:
 
     With ``embedded=True`` (the $ife family) the expression is followed by a statement, so
     outside parentheses a blank ends it unless a relational or logical operator follows.
+    ``constant=True`` (numbers in data) refuses a division by zero, which $eval turns into INF or UNDF.
     ``lookup(name, arg)`` resolves ``card(arg)``, ``errorlevel`` and scalars, or returns None.
     """
 
@@ -104,10 +115,12 @@ class CTExpr:
         text: str,
         lookup: Callable[[str, Optional[str]], Optional[float]],
         embedded: bool = False,
+        constant: bool = False,
     ) -> None:
         self.text = text
         self.lookup = lookup
         self.embedded = embedded
+        self.constant = constant
         self.pos = 0
         self.depth = 0
 
@@ -127,7 +140,8 @@ class CTExpr:
         if not (glued and self.embedded and self.depth == 0):
             self._blanks()
         for sym in symbols:
-            if self.text.startswith(sym, self.pos):
+            if self.text.startswith(sym, self.pos) and not (
+                    sym in ("-", "<", "<=") and self.text.startswith(("->", "<=>"), self.pos)):  # a part of "->" or "<=>"
                 self.pos += len(sym)
                 self._blanks()
                 return sym
@@ -143,10 +157,10 @@ class CTExpr:
 
     def _logical(self) -> float:
         left = self._and()
-        while op := self._operator((), ("or", "xor", "imp", "eqv")):  # they bind equally, from left to right
+        while op := self._operator(("->", "<=>"), ("or", "xor", "imp", "eqv")):
             right = self._and()
             a, b = left != 0.0, right != 0.0
-            left = float({"or": a or b, "xor": a != b, "imp": not a or b, "eqv": a == b}[op])
+            left = float({"or": a or b, "xor": a != b, "imp": not a or b, "eqv": a == b}[LOGICAL[op]])
         return left
 
     def _and(self) -> float:
@@ -157,16 +171,14 @@ class CTExpr:
         return left
 
     def _not(self) -> float:
-        negate = False
-        while self._operator((), ("not",)):
-            negate = not negate
-        value = self._relation()
-        return float(value == 0.0) if negate else value
+        if self._operator((), ("not",)):
+            return float(self._not() == 0.0)
+        return self._relation()
 
     def _relation(self) -> float:
         left = self._sum()
-        while op := self._operator(_RELATIONS, tuple(_WORD_RELATIONS)):
-            op = _WORD_RELATIONS.get(op, op)
+        while op := self._operator(_RELATIONS, tuple(WORD_RELATIONS)):
+            op = WORD_RELATIONS.get(op, op)
             right = self._sum()
             if op in ("=", "==", "<>", "!="):
                 # GAMS compares with a relative tolerance: (a-b)/(1+|b|) < 1e-12
@@ -177,38 +189,50 @@ class CTExpr:
         return left
 
     def _sum(self) -> float:
-        sign = self._operator(("+", "-"), glued=True)
         left = self._product()
-        if sign == "-":
-            left = -left
         while op := self._operator(("+", "-"), glued=True):
             right = self._product()
             left = _checked(left + right if op == "+" else left - right, left, right)
         return left
 
     def _product(self) -> float:
-        left = self._factor()
+        left = self._unary()
         while not self.text.startswith("**", self.pos) and (op := self._operator(("*", "/"), glued=True)):
-            right = self._factor()
+            right = self._unary()
+            if self.constant and op == "/" and right == 0.0:
+                raise CTExprError("division by zero")
             left = _checked(left * right, left, right) if op == "*" else _divide(left, right)
         return left
 
+    def _unary(self) -> float:
+        """A sign binds looser than a power: -3**2 is -9."""
+        if sign := self._operator(("+", "-")):
+            value = self._unary()
+            return -value if sign == "-" else value
+        return self._power()
+
+    def _power(self) -> float:
+        base = self._factor()
+        while self._operator(("**", "^"), glued=True):
+            base = self._call(_power, base, self._signed())
+        return base
+
+    def _signed(self) -> float:
+        """The exponent, as in 2**-1."""
+        if sign := self._operator(("+", "-")):
+            value = self._signed()
+            return -value if sign == "-" else value
+        return self._factor()
+
     def _factor(self) -> float:
         base = self._primary()
-        while self._operator(("**", "^"), glued=True):
-            exponent = self._primary()
-            base = self._call(_power, base, exponent)
         while self.text.startswith("$", self.pos):  # after a blank, "$" starts a directive
             self.pos += 1
-            if self._primary() == 0.0:
+            if self._signed() == 0.0:
                 base = 0.0
         return base
 
     def _primary(self) -> float:
-        if self._operator(("-",)):
-            return -self._primary()
-        if self._operator(("+",)):
-            return self._primary()
         text, pos = self.text, self.pos
         if pos < len(text) and text[pos] in "([":
             close = ")" if text[pos] == "(" else "]"
@@ -235,6 +259,8 @@ class CTExpr:
     def _name(self, name: str) -> float:
         builtin = name.startswith("system.")  # reaches a built-in hidden by a user's symbol
         name = name.removeprefix("system.")
+        if name in _FUNCTIONS and not (self.embedded and self.depth == 0):
+            self.pos = _BEFORE_ARGUMENTS.match(self.text, self.pos).end()  # type: ignore[union-attr]
         has_args = self.text.startswith("(", self.pos)
         if name == "card":
             match = re.compile(r"\(\s*([A-Za-z_]\w*)\s*\)").match(self.text, self.pos)
@@ -269,6 +295,8 @@ class CTExpr:
         """Domain errors give UNDF, and a pole such as log(0) or 0**-1 gives INF. An overflow is an error."""
         try:
             value = float(impl(*args))
+        except CTExprError:
+            raise
         except ValueError:
             return NAN
         except OverflowError as exc:

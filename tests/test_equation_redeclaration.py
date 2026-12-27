@@ -359,8 +359,10 @@ class FailedDeclarationTests(Case):
                 expected = state()
                 with self.assertRaisesRegex(OpenGAMSError, message) as caught:
                     self.run_lines(before, mode, statement)
-                if "already got its data" not in str(caught.exception):  # else the program did not start
-                    self.assertEqual(state(), expected)
+                if not mode and "already got its data" in str(caught.exception):
+                    continue  # the program did not start
+                self.assertNotIn("already got its data", str(caught.exception))
+                self.assertEqual(state(), expected)
 
     def test_variables(self):
         self.rejects("arity mismatch for scalar 'w'", "Variable w; w.m = 7;", "Positive Variable w / m 9, u.l 3 /;")

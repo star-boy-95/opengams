@@ -66,6 +66,7 @@ class Checker:
         self.given = {name.lower() for name in provided} | set(ctx.assigned)
         self.loaded = {load.name for load in program.loads}
         self.dynamic: set[str] = set()
+        self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
         self._needs: dict[int, dict[str, int]] = {}
         self.others: dict[str, str] = {name: "file" for name in files}  # names that are no symbols with records
@@ -94,6 +95,9 @@ class Checker:
         for name, equation in ctx.eqs.items():
             if equation.definition is not None:
                 self.definitions[name] = equation.definition
+        for symbols in (ctx.sets, ctx.params, ctx.vars, ctx.eqs):
+            self.fills.update((name, [item.domain[n] for n in item.implicit_domains if n < len(item.domain)])
+                              for name, item in symbols.items() if item.implicit_domains)
         for name in ctx.models:
             self.models[name] = Model(known=False)
 
@@ -167,6 +171,8 @@ class Checker:
             self.symbols[name] = Symbol(kind, found, item.line, more)
         elif domain:
             old.domain = found
+        if implicit := getattr(item, "implicit_domains", ()):
+            self.fills[name] = [self._root(domain[n]) for n in implicit if n < len(domain)]
         if has_data and self._data(item):
             if name in self.data_at and old is not None and old.kind == kind and not self._mode("multi", item.line):
                 raise EvaluationError(
@@ -174,8 +180,11 @@ class Checker:
                     "them, or write $onMulti before this line to merge both ($onMultiR to replace the first)", item.line)
             self.data_at[name] = item.line
         if has_data or name in self.loaded:
-            self.given.add(name)
-            self.given.update(self._root(domain[n]) for n in getattr(item, "implicit_domains", ()) if n < len(domain))
+            self._gets_data(name)
+
+    def _gets_data(self, name: str) -> None:
+        self.given.add(name)
+        self.given.update(self.fills.get(name, ()))
 
     @staticmethod
     def _cut_short(items: Sequence[Any], n: int) -> bool:
@@ -226,7 +235,7 @@ class Checker:
                 self.symbols[item.name].domain = self._dimension(item.data)
 
     def _TableDecl(self, stmt: ast.TableDecl) -> None:
-        self._declare("parameter", stmt, stmt.name, stmt.domain, True)
+        self._declare("parameter", stmt, stmt.name, stmt.domain, stmt.has_data)
         if not stmt.domain and self.symbols[stmt.name].domain is None:
             self.symbols[stmt.name].domain = self._dimension(stmt.data)
 
@@ -310,7 +319,7 @@ class Checker:
                 found = self.symbols[used]
                 if found.kind == "variable":
                     solved.add(used)
-                elif not self._is_given(used, line):
+                elif not self._is_given(used, line) and not self._is_given(used, stmt.line):
                     raise EvaluationError(
                         f"Equation {name!r} uses {found.kind} {used!r}, which has no {'elements' if found.kind == 'set' else 'values'} when model {stmt.model_name!r} is "
                         f"solved (GAMS error 66). {self._advice(used)}", stmt.line)
@@ -421,14 +430,20 @@ class Checker:
         if not stmt.items:  # the file may hold any symbol, and a point file any variable or equation
             self.given.update(name for name, s in self.symbols.items()
                               if stmt.action != "loadpoint" or s.kind in ("variable", "equation"))
-        for item in stmt.items:
-            self._assigned(item.target.lower(), stmt.line)
+        self._outputs(stmt.items, stmt.line)
+
+    def _outputs(self, items: Iterable[Any], line: int) -> None:
+        """Symbols that a load or embedded code fills, with the sets i of d(i<)."""
+        for item in items:
+            name = item.target.lower()
+            self._assigned(name, line)
+            self._gets_data(self._root(name))
+            self.given.update(self._root(filled) for filled in getattr(item, "implicit", ()) if filled)
 
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
             return
-        for item in stmt.block.outputs:
-            self._assigned(item.target.lower(), stmt.line)
+        self._outputs(stmt.block.outputs, stmt.line)
         # Connect writes symbols that no list of outputs names
         self.given.update(name for name in stmt.block.body.lower().replace("'", " ").replace('"', " ").split() if name in self.symbols)
         if "gamswriter" in stmt.block.body.lower():
@@ -498,7 +513,7 @@ class Checker:
         symbol = self.symbols.get(self._root(ref.name))
         if symbol is None or symbol.kind == "set" and ref.attr is not None:
             return
-        if symbol.kind in ("set", "parameter") or ref.attr in SOLUTION_ATTRS:
+        if symbol.kind == "set" or symbol.kind == "parameter" and ref.attr is None or ref.attr in SOLUTION_ATTRS:
             self._need(ref.name, ref.line, ref.attr)
 
     def _is_given(self, name: str, line: int) -> bool:
@@ -553,15 +568,12 @@ class Checker:
         symbol = self.symbols.get(self._root(ref.name))
         if symbol is None or symbol.domain is None or not ref.indices and (bare or symbol.kind == "set"):
             return
-        found: list[tuple[Optional[str], str]] = []  # per position the set, if any, and the index as written
-        for arg in self._flat(ref.indices):
-            if not isinstance(arg.expr, ast.SymbolRef):
-                found.append((None, repr(getattr(arg.expr, "value", ""))))
-                continue
-            sets = self._positions(arg.expr.name)
-            if sets is None:
+        found: list[tuple[list[str], str]] = []  # per position the sets that restrict it, and the index as written
+        for arg in ref.indices:
+            here = self._restricted(arg)
+            if here is None:
                 return
-            found += [(name, arg.expr.name) for name in sets]
+            found += here
         declared = symbol.domain
         written = f"{ref.name}({','.join(declared)})"
         if len(found) != len(declared):
@@ -570,29 +582,41 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
-        for (name, index), wanted in zip(found, declared):
-            if name is None or self._fits(name, wanted):
+        for (sets, index), wanted in zip(found, declared):
+            if self._any_fits(sets, wanted):
                 continue
             advice = f"Use {wanted!r}, an alias or a subset of it"
-            if len(found) > 1 and self._permuted([name for name, _ in found], declared):
+            if len(found) > 1 and self._permuted([sets for sets, _ in found], declared):
                 advice = "The indices seem to be in the wrong order"
             raise EvaluationError(
                 f"Domain violation for {ref.name!r}: it is declared over {wanted!r}, but {index!r} is used here (GAMS error 171). "
                 f"{advice}: the declaration is {written}", ref.line)
 
-    def _permuted(self, found: list[Optional[str]], declared: list[str]) -> bool:
+    def _any_fits(self, sets: list[str], declared: str) -> bool:
+        return not sets or any(self._fits(name, declared) for name in sets)
+
+    def _permuted(self, found: list[list[str]], declared: list[str]) -> bool:
         left = list(declared)
-        for name in found:
-            fit = next((d for d in left if name is None or self._fits(name, d)), None)
+        for sets in found:
+            fit = next((d for d in left if self._any_fits(sets, d)), None)
             if fit is None:
                 return False
             left.remove(fit)
         return True
 
-    def _flat(self, indices: Iterable[ast.IndexArg]) -> Iterator[ast.IndexArg]:
-        """The indices themselves; x(arc(i,j)) has i and j."""
-        for arg in indices:
-            if isinstance(arg.expr, ast.SymbolRef) and arg.expr.indices:
-                yield from self._flat(arg.expr.indices)
-            else:
-                yield arg
+    def _restricted(self, arg: ast.IndexArg) -> Optional[list[tuple[list[str], str]]]:
+        """Per position of an index the sets that restrict it, none for a label, and its text: in x(sub(i)) sub and i."""
+        if not isinstance(arg.expr, ast.SymbolRef):
+            return [([], repr(getattr(arg.expr, "value", "")))]
+        sets = self._positions(arg.expr.name)
+        if not arg.expr.indices:
+            return None if sets is None else [([name], arg.expr.name) for name in sets]
+        out: list[tuple[list[str], str]] = []
+        for inner in arg.expr.indices:
+            here = self._restricted(inner)
+            if here is None:
+                return None
+            out += here
+        if sets is not None and len(sets) == len(out):
+            out = [(within and [*within, name], index) for (within, index), name in zip(out, sets)]
+        return out

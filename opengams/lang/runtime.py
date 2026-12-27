@@ -1475,37 +1475,33 @@ class GAMSRuntime:
 
     def _expanded_rows(self, item: ast.ParamDeclItem | ast.TableDecl) -> list[tuple[Key, float, bool, int]]:
         """(key, value, whether it is EPS, line) of the data, with references to sets replaced by their elements."""
-        rows = [
-            (key, value, raw in item.eps_keys, line)
-            for (raw, value), line in zip(item.data.items(), item.lines)
-            for key in self._expand_key(raw, line)
-        ]
-        if len(rows) != len(item.data) and not self._mode("multi", item.line):
-            seen: set[Key] = set()
-            for key, _, _, line in rows:
-                if key in seen:
-                    raise EvaluationError(
-                        f"Label {'.'.join(key)!r} appears more than once in the data of {item.name!r}", line)
-                seen.add(key)
+        eps_keys = item.eps_keys
+        rows = [(key, value, key in eps_keys, line) for (key, value), line in zip(item.data.items(), item.lines)]
+        if not any("\0" in "".join(key) for key in item.data):
+            return rows
+        rows = [(key, value, eps, line) for raw, value, eps, line in rows for key in self._expand_key(raw, line)]
+        seen: set[Key] = set()
+        for key, _, _, line in rows:
+            if key in seen and not self._mode("multi", line):
+                raise EvaluationError(f"Label {'.'.join(key)!r} appears more than once in the data of {item.name!r}", line)
+            seen.add(key)
         return rows
 
     def _with_domain(self, item: Any, data: Mapping[Key, float]) -> Any:
-        """A data statement without domain uses the declared one, or else the universe."""
-        if item.domain or not data or () in data:
+        """A data statement without domain uses the declared one, or else the universe. The "<" of i< stay in force."""
+        if not data or () in data:
             return item
         existing = self.ctx.params.get(item.name)
         domain = existing.domain if existing is not None else []
-        implicit = (
-            list(existing.implicit_domains)
-            if existing is not None and not getattr(item, "implicit_domains", ())
-            else list(getattr(item, "implicit_domains", ()))
-        )
+        implicit = item.implicit_domains or (existing.implicit_domains if existing is not None else [])
+        if item.domain:
+            return replace(item, implicit_domains=implicit) if item.domain == domain and implicit else item
         return replace(
             item,
             domain=list(domain) or ["*"] * max(
                 len(full) for key in data for full in self._expand_key(key, item.line)
             ),
-            implicit_domains=implicit,
+            implicit_domains=list(implicit),
         )
 
     def _exec_table_decl(self, stmt: ast.TableDecl) -> None:
@@ -1518,10 +1514,10 @@ class GAMSRuntime:
             name=stmt.name,
             domain=stmt.domain,
             description=stmt.description,
-            has_initial_data=True,
+            has_initial_data=stmt.has_data,
             implicit_domains=list(stmt.implicit_domains),
         )
-        sym = self._redeclared(stmt, True) or sym
+        sym = self._redeclared(stmt, stmt.has_data) or sym
         if stmt.implicit_domains:
             sym.implicit_domains = list(stmt.implicit_domains)
         expanded_rows = self._expanded_rows(stmt)
@@ -1578,15 +1574,19 @@ class GAMSRuntime:
                 self.ctx.vars[item.name] = vsym
 
             implicit = item.implicit_domains or vsym.implicit_domains
-            if implicit and vsym.domain and item.initial_attrs:
+            given = {key for key, _, _ in item.initial_attrs}
+            if implicit and vsym.domain and given:  # default values add no element
                 defaults = {"l": 0.0, "m": 0.0, "lo": vsym.lower.base, "up": vsym.upper.base}  # type: ignore[attr-defined]
                 given = {key for key, attr, val in item.initial_attrs if val != defaults.get(attr) or is_eps(val)}
                 self._populate_implicit_domains(
                     vsym.domain, implicit, [key for key, _, _ in item.initial_attrs if key in given], item.line
                 )
-                item = replace(item, initial_attrs=[entry for entry in item.initial_attrs if entry[0] in given])
             for key, attr, val in item.initial_attrs:
                 self.ev.infer_domain(vsym, len(key))
+                if key not in given:
+                    self._validate_key(vsym.name, _without(vsym.domain, implicit), key, item.line)
+                    if not self._is_key(vsym.domain, key):
+                        continue
                 self._validate_key(
                     vsym.name,
                     vsym.domain,
@@ -3011,6 +3011,13 @@ class GAMSRuntime:
             visited.add(parent_canon)
             cur = self.ctx.sets.get(parent_canon)
         return False
+
+    def _is_key(self, domain: list[str], key: Key) -> bool:
+        try:
+            self._validate_key("", domain, key)
+        except EvaluationError:
+            return False
+        return True
 
     def _validate_key(
         self,

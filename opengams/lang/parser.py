@@ -8,14 +8,15 @@ import json
 import math
 import re
 from array import array
-from typing import Any, Iterable, Mapping, NamedTuple, NoReturn, Optional, Sequence
+from typing import Any, Iterable, Mapping, NoReturn, Optional, Sequence
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError, nesting
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, NA, UNDF
+from opengams.gdx.model import EPS, NA, UNDF, is_eps as _is_eps
 from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS
-from opengams.lang.ctexpr import CTExpr, CTExprError
+from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
+from opengams.lang.preprocessor import DataSwitches
 from opengams.lang.symbols import APOSTROPHE
 from opengams.lang.lexer import PreprocessedSource, Token, preprocess_gams, tokenize
 
@@ -64,7 +65,6 @@ _UNQUOTED_PATH = re.compile(r"""/[ \t]+([^\s'",;]*\\[^\s'",;]*)[ \t]+/(?=[ \t]*(
 # Names of values: as names of symbols they would be read as the value
 RESERVED_VALUES = frozenset({"eps", "inf", "na", "no", "undf", "yes"})
 _IDENTIFIER = re.compile(r"[a-z][a-z0-9_]{0,62}")
-_LOOSEST = {"or": "or", "xor": "xor", "imp": "imp", "->": "imp", "eqv": "eqv", "<=>": "eqv"}
 _DECLARATIONS = (
     ast.SetDecl, ast.AliasDecl, ast.AcronymDecl, ast.FunctionDecl, ast.FileDecl, ast.ScalarDecl, ast.ParamDecl,
     ast.TableDecl, ast.VarDecl, ast.EqDecl, ast.EqDef, ast.ModelDecl,
@@ -441,14 +441,10 @@ class GAMSParser:
         return " ".join(parts).strip()
 
     def _switches(self, first_line: int, raw: str) -> DataSwitches:
-        """Where $onDelim and $onEps are active in data that starts in ``first_line``."""
-        modes = self.pre.modes
-        multi, undf = bool(modes.at("multi", first_line)), bool(modes.at("undf", first_line))
-        if not any(value and name in ("delim", "eps") for _, name, value in modes.events):
-            return DataSwitches(multi=multi, undf=undf)
-        lines = range(raw.count("\n") + 1)
-        delim, eps = (frozenset(n for n in lines if modes.at(name, first_line + n)) for name in ("delim", "eps"))
-        return DataSwitches(delim, eps, multi, undf)
+        """The switches for the data ``raw`` that start in ``first_line``."""
+        if not raw.strip() and not self.pre.modes.at("empty", first_line):
+            raise ParseError("Empty data statement: not allowed after $offEmpty (GAMS error 460)", first_line)
+        return DataSwitches.of(self.pre.modes, first_line, raw)
 
     def _extract_slash_block(self, constants: bool = False) -> str:
         """Consume a '/ ... /' data block and return the raw text inside the slashes.
@@ -522,7 +518,7 @@ class GAMSParser:
                 switches = self._switches(data_line, raw)
                 dim = self._dimension(name_tok.value, domain, "set")
                 elements = _parse_set_data(
-                    _undelimited(raw, dim, switches, "set", data_line), data_line, multi=switches.multi)
+                    _undelimited(raw, dim, switches, "set", data_line), data_line, switches=switches)
                 has_data = True
                 if not domain and elements and not any(
                     p.startswith((SET_REFERENCE, MATCH_EXPR)) for p in elements[0].key
@@ -563,7 +559,7 @@ class GAMSParser:
             for (key, value), line in zip(table.data.items(), table.lines) if value or key in table.eps_keys]
         return ast.SetDecl(line=table.line, items=[ast.SetDeclItem(
             line=table.line, name=table.name, domain=table.domain, description=table.description, elements=elements,
-            has_data=True, singleton=singleton, implicit_domains=table.implicit_domains)])
+            has_data=table.has_data, singleton=singleton, implicit_domains=table.implicit_domains)])
 
     @staticmethod
     def _refuse_empty(kw: Token, items: Sequence[Any], what: str = "") -> None:
@@ -722,11 +718,12 @@ class GAMSParser:
             has_data = False
             if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
                 data_line = self.peek_non_nl().line
-                raw = self._extract_slash_block(constants=True).strip()
+                raw = self._extract_slash_block(constants=True)
                 has_data = True
-                if raw:
-                    is_eps = raw.lower() == "eps"
-                    val = _parse_gams_number(raw, data_line, self.acronyms, self._switches(data_line, raw).undf)
+                switches = self._switches(data_line, raw)
+                if raw.strip():
+                    val = _parse_scalar_data(raw, data_line, self.acronyms, switches)
+                    is_eps, val = _is_eps(val), val or 0.0
             items.append(
                 ast.ScalarDeclItem(
                     line=name_tok.line,
@@ -834,10 +831,14 @@ class GAMSParser:
         start_off = self.tokens[raw_start_pos].raw_offset
         end_off = semi_tok.raw_offset
         raw_table = self.pre.text[start_off:end_off]
+        first_line = self.tokens[raw_start_pos].line
+        has_data = bool(raw_table.strip())  # else ";" ended the first line, and the table is only declared
 
         data, eps_keys, lines = _parse_table_body(
-            raw_table, self._dimension(name_tok.value, domain, "parameter"), self.tokens[raw_start_pos].line, acronyms=self.acronyms,
-            switches=self._switches(self.tokens[raw_start_pos].line, raw_table))
+            raw_table, self._dimension(name_tok.value, domain, "parameter"), first_line, acronyms=self.acronyms,
+            switches=DataSwitches.of(self.pre.modes, first_line, raw_table))
+        if has_data and not raw_table.strip().count("\n") and not self.pre.modes.at("empty", first_line):
+            raise ParseError("The table has no rows: not allowed after $offEmpty (GAMS error 462)", first_line)
         return ast.TableDecl(
             line=kw.line,
             name=name_tok.value.lower(),
@@ -847,6 +848,7 @@ class GAMSParser:
             eps_keys=eps_keys,
             implicit_domains=implicit_domains,
             lines=lines,
+            has_data=has_data,
         )
 
     # ------------------------------------------------------------------
@@ -1709,7 +1711,7 @@ class GAMSParser:
         left = self._parse_and()
         while True:
             tok = self.peek_non_nl()
-            op = _LOOSEST.get(tok.value.lower())
+            op = LOGICAL.get(tok.value.lower())
             if op is None or tok.kind not in ("IDENT", "OP"):
                 return left
             self.skip_newlines()
@@ -1739,17 +1741,13 @@ class GAMSParser:
 
     def _parse_comparison(self) -> ast.Expr:
         left = self._parse_additive()
-        cmp_map = {
-            "=": "=", "<>": "<>", "<": "<", "<=": "<=", ">": ">", ">=": ">=",
-            "eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">=",
-        }
         while True:
             tok = self.peek_non_nl()
             op = None
             if tok.kind == "OP" and tok.value in ("=", "<>", "<", "<=", ">", ">="):
                 op = tok.value
-            elif tok.kind == "IDENT" and tok.value.lower() in ("eq", "ne", "lt", "le", "gt", "ge"):
-                op = cmp_map[tok.value.lower()]
+            elif tok.kind == "IDENT":
+                op = WORD_RELATIONS.get(tok.value.lower())
             if op is not None:
                 self.skip_newlines()
                 self.advance()
@@ -1844,7 +1842,9 @@ class GAMSParser:
 
         if tok.kind == "NUMBER":
             self.advance()
-            return ast.NumberLit(line=tok.line, value=_parse_gams_number(tok.value, tok.line))
+            digit = bool(self.pre.modes.at("digit", tok.line))
+            value = _in_range(float(tok.value), tok.value, tok.line, digit)
+            return ast.NumberLit(line=tok.line, value=value, converted=not digit)
 
         if tok.kind == "STRING":
             self.advance()
@@ -2106,24 +2106,45 @@ def _constant(text: str, line: int) -> float:
     """The value of ``[expression]`` or ``{expression}`` in a data statement (User's Guide, "Constant Evaluation")."""
     inner = " ".join(text[1:-1].split()).translate(str.maketrans("[{]}", "(())"))
     try:
-        expr = CTExpr(inner, lambda name, arg: None)
+        expr = CTExpr(inner, lambda name, arg: None, constant=True)
         value = expr.evaluate()
         if inner[expr.pos:].strip():
             raise CTExprError(f"unexpected {inner[expr.pos:].strip()!r}")
-        if math.isnan(value) or math.isinf(value) and "inf" not in inner:
+        if value != value or math.isinf(value) and "inf" not in inner:
             raise CTExprError("the result is undefined")
     except CTExprError as exc:
         raise ParseError(f"Invalid constant expression {text!r}: {exc}", line) from exc
-    return value
+    return value or 0.0  # -0.0 stands for EPS
 
 
-def _parse_gams_number(text: str, line: int, acronyms: Mapping[str, float] = {}, undf: bool = True) -> float:
+def _in_range(value: float, text: str, line: int, digit: bool) -> float:
+    """``value``, read from ``text``. $offDigit makes numbers out of range UNDF or EPS (User's Guide, "$offDigit")."""
+    size = abs(value)
+    if 1e-275 < size < 1e300:
+        return value
+    if size >= 1e300:
+        if digit:
+            raise ParseError(
+                f"Invalid numeric literal {text!r}: too large, numbers must be smaller than 1e300 (GAMS error 106). Write INF, "
+                "or $offDigit to read it as UNDF", line)
+        return UNDF
+    if not text.lower().partition("e")[0].strip("+-.0 \t\r\n"):
+        return 0.0
+    if digit:
+        raise ParseError(
+            f"Invalid numeric literal {text!r}: too close to 0 (GAMS errors 594 and 595). Write 0 or EPS, or $offDigit to "
+            "accept it", line)
+    return value if size > 1e-285 else EPS
+
+
+def _parse_gams_number(
+    text: str, line: int, acronyms: Mapping[str, float] = {}, switches: DataSwitches = DataSwitches(), row: int = 0
+) -> float:
+    """The value of a data entry in ``line``, which is ``row`` of the data that ``switches`` are for."""
     s = text.strip().lower()
     if _NUMBER.fullmatch(s):
         value = float(s)
-        if abs(value) < 1e300:
-            return value
-        raise ParseError(f"Invalid numeric literal {text!r}: too large, numbers must be smaller than 1e300 (or INF)", line)
+        return value if 1e-275 < abs(value) < 1e300 else _in_range(value, text, line, row in switches.digit)
     if s[:1] in ("[", "{") and s[-1:] == {"[": "]", "{": "}"}[s[0]]:
         return _constant(s, line)
     if s in acronyms:
@@ -2133,12 +2154,12 @@ def _parse_gams_number(text: str, line: int, acronyms: Mapping[str, float] = {},
     if s == "-inf":
         return float("-inf")
     if s == "eps":
-        return 0.0
+        return EPS
     if s == "yes":
         return 1.0
     if s == "no":
         return 0.0
-    if s == "undf" and not undf:
+    if s == "undf" and row not in switches.undf:
         raise ParseError("UNDF can only be entered after $onUNDF; use NA for a value that is not available", line)
     if s in ("na", "undf"):
         return NA if s == "na" else UNDF
@@ -2157,13 +2178,10 @@ def _is_scalar_data(raw: str) -> bool:
     return (len(words) <= 1 or words[0] in ("+", "-")) and "'" not in raw and '"' not in raw and "=" not in raw and "," not in raw
 
 
-class DataSwitches(NamedTuple):
-    """Lines of a data block, counted from 0, under $onDelim or $onEps, and the switches where it starts."""
-
-    delim: frozenset[int] = frozenset()
-    eps: frozenset[int] = frozenset()
-    multi: bool = False  # $onMulti[R]: a later value replaces an earlier one
-    undf: bool = False
+def _parse_scalar_data(raw: str, line: int, acronyms: Mapping[str, float], switches: DataSwitches) -> float:
+    """The number in ``/ ... /``; $onEps leaves scalars alone."""
+    row = raw.count("\n", 0, len(raw) - len(raw.lstrip()))
+    return _parse_gams_number(raw, line + row, acronyms, switches, row)
 
 
 def _csv_cells(text: str, line: int) -> list[str]:
@@ -2189,8 +2207,10 @@ def _undelimited(raw: str, dim: int, switches: DataSwitches, kind: str, line: in
     if not switches.delim:
         return raw
     lines = raw.split("\n")
-    for n in switches.delim:
-        cells = _csv_cells(lines[n], line + n)
+    for n, text in enumerate(lines):
+        if n not in switches.delim:
+            continue
+        cells = _csv_cells(text, line + n)
         if not cells:
             lines[n] = ""
             continue
@@ -2480,16 +2500,34 @@ def _check_length(label: str, line: int) -> None:
         raise ParseError(f"Label {label!r} has {len(label)} characters; GAMS allows 63", line)
 
 
+def _shown(key: Iterable[str]) -> str:
+    """The labels of a data entry as written, with #i for the elements of set i."""
+
+    def tree(node: Any) -> str:
+        kind, *parts = node
+        if kind == "set":
+            return "#" + parts[0]
+        if kind == "lit":
+            labels = [".".join(label) for label in parts[0]]
+            return labels[0] if len(labels) == 1 else f"({','.join(labels)})"
+        return (":" if kind == "match" else ".").join(map(tree, parts))
+
+    return ".".join(
+        "#" + label[len(SET_REFERENCE):] if label.startswith(SET_REFERENCE)
+        else tree(json.loads(label[len(MATCH_EXPR):])) if label.startswith(MATCH_EXPR) else label
+        for label in key)
+
+
 def _repeated(what: str, key: tuple[str, ...], line: int) -> NoReturn:
-    label = ".".join(key)
+    label = _shown(key)
     raise ParseError(
         f"{what} {label!r} appears more than once in the data of one statement. "
         + ("Remove one of them" if label.isascii() else "(OpenGAMS does not tell 'Ä' from 'ä'.) Remove or rename one of them"),
         line)
 
 
-def _parse_set_data(raw: str, line: int, fold: bool = True, multi: bool = True) -> list[ast.SetEntry]:
-    """Parse contents inside `/ ... /` for a Set declaration; ``multi`` allows an element to appear again."""
+def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitches = DataSwitches()) -> list[ast.SetEntry]:
+    """Parse contents inside `/ ... /` for a Set declaration."""
     entries: list[ast.SetEntry] = []
     seen: set[tuple[str, ...]] = set()
     for chunk, row in _split_entries(raw):
@@ -2501,14 +2539,13 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, multi: bool = True) 
         desc = c[next_pos:].strip()
         if desc[:1] in ("'", '"') and desc and (rest := _TEXT_END[desc[0]].match(desc)) is not None:
             raise ParseError(
-                f"Unexpected {rest[1].strip()!r} after the text of element {'.'.join(tuples[0])!r}. "
+                f"Unexpected {rest[1].strip()!r} after the text of element {_shown(tuples[0])!r}. "
                 "Is a comma or a closing quote missing?", at)
         desc = desc.strip("'\"")
         for tup in tuples:
-            if not multi:
-                if tup in seen:
-                    _repeated("Element", tup, at)
-                seen.add(tup)
+            if tup in seen and row not in switches.multi:
+                _repeated("Element", tup, at)
+            seen.add(tup)
             entries.append(ast.SetEntry(line=at, key=tup, description=desc))
     return entries
 
@@ -2530,12 +2567,11 @@ def _parse_param_data(
     lines = array("l")
     eps_keys: set[tuple[str, ...]] = set()
     if dim == 0:
-        s = raw.strip()
-        if s:
-            val = _parse_gams_number(s, line, acronyms, switches.undf)
-            data[()] = val
+        if raw.strip():
+            val = _parse_scalar_data(raw, line, acronyms, switches)
+            data[()] = val or 0.0
             lines.append(line)
-            if s.lower() == "eps":  # $onEps leaves scalars alone
+            if _is_eps(val):
                 eps_keys.add(())
         return data, eps_keys, lines
     raw = _undelimited(raw, dim, switches, "parameter", line)
@@ -2543,6 +2579,7 @@ def _parse_param_data(
     n = len(raw)
     pos = counted = 0
     first_line = line
+    sets = False  # whether there are references to sets
     while pos < n:
         # Skip whitespace and commas
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n", ","):
@@ -2569,25 +2606,31 @@ def _parse_param_data(
         # Read numeric value token up to whitespace or comma
         val_token, pos = _value_token(raw, pos)
         if not val_token:
-            raise ParseError(f"Malformed parameter data entry: missing value after {'.'.join(tuples[0])!r}", line)
+            raise ParseError(f"Malformed parameter data entry: missing value after {_shown(tuples[0])!r}", line)
 
-        val = _parse_gams_number(val_token, line, acronyms, switches.undf)
-        is_eps = val_token.lower() == "eps" or (val == 0.0 and bool(switches.eps) and line - first_line in switches.eps)
+        value_line = line + raw.count("\n", counted, pos)  # the label may stand before it
+        val = _parse_gams_number(val_token, value_line, acronyms, switches, value_line - first_line)
+        is_eps = val == 0.0 and (_is_eps(val) or value_line - first_line in switches.eps)
+        val = val or 0.0
+        sets = sets or _has_dynamic(tuples)
 
         for tup in tuples:
             if len(tup) < dim and not any(label.startswith((SET_REFERENCE, MATCH_EXPR)) for label in tup):
                 raise ParseError(
-                    f"Parameter data entry {'.'.join(tup)!r} has dimension {len(tup)}, expected {dim}",
+                    f"Parameter data entry {_shown(tup)!r} has dimension {len(tup)}, expected {dim}",
                     line,
                 )
             if tup not in data:
                 lines.append(line)
-            elif not switches.multi:
+            elif line - first_line not in switches.multi:
                 _repeated("Label", tup, line)
+            elif sets:  # the order counts: in "a 1, #i 2, a 3" a is 3
+                del lines[list(data).index(tup)], data[tup]
+                lines.append(line)
             data[tup] = val
             if is_eps:
                 eps_keys.add(tup)
-            else:
+            elif eps_keys:
                 eps_keys.discard(tup)
 
     return data, eps_keys, lines
@@ -2618,6 +2661,7 @@ def _parse_var_data(
     attributes (`a.lo 1, a.up 5`, `'a'.up 10`, `(a,b).up 10`).
     """
     entries: list[tuple[tuple[str, ...], str, float]] = []
+    seen: set[tuple[str, ...]] = set()
     n = len(raw)
     pos = counted = 0
     first_line = line
@@ -2642,12 +2686,13 @@ def _parse_var_data(
         val_token, pos = _value_token(raw, pos)
         if not val_token:
             raise ParseError(
-                f"Malformed variable data entry: missing value after {'.'.join(tuples[0])!r}",
+                f"Malformed variable data entry: missing value after {_shown(tuples[0])!r}",
                 line,
             )
 
-        val = _parse_gams_number(val_token, line, undf=switches.undf)
-        if val == 0.0 and (val_token.lower() == "eps" or switches.eps and line - first_line in switches.eps):
+        value_line = line + raw.count("\n", counted, pos)
+        val = _parse_gams_number(val_token, value_line, switches=switches, row=value_line - first_line)
+        if val == 0.0 and value_line - first_line in switches.eps:
             val = EPS
         for tup in tuples:
             attr = tup[-1]
@@ -2656,6 +2701,9 @@ def _parse_var_data(
                     f"Unknown variable attribute {attr!r} in variable data block (expected lo, up, fx, l, or m)",
                     line,
                 )
+            if tup in seen and line - first_line not in switches.multi:
+                _repeated("Label", tup, line)
+            seen.add(tup)
             entries.append((tup[:-1], attr, val))
 
     return entries
@@ -2781,27 +2829,26 @@ def _parse_table_body(
         return [(m.group(0), m.start(), m.end()) for m in _TABLE_TOKEN_RE.finditer(text_line)]
 
     def _expand(label: str, what: str, seen: set[tuple[str, ...]]) -> list[tuple[str, ...]]:
-        """The labels of a row or a column; none of them may head another one of this part of the table."""
+        """The labels of a row or a column; none of them may head another one."""
         tuples = _split_label_tuple(label, line, fold)
         _reject_set_references(tuples, "table", line)
-        if not switches.multi:
-            for tup in tuples:
-                if tup in seen:
-                    _repeated(f"The {what} label", tup, line)
-                seen.add(tup)
+        for tup in tuples:
+            if tup in seen and line - first_line not in switches.multi:
+                _repeated(f"The {what} label", tup, line)
+            seen.add(tup)
         return tuples
 
     data: dict[tuple[str, ...], float] = {}
     eps_keys: set[tuple[str, ...]] = set()
     at = array("l")
 
-    def _store(key: tuple[str, ...], text: str, value: float, line: int) -> None:
-        is_eps_val = text.lower() == "eps" or (value == 0.0 and line - first_line in switches.eps)
+    def _store(key: tuple[str, ...], value: float, line: int) -> None:
+        is_eps_val = value == 0.0 and (_is_eps(value) or line - first_line in switches.eps)
         if key not in data:
             at.append(line)
-        elif not switches.multi:
+        elif line - first_line not in switches.multi:
             raise ParseError(f"The table has two values for {'.'.join(key)!r}", line)
-        data[key] = value
+        data[key] = value or 0.0
         if is_eps_val:
             eps_keys.add(key)
         else:
@@ -2813,11 +2860,12 @@ def _parse_table_body(
             raise ParseError("A table must be comma delimited ($onDelim) as a whole", line)
         source = raw.split("\n")
         for key, text, line in _delimited_table([source[n] for n in delimited], [first_line + n for n in delimited], dim, fold):
-            _store(key, text, _parse_gams_number(text, line, acronyms, switches.undf), line)
+            _store(key, _parse_gams_number(text, line, acronyms, switches, line - first_line), line)
         return data, eps_keys, at
 
     col_headers: list[tuple[list[tuple[str, ...]], int, int]] = []
-    seen_rows: set[tuple[str, ...]] = set()
+    seen_columns: set[tuple[str, ...]] = set()  # of the whole table
+    seen_rows: set[tuple[str, ...]] = set()  # of the part under one header
     row_dim = 0  # labels per row, if known
     expect_headers = True
 
@@ -2828,7 +2876,6 @@ def _parse_table_body(
             row_line = row_line.replace("+", " ", 1)
             expect_headers = True
         if expect_headers:
-            seen_columns: set[tuple[str, ...]] = set()
             col_headers = [
                 (_expand(text, "column", seen_columns), start, end) for text, start, end in _labels(_tokens(row_line))]
             seen_rows = set()
@@ -2878,7 +2925,7 @@ def _parse_table_body(
                 raise ParseError(f"Multiple table values map to the same column on row {label!r}", line)
             used_cols.add(best_idx)
 
-            val = _parse_gams_number(raw_val, line, acronyms, switches.undf)
+            val = _parse_gams_number(raw_val, line, acronyms, switches, row_number)
             for row_tup in row_tuples:
                 for h_tup in col_headers[best_idx][0]:
                     full_key = row_tup + h_tup
@@ -2887,7 +2934,7 @@ def _parse_table_body(
                             f"Table entry {'.'.join(full_key)!r} has dimension {len(full_key)}, expected {dim}",
                             line,
                         )
-                    _store(full_key, raw_val, val, line)
+                    _store(full_key, val, line)
 
     return data, eps_keys, at
 

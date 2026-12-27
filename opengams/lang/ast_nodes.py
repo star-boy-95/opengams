@@ -41,6 +41,7 @@ class Expr(Node):
 class NumberLit(Expr):
     value: float = 0.0
     is_eps: bool = False
+    converted: bool = False  # $offDigit: a number out of range is UNDF, also under $offUNDF
 
 
 @dataclass
@@ -218,6 +219,7 @@ class TableDecl(Statement):
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     implicit_domains: list[int] = field(default_factory=list)
     lines: Sequence[int] = ()  # where each value of data stands
+    has_data: bool = True  # false: only declared
 
 
 @dataclass

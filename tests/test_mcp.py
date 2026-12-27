@@ -443,9 +443,9 @@ class SolutionTests(unittest.TestCase):
                                   solver="mcp").solves[0].result
                 self.assertEqual(result.model_status, ModelStatus.OPTIMAL, result.message)
                 self.assertAlmostEqual(result.primal[0], x, places=6)
-        for source in (  # must not crash
-            "Variable x; Equation e; e.. 1e-313*x =n= 1; Model m / e.x /; Solve m using MCP;",
-            "Variables x, y; x.lo = 0; x.up = 1e-315; Equations e, f; e.. 1e10*x =n= 1; f.. sqr(y) + 1 =n= 0;"
+        for source in (  # must not crash; GAMS refuses the number 1e-313 as such (UG_DollarControlOptions, "$offDigit")
+            "Variable x; Equation e; e.. 1e-160*1e-153*x =n= 1; Model m / e.x /; Solve m using MCP;",
+            "Variables x, y; x.lo = 0; x.up = 1e-160*1e-155; Equations e, f; e.. 1e10*x =n= 1; f.. sqr(y) + 1 =n= 0;"
             "Model m / e.x, f.y /; Solve m using MCP;",
         ):
             run_gams(source, solver="mcp")
@@ -1061,7 +1061,7 @@ class PreciseValueTests(unittest.TestCase):
             self.assertAlmostEqual(precise_value(node, ()), 0.0)
         self.assertLess(time.perf_counter() - started, 0.1)
         started = time.perf_counter()
-        ctx = run("Positive Variable x; Equation e; e.. x =n= 1e-300*exp(x*1e6); x.l = 1; x.up = 1; Model m / e.x /; Solve m using MCP;")
+        ctx = run("Positive Variable x; Equation e; e.. x =n= 1e-150*1e-150*exp(x*1e6); x.l = 1; x.up = 1; Model m / e.x /; Solve m using MCP;")
         self.assertFalse(ctx.vars["x"].level[()] == 1.0 and outcome(ctx).is_optimal)
         self.assertLess(time.perf_counter() - started, 1.0)
 

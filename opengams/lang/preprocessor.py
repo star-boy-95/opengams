@@ -24,8 +24,8 @@ import shutil
 import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
-from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
+from dataclasses import dataclass, field, replace
+from typing import Any, Callable, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import write_gdx
@@ -135,6 +135,10 @@ class SourceMap:
         return self.origins[min(line, len(self.origins)) - 1]
 
 
+EVERY_ROW: Container[int] = range(1 << 60)
+NO_ROW: Container[int] = range(0)
+
+
 class ModeLog:
     """State of the $on/$off switches at every preprocessed line (True, False, or 'r' for $onMultiR)."""
 
@@ -143,15 +147,53 @@ class ModeLog:
         self._read = 0  # events that _by_name knows
         self._by_name: dict[str, tuple[list[int], list[Union[bool, str]]]] = {}
 
-    def at(self, name: str, line: int) -> Union[bool, str]:
+    def _changes(self, name: str) -> tuple[list[int], list[Union[bool, str]]]:
+        """Lines from which on a switch has a new state, and these states."""
         for event_line, event_name, value in self.events[self._read:]:
             lines, values = self._by_name.setdefault(event_name, ([], []))
             lines.append(event_line)
             values.append(value)
         self._read = len(self.events)
-        lines, values = self._by_name.get(name, ([], []))
+        return self._by_name.get(name, ([], []))
+
+    def at(self, name: str, line: int) -> Union[bool, str]:
+        lines, values = self._changes(name)
         n = bisect_right(lines, line)
         return values[n - 1] if n else name in _DEFAULT_ON
+
+    def within(self, name: str, first: int, rows: int) -> Container[int]:
+        """The rows, counted from 0, of ``rows`` lines from ``first`` on where a switch is on. False if there are none."""
+        lines, values = self._changes(name)
+        start, end = bisect_right(lines, first), bisect_right(lines, first + rows - 1)
+        state = values[start - 1] if start else name in _DEFAULT_ON
+        if start == end:
+            return EVERY_ROW if state else NO_ROW
+        out: set[int] = set()
+        row = 0
+        for line, value in [*zip(lines[start:end], values[start:end]), (first + rows, False)]:
+            if state:
+                out.update(range(row, line - first))
+            row, state = line - first, value
+        return frozenset(out)
+
+
+class DataSwitches(NamedTuple):
+    """Rows of a data statement, counted from 0, under the switches that change how data are read.
+
+    A value goes by the switch at its own row, which may change inside the statement and by an include file.
+    """
+
+    delim: Container[int] = NO_ROW
+    eps: Container[int] = NO_ROW  # zeros are EPS
+    multi: Container[int] = NO_ROW  # $onMulti[R]: a later value replaces an earlier one
+    undf: Container[int] = NO_ROW  # UNDF may be entered
+    digit: Container[int] = EVERY_ROW  # numbers out of range are errors
+
+    @classmethod
+    def of(cls, modes: ModeLog, first_line: int, raw: str) -> DataSwitches:
+        """For the data ``raw`` that start in ``first_line`` of the program."""
+        rows = raw.count("\n") + 1
+        return cls(*[modes.within(name, first_line, rows) for name in cls._fields])
 
 
 @dataclass
@@ -306,8 +348,6 @@ class Preprocessor:
 
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
-        self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -317,6 +357,8 @@ class Preprocessor:
         self.frames: list[_Frame] = []
         self.out: list[str] = []
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
+        self._scanner = SymbolScanner(self.result.modes)
+        self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}
         self.gdx_open = {"gdxin": False, "gdxout": False}
         self.gdx_in: Optional[DataFile] = None
@@ -389,14 +431,13 @@ class Preprocessor:
         self.out.append(text)
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
-            get = self.modes.get
-            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
+            self._unscanned.append((text, len(self.out)))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
-            self._scanner.feed(text)
+        for text, line in self._unscanned:
+            self._scanner.feed(text, line)
         self._unscanned.clear()
         return self._scanner
 
@@ -500,7 +541,7 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
+                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", len(self.out) + 1))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -1544,10 +1585,6 @@ class Preprocessor:
         """Add loaded records to a symbol now, and hand them to the runtime."""
         table = self.symbols
         name = table.resolve(name)
-        if symbol.kind == "par" and (implicit or table.implicit_domains.get(name)) and not self.modes.get("eps"):
-            # Zeros add no element to the sets that the data define
-            nonzero = {key: value for key, value in symbol.records.items() if value or is_eps(value)}
-            symbol = GdxSymbol(symbol.name, symbol.kind, symbol.dim, domain=symbol.domain, records=nonzero)
         if not mode and table.content(name) != {}:
             self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
 
@@ -1616,11 +1653,15 @@ class Preprocessor:
             if any(pre_members):
                 source_records, _ = in_domain(symbol, name, pre_members, strict)
 
+        # Zeros add no element to the sets that the data define, but they clear values under $onMulti
+        zeros: set[tuple[str, ...]] = set()
+        if validated_targets and symbol.kind == "par" and not self.modes.get("eps"):
+            zeros = {key for key, value in source_records.items() if value == 0.0 and not is_eps(value)}
         by_target: dict[str, dict[tuple[str, ...], str]] = {}
         for coord, dlow in validated_targets:
             bucket = by_target.setdefault(dlow, {})
             for key in source_records:
-                if coord < len(key):
+                if coord < len(key) and key not in zeros:
                     bucket.setdefault((key[coord],), "")
         for dlow, extracted in by_target.items():
             if not mode and table.content(dlow) != {}:
@@ -1640,6 +1681,11 @@ class Preprocessor:
             table.store(dlow, kept_dom, replace=mode == "r")
             self.result.loads.append(CompileLoad(dlow, GdxSymbol(dlow, "set", 1, domain=["*"], records=dict(kept_dom)), replace=mode == "r"))
 
+        if zeros:
+            inside = [(coord, {label.lower() for label, in table.content(dlow) or ()}) for coord, dlow in validated_targets]
+            symbol = replace(symbol, records={
+                key: value for key, value in symbol.records.items()
+                if key not in zeros or all(key[coord].lower() in labels for coord, labels in inside)})
         members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
         if not self.modes.get("uni"):
             for domain in table.domains.get(name, ()):

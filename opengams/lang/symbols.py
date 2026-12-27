@@ -9,10 +9,14 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
-from typing import Any, Iterable, Iterator, Mapping, Optional, Union
+from itertools import chain
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
+
+if TYPE_CHECKING:
+    from opengams.lang.preprocessor import ModeLog
 
 # In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
 APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
@@ -34,7 +38,6 @@ _PREFIXES = {
     "binary": "var", "integer": "var", "sos1": "var", "sos2": "var", "semicont": "var", "semiint": "var",
 }
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
-_OPEN_BRACKET = re.compile(r"\[[^\]\n]*\Z|\{[^}\n]*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
 _NOTHING = "\0"  # stands for the elements of an empty set
 _EMPTY = "'\0'"
@@ -45,16 +48,15 @@ Records = dict[Key, Any]
 class SymbolScanner:
     """Consumes emitted source line by line and tracks declared and defined symbols."""
 
-    def __init__(self) -> None:
+    def __init__(self, modes: ModeLog) -> None:
         self.kinds: dict[str, str] = {}
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
-        self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
-        self.delim = self.eps = False  # states of $onDelim, $onEps for the line being fed
-        self._delim_lines: set[int] = set()  # lines of _raw under these switches
-        self._eps_lines: set[int] = set()
-        self._raw_line = 0
+        self.modes = modes
+        self.line = 0  # line of the program being fed
+        self._first_line = 0  # of the data statement
+        self._bracket = ""  # what closes the constant expression that the data are in
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
         self.data: dict[str, Optional[Records]] = {}
@@ -75,7 +77,7 @@ class SymbolScanner:
         self._table = False
         self._text: list[str] = []
         self._name: Optional[str] = None
-        self._raw = ""
+        self._raw: list[str] = []  # tokens of the data statement
         self._depth = 0
         self._firsts: list[Optional[str]] = [None]  # first identifier of the statement, per paren level
         self._keyword = ""
@@ -91,11 +93,12 @@ class SymbolScanner:
 
     def would_be_in_data(self, text: str) -> bool:
         """Whether ``text``, fed next, would end inside a data statement."""
-        probe = SymbolScanner()
-        for name in ("_state", "_kind", "_table", "_name", "_depth", "_keyword", "_after_name"):
+        probe = SymbolScanner(self.modes)
+        probe.line = self.line
+        for name in ("_state", "_kind", "_table", "_name", "_depth", "_keyword", "_after_name", "_bracket"):
             setattr(probe, name, getattr(self, name))
         probe._firsts = list(self._firsts)
-        probe.feed(text, partial=True)
+        probe.feed(text, self.line + 1, partial=True)
         return probe.in_data
 
     def resolve(self, name: str) -> str:
@@ -218,16 +221,11 @@ class SymbolScanner:
         records = self._parse_data(raw) if kind in ("set", "par") else None
         if records is None and kind in ("set", "par"):
             self._unsure = True
-        if records and kind == "par":  # a zero erases, and is not stored
-            zeros = [key for key, value in records.items() if value == 0.0 and not is_eps(value)]
-            if zeros:
-                for key in records:
-                    for label in key:
-                        self.labels.setdefault(label.lower(), label)
-            for key in zeros:
-                del records[key]
         if records and name in self.implicit_domains:
-            self._populate_implicit_domains(name, records)
+            for label in chain.from_iterable(records):
+                self.labels.setdefault(label.lower(), label)
+            self._populate_implicit_domains(  # a zero adds no element
+                name, {key: value for key, value in records.items() if value != 0.0 or is_eps(value)})
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:
@@ -259,7 +257,8 @@ class SymbolScanner:
 
     def _parse_data(self, raw: str) -> Optional[Records]:
         from opengams.errors import ParseError
-        from opengams.lang.parser import DataSwitches, _parse_param_data, _parse_set_data, _parse_table_body, _undelimited
+        from opengams.lang.parser import _parse_param_data, _parse_set_data, _parse_table_body, _undelimited
+        from opengams.lang.preprocessor import EVERY_ROW, DataSwitches
 
         if "%" in raw:  # unresolved %variables%
             return None
@@ -274,15 +273,15 @@ class SymbolScanner:
             quoted = (".".join("'" + label.replace("'", "''") + "'" for label in key) for key in content or ())
             return f"({','.join(quoted) or _EMPTY})"
 
+        switches = DataSwitches.of(self.modes, self._first_line, raw)._replace(multi=EVERY_ROW, undf=EVERY_ROW)
         raw = _SET_REFERENCE.sub(elements, raw)
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
-        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines), multi=True, undf=True)
         try:
             if self._kind == "set" and not self._table:
                 raw = _undelimited(raw, dim, switches, "set", 0)
-                records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False)}
+                records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False, switches=switches)}
             else:
                 parse = _parse_table_body if self._table else _parse_param_data
                 values, eps, _ = parse(raw, dim, 0, fold=False, switches=switches)
@@ -296,29 +295,23 @@ class SymbolScanner:
 
     # -- scanning -------------------------------------------------------
 
-    def feed(self, line: str, partial: bool = False) -> None:
+    def feed(self, line: str, number: int, partial: bool = False) -> None:
+        """``number``: of the line in the program; empty lines before it may be left out."""
         end = 0
         self._line_start = True
         if self._state in ("data", "table"):
-            self._mark_line()
+            self._raw += ["\n"] * (number - self.line - 1)
+        self.line = number
         for match in _TOKEN.finditer(line if partial else line + "\n"):
             token = match.group()
             if self._state in ("data", "table"):
-                self._raw += line[end:match.start()]
+                self._raw.append(line[end:match.start()])
             end = match.end()
             self._scan(token)
             self._line_start = False
 
-    def _start_data(self) -> None:
-        self._raw, self._raw_line = "", 0
-        self._delim_lines.clear()
-        self._eps_lines.clear()
-
-    def _mark_line(self) -> None:
-        if self.delim:
-            self._delim_lines.add(self._raw_line)
-        if self.eps:
-            self._eps_lines.add(self._raw_line)
+    def _start_data(self, line: int) -> None:
+        self._raw, self._first_line, self._bracket = [], line, ""
 
     def _begin(self, keyword: str) -> None:
         self._kind = _PREFIXES.get(keyword) or _KINDS[keyword]
@@ -359,7 +352,7 @@ class SymbolScanner:
             if self._table and self.kinds.get(low) == "set":  # "Set s(i,j); Table s(i,j)"
                 self._kind = "set"
             self._name = low
-            self._name_multi = self.multi  # the runtime also reads the switch at the name
+            self._name_multi = self.modes.at("multi", self.line)  # the runtime also reads the switch at the name
             self._after_name = True
             if low not in self.kinds:
                 self.kinds[low] = self._kind
@@ -396,13 +389,12 @@ class SymbolScanner:
                     self.domains[self._name].append(low if low != self._name else "*")  # "Set s(s)" occurs
         elif token == "/" and not self._table:
             self._state = "data"
-            self._start_data()
-            self._mark_line()
+            self._start_data(self.line)
         elif token == ";":
             self._state = "start"
         elif token == "\n":
             self._state = "table" if self._table else "after"
-            self._start_data()
+            self._start_data(self.line + 1)
             if self._table and self._name:
                 self.defined.add(self._name)
         elif token == ",":
@@ -423,21 +415,25 @@ class SymbolScanner:
             self._in_name(token, low)
 
     def _in_data(self, token: str, low: str) -> None:
-        if token != "/" or self._kind != "set" and _OPEN_BRACKET.search(self._raw):  # "[1/3]" is a number
-            self._raw += token
-            self._raw_line += token == "\n"
+        if token != "/" or self._bracket:  # "[1/3]" is a number
+            self._raw.append(token)
+            if self._kind != "set":
+                if self._bracket:
+                    if token == self._bracket or token == "\n":
+                        self._bracket = ""
+                elif token in ("[", "{"):
+                    self._bracket = "]" if token == "[" else "}"
             return
         if self._name:
-            self._add_data(self._name, self._raw)
+            self._add_data(self._name, "".join(self._raw))
         self._state = "name"
 
     def _in_table(self, token: str, low: str) -> None:
         if token != ";":
-            self._raw += token
-            self._raw_line += token == "\n"
+            self._raw.append(token)
             return
         if self._name:
-            self._add_data(self._name, self._raw)
+            self._add_data(self._name, "".join(self._raw))
         self._state = "start"
 
     def _in_alias(self, token: str, low: str) -> None:

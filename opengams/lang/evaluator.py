@@ -441,7 +441,7 @@ class Evaluator:
     def num(self, expr: ast.Expr, sc: Scope) -> Number:
         if isinstance(expr, ast.NumberLit):
             value = EPS if expr.is_eps else expr.value
-            if value != value and math.isnan(value) and not self.rt.undf_allowed(value, expr.line):
+            if value != value and not expr.converted and not self.rt.undf_allowed(value, expr.line):
                 raise EvaluationError("UNDF needs $onUndf", expr.line)
             return lambda f: value
         if isinstance(expr, ast.SymbolRef):
