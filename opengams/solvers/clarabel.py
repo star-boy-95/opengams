@@ -45,6 +45,7 @@ from opengams.solvers.external import (
     _compute_obj_shift,
     _eval_eq_level,
     _tighten_discrete_bounds,
+    run_scipy,
 )
 
 _ZERO = Fraction(0)
@@ -1674,7 +1675,7 @@ def _check_qcp_recession(
                 A_ub = sparse.csc_matrix((vv, (rr, cc)), shape=(len(le_scaled_f), k_vars), dtype=np.float64)
                 b_ub = np.zeros(len(le_scaled_f), dtype=np.float64)
 
-            res = interruptible(lambda: linprog(
+            res = run_scipy(lambda: linprog(
                 c_vec,
                 A_ub=A_ub,
                 b_ub=b_ub,
@@ -2397,6 +2398,13 @@ def _interpret_clarabel_result(
     )
 
 
+def _run(solver: Any) -> Any:
+    stopped: list[bool] = []
+    if hasattr(solver, "set_termination_callback"):  # Clarabel 0.11
+        solver.set_termination_callback(lambda info: bool(stopped))
+    return interruptible(solver.solve, stop=lambda: stopped.append(True))
+
+
 class ClarabelSolver(SolverBackend):
     name = "clarabel"
     description = "Clarabel conic interior-point solver for LP, RMIP, and convex QCP (optional: pip install opengams[clarabel])"
@@ -2519,7 +2527,7 @@ class ClarabelSolver(SolverBackend):
         settings = _configure_clarabel_settings(clarabel, problem)
         try:
             solver = clarabel.DefaultSolver(P_triu, q_vec, A_csc, b_vec, cones, settings)
-            solution = interruptible(solver.solve)
+            solution = _run(solver)
         except Exception as exc:
             raise SolverError(f"Clarabel optimization failed: {exc}") from exc
 
@@ -2537,7 +2545,7 @@ class ClarabelSolver(SolverBackend):
                 zero_P = sparse.csc_matrix((spec.n_eff, spec.n_eff), dtype=np.float64)
                 zero_q = np.zeros(spec.n_eff, dtype=np.float64)
                 feas_solver = clarabel.DefaultSolver(zero_P, zero_q, A_csc, b_vec, cones, settings)
-                feas_sol = interruptible(feas_solver.solve)
+                feas_sol = _run(feas_solver)
                 result = _verify_qcp_dual_infeasible(problem, spec, result, feas_sol)
             except Exception:
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER

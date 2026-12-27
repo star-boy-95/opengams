@@ -8,10 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from opengams.errors import SolverError
 from opengams.ir import (
@@ -928,6 +930,25 @@ def _interpret_scipy_mip_result(
     )
 
 
+def run_scipy(call: Callable[[], Any]) -> Any:
+    """``interruptible`` for milp and linprog, which offer no way to stop them."""
+    threads: list[int] = []
+
+    def run() -> Any:
+        threads.append(threading.get_ident())
+        return call()
+
+    def stop() -> None:
+        # The HiGHS of SciPy is a local variable. Left alone, it could crash when the program ends before it.
+        frame = sys._current_frames().get(threads[0])
+        while frame is not None and frame.f_code.co_name != "_highs_wrapper":
+            frame = frame.f_back
+        if frame is not None:
+            frame.f_locals["highs"].setOptionValue("time_limit", 0.0)
+
+    return interruptible(run, stop)
+
+
 class SciPySolver(LinearSolver):
     name = "scipy"
     description = "SciPy HiGHS LP/MIP solver (via scipy.optimize)"
@@ -1065,7 +1086,7 @@ class SciPySolver(LinearSolver):
                 mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
-            res = interruptible(lambda: milp(
+            res = run_scipy(lambda: milp(
                 c=c,
                 integrality=integrality,
                 bounds=Bounds(lo, up),
@@ -1118,7 +1139,7 @@ class SciPySolver(LinearSolver):
         if "iterlim" in opts and opts["iterlim"] is not None:
             lp_options["maxiter"] = int(opts["iterlim"])
 
-        res = interruptible(lambda: linprog(
+        res = run_scipy(lambda: linprog(
             c=c,
             A_ub=A_ub_rows or None,
             b_ub=b_ub_vals or None,

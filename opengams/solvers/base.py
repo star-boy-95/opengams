@@ -41,11 +41,11 @@ running: set[Callable[[], Any]] = set()
 @atexit.register
 def _stop_running() -> None:
     """A thread that the program does not wait for, as in Studio, must not come back from a solver after the end of Python."""
-    for stop in list(running):
-        with suppress(Exception):
-            stop()
     end = time.monotonic() + 5
     while running and time.monotonic() < end:
+        for stop in list(running):
+            with suppress(Exception):
+                stop()
         time.sleep(0.01)
 
 
@@ -58,8 +58,7 @@ if hasattr(os, "register_at_fork"):
 def _work(calls: SimpleQueue[Any]) -> None:
     while True:
         call, stop, result = calls.get()
-        if stop is not None:
-            running.add(stop)
+        running.add(stop)
         try:
             outcome: tuple[Any, Optional[BaseException]] = call(), None
         except BaseException as exc:
@@ -70,11 +69,10 @@ def _work(calls: SimpleQueue[Any]) -> None:
         del call, stop, result, outcome
 
 
-def interruptible(call: Callable[[], Any], stop: Optional[Callable[[], Any]] = None) -> Any:
+def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     """Run a compiled solver in another thread, so that Ctrl-C does not have to wait for its end.
 
-    Python handles signals only between its own instructions in the main thread. ``stop`` makes the solver give up;
-    without it, the solver is left behind and works on until its time limit or the end of the process.
+    Python handles signals only between its own instructions in the main thread. ``stop`` makes the solver give up.
     """
     try:
         calls = _idle.pop()
@@ -89,10 +87,12 @@ def interruptible(call: Callable[[], Any], stop: Optional[Callable[[], Any]] = N
                 value, error = result.get(timeout=0.2)  # on Windows, Ctrl-C has to wait for the timeout
                 break
     except BaseException:
-        if stop is not None:
-            with suppress(Exception):  # the solver may have ended
+        for _ in range(50):
+            with suppress(Exception):  # the solver may be about to start, or have ended
                 stop()
-                result.get(timeout=5)
+            with suppress(Empty):
+                result.get(timeout=0.1)
+                break
         raise
     if error is not None:
         raise error
