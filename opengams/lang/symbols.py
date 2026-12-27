@@ -8,6 +8,7 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
+import sys
 from contextlib import contextmanager
 from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
@@ -49,6 +50,8 @@ class SymbolScanner:
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
+        self.place: tuple[int, float] = (0, 0)  # line and column of the token being scanned
+        self.entries: list[tuple[tuple[int, float], int]] = []  # where labels came in -> number of labels then
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
         self.delim = self.eps = False  # states of $onDelim, $onEps for the line being fed
         self._delim_lines: set[int] = set()  # lines of _raw under these switches
@@ -111,13 +114,14 @@ class SymbolScanner:
     def all_or_nothing(self, names: Iterable[str]) -> Iterator[None]:
         """If the block fails, forget what it stored into ``names``."""
         names = [self.resolve(name) for name in names]
-        defined, labels = set(self.defined), dict(self.labels)
+        defined, labels, entries = set(self.defined), dict(self.labels), len(self.entries)
         domains, types = dict(self.domains), dict(self.loaded_types)
         data = {name: None if self.data[name] is None else dict(self.data[name]) for name in names if name in self.data}
         try:
             yield
         except Exception:
             self.defined, self.labels, self.domains, self.loaded_types = defined, labels, domains, types
+            del self.entries[entries:]
             for name in names:
                 self.data.pop(name, None)
             self.data.update(data)
@@ -151,6 +155,7 @@ class SymbolScanner:
         if name in self.singletons and len(old) > 1:  # the runtime refuses this, or does the same
             first = first_key(old, self.labels)
             old = {first: old[first]}
+        self.entries.append((self.place, len(self.labels)))
         self.data[name] = old
 
     def content(self, name: str) -> Optional[Records]:
@@ -167,6 +172,20 @@ class SymbolScanner:
         if fold_label(label) in self.labels:
             return True
         return None if self._unsure or fold_label(label) in self.quoted else False
+
+    def first_labels(self, literals: Iterable[tuple[tuple[int, int], str]]) -> dict[str, str]:
+        """The labels of the data and the quoted indices of the program, in the order and spelling of their first occurrence."""
+        waiting = sorted(literals, reverse=True)
+        labels, done = list(self.labels.values()), 0
+        out: dict[str, str] = {}
+        for place, count in [*self.entries, ((sys.maxsize, 0), len(labels))]:
+            while waiting and waiting[-1][0] < place:
+                label = waiting.pop()[1]
+                out.setdefault(fold_label(label), label)
+            for label in labels[done:count]:
+                out.setdefault(fold_label(label), label)
+            done = max(done, count)
+        return out
 
     def scalar(self, name: str) -> Optional[float]:
         if self.kinds.get(name) != "par" or self.domains.get(name) or name not in self.data:
@@ -222,14 +241,14 @@ class SymbolScanner:
         records = self._parse_data(raw) if kind in ("set", "par") else None
         if records is None and kind in ("set", "par"):
             self._unsure = True
+        for label in chain.from_iterable(records or ()):
+            self.labels.setdefault(fold_label(label), label)
         if records and name in self.implicit_domains:
             self._populate_implicit_domains(name, records)
         if records and kind == "par":  # a zero erases, and is not stored
             zeros = [key for key, value in records.items() if value == 0.0 and not is_eps(value)]
             for key in zeros:
                 del records[key]
-                for label in key:
-                    self.labels.setdefault(fold_label(label), label)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:
@@ -295,7 +314,7 @@ class SymbolScanner:
 
     # -- scanning -------------------------------------------------------
 
-    def feed(self, line: str, partial: bool = False) -> None:
+    def feed(self, line: str, partial: bool = False, number: int = 0) -> None:
         end = 0
         self._line_start = True
         if self._state in ("data", "table"):
@@ -305,6 +324,7 @@ class SymbolScanner:
             if self._state in ("data", "table"):
                 self._raw += line[end:match.start()]
             end = match.end()
+            self.place = number, end
             self._scan(token)
             self._line_start = False
 
@@ -439,6 +459,7 @@ class SymbolScanner:
     def _in_alias(self, token: str, low: str) -> None:
         if _IDENT.match(token):
             self._alias_names.append(low)
+            self.spelled.setdefault(low, token)
         elif token in ";\n)" and self._alias_names:
             known = [self.resolve(n) for n in self._alias_names if self.resolve(n) in self.kinds]
             root = known[0] if known else self._alias_names[0]
@@ -446,7 +467,6 @@ class SymbolScanner:
                 if name != root:
                     self._alias[name] = root
                     self.kinds.setdefault(name, "set")
-                    self.spelled.setdefault(name, name)
             self._alias_names = []
         if token == ";":
             self._state = "start"

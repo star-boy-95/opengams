@@ -145,7 +145,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         return GdxSymbol(name, "alias", 1, alias_of=ctx.resolve_set_name(name))
 
     def spell(key: Key) -> Key:
-        return tuple([labels.get(label, label) for label in key])
+        return tuple([labels.get(label) or ctx.first_labels.get(label, label) for label in key])
 
     if name in ctx.sets:
         elements = ctx.sets[name]
@@ -206,7 +206,10 @@ def export_symbols(
             root = export_symbol(ctx, symbol.alias_of, labels)
             assert root is not None
             symbol = root
-        symbol.name = item.source
+        same = item.source.lower() == item.target.lower()
+        symbol.name = ctx.names.get(item.source.lower(), item.source) if same else item.source
+        symbol.domain = [ctx.names.get(name, name) for name in symbol.domain]
+        symbol.alias_of = ctx.names.get(symbol.alias_of, symbol.alias_of)
         out.append(symbol)
     return out
 
@@ -242,9 +245,8 @@ def unload(
                     k: tuple(0.0 if is_eps(v) else v for v in vals)
                     for k, vals in sym.records.items()
                 }
-    write_gdx(
-        path, symbols, uels=labels.values(), compress=compress, acronyms=ctx.acronyms
-    )
+    uels = ctx.file_labels([item.target for item in items or ()]).values()
+    write_gdx(path, symbols, uels=uels, compress=compress, acronyms=ctx.acronyms)
 
 
 class ContextStore:

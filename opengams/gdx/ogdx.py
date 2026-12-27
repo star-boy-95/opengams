@@ -119,9 +119,11 @@ def context_to_ogdx_dict(
     if ctx.acronyms:
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
-    if ctx.labels:  # in the order in which the program met them, which sets do not always tell
-        payload["labels"] = list(dict.fromkeys(map(str.rstrip, ctx.labels)))
-    rank = {label: n for n, label in enumerate(ctx.labels)}
+    # Sets do not always tell their order. What load_ogdx took from a file without it keeps the order that it has
+    labels = ctx.file_labels(symbols or ()) if ctx.labels or ctx.first_labels else {}
+    if labels:
+        payload["labels"] = list({low.rstrip(): label.rstrip() for low, label in labels.items()}.values())
+    rank = {label: n for n, label in enumerate(labels)}
 
     def ordered(keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
         """In the order of the labels, as in GDX files."""
@@ -130,10 +132,13 @@ def context_to_ogdx_dict(
     def number(value: float) -> Any:
         return _written(value, ctx.acronyms, eps_to_zero)
 
+    def spelled(name: str) -> str:
+        return ctx.names.get(name, name)
+
     def flat(domain: list[str]) -> list[str]:
         """One entry per position: the file may lack the multi-dimensional sets of the domain."""
         dim = ctx.dimension(domain)
-        return domain if dim == len(domain) else ["*"] * dim
+        return list(map(spelled, domain)) if dim == len(domain) else ["*"] * dim
 
     # an alias that is asked for is written as a set of its own, as to GDX files
     aliases = {name: ctx.resolve_set(name) for name in ctx.aliases if want is not None and name in want}
@@ -142,21 +147,23 @@ def context_to_ogdx_dict(
             continue
         if sym is None:
             raise OpenGAMSError(f"{name!r} is an alias of the universe, which only GDX files can hold")
-        payload["sets"][name] = {
+        elements = ordered(sym.elements)
+        entry = payload["sets"][spelled(name)] = {
             "domain": flat(sym.domain),
             "description": sym.description,
-            "elements": [list(e) for e in sym.elements],
+            "elements": list(map(list, ctx.spell_all(elements))),
         }
         if any(sym.element_descs.values()):
-            payload["sets"][name]["texts"] = [sym.element_descs.get(e, "") for e in sym.elements]
+            entry["texts"] = [sym.element_descs.get(e, "") for e in elements]
         if sym.singleton:
-            payload["sets"][name]["singleton"] = True
+            entry["singleton"] = True
 
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
-        entries = [{"key": list(k), "value": number(sym.values[k])} for k in ordered(sym.values)]
-        payload["parameters"][name] = {
+        keys = ordered(sym.values)
+        entries = [{"key": list(shown), "value": number(sym.values[k])} for k, shown in zip(keys, ctx.spell_all(keys))]
+        payload["parameters"][spelled(name)] = {
             "domain": flat(sym.domain),
             "description": sym.description,
             "is_scalar": sym.is_scalar,
@@ -167,13 +174,13 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        payload["variables"][name] = {
+        payload["variables"][spelled(name)] = {
             "domain": flat(sym.domain),
             "type": sym.var_type.value,
             "description": sym.description,
             "records": [
                 {
-                    "key": list(k),
+                    "key": list(ctx.spell(k)),
                     "level": number(sym.level[k]),
                     "marginal": number(sym.marginal[k]),
                     "lower": number(sym.lower[k]),
@@ -188,13 +195,13 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        payload["equations"][name] = {
+        payload["equations"][spelled(name)] = {
             "domain": flat(sym.domain),
             "type": sym.type_letter,
             "description": sym.description,
             "records": [
                 {
-                    "key": list(k),
+                    "key": list(ctx.spell(k)),
                     "level": number(sym.level[k]),
                     "marginal": number(sym.marginal[k]),
                     # the defaults of the bounds depend on the type of the equation
@@ -453,8 +460,9 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         p = ctx.params[name]
         headers = list(p.domain) + ["value"]
         writer.writerow(headers)
-        for k, v in p.values.items():
-            writer.writerow([*k, cell(v)])
+        keys = ctx.in_order(p.values)
+        for k, shown in zip(keys, ctx.spell_all(keys)):
+            writer.writerow([*shown, cell(p.values[k])])
         return buf.getvalue()
 
     if name in ctx.vars:
@@ -462,9 +470,9 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         v.expand(ctx.members)
         headers = list(v.domain) + ["lower", "level", "upper", "marginal"]
         writer.writerow(headers)
-        for k in _record_keys(v):
+        for k in ctx.in_order(_record_keys(v)):
             lo, up = v.effective_bounds(k)
-            writer.writerow([*k, *map(cell, (lo, v.level[k], up, v.marginal[k]))])
+            writer.writerow([*ctx.spell(k), *map(cell, (lo, v.level[k], up, v.marginal[k]))])
         return buf.getvalue()
 
     if name in ctx.eqs:
@@ -472,8 +480,8 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         e.expand(ctx.members)
         headers = list(e.domain) + ["level", "marginal"]
         writer.writerow(headers)
-        for k in sorted(set(e.level) | set(e.marginal)):
-            writer.writerow([*k, *map(cell, (e.level[k], e.marginal[k]))])
+        for k in ctx.in_order(sorted({*e.level, *e.marginal})):
+            writer.writerow([*ctx.spell(k), *map(cell, (e.level[k], e.marginal[k]))])
         return buf.getvalue()
 
     raise OpenGAMSError(f"Unknown symbol {symbol_name!r} for CSV export")
