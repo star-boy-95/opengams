@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import functools
 import math
+import re
 from collections.abc import MutableMapping
 from dataclasses import dataclass
 from itertools import product
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError
+from opengams.errors import EvaluationError, ModelError, OpenGAMSError
 from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
@@ -26,7 +27,9 @@ from opengams.ir import (
     SolveResult,
     VariableIR,
     VarType,
+    export_names,
     match_pairs,
+    quoted_label,
     validate_problem,
 )
 from opengams.lang.ad import (
@@ -50,6 +53,8 @@ from opengams.lang.ad import (
     sym_unary_func,
     sym_var,
 )
+from opengams.lang.parser import RESERVED_WORDS
+from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE, preprocess_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
@@ -230,17 +235,93 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     return (fold_label(str(key)),)
 
 
-_SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=")
+_PLAIN_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+-]*")  # needs no quotes ("Labels" in UG_GAMSPrograms)
 
 
 def _quote_gams_label(label: str) -> str:
     """Quote GAMS set element labels containing special characters cleanly for .gms export."""
-    if not label or any(ch in _SPECIAL_LABEL_CHARS for ch in label):
+    if not _PLAIN_LABEL.fullmatch(label) or label.lower() == "set":  # set.s are the elements of s
         if "'" in label and '"' not in label:
             return f'"{label}"'
         escaped = label.replace("'", "''")
         return f"'{escaped}'"
     return label
+
+
+# "Reserved Words" in UG_GAMSPrograms; those of our own parser are RESERVED_WORDS
+_GAMS_RESERVED = re.compile(
+    "(?:abort|acronyms?|alias|all|and|binary|break|card|continue|diag|display|do|else|elseif|end(?:for|if|loop|while)|eps|equations?"
+    "|execute(?:_.*)?|files?|for|free|functions?|gdxload|if|inf|integer|logic|loop|models?|na|negative|nonnegative|no|not|options?"
+    "|ord?|parameters?|positive|procedures?|prod|put|put_utilit(?:y|ies)|put(?:clear|close|fmcl|hd|header|page|title|tl)|repeat"
+    "|sameas|sand|scalars?|semicont|semiint|sets?|singleton|smax|smin|solve|sor|sos[12]|sum|system|tables?|then|undf|until"
+    r"|variables?|while|xor|yes)\Z", re.IGNORECASE)
+
+
+def _gams_identifier(name: str) -> str:
+    """The name itself where GAMS allows it, else an identifier close to it."""
+    if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,62}", name):
+        name = re.sub("[^A-Za-z0-9]+", "_", name).strip("_")[:50]
+        name = name if name[:1].isalpha() else f"n{name}"
+    return f"{name}_" if _GAMS_RESERVED.match(name) or name.lower() in RESERVED_WORDS else name
+
+
+def _wrapped(statement: str) -> list[str]:
+    """The lines of a statement. GAMS reads up to 80,000 characters a line ("GAMS Programs" in the User's Guide)."""
+    lines = [""]
+    if len(statement) <= 80_000:
+        return [statement]
+    for word in re.findall(r"""(?:'[^']*'|"[^"]*"|[^ '"])+""", statement):
+        if len(lines[-1]) + len(word) > 78:
+            lines.append("   ")
+        lines[-1] += f" {word}" if lines[-1] else word
+    return lines
+
+
+def _stays(text: str) -> bool:
+    """Whether the preprocessor leaves the text alone: it replaces known %names% and runs embedded code, also between quotes."""
+    if "%" not in text and "embeddedcode" not in text.lower():
+        return True
+    line = f"x {text}"
+    try:
+        return preprocess_gams(line).text == line
+    except OpenGAMSError:
+        return False
+
+
+def _are_gams_labels(labels: set[str]) -> bool:
+    """Whether GAMS allows all of them, tells them apart and reads them as they are."""
+    return len({fold_label(label.rstrip()) for label in labels}) == len(labels) and not any(
+        len(label) > 63 or not label.strip() or "'" in label and '"' in label or not label.isprintable()
+        or not _stays(label) for label in labels
+    )
+
+
+def _gams_text(text: str) -> str:
+    """One line of explanatory text that is read as it is."""
+    text = " ".join(text.split())
+    if _stays(text):
+        return text
+    text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), text)
+    return _CODE_BLOCK.sub(lambda match: match[0].replace(":", " "), text)
+
+
+def _gams_names(prob: OptimizationProblem, taken: Iterable[str], flat: bool) -> tuple[list[str], list[str], list[str]]:
+    """Names of the variables and the equations in the exported program, and the table of changed names.
+
+    Variables keep their labels, as in x('seattle'). GAMS cannot define an equation for one label, so equations
+    become scalar ones; so do variables with ``flat``, because matches cannot name a label either, and variables with
+    labels that GAMS does not allow or takes for one: it ignores the case and the blanks at the end.
+    """
+    if flat or not _are_gams_labels({label for v in prob.variables for label in v.indices}):
+        names, table = export_names([v.full_name for v in prob.variables], _gams_identifier, taken)
+        symbols = names
+    else:
+        wanted = list(dict.fromkeys(v.symbol for v in prob.variables))
+        symbols, table = export_names(wanted, _gams_identifier, taken)
+        symbol = dict(zip(wanted, symbols))
+        names = [symbol[v.symbol] + (f"({','.join(map(quoted_label, v.indices))})" if v.indices else "") for v in prob.variables]
+    rows, changed = export_names([eq.full_name for eq in prob.equations], _gams_identifier, [*taken, *symbols])
+    return names, rows, table + changed
 
 
 def _set_dim(s: Set) -> int:
@@ -911,25 +992,39 @@ class Model:
     def to_gams(self) -> str:
         """Export this Python-constructed model to standalone .gms GAMS source code."""
         prob = self.build_ir()
-        lines: list[str] = [f"$title Generated by OpenGAMSPy: {self.name}", ""]
+        lines: list[str] = [f"$title Generated by OpenGAMSPy: {_gams_text(self.name)}", ""]
+        # GAMS has one name space for all symbols
+        symbols, changed_symbols = export_names([*self.container.sets, self.name], _gams_identifier)
+        *_, model = symbols
+        set_names = dict(zip(self.container.sets, symbols))
         if self.container.sets:
+            unreadable = {s.name for s in self.container.sets.values() if not _are_gams_labels({
+                str(x) for r in s.records for x in (r if isinstance(r, (tuple, list)) else (r,))})}
+            if unreadable:
+                names = ", ".join(set_names[name] for name in self.container.sets if name in unreadable)
+                lines.append(f"* Without elements, because some cannot be read: {names}. The model does not use them.")
             lines.append("Sets")
             for s in self.container.sets.values():
-                dom = f"({','.join(d.name for d in s.domain)})" if s.domain else ""
-                desc = s.description.replace("'", "")
-                if s.records:
+                dom = ",".join(",".join("*" * _set_dim(d)) if d.name in unreadable else set_names[d.name] for d in s.domain)
+                dom = f"({dom})" if dom else ""
+                desc = _gams_text(s.description.replace("'", ""))
+                if s.records and s.name not in unreadable:
                     elems = ", ".join(
                         ".".join(_quote_gams_label(str(x)) for x in r)
                         if isinstance(r, (tuple, list))
                         else _quote_gams_label(str(r))
                         for r in s.records
                     )
-                    lines.append(f"   {s.name}{dom}  '{desc}' / {elems} /")
+                    lines += _wrapped(f"   {set_names[s.name]}{dom}  '{desc}' / {elems} /")
                 else:
-                    lines.append(f"   {s.name}{dom}  '{desc}'")
+                    lines.append(f"   {set_names[s.name]}{dom}  '{desc}'")
             lines.append(";\n")
 
-        # Emit scalar variables matching instantiated IR for exact fidelity
+        names, rows, changed = _gams_names(prob, symbols, bool(self.matches))
+        if changed := changed_symbols + changed:
+            lines += ["* Changed names:", *(f"* {line}" for line in changed), ""]
+
+        # Emit all variables matching instantiated IR for exact fidelity
         by_type: dict[VarType, list[VariableIR]] = {}
         for v in prob.variables:
             by_type.setdefault(v.var_type, []).append(v)
@@ -937,58 +1032,59 @@ class Model:
         for vtype, vlist in by_type.items():
             kw = "Variables" if vtype == VarType.FREE else f"{vtype.value.capitalize()} Variables"
             lines.append(kw)
-            for v in vlist:
-                lines.append(f"   {v.lp_name}")
+            declared = {names[v.col].split("(")[0]: v.indices if "(" in names[v.col] else () for v in vlist}
+            for name, labels in declared.items():
+                lines.append(f"   {name}({','.join('*' * len(labels))})" if labels else f"   {name}")
             lines.append(";\n")
 
         # Emit all effective variable bounds and non-zero initial levels at full precision
         for v in prob.variables:
             lo, up = v.lower, v.upper
+            symbol, bracket, rest = names[v.col].partition("(")
+            labels = bracket + rest
             dlo, dup = _default_var_bounds(v.var_type)
             if math.isfinite(lo) and math.isfinite(up) and lo == up:
-                lines.append(f"{v.lp_name}.fx = {_fmt_gams_float(lo)};")
+                lines.append(f"{symbol}.fx{labels} = {_fmt_gams_float(lo)};")
             else:
                 if math.isfinite(lo):
                     if lo != dlo:
-                        lines.append(f"{v.lp_name}.lo = {_fmt_gams_float(lo)};")
+                        lines.append(f"{symbol}.lo{labels} = {_fmt_gams_float(lo)};")
                 elif math.isfinite(dlo):
-                    lines.append(f"{v.lp_name}.lo = -inf;")
+                    lines.append(f"{symbol}.lo{labels} = -inf;")
 
                 if math.isfinite(up):
                     if up != dup:
-                        lines.append(f"{v.lp_name}.up = {_fmt_gams_float(up)};")
+                        lines.append(f"{symbol}.up{labels} = {_fmt_gams_float(up)};")
                 elif math.isfinite(dup):
-                    lines.append(f"{v.lp_name}.up = +inf;")
+                    lines.append(f"{symbol}.up{labels} = +inf;")
 
             if v.initial != 0.0:
-                lines.append(f"{v.lp_name}.l = {_fmt_gams_float(v.initial)};")
+                lines.append(f"{symbol}.l{labels} = {_fmt_gams_float(v.initial)};")
 
         lines.append("\nEquations")
-        for eq in prob.equations:
-            lines.append(f"   {eq.lp_name}")
+        lines += [f"   {row}" for row in rows]
         lines.append(";\n")
 
-        lp_var_names = [v.lp_name for v in prob.variables]
-        for eq in prob.equations:
+        for eq, row in zip(prob.equations, rows):
             if eq.is_linear:
                 txt = format_affine_equation(
                     eq.linear_coeffs,
                     eq.rhs,
                     eq.sense.value,
-                    lp_var_names,
-                    max_terms=10000,
+                    names,
+                    max_terms=len(eq.linear_coeffs),
                     full_precision=True,
                 )
-                lines.append(f"{eq.lp_name}..  {txt} ;")
+                lines += _wrapped(f"{row}..  {txt} ;")
             elif eq.nl_node is not None:
-                nl_txt = eq.nl_node.to_gams_str(lp_var_names)
-                lines.append(f"{eq.lp_name}..  {nl_txt} {eq.sense.value} 0 ;")
+                nl_txt = eq.nl_node.to_gams_str(names)
+                lines += _wrapped(f"{row}..  {nl_txt} {eq.sense.value} 0 ;")
             else:
-                lines.append(f"{eq.lp_name}..  {eq.expr_text} ;")
+                raise ModelError(f"Equation {eq.full_name} cannot be written as GAMS source: its expression is not known")
 
-        rows = ", ".join(
-            eq.lp_name + (f".{prob.variables[eq.pair_col].lp_name}" if eq.pair_col >= 0 else "") for eq in prob.equations)
-        lines.append(f"\nModel {self.name} / {rows if self.matches else 'all'} / ;")
-        goal = f" {self.sense.value} {prob.variables[prob.objective_col].lp_name}" if self.objective is not None else ""
-        lines.append(f"Solve {self.name} using {self.problem_type.value.upper()}{goal} ;")
+        pairs = ", ".join(
+            row + (f".{names[eq.pair_col]}" if eq.pair_col >= 0 else "") for eq, row in zip(prob.equations, rows))
+        lines += ["", *_wrapped(f"Model {model} / {pairs if self.matches else 'all'} / ;")]
+        goal = f" {self.sense.value} {names[prob.objective_col]}" if self.objective is not None else ""
+        lines.append(f"Solve {model} using {self.problem_type.value.upper()}{goal} ;")
         return "\n".join(lines) + "\n"

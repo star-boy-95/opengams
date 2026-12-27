@@ -9,21 +9,23 @@ from __future__ import annotations
 
 import math
 import os
-from typing import Any, Callable, Optional
+from decimal import Decimal
+from typing import Any, Callable, Optional, Union
 
 from opengams.errors import EvaluationError
 from opengams.gdx.model import is_eps, is_na
 from opengams.lang import ast_nodes as ast
+from opengams.lang.preprocessor import scratch_dir
 
 _DEFAULTS = {
     "ap": 0, "bm": 0, "case": 0, "lcase": 0, "lj": 2, "lm": 0, "lw": 12, "nd": 2, "nj": 1, "nr": 1,
-    "nw": 12, "nz": 1e-10, "pc": 2, "ps": 60, "pw": 32767, "sj": 1, "sw": 12, "tf": 2, "tj": 2,
+    "nw": 12, "nz": 1e-10, "pc": 2, "pdir": 0, "ps": 60, "pw": 32767, "sj": 1, "sw": 12, "tf": 2, "tj": 2,
     "tm": 0, "tw": 0,
 }
 _RANGES = {
     "ap": (0, 1), "bm": (0, 1000), "case": (0, 2), "lcase": (0, 2), "lj": (1, 3), "lm": (0, 1000),
-    "lw": (0, 32767), "nd": (0, 20), "nj": (1, 3), "nr": (0, 3), "nw": (0, 32767), "pc": (0, 8),
-    "ps": (1, 1_000_000), "pw": (1, 32767), "sj": (1, 3), "sw": (0, 32767), "tf": (0, 3), "tj": (1, 3),
+    "lw": (0, 32767), "nd": (0, 20), "nj": (1, 3), "nr": (0, 4), "nw": (0, 32767), "pc": (0, 8),
+    "pdir": (0, 32767), "ps": (1, 1_000_000), "pw": (1, 32767), "sj": (1, 3), "sw": (0, 32767), "tf": (0, 6), "tj": (1, 3),
     "tm": (0, 1000), "tw": (0, 32767),
 }
 # Cursor attributes: name -> (area, what)
@@ -38,15 +40,71 @@ _PAGED = (0, 1, 3)  # print controls that break pages at .ps
 _JUSTIFY = {1: ">", 2: "<", 3: "<>"}
 
 
+class _PageNumber(str):
+    """The value of system.page. A title or header shows it with the number of each page."""
+
+
+PAGE_NUMBER = _PageNumber("1")
+_Piece = Union[str, Callable[[int], str]]  # text to write, or what makes it from the number of the page
+
+
+class _Run:
+    """Text written in one go that has a page number: what follows the number moves with its width."""
+
+    def __init__(self, row: int, start: int) -> None:
+        self.row, self.start, self.end = row, start, start
+        self.pieces: list[_Piece] = []
+        self.covered: set[tuple[int, int]] = set()  # columns with text that was written later
+
+
 class _Area:
     def __init__(self) -> None:
         self.lines: list[str] = []
         self.row = 1
         self.col = 1
+        self.runs: list[_Run] = []
+
+    def write(self, piece: _Piece, page: int, limit: int) -> bool:
+        """Write at the cursor; false if the text does not fit the page width."""
+        out = piece if isinstance(piece, str) else piece(page)
+        start, end = self.col - 1, self.col - 1 + len(out)
+        if end > limit:
+            return False
+        line = self.lines[self.row - 1]
+        self.lines[self.row - 1] = line[:start].ljust(start) + out + line[end:]
+        self.col = end + 1
+        run = self.runs[-1] if self.runs else None
+        if run is None or (run.row, run.end) != (self.row, start):
+            run = None if isinstance(piece, str) else _Run(self.row, start)
+        for other in self.runs:
+            if other is not run and other.row == self.row and start < other.end and end > other.start:
+                other.covered.add((start, end))
+        self.runs = [r for r in self.runs if not any(a <= r.start and r.end <= b for a, b in r.covered)]
+        if run is not None:
+            run.pieces.append(piece)
+            run.end = end
+            if run not in self.runs:
+                self.runs.append(run)
+        return True
+
+    def on_page(self, page: int) -> list[str]:
+        """The lines as they are on this page."""
+        lines = list(self.lines)
+        for run in self.runs:
+            text = "".join(piece if isinstance(piece, str) else piece(page) for piece in run.pieces)
+            old = lines[run.row - 1]
+            line = list(old.ljust(run.start + len(text)))
+            for n, char in enumerate(text.ljust(run.end - run.start), run.start):
+                later = n >= run.end and line[n] != " " or any(a <= n < b for a, b in run.covered)
+                if not later:
+                    line[n] = char
+            lines[run.row - 1] = "".join(line)
+        return lines
 
     def cut(self, last: int) -> None:
         if last < len(self.lines):
             del self.lines[last:]
+        self.runs = [run for run in self.runs if run.row <= last]
         if self.row > last:  # the cursor's line is gone
             self.row, self.col = last + 1, 1
 
@@ -171,6 +229,9 @@ class PutFiles:
             for name, items in stmt.files or [("", [])]:
                 f = self._file(name, stmt.line)
                 self.current = f.name
+                if stmt.action == "putclear":
+                    for kind in _AREAS.values():
+                        f.areas[kind] = _Area()
                 self._open(f)
                 area = _AREAS.get(stmt.action, "window")
                 for item in items:
@@ -202,7 +263,8 @@ class PutFiles:
 
     def _open(self, f: _File) -> None:
         if f.target is None:
-            f.target = self.open_path(f.path) if f.path else ""
+            path = os.path.join(scratch_dir(), f.path) if f.attrs["pdir"] else f.path
+            f.target = self.open_path(path) if f.path else ""
 
     def _put(self, f: _File, kind: str, item: ast.PutItem, env: Any) -> None:
         area = f.areas[kind]
@@ -223,10 +285,9 @@ class PutFiles:
                     raise EvaluationError(f"Put row {position} is beyond the page size", self._line)
                 area.row = position
         else:
-            out = self._render(f, item, env)
             if delimiter is not None and area.col > 1:
-                out = delimiter + out
-            self._write(f, kind, out)
+                self._write(f, kind, delimiter)
+            self._write(f, kind, self._render(f, item, env))
 
     def _reach(self, f: _File, kind: str) -> _Area:
         """Make the cursor's line part of the area, starting a new page when the window is full."""
@@ -241,21 +302,23 @@ class PutFiles:
                     self._end_page(f)
                     area.row, area.col = min(row, size), col
             if f.top is None:
-                f.top = f.areas["title"].lines + f.areas["header"].lines
+                f.top = [ln for kind in _AREAS.values() for ln in f.areas[kind].on_page(f.page_count + 1)]
+                if any(len(ln) > f.attrs["pw"] for ln in f.top):
+                    raise self._overflow(f)
         while len(area.lines) < area.row:
             area.lines.append("")
         return area
 
-    def _write(self, f: _File, kind: str, out: str) -> None:
-        if f.attrs["case"]:
+    def _write(self, f: _File, kind: str, out: _Piece) -> None:
+        if f.attrs["case"] and isinstance(out, str):
             out = out.upper() if f.attrs["case"] == 1 else out.lower()
         area = self._reach(f, kind)
-        start, end = area.col - 1, area.col - 1 + len(out)
-        if end > f.attrs["pw"]:
-            raise EvaluationError(f"Put line overflow in file {f.name!r}: .pw is {f.attrs['pw']}", self._line)
-        line = area.lines[area.row - 1]
-        area.lines[area.row - 1] = line[:start].ljust(start) + out + line[end:]
-        area.col = end + 1
+        page = f.page_count + 1
+        if not area.write(out if kind != "window" or isinstance(out, str) else out(page), page, f.attrs["pw"]):
+            raise self._overflow(f)
+
+    def _overflow(self, f: _File) -> EvaluationError:
+        return EvaluationError(f"Put line overflow in file {f.name!r}: .pw is {f.attrs['pw']}", self._line)
 
     def _whole(self, expr: Optional[ast.Expr], env: Any, low: int, what: str) -> int:
         value = self.number(expr, env)
@@ -263,7 +326,7 @@ class PutFiles:
             raise EvaluationError(f"Invalid put {what} {value}", self._line)
         return round(value)
 
-    def _render(self, f: _File, item: ast.PutItem, env: Any) -> str:
+    def _render(self, f: _File, item: ast.PutItem, env: Any) -> _Piece:
         """One value item, formatted to its field."""
         expr = item.expr
         attrs = f.attrs
@@ -292,13 +355,24 @@ class PutFiles:
             else:
                 default, justify = attrs["tw"], attrs["tj"]
             if delimited:
-                return text if attrs["pc"] == 8 else '"' + text.replace('"', '""') + '"'
+                quote = "" if attrs["pc"] == 8 else '"'
+                if isinstance(text, _PageNumber):
+                    return lambda page: f"{quote}{page}{quote}"
+                return quote + text.replace('"', '""') + quote if quote else text
             if width is None:
                 width = default
+            if isinstance(text, _PageNumber):
+                size, side = width, item.justify or _JUSTIFY[justify]
+                return lambda page: self._fit(str(page), size, side)
             out = text[:width] if width else text
-        if delimited or len(out) >= width:
+        if delimited:
             return out
-        justify = item.justify or _JUSTIFY[justify]
+        return self._fit(out, width, item.justify or _JUSTIFY[justify])
+
+    @staticmethod
+    def _fit(out: str, width: int, justify: str) -> str:
+        if len(out) >= width:
+            return out
         if justify == "<":
             return out.ljust(width)
         if justify == ">":
@@ -385,6 +459,7 @@ class PutFiles:
         """Arguments are formatted like put items, with the attributes of the current file."""
         scratch = _File(f.name if f else "put_utility", "")
         if f:
+            scratch.page_count = f.page_count
             scratch.attrs.update(f.attrs, ps=1_000_000, pc=f.attrs["pc"] if f.attrs["pc"] in _DELIMITERS else 2)
         for item in items:
             self._put(scratch, "window", item, env)
@@ -463,6 +538,16 @@ def _format_finite(value: float, width: int, decimals: int, rounding: int) -> st
             return fitted(16)
         out = f"{value:.{max(width - integer - 1, 0)}f}"
         return out if len(out) <= width else f"{value:.{max(width - len(out.split('.')[0]) - 1, 0)}f}"
+
+    if rounding == 4:  # as many significant digits as fit, in the shorter of the two formats
+        out = ""
+        for digits in range(len(Decimal(repr(value)).normalize().as_tuple().digits), 0, -1):
+            rounded = Decimal(f"{value:.{digits - 1}E}").normalize()
+            mantissa, exponent = f"{rounded:E}".split("E")
+            out = min(f"{rounded:f}", f"{mantissa}E{int(exponent):+d}", key=len)
+            if not width or len(out) <= width:
+                break
+        return out
 
     # .nr 0 and 1: fixed format, giving up decimals to fit; 0 also prefers E to showing only zeros
     for digits in range(decimals, -1, -1):
