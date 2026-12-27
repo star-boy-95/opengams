@@ -25,7 +25,7 @@ from opengams.manage.checks import CaveatItem, _check_reference, _evaluate_recor
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
 from opengams.manage.provenance import compute_max_residual, summarize_solve_record
 from opengams.manage.reports import generate_reports
-from opengams.manage.runner import _extract_sector_outputs, _step_has_failure
+from opengams.manage.runner import _extract_sector_outputs, _failed_solve
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -318,66 +318,11 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(compute_max_residual(solved.problem, solved.result.primal), 0.0)
         self.assertEqual(compute_max_residual(solved.problem, [math.asin(0.5), 0.0]), 1000.0)
 
-    def test_failure_of_a_real_solve_names_the_account_that_does_not_balance(self) -> None:
-        source = """Set a /farm, trade/; Variables z, x(a); Equations e, balance(a); x.lo(a) = 1; x.up(a) = 2;
-            e.. z =e= sum(a, sqr(x(a))); balance(a).. x(a) =e= 1 + 8$sameas(a,'trade');
-            Model hpd /all/; Solve hpd using QCP minimizing z;"""
-        solved = run_gams(source, solver="auglag").solves[0]
-        record = summarize_solve_record(solved, step="data")
-        self.assertIs(record["equations_hold"], False)
-        self.assertRegex(record["worst_violation"], r"^Equation balance\(trade\) violated by [7-8]\.\d+e\+00$")
-        self.assertIn("balance(trade)", _step_has_failure("data", [record], country="KEN"))
-        solved.result.primal = []
-        self.assertNotIn("equations_hold", summarize_solve_record(solved, step="data"))
-
-    def test_failure_blames_the_data_only_if_they_are_the_reason(self) -> None:
-        def explain(step: str = "data", own_sam: str | None = None, **extra: object) -> str:
-            record = {
-                "step": step, "model_name": "hpd", "year": None if step == "data" else "2017", "auxiliary": False,
-                "model_status": "INTERMEDIATE_NONOPTIMAL", "solve_status": "TERMINATED_BY_SOLVER",
-                "has_feasible_solution": False, "equations_hold": False,
-                "worst_violation": "Equation balance(trade) violated by 7.000e+00", "message": "stopped", **extra,
-            }
-            text = _step_has_failure(step, [record], country="KEN", own_sam=own_sam)
-            assert text is not None
-            return text
-
-        infeasible = {"model_status": "LOCALLY_INFEASIBLE", "solve_status": "NORMAL_COMPLETION"}
-        advice = ("Look at", "GTAP", "contradict")
-        # what happened, what the text has to say, what it must not say
-        cases = (
-            (infeasible, ("data contradict each other for KEN", "balance(trade) violated by 7", "GTAP data of KEN"), ("report",)),
-            ({**infeasible, "own_sam": "mine.xlsx"}, ("mine.xlsx", "balance(trade)"), ("GTAP", "Use your own SAM")),
-            ({**infeasible, "step": "baseline"}, ("no values", "KEN in 2017", "growth rates"), ("contradict",)),
-            ({**infeasible, "step": "baseline", "own_sam": "mine.xlsx"}, ("accounts of this equation in mine.xlsx",), ("GTAP",)),
-            ({}, ("violated by 7", "two possible reasons", "did not get to the end"), ("not an error in the data",)),
-            ({"equations_hold": True, "primal_violations": 3}, ("every equation holds", "not an error in the data"),
-             (*advice, "no feasible solution", "primal violation")),
-            ({"solve_status": "RESOURCE_INTERRUPT"}, ("limit of time", "resLim"), advice),
-            ({"solve_status": "ITERATION_INTERRUPT"}, ("limit of iterations", "iterlim"), (*advice, "busy")),
-            ({"equations_hold": None}, ("returned no values", "It said: stopped"), (*advice, "no feasible solution")),
-        )
-        for extra, said, unsaid in cases:
-            with self.subTest(extra):
-                text = explain(**extra)
-                for part in said:
-                    self.assertIn(part, text)
-                for part in unsaid:
-                    self.assertNotIn(part, text)
-
-    def test_an_auxiliary_model_is_named_only_if_the_model_stopped_after_it(self) -> None:
-        failed = {"model_name": "ehcal", "auxiliary": True, "model_status": "INTERMEDIATE_NONOPTIMAL",
-                  "solve_status": "TERMINATED_BY_SOLVER", "has_feasible_solution": False, "equations_hold": True}
-        solved = {**failed, "model_name": "cge", "auxiliary": False, "model_status": "SOLVED",
-                  "solve_status": "NORMAL_COMPLETION", "has_feasible_solution": True}
-        self.assertIsNone(_step_has_failure("baseline", [failed]))
-        self.assertIsNone(_step_has_failure("baseline", [failed, solved], stopped=True))
-        self.assertIn("Auxiliary model 'ehcal' failed", _step_has_failure("baseline", [solved, failed], stopped=True))
-
     def test_failed_sensitivity_draws_are_a_caveat(self) -> None:
-        def report(*solved: bool) -> object:
+        def report(*solved: bool):
             draws = [{"index": k, "solved": ok, "error": None if ok else "no SAM"} for k, ok in enumerate(solved)]
-            return check_run_results(self.run_dir, sam_sensitivity={"status": "ok", "perturbations": draws}, write_json=False)
+            return check_run_results(self.run_dir, baseline_gdx=self.bau, solve_records=_make_clean_solves(self.years),
+                                     sam_sensitivity={"perturbations": draws}, write_json=False)
 
         for solved, title in (((False, False), "all 2 draws failed"), ((True, False), "1 of 2 draws failed")):
             with self.subTest(solved=solved):
@@ -385,8 +330,8 @@ class VerificationChecksTests(unittest.TestCase):
                 caveat = next(c for c in result.caveats if c.code == "sam_sensitivity_incomplete")
                 self.assertIn(title, caveat.title)
                 self.assertIn("no SAM", caveat.message)
-                self.assertNotEqual(result.overall_status, "PASS")
-        self.assertNotIn("sam_sensitivity_incomplete", {c.code for c in report(True, True).caveats})
+                self.assertEqual(result.overall_status, "WARN")
+        self.assertEqual(report(True, True).overall_status, "PASS")
 
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
@@ -414,7 +359,7 @@ class VerificationChecksTests(unittest.TestCase):
             ("other size", [solve(), solve(True, num_vars=112)], False),
             ("other year solves", [solve(), solve(True, year="2021")], False),
             ("other step", [solve(), solve(True, step="scenario:none")], False),
-            ("no year", [solve(year=None), solve(True, year=None)], False),
+            ("no year in data step", [solve(year=None, step="data"), solve(True, year=None, step="data")], False),
             ("no sizes", [solve(**unsized), solve(True, **unsized)], False),
             ("no step", [solve(step=None), solve(True, step=None)], False),
             ("blank step", [solve(step=""), solve(True, step="")], False),
@@ -423,7 +368,7 @@ class VerificationChecksTests(unittest.TestCase):
         )
         for name, solves, superseded in cases:
             with self.subTest(name):
-                self.assertEqual(_step_has_failure("baseline", solves) is None, superseded)
+                self.assertEqual(_failed_solve(solves) is None, superseded)
                 for model in ("cge_", "ehcal", "hpd"):  # core, auxiliary and data paths of the checks
                     records = [{**r, "model_name": model if r["model_name"] == "ehcal" else "cge_x"} for r in solves]
                     records.append(solve(True, "cge_", "2021"))
@@ -443,13 +388,6 @@ class VerificationChecksTests(unittest.TestCase):
                         self.assertIn("auxiliary_submodel_infeasible", codes)
                     else:
                         self.assertEqual(year_solves.status, "fail")
-
-        # The data step has no years
-        balancing = [solve(ok, "hpd", None, step="data") for ok in (False, True)]
-        self.assertIsNone(_step_has_failure("data", balancing))
-        self.assertIsNotNone(_step_has_failure("data", balancing[::-1]))
-        report = check_run_results(self.run_dir, solve_records=[*balancing, solve(True, "cge_")], write_json=False)
-        self.assertIn("Retried solve: hpd first ended INTERMEDIATE_NONOPTIMAL (7)", [c.title for c in report.caveats])
 
         # A target year counts as solved only through the retry, and an unretried auxiliary stays Do Not Use
         records = [

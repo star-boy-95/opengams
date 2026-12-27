@@ -444,6 +444,7 @@ class GAMSRuntime:
         self._had_skipped_solve = False
         self.ctx = ExecutionContext(base_dir=base_dir)
         self.record_solve = record_solve
+        self.model_results_read: set[str] = set()  # only the current statement, including short-circuit conditions
         self.system = SystemState()
         self.put = PutFiles(self._put_path, self._put_text, self._put_number, self._put_utility)
         self.grid = SolveGrid(self._load_solution, self._count_error)
@@ -547,6 +548,7 @@ class GAMSRuntime:
         env maps active index variable name (e.g. 'i' or alias 'ip' or multi-dim 'arc')
         -> (canonical_set_name, element_tuple).
         """
+        self.model_results_read.clear()
         if type(stmt) in DECLARATIONS:
             self.ev.epoch += 1
             with self._all_or_nothing(stmt):
@@ -620,6 +622,7 @@ class GAMSRuntime:
                 raise LoopControl(stmt.levels if isinstance(stmt, ast.BreakStmt) else 0)
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
+        self.model_results_read.clear()
 
     def check_free(self, name: str, kind: str, line: int = 0) -> None:
         """A name stands for one symbol, so it cannot be declared again as another kind."""
@@ -3212,6 +3215,7 @@ class GAMSRuntime:
 
     def _get_model_attr(self, m: ModelSymbol, attr: str, line: int) -> float:
         if attr in MODEL_RESULT_ATTRS:
+            self.model_results_read.add(m.name.lower())
             return m.results.get(attr, 0.0)
         if attr in MODEL_NUMBERS or attr == "solveopt":
             return float(self._model_option(m, attr))

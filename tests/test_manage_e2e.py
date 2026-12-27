@@ -1395,6 +1395,27 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         code, summary = app.get_run_summary(run_dir.name)
         self.assertEqual(summary["summary"]["sam"], "your own file mine.xlsx")
 
+    def test_region_guide_follows_the_model_error(self) -> None:
+        (self.project / "model" / "gtapSamV6.gms").write_text("scalar x; x = 1 / 0;")
+        with self.assertRaises(OpenGAMSError) as caught:
+            self._run(country="XCF")
+        self.assertIn('Division by zero\nFor data coverage in XCF, see "Which countries run"', str(caught.exception))
+
+    def test_stopped_run_names_the_original_workbook(self) -> None:
+        _write_bridge_workbook(self.project / "inputs" / "MyCountry.XLSX")
+        model = self.project / "model" / "run.gms"
+        model.write_text(model.read_text().replace("Solve cge", "x.up(i) = 1; Solve cge"))
+        app = self._app()
+        code, started = app.start_run({"country": "GHA", "to_year": 2015, "scenarios": ["none"],
+                                       "sam_path": "inputs/MyCountry.XLSX"})
+        self.assertEqual(code, 202, started)
+        app._worker_threads[started["run_id"]].join(timeout=60)
+        run = app.get_run_status(started["run_id"])[1]["run"]
+        self.assertEqual(run["status"], "failed")
+        self.assertIn("opengams manage sam-check MyCountry.XLSX", run["error"])
+        folder, = (self.project / "runs").iterdir()
+        self.assertEqual(app.get_run_summary(folder.name)[1]["summary"]["error"], run["error"])
+
     def test_page_and_run_agree_on_the_workbook_of_the_settings(self) -> None:
         folder = self.project / "model" / "reg" / "GHA"
         folder.mkdir(parents=True)

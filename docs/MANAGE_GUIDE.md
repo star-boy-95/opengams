@@ -93,7 +93,7 @@ This table shows how far version 0.5.0 gets with the GTAP 9 data of the model: t
 
 Kenya, Kyrgyzstan and Venezuela may need more than the calibration. In a test with an unfinished version that got past it, they stopped in 2016. In Kenya and Kyrgyzstan, the government deficit of that year is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year.
 
-If a run stops, the message says which equation has the largest gap and what is known about the reason: the data, a limit, or the solver.
+If a solve stops the run, the message gives the solver's final report and the largest equation gap, if one was measured. The gap is in the units of that equation. A local search can miss a solution because of the starting values. Check the inputs and starting values before drawing conclusions about the data.
 
 ### Settings in `manage.toml`
 

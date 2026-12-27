@@ -269,13 +269,11 @@ def _evaluate_record(rec: Mapping[str, Any]) -> tuple[bool, str, int, int, Optio
         reasons.append(f"model status {_format_status_label(m_code, m_raw)}")
     if s_raw is not None and s_code != SolveStatus.NORMAL_COMPLETION.value:
         reasons.append(f"solve status {s_code if s_code is not None else s_raw}")
-    holds = rec.get("equations_hold")
     if feasible is False:
-        reasons.append("every equation holds, but the solver did not confirm the solution" if holds
-                       else "no confirmed solution" if holds is None else "no feasible solution")
-    if viols > 0 and not (reasons and holds):  # they are small for the size of the terms
+        reasons.append("no feasible solution")
+    if viols > 0:
         reasons.append(f"{viols} primal violation(s)")
-    if infes > 0 and not (reasons and holds):
+    if infes > 0:
         reasons.append(f"{infes} infeasibility(ies)")
     return (not reasons), "; ".join(reasons), viols, infes, m_code
 
@@ -284,14 +282,14 @@ def superseded_solves(records: Sequence[Mapping[str, Any]]) -> set[int]:
     """Indices of failed solves that the model retried successfully, as MANAGE-WB's calCDE.inc does for ``ehcal``.
 
     Only an unbroken chain of immediately following solves with the same step, model, year and size counts, and it
-    must end in a clean solve. A record that lacks any of these never matches, except that the data step has no years.
+    must end in a clean solve. A record that lacks any of these never matches.
     """
 
     def key(rec: Mapping[str, Any]) -> Optional[tuple[Any, ...]]:
         parts = (
             rec.get("step"),
             str(rec.get("model_name") or rec.get("model") or "").lower() or None,
-            _infer_year_from_record(rec) or ("no year" if rec.get("step") == "data" else None),
+            _infer_year_from_record(rec),
             rec.get("num_eqs"),
             rec.get("num_vars"),
         )
@@ -540,33 +538,10 @@ def _compare_variables(
     return all_ok, overall_max, {"years": compare_years, "variables": per_var}, errors_msg
 
 
-def _failed_draws(sam_sensitivity: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None) -> Optional[CaveatItem]:
-    """That draws of the SAM sensitivity check failed. Then it says less, or nothing, about the sectors."""
-    raw = sam_sensitivity.to_dict() if hasattr(sam_sensitivity, "to_dict") else sam_sensitivity
-    draws = raw.get("perturbations") if isinstance(raw, Mapping) else None
-    failed = [draw for draw in draws or () if isinstance(draw, Mapping) and draw.get("solved") is False]
-    if not failed:
-        return None
-    reason = next((f" The first one stopped with: {draw['error']}" for draw in failed if draw.get("error")), "")
-    if len(failed) == len(draws):
-        title = f"SAM sensitivity check without a result: all {len(draws)} draws failed"
-        meaning = "It is not known how much the results depend on the way the SAM was balanced."
-    else:
-        title = f"SAM sensitivity check incomplete: {len(failed)} of {len(draws)} draws failed"
-        meaning = "The results can depend more on the way the SAM was balanced than the other draws show."
-    return CaveatItem(
-        code="sam_sensitivity_incomplete", severity="warn", scope="SAM sensitivity", title=title, message=meaning + reason,
-        details={"failed": len(failed), "draws": len(draws)},
-    )
-
-
-def _parse_sam_sensitivity(
-    sam_sensitivity: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
-) -> list[dict[str, Any]]:
+def _parse_sam_sensitivity(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
     """Extract normalized flagged high-sensitivity sectors from Item 6 output."""
-    if sam_sensitivity is None:
+    if raw is None:
         return []
-    raw = sam_sensitivity.to_dict() if hasattr(sam_sensitivity, "to_dict") else sam_sensitivity
 
     flagged: list[dict[str, Any]] = []
     threshold = 0.05
@@ -970,15 +945,14 @@ def check_run_results(
                     rec.get("model_status", rec.get("modelstat")),
                 )
                 year = _infer_year_from_record(rec)
-                when = f" ({year})" if year else ""
                 caveats.append(
                     CaveatItem(
                         code="superseded_solve_attempt",
                         severity="info",
-                        scope=f"{mname}{when}, step {rec.get('step')}",
-                        title=f"Retried solve: {mname}{when} first ended {status}",
+                        scope=f"{mname} ({year}), step {rec.get('step')}",
+                        title=f"Retried solve: {mname} ({year}) first ended {status}",
                         message=(
-                            f"An attempt to solve '{mname}'{when} did not end cleanly "
+                            f"An attempt to solve '{mname}' for {year} did not end cleanly "
                             f"({_evaluate_record(rec)[1]}). The model solved it again and that retry succeeded, "
                             f"so the failed attempt does not count against this run."
                         ),
@@ -1514,9 +1488,24 @@ def check_run_results(
                 )
             )
 
-    if (failed := _failed_draws(sam_sensitivity)) is not None:
-        caveats.append(failed)
-    flagged_sectors = _parse_sam_sensitivity(sam_sensitivity)
+    raw = sam_sensitivity.to_dict() if hasattr(sam_sensitivity, "to_dict") else sam_sensitivity
+    draws = raw.get("perturbations") if isinstance(raw, Mapping) else None
+    failed = [draw for draw in draws or () if isinstance(draw, Mapping) and draw.get("solved") is False]
+    if failed:
+        count = f"{len(failed)} of {len(draws)}"
+        message = "Only the successful draws are included in the comparison."
+        if len(failed) == len(draws):
+            count = f"all {len(draws)}"
+            message = "The check could not measure how much the results depend on how the SAM was balanced."
+        title = "SAM sensitivity check incomplete"
+        title += " (the only draw failed)" if len(draws) == 1 else f" ({count} draws failed)"
+        if failed[0].get("error"):
+            message += f"\n{failed[0]['error']}"
+        caveats.append(CaveatItem(
+            "sam_sensitivity_incomplete", "warn", "SAM sensitivity", title,
+            message, details={"failed": len(failed), "draws": len(draws)},
+        ))
+    flagged_sectors = _parse_sam_sensitivity(raw)
     for item in flagged_sectors:
         sec = item["sector"]
         shift = item.get("shift")

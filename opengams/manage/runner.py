@@ -17,6 +17,7 @@ import ctypes
 import difflib
 import errno
 import hashlib
+import html
 import importlib
 import json
 import math
@@ -57,6 +58,7 @@ from opengams.manage.provenance import (
     collect_input_hashes,
     detect_ipopt_info,
     infer_solve_year,
+    largest_equation_gap,
     summarize_solve_record,
     write_provenance,
 )
@@ -1266,65 +1268,51 @@ def _emit_progress(
         callback(event)
 
 
-def _step_has_failure(
-    step_kind: str, solves: Sequence[Mapping[str, Any]], *, country: str = "", own_sam: Optional[str] = None, stopped: bool = False,
-) -> Optional[str]:
-    """Return an error message if a primary model solve in this step failed.
-
-    If the model stopped by itself, its last solve may be the reason, also that of an auxiliary model.
-    """
-    superseded = superseded_solves(solves)
-    for index, s in enumerate(solves):
-        if index in superseded:
-            continue
-        # Auxiliary models (e.g. m_ghgInv) are allowed to fail without aborting the run;
-        # reports/checks surface them prominently as Do-Not-Use caveats.
-        if s.get("auxiliary") and not (stopped and index == len(solves) - 1):
-            continue
-        clean, reason, *_ = _evaluate_record(s)
-        if not clean or not s.get("has_feasible_solution", False):
-            kind = "Auxiliary" if s.get("auxiliary") else "Primary"
-            year = f" (year={s['year']})" if s.get("year") else ""
-            return (
-                f"{kind} model {s.get('model_name')!r}{year} failed in step "
-                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})\n"
-                + _explain_failure(step_kind, s, country or "this country", own_sam)
-            )
+def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] = None) -> Optional[int]:
+    """On a model error only the latest result of a model read by that statement is relevant."""
+    if read is None:
+        superseded = superseded_solves(solves)
+        candidates = [i for i, s in enumerate(solves) if i not in superseded and not s.get("auxiliary")]
+    else:
+        latest = {s["model_name"].lower(): i for i, s in enumerate(solves)}
+        candidates = sorted((latest[name] for name in read if name in latest), reverse=True)
+    for i in candidates:
+        solve = solves[i]
+        if not _evaluate_record(solve)[0] or not solve.get("has_feasible_solution", False):
+            return i
     return None
 
 
-_ISSUES = "https://github.com/star-boy-95/opengams/issues"
-
-
-def _explain_failure(step_kind: str, solve: Mapping[str, Any], country: str, own_sam: Optional[str]) -> str:
-    """What stopped the solver, and whether the data can be the reason: for the person who chose the country or made the SAM."""
-    data, status, holds = step_kind == "data", solve.get("solve_status"), solve.get("equations_hold")
-    where = f"{country} in {solve['year']}" if solve.get("year") else country
-    limit = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iterations", "iterlim")}.get(str(status))
-    if limit:
-        return (f"The solver used up its limit of {limit[0]} for {where} before it was done. This says nothing about the data. "
-                f"You can raise {limit[1]} under [globals] in manage.toml, unless the model sets its own limit for this solve."
-                + " On a busy computer, run fewer things at the same time." * (limit[0] == "time"))
-    if holds is None:
-        said = f" It said: {solve['message']}" if solve.get("message") else ""
-        return f"The solver returned no values for {where}, so it is not known whether the data are the reason.{said}"
-    if holds:
-        found = "a SAM in which every account balances" if data else "values that satisfy every equation"
-        return (f"The solver found {found} for {where}, but could not confirm that it is the solution. This is a limit "
-                f"of the solver, not an error in the data. Please report it at {_ISSUES}.")
-    gap = solve.get("worst_violation") or "unknown"
-    inputs = own_sam or f"the GTAP data of {country}"
-    if data:
-        check = f"Look at the entries of this account in {inputs}" + (
-            "." if own_sam else ", or use a SAM of your own that balances (guide: \"Use your own SAM\").")
+def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
+    status = result.solve_status.name
+    option = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iteration", "iterlim")}.get(status)
+    steps = []
+    if option:
+        fact = f"stopped at the {option[0]} limit."
+        steps.append(f"You could raise {option[1]} for this solve.")
+    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in result.message.lower():
+        fact = "reported more equations than free variables."
+        steps.append("You could check which variables are fixed.")
+    elif result.model_status.name == "LOCALLY_INFEASIBLE":
+        fact = "found no point that satisfies all equations. This can be due to the data or the starting point."
+    elif result.model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
+        fact = "found no solution."
+    elif result.model_status.name == "UNBOUNDED":
+        fact = "reported that the objective can improve without limit."
+    elif result.has_feasible_solution:
+        fact = "returned values, but the run checks did not pass."
     else:
-        check = (f"Look at the accounts of this equation in {inputs}, and compare the assumptions for this period, such as "
-                 "growth rates and shocks, with those of the years before.")
-    if status == "NORMAL_COMPLETION" and "INFEASIBLE" in str(solve.get("model_status")):
-        found = "The data contradict each other" if data else "The solver found no values that satisfy every equation"
-        return f"{found} for {where}. The largest gap that remains: {gap}. {check}"
-    return (f"The solver stopped for {where} before every equation held. The largest gap: {gap}. There are two possible reasons: "
-            f"the data contradict each other there, or the solver did not get to the end. {check} If they are right, please report it at {_ISSUES}.")
+        fact = "did not confirm a solution."
+    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
+        gap = largest_equation_gap(problem, result.primal)
+        if gap and gap[0] > 1e-6:
+            amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
+            fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
+            if not steps:
+                steps.append("You could check the inputs and starting values for this equation.")
+    if sam and sam.lower().endswith(".xlsx"):
+        steps.append(f"To check the workbook, you could run opengams manage sam-check {sam}")
+    return "\n".join([fact, *steps])
 
 
 def _execute_step(
@@ -1342,7 +1330,7 @@ def _execute_step(
     to_year: int,
     scenario: Optional[str],
     sam_file: Optional[str],
-    bridge_file: Optional[str] = None,
+    bridge_workbook: Optional[str] = None,
     progress_callback: Optional[Callable[[ProgressEvent], Any]],
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
@@ -1353,8 +1341,7 @@ def _execute_step(
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
     # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
     safe_ctry = _validate_safe_identifier(country, "country")
-    own_sam = Path(sam_file).name if sam_file else f"{bridge_file}.xlsx" if bridge_file else None
-    explain = partial(_step_has_failure, step_kind, country=country, own_sam=own_sam)
+    own_sam = Path(sam_file).name if sam_file else bridge_workbook
     (workdir / "reg" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "res" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "scr").mkdir(parents=True, exist_ok=True)
@@ -1366,7 +1353,7 @@ def _execute_step(
         to_year=to_year,
         scenario=scenario,
         sam_file=sam_file,
-        bridge_file=bridge_file,
+        bridge_file=Path(bridge_workbook).stem if bridge_workbook else None,
     )
     entry_path = workdir / entry_gms
     if not entry_path.is_file():
@@ -1402,6 +1389,30 @@ def _execute_step(
     solve_summaries: list[dict[str, Any]] = []
     pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
+    reports: dict[int, str] = {}  # keep explanations out of the saved solve records
+
+    def explain(read: Optional[set[str]] = None) -> Optional[str]:
+        i = _failed_solve(solve_summaries, read)
+        if i is None:
+            return None
+        solve = solve_summaries[i]
+        name, year = solve["model_name"], solve.get("year")
+        when = f" in {year}" if year else ""
+        heading = f"{country}{when}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
+        subject = "The solver"
+        if i and solve_summaries[i - 1]["model_name"] == name and solve_summaries[i - 1].get("year") == year:
+            subject = "On the last attempt, the solver"
+        if read is None:
+            for later in solve_summaries[i + 1:]:
+                if later["model_name"] != name or later.get("year") != year:
+                    break
+                if _evaluate_record(later)[0]:
+                    heading += " A later solve succeeded. The earlier failure still counts."
+                    subject = "On the earlier attempt, the solver"
+                    break
+                solve = later
+                subject = "On the last attempt, the solver"
+        return f"{heading}\n{subject} {reports[id(solve)]}"
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
@@ -1460,6 +1471,7 @@ def _execute_step(
         with _single_thread_blas_openmp():
             started = time.perf_counter()
             res = _invoke()
+            last = res
             previous = collected_solves[-1] if collected_solves else None
             if (
                 not res.is_optimal and res.solver_name == "ipopt" and problem.problem_type == ProblemType.DNLP
@@ -1472,10 +1484,10 @@ def _execute_step(
                 options = {**effective_problem.options, **strict_retry_options(effective_problem)}
                 extra = remaining(replace(effective_problem, options=options), started, 0)
                 if extra is not None:
-                    other = solve_problem(extra, solver_name="ipopt")
-                    retry_note = f"Additional IPOPT attempt used {other.iterations} iterations ({other.model_status.name})."
-                    res = replace(other if other.is_optimal else res, iterations=res.iterations + other.iterations,
-                                  solve_time=res.solve_time + other.solve_time)
+                    last = solve_problem(extra, solver_name="ipopt")
+                    retry_note = f"Additional IPOPT attempt used {last.iterations} iterations ({last.model_status.name})."
+                    res = replace(last if last.is_optimal else res, iterations=res.iterations + last.iterations,
+                                  solve_time=res.solve_time + last.solve_time)
 
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
@@ -1488,6 +1500,8 @@ def _execute_step(
             line = f"[{step_name}] {problem.model_name} ({year}) {retry_note}"
             collected_logs.append(line)
             rt.ctx.log.append(line)
+        if not _evaluate_record(summary)[0]:
+            reports[id(summary)] = _solver_report(problem, last, own_sam)
         collected_solves.append(summary)
         pending[id(problem), id(res)] = summary
         collected_logs.append(
@@ -1529,6 +1543,8 @@ def _execute_step(
         summary = pending.pop((id(rec.problem), id(rec.result)), None)
         if summary is None:
             summary = summarize_solve_record(rec, step=step_name)
+            if not _evaluate_record(summary)[0]:
+                reports[id(summary)] = _solver_report(rec.problem, rec.result, own_sam)
             collected_solves.append(summary)
         solve_summaries.append(summary)
 
@@ -1552,9 +1568,12 @@ def _execute_step(
         ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
-        if isinstance(exc, EvaluationError) and (why := explain(collected_solves, stopped=True)):
-            # The text of an abort in the model names neither the country nor the reason
-            exc.args = (f"{exc}\n{why}",)
+        if isinstance(exc, EvaluationError):
+            if why := explain(rt.model_results_read):
+                exc.args = (f"{exc}\n{why}",)
+            elif (not own_sam and re.fullmatch("X[A-Z]{2}", country) and project.project_config
+                  and project.project_config.settings.gtap_version == "gtapData9"):
+                exc.args = (f'{exc}\nFor data coverage in {country}, see "Which countries run" in the MANAGE guide.',)
         log_lines = [
             f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
             *collected_logs,
@@ -1587,10 +1606,13 @@ def _execute_step(
         raise
     wall = time.perf_counter() - step_started
 
+    step_err = explain()
     log_lines = [
         f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s",
         *ctx.log,
     ]
+    if step_err:
+        log_lines.append(f"ERROR: {step_err}")
     log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     years_solved = [s["year"] for s in solve_summaries if s.get("year") is not None]
@@ -1619,7 +1641,6 @@ def _execute_step(
             canonical_gdx = outputs_dir / f"{safe_step_file}.gdx"
         shutil.copy2(discovered_gdx, canonical_gdx)
 
-    step_err = explain(solve_summaries)
     status = "failed" if step_err else "completed"
     result = StepResult(
         step=step_name,
@@ -2934,7 +2955,7 @@ def run_project(
                     to_year=safe_to_year,
                     scenario=scenario_name,
                     sam_file=inputs.sam_file,
-                    bridge_file=inputs.bridge_stem,
+                    bridge_workbook=inputs.sam.name if inputs.sam and inputs.bridge_stem else None,
                     run_started_perf=run_started_perf,
                 )
                 if parallel_step:
@@ -2996,6 +3017,10 @@ def run_project(
                     state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
                 state["updated_at"] = _utc_now_iso()
                 save_state()
+                if not is_interrupt:
+                    with suppress(OSError, UnicodeError):
+                        (run_dir / "summary.md").write_text("    " + run_error.replace("\n", "\n    ") + "\n", encoding="utf-8")
+                        (run_dir / "summary.html").write_text(f'<meta charset="utf-8"><pre>{html.escape(run_error)}</pre>', encoding="utf-8")
                 _emit_progress(
                     progress_callback,
                     ProgressEvent(

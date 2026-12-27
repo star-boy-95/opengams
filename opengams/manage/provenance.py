@@ -29,7 +29,6 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     row_violations,
-    verify_primal_feasibility,
 )
 from opengams.lang.runtime import SolveRecord
 from opengams.manage.trust import is_system_file
@@ -230,6 +229,13 @@ def compute_max_residual(problem: OptimizationProblem, primal: Sequence[float]) 
         if math.isfinite(v.upper) and val > v.upper:
             max_viol = max(max_viol, val - v.upper)
 
+    gap = largest_equation_gap(problem, x)
+    return max(max_viol, gap[0]) if gap is not None else None
+
+
+def largest_equation_gap(problem: OptimizationProblem, x: list[float]) -> Optional[tuple[float, str]]:
+    """Unscaled equation gap, separate from any larger bound violation."""
+    max_viol, name = 0.0, ""
     for eq in problem.equations:
         try:
             res = accurate_residual(eq, x)[0]
@@ -249,8 +255,8 @@ def compute_max_residual(problem: OptimizationProblem, primal: Sequence[float]) 
         else:
             viol = 0.0
         if viol > max_viol:
-            max_viol = viol
-    return max_viol
+            max_viol, name = viol, eq.full_name
+    return max_viol, name
 
 
 def _clean_float(value: Optional[float]) -> Optional[float]:
@@ -310,9 +316,6 @@ def summarize_solve_record(
         "max_residual": _clean_float(max_res),
         "message": res.message,
     }
-    if res.primal:  # without a point there is nothing to say about the equations
-        summary["equations_hold"], _, worst = verify_primal_feasibility(prob, res.primal, primal_tol)
-        summary["worst_violation"] = worst.partition(" (norm ")[0] or None
     if step is not None:
         summary["step"] = step
     return summary
