@@ -54,6 +54,7 @@ from opengams.lang.ad import (
     sym_var,
 )
 from opengams.lang.parser import RESERVED_WORDS
+from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
@@ -234,12 +235,12 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     return (fold_label(str(key)),)
 
 
-_SPECIAL_LABEL_CHARS = set("/'\" \t\r\n,*;.()=#")
+_PLAIN_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+-]*")  # needs no quotes ("Labels" in UG_GAMSPrograms)
 
 
 def _quote_gams_label(label: str) -> str:
     """Quote GAMS set element labels containing special characters cleanly for .gms export."""
-    if not label or any(ch in _SPECIAL_LABEL_CHARS for ch in label):
+    if not _PLAIN_LABEL.fullmatch(label) or label.lower() == "set":  # set.s are the elements of s
         if "'" in label and '"' not in label:
             return f'"{label}"'
         escaped = label.replace("'", "''")
@@ -276,21 +277,18 @@ def _wrapped(statement: str) -> list[str]:
     return lines
 
 
-# %name% is replaced, and embedded code is run, also between quotes
-_PREPROCESSED = re.compile(r"%(?=[\w*])|embedded(?=code)", re.IGNORECASE)
-
-
 def _are_gams_labels(labels: set[str]) -> bool:
     """Whether GAMS allows all of them, tells them apart and reads them as they are."""
     return len({fold_label(label.rstrip()) for label in labels}) == len(labels) and not any(
         len(label) > 63 or not label.strip() or "'" in label and '"' in label or not label.isprintable()
-        or _PREPROCESSED.search(label) for label in labels
+        or _VARIABLE.search(label) or _CODE_BLOCK.search(label) for label in labels  # also between quotes
     )
 
 
 def _gams_text(text: str) -> str:
     """One line of explanatory text that is read as it is."""
-    return _PREPROCESSED.sub(lambda match: f"{match[0]} ", " ".join(text.split()))
+    text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), " ".join(text.split()))
+    return _CODE_BLOCK.sub(lambda match: match[0].replace(":", " "), text)
 
 
 def _gams_names(prob: OptimizationProblem, taken: Iterable[str], flat: bool) -> tuple[list[str], list[str], list[str]]:
@@ -986,15 +984,17 @@ class Model:
         *_, model = symbols
         set_names = dict(zip(self.container.sets, symbols))
         if self.container.sets:
-            records = [r if isinstance(r, (tuple, list)) else (r,) for s in self.container.sets.values() for r in s.records]
-            with_elements = _are_gams_labels({str(x) for r in records for x in r})
-            if not with_elements:
-                lines.append("* The elements of the sets are left out: some cannot be read. The model does not use them.")
+            unreadable = {s.name for s in self.container.sets.values() if not _are_gams_labels({
+                str(x) for r in s.records for x in (r if isinstance(r, (tuple, list)) else (r,))})}
+            if unreadable:
+                names = ", ".join(set_names[name] for name in self.container.sets if name in unreadable)
+                lines.append(f"* Without elements, because some cannot be read: {names}. The model does not use them.")
             lines.append("Sets")
             for s in self.container.sets.values():
-                dom = f"({','.join(set_names[d.name] for d in s.domain)})" if s.domain else ""
+                dom = ",".join(",".join("*" * _set_dim(d)) if d.name in unreadable else set_names[d.name] for d in s.domain)
+                dom = f"({dom})" if dom else ""
                 desc = _gams_text(s.description.replace("'", ""))
-                if s.records and with_elements:
+                if s.records and s.name not in unreadable:
                     elems = ", ".join(
                         ".".join(_quote_gams_label(str(x)) for x in r)
                         if isinstance(r, (tuple, list))

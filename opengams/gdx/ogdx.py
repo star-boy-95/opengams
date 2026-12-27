@@ -119,7 +119,8 @@ def context_to_ogdx_dict(
     if ctx.acronyms:
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
-    labels = ctx.file_labels(symbols or ())  # which sets do not always tell
+    # Sets do not always tell their order. What load_ogdx took from a file without it keeps the order that it has
+    labels = ctx.file_labels(symbols or ()) if ctx.labels or ctx.first_labels else {}
     if labels:
         payload["labels"] = list({low.rstrip(): label.rstrip() for low, label in labels.items()}.values())
     rank = {label: n for n, label in enumerate(labels)}
@@ -146,13 +147,14 @@ def context_to_ogdx_dict(
             continue
         if sym is None:
             raise OpenGAMSError(f"{name!r} is an alias of the universe, which only GDX files can hold")
+        elements = ordered(sym.elements)
         entry = payload["sets"][spelled(name)] = {
             "domain": flat(sym.domain),
             "description": sym.description,
-            "elements": [list(ctx.spell(e)) for e in sym.elements],
+            "elements": list(map(list, ctx.spell_all(elements))),
         }
         if any(sym.element_descs.values()):
-            entry["texts"] = [sym.element_descs.get(e, "") for e in sym.elements]
+            entry["texts"] = [sym.element_descs.get(e, "") for e in elements]
         if sym.singleton:
             entry["singleton"] = True
 

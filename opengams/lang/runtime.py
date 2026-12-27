@@ -765,8 +765,13 @@ class GAMSRuntime:
 
         if stmt.downto:
             step_val = -step_val
-        # Exact arithmetic with the decimal numbers as written, in units of 1/scale: 0 to 100 by 0.01 reaches 100
-        numbers = [Fraction(repr(float(value))) for value in (start_val, end_val, step_val)]
+        # Exact arithmetic with the numbers read as decimals, so that 0 to 100 by 0.01 reaches 100, or as the binary numbers
+        # that they are, so that 1 to 1+1/131072 by 1/131072 reaches its end: the reading with more passes counts, or else
+        # the one that meets the end
+        values = [float(value) for value in (start_val, end_val, step_val)]
+        readings = [[Fraction(repr(value)) for value in values], [Fraction(value) for value in values]]
+        numbers = max(readings, key=lambda reading: (
+            (reading[1] - reading[0]) // reading[2], not (reading[1] - reading[0]) % reading[2]))
         scale = math.lcm(*[number.denominator for number in numbers])
         start, end, step = [int(number * scale) for number in numbers]
         max_iters = self._loop_limit

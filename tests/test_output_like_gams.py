@@ -545,6 +545,29 @@ Parameter p(i,j); p(i,j) = 1;"""))
                 {**e, "key": [*map(fold_label, e["key"])]} for e in values])
             self.assertRegex(generate_listing(run_gams("Set i /'Ä', 'ä'/; display i;")), "Ä,    ä")
 
+    def test_sets_in_ogdx_files_have_the_order_of_the_labels(self) -> None:
+        """Whether a file gives a set itself or as the domain of a parameter; GDX files are the reference."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = run_gams("""Set u / t1, t2, t3 /, r(*), s(*), d(*,*); Parameter p(*);
+                r('last') = yes; r('new') = yes;
+                s('t3') = yes; s('new') = yes; s('t1') = yes; s('last') = yes; p(s) = 1;
+                d('t2','t3') = yes; d('t2','new') = yes; d('t1','t1') = yes;
+                execute_unload 'a.gdx', r, s, d, p; execute_unload 'a.ogdx.json', r, s, d, p;""", base_dir=folder)
+            ctx.sets["s"].element_descs[("new",)] = "text"
+            data = json.loads(Path(folder, "a.ogdx.json").read_text(encoding="utf-8"))
+            with GdxFile(Path(folder, "a.gdx")) as gdx:
+                for name in ("s", "d"):
+                    self.assertEqual(data["sets"][name]["elements"], [list(key) for key in gdx.load_all()[name].records])
+            self.assertEqual(data["sets"]["s"]["elements"], [["t1"], ["t3"], ["last"], ["new"]])
+            self.assertEqual(data["sets"]["s"]["elements"], [value["key"] for value in data["parameters"]["p"]["values"]])
+            self.assertEqual(context_to_ogdx_dict(ctx)["sets"]["s"]["texts"], ["", "", "", "text"])
+            for load in ("execute_load 'a.ogdx.json', {};", "\n$gdxin a.ogdx.json\n$load {}\n"):
+                lists = ("b=s", "b<s.dim1", "b<p.dim1") if "$" in load else ("b=s", "s, b=s")
+                orders = [run_gams(f"Set b, s(*); Parameter n(*); {load.format(names)} n(b) = ord(b);",
+                                   base_dir=folder).params["n"].values for names in lists]
+                self.assertEqual(orders, orders[:1] * len(orders))
+                self.assertEqual(orders[0], {("t1",): 1, ("t3",): 2, ("last",): 3, ("new",): 4})
+
     def test_gdx_and_ogdx_files_list_the_labels_in_the_same_order(self) -> None:
         """The data first, then the other labels as the records bring them, wherever the program mentions a label before."""
         for source in ("q('B') = 2; p('A') = 1; p('B') = 2;", "if(0, p('B') = 1;); p('A') = 1; p('B') = 2;",
@@ -803,6 +826,23 @@ Model m / all /; solve m using mip min z;"""
                 self.assertIn(f"Export: {label.lower()} m\n", export_cplex_lp(problem))
                 self.assertRegex(export_mps(problem), r"(?m)^NAME .*\nOBJSENSE$")
 
+    def test_gms_file_leaves_out_only_what_cannot_be_read(self) -> None:
+        c = Container()
+        plain = Set(c, "plain", records=["myEmbeddedCodeBook", "embeddedCode", "50%off", "100%:x", "a:b", "x%y"])
+        pairs = Set(c, "pairs", records=[("a%b", "c%d"), ("embeddedCode", "12:00"), ("set", "plain"), ("Set", "x")])
+        bad, code = Set(c, "bad", records=["%gams.lp%", "b"]), Set(c, "code", records=["embeddedCode Python:"])
+        Set(c, "part", records=["b"], domain=[bad])
+        x, z, total = Variable(c, "x", "positive", [plain]), Variable(c, "z"), Equation(c, "total")
+        total[()] = z == Sum(x[label] for label in plain) + 1
+        text = Model(c, "m", [total], "lp", "min", z).to_gams()
+        ctx = run_gams(text)
+        self.assertAlmostEqual(ctx.solves[0].result.objective_value, 1)
+        self.assertEqual({name: set(symbol.elements) for name, symbol in ctx.sets.items()}, {
+            "plain": {(label,) for label in plain}, "pairs": set(pairs), "bad": set(), "code": set(), "part": {("b",)}})
+        self.assertIn("cannot be read: bad, code.", text)
+        self.assertIn("x('50%off')", text)
+        self.assertEqual(list(code), ["embeddedcode python:"])
+
     def test_gms_file_is_complete(self) -> None:
         """A line may have 80,000 characters (UG_GAMSPrograms)."""
         c = Container()
@@ -847,6 +887,8 @@ class RefusedTest(unittest.TestCase):
             ("1e15 to 1000000000999999 by 1e6", 1, 1e15), ("1e15 downto 999999999000001 by 1e6", 1, 1e15),
             ("1e9 to 1000000000.9999995 by 1", 1, 1e9), ("1e9 downto 999999999.0000005 by 1", 1, 1e9),
             ("3e15 to 3000000000000009 by 10", 1, 3e15), ("1e5 to 100001-1/68719476736", 1, 1e5),
+            ("1 to 1+1/131072 by 1/131072", 2, 1 + 1 / 131072),
+            ("1e17 to 1e17+32 by 16", 3, 1e17 + 32), ("1e17+32 downto 1e17 by 16", 3, 1e17),
             ("1e5 to 1e5-1/68719476736", 0, None),
             ("1e5 downto 99999+1/68719476736", 1, 1e5), ("1e14 to 100000000000000.98", 1, 1e14),
             ("0.1 to 1 by 0.3", 4, 1.0), ("1 downto 0.1 by 0.3", 4, 0.1), ("-1 to -0.1 by 0.3", 4, -0.1),
@@ -857,6 +899,14 @@ class RefusedTest(unittest.TestCase):
                 self.assertEqual(params["n"].get(()), passes)
                 if passes:
                     self.assertEqual(params["last"].get(()), last)  # 1, not 0.9999999999999999
+        for power, count, first in itertools.product((-60, -17, 0, 17), (0, 1, 7), (0, 1, 3 * 2**51)):
+            step = 2.0 ** power
+            start, end = first * step, (first + count) * step
+            for word, one, other in (("to", start, end), ("downto", end, start)):
+                with self.subTest(step=step, count=count, start=one, word=word):
+                    loop = f"for(k = {one!r} {word} {other!r} by {step!r}, n = n + 1; last = k);"
+                    params = run_gams(f"Scalar n /0/, k, last; {loop}").params
+                    self.assertEqual((params["n"].get(()), params["last"].get(())), (count + 1, other))
         changed = run_gams("Scalar n /0/, k; for(k = 1 to 5, k = k + 2; n = n + 1);").params
         self.assertEqual(changed["n"].values[()], 5)  # the page does not say that assignments to the counter have an effect
 
