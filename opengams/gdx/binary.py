@@ -367,11 +367,12 @@ class GdxFile:
             raise ValueError("dimension differs from the symbol table")
         cur.int()  # record count before duplicates were dropped
 
-        mins, widths, highs = [], [], []
+        mins, lows, widths, highs = [], [], [], []
         for _ in range(dim):
             low, high = cur.int(), cur.int()
             span = high - low + 1
             mins.append(low)
+            lows.append(max(low, 1))  # some writers declare 0..INT_MAX
             highs.append(high)
             widths.append(1 if 0 < span <= 255 else 2 if 0 < span <= 65535 else 4)
 
@@ -419,8 +420,8 @@ class GdxFile:
                     else:
                         number = unpack_i32(buf, pos)[0]
                         pos += 4
-                    number += mins[d]  # some writers declare 0..INT_MAX, so check each one
-                    if not 0 < number <= highs[d]:
+                    number += mins[d]
+                    if not lows[d] <= number <= highs[d]:
                         raise ValueError("element number outside the declared range")
                     numbers[d] = number
                 last = numbers[-1]

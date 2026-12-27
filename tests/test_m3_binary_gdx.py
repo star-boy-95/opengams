@@ -275,6 +275,7 @@ class DamagedOgdxTest(Temp):
             ({"equations": {"e": {"domain": [], "records": [{"key": [], "level": 1}]}}}, r"records\[0\] has no 'marginal'"),
             ({"sets": {"i": {"domain": ["*"], "elements": [["a"]], "texts": []}}}, "1 elements, but 0 texts"),
             ({"acronyms": ["na"]}, "not those of special values"),
+            ({"acronyms": ["1e2"]}, "acronyms must be different names"),
             ('{"sets":' * 100_000, "recursion"),
         ):
             with self.subTest(message=message):
@@ -313,7 +314,7 @@ class DamagedOgdxTest(Temp):
         load = "Parameter p(*); execute_load 't.gdx', p;"
         ctx = run_gams("Acronym red, blue; " + load, base_dir=self.dir)  # NA, and the second acronym of the reader
         self.assertEqual([bits(v) for v in ctx.params["p"].values.values()], [bits(v) for v in (NA, EPS, 2e301)])
-        with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared"):
+        with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared.*do not tell acronyms from numbers"):
             run_gams("Acronym red; " + load, base_dir=self.dir)
 
     def test_acronyms_keep_their_names(self):
@@ -395,6 +396,20 @@ class ErrorTest(Temp):
         for damaged in ((1, 1, 2, 3), (1, 2, 2, 2), (1, 2, 3, 3), (2, 2, 2, 3)):
             with self.subTest(bounds=damaged):
                 self.fails(data.replace(bounds, struct.pack("<iiii", *damaged)), "declared range")
+
+    def test_offsets_below_the_declared_minimum(self):
+        # so many labels that offsets take four bytes, which can be negative
+        uels = [f"k{n}" for n in range(1, 65539)]
+        for dim in (1, 3):
+            write_gdx(self.path, [sym("p", "par", dim, {("k2",) * dim: 11.0, ("k65538",) * dim: 22.0})], uels=uels)
+            with open(self.path, "rb") as f:
+                data = f.read()
+            first = data.index(b"\x06_DATA_") + 8 + 4 + 8 * dim + 1
+            for d in range(dim):
+                at = first + 4 * d
+                self.assertEqual(data[at:at + 4], bytes(4))
+                with self.subTest(dim=dim, position=d):
+                    self.fails(data[:at] + struct.pack("<i", -1) + data[at + 4:], "outside the declared range")
 
     def test_unknown_types_and_full_singletons(self):
         for kind, subtype, code in (("equ", "g", 54), ("var", "free", 5), ("set", "singleton", 1)):

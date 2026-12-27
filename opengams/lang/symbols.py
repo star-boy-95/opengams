@@ -200,7 +200,8 @@ class SymbolScanner:
             dim = 1 if kind == "set" else 0
         domain = self.domains.get(low, [])
         out = GdxSymbol(name, kind, dim, self.texts.get(low, ""), list(domain) if len(domain) == dim else ["*"] * dim)
-        out.subtype = self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, "")
+        out.subtype = "singleton" if low in self.singletons else (
+            self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, ""))
         if records:
             content = self.data.get(low, {})
             if content is None:

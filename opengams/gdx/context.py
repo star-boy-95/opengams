@@ -9,10 +9,10 @@ from operator import itemgetter
 from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.binary import reader_acronym, write_gdx
+from opengams.gdx.binary import write_gdx
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import ACRONYM, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps
-from opengams.gdx.ogdx import load_ogdx, save_ogdx
+from opengams.gdx.ogdx import adopted, load_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -44,16 +44,13 @@ class OgdxFile:
     def load(self, name: str) -> GdxSymbol:
         symbol = self.symbols[name.lower()]
         if self.has_acronyms and symbol.name.lower() not in self._loaded and symbol.kind != "set":
-            # without names as in load_ogdx
-            names = dict(enumerate(self._acronyms or self.acronyms, 1))
-
             def adopt(value: float) -> float:
-                return reader_acronym(value, names, self.acronyms) if ACRONYM <= value < math.inf else value
+                return adopted(value, self._acronyms, self.acronyms) if ACRONYM <= value < math.inf else value
 
             try:
                 symbol.records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value)
                                   for key, value in symbol.records.items()}
-            except (OpenGAMSError, ValueError) as exc:
+            except OpenGAMSError as exc:
                 raise OpenGAMSError(f"{self.path}, symbol {symbol.name}: {exc}") from exc
             self._loaded.add(symbol.name.lower())
         return symbol

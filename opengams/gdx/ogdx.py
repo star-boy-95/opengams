@@ -72,6 +72,19 @@ def _parse_num(val: Any, where: str, acronyms: Sequence[str], adopt: Callable[[f
         raise OpenGAMSError(f"{where}: {exc}") from exc
 
 
+def adopted(value: float, names: Sequence[str], reader: Sequence[str]) -> float:
+    """The reader's number of the acronym ``value``; ``names`` are those of the file.
+
+    OpenGAMS 0.4.1 and older wrote no names: assume that the reader declares the same acronyms in the same order.
+    """
+    try:
+        return reader_acronym(value, dict(enumerate(names or reader, 1)), reader)
+    except (OpenGAMSError, ValueError) as exc:
+        hint = "" if names else (f"; it stands for {value!r}, and OGDX files of OpenGAMS 0.4.1 and older do not tell acronyms from "
+                                 "numbers of 1e301 and more")
+        raise OpenGAMSError(f"{exc}{hint}") from exc
+
+
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out = dict(pairs)
     if len(out) < len(pairs):
@@ -299,7 +312,7 @@ def _load(
         return tuple([fold_label(x.rstrip()) if type(x) is str else str(x) for x in raw_k])  # as labels in a program
 
     acronyms = [_require_str(name, "acronyms").lower() for name in _require_list(data.get("acronyms", []), "acronyms")]
-    if len({*acronyms, *map(str.lower, _SPECIAL)}) < len(acronyms) + len(_SPECIAL):
+    if len({*acronyms, *map(str.lower, _SPECIAL)}) < len(acronyms) + len(_SPECIAL) or not all(map(_NAME.fullmatch, acronyms)):
         raise OpenGAMSError("acronyms must be different names, and not those of special values")
     if _file is not None:
         ctx.acronyms = acronyms
@@ -308,8 +321,7 @@ def _load(
         if _file is not None:  # which learns later what the reading program declares
             _file.has_acronyms = True
             return value
-        # OpenGAMS 0.4.1 and older wrote only the numbers: assume that the reader declares the same acronyms in the same order
-        return reader_acronym(value, dict(enumerate(acronyms or ctx.acronyms, 1)), ctx.acronyms or acronyms)
+        return adopted(value, acronyms, ctx.acronyms or acronyms)
 
     def _number(val: Any, where: str) -> float:
         return _parse_num(val, where, acronyms, adopt)
@@ -486,6 +498,13 @@ def _load(
         first = next(iter(elems), None)
         if dom and first is not None and len(first) != domain_dimension(dom, _size_and_domain, sizes):
             raise OpenGAMSError(f"set {low!r}.elements[0]: {first!r} does not fit the domain {dom}")
+
+    tables = {"set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs, "set alias": ctx.aliases}
+    for kind, staged_kind in (("set", staged_sets), ("parameter", staged_params), ("variable", staged_vars), ("equation", staged_eqs)):
+        for low, *_ in staged_kind:
+            other = next((name for name, table in tables.items() if name != kind and low in table), None)
+            if other:
+                raise OpenGAMSError(f"{low!r} is a {other} in the program, but a {kind} in the file")
 
     # Commit staged symbols atomically now that all validation succeeded
     ctx.acronyms = ctx.acronyms or acronyms  # like symbols, those of the file are declared in a context without any
