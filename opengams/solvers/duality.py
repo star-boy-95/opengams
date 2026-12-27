@@ -20,6 +20,7 @@ import heapq
 import math
 import time
 from abc import abstractmethod
+from collections import deque
 from dataclasses import replace
 from fractions import Fraction
 from functools import cached_property
@@ -580,21 +581,26 @@ class _Claim:
         for i, (_, (_, line)) in enumerate(self.cuts):
             for j in line:
                 rows_of.setdefault(j, []).append(i)
-        queue, changed = list(range(len(self.cuts))), set()
+        queue, changed = deque(range(len(self.cuts))), set()
+        waiting = set(queue)
         while queue:
-            sense, (const, line) = self.cuts[queue.pop()]
+            if time.perf_counter() >= self.deadline:
+                return None
+            i = queue.popleft()
+            waiting.discard(i)
+            sense, (const, line) = self.cuts[i]
             error = const + sum(c * values[j] for j, c in line.items())
             if not error or sense != EqSense.EQ and _has_valid_sign(sense, -error):
                 continue
-            if time.perf_counter() >= self.deadline:
-                return None
             # The objective takes up errors, then what the fewest rows use. Each variable changes once, so this ends.
             for j in sorted(line, key=lambda j: (j != self.goal, len(rows_of[j]))):
                 value = values[j] - error / line[j] if line[j] else values[j]
                 if line[j] and j not in self.integers and j not in changed and low[j] <= value <= high[j]:
                     values[j] = value
                     changed.add(j)
-                    queue.extend(rows_of[j])
+                    again = [row for row in rows_of[j] if row not in waiting]
+                    queue.extend(again)
+                    waiting.update(again)
                     break
             else:
                 return None
@@ -639,7 +645,8 @@ class _Claim:
         # Count extra work only if it changes the answer.
         result = self.result = replace(original)
         value = result.primal[goal]
-        moves = {j: round(result.primal[j]) - result.primal[j] for j in self.integers if result.primal[j] != round(result.primal[j])}
+        # Only an integer that is almost zero gives something for nothing. 0.9999999 for 1 is rounding, as in any solver.
+        moves = {j: -result.primal[j] for j in self.integers if result.primal[j] and round(result.primal[j]) == 0}
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
         floor = max(1e-6, 1e-9 * abs(value))
         if len(rows) == 1 and rows[0].sense == EqSense.EQ and goal not in self.integers:
@@ -663,10 +670,11 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
-                # Relative to what was rounded: 49.9999 is close enough to 50 = 1000*y - 950.
-                size = max((abs(c * result.primal[j]) for eq in self.used for j, c in eq.linear_coeffs.items()
-                            if j in moves and j in self.integers), default=0.0)
-                fake = abs(best[goal] - value) > max(tolerance, self.optcr * size) if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
+                # Relative to the fixed costs: a constant, here or in another definition, can offset them.
+                size = max((sum(abs(c * result.primal[j]) for j, c in eq.linear_coeffs.items() if j in self.integers)
+                            / abs(eq.linear_coeffs.get(goal) or 1.0) for eq in self.used if eq.sense == EqSense.EQ), default=0.0)
+                fake = (abs(best[goal] - value) > max(tolerance, self.optcr * size) if best else
+                        not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
         if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:
@@ -683,7 +691,7 @@ class _Claim:
                 if other.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
                     interrupted = other.solve_status
                 if len(other.primal) == len(self.low) and (fake or self.sign * (value - other.primal[goal]) > tolerance):
-                    point = self.verified(other, strict=not fake)
+                    point = self.verified(other, strict=True)
                     if point and (not best or self.sign * (best[goal] - point[goal]) > 0):
                         best = point
             except (Infeasible, ArithmeticError, SolverError, ValueError):
@@ -699,13 +707,9 @@ class _Claim:
                 if proof.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
                     interrupted = proof.solve_status
                 point = self.verified(proof, strict=not fake)
-                if point:
-                    # An ordinary LP cost can beat the proven cost by a rounding error.
-                    tied = (fake and proof.is_optimal and best and abs(best[goal] - point[goal]) <= floor
-                            and all(best[j] == point[j] for j in self.integers))
-                    if not best or tied or self.sign * (best[goal] - point[goal]) >= 0:
-                        best = point
-                        proven = proof.is_optimal and point[goal] == proof.objective_value
+                if point and (not best or proof.is_optimal or self.sign * (best[goal] - point[goal]) >= 0):
+                    best = point  # a proven optimum also counts against an LP solution that seems better within its tolerance
+                    proven = proof.is_optimal and point[goal] == proof.objective_value
             except (ArithmeticError, SolverError, ValueError):
                 pass  # keep any point already verified
         message = "Large numbers affected the integer solution. Use tighter bounds."

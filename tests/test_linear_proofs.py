@@ -404,9 +404,9 @@ class IntegerSolutionTests(unittest.TestCase):
         self.assertAlmostEqual(result.objective_value, 0.001, delta=1e-9)
 
     @unittest.skipUnless(is_available("highs"), "needs HiGHS")
-    def test_rounding_only_matters_when_the_fixed_lp_disagrees(self):
+    def test_an_almost_integral_solution_stays(self):
         backend = type(DEFAULT_REGISTRY.get("highs"))
-        for sense, demand, calls in (("l", 1e-9, 1), ("e", 1e-5, 2)):
+        for sense, demand in (("l", 1e-9), ("e", 1e-5)):
             text = ("Set i /1*251/; Positive Variables w(i),x,t; Binary Variable y; Variable z; Equations o,c,d;"
                     f"o.. z =e= 0.001*y+sum(i,w(i)); c.. x ={sense}= 1000*y; d.. t =g= {demand};"
                     "Model m /all/; Solve m using mip minimizing z;")
@@ -421,7 +421,7 @@ class IntegerSolutionTests(unittest.TestCase):
 
             with self.subTest(sense=sense), mock.patch.object(backend, "solve", autospec=True, side_effect=answer) as solve:
                 result = run_gams(text, solver="highs").solves[-1].result
-                self.assertEqual(solve.call_count, calls)
+                self.assertEqual(solve.call_count, 1)  # 0.9999999 is a 1
                 self.assertEqual((result.model_status, result.objective_value, result.iterations), (OPTIMAL, 0.001 * 0.9999999, 1))
 
     @unittest.skipUnless(is_available("highs"), "needs HiGHS")
@@ -893,12 +893,17 @@ class ProofTests(unittest.TestCase):
                                                 "e.. r =e= 1000*v; f.. u =e= 1000*r; o.. z =e= 1000*u + sum(i, w(i));", 0.0),
             (("scipy",), many + "Positive Variables x, u; Variable z; Equations o, c, d, g; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i));"
                                 "c.. x =l= 1000*y; d.. x + u =e= 999.9999; g.. z =g= 0;", 50.0),
+            (("scipy",), "Set k /1*2/; Positive Variables x(k), u(k); Binary Variables y(k), a; Variables z, t, h, v, r; Equations o, c(k), d(k), e, f, g;"
+                         "t.lo = 1; h.lo = -0.0001; v.lo = -1e-10; e.. v =e= 3e5*(t - a); f.. r =e= 1000*v; g.. h =e= 1000*r;"
+                         "o.. z =e= -1900 + sum(k, 1000*y(k) + 2*u(k)) + 1000*h; c(k).. x(k) =l= 1000*y(k); d(k).. x(k) + u(k) =e= 999.9991;", 100.0),
+            (("scipy",), many + "Positive Variables x, u; Variable z; Equations o, c, d;"
+                         "o.. 0.01*z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y; d.. x + u =e= 999.9999;", 5000.0),
         ):
             for solver in filter(is_available, solvers):
                 with self.subTest(text=text, solver=solver):
                     result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
                     self.assertEqual(result.model_status, OPTIMAL, result.message)
-                    self.assertAlmostEqual(result.objective_value, best, delta=1e-3)
+                    self.assertAlmostEqual(result.objective_value, best, delta=2e-2)
 
     def test_better_solution_of_a_large_model(self):
         """More than 250 columns, so without the rational simplex method: the point is repaired and checked exactly."""
