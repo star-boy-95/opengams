@@ -567,17 +567,19 @@ class _Claim:
         return True
 
     def strict_rows(self, x: Sequence[float]) -> bool:
-        """Only continuous terms can excuse rounding, and never a significant fraction of an integer step."""
+        """Only continuous terms can excuse rounding, and only if a change of any variable by 1e-9 makes up for it.
+
+        In 1e-5*u =e= t - 3e10*y an error of 1e-5 is one unit of u.
+        """
         values = list(map(Fraction, x))
         for sense, (const, line) in self.cuts:
             error = const + sum(c * values[j] for j, c in line.items())
             if not error or sense != EqSense.EQ and _has_valid_sign(sense, -error):
                 continue
             continuous = sum(abs(c * values[j]) for j, c in line.items() if j not in self.integers)
-            steps = [abs(c) for j, c in line.items() if j in self.integers]
-            smallest = min(steps or list(map(abs, line.values())), default=0)
-            # Four machine epsilons are 2**-50. Keep both comparisons rational.
-            if abs(error) * 2**50 > continuous or abs(error) * 10**9 > smallest:
+            smallest = min((abs(c) for c in line.values() if c), default=0)
+            # Four machine epsilons are 2**-50. Keep both comparisons rational. An error of the objective is counted in recheck.
+            if abs(error) * 2**50 > continuous or self.goal not in line and abs(error) * 10**9 > smallest:
                 return False
         return True
 
@@ -622,13 +624,15 @@ class _Claim:
         value = result.primal[goal]
         moves = {j: round(result.primal[j]) - result.primal[j] for j in self.integers if result.primal[j] != round(result.primal[j])}
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
-        floor = 1e-9 * max(1.0, abs(value))
+        floor, varying = 1e-9 * max(1.0, abs(value)), 0.0
         if len(rows) == 1 and rows[0].sense == EqSense.EQ and goal not in self.integers:
             line = rows[0].linear_coeffs
             moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
-            # An improvement must exceed the rounding of the objective's own terms, but a constant does not hide it.
+            # An improvement must exceed the rounding of the objective's own terms, and what strict_rows allows the variables.
             terms = abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())
-            floor = max(1e-9 * max(1.0, abs(value - rows[0].rhs / line[goal])), 4e-15 * terms / abs(line[goal]))
+            cost = max((abs(c) for j, c in line.items() if j != goal), default=0.0)
+            varying = abs(value - rows[0].rhs / line[goal])
+            floor = max(1e-9 * max(1.0, varying), (4e-15 * terms + 1e-8 * cost) / abs(line[goal]))
         rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
         tolerance = max(self.optca, self.optcr * abs(value), floor)
         fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > 1e-6
@@ -644,7 +648,8 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
-                fake = abs(best[goal] - value) > tolerance if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
+                # A constant that offsets the costs does not make their rounding a contradiction.
+                fake = abs(best[goal] - value) > max(tolerance, self.optcr * varying) if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
         if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:

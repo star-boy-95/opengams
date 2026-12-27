@@ -882,6 +882,20 @@ class ProofTests(unittest.TestCase):
                 self.assertEqual(result.model_status, OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, 1000.0 if "=l= 1000" in text else 1.0, delta=1e-3)
 
+    def test_better_only_by_a_magnified_rounding_error(self):
+        """1e-5 of 3e10 is one unit of u. And 49.9999 for 50 = 1000 - 950 is no contradiction."""
+        many = "Set i /1*251/; Positive Variable w(i); Binary Variable y;"
+        for solvers, text, best in (
+            (("highs", "glpk"), many + "Variables z, t, u; Equations o, v; u.lo = -1; t.lo = 3e10; v.. 1e-5*u =e= t - 3e10*y; o.. z =e= 1000*u + sum(i, w(i));", 0.0),
+            (("highs", "scipy", "glpk"), many + "Positive Variables x, u; Variable z; Equations o, c, d; o.. z =e= -950 + 1000*y + 2*u + sum(i, w(i)); c.. x =l= 1000*y;"
+                    "d.. x + u =e= 999.9999;", 50.0),
+        ):
+            for solver in filter(is_available, solvers):
+                with self.subTest(text=text, solver=solver):
+                    result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
+                    self.assertEqual(result.model_status, OPTIMAL, result.message)
+                    self.assertAlmostEqual(result.objective_value, best, delta=1e-3)
+
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""
         variables = [VariableIR(0, "z", ())]
