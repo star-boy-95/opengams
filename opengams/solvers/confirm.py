@@ -12,7 +12,7 @@ import math
 import time
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any, Optional, Union
+from typing import Any, Mapping, Optional, Union
 
 from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, SolveResult, SolveStatus
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar
@@ -205,11 +205,24 @@ class _Model:
         return (np.array([float(value - Fraction(v.lower)) if v.lower > -math.inf else math.inf for value, v in pairs]),
                 np.array([float(Fraction(v.upper) - value) if v.upper < math.inf else math.inf for value, v in pairs]))
 
-    def room(self, x: list[Fraction], col: int, slope: Fraction) -> Fraction:
-        """How far the variable can go against the slope: to its bound, but not further than by 1 or its size."""
+    def gain(self, x: list[Fraction], col: int, slope: Fraction) -> Fraction:
+        """Maximum decrease of the Lagrangian in this coordinate over its entire interval."""
+        if not slope:
+            return _ZERO
+        steep, square = abs(slope), self.squares.get(col, _ZERO)
         bound = self.variables[col].lower if slope > 0 else self.variables[col].upper
-        reach = max(_ONE, abs(x[col]))
-        return min(reach, abs(x[col] - Fraction(bound))) if math.isfinite(bound) else reach
+        if math.isfinite(bound):
+            distance = abs(x[col] - Fraction(bound))
+            if 2 * square * distance <= steep:
+                return distance * (steep - square * distance)
+        if not square:
+            raise _Unproven  # the Lagrangian is unbounded in the direction of descent
+        return steep * steep / (4 * square)
+
+    def tolerance(self, x: list[Fraction]) -> Fraction:
+        """A share of the objective without its constant, never more than 1e-7."""
+        value = sum(c * x[i] for i, c in self.slopes.items()) + sum(c * x[i] ** 2 for i, c in self.squares.items())
+        return min(_ONE, abs(value)) / 10**7
 
 
 def _solve_steps(
@@ -220,6 +233,7 @@ def _solve_steps(
     Costs of twice the length are those of a step up and of one down. Then rows that do not hold must do so afterwards;
     otherwise they keep what they miss.
     """
+    deadline = time.perf_counter() + seconds
     import numpy as np
 
     highspy = import_in_thread("highspy")
@@ -251,8 +265,11 @@ def _solve_steps(
     for name in ("primal_feasibility_tolerance", "dual_feasibility_tolerance"):
         solver.setOptionValue(name, 1e-10)
     solver.setOptionValue("small_matrix_value", 1e-12)
-    solver.setOptionValue("time_limit", seconds)
     solver.passModel(lp)
+    remaining = deadline - time.perf_counter()
+    if remaining <= 0:
+        raise _Unproven
+    solver.setOptionValue("time_limit", remaining)
 
     def run() -> None:
         solver.run()
@@ -319,38 +336,145 @@ def _multipliers(
 @dataclass
 class _Proof:
     x: list[Fraction]
-    tolerance: float
+    tolerance: Fraction
     multipliers: dict[int, Fraction]
     reduced_costs: _Slopes
 
 
+def _eliminate(
+    equations: list[tuple[_Slopes, Fraction]], point: _Slopes, room: dict[int, float], deadline: float,
+    *, allow_roundoff: bool = False,
+) -> None:
+    """Solve sparse linear equations exactly, preserving non-pivot coordinates.
+
+    Prefer columns with room to move. The choice is heuristic, but a small pivot
+    never counts as zero. In particular a tiny residual on nearly dependent rows
+    is no evidence of feasibility. Only a redundant primal row can tolerate a
+    change in its constant, never a stationarity equation for a free variable.
+    """
+    pivots: dict[int, tuple[int, _Slopes, Fraction]] = {}
+    for slopes, constant in equations:
+        if time.perf_counter() >= deadline:
+            raise _Unproven
+        rhs = constant
+        terms = slopes.copy()
+        while terms:
+            used = min((i for i in terms if i in pivots), key=lambda i: pivots[i][0], default=None)
+            if used is None:
+                break
+            _, row, value = pivots[used]
+            factor = terms.pop(used)
+            rhs -= factor * value
+            for i, c in row.items():
+                new = terms.get(i, _ZERO) - factor * c
+                if new:
+                    terms[i] = new
+                else:
+                    terms.pop(i, None)
+        if not terms:
+            if rhs:
+                # The coefficients cancelled exactly. Totals formed by different
+                # sums can differ by roundoff. Allow that once, relative to this
+                # row's RHS and also bounded absolutely in the original units.
+                if not allow_roundoff or abs(rhs) > min(_ONE, abs(constant)) / 10**13:
+                    raise _Unproven
+                allow_roundoff = False
+            continue
+        pivot = max(terms, key=lambda i: abs(float(terms[i])) * room.get(i, 1.0))
+        scale = terms.pop(pivot)
+        pivots[pivot] = len(pivots), {i: c / scale for i, c in terms.items()}, rhs / scale
+    for i, (_, row, rhs) in reversed(pivots.items()):
+        point[i] = rhs - sum(c * point.get(j, _ZERO) for j, c in row.items())
+
+
+def _feasible(model: _Model, x: list[Fraction], deadline: float) -> list[Fraction]:
+    """Get an exactly feasible witness. Add violated inequalities to the active set."""
+    room = {i: min(float(v) - var.lower, var.upper - float(v)) for i, (var, v) in enumerate(zip(model.variables, x))}
+    rows = [(row.slopes, -row.constant) for row in model.rows.values() if row.sense == EqSense.EQ]
+    for _ in range(4):
+        point = dict(enumerate(x))
+        _eliminate(rows, point, room, deadline, allow_roundoff=True)
+        y = [point[i] for i in range(len(x))]
+        count = len(rows)
+        for i, (var, value) in enumerate(zip(model.variables, y)):
+            if not var.lower <= value <= var.upper:
+                rows.append(({i: _ONE}, Fraction(var.lower if value < var.lower else var.upper)))
+        for row in model.rows.values():
+            if row.sense != EqSense.EQ and row.violation(y) > 0:
+                rows.append((row.slopes, -row.constant))
+        if count == len(rows):
+            return y
+    raise _Unproven
+
+
+def _balance(model: _Model, duals: _Slopes, deadline: float) -> None:
+    """Floating marginals can leave an arbitrarily small slope on a free column.
+    Any such slope gives an infinite duality gap. Enforce stationarity there exactly.
+    """
+    columns: dict[int, _Slopes] = {
+        v.col: {} for v in model.variables if v.col not in model.squares and v.col != model.col
+        and not math.isfinite(v.lower) and not math.isfinite(v.upper)
+    }
+    for index, row in model.rows.items():
+        for col, value in row.slopes.items():
+            if col in columns and (row.sense == EqSense.EQ or index in duals):
+                columns[col][index] = value
+    _eliminate([(terms, model.slopes.get(i, _ZERO)) for i, terms in columns.items()], duals, {}, deadline)
+
+
 def _prove(model: _Model, primal: list[float], seconds: float) -> Union[_Proof, list[float], None]:
-    """The proof that the point is optimal. Without one, a point that is closer to an optimum, or None."""
+    """Bound the gap at an exactly feasible point and at its floating representation."""
+    deadline = time.perf_counter() + seconds
     x = model.bounded(primal)
     missed = max((row.missed(x) for row in model.rows.values()), default=_ZERO)
     if missed > _FEASIBLE:
         return _repair(model, x, seconds) if missed < Fraction(1, 1000) else None
+    try:
+        x = _feasible(model, x, deadline)
+    except _Unproven:
+        return None
     costs = model.costs(x)
-    # What the objective changes when a variable changes by its size: a tiny objective must not pass for a flat one
-    size = max((float(abs(cost * x[col]) + model.squares.get(col, _ZERO) * x[col] ** 2) for col, cost in costs.items()), default=0.0)
-    tolerance = 1e-7 * min(1.0, size)
-    multipliers = _multipliers(model, x, costs, tolerance, seconds)
+    tolerance = model.tolerance(x)
+    left = deadline - time.perf_counter()
+    if left <= 0:
+        return None
+    multipliers = _multipliers(model, x, costs, float(tolerance), left)
     if multipliers is None:
         return None
+    _balance(model, multipliers, deadline)
+    gap = _ZERO
     for index, value in multipliers.items():
-        _add(costs, model.rows[index].slopes, -value)
-    # By weak duality, no point that satisfies the rows is better by more than the sum of these parts. Each is exact but
-    # for its last digits, and none is negative, so nothing cancels
-    gap = [abs(float(value * model.rows[index].value(x)[0])) for index, value in multipliers.items()]
+        row = model.rows[index]
+        if (row.sense == EqSense.LE and value > 0) or (row.sense == EqSense.GE and value < 0):
+            return None
+        _add(costs, row.slopes, -value)
+        gap += abs(value * row.value(x)[0])
+    # Weak duality bounds the gain over all feasible points, even when the LP
+    # searched for multipliers only in a small neighborhood.
     for col, cost in costs.items():
-        steep, room, square = abs(cost), model.room(x, col, cost), model.squares.get(col, _ZERO)
-        # Along a curved objective the slope gains less, and nothing beyond the bottom
-        gap.append(float(steep * room - square * room * room if 2 * square * room <= steep else steep * steep / (4 * square)))
-    return None if math.fsum(gap) > tolerance else _Proof(x, tolerance, multipliers, costs)
+        # Round each contribution upwards to a common denominator. Adding
+        # thousands of unrelated rational denominators directly can be costly.
+        gap += Fraction(math.ceil(model.gain(x, col, cost) * (1 << 100)), 1 << 100)
+        if gap > tolerance:
+            return None
+    return None if gap > tolerance else _Proof(x, tolerance - gap, multipliers, costs)
+
+
+def _rounded(model: _Model, proof: _Proof) -> list[float]:
+    """Return only the proven witness, checking the objective again after rounding."""
+    x = list(map(float, proof.x))
+    rounded = list(map(Fraction, x))
+    if any(row.missed(rounded) > _FEASIBLE for row in model.rows.values()):
+        raise _Unproven
+    value, returned = model.objective(proof.x), model.objective(rounded)
+    x[model.col] = float(returned)
+    if max(abs(Fraction(x[model.col]) - value), abs(returned - value)) > proof.tolerance:
+        raise _Unproven
+    return x
 
 
 def _solve_sharply(
-    problem: OptimizationProblem, start: list[float], local: bool, iterations: int, seconds: float
+    problem: OptimizationProblem, start: list[float], local: bool, iterations: int, deadline: float
 ) -> tuple[list[float], int]:
     """Solve once more from the start, with every variable counted by its size there and tighter tolerances.
 
@@ -363,27 +487,19 @@ def _solve_sharply(
 
     sizes = {v.col: abs(value) for v, value in zip(problem.variables, start)
              if v.col != problem.objective_col and value and v.lower < v.upper}
-    sharp = {"tol": 1e-14, "compl_inf_tol": 1e-14, "dual_inf_tol": 1e-12,
-             "acceptable_tol": 1e-11, "acceptable_dual_inf_tol": 1e-8, "acceptable_iter": 5}
+    sharp: dict[str, object] = {"tol": 1e-14, "compl_inf_tol": 1e-14, "dual_inf_tol": 1e-12,
+                                "acceptable_tol": 1e-11, "acceptable_dual_inf_tol": 1e-8, "acceptable_iter": 5}
+    options = problem.options.get("ipopt_options")
+    if isinstance(options, Mapping):
+        sharp.update(options)
     counted = replace(ipopt._in_units(problem, start, sizes), options={
         **problem.options, "iterlim": iterations, "ipopt_options": sharp})
-    with ipopt._LOCK:
-        session = ipopt._Session(counted, time.perf_counter() + seconds)
+    with ipopt._lock():
+        if time.perf_counter() >= deadline:
+            raise _Unproven
+        session = ipopt._Session(counted, deadline)
         run = session._run(np.array([v.initial for v in counted.variables]), 0.0, local)
     return [float(value) * sizes.get(col, 1.0) for col, value in enumerate(run.x)], run.iterations
-
-
-def _keep(model: _Model, proof: _Proof, primal: list[float]) -> Optional[list[Fraction]]:
-    """The solver's own numbers, if every row holds there, too, and the objective is no worse than at the proven point.
-
-    That one has all variables within their bounds, and a solver can be beyond them by 1e-8. Models that subtract such
-    values from each other get what they always got from this solver.
-    """
-    if any(max(v.lower - value, value - v.upper) > 1e-8 * max(1.0, abs(value)) for value, v in zip(primal, model.variables)):
-        return None
-    x = [Fraction(value) for value in primal]
-    worse = model.sign * (model.objective(x) - model.objective(proof.x))
-    return None if worse > proof.tolerance or any(row.missed(x) > _FEASIBLE for row in model.rows.values()) else x
 
 
 def confirm_result(problem: OptimizationProblem, result: SolveResult, elapsed: float) -> Optional[SolveResult]:
@@ -397,28 +513,39 @@ def confirm_result(problem: OptimizationProblem, result: SolveResult, elapsed: f
         return None
 
 
-def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) -> Optional[SolveResult]:
+def confirmation_budget(problem: OptimizationProblem, elapsed: float) -> float:
+    """Time left for the proof, including checks in the original equations."""
     limit = float(problem.options.get("reslim", 60.0)) - elapsed  # type: ignore[arg-type]
-    deadline = time.perf_counter() + min(max(_SECONDS, _SHARE * elapsed), limit)
+    return min(max(_SECONDS, _SHARE * elapsed), limit)
+
+
+def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) -> Optional[SolveResult]:
+    budget = confirmation_budget(problem, elapsed)
+    options = problem.options.get("ipopt_options")
+    if budget < 0.1 or isinstance(options, Mapping) and any(str(key).lower() == "max_iter" for key in options):
+        return None
+    deadline = time.perf_counter() + budget
     terms = sum(len(eq.linear_coeffs) + (len(eq.nl_node._post_order()) if eq.nl_node is not None else 0) for eq in problem.equations)
     iterations = min(int(problem.options.get("iterlim", 100000)) // 20, 100)  # type: ignore[call-overload]
+    needed = max(0.1, terms * _SECONDS_PER_TERM)
+    if deadline - time.perf_counter() < needed:
+        return None
+    try:
+        model = _Model(problem)
+    except _Unproven:
+        if problem.num_vars > 150 or problem.num_eqs > 150 or terms > 10000:
+            return None
+        from opengams.solvers.ratios import prove
+
+        return prove(problem, result, deadline)
     # The start of the model is another way to the optimum, for when the solver got lost
     starts = [(result.primal, True), ([v.initial for v in problem.variables], False)]
-    primal = found = result.primal
-    extra, repairs, solves = 0, 3, 0
-    model = None
+    primal = result.primal
+    repairs, solves = 3, 0
     while True:
         left = deadline - time.perf_counter()
-        if left < terms * _SECONDS_PER_TERM:
+        if left < needed:
             return None
-        try:
-            model = model or _Model(problem)
-        except _Unproven:
-            if problem.num_vars > 150 or problem.num_eqs > 150 or terms > 10000:
-                return None
-            from opengams.solvers.ratios import prove
-
-            return prove(problem, result, deadline)
         proof = _prove(model, primal, left) if len(primal) == problem.num_vars and all(map(math.isfinite, primal)) else None
         left = deadline - time.perf_counter()
         if isinstance(proof, _Proof):
@@ -426,20 +553,23 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         if proof is not None and repairs:
             primal, repairs = proof, repairs - 1
             continue
-        if not iterations or left <= 0 or solves == len(starts):
+        if not iterations or left < needed or solves == len(starts):
             return None
-        found, used = _solve_sharply(problem, *starts[solves], iterations, left)
-        primal, extra, repairs, solves = found, extra + used, 3, solves + 1
-    exact = _keep(model, proof, found) or proof.x
-    exact[model.col] = model.objective(exact)
-    x = [float(value) for value in exact]
+        found, used = _solve_sharply(problem, *starts[solves], iterations, deadline)
+        primal, repairs, solves = found, 3, solves + 1
+        result.iterations += used
+    if left < needed / 4:
+        return None
+    x = _rounded(model, proof)
     duals, costs = [0.0] * problem.num_eqs, [0.0] * problem.num_vars
     for row, value in [*proof.multipliers.items(), (model.home, model.sign / model.factor)]:
         duals[row] = float(model.sign * value)
     for col, value in proof.reduced_costs.items():
         costs[col] = float(model.sign * value)
-    return replace(
+    answer = replace(
         result, solve_status=SolveStatus.NORMAL_COMPLETION, model_status=ModelStatus.LOCALLY_OPTIMAL,
-        objective_value=x[model.col], primal=x, duals=duals, reduced_costs=costs, iterations=result.iterations + extra,
+        objective_value=x[model.col], primal=x, duals=duals, reduced_costs=costs, iterations=result.iterations,
         equation_levels=[eq.eval_residual(x)[0] + eq.rhs for eq in problem.equations], degenerate=False,
         message=f"{result.message}; then {'solved more sharply and ' if solves else ''}proven optimal by recomputed marginals")
+
+    return answer if time.perf_counter() < deadline and all(map(math.isfinite, answer.equation_levels + duals + costs)) else None

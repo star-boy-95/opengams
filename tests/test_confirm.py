@@ -113,6 +113,26 @@ class ProofTests(unittest.TestCase):
         ):
             self.check(model, values, False)
 
+    def test_a_small_slope_can_gain_a_lot_far_away(self):
+        for term, bounds in (
+            ("1e-8*y", ""),
+            ("1e-8*y", "y.lo = -1e12; y.up = 1e12;"),
+            ("-1e-8*y", "y.lo = 0;"),
+            ("1e-16*sqr(y-1e8)", ""),
+            ("1e-18*sqr(y) - 1e-8*y", "y.lo = 0; y.up = 1e12;"),
+        ):
+            self.check(f"Equation e; e.. z =e= sqr(x-100) + {term}; {bounds}", {"x": 100, "y": 0}, False)
+
+    def test_free_columns_require_exact_marginals(self):
+        # A floating multiplier cannot represent 1/3, and a nonzero residual on a
+        # free column would leave the Lagrangian unbounded below.
+        problem = instantiate("""Variables z,x,y; Equations e, a; e.. z =e= sqr(x-1) + y; a.. 3*y =e= x;
+            Model m /all/; solve m using nlp min z;""")
+        result = confirmed(problem, {"x": 5/6, "y": 5/18})
+        self.assertEqual(result.reduced_costs[next(v.col for v in problem.variables if v.symbol == "y")], 0.0)
+        self.check("Equations e, a; e.. z =e= sqr(x-1) + y + w; a.. 3*y + (3+1e-15)*w =e= x;",
+                   {"x": 5/6, "y": 5/18, "w": 0}, False)
+
     def test_rounding_does_not_hide_a_descent(self):
         """Floats lose the small curvature or slope next to the large one."""
         box = "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;"
@@ -155,7 +175,7 @@ class ProofTests(unittest.TestCase):
 
     def test_an_error_is_no_proof(self):
         problem = instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
-        for name in ("_Model", "_prove", "_keep"):
+        for name in ("_Model", "_prove", "_rounded"):
             with self.subTest(name), mock.patch.object(confirm, name, side_effect=RuntimeError):
                 self.assertIsNone(confirmed(problem, {"x": 0, "z": 0}))
         refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL, primal=[0.0])
@@ -163,13 +183,20 @@ class ProofTests(unittest.TestCase):
             self.assertIsNone(confirm.confirm_result(replace(problem, options={"reslim": 60.0, "iterlim": 0}), wrong, 0.0))
         self.assertIsNone(confirm.confirm_result(replace(problem, options={"reslim": "soon"}), refused, 0.0))
 
-    def test_the_numbers_of_the_solver_are_kept(self):
-        """Two cells at their bounds, as the solver leaves them. On the bounds, their sum would be exactly 0."""
-        low, up = 0.9999e-6, -0.9998e-6
-        result = self.check("Equation e; e.. z =e= sqr(x) + sqr(y) + sqr(w-1); x.lo = 1e-6; y.up = -1e-6;",
-                            {"x": low, "y": up, "w": 1, "z": 0}, True)
-        self.assertIn(low, result.primal)
-        self.assertIn(up, result.primal)
+    def test_only_the_proven_point_is_returned(self):
+        result = self.check("Equation e; e.. z =e= sqr(y-1) + 1e10*x; x.lo = 0;",
+                            {"x": -1e-10, "y": 1, "z": -1}, True)
+        self.assertEqual(result.objective_value, 0)
+        self.assertNotIn(-1e-10, result.primal)
+
+    def test_small_residuals_are_not_a_feasibility_proof(self):
+        for row in ("x + 1.00000002*y =e= 1.000002", "x + y =e= 1.0000008"):
+            problem = instantiate(f"""Variables z,x,y; Equations obj,a,b; obj.. z =e= sqr(y-1)+sqr(x);
+                a.. x+y =e= 1; b.. {row}; Model m /all/; solve m using nlp min z;""")
+            result = confirmed(problem, {"x": 0, "y": 1})
+            if result is not None:
+                self.assertIn("1.00000002", row)
+                self.assertAlmostEqual(result.objective_value, 19602, delta=0.001)
 
 
 @unittest.skipUnless(AVAILABLE and IPOPTSolver().is_available(), "requires IPOPT and highspy")
@@ -208,6 +235,30 @@ class SolveTests(unittest.TestCase):
         result = solve_problem(replace(problem, options={**problem.options, "iterlim": 2}), solver_name="ipopt")
         self.assertFalse(result.is_optimal)
         self.assertLessEqual(result.iterations, 2)
+
+    def test_an_explicit_ipopt_limit_is_preserved(self):
+        problem = instantiate("Variables z,x; Equation e; e.. z =e= sqr(x-3); Model m /all/; solve m using nlp min z;")
+        problem = replace(problem, options={**problem.options, "ipopt_options": {"max_iter": 0}})
+        result = solve_problem(problem, solver_name="ipopt")
+        self.assertFalse(result.is_optimal)
+        self.assertEqual(result.iterations, 0)
+
+    def test_a_proof_is_charged_even_when_time_runs_out(self):
+        from opengams.solvers import registry
+
+        problem = instantiate("Variables z,x; Equation e; e.. z =e= sqr(x-3); Model m /all/; solve m using nlp min z;")
+        problem = replace(problem, options={"reslim": 0.025})
+        refused = SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN, primal=[0, 3])
+        success = replace(refused, model_status=ModelStatus.LOCALLY_OPTIMAL)
+        with (
+            mock.patch.object(registry, "confirm_result", return_value=success),
+            mock.patch.object(registry, "verify_primal_feasibility", return_value=(True, [])),
+            mock.patch.object(registry, "misjudged_rows", return_value=[]),
+            mock.patch.object(registry.time, "perf_counter", side_effect=[1.0, 1.03, 1.04]),
+        ):
+            result = registry.DEFAULT_REGISTRY._confirm(problem, "ipopt", refused, 0.01)
+        self.assertIs(result, refused)
+        self.assertGreaterEqual(result.solve_time, 0.04)
 
 
 if __name__ == "__main__":

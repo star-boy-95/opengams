@@ -26,7 +26,7 @@ from opengams.ir import (
 from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
-from opengams.solvers.confirm import confirm_result
+from opengams.solvers.confirm import confirm_result, confirmation_budget
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver, recheck_minimum
@@ -412,10 +412,12 @@ class SolverRegistry:
             ):
                 return result
             proven.solve_time = elapsed + (time.perf_counter() - started)
-            if proven.solve_time > float(problem.options.get("reslim", 60.0)):  # type: ignore[arg-type]
+            if proven.solve_time > elapsed + confirmation_budget(problem, elapsed):
                 return result
         except Exception:  # an error evaluating the original equations also leaves the refusal in force
             return result
+        finally:
+            result.solve_time = elapsed + (time.perf_counter() - started)
         return proven
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
