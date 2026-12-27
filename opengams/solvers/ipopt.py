@@ -6,10 +6,9 @@ import ctypes
 import math
 import os
 import sys
-import threading
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Optional
 
@@ -35,8 +34,10 @@ from opengams.ir import (
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, remap_columns
 from opengams.solvers._ipopt_capi import (
+    InterruptibleLock,
     IpoptCProblem,
     IpoptLibraryError,
+    exceptions_recorded,
     ipopt_backend_info,
     load_ipopt_library,
 )
@@ -84,7 +85,7 @@ _THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"
 
 
 # MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: callbacks hold Python's lock.
-_LOCK = threading.RLock()
+_LOCK = InterruptibleLock()
 
 
 def _loaded_dll_handles(posix_names: tuple[str, ...], win_names: tuple[str, ...]) -> list[Any]:
@@ -249,6 +250,7 @@ class _Session:
         system = self.system
         session = self
         last = _Run(x0, {}, 0, 0.0)
+        interrupts: list[BaseException] = []
 
         class Callbacks:
             objective = staticmethod(system.objective)
@@ -271,7 +273,7 @@ class _Session:
             ) -> bool:
                 last.iterations = iter_count
                 last.regularization = regularization_size
-                return time.perf_counter() < session.deadline
+                return not interrupts and time.perf_counter() < session.deadline
 
         capi_lib = load_ipopt_library(required=False)
         if capi_lib is not None:
@@ -331,8 +333,11 @@ class _Session:
         try:
             for key, val in options.items():
                 nlp.add_option(key, val)
-            with _one_thread():
+            # IpoptCProblem records them itself; cyipopt goes on with values that were never set
+            with _one_thread(), nullcontext() if capi_lib is not None else exceptions_recorded(interrupts.append):
                 last.x, last.info = nlp.solve(x0)
+            if interrupts:
+                raise interrupts[0]
         finally:
             nlp.close()
         self.iterations += last.iterations

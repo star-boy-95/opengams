@@ -24,6 +24,7 @@ from opengams.ir import (
     SolveStatus,
     VarType,
 )
+from opengams.solvers.base import interruptible
 from opengams.solvers.duality import LinearSolver
 
 
@@ -598,8 +599,6 @@ class HiGHSSolver(LinearSolver):
                 h.setOptionValue("mip_max_nodes", int(opts["nodlim"]))
             if threads := int(opts.get("threads") or 0):  # -n leaves n processors free
                 cpus = os.cpu_count() or 1
-                # HiGHS keeps the workers of the last solve in this thread, and refuses another number of them
-                getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
                 h.setOptionValue("threads", min(threads, cpus) if threads > 0 else max(1, cpus + threads))
 
             def _check_status(st: Any, op_name: str) -> None:
@@ -652,7 +651,14 @@ class HiGHSSolver(LinearSolver):
 
             if dropped_coeff:
                 return None, None, None, True
-            h.run()
+
+            def run() -> None:
+                if threads:
+                    # HiGHS keeps the workers of the last solve in this thread, and refuses another number of them
+                    getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
+                h.run()
+
+            interruptible(run, stop=lambda: h.setOptionValue("time_limit", 0.0))
             return h.getModelStatus(), h.getSolution(), h.getInfo(), False
 
         row_scales, col_scales = ruiz_r, ruiz_c
@@ -1059,13 +1065,13 @@ class SciPySolver(LinearSolver):
                 mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
-            res = milp(
+            res = interruptible(lambda: milp(
                 c=c,
                 integrality=integrality,
                 bounds=Bounds(lo, up),
                 constraints=constraints,
                 options=mip_options,
-            )
+            ))
             return _interpret_scipy_mip_result(
                 problem,
                 res,
@@ -1112,7 +1118,7 @@ class SciPySolver(LinearSolver):
         if "iterlim" in opts and opts["iterlim"] is not None:
             lp_options["maxiter"] = int(opts["iterlim"])
 
-        res = linprog(
+        res = interruptible(lambda: linprog(
             c=c,
             A_ub=A_ub_rows or None,
             b_ub=b_ub_vals or None,
@@ -1121,7 +1127,7 @@ class SciPySolver(LinearSolver):
             bounds=list(zip(lo.tolist(), up.tolist())),
             method="highs",
             options=lp_options,
-        )
+        ))
 
         status = int(getattr(res, "status", -1))
         has_x = getattr(res, "x", None) is not None and len(res.x) == n

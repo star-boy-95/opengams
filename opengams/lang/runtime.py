@@ -419,6 +419,9 @@ class GAMSRuntime:
             with suppress(OpenGAMSError):  # what was put so far may explain the error
                 self.put.close_all()
             raise
+        except BaseException:  # Ctrl-C
+            self.grid.interrupt()
+            raise
         finally:
             left = self.grid.close()
         if left:
