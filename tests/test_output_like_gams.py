@@ -545,6 +545,23 @@ Parameter p(i,j); p(i,j) = 1;"""))
                 {**e, "key": [*map(fold_label, e["key"])]} for e in values])
             self.assertRegex(generate_listing(run_gams("Set i /'Ä', 'ä'/; display i;")), "Ä,    ä")
 
+    def test_gdx_and_ogdx_files_list_the_labels_in_the_same_order(self) -> None:
+        """The data first, then the other labels as the records bring them, wherever the program mentions a label before."""
+        for source in ("q('B') = 2; p('A') = 1; p('B') = 2;", "if(0, p('B') = 1;); p('A') = 1; p('B') = 2;",
+                       "x.up('B') = 2; p('A') = 1; p('B') = 2; x.l('C') = 1;", "Set d /C/; q('B') = 3; p('A') = 1; p('B') = 2;"):
+            for names in ("", ", q, p, x", ", p"):
+                with self.subTest(source=source, names=names), tempfile.TemporaryDirectory() as folder:
+                    run_gams(f"Parameter p(*), q(*); Variable x(*); {source}\n"
+                             f"execute_unload 'a.gdx'{names}; execute_unload 'a.ogdx.json'{names};", base_dir=folder)
+                    with GdxFile(Path(folder, "a.gdx")) as gdx:
+                        self.assertEqual(gdx.uels, json.loads(Path(folder, "a.ogdx.json").read_text(encoding="utf-8"))["labels"])
+                    gdx_sum, ogdx_sum = (
+                        run_gams(f"Set i; Parameter p(i<), s; execute_load '{file}', p; s = sum(i, ord(i) * p(i));",
+                                 base_dir=folder).params["s"].values[()] for file in ("a.gdx", "a.ogdx.json"))
+                    self.assertEqual(gdx_sum, ogdx_sum)
+                    if names != ", q, p, x":  # q brings B before A
+                        self.assertEqual(gdx_sum, 5)
+
     def test_ogdx_and_csv(self) -> None:
         data = context_to_ogdx_dict(self.ctx)
         self.assertEqual([r["key"] for r in data["variables"]["X"]["records"]][:4],
@@ -765,6 +782,27 @@ Model m / all /; solve m using mip min z;"""
             self.assertIn("log((1.0 + log_))", text)
             self.assertEqual(list(run_gams(text.partition("Solve")[0]).models), [f"{word}_"])
 
+    def test_gms_file_with_labels_that_the_preprocessor_changes(self) -> None:
+        """UG_DollarControlOptions: %name% is replaced, also between quotes."""
+        for label in ("%system.gamsrelease%", "%gams.lp%", "%1", "%sysenv.PATH%", "embeddedCode Python:", "#i", "$include x", "100%"):
+            c = Container()
+            i = Set(c, "i", records=[label, "b"], description=label)
+            x, z = Variable(c, label, "positive", [i]), Variable(c, "z")
+            low, total = Equation(c, "low", [i]), Equation(c, "total")
+            for n, element in enumerate(i):
+                low[element] = x[element] >= n + 1
+            total[()] = z == Sum(x[element] for element in i)
+            model = Model(c, f"{label}\nm", [low, total], "lp", "min", z)
+            with self.subTest(label):
+                text = model.to_gams()
+                ctx = run_gams(text)
+                self.assertAlmostEqual(ctx.solves[0].result.objective_value, 3, msg=text)
+                if ctx.sets["i"].elements:
+                    self.assertEqual(ctx.sets["i"].elements, [(label,), ("b",)])
+                problem = model.build_ir()
+                self.assertIn(f"Export: {label.lower()} m\n", export_cplex_lp(problem))
+                self.assertRegex(export_mps(problem), r"(?m)^NAME .*\nOBJSENSE$")
+
     def test_gms_file_is_complete(self) -> None:
         """A line may have 80,000 characters (UG_GAMSPrograms)."""
         c = Container()
@@ -808,6 +846,9 @@ class RefusedTest(unittest.TestCase):
             ("-1e308 to 1e308 by 1e308", 3, 1e308), ("1e308 downto -1e308 by 1e308", 3, -1e308),
             ("1e15 to 1000000000999999 by 1e6", 1, 1e15), ("1e15 downto 999999999000001 by 1e6", 1, 1e15),
             ("1e9 to 1000000000.9999995 by 1", 1, 1e9), ("1e9 downto 999999999.0000005 by 1", 1, 1e9),
+            ("3e15 to 3000000000000009 by 10", 1, 3e15), ("1e5 to 100001-1/68719476736", 1, 1e5),
+            ("1e5 to 1e5-1/68719476736", 0, None),
+            ("1e5 downto 99999+1/68719476736", 1, 1e5), ("1e14 to 100000000000000.98", 1, 1e14),
             ("0.1 to 1 by 0.3", 4, 1.0), ("1 downto 0.1 by 0.3", 4, 0.1), ("-1 to -0.1 by 0.3", 4, -0.1),
             ("0 downto -100 by 0.01", 10001, -100.0),
         ):
@@ -815,9 +856,7 @@ class RefusedTest(unittest.TestCase):
                 params = run_gams(f"Scalar n /0/, k, last; option forLim = 20000; for(k = {bounds}, n = n + 1; last = k);").params
                 self.assertEqual(params["n"].get(()), passes)
                 if passes:
-                    self.assertAlmostEqual(params["last"].get(()) / (abs(last) or 1), last / (abs(last) or 1), places=12)
-                if passes and bounds.split()[2] == f"{last:g}":  # the end is reached exactly, not as 0.9999999999999999
-                    self.assertEqual(params["last"].get(()), last)
+                    self.assertEqual(params["last"].get(()), last)  # 1, not 0.9999999999999999
         changed = run_gams("Scalar n /0/, k; for(k = 1 to 5, k = k + 2; n = n + 1);").params
         self.assertEqual(changed["n"].values[()], 5)  # the page does not say that assignments to the counter have an effect
 

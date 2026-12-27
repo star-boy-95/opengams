@@ -181,7 +181,7 @@ def export_cplex_lp(problem: OptimizationProblem, names: _Names = _full_names) -
 
     include_integrality = problem.problem_type != ProblemType.RMIP
     lines: list[str] = []
-    lines.append(f"\\ OpenGAMS LP Export: {problem.model_name}")
+    lines.append(f"\\ OpenGAMS LP Export: {' '.join(problem.model_name.split())}")
     lines.append("Minimize" if problem.sense == ObjSense.MIN else "Maximize")
     columns, rows, objective, changed = _named(problem, names, _lp_file_name)
     lines[1:1] = [f"\\ {line}" for line in ["Changed names:"] * bool(changed) + changed]
@@ -258,7 +258,7 @@ def export_mps(problem: OptimizationProblem, names: _Names = _full_names) -> str
     columns, rows, objective, changed = _named(problem, names, _mps_file_name)
     objective = objective.upper()
     lines = [f"* {line}" for line in ["Changed names:"] * bool(changed) + changed]
-    lines.append(f"NAME          {problem.model_name.upper()[:16]}")
+    lines.append(f"NAME          {' '.join(problem.model_name.upper().split())[:16]}")
     lines.append("OBJSENSE")
     lines.append(" MIN" if problem.sense == ObjSense.MIN else " MAX")
     lines.append("ROWS")

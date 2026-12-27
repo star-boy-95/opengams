@@ -245,9 +245,8 @@ def unload(
                     k: tuple(0.0 if is_eps(v) else v for v in vals)
                     for k, vals in sym.records.items()
                 }
-    write_gdx(
-        path, symbols, uels=labels.values(), compress=compress, acronyms=ctx.acronyms
-    )
+    uels = ctx.file_labels([item.target for item in items or ()]).values()
+    write_gdx(path, symbols, uels=uels, compress=compress, acronyms=ctx.acronyms)
 
 
 class ContextStore:

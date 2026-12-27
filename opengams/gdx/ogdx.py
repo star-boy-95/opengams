@@ -119,8 +119,7 @@ def context_to_ogdx_dict(
     if ctx.acronyms:
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
-    # In the order in which the program met them, which sets do not always tell; last those that only references have
-    labels = ctx.labels | {low: label for low, label in ctx.first_labels.items() if low not in ctx.labels}
+    labels = ctx.file_labels(symbols or ())  # which sets do not always tell
     if labels:
         payload["labels"] = list({low.rstrip(): label.rstrip() for low, label in labels.items()}.values())
     rank = {label: n for n, label in enumerate(labels)}

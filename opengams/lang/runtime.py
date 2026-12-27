@@ -8,10 +8,10 @@ import json
 import logging
 import math
 import os
-import sys
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
+from fractions import Fraction
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError, naming
@@ -322,6 +322,23 @@ class ExecutionContext:
         for n in range(len(keys[0]) if keys else 0):
             places = [place * (unknown + 1) + ranks.get(key[n], unknown) for place, key in zip(places, keys)]
         return [keys[n] for n in sorted(range(len(keys)), key=places.__getitem__)]
+
+    def file_labels(self, names: Iterable[str] = ()) -> dict[str, str]:
+        """The order of the labels in GDX and OGDX files: that of the data, then the others as the symbols to write bring them."""
+        out = dict(self.labels)
+        for name in names or [*self.sets, *self.params, *self.vars, *self.eqs]:
+            name = self.resolve_set_name(name)
+            keys: Iterable[Key] = ()
+            if name in self.sets:
+                keys = self.sets[name].elements
+            elif name in self.params:
+                keys = self.params[name].values
+            elif single := self.vars.get(name) or self.eqs.get(name):
+                single.expand(self.members)
+                keys = itertools.chain.from_iterable(single.fields())
+            for label in dict.fromkeys(itertools.chain.from_iterable(keys)):
+                out.setdefault(label, self.first_labels.get(label, label))
+        return out
 
     def full_name(self, item: Union[VariableIR, EquationIR]) -> str:
         """x(i,j) of a single variable or equation, as spelled in the program."""
@@ -748,20 +765,14 @@ class GAMSRuntime:
 
         if stmt.downto:
             step_val = -step_val
-        # Steps to the end value. They are counted once, because neighbours of 1e16 are more than a step of 0.5 apart;
-        # the tolerance only covers the rounding of the numbers and of the division, so that 0 to 100 by 0.01 reaches 100.
-        span = end_val - start_val
-        steps = span / step_val if math.isfinite(span) else end_val / step_val - start_val / step_val
-        rounding = 2 * math.ulp(max(abs(start_val), abs(end_val))) / abs(step_val) + 4 * sys.float_info.epsilon * abs(steps)
-        rounding = min(rounding, 0.1)  # less than a step, whatever the size
+        # Exact arithmetic with the decimal numbers as written, in units of 1/scale: 0 to 100 by 0.01 reaches 100
+        numbers = [Fraction(repr(float(value))) for value in (start_val, end_val, step_val)]
+        scale = math.lcm(*[number.denominator for number in numbers])
+        start, end, step = [int(number * scale) for number in numbers]
         max_iters = self._loop_limit
         iters = 0
-        while iters <= steps + rounding:
-            cur = start_val + iters * step_val
-            if iters and abs(steps - iters) <= rounding:
-                cur = end_val
-            elif not math.isfinite(cur):  # only on the way
-                cur = 2 * (start_val / 2 + iters * (step_val / 2))
+        for unit in range(start, end + (1 if step > 0 else -1), step):
+            cur = unit / scale
             iters += 1
             if iters > max_iters:
                 raise EvaluationError(
