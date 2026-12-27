@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 - `opengams manage run --jobs 2` (or `-j 2`) runs independent scenarios and sensitivity draws at the same time, each in its own process with its own copy of the baseline scratch files. The default stays one after the other. See the [guide](docs/MANAGE_GUIDE.md#run-scenarios-at-the-same-time--j). Refs #91.
+- Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current data at every solve. OpenGAMS-created dictionaries for bounds, levels, marginals and parameter records now use one lowercase tuple per key (#115).
 
 ### Changed
 
@@ -34,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `opengams manage setup --source-dir` recognizes the pinned MANAGE-WB files and records their commit instead of `local-source`.
 - `opengams studio` and `opengams manage ui` print their address at once when the output goes to a file.
 - New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
+- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 
 ## [0.4.1] - 2026-12-27
 
