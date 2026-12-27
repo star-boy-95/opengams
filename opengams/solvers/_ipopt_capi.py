@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from opengams.errors import SolverError
-from opengams.solvers.base import import_in_thread
+from opengams.solvers.base import import_in_thread, interruptible
 
 # ---------------------------------------------------------------------------
 # IpStdCInterface C ABI types
@@ -382,8 +382,12 @@ def _try_load_bundled() -> tuple[Optional[BoundIpoptLibrary], Optional[str]]:
     """Attempt to load libipopt from the companion ``opengams_ipopt`` wheel package."""
     if not _has_module("opengams_ipopt"):
         return None, None
+    return interruptible(_load_bundled, bool)  # an interrupt in it can leave a lock of the package locked
+
+
+def _load_bundled() -> tuple[Optional[BoundIpoptLibrary], Optional[str]]:
     try:
-        pkg = import_in_thread("opengams_ipopt")
+        pkg = importlib.import_module("opengams_ipopt")
     except Exception as exc:
         return None, f"opengams_ipopt import failed: {exc}"
 

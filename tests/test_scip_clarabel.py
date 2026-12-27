@@ -8,6 +8,7 @@ Live solver tests run automatically whenever pyscipopt and/or clarabel+scipy are
 from __future__ import annotations
 
 import math
+import sys
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -461,8 +462,11 @@ class TestSCIPUnit(unittest.TestCase):
             clarabel_mod._CLARABEL_AVAILABLE = None
             with (
                 mock.patch("importlib.util.find_spec", return_value=object()),
+                mock.patch.dict("sys.modules"),
                 mock.patch("opengams.solvers.base.importlib.import_module", side_effect=_failing_import),
             ):
+                sys.modules.pop("pyscipopt", None)
+                sys.modules.pop("clarabel", None)
                 self.assertFalse(SCIPSolver().is_available())
                 self.assertFalse(ClarabelSolver().is_available())
                 # Second call uses cached False without re-importing

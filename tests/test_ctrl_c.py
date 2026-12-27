@@ -415,18 +415,22 @@ run_gams(source)
 import signal
 from opengams.solvers.base import InterruptibleLock
 lock = InterruptibleLock()
-signal.signal(signal.SIGALRM, signal.default_int_handler)
+left = []
+def interrupt(*_):
+    if armed:
+        raise KeyboardInterrupt
+signal.signal(signal.SIGALRM, interrupt)
 for n in range(3000):
+    armed = True
     try:
         signal.setitimer(signal.ITIMER_REAL, 1e-6 * (1 + n % 60))
-        try:
-            for _ in range(2000):
-                with lock:
-                    pass
-        finally:
-            signal.setitimer(signal.ITIMER_REAL, 0)
+        while True:
+            with lock:
+                pass
     except KeyboardInterrupt:
-        assert not lock._is_owned(), n
+        armed = False  # a late one goes nowhere
+        left.append(lock._is_owned())
+assert left == [False] * 3000
 """], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)
 
