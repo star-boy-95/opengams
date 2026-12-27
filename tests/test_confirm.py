@@ -147,6 +147,22 @@ class ProofTests(unittest.TestCase):
         self.check(source, {"x": 0.479, "y": 0.521, "z": 1e-8 * (0.479**2 + 2 * 0.521**2)}, False)
         self.check(source, {"x": 2 / 3, "y": 1 / 3, "z": 2e-8 / 3}, True)
 
+    def test_rows_that_hold_at_any_value_must_be_linear(self):
+        """Else they can be undefined at the point, and then main refuses it."""
+        for row, holds in (("log(-x) =l= inf", False), ("sqrt(x-2) =g= -inf", False), ("1/(x-1) =l= inf", False),
+                           ("log(-x) =n= 0", False), ("sqr(x) =l= inf", False), ("2*x =l= inf", True), ("2*x =n= 0", True)):
+            self.check(f"Equations e, c, f; e.. z =e= sqr(x); c.. x =e= 1; f.. {row};", {"x": 1, "z": 1}, holds)
+
+    def test_an_error_is_no_proof(self):
+        problem = instantiate("Variables z, x; Equation e; e.. z =e= sqr(x); Model m /all/; Solve m using NLP min z;")
+        for name in ("_Model", "_prove", "_keep"):
+            with self.subTest(name), mock.patch.object(confirm, name, side_effect=RuntimeError):
+                self.assertIsNone(confirmed(problem, {"x": 0, "z": 0}))
+        refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL, primal=[0.0])
+        for wrong in (refused, replace(refused, primal=[float("nan")] * problem.num_vars)):
+            self.assertIsNone(confirm.confirm_result(replace(problem, options={"reslim": 60.0, "iterlim": 0}), wrong, 0.0))
+        self.assertIsNone(confirm.confirm_result(replace(problem, options={"reslim": "soon"}), refused, 0.0))
+
     def test_the_numbers_of_the_solver_are_kept(self):
         """Two cells at their bounds, as the solver leaves them. On the bounds, their sum would be exactly 0."""
         low, up = 0.9999e-6, -0.9998e-6

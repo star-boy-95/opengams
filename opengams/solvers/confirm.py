@@ -14,7 +14,6 @@ from dataclasses import dataclass, replace
 from fractions import Fraction
 from typing import Any, Optional, Union
 
-from opengams.errors import OpenGAMSError
 from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, SolveResult, SolveStatus
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar
 from opengams.solvers.base import import_in_thread, interruptible
@@ -163,14 +162,18 @@ class _Model:
 
     def __init__(self, problem: OptimizationProblem) -> None:
         self.variables, self.col = problem.variables, problem.objective_col
-        self.rows = {eq.row: _read(eq) for eq in problem.equations if eq.sense != EqSense.FREE}
+        # Rows that hold at any value, as with =l= inf, are read, too: one that is not linear can be undefined at the point
+        rows = {eq.row: _read(eq) for eq in problem.equations}
+        self.rows = {index: row for index, row in rows.items() if row.sense != EqSense.FREE}
         users = [row for row, data in self.rows.items() if self.col in data.slopes or self.col in data.squares]
         goal = self.variables[self.col]
         if len(users) != 1 or math.isfinite(goal.lower) or math.isfinite(goal.upper):
             raise _Unproven
         self.home = users[0]  # this row only gives the objective variable its value
         self.goal = goal = self.rows.pop(self.home)
-        if goal.sense != EqSense.EQ or self.col in goal.squares or any(row.squares for row in self.rows.values()):
+        if goal.sense != EqSense.EQ or self.col in goal.squares or any(
+            row.squares for index, row in rows.items() if index != self.home
+        ):
             raise _Unproven
         self.factor = goal.slopes.pop(self.col)
         self.sign = _ONE if problem.sense == ObjSense.MIN else -_ONE
@@ -384,7 +387,17 @@ def _keep(model: _Model, proof: _Proof, primal: list[float]) -> Optional[list[Fr
 
 
 def confirm_result(problem: OptimizationProblem, result: SolveResult, elapsed: float) -> Optional[SolveResult]:
-    """The result with a proof that it is optimal, perhaps after a last short solve from there. None without proof."""
+    """The result with a proof that it is optimal, perhaps after a last short solve from there. None without proof.
+
+    Whatever goes wrong here is no proof either, so the caller keeps the result that it has.
+    """
+    try:
+        return _confirm(problem, result, elapsed)
+    except Exception:
+        return None
+
+
+def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) -> Optional[SolveResult]:
     limit = float(problem.options.get("reslim", 60.0)) - elapsed  # type: ignore[arg-type]
     deadline = time.perf_counter() + min(max(_SECONDS, _SHARE * elapsed), limit)
     terms = sum(len(eq.linear_coeffs) + (len(eq.nl_node._post_order()) if eq.nl_node is not None else 0) for eq in problem.equations)
@@ -393,34 +406,31 @@ def confirm_result(problem: OptimizationProblem, result: SolveResult, elapsed: f
     starts = [(result.primal, True), ([v.initial for v in problem.variables], False)]
     primal = found = result.primal
     extra, repairs, solves = 0, 3, 0
-    try:
-        model = None
-        while True:
-            left = deadline - time.perf_counter()
-            if left < terms * _SECONDS_PER_TERM:
-                return None
-            model = model or _Model(problem)
-            proof = _prove(model, primal, left) if len(primal) == problem.num_vars and all(map(math.isfinite, primal)) else None
-            left = deadline - time.perf_counter()
-            if isinstance(proof, _Proof):
-                break
-            if proof is not None and repairs:
-                primal, repairs = proof, repairs - 1
-                continue
-            if not iterations or left <= 0 or solves == len(starts):
-                return None
-            found, used = _solve_sharply(problem, *starts[solves], iterations, left)
-            primal, extra, repairs, solves = found, extra + used, 3, solves + 1
-        exact = _keep(model, proof, found) or proof.x
-        exact[model.col] = model.objective(exact)
-        x = [float(value) for value in exact]
-        duals, costs = [0.0] * problem.num_eqs, [0.0] * problem.num_vars
-        for row, value in [*proof.multipliers.items(), (model.home, model.sign / model.factor)]:
-            duals[row] = float(model.sign * value)
-        for col, value in proof.reduced_costs.items():
-            costs[col] = float(model.sign * value)
-    except (_Unproven, ImportError, RecursionError, OpenGAMSError, ArithmeticError, ValueError):
-        return None
+    model = None
+    while True:
+        left = deadline - time.perf_counter()
+        if left < terms * _SECONDS_PER_TERM:
+            return None
+        model = model or _Model(problem)
+        proof = _prove(model, primal, left) if len(primal) == problem.num_vars and all(map(math.isfinite, primal)) else None
+        left = deadline - time.perf_counter()
+        if isinstance(proof, _Proof):
+            break
+        if proof is not None and repairs:
+            primal, repairs = proof, repairs - 1
+            continue
+        if not iterations or left <= 0 or solves == len(starts):
+            return None
+        found, used = _solve_sharply(problem, *starts[solves], iterations, left)
+        primal, extra, repairs, solves = found, extra + used, 3, solves + 1
+    exact = _keep(model, proof, found) or proof.x
+    exact[model.col] = model.objective(exact)
+    x = [float(value) for value in exact]
+    duals, costs = [0.0] * problem.num_eqs, [0.0] * problem.num_vars
+    for row, value in [*proof.multipliers.items(), (model.home, model.sign / model.factor)]:
+        duals[row] = float(model.sign * value)
+    for col, value in proof.reduced_costs.items():
+        costs[col] = float(model.sign * value)
     return replace(
         result, solve_status=SolveStatus.NORMAL_COMPLETION, model_status=ModelStatus.LOCALLY_OPTIMAL,
         objective_value=x[model.col], primal=x, duals=duals, reduced_costs=costs, iterations=result.iterations + extra,
