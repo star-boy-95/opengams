@@ -332,11 +332,6 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
-def _remove_if_empty(folder: Path) -> None:
-    with suppress(OSError):
-        folder.rmdir()
-
-
 def _record_end(state: dict[str, Any], save_state: Callable[[], None], kind: Any, exc: Any, trace: Any) -> None:
     """Exit function for an ``ExitStack``: a run that was stopped is not running any more."""
     if kind and state.get("status") == "running":
@@ -2161,20 +2156,29 @@ def run_sam_sensitivity(
     """
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
-    for path in reversed([path for path in (rdir, *rdir.parents) if not path.exists()]):
-        path.mkdir(exist_ok=True)
-        _stack.callback(_remove_if_empty, path)  # after a call that wrote nothing
+    base_gdx_path = Path(baseline_gdx).resolve()
+
+    def read_baseline() -> Any:
+        if not base_gdx_path.is_file():
+            raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
+        return _extract_sector_outputs(base_gdx_path, symbol_candidates=sector_symbols)
+
+    def inputs_of_call() -> RunInputs:
+        return check_run_inputs(project_dir, country=country, to_year=to_year, scenarios=(), sam_path=sam_path, sam_sensitivity=True)
+
+    inputs = _inputs
+    if not rdir.exists():
+        read_baseline()  # a call with a wrong input makes no folder, so that none has to be removed
+        inputs = inputs or inputs_of_call()
+        rdir.mkdir(parents=True, exist_ok=True)
     check_folder = _check_folder or _stack.enter_context(hold_run(rdir, jobs))
     state = _read_state(rdir) if (rdir / STATE_FILENAME).exists() else None
-    if _inputs is not None:
-        inputs = _inputs
-    elif state is not None:
+    if inputs is None and state is not None:
         inputs = _inputs_of_run(
             _resolve_project_info(project_dir), rdir, state, country=country, to_year=to_year, sam_path=sam_path, sam_sensitivity=True,
         )
         _check_model_of_run(inputs, rdir, state)
-    else:  # a folder of the caller
-        inputs = check_run_inputs(project_dir, country=country, to_year=to_year, scenarios=(), sam_path=sam_path, sam_sensitivity=True)
+    inputs = inputs or inputs_of_call()  # a folder of the caller
     # An interrupted call has left the second one.
     finished = state is not None and "completed" in (state.get("status"), state.get("status_before_sensitivity"))
 
@@ -2190,11 +2194,7 @@ def run_sam_sensitivity(
             state["status"] = "completed"
             save(STATE_FILENAME, state)
 
-    base_gdx_path = Path(baseline_gdx).resolve()
-    if not base_gdx_path.is_file():
-        raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
-
-    nominal_outputs = _extract_sector_outputs(base_gdx_path, symbol_candidates=sector_symbols)
+    nominal_outputs = read_baseline()
     if not nominal_outputs:
         report = SamSensitivityReport(
             status="ok",
@@ -2550,7 +2550,7 @@ def run_project(
     sam_data = inputs.sam_bytes()
     fresh = True  # whether the workspace is a new one, on which no step has worked
     if resume_state is not None:
-        state = {**resume_state, "unfinished": unfinished}
+        state = {**resume_state, "unfinished": unfinished} if any(unfinished.values()) else resume_state
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
         _check_model_of_run(inputs, run_dir, state)
@@ -2576,15 +2576,16 @@ def run_project(
             state["steps"] = {}  # the steps that are left need what the others wrote into the workspace
         state["manifest_sha256"] = inputs.manifest_sha256
         state.setdefault("project_settings", project.project_config.settings.to_dict() if project.project_config is not None else None)
-        state["status"] = "running"
-        state.pop("completed_at", None)
+        if fresh:  # else the first step that is left says so: until then nothing has changed
+            state["status"] = "running"
     else:
         _check_scenario_names(project.runs_dir, safe_scenarios)
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
         try:
             check_folder = _stack.enter_context(hold_run(run_dir, jobs))
         except BaseException:
-            _remove_if_empty(run_dir)
+            with suppress(OSError):  # made by this call, under a name that no other call knows yet
+                run_dir.rmdir()
             raise
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
@@ -2740,6 +2741,12 @@ def run_project(
         parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
+    def all_results() -> dict[str, StepResult]:
+        """Of this call, and of earlier ones for steps that this call has not come to."""
+        saved = {name: StepResult.from_dict(step) for name, step in state_steps.items() if step.get("status") == "completed"}
+        known = {**{name: replace(result, resumed_from_checkpoint=True) for name, result in saved.items()}, **step_results}
+        return {name: known[name] for name, _, _ in step_plan if name in known}
+
     def current_provenance(sensitivity: Optional[SamSensitivityReport] = None) -> dict[str, Any]:
         return build_provenance(
             run_id=run_id,
@@ -2748,7 +2755,7 @@ def run_project(
             manifest_sha256=inputs.manifest_sha256,
             input_hashes=input_hashes,
             settings=resolved_settings,
-            steps={k: v.to_dict() for k, v in step_results.items()},
+            steps={k: v.to_dict() for k, v in all_results().items()},
             created_at=created_at,
             applied_patches=project.applied_patches,
             source_mode=project.source_mode,
@@ -2761,10 +2768,11 @@ def run_project(
         _publish_worker_files(result, run_dir)
 
     def record_completed(step_name: str, result: StepResult) -> None:
+        # First, as it takes a while: an interrupt must not leave a completed step with the old digest.
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
         step_results[step_name] = result
         note_options()
         state_steps[step_name] = {**result.to_dict(), "completed_at": _utc_now_iso()}
-        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
         state["updated_at"] = _utc_now_iso()
         save_state()
 
@@ -2773,13 +2781,16 @@ def run_project(
         if not kind:
             return
         finished = workers.finished() if workers and issubclass(kind, KeyboardInterrupt) else {}
-        for step_name in (name for _, name, _ in parallel_scenarios if name in finished):
-            result, completed_event = finished[step_name]
+        kept = [name for _, name, _ in parallel_scenarios if name in finished]
+        for step_name in kept:
+            result = finished[step_name][0]
             publish(result)
             record_completed(step_name, result)
-            parallel_progress(completed_event)
-        check_folder()
-        write_provenance(run_dir, current_provenance())  # also of a run that did not get to its end
+        if any(not result.resumed_from_checkpoint for result in step_results.values()):  # this call has done a step
+            check_folder()
+            write_provenance(run_dir, current_provenance())
+        for step_name in kept:
+            parallel_progress(finished[step_name][1])
 
     workers: Optional[Workers] = None
     with ExitStack() as stack:
@@ -2932,7 +2943,9 @@ def run_project(
             else:
                 _emit_progress(progress_callback, completed_event)
 
-    save_state()  # also if all steps were complete: the other files of the run change from here on
+    state["status"] = "running"  # also for a resumed run whose steps are complete; its other files change from here on
+    state.pop("completed_at", None)
+    save_state()
 
     # 6. Optional flat-valley SAM sensitivity (informational finding only)
     sensitivity_report: Optional[SamSensitivityReport] = None

@@ -1156,6 +1156,7 @@ $endif
         run, pids = self._start_blocked_run()
         if os.name != "nt":
             os.kill(run.pid, signal.SIGSTOP)  # so that it cannot clean up after the workers
+            os.waitpid(run.pid, os.WUNTRACED)  # until it has really stopped
         workers, programs = pids[::2], pids[1::2]
         for pid in (*workers, run.pid):
             os.kill(pid, 9)
@@ -1480,6 +1481,101 @@ $endif
             run_sam_sensitivity(self.project, self.project / "not" / "there", baseline_gdx=self.project / "missing.gdx")
         self.assertFalse((self.project / "not").exists())
 
+    def test_two_calls_into_the_same_new_folder(self) -> None:
+        from opengams.manage import runner
+
+        baseline = run_project(self.project, scenarios=(), **self.options).baseline_gdx
+        hold = runner.hold_run
+
+        def hold_together(*args: Any) -> Any:
+            barrier.wait(60)
+            return hold(*args)
+
+        def call(folder: Path, jobs: int) -> None:
+            try:
+                run_sam_sensitivity(self.project, folder, baseline_gdx=baseline, country="SYN", to_year=2015,
+                                    num_perturbations=1, jobs=jobs)
+                ended.append("ok")
+            except Exception as exc:
+                ended.append(str(exc).partition(" on ")[0])
+
+        for jobs in (1, 2):
+            for number in range(4):
+                barrier, ended = threading.Barrier(2), []
+                folder = self.project / "elsewhere" / f"{jobs}-{number}"
+                threads = [threading.Thread(target=call, args=(folder, jobs)) for _ in range(2)]
+                with mock.patch.object(runner, "hold_run", hold_together):
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join()
+                self.assertIn("ok", ended)
+                self.assertLessEqual(set(ended), {"OpenGAMS already works", "ok"})  # one can start after the other
+                self.assertTrue((folder / "sam_sensitivity.json").exists())
+
+    def test_interrupt_before_any_step_changes_nothing(self) -> None:
+        options = dict(self.options, to_year=2015)
+        complete = run_project(self.project, scenarios=("one", "two"), sam_sensitivity=True, sensitivity_perturbations=1,
+                               **options)
+        self.assertEqual(len(json.loads((complete.run_dir / PROVENANCE_FILENAME).read_text())["steps"]), 4)
+
+        def files() -> dict[Path, bytes]:
+            return {path: path.read_bytes() for path in complete.run_dir.rglob("*") if path.is_file()}
+
+        def interrupt(event: ProgressEvent) -> None:
+            if event.event == "step_skipped" and event.step == step:
+                raise KeyboardInterrupt
+
+        before = files()
+        for jobs in (1, 2):
+            for step in complete.steps:
+                with self.assertRaises(KeyboardInterrupt):
+                    run_project(self.project, resume_dir=complete.run_dir, jobs=jobs, progress_callback=interrupt, **options)
+                changed = [path.name for path, content in files().items() if before.get(path) != content]
+                self.assertEqual((changed, len(files())), ([], len(before)), (jobs, step))
+
+    def test_interrupt_while_the_workspace_is_hashed(self) -> None:
+        from opengams.manage import runner
+
+        self._append_run_code("""
+$iftheni %task%==Baseline
+$echo * a file that belongs to the workspace from now on > made.inc
+$endif
+""")
+        compute = runner._compute_workspace_manifest_sha256
+
+        def interrupt(run_dir: Path, **options: Any) -> str:
+            seen.append(run_dir)
+            if len(seen) == number:
+                raise KeyboardInterrupt
+            return compute(run_dir, **options)
+
+        for number in (2, 3, 4):  # after data, the baseline and the scenario; the first one is before all steps
+            seen: list[Path] = []
+            with mock.patch.object(runner, "_compute_workspace_manifest_sha256", interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_project(self.project, scenarios=("one",), **self.options)
+            resumed = run_project(self.project, resume_dir=seen[0], **self.options)
+            self.assertEqual((resumed.status, list(resumed.scenario_gdxs)), ("completed", ["one"]))
+
+    def test_provenance_keeps_the_steps_of_earlier_calls(self) -> None:
+        self._append_run_code("""
+$iftheni %shk_file%==one
+$if not exist "../../../../fixed" $abort synthetic scenario failure
+$endif
+""")
+        (self.project / "fixed").touch()
+        run_dir = run_project(self.project, scenarios=("one", "two"), **self.options).run_dir
+        (self.project / "fixed").unlink()
+        (run_dir / "outputs" / "scenario_one.gdx").unlink()  # so that a resume repeats it
+        with self.assertRaisesRegex(OpenGAMSError, "synthetic scenario failure"):
+            run_project(self.project, resume_dir=run_dir, **self.options)
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        for steps in (state["steps"], provenance["steps"]):
+            self.assertEqual({name: step["status"] for name, step in steps.items()},
+                             {"data": "completed", "baseline": "completed", "scenario:one": "failed", "scenario:two": "completed"})
+
     @unittest.skipIf(os.name == "nt", "Windows does not rename a folder with an open file in it")
     def test_run_does_not_write_into_a_folder_that_took_its_place(self) -> None:
         ours = run_project(self.project, scenarios=("one",), **self.options).run_dir
@@ -1704,6 +1800,7 @@ $endif
         (folder / "link").symlink_to(outside)
         folder.chmod(0o500)
         folder.parent.chmod(0o500)
+        folder.parent.parent.chmod(0o500)
         _remove(self.project / "copy")
         self.assertFalse((self.project / "copy").exists())
         self.assertEqual(outside.stat().st_mode & 0o777, 0o500)
