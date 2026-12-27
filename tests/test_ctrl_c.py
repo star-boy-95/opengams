@@ -55,6 +55,10 @@ def interrupted(source, seconds):
     later = run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model q / all /; Solve q using nlp minimizing z;")
     assert later.solves[-1].result.is_optimal
 """
+# Compiled modules can turn an interrupt during their import into an ImportError
+LOAD = """
+run_gams(f"Binary Variable x; Variable z; Equation e; e.. z =e= x; Model q / all /; option mip = {solver}; Solve q using mip min z;")
+"""
 
 
 class CtrlCTests(unittest.TestCase):
@@ -106,13 +110,13 @@ class CtrlCTests(unittest.TestCase):
             with self.subTest(solver):
                 if solver not in SOLVERS:
                     self.skipTest(f"{solver} is not installed")
-                self.child("interrupted(source, 1.0)", source=MIP.format(options=f"option mip = {solver};"))
+                self.child(LOAD + "interrupted(source, 1.0)", solver=solver, source=MIP.format(options=f"option mip = {solver};"))
 
     def test_asynchronous_solves(self):
         for solver in SOLVERS & {"highs", "bnb"}:
             with self.subTest(solver):
                 options = f"option mip = {solver}, threadsAsync = 2; m.solveLink = 6; Solve m using mip minimizing z;"
-                self.child("interrupted(source, 1.0)", source=MIP.format(options=options))
+                self.child(LOAD + "interrupted(source, 1.0)", solver=solver, source=MIP.format(options=options))
 
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
