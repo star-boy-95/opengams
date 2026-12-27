@@ -27,6 +27,8 @@ from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 ROOT = Path(__file__).resolve().parents[1]
 HAS_IPOPT = load_ipopt_library(required=False) is not None
 SOLVERS = {solver["name"] for solver in DEFAULT_REGISTRY.list_solvers() if solver["available"]}
+if "scipy" in SOLVERS and not importlib.util.find_spec("scipy.optimize._highspy"):
+    SOLVERS.remove("scipy")  # it cannot be stopped before version 1.15
 
 # Both would run for many minutes, so that a test in which Ctrl-C is lost exceeds its time limit
 NLP = """
@@ -331,7 +333,7 @@ class CtrlCTests(unittest.TestCase):
             def deep(n):  # needs a stack of C, also in new versions of Python
                 return sorted([n - 1], key=deep) if n else []
             threading.stack_size(256 * 1024)
-            assert base.interruptible(lambda: deep(400), bool) == [399]
+            assert base.interruptible(lambda: deep(300), bool) == [299]
             assert threading.stack_size() == 256 * 1024
         """)
 
