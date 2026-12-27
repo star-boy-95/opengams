@@ -6,7 +6,7 @@ import logging
 import math
 import time
 from dataclasses import replace
-from typing import Optional
+from typing import Callable, Optional
 
 from opengams.errors import EvaluationError, SolverError
 from opengams.ir import (
@@ -15,7 +15,6 @@ from opengams.ir import (
     EqSense,
     EquationIR,
     STRICT_TOLERANCE,
-    SMALL_NLP,
     ModelStatus,
     ObjSense,
     OptimizationProblem,
@@ -45,7 +44,8 @@ from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import (
-    AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _least_residual, _nearby_slopes, _without_constant,
+    AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _least_residual, _least_squares,
+    _nearby_slopes, _without_constant,
 )
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
@@ -83,6 +83,7 @@ _DEFINITE = (
     ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
+SMALL_NLP = 500  # the built-in NLP solver is impractical beyond this many rows or columns
 IPOPT_FIRST_ITERS = 3000
 
 _UNSETTLED = (
@@ -251,7 +252,63 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadl
     return ""
 
 
-def _stationary(problem: OptimizationProblem, result: SolveResult) -> bool:
+def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, coef: float,
+                        active: list[tuple[EquationIR, int]], direction: dict[int, float], deadline: float) -> bool:
+    """Follow the projected gradient, restoring the active rows after each step."""
+    norm = max(map(abs, direction.values()))
+    if not math.isfinite(norm):
+        return False
+    if not norm:
+        return True
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+    direction = {j: d / norm for j, d in direction.items()}
+    radius = max(abs(x[j]) for j in direction if direction[j]) or 1.0
+    for j, d in direction.items():
+        if d:
+            v = problem.variables[j]
+            radius = min(radius, ((v.upper if d > 0 else v.lower) - x[j]) / d)
+    # Restore the starting point too. A small violation can hide the entire gain along a flat balance.
+    base = 0.0
+    for length in (0.0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.1, 0.5):
+        if time.perf_counter() >= deadline:
+            raise TimeoutError
+        trial = x[:]
+        for j, d in direction.items():
+            trial[j] += length * radius * d
+        for _ in range(4):
+            # Solve J dx = -r together so restoring a balance cannot undo a linked equation.
+            columns: dict[int, dict[int, float]] = {j: {} for j in direction}
+            errors = []
+            for i, (eq, sense) in enumerate(active):
+                residual = exact_residual(eq, trial)
+                if residual is None:
+                    return False
+                grad = eq.all_slopes(trial)
+                scale = max(abs(grad.get(j, 0.0)) for j in direction) or 1.0
+                if eq.sense != EqSense.EQ:
+                    # Stay just inside the inequality when the equalities round their shared variables.
+                    residual += sense * 4 * math.ulp(max(abs(grad.get(j, 0.0) * trial[j]) for j in direction))
+                errors.append(-residual / scale)
+                for j in direction:
+                    columns[j][i] = grad.get(j, 0.0) / scale
+            size = max(map(abs, errors))
+            if not size:
+                break
+            _, step = _least_squares([e / size for e in errors], list(columns.values()))
+            before = trial[:]
+            for j, change in zip(direction, step):
+                trial[j] += size * change
+            if trial == before:
+                break
+        if not length:
+            base = _objective(problem, trial)
+        elif (sign * (base - _objective(problem, trial)) > 64 * math.ulp(base)
+              and _admissible_trial(problem, x, trial, row, coef)):
+            return False
+    return True
+
+
+def _stationary(problem: OptimizationProblem, result: SolveResult, deadline: Optional[float] = None) -> bool:
     """Fit row and bound prices for a new candidate, then check in the original units."""
     row, coef, _ = _find_eliminable_obj_eq(problem)
     if row is None:
@@ -320,6 +377,11 @@ def _stationary(problem: OptimizationProblem, result: SolveResult) -> bool:
     residuals = _least_residual([a * weights.get(j, 0.0) for j, a in enumerate(gradient)], fit, factors)
     if len(factors) != len(fit) or not all(abs(g) <= 1e-4 for g in residuals):
         return False
+    if deadline is not None and active and len(free) > 1:
+        # The fit was in scaled coordinates. Map its residual back to a tangent step in original units.
+        direction = {j: -weights[j] * residuals[j] for j in free}
+        if not _passes_joint_check(problem, x, row, coef, active, direction, deadline):
+            return False
     duals = [0.0] * len(grads)
     duals[row] = 1 / coef
     for (eq, direction), factor in zip(active, factors):
@@ -330,7 +392,8 @@ def _stationary(problem: OptimizationProblem, result: SolveResult) -> bool:
     return True
 
 
-def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float, deadline: float) -> int:
+def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float,
+             deadline: float, count_trial: Callable[[], None]) -> None:
     """Finish a scalar solve or a two-variable allocation on its linear balance.
 
     A tiny projected gradient alone says little about distance to a flat minimum.
@@ -339,14 +402,14 @@ def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float
     free = [v.col for v in problem.variables if v.lower < v.upper and v.col != problem.objective_col]
     rows = [e for e in problem.equations if e.row != row and e.sense != EqSense.FREE]
     if len(free) not in (1, 2) or any(not e.is_linear for e in rows):
-        return 0
+        return
     i = free[0]
     direction = {i: 1.0}
     if len(free) == 2:
         # Use a binding balance in preference to a one-variable cap.
         balances = [e for e in rows if all(e.linear_coeffs.get(j) for j in free)]
         if not balances:
-            return 0
+            return
         eq = min(balances, key=lambda e: e.sense != EqSense.EQ)
         a = eq.linear_coeffs
         j = free[1]
@@ -367,7 +430,7 @@ def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float
         if eq.sense == EqSense.EQ or (eq.sense == EqSense.GE) == (change > 0):
             lo = max(lo, limit)
     if lo > hi:
-        return 0
+        return
     start = list(x)
     sign = -1 if problem.sense == ObjSense.MIN else 1
 
@@ -383,15 +446,16 @@ def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float
     g = slope(t)
     end = lo if g > 0 else hi
     if not g or t == end:
-        return 0
+        return
     distance = 1e-6 * (abs(x[i]) or 1.0)
     step = math.copysign(distance, end - t)
     bracketed = False
-    for iteration in range(1, int(problem.options["iterlim"]) + 1):
+    for _ in range(int(problem.options["iterlim"])):
         trial = (t + end) / 2 if bracketed else min(max(t + step, lo), hi)
         if bracketed and (trial in (t, end) or abs(t - end) <= math.ulp(x[i])):
             break
         h = slope(trial)
+        count_trial()
         if not h or trial == end and (h > 0) == (g > 0):
             break
         if (h > 0) != (g > 0):
@@ -402,8 +466,6 @@ def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float
     else:
         if not bracketed:
             x[:] = start
-        return int(problem.options["iterlim"])
-    return iteration
 
 
 def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, deadline: float) -> Optional[list[float]]:
@@ -864,6 +926,10 @@ class SolverRegistry:
         used = first.iterations
         restart: list[float] = []
 
+        def count_trial() -> None:
+            nonlocal used
+            used += 1
+
         def incumbent() -> SolveResult:
             if used > first.iterations:
                 first.message += f"; discarded refinement used {used - first.iterations} additional iterations"
@@ -950,7 +1016,7 @@ class SolverRegistry:
                 if budget is None:
                     break
                 trial = x[:]
-                used += _on_line(budget, trial, row, coef, timer.deadline(problem))
+                _on_line(budget, trial, row, coef, timer.deadline(problem), count_trial)
                 # A cheaper point off the feasible line must not block a correction.
                 if trial != x and (not _improves(problem, trial, x) or any(
                     _violated(eq.sense, eq.eval_residual(x)[0])
@@ -961,9 +1027,16 @@ class SolverRegistry:
                 x[problem.objective_col] = -problem.equations[row].eval_residual(x)[0] / coef
                 if first.is_optimal and not _admissible_trial(problem, first.primal, x, row, coef):
                     continue
+                if not first.is_optimal:
+                    # A retry can land on a different feasible component, much worse than the supplied start.
+                    origin = [v.initial for v in problem.variables]
+                    if (_admissible_trial(problem, x, origin, row, coef)
+                            and _improves(problem, x, origin, STRICT_TOLERANCE)):
+                        continue
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
                 if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
-                        and _stationary(problem, candidate) and not misjudged_rows(problem, x, local=True)
+                        and _stationary(problem, candidate, None if first.is_optimal else timer.deadline(problem))
+                        and not misjudged_rows(problem, x, local=True)
                         and not _optimality_failure(problem, candidate, timer.deadline(problem))):
                     continue
                 if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):

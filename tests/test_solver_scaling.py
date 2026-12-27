@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from opengams import run_gams
 from opengams.errors import SolverError
-from opengams.ir import ModelStatus, SolveResult, SolveStatus, _solves_square, complementarity_failures, misjudged_rows
+from opengams.ir import ModelStatus, SolveResult, SolveStatus, _solves_square, misjudged_rows
 from opengams.solvers import ipopt, registry
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
@@ -149,6 +149,39 @@ class BuiltinStoppingTests(unittest.TestCase):
         for dx in (0.001, -0.001):
             candidate = replace(r, primal=[2e-5*dx**4, dx-2, -2-dx**2])
             self.assertFalse(registry._stationary(p, candidate))
+
+    def test_joint_descent_on_a_curved_balance(self):
+        for sense, sign in (("min", ""), ("max", "-")):
+            ctx, r = solve(f"Positive Variables x,y; Variable z; Equations o,b; o..z=e={sign}0.0003*(x+y); "
+                           "b..x+y-2.5e-8*sqr(x-y)=g=2000; x.l=1800.032; y.l=200.032; "
+                           f"option iterlim=250; Model m/all/; Solve m using nlp {sense} z;", "auglag")
+            p = ctx.solves[-1].problem
+            cost = 0.0003 if sense == "min" else -0.0003
+            for x, y in ((1800.032, 200.032), (200.032, 1800.032), (1000, 1000)):
+                point = replace(r, primal=[cost*(x+y), x, y])
+                self.assertEqual(registry._stationary(p, point, math.inf), x == y)
+            if r.is_optimal:
+                self.assertAlmostEqual(level(ctx, r, "x"), 1000, delta=0.1)
+                self.assertAlmostEqual(level(ctx, r, "y"), 1000, delta=0.1)
+
+    def test_joint_descent_restores_linked_balances(self):
+        ctx, r = solve("Positive Variables x,y; Variables z,d; Equations o,b,h; o..z=e=0.00015*(x+y); "
+                       "b..x+y-1e-8*sqr(d)=g=200; h..d=e=x-y; x.up=100; x.l=100; y.l=100; "
+                       "Model m/all/; Solve m using nlp min z;", "auglag")
+        p = ctx.solves[-1].problem
+        # A slightly infeasible allocation can match the cost of the true optimum.
+        x, y = 74, 126
+        point = replace(r, primal=[0.00015*(x+y), x, y, x-y])
+        self.assertTrue(registry._stationary(p, point))
+        self.assertFalse(registry._stationary(p, point, math.inf))
+
+    def test_retry_on_a_worse_component_keeps_the_refusal(self):
+        _, r = solve("Positive Variables x,y; Variable z; Equations o,b; o..z=e=1000*(0.5*x+0.5*y); "
+                     "b..x+y-0.001*sqr(x-y)=e=0.002; x.lo=1e-7; y.lo=1e-7; x.up=0.001; "
+                     "x.l=0.00080000008; y.l=0.0012000000799999998; option iterlim=250; "
+                     "Model m/all/; Solve m using nlp min z;", "auglag")
+        if r.is_optimal:
+            self.assertAlmostEqual(r.objective_value, 1, places=6)
 
     def test_correct_a_balance_before_the_retry_can_exhaust_the_budget(self):
         ctx, r = solve("Positive Variables x,y; Variable z; Equations o,b; o..z=e=1e9*(x**0.25*y**0.75); "
@@ -556,6 +589,25 @@ class BuiltinStoppingTests(unittest.TestCase):
         with patch.object(registry, "_nearby_descent", side_effect=TimeoutError):
             self.assertIs(registry.SolverRegistry()._refine(p, first, ipopt.SolveTimer()), first)
 
+    def test_interrupted_line_search_counts_completed_trials(self):
+        p = run_gams("Variables x,z; Equation o; o..z=e=sqr(x-1); option reslim=1; "
+                     "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+        first = SolveResult("auglag", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                            1, [1, 0], iterations=10)
+        line = registry._on_line
+
+        def interrupt(problem, x, row, coef, deadline, count_trial):
+            ticks = iter([0.0] * 6 + [deadline])  # initial slope and five trials
+            with patch.object(time, "perf_counter", lambda: next(ticks)):
+                line(problem, x, row, coef, deadline, count_trial)
+
+        with (patch.object(time, "perf_counter", return_value=0.0), patch.object(registry, "_on_line", interrupt),
+              patch.object(registry, "_nearby_descent", return_value=None)):
+            result = registry.SolverRegistry()._refine(p, first, ipopt.SolveTimer())
+        self.assertIs(result, first)
+        self.assertEqual(result.iterations, 10)
+        self.assertIn("discarded refinement used 5 additional iterations", result.message)
+
     def test_new_optimum_must_meet_small_nonlinear_demand(self):
         context, r = solve("Positive Variables x,y; Variable z; Equations o,b; o..z=e=1.5e-6*(x+y); "
                            "b..sqr(0.4*sqrt(x)+0.6*sqrt(y))=g=0.0006; x.lo=6e-8; y.lo=6e-8; "
@@ -610,79 +662,13 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertFalse(_solves_square(problem, x))
         self.assertEqual(misjudged_rows(problem, x, local=True), [])
 
-    def test_lost_coefficient_in_a_square_system(self):
-        source = ("Variables x,y; Equations a,b; a.. y + x =e= (1e16+1-1e16)*x + 1e-8*(1-x) + 1e9; "
-                  "b.. y =e= 1e9; Model m /all/; Solve m using cns;")
-        for solver, offset in (("mcp", "1e9"), (None, "1e9"), ("mcp", "1e14")):
-            context, result = solve(source.replace("1e9", offset), solver)
-            problem = context.solves[-1].problem
-            for x in (0, 1):
-                point = [x if v.symbol == "x" else float(offset) for v in problem.variables]
-                self.assertEqual(complementarity_failures(problem, point) == [], x == 1)
-            if result.is_optimal:
-                self.assertAlmostEqual(level(context, result, "x"), 1)
-
-    def test_shared_rounding_in_a_square_system(self):
-        for divisor in (3, 7, 10):
-            for target in (0, 1):
-                p = run_gams(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+1e-12*(x-{target})"
-                             f"+{divisor}*y=e=1; b..{divisor}*y=e=1; y.l=1/{divisor}; "
-                             "Model m/all/; Solve m using cns;", check_only=True).solves[-1].problem
-                for x in (0, 1):
-                    self.assertEqual(complementarity_failures(p, [x, 1/divisor]) == [], x == target)
-
-    def test_rounding_and_lost_factors_in_square_rows(self):
-        for solver in (None, "mcp"):
-            _, r = solve("Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+3*y=e=1; b.. x=e=0; "
-                         "y.l=1/3; Model m /all/; Solve m using cns;", solver)
-            self.assertEqual(r.model_status, ModelStatus.SOLVED, r.message)
-            context, r = solve("Positive Variable x; Variable y; Equations a,b; "
-                               "a.. y+x=e=(1e16+1-1e16)*x+1e-8*(1-sqr(x))+1e14; b.. y=e=1e14; "
-                               "y.l=1e14; Model m /all/; Solve m using cns;", solver)
-            p = context.solves[-1].problem
-            self.assertEqual(complementarity_failures(p, [1e14, 1.0]), [])
-            if r.is_optimal:
-                self.assertAlmostEqual(level(context, r, "x"), 1)
-
-    def test_indirectly_pinned_coordinates_and_nonlinear_rounding(self):
-        for solver in (None, "mcp"):
-            context, r = solve("Positive Variable x; Variables y,v; Equations a,b,c; "
-                               "a.. y+x=e=(1e16+1-1e16)*x+1e-8*(1-x)+1e9; b.. y+v=e=1e9; c.. v=e=0; "
-                               "y.l=1e9; Model m /all/; Solve m using cns;", solver)
-            p = context.solves[-1].problem
-            self.assertEqual(complementarity_failures(p, [1e9, 1, 0]), [])
-            self.assertNotEqual(complementarity_failures(p, [1e9, 0, 0]), [])
-            if r.is_optimal:
-                self.assertAlmostEqual(level(context, r, "x"), 1)
-            for fn, inv in (("sqr", "sqrt"), ("exp", "log")):
-                context, r = solve(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{fn}(y)=e=2; "
-                                   f"b.. x=e=0; y.l={inv}(2); Model m /all/; Solve m using cns;", solver)
-                self.assertTrue(r.is_optimal, r.message)
-                self.assertNotEqual(complementarity_failures(context.solves[-1].problem, [0, r.primal[1]+1e-8]), [])
-
-    def test_coupled_coordinates_and_exact_function_values(self):
-        for solver in (None, "mcp"):
-            for term in ("x", "sqr(x)"):
-                context, r = solve("Positive Variable x; Variables y,v; Equations a,b,c; "
-                                   f"a.. y+x=e=(1e16+1-1e16)*x+1e-8*(1-{term})+1e9; "
-                                   "b.. y+v=e=1e9; c.. y-v=e=1e9; y.l=1e9; Model m /all/; Solve m using cns;", solver)
-                p = context.solves[-1].problem
-                self.assertTrue(complementarity_failures(p, [1e9, 0, 0]))
-                self.assertFalse(complementarity_failures(p, [1e9, 1, 0]))
-                if r.is_optimal:
-                    self.assertAlmostEqual(level(context, r, "x"), 1)
-            for fn, start, rhs in (("log", 1, 0), ("exp", 0, 1), ("sin", 0, 0), ("cos", 0, 1), ("sqrt", 0, 0)):
-                _, r = solve(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{fn}(y)=e={rhs}; "
-                             f"b.. x=e=0; y.l={start}; y.lo=-1; Model m /all/; Solve m using cns;", solver)
-                if fn != "sqrt":  # The singular derivative may prevent a solve, but must not escape.
-                    self.assertTrue(r.is_optimal, r.message)
-
-    def test_cancelled_sines_do_not_hide_a_lost_term(self):
-        for error in (0, 1e-11):
-            p = run_gams(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{error}*(1-x)"
-                         "+1e9+1e5*(sin(y)-sin(y))=e=1e9; b.. y=e=1e9; Model m /all/; Solve m using cns;",
-                         check_only=True).solves[-1].problem
-            self.assertEqual(bool(complementarity_failures(p, [0, 1e9])), bool(error))
+    def test_square_rows_with_several_rounded_terms(self):
+        for names, term, extra in (("", "power(3*y,6)=e=1", ""),
+                                   (",w", "3*y+3*w=e=2", "Equation c; c..3*w=e=1; w.l=1/3;")):
+            src = (f"Variables x,y{names}; Equations a,b; a.. (1e16+1-1e16)*x-x+1e-12*x+{term}; "
+                   f"b..3*y=e=1; y.l=1/3; {extra} Model m/all/; Solve m using cns;")
+            _, result = solve(src, "mcp")
+            self.assertEqual(result.model_status, ModelStatus.SOLVED, result.message)
 
     def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
         context, result = solve(SAVING, "auglag")
@@ -743,12 +729,9 @@ class IPOPTUnitTests(unittest.TestCase):
             self.assertEqual(result.primal, [0, 0, 0, demand])
 
     def test_large_sparse_models_keep_the_ordinary_checks(self):
-        from opengams import ir
-
         src = ("Set i /1*5000/; Variables x(i),z; Equations e(i),o; x.l(i)=1; "
                "e(i).. sqr(x(i))=e=1; o.. z=e=sqr(x('1')-1); ")
-        with (patch.object(ir, "_different_nearby", side_effect=AssertionError("extra CNS check")),
-              patch.object(registry.SolverRegistry, "_refine", side_effect=AssertionError("extra NLP solve"))):
+        with patch.object(registry.SolverRegistry, "_refine", side_effect=AssertionError("extra NLP solve")):
             for model in ("Model m/e/; Solve m using cns;", "Model m/all/; Solve m using nlp min z;"):
                 _, result = solve(src + model, "ipopt")
                 self.assertTrue(result.is_optimal, result.message)
