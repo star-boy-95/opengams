@@ -765,12 +765,13 @@ class GAMSRuntime:
 
         if stmt.downto:
             step_val = -step_val
-        # Exact arithmetic with the numbers as they are stored if they meet the end, as in 1 to 1+1/131072 by 1/131072. Otherwise
-        # a number of up to 16 digits is the decimal that was written, so that 0 to 100 by 0.01 reaches 100.
+        # Exact arithmetic. A number of up to 16 digits is the decimal that was written, so that 0 to 100 by 0.01 reaches 100.
+        # The numbers as they are stored count if only these meet the end, as in 0 to 2**-44 by 2**-46.
         values = [float(value) for value in (start_val, end_val, step_val)]
-        numbers = [Fraction(value) for value in values]
-        if (numbers[1] - numbers[0]) % numbers[2]:
-            numbers = [Fraction(repr(value)) if float(f"{value:.16g}") == value else exact for value, exact in zip(values, numbers)]
+        stored = [Fraction(value) for value in values]
+        numbers = [Fraction(repr(value)) if float(f"{value:.16g}") == value else exact for value, exact in zip(values, stored)]
+        if (numbers[1] - numbers[0]) % numbers[2] and not (stored[1] - stored[0]) % stored[2]:
+            numbers = stored
         scale = math.lcm(*[number.denominator for number in numbers])
         start, end, step = [int(number * scale) for number in numbers]
         max_iters = self._loop_limit

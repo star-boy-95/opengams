@@ -914,6 +914,8 @@ class RefusedTest(unittest.TestCase):
                     loop = f"for(k = {one!r} {word} {other!r} by {step!r}, n = n + 1; last = k);"
                     params = run_gams(f"Scalar n /0/, k, last; {loop}").params
                     self.assertEqual((params["n"].get(()), params["last"].get(())), (count + 1, other))
+        tenths = run_gams("Set i /1*5/; Parameter p(i); Scalar k; for(k = 0 to 0.4 by 0.1, p(i)$(ord(i) = round(10*k) + 1) = k);").params["p"]
+        self.assertEqual([tenths.values.get((str(i),), 0) for i in range(1, 6)], [0, 0.1, 0.2, 0.3, 0.4])  # not 0.30000000000000004
         changed = run_gams("Scalar n /0/, k; for(k = 1 to 5, k = k + 2; n = n + 1);").params
         self.assertEqual(changed["n"].values[()], 5)  # the page does not say that assignments to the counter have an effect
 
