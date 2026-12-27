@@ -851,6 +851,19 @@ class ProofTests(unittest.TestCase):
                 result = run_gams(text, solver=solver).solves[-1].result
                 self.assertEqual((result.objective_value, result.model_status), (0.0, OPTIMAL), result.message)
 
+    def test_noise_of_large_terms_is_no_contradiction(self):
+        """The terms cancel to 1e-6, but all integers are integral."""
+        for solver, text in (
+            ("scipy", "Binary Variables a, b; Positive Variable y; Variable z; Equations o, c, d; z.lo = -1; z.up = 1; c.. a + b =g= 2;"
+                      "d.. y =e= 1; o.. 0.0001*z =e= 1000000.4*a + 2000000.4*b - 3000000.8*y;"),
+            *((name, "Binary Variables a, b, y; Variable z; Equations o, c; o.. z =e= 3 - a - b - y;"
+                     "c.. 10000000000.9*a + 20000000000.5*b =e= 30000000001.4*y;") for name in ("highs", "scipy")),
+        ):
+            if is_available(solver):
+                with self.subTest(text=text, solver=solver):
+                    result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
+                    self.assertEqual((result.objective_value, result.model_status), (0.0, OPTIMAL), result.message)
+
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""
         variables = [VariableIR(0, "z", ())]

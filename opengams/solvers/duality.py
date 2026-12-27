@@ -542,23 +542,28 @@ class _Claim:
             x[col] = float(round(point[col]))
         return x
 
-    def fits(self, x: Sequence[float]) -> bool:
-        """Rounding must break a row materially, even if the whole demand is tiny."""
-        if any(not lo <= v <= hi for v, lo, hi in zip(x, self.low, self.high)):
+    def fits(self, x: Sequence[float], moves: Mapping[int, float]) -> bool:
+        """Whether the rows still hold after ``moves`` led to x. Only what is certain counts, not the noise of large terms:
+        what the moves changed, and the exact value of rows that have only integers."""
+        if any(not self.low[j] <= x[j] <= self.high[j] for j in moves if j in self.integers):
             return False
         for eq in self.used:
             line = eq.linear_coeffs
-            error = math.fsum([-eq.rhs, *(c * x[j] for j, c in line.items())])
-            if not error or eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -error):
+            shift = math.fsum(c * moves[j] for j, c in line.items() if j in moves)
+            only_integers = line.keys() <= self.integers
+            if not shift and not only_integers:
                 continue
-            if abs(error) > 1e-6:
+            error = math.fsum([-eq.rhs, *(c * x[j] for j, c in line.items())])
+            if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -error) or abs(error) <= 1e-15 * sum(abs(c * x[j]) for j, c in line.items()):
+                continue
+            violation: Union[float, Fraction] = min(abs(error), abs(shift))
+            if only_integers:
+                constant, written = written_row(eq)
+                exact = constant + sum(c * int(x[j]) for j, c in written.items())
+                violation = 0 if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -exact) else abs(exact)
+            size = abs(eq.rhs) + sum(abs(c * x[j]) for j, c in line.items() if j not in self.integers)
+            if violation > min(1e-6, 1e-3 * size):  # material even if the whole demand is tiny
                 return False
-            # Rounding an integer cannot explain a relative error in an unrelated continuous row.
-            if not self.integers.isdisjoint(line):
-                size = abs(eq.rhs) + sum(abs(c * x[j]) for j, c in line.items() if j not in self.integers)
-                rounding = 1e-15 * sum(abs(c * x[j]) for j, c in line.items())  # 0.1*a + 0.2*b =e= 0.3*y misses by 3e-17
-                if abs(error) > max(1e-3 * size, rounding):
-                    return False
         return True
 
     def strict_rows(self, x: Sequence[float]) -> bool:
@@ -585,7 +590,8 @@ class _Claim:
         if self.is_small:
             exact = self.snapped(x)
             return list(map(float, exact)) if exact else None
-        return x if self.fits(x) and self.strict_rows(x) else None
+        inside = all(lo <= v <= hi for v, lo, hi in zip(x, self.low, self.high))
+        return x if inside and self.strict_rows(x) else None
 
     def large_numbers(self) -> bool:
         """A single large term can hide a step of an integer. A long row of ordinary terms need not."""
@@ -613,20 +619,19 @@ class _Claim:
             return original
         # Count extra work only if it changes the answer.
         result = self.result = replace(original)
-        rounded = self.rounded(result.primal)
         value = result.primal[goal]
+        moves = {j: round(result.primal[j]) - result.primal[j] for j in self.integers if result.primal[j] != round(result.primal[j])}
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
         shift = 0.0
         if len(rows) == 1 and rows[0].sense == EqSense.EQ:
             line = rows[0].linear_coeffs
             shift = rows[0].rhs / line[goal]
-            # The rounded integers have their own cost: -6 where the solver has -6.000001.
-            cost = (rows[0].rhs - math.fsum(c * rounded[j] for j, c in line.items() if j != goal)) / line[goal]
-            rounded[goal] = min(max(cost, self.low[goal]), self.high[goal])
+            moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
+        rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
         floor = 1e-9 * max(1.0, abs(value - shift))
         tolerance = max(self.optca, self.optcr * abs(value), floor)
-        fake = not self.fits(rounded) or abs(value - rounded[goal]) > max(tolerance, 1e-6) or any(
-            abs(x - rounded[j]) > 1e-6 for j, x in enumerate(result.primal) if j not in self.integers and j != goal)
+        fits = self.fits(rounded, moves)
+        fake = not fits or abs(moves.get(goal, 0.0)) > 1e-6
         best = None
         interrupted = None
         if fake:
@@ -640,7 +645,7 @@ class _Claim:
                     best = self.verified(lp, strict=False)
             except (ArithmeticError, SolverError, ValueError):
                 pass
-            if best and abs(best[goal] - value) <= tolerance:
+            if best and abs(best[goal] - value) <= tolerance or not best and fits:
                 fake = False
         if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:
             until = min(self.stop, time.perf_counter() + max(BRIEF, 2 * result.solve_time))
