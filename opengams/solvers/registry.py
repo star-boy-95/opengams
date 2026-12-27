@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import time
 from dataclasses import replace
 from typing import Optional
@@ -19,10 +20,12 @@ from opengams.ir import (
     SolveResult,
     SolveStatus,
     check_constant_rows,
+    constant_objective,
     misjudged_rows,
     validate_problem,
     verify_primal_feasibility,
 )
+from opengams.lang.precise import precise_interval
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
@@ -32,7 +35,7 @@ from opengams.solvers.ipopt import IPOPT_FIRST_ITERS, IPOPTSolver, SolveTimer, r
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _least_residual
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
 
@@ -92,6 +95,134 @@ def _has_kinks(problem: OptimizationProblem) -> bool:
             if id(child) not in seen:
                 seen.add(id(child))
                 stack.append(child)
+    return False
+
+
+def _at_kink(problem: OptimizationProblem) -> Optional[SolveResult]:
+    """An interval bound can certify a nonsmooth objective even when there is no derivative at the start."""
+    if problem.num_eqs != 1 or not _has_kinks(problem):
+        return None
+    row, coef, rest = _find_eliminable_obj_eq(problem)
+    if row is None or rest is None:
+        return None
+    x = [v.initial for v in problem.variables]
+    if any(not v.lower < x[v.col] < v.upper for v in problem.variables):
+        return None
+    low, high = precise_interval(rest, [(v.lower, v.upper) for v in problem.variables])
+    bound = high if (problem.sense == ObjSense.MIN) == (coef > 0) else low
+    if bound != 0 or precise_interval(rest, x) != (0.0, 0.0):
+        return None
+    x[problem.objective_col] = 0.0
+    return SolveResult("presolve", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.0, x,
+                       [0.0] * len(x), [problem.equations[row].rhs], [1.0 / coef],
+                       message="Starting point attains the objective bound. Use DNLP for nonsmooth functions.")
+
+
+def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> str:
+    """Check the returned multipliers and point after undoing all changes of units."""
+    if result.solve_status != SolveStatus.NORMAL_COMPLETION or result.iterations > int(problem.options.get("iterlim", 100000)):
+        return "solve limit exceeded"
+    if result.solver_name == "presolve" or constant_objective(problem) is not None:
+        return ""
+    x = result.primal
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+    multipliers = result.duals
+    # Dependent equalities can leave multipliers too large to represent their sum.
+    if (max(problem.num_vars, problem.num_eqs) <= SMALL_NLP and any(math.ulp(d) > 1e-6 for d in result.duals)
+            and all(eq.sense == EqSense.EQ for eq in problem.equations)):
+        row, coef, _ = _find_eliminable_obj_eq(problem)
+        if row is not None:
+            rhs = [-g for g in result.reduced_costs]
+            rhs[problem.objective_col] += 1
+            for j, slope in problem.equations[row].all_slopes(x).items():
+                rhs[j] -= slope / coef
+            scale = max(map(abs, rhs)) or 1.0
+            rows = [(eq.all_slopes(x), math.inf) for eq in problem.equations if eq.row != row]
+            error, duals = _least_residual([g / scale for g in rhs], rows)
+            if max(map(abs, error)) > 1e-4 or len(duals) != len(rows):
+                return "dependent rows leave an uncancelled slope"
+            multipliers = [d * scale for d in duals]
+            multipliers.insert(row, 1.0 / coef)
+    terms = [[float(v.col == problem.objective_col)] for v in problem.variables]
+    for eq, dual in zip(problem.equations, multipliers):
+        if not dual or eq.sense == EqSense.FREE:
+            continue
+        if eq.sense != EqSense.EQ:
+            if sign * dual * (1 if eq.sense == EqSense.LE else -1) > 1e-6:
+                return f"wrong multiplier sign on {eq.full_name}"
+            if sign * dual * eq.eval_residual(x)[0] > 1e-4 * max(1.0, abs(dual)):
+                return f"nonzero multiplier on slack row {eq.full_name}"
+        for j, slope in eq.all_slopes(x).items():
+            terms[j].append(-dual * slope)
+    for v, column in zip(problem.variables, terms):
+        if v.lower == v.upper:
+            continue
+        j = v.col
+        grad = sign * math.fsum(column)
+        room = x[j] - v.lower if grad > 0 else v.upper - x[j]
+        if room > 1e-5 and abs(grad) > 1e-4 * max(1.0, max(map(abs, column))):
+            return f"uncancelled slope on {v.full_name}"
+    if problem.num_vars <= 16 and _nearby_descent(problem, x, sign):
+        return "feasible descent near the reported solution"
+    result.duals = multipliers
+    return ""
+
+
+def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> bool:
+    """Check both sides of kinks and flat directions, respecting bounds and linear equalities."""
+    row, coef, rest = _find_eliminable_obj_eq(problem)
+    if row is None or rest is None:
+        return False
+    base, grad = rest.eval_and_grad(x, flat=0.0)
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    rows = [eq for eq in problem.equations if eq.row != row and eq.sense != EqSense.FREE]
+    equal = [eq for eq in rows if eq.sense == EqSense.EQ]
+    pivot = None
+    if equal and equal[0].is_linear:
+        coeff = equal[0].linear_coeffs
+        pivot = max((j for j in free if coeff.get(j)), key=lambda j: abs(coeff[j]), default=None)
+        if pivot is not None:
+            free.remove(pivot)
+
+    def falls(direction: dict[int, float]) -> bool:
+        if pivot is not None:
+            direction[pivot] = -sum(coeff.get(j, 0.0) * d for j, d in direction.items()) / coeff[pivot]
+        trial = list(x)
+        for j, d in direction.items():
+            trial[j] += d
+            if not problem.variables[j].lower <= trial[j] <= problem.variables[j].upper:
+                return False
+        try:
+            value, slope = rest.eval_and_grad(trial, flat=0.0)
+            downhill = sign * sum(slope.get(j, 0.0) * d for j, d in direction.items()) / coef
+            if downhill <= 0:
+                return False
+            if sign * (value - base) / coef <= max(64 * math.ulp(base) / abs(coef), 1e-6 * min(1.0, abs(base / coef))):
+                # On a rounded plateau the derivative can still show a steepening descent.
+                start = sign * sum(grad.get(j, 0.0) * d for j, d in direction.items()) / coef
+                if value != base or not 0 < start < downhill:
+                    return False
+            trial[problem.objective_col] = -value / coef
+            return all((eq.eval_residual(trial)[0] == 0 if eq.sense == EqSense.EQ else
+                        eq.eval_residual(trial)[0] * (1 if eq.sense == EqSense.LE else -1) <= 0) for eq in rows)
+        except (ArithmeticError, EvaluationError, ValueError):
+            return False
+
+    for j in free:
+        v = problem.variables[j]
+        step = min(1e-4 * max(1.0, abs(x[j])), (v.upper - v.lower) / 2)
+        for d in (step, -step):
+            # Distinguish a flat power close to its minimum from continued descent.
+            if falls({j: d}) and (not grad.get(j) or x[j] in (v.lower, v.upper) or falls({j: 100 * d})):
+                return True
+    # Use the same angles as IPOPT when the gradient vanishes in a small model.
+    if 2 <= len(free) <= 3 and not any(grad.values()):
+        for k, j in enumerate(free):
+            for other in free[:k]:
+                for degrees in range(5, 360, 5):
+                    angle = math.radians(degrees)
+                    if falls({j: 1e-4 * math.cos(angle), other: 1e-4 * math.sin(angle)}):
+                        return True
     return False
 
 
@@ -451,7 +582,11 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        if is_auto and backend.name == "scip" and problem.problem_type in (
+        check_nlp = backend.name in ("ipopt", "auglag") and problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
+        initial = _at_kink(problem) if check_nlp and problem.num_vars <= 50 else None
+        if initial is not None:
+            result = initial
+        elif is_auto and backend.name == "scip" and problem.problem_type in (
             ProblemType.QCP, ProblemType.NLP, ProblemType.RMIQCP, ProblemType.RMINLP
         ):
             try:
@@ -528,6 +663,15 @@ class SolverRegistry:
                     f"{prefix}Post-solve feasibility gate failed "
                     f"(max violation={max_viol:.3e}): {feas_msg}"
                 )
+            elif check_nlp:
+                try:
+                    failure = _optimality_failure(problem, result)
+                except (ArithmeticError, EvaluationError, ValueError):
+                    failure = "could not evaluate the final gradient"
+                if failure:
+                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                    result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+                    result.message += f"; {failure}"
         return result
 
 

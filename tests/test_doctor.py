@@ -153,6 +153,7 @@ class TestDoctorDiagnostics(unittest.TestCase):
                 model_status=ModelStatus.LOCALLY_OPTIMAL,
                 objective_value=0.5,
                 primal=primal,
+                duals=[1.0, 1.0],
                 message="IPOPT: optimal",
             )
 
@@ -171,6 +172,7 @@ class TestDoctorDiagnostics(unittest.TestCase):
                 model_status=ModelStatus.LOCALLY_OPTIMAL,
                 objective_value=0.5,
                 primal=primal,
+                duals=[1.0, 1.0],
                 message="IPOPT: inaccurate",
             )
 

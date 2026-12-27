@@ -621,7 +621,8 @@ def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
     """Whether x passes the check of a CNS, and rightly: its tolerances follow the slopes, which floats may have wrong.
     So the rows also have to be as written at a point nearby."""
     try:
-        return (next(_square_failures(problem, x), None) is None
+        return (len(x) == problem.num_vars and all(map(math.isfinite, x))
+                and next(_square_failures(problem, x), None) is None
                 and _different_nearby(problem, x, strict=True) is None)
     except (OpenGAMSError, ArithmeticError, ValueError):
         return False
@@ -656,6 +657,7 @@ def _may_lose_coefficient(eq: EquationIR) -> bool:
 
 def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: bool = False) -> Optional[str]:
     """A lost coefficient may be invisible at x, yet set the tolerance for its own row."""
+    pinned = None
     nearby = []
     for v in problem.variables:
         value = x[v.col]
@@ -675,12 +677,24 @@ def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: 
                     # Only a small move in the column with the lost slope can excuse a residual.
                     tolerance = min(tolerance, STRICT_TOLERANCE * max(0.0, low, -high))
             differs = tolerance < STRICT_TOLERANCE
+            if differs:
+                # A value like 1/3 needs rounding room. A column fixed exactly by
+                # another row cannot move to absorb a lost coefficient.
+                if pinned is None:
+                    pinned = {j for row in problem.equations if row.sense == EqSense.EQ and row.is_linear
+                              and len(row.linear_coeffs) == 1 for j in row.linear_coeffs}
+                tolerance += sum(max(abs(a), abs(b)) * math.ulp(x[j]) for j, (a, b) in affine[1].items()
+                                 if j >= 0 and j not in pinned and problem.variables[j].lower < problem.variables[j].upper)
         else:
             tolerance = 0.0
             try:
                 value, grad = eq.eval_residual(nearby)
                 exact = exact_residual(eq, nearby)
                 differs = strict if exact is None else abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby)
+                if not strict and not differs and eq.exact is not None and (node := eq.exact()) is not None:
+                    # An unrelated large offset can mask a lost factor even at the probe.
+                    differs = loses_constants(node, lambda j: (problem.variables[j].lower, problem.variables[j].upper),
+                                              0.0, INF)
             except (OpenGAMSError, ArithmeticError, ValueError):
                 differs = strict
         if differs:

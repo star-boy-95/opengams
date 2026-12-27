@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Optional
 
-from opengams.errors import EvaluationError, OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError, SolverError
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -224,6 +224,7 @@ class _Attempt:
     result: SolveResult
     tiny_steps: bool = False  # the main run itself stopped on them, so no point was judged
     rejected: bool = False  # the descent check turned a point down, which must not get a second chance
+    exact_minimum: bool = False
 
 
 # Nested retries and solver fallbacks all exclude equation compilation from reslim.
@@ -252,9 +253,14 @@ class _Session:
         self.iterlim = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
         self.iterations = 0
         self.found_descent = False  # from a point that the descent check was asked to confirm
+        self.exact_minimum = False
         self.weak = False  # the point judged last has directions of no clear curvature
         started = time.perf_counter()
-        self.system = CompiledNLSystem(problem)
+        try:
+            self.system = CompiledNLSystem(problem)
+        except MemoryError as exc:
+            raise SolverError("Not enough memory to compile IPOPT derivatives. A product over many variables "
+                              "can have a dense Hessian. Split it into smaller products with auxiliary equations.") from exc
         elapsed = time.perf_counter() - started
         self.deadline += elapsed
         _compiled.set(_compiled.get() + elapsed)
@@ -422,9 +428,14 @@ class _Session:
             used = mult != 0
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
         residual = t.gradient(x) - lo + up
-        np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
+        terms = lam[t.jac_rows] * t.raw_jacobian(x)
+        np.add.at(residual, t.jac_cols, terms)
+        # Opposing multipliers on dependent constraints can swallow the entire objective gradient.
+        count = np.bincount(t.jac_cols, minlength=t.n)
+        magnitude = np.bincount(t.jac_cols, weights=np.abs(terms), minlength=t.n)
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
-        slope = np.abs(residual)
+        rounding = np.where(count > 1, count * np.finfo(float).eps * magnitude, 0.0)
+        slope = np.maximum(np.abs(residual), rounding)
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
         with np.errstate(all="ignore"):
             floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
@@ -754,7 +765,9 @@ class _Session:
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
             scale = np.maximum(1.0, np.abs(run.x))
             self.weak = False
-            if self._dual_bound(run, scale) <= _OBJ_TOL:
+            bound = self._dual_bound(run, scale)
+            if bound <= _OBJ_TOL:
+                self.exact_minimum = bound == 0
                 return run, True, ""
             if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                 return run, False, "limit reached before checking for descent"
@@ -780,6 +793,8 @@ class _Session:
                 starts[-1] = probe.face_start
             if descent is not None:
                 starts.insert(0, descent)
+                # A Newton step from a downhill sample can diverge or turn back to the saddle.
+                starts.extend(np.clip(run.x + step * (descent - run.x), self.lb, self.ub) for step in (0.5, 2.0))
             converged = len(starts) == 2
             solved = False
             for start in starts:
@@ -939,12 +954,16 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
     try:
         grad = eq.all_slopes(x)
     except (EvaluationError, OverflowError, ValueError):
-        return None
+        grad = {}
     size = max((abs(grad.get(j, 0.0) / coef) * max(1.0, abs(x[j])) for j in free), default=0.0)
     if size >= _TINY_OBJECTIVE:
         return None
     if rest is not None:
-        nearby = _nearby_slopes(eq, x, problem, 0.01)
+        # At a stationary point preserve the scale under permutations of the variables.
+        # Unequal steps are still needed along a flat diagonal such as (x-y)**2.
+        nearby = _nearby_slopes(eq, x, problem, 0.01, uneven=bool(size))
+        if not size and not any(nearby.get(j) for j in free):
+            nearby = _nearby_slopes(eq, x, problem, 0.01)
         size = max(size, max((abs(nearby.get(j, 0.0) / coef) * max(1.0, abs(x[j])) for j in free), default=0.0))
     if not 1e-100 < size < _TINY_OBJECTIVE:
         return None
@@ -1075,7 +1094,7 @@ class IPOPTSolver(SolverBackend):
         attempt = self._solve_in_units(problem)
         first = attempt.result
         definite = first.model_status in (ModelStatus.UNBOUNDED, ModelStatus.LOCALLY_INFEASIBLE)
-        if definite or attempt.rejected or not first.primal:
+        if definite or attempt.rejected or attempt.exact_minimum or not first.primal:
             return first
         scaled = _scaled_objective(problem, first.primal)
         if scaled is None:
@@ -1230,7 +1249,7 @@ class IPOPTSolver(SolverBackend):
         result.solve_time = time.perf_counter() - t0
         if tiny_steps:
             result.message += "; the values differ by many orders of magnitude: state the model in other units"
-        return _Attempt(result, tiny_steps, session.found_descent and not certified)
+        return _Attempt(result, tiny_steps, session.found_descent and not certified, certified and session.exact_minimum)
 
     def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:
         """Minimize the complementarity gap, then solve the equations that remain with the variables at a bound fixed.
