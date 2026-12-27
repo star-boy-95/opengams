@@ -111,6 +111,18 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertAlmostEqual(level(context, r, "x"), -0.3)
         self.assertAlmostEqual(level(context, r, "y"), -1)
 
+    def test_zero_slope_at_the_wrong_end_of_a_feasible_interval(self):
+        for sense, obj, cap, bounds, y in (
+            ("max", "2*sqr(y)-x", "3*y-x=g=-1", "y.lo=-3; y.up=0;", -1/3),
+            ("min", "x-2*sqr(y)", "3*y+x=l=0.1", "y.lo=0; y.up=3;", 0.1/3),
+        ):
+            context, r = solve(f"Variables x,y,z; Equations o,e; o.. z=e={obj}; e.. {cap}; "
+                               f"x.lo=0; x.up=3; x.l=1; {bounds} Model m /all/; Solve m using qcp {sense} z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(level(context, r, "x"), 0)
+            self.assertAlmostEqual(level(context, r, "y"), y)
+            self.assertAlmostEqual(abs(r.objective_value), 2*y*y)
+
     def test_flat_valley_and_bound_next_to_an_inequality(self):
         for objective, rows, bounds, kind, best in (
             ("-(sqr(x)*(sqr(0.3*y-x)-0.25*sqr(x))+power(x,8)+0.1*power(y,8))", "", "", "nlp", 8.25795379e-5),

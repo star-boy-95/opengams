@@ -754,8 +754,10 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         # A small derivative need not mean a small error in the last free direction.
         free = [j for j, moving in enumerate(free_mask) if moving]
-        if len(free) > 1 and not eq_constraints and ineq_constraints:
-            free = [j for j in free if lo[j] < x[j] < up[j]]
+        if converged and len(free) > 1 and not eq_constraints and ineq_constraints:
+            interior = [j for j in free if lo[j] < x[j] < up[j]]
+            # At a corner a zero slope can hide descent into the feasible interval.
+            free = interior or [j for j in free if not cur_obj_grad[j]]
         line = {free[0]: 1.0} if len(free) == 1 and not eq_constraints else {}
         if len(free) == 2 and eq_constraints and all(row.is_linear for row in eq_constraints):
             i, j = free
@@ -771,8 +773,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             try:
                 value, grad = obj_rest_node.eval_and_grad(x, flat=0.0)
                 g = -sense_sign * along(grad) / obj_eq_coef
-                if g:
-                    direction = -math.copysign(1.0, g)
+                j = free[0]
+                if g or (len(line) == 1 and x[j] in (lo[j], up[j]) and total_inner_iters < iterlim):
+                    direction = -math.copysign(1.0, g) if g else (1.0 if x[j] == lo[j] else -1.0)
                     start = list(x)
                     end = min(((up[k] if direction * d > 0 else lo[k]) - x[k]) / (direction * d)
                               for k, d in line.items())
