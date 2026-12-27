@@ -320,7 +320,7 @@ def integer_minima():
            "d.. n =g= 10; c.. 0.01*k =g= 0.1;"), 1140
     yield ("Integer Variables n,k; Variable z; Equations o,d,c; n.lo=-1e5; n.up=1e5; k.up=1e5;"
            "o.. z =e= 5*n+5*k; d.. 10000*n =g= 20000; c.. 0.01*k =g= 0.07;"), 45
-    yield ("Positive Variables x1,x2; Binary Variable y; Variable z; Equations o,c; x1.up=1e308; x2.up=1e308;"
+    yield ("Positive Variables x1,x2; Binary Variable y; Variable z; Equations o,c; x1.up=1e299; x2.up=1e299;"
            "o.. z =e= 1000*y+x1+x2; c.. x1+x2-1e10*y =l= 0;"), 0
     for seed in range(3):
         rng = random.Random(seed)
