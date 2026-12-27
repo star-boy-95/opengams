@@ -222,8 +222,10 @@ def main(argv=None):
     reports = (args.json_out, args.markdown_out)
     outputs = list(reports)
     if not (args.builtin or args.synthetic):
-        command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
+        command = ["manage", "run", args.manage, "-j", "1"] if args.manage else ["run", "--quiet"]
         options = cli.build_parser().parse_args(command + extra)
+        if args.manage and options.jobs != 1:
+            parser.error("MANAGE phase profiling requires -j 1 because workers run in separate processes")
         if not args.manage:
             outputs.extend(Path(p) for p in (options.lst, options.ogdx) if p)
 

@@ -247,7 +247,36 @@ opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
 
 - **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
 - **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
-- **Acronyms & special values**: Preserves `EPS`, `+INF`, `-INF`, `NA`, `UNDF`, and matches acronym values by name.
+- **Implicit sets**: `p(s<)`, in the declaration or in the list, fills `s` with the labels of `p`. If one `execute_load` or `$loadr` has several such symbols, or `s` itself, `s` takes the labels of all of them; `$load` needs `$onMulti` for that. (GAMS fills sets this way only at compile time.)
+- **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
+- **Acronyms & special values**: Which values come back when data is written and read again:
+
+| Way | `NA` | `UNDF` | `EPS` | `+INF`, `-INF` | Acronyms |
+| --- | --- | --- | --- | --- | --- |
+| GDX (`execute_unload`, `$unload`) and OGDX JSON | yes | yes | yes | yes | yes, by name; `$unload` of one is an error |
+| Connect: `GDXWriter`, `GDXReader` | yes | yes | yes | yes | error |
+| Connect: CSV and Excel, with `valueSubstitutions` | yes | yes | yes | yes | error |
+| Connect: `CSVReader` without `valueSubstitutions` | left out, with a warning | error | error | error | error |
+| Connect: `PandasExcelReader` without `valueSubstitutions` | error | error | error | error | error |
+| `gdxxrw` | yes | yes | yes | yes | error |
+| Embedded Python: `gams.get`, `gams.set` | yes | yes | 0, unless `gams.epsAsZero = False` | yes | yes |
+| `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
+| Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |
+
+  The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e300 and `EPS` as 5e-324, as GAMS does, so `gams.set` reads these two numbers as `UNDF` and `EPS`.
+
+  `CSVReader` counts `NA` as a blank cell. `NA: NA` therefore has no effect; `.nan`, which stands for blank cells, keeps such records (and turns cells that are really blank into `NA`, too):
+
+  ```yaml
+  - CSVReader:
+      file: p.csv
+      name: p
+      indexColumns: 1
+      valueColumns: 2
+      valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
+  ```
+- **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
+- **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
 
 ### Built-in `gdxxrw` (requires `opengams[excel]` + `--allow-exec`)
 

@@ -23,16 +23,18 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
+from typing import Any, Callable, Collection, Iterator, Mapping, NoReturn, Optional, Union
 
-from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
+from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin, naming
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    DataFile, LoadItem, Members, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
+    wants_compression,
 )
-from opengams.gdx.model import EPS, GdxSymbol, is_eps
+from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, read_source, run_command
@@ -201,12 +203,15 @@ class PreprocessedSource:
     env: dict[str, Optional[str]] = field(default_factory=dict)
     libraries: dict[str, str] = field(default_factory=dict)  # $funcLibIn: internal -> external name
     global_vars: dict[str, str] = field(default_factory=dict)
+    values_read: dict[str, list[str]] = field(default_factory=dict)  # of each %variable%, without repetitions in a row
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
     # Unique elements the source introduces, in order: lower case -> spelling
     labels: Callable[[], dict[str, str]] = dict
+    first_labels: Callable[[Iterable[tuple[tuple[int, int], str]]], dict[str, str]] = dict  # see SymbolScanner
+    names: Callable[[], dict[str, str]] = dict  # the same for declared symbols
 
     @property
     def pending(self) -> list[CompileAction]:
@@ -251,9 +256,25 @@ class _Frame:
     labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
 
 
-@functools.lru_cache(maxsize=None)
+_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
+
+
+@contextmanager
+def use_scratch_dir(path: str) -> Iterator[None]:
+    token = _scratch_override.set(path)
+    try:
+        yield
+    finally:
+        _scratch_override.reset(token)
+
+
 def scratch_dir() -> str:
-    """One scratch directory per process, like the GAMS process directory."""
+    """Use the process scratch directory unless the current run supplies one."""
+    return _scratch_override.get() or _process_scratch_dir()
+
+
+@functools.lru_cache(maxsize=None)
+def _process_scratch_dir() -> str:
     path = tempfile.mkdtemp(prefix="opengams-")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
     return path
@@ -303,7 +324,8 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
+        # Line number, code and states of $onMulti, $onDelim, $onEps
+        self._unscanned: list[tuple[int, str, tuple[Any, bool, bool]]] = []
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -332,6 +354,8 @@ class Preprocessor:
             self._close_gdx("gdxin")
         self.frames.pop()
         self.result.labels = lambda: self.symbols.labels
+        self.result.first_labels = lambda literals: self.symbols.first_labels(literals)
+        self.result.names = lambda: self.symbols.spelled
         self.result.text = "\n".join(self.out)
         self.result.eolcom = self.eolcom
         return self.result
@@ -386,13 +410,13 @@ class Preprocessor:
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
             get = self.modes.get
-            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
+            self._unscanned.append((len(self.out), text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
-            self._scanner.feed(text)
+        for number, text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
+            self._scanner.feed(text, number=number)
         self._unscanned.clear()
         return self._scanner
 
@@ -496,7 +520,8 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
+                assigned = "".join(f"; {item.target} = 0" for item in outputs) + ";"
+                self._unscanned.append((len(self.out), assigned, (False, False, False)))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
@@ -628,13 +653,22 @@ class Preprocessor:
                     self._fail(f"Unknown constant {match[0]}")
                 return str(_CONSTANTS[family][key])
             return self._environment(match[3].partition(".")[2]) if family == "sysenv" else None
-        if name in self.frame.local:
-            return self.frame.local[name]
-        scope = self._scope_of(name)
-        if scope is not None or name in self.global_vars:
-            return (scope or self.global_vars)[name]
+        value = self._value(name)
+        if value is not None:
+            return value
         # what the Windows interface of a model sets; "gams model.gms" in a command runs OpenGAMS
         return "gams" if name == "gamsexe" and self.allow_exec else None
+
+    def _value(self, name: str) -> Optional[str]:
+        """What ``name`` stands for here, noted in ``values_read``."""
+        if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
+            return self.frame.local[name]
+        return self._note(name, (self._scope_of(name) or self.global_vars).get(name))
+
+    def _note(self, name: str, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
+            read.append(value)
+        return value
 
     def _scope_of(self, name: str) -> Optional[dict[str, str]]:
         """The innermost file whose scoped ($set) variables contain ``name``."""
@@ -916,11 +950,11 @@ class Preprocessor:
         types = {"settype": "set", "partype": "par", "vartype": "var", "equtype": "equ", "modtype": "mod",
                  "filtype": "fil", "acrtype": "acr"}
         if name == "set":
-            found = low in self.frame.local or self._scope_of(low) is not None or low in self.global_vars
+            found = self._value(low) is not None
         elif name == "setlocal":
             found = low in self.frame.local
         elif name == "setglobal":
-            found = low in self.global_vars
+            found = self._note(low, self.global_vars.get(low)) is not None  # also where another $set hides it
         elif name == "setenv":
             found = self._environment(arg) is not None
         elif name == "defined":
@@ -1412,7 +1446,7 @@ class Preprocessor:
         elif name == "gdxout" and self.gdx_out is not None:
             path, symbols = self.gdx_out
             self.gdx_out = None
-            with self._errors():
+            with self._errors(), naming(path):
                 write_gdx(path, symbols, self.symbols.labels.values(), wants_compression(self.env), self.symbols.acronyms)
 
     @contextmanager
@@ -1442,15 +1476,18 @@ class Preprocessor:
                 for item in action.items if name != "unload" else ():
                     self.symbols.mark_loaded(item.target)
             elif name == "unload":
-                self._unload(action.items)
+                assert self.gdx_out is not None
+                with naming(self.gdx_out[0]):
+                    self._unload(action.items)
             else:
                 assert self.gdx_in is not None
                 self.gdx_in.acronyms = self.symbols.acronyms
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
                 file = self.gdx_in
-                self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
-                                f"${name}")
+                with naming(file.path):
+                    self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
+                                    f"${name}")
                 if not action.items:
                     self.result.log.append(f"{action.text or name}: " + ", ".join(
                         f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))
@@ -1486,91 +1523,37 @@ class Preprocessor:
         fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, Union[bool, str]]], what: str,
     ) -> None:
         """Store the records ``fetch`` gives for each item (symbol, strict, mode of $onMulti): all of them or none."""
-        loads = len(self.result.loads)
-        table = self.symbols
-        touched: list[str] = []
-        for item in items:
-            touched.append(item.target)
-            for d in item.implicit:
-                if d:
-                    touched.append(d)
-            troot = table.resolve(item.target)
-            doms = table.domains.get(troot, ())
-            for pos in table.implicit_domains.get(troot, ()):
-                if pos < len(doms):
-                    touched.append(doms[pos])
+        loads, table = len(self.result.loads), self.symbols
+        fetched: dict[LoadItem, tuple[GdxSymbol, bool, Union[bool, str]]] = {}
+        stored: set[str] = set()
+        filled = {name.lower() for item in items for name, fills in self._entries(item, what) if fills}
         try:
-            with table.all_or_nothing(touched):
-                for item in self._domains_first(items):
-                    symbol, strict, mode = fetch(item, *self._target(item.target))
-                    self._store(
-                        item.target,
-                        symbol,
-                        strict,
-                        mode,
-                        what,
-                        implicit=item.implicit,
-                        inline_domain=item.domain,
-                    )
+            with table.all_or_nothing([*(item.target for item in items), *filled]):
+                for item, target in domains_first(items, table.resolve, lambda name: table.domains.get(name, ()),
+                                                  lambda item: self._entries(item, what)):
+                    if item not in fetched:
+                        fetched[item] = fetch(item, *self._target(item.target))
+                    symbol, strict, mode = fetched[item]
+                    name = table.resolve(item.target)
+                    if target:
+                        symbol = self._fill(target, item, symbol, strict, what)
+                        if not mode and table.content(target) != {}:
+                            self._fail(f"{what}: implicit set {target!r} already has data (use $onMulti to merge or $onMultiR to replace)")
+                        if mode == "r" and target in stored:  # by this load: a set takes the labels of all items over it
+                            mode = True
+                        name = target
+                    self._store(name, symbol, strict, mode, what)
+                    stored.add(name)
         except Exception:
             del self.result.loads[loads:]
             raise
 
-    def _domains_first(self, items: list[LoadItem]) -> list[LoadItem]:
+    def _entries(self, item: LoadItem, what: str) -> list[tuple[str, bool]]:
+        """The domain that ``item`` is loaded over, and which sets it fills."""
         table = self.symbols
-        return domains_first(items, table.resolve, lambda name: table.domains.get(name, ()))
-
-    def _target(self, name: str) -> tuple[str, Optional[int]]:
-        """Kind and dimension of a symbol that is about to receive records."""
-        kind = self.symbols.kinds.get(self.symbols.resolve(name))
-        if kind not in ("set", "par", "var", "equ"):
-            self._fail(f"{name!r} is not a declared set, parameter, variable or equation")
-        return kind, self.symbols.dimension(name)
-
-    def _store(
-        self,
-        name: str,
-        symbol: GdxSymbol,
-        strict: bool,
-        mode: Union[bool, str],
-        what: str,
-        implicit: tuple[Optional[str], ...] = (),
-        inline_domain: tuple[str, ...] = (),
-    ) -> None:
-        """Add loaded records to a symbol now, and hand them to the runtime."""
-        table = self.symbols
-        name = table.resolve(name)
-        if not mode and table.content(name) != {}:
-            self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
-
-        # Implicit domain extraction (either from declaration `p(i<)` or load item `$load p(i<)`).
-        implicit_targets: list[tuple[int, str]] = []
-        if implicit:
-            dom_entries = inline_domain or tuple(d or "*" for d in implicit)
-            offset = 0
-            offsets: list[int] = []
-            for d, imp_d in zip(dom_entries, implicit):
-                offsets.append(offset)
-                if imp_d is not None or d == "*":
-                    offset += 1
-                else:
-                    offset += table.dimension(d) or 1
-            if offset != symbol.dim:
-                self._fail(f"{what} {name}: expected {symbol.dim} domain position(s), got {offset}")
-            implicit_targets = [(offsets[pos], d) for pos, d in enumerate(implicit) if d is not None]
-        elif table.implicit_domains.get(name):
-            doms = table.domains.get(name, ())
-            offset = 0
-            offsets = []
-            for d in doms:
-                offsets.append(offset)
-                offset += 1 if d == "*" else (table.dimension(d) or 1)
-            for pos in table.implicit_domains[name]:
-                if pos < len(doms):
-                    implicit_targets.append((offsets[pos], doms[pos]))
-
-        validated_targets: list[tuple[int, str]] = []
-        for coord, dname in implicit_targets:
+        name = table.resolve(item.target)
+        entries = domain_entries(item, table.domains.get(name, ()), table.implicit_domains.get(name, ()))
+        for dname in (name for name, fills in entries if fills):
             dlow = dname.lower()
             if dlow == "*":
                 self._fail(f"{what}: cannot implicitly define the universal set '*'")
@@ -1584,65 +1567,41 @@ class Preprocessor:
             ddim = table.dimension(dlow)
             if ddim is not None and ddim != 1:
                 self._fail(f"{what}: implicit domain set {dname!r} must be 1-dimensional, not {ddim}-dimensional")
-            validated_targets.append((coord, dlow))
+        return entries
 
-        source_records = symbol.records
-        if validated_targets and not self.modes.get("uni"):
-            implicit_coords = {coord for coord, _ in validated_targets}
-            pre_members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
-            coord_at = 0
-            for domain in table.domains.get(name, ()):
-                if domain == "*":
-                    pre_members.append(None)
-                    coord_at += 1
-                    continue
-                kdim = table.dimension(domain) or 1
-                if any(c in implicit_coords for c in range(coord_at, coord_at + kdim)):
-                    pre_members.extend([None] * kdim)
-                else:
-                    content = table.content(domain)
-                    if content is None:
-                        self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
-                    pre_members.append((kdim, {tuple(map(str.lower, key)) for key in content}))
-                coord_at += kdim
-            if any(pre_members):
-                source_records, _ = in_domain(symbol, name, pre_members, strict)
+    def _fill(self, target: str, item: LoadItem, symbol: GdxSymbol, strict: bool, what: str) -> GdxSymbol:
+        """The labels that the set ``target`` takes from ``symbol``, whose records are inside its other domains."""
+        name, entries = self.symbols.resolve(item.target), self._entries(item, what)
+        records, _ = in_domain(symbol, name, self._members(name, what, {d.lower() for d, fills in entries if fills}), strict)
+        return fill(target, symbol, records, entries, lambda name: self.symbols.dimension(name) or 1)
 
-        by_target: dict[str, dict[tuple[str, ...], str]] = {}
-        for coord, dlow in validated_targets:
-            bucket = by_target.setdefault(dlow, {})
-            for key in source_records:
-                if coord < len(key):
-                    bucket.setdefault((key[coord],), "")
-        for dlow, extracted in by_target.items():
-            if not mode and table.content(dlow) != {}:
-                self._fail(f"{what}: implicit set {dlow!r} already has data (use $onMulti to merge or $onMultiR to replace)")
-            parent_members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
-            if not self.modes.get("uni"):
-                for pdom in table.domains.get(dlow, ()):
-                    if pdom == "*":
-                        parent_members.append(None)
-                        continue
-                    pcontent = table.content(pdom)
-                    if pcontent is None:
-                        self._fail(f"{what}: the elements of {pdom!r}, the domain of {dlow!r}, are not known")
-                    parent_members.append((table.dimension(pdom) or 1, {tuple(map(str.lower, k)) for k in pcontent}))
-            dom_sym = GdxSymbol(dlow, "set", 1, domain=["*"], records=extracted)
-            kept_dom, _ = in_domain(dom_sym, dlow, parent_members, strict)
-            table.store(dlow, kept_dom, replace=mode == "r")
-            self.result.loads.append(CompileLoad(dlow, GdxSymbol(dlow, "set", 1, domain=["*"], records=dict(kept_dom)), replace=mode == "r"))
+    def _members(self, name: str, what: str, skip: Collection[str] = ()) -> Members:
+        """The elements of the domains of ``name``, but for the sets ``skip``."""
+        table = self.symbols
+        members: list[Optional[tuple[int, Collection[Key]]]] = []
+        for domain in () if self.modes.get("uni") else table.domains.get(name, ()):
+            if domain == "*" or table.resolve(domain) in skip:
+                members.append(None)
+                continue
+            content = table.content(domain)
+            if content is None:
+                self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
+            members.append((table.dimension(domain) or 1, {tuple(map(fold_label, key)) for key in content}))
+        return members
 
-        members: list[Optional[tuple[int, set[tuple[str, ...]]]]] = []
-        if not self.modes.get("uni"):
-            for domain in table.domains.get(name, ()):
-                if domain == "*":
-                    members.append(None)
-                    continue
-                content = table.content(domain)
-                if content is None:
-                    self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
-                members.append((table.dimension(domain) or 1, {tuple(map(str.lower, key)) for key in content}))
-        records, dropped = in_domain(symbol, name, members, strict)
+    def _target(self, name: str) -> tuple[str, Optional[int]]:
+        """Kind and dimension of a symbol that is about to receive records."""
+        kind = self.symbols.kinds.get(self.symbols.resolve(name))
+        if kind not in ("set", "par", "var", "equ"):
+            self._fail(f"{name!r} is not a declared set, parameter, variable or equation")
+        return kind, self.symbols.dimension(name)
+
+    def _store(self, name: str, symbol: GdxSymbol, strict: bool, mode: Union[bool, str], what: str) -> None:
+        """Add loaded records to a symbol now, and hand them to the runtime."""
+        table = self.symbols
+        if not mode and table.content(name) != {}:
+            self._fail(f"{what}: {name!r} already has data (use $onMulti to merge or $onMultiR to replace)")
+        records, dropped = in_domain(symbol, name, self._members(name, what), strict)
         if dropped:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")
             logger.info("%s", self.result.log[-1])
@@ -1650,13 +1609,19 @@ class Preprocessor:
             records = {
                 key: tuple(v if v else EPS for v in value) if isinstance(value, tuple) else EPS if value == 0.0 else value
                 for key, value in records.items()}
-        table.store(name, records, replace=mode == "r")
+        replace = mode == "r"
+        if name in table.singletons:
+            strict = self.modes.get("strictsingleton", True) is not False
+            old = () if replace else table.content(name) or ()
+            records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
+            replace = replace or first
+        table.store(name, records, replace)
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
-        self.result.loads.append(CompileLoad(name, loaded, replace=mode == "r"))
+        self.result.loads.append(CompileLoad(name, loaded, replace))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []

@@ -8,22 +8,28 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional, Sequence, Union
 
 from opengams.errors import SolverError
 from opengams.ir import (
     EqSense,
+    EquationIR,
     ModelStatus,
     ObjSense,
     OptimizationProblem,
     ProblemType,
     SolveResult,
     SolveStatus,
+    VariableIR,
     VarType,
+    export_names,
 )
+from opengams.solvers.base import import_in_thread, interruptible
 from opengams.solvers.duality import LinearSolver
 
 
@@ -124,8 +130,53 @@ def _lp_row_order(problem: OptimizationProblem) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
-def export_cplex_lp(problem: OptimizationProblem) -> str:
-    """Export a linear/MIP OptimizationProblem to standard CPLEX .lp format."""
+# Names that LP or MPS files give a meaning: section names and other keywords, bound types, numbers, and what could be
+# read as the exponent of the number before it. Both formats avoid all of them, in any case.
+_NOT_PLAIN = re.compile(
+    r"(?i)(?:e(?![a-df-z_]).*|(?:inf(?:inity)?|nan)(?:\(.*)?"  # C reads nan(a) as a number, too
+    r"|st\.?|s\.t\.?|such|subject|to|that|bounds?|free|fixed"
+    r"|min(?:imi[sz]e|imum)?|max(?:imi[sz]e|imum)?|bin(?:ary|aries)?|gen(?:erals?)?|int(?:egers?)?"
+    r"|semis?|semi.?continuous|semi.?integers?|sos[12]?|s[12]|sets?|sec|end|lazy|user|cuts?|constraints?|lazycons|usercuts"
+    r"|multi.?objectives?|pwl(?:obj|nam|con)?|gencons?|scenarios?|name|rows|columns|rhs|ranges|endata"
+    r"|obj(?:sense|sensemax|sensemin|section|name)|marker|intorg|intend|refrow"
+    r"|quad(?:obj|s|ratic)?|qmatrix|qsection|qcmatrix|csection|indicators?|branch|priorities"
+    r"|[negl]|up|lo|fx|fr|mi|pl|bv|li|ui|sc|si)\Z")
+_Names = Callable[[Sequence[Union[VariableIR, EquationIR]]], list[str]]
+
+
+def _full_names(items: Sequence[Union[VariableIR, EquationIR]]) -> list[str]:
+    return [item.full_name for item in items]
+
+
+def _lp_file_name(name: str) -> str:
+    if len(name) > 255 or re.search(r"[^A-Za-z0-9_(),.]", name):
+        name = re.sub(r"[^A-Za-z0-9_(),.]", "_", name)[:240]
+    return "" if _NOT_PLAIN.match(name) or not re.match("[A-Za-z]", name) else name
+
+
+def _mps_file_name(name: str) -> str:
+    if len(name) > 255 or re.search("[^!-~]", name):
+        name = re.sub("[^!-~]", "_", name)[:240]
+    return "" if _NOT_PLAIN.match(name) or not re.match("[A-Za-z]", name) else name
+
+
+def _named(
+    problem: OptimizationProblem, names: _Names, legal: Callable[[str], str]
+) -> tuple[list[str], list[str], str, list[str]]:
+    """Names of the columns and rows of an export, one for the objective row, and the table of changed names."""
+    columns, changed = export_names(names(problem.variables), legal, ("MARK0000", "MARK0001", "RHS1", "BND1"), "v")
+    rows, changed_rows = export_names(names(problem.equations), legal, ("RHS1", "BND1"), "r")
+    objective = "obj"
+    while objective in map(str.lower, rows):
+        objective += "_"
+    return columns, rows, objective, changed + changed_rows
+
+
+def export_cplex_lp(problem: OptimizationProblem, names: _Names = _full_names) -> str:
+    """Export a linear/MIP OptimizationProblem to standard CPLEX .lp format.
+
+    Names that the format does not allow are changed; a table at the top gives the real ones.
+    """
     if not problem.is_linear:
         raise SolverError("Cannot export nonlinear problem to CPLEX LP format")
     if problem.objective_col < 0:
@@ -133,13 +184,15 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
 
     include_integrality = problem.problem_type != ProblemType.RMIP
     lines: list[str] = []
-    lines.append(f"\\ OpenGAMS LP Export: {problem.model_name}")
+    lines.append(f"\\ OpenGAMS LP Export: {' '.join(problem.model_name.split())}")
     lines.append("Minimize" if problem.sense == ObjSense.MIN else "Maximize")
-    obj_var = problem.variables[problem.objective_col]
-    lines.append(f" obj: {obj_var.lp_name}")
+    columns, rows, objective, changed = _named(problem, names, _lp_file_name)
+    lines[1:1] = [f"\\ {line}" for line in ["Changed names:"] * bool(changed) + changed]
+    obj_name = columns[problem.objective_col]
+    lines.append(f" {objective}: {obj_name}")
     lines.append("Subject To")
 
-    for eq in problem.equations:
+    for eq, row_name in zip(problem.equations, rows):
         if eq.sense == EqSense.FREE:
             continue
         terms: list[str] = []
@@ -147,22 +200,21 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
             c = float(coef)
             if c == 0.0:
                 continue
-            vname = problem.variables[col].lp_name
+            vname = columns[col]
             if not terms:
                 terms.append(f"{_fmt_float(c)} {vname}")
             else:
                 sign = "+" if c >= 0.0 else "-"
                 terms.append(f"{sign} {_fmt_float(abs(c))} {vname}")
-        lhs = " ".join(terms) if terms else f"0 {obj_var.lp_name}"
+        lhs = " ".join(terms) if terms else f"0 {obj_name}"
         rel = {"=e=": "=", "=l=": "<=", "=g=": ">="}[eq.sense.value]
-        lines.append(f" {eq.lp_name}: {lhs} {rel} {_fmt_float(eq.rhs)}")
+        lines.append(f" {row_name}: {lhs} {rel} {_fmt_float(eq.rhs)}")
 
     lines.append("Bounds")
     binaries: list[str] = []
     generals: list[str] = []
-    for v in problem.variables:
+    for v, name in zip(problem.variables, columns):
         lo, up = v.lower, v.upper
-        name = v.lp_name
         if include_integrality:
             if v.var_type == VarType.BINARY:
                 binaries.append(name)
@@ -195,39 +247,44 @@ def export_cplex_lp(problem: OptimizationProblem) -> str:
     return "\n".join(lines) + "\n"
 
 
-def export_mps(problem: OptimizationProblem) -> str:
-    """Export a linear/MIP OptimizationProblem to standard MPS format (with OBJSENSE)."""
+def export_mps(problem: OptimizationProblem, names: _Names = _full_names) -> str:
+    """Export a linear/MIP OptimizationProblem to free MPS format (with OBJSENSE).
+
+    Names that the format does not allow are changed; a table at the top gives the real ones.
+    """
     if not problem.is_linear:
         raise SolverError("Cannot export nonlinear problem to MPS format")
     if problem.objective_col < 0:
         raise SolverError(f"Cannot export {problem.problem_type.value.upper()} problem to MPS format")
 
     include_integrality = problem.problem_type != ProblemType.RMIP
-    lines: list[str] = []
-    lines.append(f"NAME          {problem.model_name.upper()[:16]}")
+    columns, rows, objective, changed = _named(problem, names, _mps_file_name)
+    objective = objective.upper()
+    lines = [f"* {line}" for line in ["Changed names:"] * bool(changed) + changed]
+    lines.append(f"NAME          {' '.join(problem.model_name.upper().split())[:16]}")
     lines.append("OBJSENSE")
     lines.append(" MIN" if problem.sense == ObjSense.MIN else " MAX")
     lines.append("ROWS")
-    lines.append(" N  OBJ")
-    for eq in problem.equations:
+    lines.append(f" N  {objective}")
+    for eq, row_name in zip(problem.equations, rows):
         if eq.sense == EqSense.FREE:
             continue
         code = {"=e=": "E", "=l=": "L", "=g=": "G"}[eq.sense.value]
-        lines.append(f" {code}  {eq.lp_name}")
+        lines.append(f" {code}  {row_name}")
 
     lines.append("COLUMNS")
     col_entries: dict[int, list[tuple[str, float]]] = {v.col: [] for v in problem.variables}
-    col_entries[problem.objective_col].append(("OBJ", 1.0))
-    for eq in problem.equations:
+    col_entries[problem.objective_col].append((objective, 1.0))
+    for eq, row_name in zip(problem.equations, rows):
         if eq.sense == EqSense.FREE:
             continue
         for col, coef in eq.linear_coeffs.items():
             c = float(coef)
             if c != 0.0:
-                col_entries[col].append((eq.lp_name, c))
+                col_entries[col].append((row_name, c))
 
     in_int = False
-    for v in problem.variables:
+    for v, name in zip(problem.variables, columns):
         is_disc = include_integrality and v.var_type in (VarType.BINARY, VarType.INTEGER)
         if is_disc and not in_int:
             lines.append("    MARK0000  'MARKER'                 'INTORG'")
@@ -238,23 +295,22 @@ def export_mps(problem: OptimizationProblem) -> str:
         entries = col_entries[v.col]
         if not entries:
             # Ensure column is declared in COLUMNS before BOUNDS
-            lines.append(f"    {v.lp_name:<12} {'OBJ':<12} 0.0")
+            lines.append(f"    {name:<12} {objective:<12} 0.0")
         else:
             for rname, val in entries:
-                lines.append(f"    {v.lp_name:<12} {rname:<12} {_fmt_float(val)}")
+                lines.append(f"    {name:<12} {rname:<12} {_fmt_float(val)}")
     if in_int:
         lines.append("    MARK0001  'MARKER'                 'INTEND'")
 
     lines.append("RHS")
-    for eq in problem.equations:
+    for eq, row_name in zip(problem.equations, rows):
         if eq.sense == EqSense.FREE or float(eq.rhs) == 0.0:
             continue
-        lines.append(f"    RHS1         {eq.lp_name:<12} {_fmt_float(eq.rhs)}")
+        lines.append(f"    RHS1         {row_name:<12} {_fmt_float(eq.rhs)}")
 
     lines.append("BOUNDS")
-    for v in problem.variables:
+    for v, name in zip(problem.variables, columns):
         lo, up = v.lower, v.upper
-        name = v.lp_name
         if include_integrality and v.var_type == VarType.BINARY and lo <= 1.0 and up >= 0.0:
             lo = max(0.0, lo)
             up = min(1.0, up)
@@ -554,7 +610,7 @@ class HiGHSSolver(LinearSolver):
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
-        import highspy  # type: ignore
+        highspy = import_in_thread("highspy")
 
         t0 = time.perf_counter()
         tight_bounds, infeas_status = _tighten_discrete_bounds(problem)
@@ -598,9 +654,9 @@ class HiGHSSolver(LinearSolver):
                 h.setOptionValue("mip_max_nodes", int(opts["nodlim"]))
             if threads := int(opts.get("threads") or 0):  # -n leaves n processors free
                 cpus = os.cpu_count() or 1
-                # HiGHS keeps the workers of the last solve in this thread, and refuses another number of them
-                getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
                 h.setOptionValue("threads", min(threads, cpus) if threads > 0 else max(1, cpus + threads))
+            elif not is_mip:  # HiGHS solves an LP on one thread anyway, and starting the others takes longer than a small one
+                h.setOptionValue("threads", 1)
 
             def _check_status(st: Any, op_name: str) -> None:
                 if k_error is not None and st == k_error:
@@ -652,7 +708,13 @@ class HiGHSSolver(LinearSolver):
 
             if dropped_coeff:
                 return None, None, None, True
-            h.run()
+
+            def run() -> None:
+                h.run()
+                # The workers that HiGHS keeps for this thread end here: on Windows, they could block the end of the thread
+                getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
+
+            interruptible(run, stop=lambda: h.setOptionValue("time_limit", 0.0))
             return h.getModelStatus(), h.getSolution(), h.getInfo(), False
 
         row_scales, col_scales = ruiz_r, ruiz_c
@@ -922,6 +984,28 @@ def _interpret_scipy_mip_result(
     )
 
 
+def run_scipy(call: Callable[[], Any]) -> Any:
+    """``interruptible`` for milp and linprog, which offer no way to stop them."""
+    threads: list[int] = []
+
+    def run() -> Any:
+        threads.append(threading.get_ident())
+        try:
+            return call()
+        finally:
+            threads.clear()  # the next thread can get the same number
+
+    def stop() -> None:
+        # The HiGHS of SciPy is a local variable. Left alone, it could crash when the program ends before it.
+        frame = sys._current_frames().get(threads[0]) if threads else None
+        while frame is not None and frame.f_code.co_name != "_highs_wrapper":
+            frame = frame.f_back
+        if frame is not None:
+            frame.f_locals["highs"].setOptionValue("time_limit", 0.0)
+
+    return interruptible(run, stop)
+
+
 class SciPySolver(LinearSolver):
     name = "scipy"
     description = "SciPy HiGHS LP/MIP solver (via scipy.optimize)"
@@ -935,6 +1019,7 @@ class SciPySolver(LinearSolver):
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("scipy/numpy is not installed (pip install scipy)")
+        import_in_thread("scipy.optimize")
         import numpy as np  # type: ignore
         from scipy.optimize import Bounds, LinearConstraint, linprog, milp  # type: ignore
 
@@ -1060,13 +1145,13 @@ class SciPySolver(LinearSolver):
                 mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
-            res = milp(
+            res = run_scipy(lambda: milp(
                 c=c,
                 integrality=integrality,
                 bounds=Bounds(lo, up),
                 constraints=constraints,
                 options=mip_options,
-            )
+            ))
             return _interpret_scipy_mip_result(
                 problem,
                 res,
@@ -1113,7 +1198,7 @@ class SciPySolver(LinearSolver):
         if "iterlim" in opts and opts["iterlim"] is not None:
             lp_options["maxiter"] = int(opts["iterlim"])
 
-        res = linprog(
+        res = run_scipy(lambda: linprog(
             c=c,
             A_ub=A_ub_rows or None,
             b_ub=b_ub_vals or None,
@@ -1122,7 +1207,7 @@ class SciPySolver(LinearSolver):
             bounds=list(zip(lo.tolist(), up.tolist())),
             method="highs",
             options=lp_options,
-        )
+        ))
 
         status = int(getattr(res, "status", -1))
         has_x = getattr(res, "x", None) is not None and len(res.x) == n
@@ -1238,7 +1323,7 @@ class GLPKCliSolver(LinearSolver):
             lp_path = Path(tmp) / "model.lp"
             sol_path = Path(tmp) / "solution.txt"
             out_path = Path(tmp) / "report.txt"
-            lp_path.write_text(export_cplex_lp(tight_problem), encoding="utf-8")
+            lp_path.write_text(export_cplex_lp(tight_problem, lambda items: [item.lp_name for item in items]), encoding="utf-8")
 
             cmd = ["glpsol", "--lp", str(lp_path), "-w", str(sol_path), "-o", str(out_path)]
             if "reslim" in opts and opts["reslim"] is not None:

@@ -33,6 +33,7 @@ import time
 import webbrowser
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -40,7 +41,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import unquote, urlparse
 
 from opengams.errors import OpenGAMSError
-from opengams.manage.trust import raise_unreadable
+from opengams.manage import trust
 
 
 STATIC_DIR = Path(__file__).parent / "static"
@@ -59,7 +60,7 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _ALLOWED_RUN_PAYLOAD_KEYS = frozenset(
-    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity"}
+    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity", "shown_sam"}
 )
 _ALLOWED_DOWNLOAD_FILES = frozenset(
     {
@@ -87,7 +88,6 @@ _CONTENT_TYPES: dict[str, str] = {
 }
 
 _TRUST_FILENAME = ".opengams-trust.json"
-_MANIFEST_IGNORED_DIRS = frozenset({".git", "__pycache__"})
 _DEFAULT_SCENARIOS = ("none", "numtest")
 
 
@@ -242,50 +242,8 @@ def _sanitize_upload_filename(filename: str) -> str:
 
 
 def _compute_manifest_sha256_fallback(model_dir: Path) -> str:
-    """Compute canonical SHA-256 over all regular files under ``model_dir``.
-
-    Excludes only ``.git/`` and ``__pycache__/`` and rejects any symlinked file
-    or directory, matching ``opengams.manage.setup.compute_manifest_sha256``
-    and ``opengams.manage.trust.compute_manifest_sha256`` byte-for-byte.
-    """
-    root = Path(model_dir).resolve()
-    hasher = hashlib.sha256()
-    if not root.is_dir():
-        return hasher.hexdigest()
-
-    files: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root, onerror=raise_unreadable, followlinks=False):
-        current = Path(dirpath)
-        kept_dirs: list[str] = []
-        for dname in sorted(dirnames):
-            if dname in _MANIFEST_IGNORED_DIRS:
-                continue
-            dpath = current / dname
-            if dpath.is_symlink():
-                raise OpenGAMSError(f"Refusing to traverse symlinked model directory: {dpath}")
-            kept_dirs.append(dname)
-        dirnames[:] = kept_dirs
-
-        for fname in sorted(filenames):
-            fpath = current / fname
-            if fpath.is_symlink():
-                raise OpenGAMSError(f"Refusing to hash symlinked model file: {fpath}")
-            if fpath.is_file():
-                files.append(fpath)
-
-    files.sort(key=lambda p: p.relative_to(root).as_posix())
-    for fpath in files:
-        rel_posix = fpath.relative_to(root).as_posix().encode("utf-8")
-        data = fpath.read_bytes()
-        hasher.update(
-            f"{len(rel_posix)}:".encode("ascii")
-            + rel_posix
-            + b"\x00"
-            + f"{len(data)}:".encode("ascii")
-            + data
-            + b"\n"
-        )
-    return hasher.hexdigest()
+    """The digest of ``opengams.manage.trust``; of nothing if there is no model yet."""
+    return trust.compute_manifest_sha256(model_dir) if model_dir.is_dir() else hashlib.sha256(b"").hexdigest()
 
 
 def _load_project_fallback(project_dir: Path) -> dict[str, Any]:
@@ -796,23 +754,9 @@ class ManageWebApp:
         model_dir = self._model_dir()
         if self._compute_manifest_fn is not None:
             return str(self._compute_manifest_fn(model_dir))
-        try:
-            from opengams.manage import setup as setup_mod
+        from opengams.manage.setup import compute_manifest_sha256
 
-            fn = getattr(setup_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        try:
-            from opengams.manage import trust as trust_mod
-
-            fn = getattr(trust_mod, "compute_manifest_sha256", None)
-            if callable(fn):
-                return str(fn(model_dir))
-        except ImportError:
-            pass
-        return _compute_manifest_sha256_fallback(model_dir)
+        return compute_manifest_sha256(model_dir)
 
     def get_preflight(self) -> dict[str, Any]:
         fn = self._preflight_fn
@@ -1119,15 +1063,16 @@ class ManageWebApp:
         validator = self._validate_sam_fn
         if validator is None:
             try:
-                from opengams.manage.custom_sam import validate_sam_workbook
+                from opengams.manage.runner import check_sam_for_model
 
-                validator = validate_sam_workbook
+                validator = partial(check_sam_for_model, project=self.project_dir)
             except ImportError:
                 return 501, {
                     "ok": False,
                     "error": "SAM validator module (opengams.manage.custom_sam) is not installed.",
                 }
 
+        report = None
         try:
             raw_report = validator(target_path)
             report = _normalize_sam_report(raw_report, sam_rel_path=sam_rel_path)
@@ -1136,6 +1081,9 @@ class ManageWebApp:
             return 400, {"ok": False, "error": str(exc)}
         except Exception as exc:
             return 500, {"ok": False, "error": f"SAM validation failed: {exc}"}
+        finally:
+            if has_upload and not (report and report["valid"]):  # nothing can use it
+                target_path.unlink(missing_ok=True)
 
     # ------------------------------------------------------------------
     # Run validation, execution, live status & past runs
@@ -1154,7 +1102,8 @@ class ManageWebApp:
                 },
             ), {}
 
-        country = payload.get("country", "GHA")
+        project = self.get_project_info()
+        country = payload.get("country", project["country"])
         if not isinstance(country, str) or not _COUNTRY_RE.match(country.strip()):
             return (
                 400,
@@ -1165,13 +1114,13 @@ class ManageWebApp:
             ), {}
         country = country.strip()
 
-        to_year = payload.get("to_year", 2050)
+        to_year = payload.get("to_year", project["end_year"])
         if isinstance(to_year, bool) or not isinstance(to_year, int):
             return (400, {"ok": False, "error": "'to_year' must be an integer year"}), {}
         if to_year < 2000 or to_year > 2150:
             return (400, {"ok": False, "error": "'to_year' must be between 2000 and 2150"}), {}
 
-        raw_scenarios = payload.get("scenarios", list(_DEFAULT_SCENARIOS))
+        raw_scenarios = payload.get("scenarios", project["scenarios"])
         if not isinstance(raw_scenarios, list) or not raw_scenarios:
             return (
                 400,
@@ -1225,6 +1174,30 @@ class ManageWebApp:
             "sam_sensitivity": sam_sensitivity,
         }
 
+    def check_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """What a run with these choices would use, or why it cannot start. Runs and writes nothing."""
+        err_resp, params = self._validate_run_payload(payload)
+        return err_resp or self._check_choices(params)
+
+    def _check_choices(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """The answer for the page; ``params["checked"]`` is what the run then uses."""
+        sam, params["checked"] = params["sam_rel_path"] or "the data that come with the model (no SAM of your own)", None
+        country, sam_id = params["country"], str(params["sam_rel_path"])
+        if self._run_project_fn is None:
+            from opengams.manage.runner import check_run_inputs
+
+            try:
+                checked = params["checked"] = check_run_inputs(
+                    self.project_dir, country=country, to_year=params["to_year"], scenarios=params["scenarios"],
+                    sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
+                )
+            except OpenGAMSError as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            country = params["country"] = checked.country
+            params["scenarios"] = checked.scenarios
+            sam, sam_id = checked.sam_text, f"{checked.sam} {checked.sam_sha256}"
+        return 200, {"ok": True, "country": country, "sam": sam, "sam_id": sam_id}
+
     def start_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         err_resp, params = self._validate_run_payload(payload)
         if err_resp is not None:
@@ -1265,6 +1238,15 @@ class ManageWebApp:
                     "ok": False,
                     "error": "MANAGE runner module (opengams.manage.runner) is not installed.",
                 }
+        status, checked = self._check_choices(params)
+        if not checked["ok"]:
+            return status, checked
+        sam_text = checked["sam"]
+        if payload.get("shown_sam") not in (None, checked["sam_id"]):
+            return 409, {
+                "ok": False,
+                "error": f"The data for this run have changed since the page showed them. The run would now use {sam_text}. Click Run again to use them.",
+            }
 
         with self._lock:
             if self._active_run_id is not None:
@@ -1291,6 +1273,7 @@ class ManageWebApp:
                 "to_year": params["to_year"],
                 "scenarios": list(params["scenarios"]),
                 "sam_path": params["sam_rel_path"],
+                "sam": sam_text,
                 "sam_sensitivity": params["sam_sensitivity"],
                 "pinned_commit": proj["pinned_commit"],
                 "manifest_sha256": proj["manifest_sha256"],
@@ -1336,6 +1319,10 @@ class ManageWebApp:
             "summary_url": f"/api/runs/{run_id}/summary",
             "run": self._public_run_status(state),
         }
+
+    def has_active_run(self) -> bool:
+        with self._lock:
+            return self._active_run_id is not None
 
     def _append_log(self, state: dict[str, Any], message: str) -> None:
         cleaned = str(message).replace("\r", " ").strip()
@@ -1403,8 +1390,11 @@ class ManageWebApp:
                 est = ((max(0, idx - 1) + year_frac) / total) * 100.0
                 state["progress_pct"] = max(state["progress_pct"], min(99.0, round(est, 1)))
 
-            if ev.get("run_dir"):
-                rdir = Path(str(ev["run_dir"])).resolve()
+            folder = ev.get("run_dir")
+            if not folder and _RUN_ID_RE.match(str(ev.get("run_id") or "")):
+                folder = self.runs_dir / str(ev["run_id"])
+            if folder and Path(str(folder)).is_dir():
+                rdir = Path(str(folder)).resolve()
                 if rdir.is_relative_to(self.project_dir):
                     state["run_dir"] = str(rdir)
                     state["disk_run_id"] = rdir.name
@@ -1438,7 +1428,11 @@ class ManageWebApp:
         try:
             # Re-verify pinned commit, live manifest hash, and trust right before
             # invoking runner_fn to close TOCTOU races between start_run and start.
-            live_proj = self.get_project_info()
+            # The run does not read manage.toml again, so this does not either.
+            live_proj = (
+                {"repo": "", "pinned_commit": params["checked"].project.pinned_commit, "manifest_sha256": self._compute_live_manifest()}
+                if params["checked"] else self.get_project_info()
+            )
             live_commit = str(live_proj["pinned_commit"])
             live_hash = str(live_proj["manifest_sha256"])
             live_trust = self.get_trust_status(live_proj)
@@ -1452,14 +1446,11 @@ class ManageWebApp:
                     "(pinned commit or manifest hash changed or trust was revoked)."
                 )
 
+            names = ("checked",) if params["checked"] else ("country", "to_year", "scenarios", "sam_path", "sam_sensitivity")
             result = _call_with_accepted_kwargs(
                 runner_fn,
                 self.project_dir,
-                country=params["country"],
-                to_year=params["to_year"],
-                scenarios=params["scenarios"],
-                sam_path=params["sam_path"],
-                sam_sensitivity=params["sam_sensitivity"],
+                **{name: params[name] for name in names},
                 progress_callback=_progress,
                 trust_model=False,
                 trust_callback=_deny_untrusted_reprompt,
@@ -1582,6 +1573,7 @@ class ManageWebApp:
             "to_year": state["to_year"],
             "scenarios": list(state["scenarios"]),
             "sam_path": state["sam_path"],
+            "sam": state["sam"],
             "sam_sensitivity": state["sam_sensitivity"],
             "started_at": state["started_at"],
             "finished_at": state["finished_at"],
@@ -1690,8 +1682,8 @@ class ManageWebApp:
             or datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).isoformat()
         )
         status = str(state_json.get("status") or ("failed" if badge == "FAIL" else "completed")).lower()
-        if badge == "UNKNOWN" and status == "completed":
-            badge = "UNVERIFIED"
+        if badge == "UNKNOWN":
+            badge = {"completed": "UNVERIFIED", "failed": "FAIL", "interrupted": "INTERRUPTED"}.get(status, badge)
         artifacts = self._discover_artifacts(run_dir, run_id)
 
         summary_md = ""
@@ -1723,9 +1715,20 @@ class ManageWebApp:
             or state_json.get("manifest_sha256")
         )
 
+        read = settings.get("sam_read") or state_json.get("sam_read")
+        if isinstance(read, dict):
+            sam = str(read.get("text") or "")
+        elif settings:  # a run of OpenGAMS 0.4.1 or earlier
+            own = settings.get("sam_path")
+            sam = f"your own file {Path(str(own)).name}" if own else "the data that come with the model (no SAM of your own)"
+        else:
+            sam = ""
+
         return {
             "run_id": run_id,
             "canonical_run_id": run_id,
+            "sam": sam,
+            "error": state_json.get("error"),
             "status": status,
             "badge": badge,
             "country": country,
@@ -1829,7 +1832,6 @@ class ManageWebApp:
                 "year": summary["to_year"],
                 "progress_pct": 100.0 if summary["status"] in ("completed", "failed") else 0.0,
                 "log_tail": log_tail,
-                "error": None,
             },
         }
 
@@ -2301,6 +2303,11 @@ class ManageRequestHandler(BaseHTTPRequestHandler):
             self._send_json(status, data)
             return
 
+        if path == "/api/run/check":
+            status, data = app.check_run(payload)
+            self._send_json(status, data)
+            return
+
         if path == "/api/run":
             status, data = app.start_run(payload)
             self._send_json(status, data)
@@ -2357,12 +2364,14 @@ def serve_manage_ui(
     norm_host = host.strip().strip("[]")
     display_host = f"[{norm_host}]" if ":" in norm_host else norm_host
     url = f"http://{display_host}:{actual_port}"
-    print(f"OpenGAMS MANAGE Runner UI listening at {url}  (Press Ctrl+C to stop)")
+    print(f"OpenGAMS MANAGE Runner UI listening at {url}  (Press Ctrl+C to stop)", flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down OpenGAMS MANAGE Runner UI.")
+        if server.manage_app.has_active_run():
+            print("The run in progress stops too.")
     finally:
         server.server_close()

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import math
 import os
 from itertools import chain
 from operator import itemgetter
+from pathlib import Path
 from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, is_eps
-from opengams.gdx.ogdx import load_ogdx, save_ogdx
+from opengams.gdx.model import ACRONYM, GdxSymbol, Key, SymbolTable, equation_bounds, fold_label, is_eps
+from opengams.gdx.ogdx import adopted, read_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
 
@@ -22,22 +24,28 @@ class OgdxFile:
     acronyms: Sequence[str] = ()
 
     def __init__(self, path: str) -> None:
-        ctx = ExecutionContext()
-        param_records: dict[str, dict[Key, float]] = {}
-        load_ogdx(ctx, path, _param_records=param_records)
-        exported = export_symbols(ctx, {})
-        for sym in exported:
-            if sym.kind == "par" and sym.name.lower() in param_records:
-                raw = param_records[sym.name.lower()]
-                sym.records = raw
-                if raw and sym.dim == 0:
-                    sym.dim = len(next(iter(raw)))
-                    sym.domain = ["*"] * sym.dim
-        self.symbols = SymbolTable(exported)
-        self.uels = list(dict.fromkeys(label for s in self.symbols.values() for label in s.labels()))
+        self.path = path
+        symbols, self.domains, self.names, self.labels = read_ogdx(Path(path))
+        self._loaded: set[str] = set()
+        self.symbols = SymbolTable(symbols)
+        self.uels = list(dict.fromkeys(chain(self.labels, *(s.labels() for s in symbols))))
 
     def load(self, name: str) -> GdxSymbol:
-        return self.symbols[name.lower()]
+        symbol = self.symbols[name.lower()]
+        if symbol.name in self._loaded:
+            return symbol
+
+        def adopt(value: float) -> float:
+            return adopted(value, self.names, self.acronyms) if ACRONYM <= value < math.inf else value
+
+        if symbol.kind != "set":
+            try:
+                symbol.records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value)
+                                  for key, value in symbol.records.items()}
+            except OpenGAMSError as exc:
+                raise OpenGAMSError(f"{self.path}, symbol {symbol.name}: {exc}") from exc
+        self._loaded.add(symbol.name)
+        return symbol
 
     def close(self) -> None:
         pass
@@ -45,14 +53,16 @@ class OgdxFile:
 
 def store(
     ctx: ExecutionContext, name: str, symbol: GdxSymbol, records: dict[Key, Any], labels: dict[str, str], replace: bool = True,
-    point: bool = False,
+    point: bool = False, exact: bool = False,
 ) -> None:
     """Put loaded records into a declared symbol; ``labels`` learns the spelling of new labels.
 
-    With ``point``, a variable or equation takes only levels and marginals, also those that are 0.
+    With ``point``, a variable or equation takes only levels and marginals, also those that are 0. With
+    ``exact``, all levels, marginals and fixed values of the records are listed, also defaults, and what
+    the file does not give of an equation stays.
     """
     name = ctx.resolve_set_name(name)
-    folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
+    folded = {label: fold_label(label) for label in dict.fromkeys(chain.from_iterable(records))}
     for label, low in folded.items():
         labels.setdefault(low, label)
     if symbol.dim and (
@@ -82,15 +92,18 @@ def store(
     else:
         if isinstance(target, EqSymbol) and (replace or not target.loaded_type):
             target.loaded_type = symbol.subtype
-        fields = target.fields()
+        fields = tuple({} if exact and n in symbol.absent else values for n, values in enumerate(target.fields()))
         if replace:
-            target.clear()
+            for values in fields:
+                values.clear()
         low, up = target.default_bounds() if isinstance(target, VarSymbol) else (None, None)
         defaults = (0.0, 0.0, low, up, 1.0)
         if point:
             fields, defaults = fields[:2], (None, None)
+        elif exact:
+            defaults = (None, None, low, up, 1.0)
         for key, record in data:
-            for values, value, default in zip(fields, record, defaults):
+            for values, value, default in zip(fields, record, (None,) * 4 + (1.0,) if exact and record[2] == record[3] else defaults):
                 if value != default or (is_eps(value) and not default):
                     values[key] = value
                 elif not replace:  # a merged record takes the place of the old one
@@ -102,12 +115,13 @@ def check_declarable(symbol: GdxSymbol) -> None:
         raise OpenGAMSError(f"Variable type {symbol.subtype!r} of {symbol.name!r} is not supported")
 
 
-def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
+def declare(ctx: ExecutionContext, symbol: GdxSymbol, domain: Optional[list[str]] = None) -> None:
     """Declare a symbol that only the file knows (execute_load without a symbol list)."""
     check_declarable(symbol)
-    name, domain = symbol.name.lower(), ["*"] * symbol.dim
+    inferred = domain is None
+    name, domain = symbol.name.lower(), ["*"] * symbol.dim if domain is None else domain
     if symbol.kind == "set":
-        ctx.sets[name] = SetSymbol(name, domain, symbol.text)
+        ctx.sets[name] = SetSymbol(name, domain, symbol.text, singleton=symbol.subtype == "singleton")
     elif symbol.kind == "par":
         ctx.params[name] = ParamSymbol(name, domain, symbol.text, is_scalar=not domain)
     elif symbol.kind == "var":
@@ -115,7 +129,7 @@ def declare(ctx: ExecutionContext, symbol: GdxSymbol) -> None:
     elif symbol.kind == "equ":
         ctx.eqs[name] = EqSymbol(name, domain, symbol.text)
     declared = ctx.params.get(name) or ctx.vars.get(name) or ctx.eqs.get(name)
-    if declared is not None and domain:
+    if declared is not None and domain and inferred:
         declared.domain_inferred = True
 
 
@@ -131,7 +145,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         return GdxSymbol(name, "alias", 1, alias_of=ctx.resolve_set_name(name))
 
     def spell(key: Key) -> Key:
-        return tuple([labels.get(label, label) for label in key])
+        return tuple([labels.get(label) or ctx.first_labels.get(label, label) for label in key])
 
     if name in ctx.sets:
         elements = ctx.sets[name]
@@ -156,8 +170,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
             low, up = variable.default_bounds()
         else:
             out.subtype = variable.type_letter
-            low, up = {"g": (0.0, VAR_DEFAULTS["free"][3]), "l": (VAR_DEFAULTS["free"][2], 0.0),
-                       "n": VAR_DEFAULTS["free"][2:4]}.get(out.subtype, (0.0, 0.0))
+            low, up = equation_bounds(out.subtype)
         if records:
             variable.expand(ctx.members)
             fields = variable.fields()
@@ -189,11 +202,14 @@ def export_symbols(
         symbol = export_symbol(ctx, item.target, labels)
         if symbol is None:
             raise OpenGAMSError(f"Cannot unload undeclared symbol {item.target!r}")
-        if symbol.kind == "alias" and items:  # its set may not be in the file
+        if symbol.kind == "alias" and items and symbol.alias_of != "*":  # its set may not be in the file
             root = export_symbol(ctx, symbol.alias_of, labels)
             assert root is not None
             symbol = root
-        symbol.name = item.source
+        same = item.source.lower() == item.target.lower()
+        symbol.name = ctx.names.get(item.source.lower(), item.source) if same else item.source
+        symbol.domain = [ctx.names.get(name, name) for name in symbol.domain]
+        symbol.alias_of = ctx.names.get(symbol.alias_of, symbol.alias_of)
         out.append(symbol)
     return out
 
@@ -229,9 +245,8 @@ def unload(
                     k: tuple(0.0 if is_eps(v) else v for v in vals)
                     for k, vals in sym.records.items()
                 }
-    write_gdx(
-        path, symbols, uels=labels.values(), compress=compress, acronyms=ctx.acronyms
-    )
+    uels = ctx.file_labels([item.target for item in items or ()]).values()
+    write_gdx(path, symbols, uels=uels, compress=compress, acronyms=ctx.acronyms)
 
 
 class ContextStore:

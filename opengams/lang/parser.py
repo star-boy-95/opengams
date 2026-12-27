@@ -11,7 +11,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, NA, UNDF
+from opengams.gdx.model import EPS, NA, UNDF, fold_label
 from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS
 from opengams.lang.symbols import APOSTROPHE
@@ -43,10 +43,10 @@ DECL_KEYWORDS = {
 }
 PUT_ACTIONS = {
     "put": "put", "puttl": "puttl", "puttitle": "puttl", "puthd": "puthd", "putheader": "puthd",
-    "putclose": "putclose", "putpage": "putpage", "put_utility": "put_utility", "put_utilities": "put_utility",
+    "putclose": "putclose", "putpage": "putpage", "putclear": "putclear", "putfmcl": "putclear", "put_utility": "put_utility", "put_utilities": "put_utility",
 }
 # Attributes of set elements and identifiers that take no index: the "(" after them starts another put item
-_UNINDEXED_ATTRS = {"tl", "ts", "tn"}
+_UNINDEXED_ATTRS = {"tl", "ts"}
 
 VAR_TYPE_KEYWORDS = {
     "free", "positive", "nonnegative", "negative", "nonpositive", "binary", "integer", "sos1", "sos2", "semicont", "semiint",
@@ -122,6 +122,7 @@ class GAMSParser:
         self.files: set[str] = set()
         self.functions: dict[str, str] = {}  # declared name -> library.function
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
+        self.literals: list[tuple[tuple[int, int], str]] = []  # line and column of quoted labels in references
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
         for index, token in enumerate(tokens):
@@ -232,7 +233,10 @@ class GAMSParser:
             modes=self.pre.modes,
             loads=self.pre.loads,
             env=self.pre.env,
+            values_read=self.pre.values_read,
             labels=self.pre.labels,
+            first_labels=lambda: self.pre.first_labels(self.literals),
+            names=self.pre.names,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
         )
@@ -261,8 +265,6 @@ class GAMSParser:
 
         if kw in PUT_ACTIONS:
             return self.parse_put_stmt()
-        if kw in ("putclear", "putfmcl"):
-            raise ParseError(f"{tok.value} is not supported", tok.line, tok.col)
         if kw == "singleton":
             self.advance()
             nxt = self.peek_non_nl()
@@ -545,7 +547,7 @@ class GAMSParser:
 
         ``in_list``: of declarations, where what cannot be meant as an assignment is a name with its text.
         """
-        start = self.pos
+        start, literals = self.pos, len(self.literals)
         self.pos = start if at is None else at
         try:
             self.skip_newlines()
@@ -562,6 +564,7 @@ class GAMSParser:
         except SourceError:
             complete = False
         self.pos = start
+        del self.literals[literals:]
         if complete:
             raise ParseError(f"missing ';' before {first.value!r}", first.line, first.col)
 
@@ -1944,9 +1947,10 @@ class GAMSParser:
         # Quoted literal label like 'seattle' or "new-york"
         if tok.kind == "STRING":
             self.advance()
+            self.literals.append(((tok.line, tok.col), tok.value.rstrip()))
             return ast.IndexArg(
                 line=tok.line,
-                expr=ast.StringLit(line=tok.line, value=tok.value.rstrip().lower()),
+                expr=ast.StringLit(line=tok.line, value=fold_label(tok.value.rstrip())),
                 is_literal=True,
             )
 
@@ -2028,6 +2032,12 @@ NULLARY_FUNCTIONS = {
     "heapfree", "heaplimit", "jnow", "jstart", "execseed", "gamsrelease", "gamsversion", "jobhandle",
 }
 BUILTIN_FUNCTIONS |= NULLARY_FUNCTIONS
+# Words that this parser may take for something else than the name of a symbol
+RESERVED_WORDS = frozenset({
+    *DECL_KEYWORDS, *PUT_ACTIONS, *VAR_TYPE_KEYWORDS, *AGGREGATE_FUNCS, *END_KEYWORDS, *BUILTIN_FUNCTIONS,
+    "else", "elseif", "until", "then", "do", "to", "downto", "by", "using", "use", "us", "local", "all",
+    "and", "or", "xor", "not", "imp", "eqv", "eq", "ne", "lt", "le", "gt", "ge", "inf", "eps", "na", "undf", "yes", "no", "pi",
+})
 
 
 def _all_of(conds: list[ast.Expr]) -> Optional[ast.Expr]:
@@ -2157,7 +2167,7 @@ def _delimited_table(
             if column is None:
                 raise ParseError(f"Value {value!r} has no column label in the comma delimited line {rows[n].strip()!r}", line)
             key = labels + column
-            out.append((tuple(map(str.lower, key)) if fold else key, value, n))
+            out.append((tuple(map(fold_label, key)) if fold else key, value, n))
     return out
 
 
@@ -2228,7 +2238,7 @@ def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
     """The labels of ``left*right``, which differ in one number only: t1*t5, 1*10, a1b*a20b or 2010*2000."""
     token = f"{left}*{right}"
     ends = [re.fullmatch(r"(.*?)(\d+)(\D*)", end, re.DOTALL) for end in (left, right)]
-    if None in ends or ends[0][1].lower() != ends[1][1].lower() or ends[0][3].lower() != ends[1][3].lower():
+    if None in ends or any(fold_label(ends[0][n]) != fold_label(ends[1][n]) for n in (1, 3)):
         raise ParseError(f"Invalid set range {token!r}: its ends must differ in one number only", line)
     prefix, suffix, digits = ends[0][1], ends[0][3], [end[2] for end in ends]
     start, end = map(int, digits)
@@ -2280,7 +2290,7 @@ def _consume_label_expr(
             else:
                 raise ParseError("Unterminated quoted label in data block", line)
             label = "".join(buf).rstrip()  # blanks at the end of a label do not count
-            label = label.lower() if fold else label
+            label = fold_label(label) if fold else label
             if star := _STAR.match(text, idx):
                 return _range(label, star.end())
             return [(label,)], idx
@@ -2321,7 +2331,7 @@ def _consume_label_expr(
             idx += 1
         if idx == start:
             raise ParseError(f"Unexpected character {text[idx]!r} in data label", line)
-        atom = text[start:idx].lower() if fold else text[start:idx]
+        atom = fold_label(text[start:idx]) if fold else text[start:idx]
         if atom.lower() == "set" and (match := _SET_NAME.match(text, idx)):
             return [(SET_REFERENCE + match[1].lower(),)], match.end()
         if "*" in atom:
@@ -2341,7 +2351,7 @@ def _consume_label_expr(
         if end is None:
             raise ParseError(f"Expected a label after '*' in the set range {left!r}*", line)
         right = end[1] or end[2] or end[3]
-        return [(item,) for item in _expand_range(left, right.lower() if fold else right, line)], end.end()
+        return [(item,) for item in _expand_range(left, fold_label(right) if fold else right, line)], end.end()
 
     tuples, pos = _parse_factor(pos)
     while True:

@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from opengams.errors import SolverError
+from opengams.solvers.base import import_in_thread, interruptible
 
 # ---------------------------------------------------------------------------
 # IpStdCInterface C ABI types
@@ -381,6 +382,10 @@ def _try_load_bundled() -> tuple[Optional[BoundIpoptLibrary], Optional[str]]:
     """Attempt to load libipopt from the companion ``opengams_ipopt`` wheel package."""
     if not _has_module("opengams_ipopt"):
         return None, None
+    return interruptible(_load_bundled, bool)  # an interrupt in it can leave a lock of the package locked
+
+
+def _load_bundled() -> tuple[Optional[BoundIpoptLibrary], Optional[str]]:
     try:
         pkg = importlib.import_module("opengams_ipopt")
     except Exception as exc:
@@ -473,7 +478,7 @@ def _cyipopt_info() -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
     if not _has_module("cyipopt"):
         return False, None, None, None
     try:
-        mod = importlib.import_module("cyipopt")
+        mod = import_in_thread("cyipopt")
     except Exception as exc:
         return False, None, None, f"cyipopt import failed: {exc}"
     lib_path = getattr(mod, "__file__", None)
@@ -629,7 +634,7 @@ class IpoptCProblem:
 
     Mirrors ``cyipopt.Problem``'s callback protocol and return structure while
     retaining strong references to all ``CFUNCTYPE`` callbacks until after
-    ``FreeIpoptProblem`` completes.
+    ``FreeIpoptProblem`` completes. Call ``close``: a ``__del__`` would lose an interrupt that arrives in it.
     """
 
     def __init__(
@@ -750,6 +755,8 @@ class IpoptCProblem:
     # C-API callback trampolines (never allow Python exceptions across FFI)
     # ------------------------------------------------------------------
 
+    # Once an exception is recorded, no callback evaluates anything any more, so that IPOPT stops at once.
+
     def _record_error(self, exc: BaseException) -> bool:
         if self._last_callback_error is None:
             self._last_callback_error = exc
@@ -757,6 +764,8 @@ class IpoptCProblem:
 
     def _eval_f(self, n: int, x_ptr: Any, new_x: bool, obj_ptr: Any, user_data: Any) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if not obj_ptr:
                 return FALSE
             x = _as_readonly_array(x_ptr, n, self._np)
@@ -767,6 +776,8 @@ class IpoptCProblem:
 
     def _eval_grad_f(self, n: int, x_ptr: Any, new_x: bool, grad_ptr: Any, user_data: Any) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if n == 0:
                 return TRUE
             if not grad_ptr:
@@ -789,15 +800,19 @@ class IpoptCProblem:
             if not g_ptr:
                 return FALSE
             np = self._np
+            out = np.ctypeslib.as_array(g_ptr, shape=(m,))
+            # Failure is NaN, not FALSE: with check_derivatives_for_naninf, IPOPT then reads values that it never stored
+            out[:] = np.nan
+            if self._last_callback_error is not None:
+                return TRUE
             x = _as_readonly_array(x_ptr, n, np)
             vals = np.asarray(self._problem_obj.constraints(x), dtype=np.float64).reshape(-1)
             if len(vals) != m:
                 raise ValueError(f"constraints() returned {len(vals)} entries, expected {m}")
-            out = np.ctypeslib.as_array(g_ptr, shape=(m,))
             out[:] = vals
-            return TRUE
         except BaseException as exc:
-            return self._record_error(exc)
+            self._record_error(exc)
+        return TRUE
 
     def _eval_jac_g(
         self,
@@ -812,6 +827,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if nele_jac == 0:
                 return TRUE
             np = self._np
@@ -849,6 +866,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             if not self._has_hessian:
                 return FALSE
             if nele_hess == 0:
@@ -889,6 +908,8 @@ class IpoptCProblem:
         user_data: Any,
     ) -> bool:
         try:
+            if self._last_callback_error is not None:
+                return FALSE
             res = self._problem_obj.intermediate(
                 int(alg_mod),
                 int(iter_count),
@@ -939,8 +960,16 @@ class IpoptCProblem:
         if not bool(ok):
             raise IpoptOptionError(f"IPOPT rejected option {keyword!r}={val!r}")
 
+    def stop(self) -> None:
+        """Make a solve in another thread give up."""
+        self._record_error(KeyboardInterrupt())
+
     def solve(self, x0: Any) -> tuple[Any, dict[str, Any]]:
-        """Run ``IpoptSolve`` from starting point ``x0`` and return ``(x, info)``."""
+        """Run ``IpoptSolve`` from starting point ``x0`` and return ``(x, info)``.
+
+        Not for the main thread: a signal handler that raises as a callback starts is outside its ``try``. ctypes drops
+        the exception, and IPOPT goes on with values that were never set.
+        """
         self._ensure_open()
         assert self._lib is not None
         np = self._np
@@ -971,8 +1000,7 @@ class IpoptCProblem:
         )
         cb_err = self._last_callback_error
         if cb_err is not None:
-            if not isinstance(cb_err, Exception) or status not in (0, 6):
-                raise cb_err
+            raise cb_err
         status_msg = STATUS_MESSAGES.get(status, f"Unknown IPOPT return status ({status})")
         info: dict[str, Any] = {
             "x": x,
@@ -1009,7 +1037,3 @@ class IpoptCProblem:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
-
-    def __del__(self) -> None:
-        with suppress(Exception):
-            self.close()

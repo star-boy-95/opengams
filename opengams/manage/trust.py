@@ -150,9 +150,19 @@ def raise_unreadable(exc: OSError) -> None:
     raise TrustError(f"Cannot read every file: {exc}") from exc
 
 
+def is_system_file(path: Path) -> bool:
+    """Files that macOS and Windows leave in any folder. Checksums skip them, so no run may ever see them."""
+    name = path.name.lower()
+    if name.startswith("._"):  # also a name that people use, so the content decides
+        with path.open("rb") as stream:
+            return stream.read(4) == b"\x00\x05\x16\x07"
+    return name in {".ds_store", "thumbs.db", "desktop.ini"}
+
+
 def _iter_manifest_files(
     model_dir: Path,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
+    system_files: bool = False,
 ) -> list[tuple[str, Path]]:
     """Return sorted ``(posix_relpath, resolved_path)`` for all regular files in ``model_dir``.
 
@@ -187,7 +197,7 @@ def _iter_manifest_files(
                 raise TrustError(f"Refusing to hash symlinked model file in manifest: {candidate}")
             if ext_set is not None and candidate.suffix.lower() not in ext_set:
                 continue
-            if not candidate.is_file():
+            if not candidate.is_file() or (not system_files and is_system_file(candidate)):
                 continue
             rel = candidate.relative_to(root).as_posix()
             collected.append((rel, candidate))
@@ -200,28 +210,44 @@ def compute_manifest_sha256(
     model_dir: Union[Path, str],
     *,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
+    system_files: bool = False,
 ) -> str:
     """Compute a deterministic SHA-256 digest over all regular files under ``model_dir``.
 
     Matches the canonical length-framed format used by ``opengams.manage.setup.compute_manifest_sha256``:
-    hashes every regular file (excluding ``.git/`` and ``__pycache__/``) so modifying any
+    hashes every regular file (excluding ``.git/``, ``__pycache__/`` and system files) so modifying any
     ``.gms``, ``.inc``, ``.xml``, ``.py``, or option file invalidates recorded trust.
     """
-    root = Path(model_dir)
-    files = _iter_manifest_files(root, extensions=extensions)
-    hasher = hashlib.sha256()
-    for rel_posix, path in files:
+    return read_manifests(model_dir, extensions=extensions, system_files=system_files)[0][-1]
+
+
+def read_manifests(
+    model_dir: Union[Path, str], *, extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS, system_files: bool = False,
+) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
+    """``digest_files`` of the files of a model."""
+    return digest_files(_iter_manifest_files(Path(model_dir), extensions=extensions, system_files=system_files), system_files)
+
+
+def digest_files(paths: Sequence[tuple[str, Path]], system_files: bool) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
+    """The digest of the files, with ``system_files`` also the one of OpenGAMS 0.4.1, which counted them, and the entry of
+    each file for the provenance. All come from one reading, so they are of the same state."""
+    hashers = [hashlib.sha256() for _ in range(1 + system_files)]
+    files: dict[str, dict[str, Any]] = {}
+    for rel_posix, path in paths:
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
-        hasher.update(
-            f"{len(rel)}:".encode("ascii")
-            + rel
-            + b"\0"
-            + f"{len(data)}:".encode("ascii")
-            + data
-            + b"\n"
-        )
-    return hasher.hexdigest()
+        framed = f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n"
+        of_system = system_files and is_system_file(path)
+        if not of_system:
+            files[rel_posix] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+        for hasher in hashers[of_system:]:
+            hasher.update(framed)
+    return tuple(hasher.hexdigest() for hasher in hashers), files
+
+
+def is_unchanged(model_dir: Union[Path, str], recorded: str) -> bool:
+    """Whether ``recorded`` is the digest of the model files. OpenGAMS 0.4.1 also counted the files of the system."""
+    return any(hmac.compare_digest(recorded, compute_manifest_sha256(model_dir, system_files=old)) for old in (False, True))
 
 
 def scan_exec_directives(model_dir: Union[Path, str], *, max_items: int = 40) -> list[str]:
@@ -363,11 +389,12 @@ def check_trust(
         resolved_model_dir = (proj / "model").resolve()
 
     if resolved_model_dir is not None and resolved_model_dir.is_dir():
-        live_hash = compute_manifest_sha256(resolved_model_dir)
+        digests = read_manifests(resolved_model_dir, system_files=True)[0]
         directives = scan_exec_directives(resolved_model_dir)
     else:
-        live_hash = str(manifest_sha256 or "").strip()
+        digests = (str(manifest_sha256 or "").strip(),)
         directives = []
+    live_hash = digests[0]
 
     expected_hash = str(manifest_sha256).strip() if manifest_sha256 else None
     stored = load_trust_record(proj)
@@ -405,7 +432,7 @@ def check_trust(
         )
 
     commit_matches = hmac.compare_digest(stored.pinned_commit, commit_clean)
-    hash_matches = hmac.compare_digest(stored.manifest_sha256, live_hash)
+    hash_matches = any(hmac.compare_digest(stored.manifest_sha256, digest) for digest in digests)
 
     if commit_matches and hash_matches:
         return TrustStatus(
@@ -513,13 +540,16 @@ def ensure_trusted(
     if status.trusted:
         rec = load_trust_record(proj)
         assert rec is not None
+        if rec.manifest_sha256 != status.manifest_sha256:  # the digest of 0.4.1, with files of the system
+            rec = record_trust(proj, pinned_commit=pinned_commit, manifest_sha256=status.manifest_sha256,
+                               method=rec.method, summary=rec.summary)
         return rec
 
     live_hash = status.manifest_sha256
     modified_since_setup = bool(
         expected_manifest_sha256
         and live_hash
-        and not hmac.compare_digest(str(expected_manifest_sha256).strip(), live_hash)
+        and not is_unchanged(mdir, str(expected_manifest_sha256).strip())
     )
     message = _format_trust_message(
         project_dir=proj,
@@ -567,7 +597,9 @@ def ensure_trusted(
             summary=summary,
         )
 
-    can_prompt = sys.stdin.isatty() if interactive is None else bool(interactive)
+    # A service can have no input at all, or a closed one.
+    has_terminal = sys.stdin is not None and not sys.stdin.closed and sys.stdin.isatty()
+    can_prompt = has_terminal if interactive is None else bool(interactive)
     if can_prompt:
         print(message, file=sys.stderr)
         try:

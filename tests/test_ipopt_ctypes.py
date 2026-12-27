@@ -646,26 +646,35 @@ class TestIpoptCapiCore(_BaseIpoptTestCase):
         self.assertIs(fake.last_trace["ok_h_v"], False)
         self.assertEqual(fake.freed_handles, fake.created_handles)
 
-    def test_callback_transient_exception_allows_recovery_when_ipopt_converges(self) -> None:
-        class RecoverableNLP:
-            def objective(self, x: Any) -> float:
-                raise ValueError("rejected trial point")
-
-            def gradient(self, x: Any) -> Any:
-                return np.array([1.0])
-
-            def constraints(self, x: Any) -> Any:
-                return np.empty(0)
-
+    def test_callback_exception_reraises_even_if_ipopt_converges(self) -> None:
         for success_status in (0, 6):
             with self.subTest(success_status=success_status):
                 fake = FakeIpoptCDLL(solve_hook=lambda st, x0, status=success_status: {"x": [1.0], "status": status})
-                with IpoptCProblem(
-                    n=1, m=0, problem_obj=RecoverableNLP(), lb=[0.0], ub=[2.0], cl=[], cu=[], lib=_bound_fake(fake)
-                ) as nlp:
-                    x, info = nlp.solve([0.5])
-                self.assertEqual(info["status"], success_status)
-                self.assertSeqAlmostEqual(x.tolist(), [1.0])
+                with self.problem(fake, objective=mock.Mock(side_effect=ValueError("no value"))) as nlp:
+                    with self.assertRaisesRegex(ValueError, "no value"):
+                        nlp.solve([0.5])
+
+    @staticmethod
+    def problem(fake: FakeIpoptCDLL, **callbacks: Any) -> IpoptCProblem:
+        functions = {
+            "objective": lambda x: 0.0, "gradient": lambda x: np.array([1.0]), "constraints": lambda x: np.array([0.0]),
+            "jacobianstructure": lambda: (np.array([0]), np.array([0])), "jacobian": lambda x: np.array([1.0]),
+            "intermediate": lambda *_: True, **callbacks,
+        }
+        return IpoptCProblem(
+            n=1, m=1, problem_obj=types.SimpleNamespace(**functions), lb=[0.0], ub=[2.0], cl=[0.0], cu=[0.0],
+            lib=_bound_fake(fake),
+        )
+
+    def test_stop_ends_ipopt(self) -> None:
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: nlp.stop() or {"x": [1.0], "status": 0})
+        with self.problem(fake) as nlp:
+            with self.assertRaises(KeyboardInterrupt):
+                nlp.solve([0.5])
+        self.assertEqual([fake.last_trace[ok] for ok in ("ok_f", "ok_grad", "ok_jac_v")], [False] * 3)
+        self.assertEqual(fake.last_trace["intermediate_returns"], [0])
+        self.assertTrue(fake.last_trace["ok_g"])  # IPOPT crashes after FALSE
+        self.assertTrue(math.isnan(fake.last_trace["g"][0]))
 
     def test_callback_keyboard_interrupt_always_reraises(self) -> None:
         class InterruptedNLP:
