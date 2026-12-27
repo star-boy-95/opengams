@@ -185,7 +185,7 @@ class CtrlCTests(unittest.TestCase):
         """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
     def test_asynchronous_solves(self):
-        wait = "Scalar s; s = readyCollect(m.handle);"  # the end of the program would give up what has not started
+        wait = "Scalar ready; ready = readyCollect(m.handle);"  # the end of the program would give up what has not started
         for solver in SOLVERS & {"highs", "bnb"}:
             with self.subTest(solver):
                 options = f"option mip = {solver}, threadsAsync = 2; m.solveLink = 6;"
@@ -294,7 +294,7 @@ class CtrlCTests(unittest.TestCase):
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
-        wait = "Scalar s; s = readyCollect(m.handle);"
+        wait = "Scalar ready; ready = readyCollect(m.handle);"
         self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options) + wait,
                    later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
