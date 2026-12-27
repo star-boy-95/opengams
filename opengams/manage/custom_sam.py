@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import difflib
 import importlib.util
 import io
+import logging
 import math
 import os
 import re
+import shutil
+import tempfile
+from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Optional, Sequence
@@ -54,6 +59,34 @@ _ALLOW_NEGATIVE_CODE_PATTERNS = (
     re.compile(r"^(?:row|rest[\-_]of[\-_]world|foreign|ext)$", re.IGNORECASE),
 )
 
+# What inc/Base.inc of MANAGE-WB loads from a bridge workbook; without one of them it stops.
+_BRIDGE_SYMBOLS = (
+    "is mapis inv ginv adpinv stb row debt nrgFac e l cap lnd natres cohorts maptax mapaagr mapkNestShr sigmacNest0 "
+    "pnest subselas defPar actPar comPar hohPar othpar labor0 SAM0 GDPComp BaseYear"
+).split()
+# Lists in which column ``n`` has to name accounts of the model (the set ``is``)
+_BRIDGE_ACCOUNT_LISTS = (
+    ("mapis", 1), ("inv", 0), ("ginv", 0), ("adpinv", 0), ("stb", 0), ("row", 0), ("debt", 0), ("nrgFac", 0), ("e", 0),
+    ("l", 0), ("cap", 0), ("lnd", 0), ("natres", 0), ("maptax", 1), ("mapaagr", 1), ("actPar", 0), ("comPar", 0),
+    ("hohPar", 0),
+)
+_BRIDGE_PREFIXES = {
+    "a-": "activity", "c-": "product", "f-": "factor", "h-": "household", "g-": "government", "e-": "enterprise",
+}
+BRIDGE_CHECKED = (
+    "every sheet that MANAGE-WB needs is there, the cells hold numbers, the account names agree with the lists in the "
+    "sheets Sets and Maps, and every account of the sheet SAM balances"
+)
+BRIDGE_NOT_CHECKED = (
+    "the signs in the SAM, whether the other sheets (labor, elasticities, growth, energy, emissions) fit your country, "
+    "and whether the model can be solved with these data"
+)
+SMALL_FORM = (
+    "This is the small form (sheets Accounts, SAM and Macro Metadata). MANAGE-WB cannot read it: it needs a bridge "
+    "workbook, which has a sheet 'Layout'. To get one to fill in: opengams manage sam-template PROJECT/inputs/my_sam.xlsx, "
+    "with your project folder as PROJECT."
+)
+
 _TRUE_TOKENS = {"yes", "y", "true", "1", "allow", "allowed"}
 _FALSE_TOKENS = {"no", "n", "false", "0", "disallow", "disallowed"}
 
@@ -89,6 +122,7 @@ class SamValidationReport:
     balance_tol: float = 1e-4
     workbook_type: str = "custom_sam"
     issues: list[SamIssue] = field(default_factory=list)
+    base_year: Optional[int] = None
 
     @property
     def errors(self) -> list[SamIssue]:
@@ -98,26 +132,24 @@ class SamValidationReport:
     def warnings(self) -> list[SamIssue]:
         return [i for i in self.issues if i.severity == "warning"]
 
-    def format_text(self) -> str:
+    @property
+    def summary(self) -> str:
+        """What the check covers, and what it does not."""
+        if not self.valid:
+            return f"{len(self.errors)} error(s) found."
         if self.workbook_type == "manage_bridge":
-            header = (
-                f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
-                f"(type=manage_bridge, country={self.country_code or 'unknown'})"
-            )
-            lines = [header]
-            if not self.issues:
-                lines.append("Valid MANAGE-WB bridge workbook detected (Layout sheet present and non-empty).")
-                return "\n".join(lines)
-        else:
-            header = (
-                f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
-                f"(country={self.country_code or 'unknown'}, accounts={self.account_count}, "
-                f"max imbalance={self.max_imbalance:.6g}, tol={self.balance_tol:.1e})"
-            )
-            lines = [header]
-            if not self.issues:
-                lines.append("All checks passed. Every account balances and all entries are valid.")
-                return "\n".join(lines)
+            return f"Checked: {BRIDGE_CHECKED}. Not checked: {BRIDGE_NOT_CHECKED}."
+        return "Every account balances and all entries are valid."
+
+    def format_text(self) -> str:
+        kind = "type=manage_bridge, " if self.workbook_type == "manage_bridge" else ""
+        lines = [
+            f"SAM Validation: {'PASS' if self.valid else 'FAIL'} — {self.path} "
+            f"({kind}country={self.country_code or 'unknown'}, accounts={self.account_count}, "
+            f"max imbalance={self.max_imbalance:.6g}, tol={self.balance_tol:.1e})"
+        ]
+        if self.valid:
+            lines.append(self.summary)
         for idx, issue in enumerate(self.issues, start=1):
             tag = "ERROR" if issue.severity == "error" else "WARNING"
             lines.append(f"  {idx}. [{tag}] {issue.location}: {issue.message}")
@@ -138,6 +170,8 @@ class SamValidationReport:
             "balance_tol": self.balance_tol,
             "error_count": len(self.errors),
             "warning_count": len(self.warnings),
+            "base_year": self.base_year,
+            "summary": self.summary,
             "issues": [i.to_dict() for i in self.issues],
         }
 
@@ -406,6 +440,232 @@ def create_sam_template(
     return out_path
 
 
+class _Messages(logging.Handler):
+    """Collects what gdxxrw logs about cells that it cannot read as they are."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage().removeprefix("gdxxrw: "))
+
+
+def read_bridge_workbook(path: Path) -> tuple[dict[str, dict[tuple[str, ...], Any]], list[str]]:
+    """Read a bridge workbook with the command of the model (inc/opt.inc): ``{symbol: records}`` and the warnings."""
+    from opengams.gdx import excel
+    from opengams.gdx.exchange import open_data
+
+    handler, log = _Messages(), logging.getLogger(excel.__name__)
+    propagate = log.propagate
+    with tempfile.TemporaryDirectory(prefix="opengams-bridge-") as work:
+        shutil.copyfile(path, Path(work, "bridge.xlsx"))
+        log.addHandler(handler)
+        log.propagate = False
+        try:
+            excel.run_gdxxrw("gdxxrw i=bridge.xlsx o=bridge.gdx dSetText=Yes index=Layout!B4 MaxDupeErrors=100", work)
+        finally:
+            log.removeHandler(handler)
+            log.propagate = propagate
+        data = open_data(os.path.join(work, "bridge.gdx"))
+        try:
+            symbols = {name.lower(): dict(data.load(name).records) for name in data.symbols}
+        finally:
+            data.close()
+    return symbols, handler.messages
+
+
+def _bridge_places(workbook: Any) -> dict[str, tuple[str, int, int]]:
+    """``{symbol: (sheet, row, column)}`` as the sheet Layout gives them, for messages."""
+    names = {name.strip().lower(): name for name in workbook.sheetnames}
+    places = {}
+    for row in workbook[names["layout"]].iter_rows(min_row=4, min_col=2, max_col=4, values_only=True):
+        kind, symbol, place = map(_clean_label, row)
+        found = re.fullmatch(r"'?([^'!]+)'?!\$?([A-Za-z]{1,3})\$?(\d+)(?::.*)?", place)
+        if kind and symbol and found and found[1].strip().lower() in names:
+            column = 0
+            for letter in found[2].upper():
+                column = column * 26 + ord(letter) - 64
+            places[symbol.lower()] = (names[found[1].strip().lower()], int(found[3]), column)
+    return places
+
+
+def _validate_bridge_workbook(path: Path, workbook: Any, balance_tol: float) -> SamValidationReport:
+    """Check a MANAGE-WB bridge workbook against what ``inc/Base.inc`` of the model stops at."""
+    issues: list[SamIssue] = []
+    named = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", path.stem, re.IGNORECASE)
+    report = SamValidationReport(
+        valid=False, path=str(path), country_code=named.group(1) if named else None, balance_tol=balance_tol,
+        workbook_type="manage_bridge", issues=issues,
+    )
+    layout = next(name for name in workbook.sheetnames if name.strip().lower() == "layout")
+
+    def error(code: str, sheet: str, location: str, message: str, suggestion: str, account: Optional[str] = None) -> None:
+        issues.append(SamIssue("error", code, sheet, location, account, message, suggestion))
+
+    if not any(cell is not None for row in workbook[layout].iter_rows(max_row=25, values_only=True) for cell in row):
+        error("empty_layout_sheet", layout, f"{layout}!A1:Z25",
+              f"MANAGE-WB bridge workbook '{path.name}' has an empty 'Layout' sheet.",
+              "Copy the sheet 'Layout' from a bridge workbook that MANAGE-WB made.")
+        return report
+    try:
+        symbols, messages = read_bridge_workbook(path)
+    except OpenGAMSError as exc:
+        error("unreadable_bridge", layout, layout, f"MANAGE-WB cannot read the workbook: {exc}",
+              "Compare the sheet 'Layout' and the sheets it names with a workbook from: opengams manage sam-template")
+        return report
+
+    places = _bridge_places(workbook)
+
+    def place(symbol: str) -> tuple[str, str]:
+        sheet, row, column = places.get(symbol.lower(), (layout, 1, 1))
+        return sheet, _cell_ref(sheet, row, column)
+
+    missing = [name for name in _BRIDGE_SYMBOLS if name.lower() not in symbols]
+    for name in missing:
+        error("missing_symbol", layout, layout, f"The list or table '{name}' is missing, and MANAGE-WB stops without it.",
+              f"Add the sheet that holds '{name}', and its line in the sheet 'Layout'.")
+    for message in messages:
+        if not message.startswith("index: no sheet"):  # needed ones are reported above, the model does without the others
+            symbol = message.partition(":")[0]
+            error("unreadable_cell", place(symbol)[0], place(symbol)[1], f"MANAGE-WB does not read what the cell shows: {message}.",
+                  "Type a number, or leave the cell blank for zero. Paste values instead of formulas.")
+    if missing:
+        return report
+
+    accounts = {key[0].lower(): key[0] for key in symbols["is"]}
+
+    def similar(name: str, names: Any) -> str:
+        close = difflib.get_close_matches(name.lower(), [n.lower() for n in names], 1)
+        return f" Did you mean '{close[0]}'?" if close else ""
+
+    for symbol, column in _BRIDGE_ACCOUNT_LISTS:
+        for name in sorted({key[column] for key in symbols[symbol.lower()]}):
+            if name.lower() not in accounts:
+                sheet, location = place(symbol)
+                error("unknown_account", sheet, f"{location} ('{name}')",
+                      f"'{symbol}' names the account '{name}', which is not in the list 'is' ({place('is')[1]}).",
+                      f"Correct the name, or add it to the list 'is'.{similar(name, accounts)}", name)
+    for prefix, meaning in _BRIDGE_PREFIXES.items():
+        if not any(name.startswith(prefix) for name in accounts):
+            error("missing_account", place("is")[0], place("is")[1], f"There is no {meaning}: no account in 'is' starts with '{prefix}'.",
+                  f"Add the {meaning} account; its name has to start with '{prefix}'.")
+    grouped = Counter(key[1].lower() for key in symbols["mapaagr"])
+    kinds = Counter(key[0].lower() for name in ("l", "cap", "lnd", "natres") for key in symbols[name])
+    for low, name in accounts.items():
+        if low.startswith("a-") and grouped[low] != 1:
+            error("unmapped_account", *place("mapaagr"), f"The activity '{name}' is in {grouped[low]} groups of 'mapaagr' instead of one.",
+                  "Give each activity exactly one group.", name)
+        if low.startswith("f-") and low != "f-top" and kinds[low] != 1:
+            error("unmapped_account", *place("l"), f"The factor '{name}' is in {kinds[low]} of the lists 'l' (labor), 'cap', 'lnd' and 'natres' instead of one.",
+                  "Put each factor in exactly one of these lists.", name)
+    years = [key[0] for key in symbols["baseyear"]]
+    if len(years) == 1 and years[0].isdigit():
+        report.base_year = int(years[0])
+    else:
+        error("base_year", *place("BaseYear"), f"'BaseYear' has to hold one year; it holds: {', '.join(years) or 'nothing'}.",
+              "Type the year of your SAM.")
+
+    _check_bridge_sam(workbook, symbols, places, report, error, similar)
+    report.valid = not report.errors
+    return report
+
+
+def _check_bridge_sam(
+    workbook: Any, symbols: dict[str, dict[tuple[str, ...], Any]], places: dict[str, tuple[str, int, int]],
+    report: SamValidationReport, error: Any, similar: Any,
+) -> None:
+    sheet, top, left = places.get("sam0") or (next((n for n in workbook.sheetnames if n.strip().lower() == "sam"), workbook.sheetnames[0]), 1, 1)
+    grid = workbook[sheet]
+    row_of: dict[str, int] = {}
+    column_of: dict[str, int] = {}
+    for where, cells in (
+        (row_of, ((cell[0].row, cell[0].value) for cell in grid.iter_rows(min_row=top + 1, min_col=left, max_col=left))),
+        (column_of, ((cell[0].column, cell[0].value) for cell in grid.iter_cols(min_col=left + 1, min_row=top, max_row=top))),
+    ):
+        for index, value in cells:
+            if label := _clean_label(value).lower():
+                where.setdefault(label, index)
+
+    def location(name: str) -> str:
+        found = [f"row {row_of[name]}"] if name in row_of else []
+        found += [f"column {_col_letter(column_of[name])}"] if name in column_of else []
+        return f"{sheet} {' / '.join(found)} ('{name}')"
+
+    original = Counter(key[0].lower() for key in symbols["mapis"])
+    maps_place = _cell_ref(*places["mapis"]) if "mapis" in places else "mapis"
+    display: dict[str, str] = {}
+    received: dict[str, list[float]] = defaultdict(list)
+    paid: dict[str, list[float]] = defaultdict(list)
+    for (receiver, payer), value in symbols["sam0"].items():
+        for name in (receiver, payer):
+            display.setdefault(name.lower(), name)
+        if isinstance(value, (int, float)) and math.isfinite(value):
+            received[receiver.lower()].append(float(value))
+            paid[payer.lower()].append(float(value))
+    report.accounts = list(display.values())
+    report.account_count = len(display)
+    if not display:
+        error("empty_sam", sheet, sheet, f"The sheet '{sheet}' holds no SAM.", "Fill in the SAM, with the account names in the first row and column.")
+        return
+
+    # The table ends at an empty stretch: what comes after it is not read
+    for where, read, kind in ((row_of, received, "row"), (column_of, paid, "column")):
+        for low, index in where.items():
+            if low in display and low in read:
+                continue
+            line = (
+                grid.iter_rows(min_row=index, max_row=index, min_col=left + 1, values_only=True) if kind == "row"
+                else grid.iter_cols(min_col=index, max_col=index, min_row=top + 1, values_only=True)
+            )
+            if any(isinstance(value, (int, float)) and value for values in line for value in values):
+                error("unread_account", sheet, location(low), f"MANAGE-WB does not read the numbers in the {kind} of '{low}'.",
+                      "Remove the empty rows and columns inside the SAM.", low)
+
+    for low, name in display.items():
+        if original[low] == 1:
+            continue
+        if original[low]:
+            text, fix = f"'mapis' lists the account '{name}' of the SAM {original[low]} times", "Keep one of them."
+        else:
+            text, fix = f"The account '{name}' of the SAM is not in 'mapis'", f"Correct the name, or add it to 'mapis'.{similar(name, original)}"
+        error("undeclared_account", sheet, location(low), f"{text} ({maps_place}).", fix, name)
+    for low, (row, name) in {key[n].lower(): (n, key[n]) for key in symbols["labor0"] for n in (0, 1)}.items():
+        if low not in original:
+            labor_sheet, *cell = places.get("labor0", (sheet, 1, 1))
+            error("undeclared_account", labor_sheet, _cell_ref(labor_sheet, *cell),
+                  f"The account '{name}' of 'labor0' is not in 'mapis' ({maps_place}).", f"Correct the name.{similar(name, original)}", name)
+
+    # The model scales GDP to 1e5 and stops if a balance is off by 1e-5
+    gdp = next((value for key, value in symbols["defpar"].items() if key[0].lower() == "gdp"), None)
+    if not isinstance(gdp, (int, float)) or not math.isfinite(gdp) or gdp <= 0:
+        par_sheet, *cell = places.get("defpar", (sheet, 1, 1))
+        error("missing_gdp", par_sheet, _cell_ref(par_sheet, *cell), "'defPar' has no positive number for 'gdp'; the model scales the SAM with it.",
+              "Type the GDP of the base year, in the unit of the SAM.")
+        gdp = None
+    else:
+        report.balance_tol = min(report.balance_tol, gdp * 1e-10)
+    for low, name in display.items():
+        difference = math.fsum(received[low] + [-value for value in paid[low]])
+        report.max_imbalance = max(report.max_imbalance, abs(difference))
+        if abs(difference) > report.balance_tol:
+            error("imbalance", sheet, location(low),
+                  f"Account '{name}' does not balance: row total (receipts) is {math.fsum(received[low]):,.10g}, column total "
+                  f"(expenditures) is {math.fsum(paid[low]):,.10g} (difference: {difference:+.6g}; MANAGE-WB accepts {report.balance_tol:.1g}).",
+                  "Correct the entries so that both totals are equal.", name)
+    report.total_transactions = math.fsum(abs(value) for values in received.values() for value in values)
+
+    demand = math.fsum(v for (r, c), v in symbols["sam0"].items() if r[:2].lower() == "c-" and c[:2].lower() in ("h-", "g-", "i-", "w-") and math.isfinite(v))
+    imports = math.fsum(v for (r, c), v in symbols["sam0"].items() if r[:2].lower() == "w-" and c[:2].lower() == "c-" and math.isfinite(v))
+    if gdp and not report.errors and abs(demand - imports - gdp) > 0.01 * gdp:
+        par_sheet, *cell = places.get("defpar", (sheet, 1, 1))
+        report.issues.append(SamIssue(
+            "warning", "gdp_mismatch", par_sheet, _cell_ref(par_sheet, *cell), None,
+            f"'gdp' in 'defPar' is {gdp:,.6g}, but the SAM gives {demand - imports:,.6g}.",
+            "After a change of the SAM, change gdp and the other data that belong to it too.",
+        ))
+
+
 def validate_sam_workbook(
     sam_path: str | Path,
     *,
@@ -413,7 +673,8 @@ def validate_sam_workbook(
 ) -> SamValidationReport:
     """Validate a custom country SAM `.xlsx` workbook with plain-English diagnostics.
 
-    Checks:
+    A workbook with a sheet ``Layout`` is a MANAGE-WB bridge workbook: ``summary`` of the report says what is
+    checked in it. Checks of the small form of :func:`create_sam_template`:
       1. Missing required sheets (``Accounts``, ``SAM``, ``Macro Metadata``) or headers.
       2. Duplicate account labels in ``Accounts`` or ``SAM`` row/column headers.
       3. Account consistency between ``SAM`` rows, ``SAM`` columns, and ``Accounts``.
@@ -472,35 +733,8 @@ def validate_sam_workbook(
         sheet_lookup = {name.strip().lower(): name for name in wb_values.sheetnames}
         missing_sheets = [req for req in REQUIRED_SHEETS if req.lower() not in sheet_lookup]
 
-        # Recognize valid MANAGE-WB bridge workbooks (e.g. BaseBridge_<country>_*.xlsx with a Layout sheet)
-        if "layout" in sheet_lookup and missing_sheets:
-            ws_layout = wb_values[sheet_lookup["layout"]]
-            has_layout_content = any(
-                cell is not None
-                for row in ws_layout.iter_rows(max_row=25, values_only=True)
-                for cell in row
-            )
-            m_ctry = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", path.stem, re.IGNORECASE)
-            inferred_country = m_ctry.group(1) if m_ctry else None
-            if not has_layout_content:
-                issues.append(
-                    SamIssue(
-                        severity="error",
-                        code="empty_layout_sheet",
-                        sheet=sheet_lookup["layout"],
-                        location=f"{sheet_lookup['layout']}!A1:Z25",
-                        message=f"MANAGE-WB bridge workbook '{path.name}' has an empty 'Layout' sheet.",
-                        suggestion="Ensure the 'Layout' index sheet is populated for GDXXRW loading.",
-                    )
-                )
-            return SamValidationReport(
-                valid=not any(i.severity == "error" for i in issues),
-                path=str(path),
-                country_code=inferred_country,
-                balance_tol=balance_tol,
-                workbook_type="manage_bridge",
-                issues=issues,
-            )
+        if "layout" in sheet_lookup:
+            return _validate_bridge_workbook(path, wb_values, balance_tol)
 
         for req in missing_sheets:
             issues.append(

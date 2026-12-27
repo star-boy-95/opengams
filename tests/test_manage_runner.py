@@ -967,10 +967,10 @@ $endif
         script.write_text(
             f"import sys, threading, _thread; sys.path[:0] = {sys.path!r}\nfrom opengams.cli import main\n"
             # Windows cannot send Ctrl-C to a single process, so a line of input stands for it there.
-            "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\ntry:\n"
-            f"    main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
-            "          '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
-            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    keys.join()\n    raise\n"
+            "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\n"
+            f"code = main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
+            "             '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
+            "print('stopped', file=sys.stderr, flush=True)\nkeys.join()\nsys.exit(code)\n"
         )
         temporary = self.project / "temporary"
         temporary.mkdir()
@@ -1049,10 +1049,13 @@ $endif
         self.assertIn("scenario:one, scenario:two to finish", message)
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
-        self.assertIn("stopped\n", run.stderr)
+        rest = list(iter(run.stderr.readline, "stopped\n"))
         self.assertFalse(any(map(self._alive, pids)))
         run.communicate(timeout=30)
-        self.assertEqual(run.returncode, 0xC000013A if os.name == "nt" else -signal.SIGINT)
+        self.assertEqual(run.returncode, 130)
+        self.assertNotIn("Traceback", "".join(rest))
+        self.assertIn("Stopped. To go on with the steps that are left: opengams manage run ", rest[-1])
+        self.assertIn(" --resume ", rest[-1])
         self.assertFalse((self.project / "three.pids").exists())
         self.assertEqual(list((self.project / "temporary").glob("opengams-*")), [])  # solver libraries leave others
         run_dir, = (self.project / "runs").iterdir()

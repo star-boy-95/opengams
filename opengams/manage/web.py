@@ -33,6 +33,7 @@ import time
 import webbrowser
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
+from functools import partial
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
@@ -59,7 +60,7 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _ALLOWED_RUN_PAYLOAD_KEYS = frozenset(
-    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity"}
+    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity", "project_sam_file"}
 )
 _ALLOWED_DOWNLOAD_FILES = frozenset(
     {
@@ -1062,9 +1063,9 @@ class ManageWebApp:
         validator = self._validate_sam_fn
         if validator is None:
             try:
-                from opengams.manage.custom_sam import validate_sam_workbook
+                from opengams.manage.runner import check_sam_for_model
 
-                validator = validate_sam_workbook
+                validator = partial(check_sam_for_model, model_dir=self._model_dir())
             except ImportError:
                 return 501, {
                     "ok": False,
@@ -1097,7 +1098,8 @@ class ManageWebApp:
                 },
             ), {}
 
-        country = payload.get("country", "GHA")
+        project = self.get_project_info()
+        country = payload.get("country", project["country"])
         if not isinstance(country, str) or not _COUNTRY_RE.match(country.strip()):
             return (
                 400,
@@ -1108,13 +1110,13 @@ class ManageWebApp:
             ), {}
         country = country.strip()
 
-        to_year = payload.get("to_year", 2050)
+        to_year = payload.get("to_year", project["end_year"])
         if isinstance(to_year, bool) or not isinstance(to_year, int):
             return (400, {"ok": False, "error": "'to_year' must be an integer year"}), {}
         if to_year < 2000 or to_year > 2150:
             return (400, {"ok": False, "error": "'to_year' must be between 2000 and 2150"}), {}
 
-        raw_scenarios = payload.get("scenarios", list(_DEFAULT_SCENARIOS))
+        raw_scenarios = payload.get("scenarios", project["scenarios"])
         if not isinstance(raw_scenarios, list) or not raw_scenarios:
             return (
                 400,
@@ -1154,6 +1156,11 @@ class ManageWebApp:
                     {"ok": False, "error": f"Custom SAM file not found: {sam_path_val}"},
                 ), {}
             rel_sam = resolved_sam.relative_to(self.project_dir).as_posix()
+        elif payload.get("project_sam_file", project["sam_file"]) != project["sam_file"]:
+            return (
+                409,
+                {"ok": False, "error": "The sam_file in manage.toml has changed since this page was loaded. Reload the page."},
+            ), {}
 
         sam_sensitivity = payload.get("sam_sensitivity", False)
         if not isinstance(sam_sensitivity, bool):
@@ -1198,9 +1205,10 @@ class ManageWebApp:
             }
 
         runner_fn = self._run_project_fn
+        sam_text = params["sam_rel_path"]
         if runner_fn is None:
             try:
-                from opengams.manage.runner import run_project
+                from opengams.manage.runner import check_run_inputs, run_project
 
                 runner_fn = run_project
             except ImportError:
@@ -1208,6 +1216,14 @@ class ManageWebApp:
                     "ok": False,
                     "error": "MANAGE runner module (opengams.manage.runner) is not installed.",
                 }
+            try:
+                checked = check_run_inputs(
+                    self.project_dir, country=params["country"], to_year=params["to_year"], scenarios=params["scenarios"],
+                    sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
+                )
+            except OpenGAMSError as exc:
+                return 400, {"ok": False, "error": str(exc)}
+            sam_text = checked["sam"]
 
         with self._lock:
             if self._active_run_id is not None:
@@ -1234,6 +1250,7 @@ class ManageWebApp:
                 "to_year": params["to_year"],
                 "scenarios": list(params["scenarios"]),
                 "sam_path": params["sam_rel_path"],
+                "sam": sam_text,
                 "sam_sensitivity": params["sam_sensitivity"],
                 "pinned_commit": proj["pinned_commit"],
                 "manifest_sha256": proj["manifest_sha256"],
@@ -1279,6 +1296,10 @@ class ManageWebApp:
             "summary_url": f"/api/runs/{run_id}/summary",
             "run": self._public_run_status(state),
         }
+
+    def has_active_run(self) -> bool:
+        with self._lock:
+            return self._active_run_id is not None
 
     def _append_log(self, state: dict[str, Any], message: str) -> None:
         cleaned = str(message).replace("\r", " ").strip()
@@ -1346,8 +1367,11 @@ class ManageWebApp:
                 est = ((max(0, idx - 1) + year_frac) / total) * 100.0
                 state["progress_pct"] = max(state["progress_pct"], min(99.0, round(est, 1)))
 
-            if ev.get("run_dir"):
-                rdir = Path(str(ev["run_dir"])).resolve()
+            folder = ev.get("run_dir")
+            if not folder and _RUN_ID_RE.match(str(ev.get("run_id") or "")):
+                folder = self.runs_dir / str(ev["run_id"])
+            if folder and Path(str(folder)).is_dir():
+                rdir = Path(str(folder)).resolve()
                 if rdir.is_relative_to(self.project_dir):
                     state["run_dir"] = str(rdir)
                     state["disk_run_id"] = rdir.name
@@ -1525,6 +1549,7 @@ class ManageWebApp:
             "to_year": state["to_year"],
             "scenarios": list(state["scenarios"]),
             "sam_path": state["sam_path"],
+            "sam": state["sam"],
             "sam_sensitivity": state["sam_sensitivity"],
             "started_at": state["started_at"],
             "finished_at": state["finished_at"],
@@ -1633,8 +1658,8 @@ class ManageWebApp:
             or datetime.fromtimestamp(run_dir.stat().st_mtime, tz=timezone.utc).isoformat()
         )
         status = str(state_json.get("status") or ("failed" if badge == "FAIL" else "completed")).lower()
-        if badge == "UNKNOWN" and status == "completed":
-            badge = "UNVERIFIED"
+        if badge == "UNKNOWN":
+            badge = {"completed": "UNVERIFIED", "failed": "FAIL", "interrupted": "INTERRUPTED"}.get(status, badge)
         artifacts = self._discover_artifacts(run_dir, run_id)
 
         summary_md = ""
@@ -1666,9 +1691,20 @@ class ManageWebApp:
             or state_json.get("manifest_sha256")
         )
 
+        read = settings.get("sam_read")
+        if isinstance(read, dict):
+            sam = str(read.get("text") or "")
+        elif settings:  # a run of OpenGAMS 0.4.1 or earlier
+            own = settings.get("sam_path")
+            sam = f"your own file {Path(str(own)).name}" if own else "the data that come with the model (no SAM of your own)"
+        else:
+            sam = ""
+
         return {
             "run_id": run_id,
             "canonical_run_id": run_id,
+            "sam": sam,
+            "error": state_json.get("error"),
             "status": status,
             "badge": badge,
             "country": country,
@@ -2300,12 +2336,14 @@ def serve_manage_ui(
     norm_host = host.strip().strip("[]")
     display_host = f"[{norm_host}]" if ":" in norm_host else norm_host
     url = f"http://{display_host}:{actual_port}"
-    print(f"OpenGAMS MANAGE Runner UI listening at {url}  (Press Ctrl+C to stop)")
+    print(f"OpenGAMS MANAGE Runner UI listening at {url}  (Press Ctrl+C to stop)", flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down OpenGAMS MANAGE Runner UI.")
+        if server.manage_app.has_active_run():
+            print("The run in progress stops too.")
     finally:
         server.server_close()

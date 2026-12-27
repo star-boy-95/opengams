@@ -85,8 +85,9 @@
             <div class="sam-panel" id="customSamPanel" hidden>
               <h3 class="sub-heading">Custom Country SAM Workbook (.xlsx)</h3>
               <p class="helper-text">
-                Upload a custom SAM workbook (stored inside this project's <code>inputs/uploads/</code> folder)
-                or enter a relative path inside the project, then validate before running.
+                Choose a workbook that MANAGE-WB can read (stored inside this project's <code>inputs/uploads/</code>
+                folder), or enter a path inside the project. To get one to fill in:
+                <code>opengams manage sam-template PROJECT/inputs/my_sam.xlsx</code>, with your project folder as PROJECT.
               </p>
 
               <div class="form-row">
@@ -127,6 +128,8 @@
               </label>
             </div>
 
+            <p class="run-data" id="runDataText" aria-live="polite"></p>
+
             <div class="form-actions">
               <button
                 type="submit"
@@ -158,6 +161,8 @@
               <span id="liveYearText"></span>
               <span id="liveElapsedText"></span>
             </div>
+            <p class="helper-text" id="liveSamText"></p>
+            <div id="liveRunError" class="alert-banner alert-danger" role="alert" hidden></div>
             <div
               class="progress-track"
               id="liveProgressBar"

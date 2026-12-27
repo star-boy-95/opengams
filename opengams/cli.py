@@ -8,6 +8,8 @@ import json
 import logging
 import math
 import os
+import shlex
+import subprocess
 import sys
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -312,10 +314,15 @@ def _parse_csv_items(raw: str, *, flag: str) -> tuple[str, ...]:
     return items
 
 
+def _command_line(words: list[str]) -> str:
+    """The words as a line to paste into the terminal, with quotes where a name has spaces."""
+    return subprocess.list2cmdline(words) if os.name == "nt" else shlex.join(words)
+
+
 def _cmd_manage_setup(args: argparse.Namespace) -> int:
     from opengams.manage.setup import setup_project
 
-    scenarios = _parse_csv_items(args.scenarios, flag="--scenarios")
+    scenarios = _parse_csv_items(args.scenarios, flag="--scenarios") if args.scenarios is not None else None
     cfg = setup_project(
         args.project_dir,
         archive_path=args.archive,
@@ -333,7 +340,7 @@ def _cmd_manage_setup(args: argparse.Namespace) -> int:
     print(f"  Pinned commit:    {cfg.pinned_commit}")
     print(f"  Manifest SHA-256: {cfg.manifest_sha256}")
     print(f"  Defaults:         country={cfg.country}, years={cfg.start_year}-{cfg.end_year}, scenarios={','.join(cfg.scenarios)}")
-    print(f"  Next step:        opengams manage run {cfg.project_dir}")
+    print(f"  Next step:        {_command_line(['opengams', 'manage', 'run', str(cfg.project_dir)])}")
     return 0
 
 
@@ -346,24 +353,36 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
         _parse_csv_items(args.scenarios, flag="--scenarios") if args.scenarios is not None else None
     )
 
+    run_id = ""
+
     def _on_progress(event: ProgressEvent) -> None:
+        nonlocal run_id
+        run_id = event.run_id
         if not args.json and event.message:
             print(f"[{event.pct:5.1f}%] {event.message}", file=sys.stderr)
 
-    result = run_project(
-        args.project_dir,
-        country=country,
-        to_year=to_year,
-        scenarios=scenarios,
-        sam_path=args.sam,
-        reference_dir=args.reference_dir,
-        resume_dir=args.resume,
-        trust_model=args.trust_model,
-        progress_callback=_on_progress,
-        sam_sensitivity=args.sam_sensitivity,
-        jobs=args.jobs,
-        skip_preflight=args.skip_preflight,
-    )
+    try:
+        result = run_project(
+            args.project_dir,
+            country=country,
+            to_year=to_year,
+            scenarios=scenarios,
+            sam_path=args.sam,
+            reference_dir=args.reference_dir,
+            resume_dir=args.resume,
+            trust_model=args.trust_model,
+            progress_callback=_on_progress,
+            sam_sensitivity=args.sam_sensitivity,
+            jobs=args.jobs,
+            skip_preflight=args.skip_preflight,
+        )
+    except KeyboardInterrupt:
+        if not run_id:
+            raise
+        command = ["opengams", "manage", "run", args.project_dir, "--resume", os.path.join(args.project_dir, "runs", run_id)]
+        words = _command_line(command)
+        print(f"\nStopped. To go on with the steps that are left: {words}", file=sys.stderr)
+        return 130
 
     overall_status = getattr(result.checks, "overall_status", None)
     if args.json:
@@ -372,6 +391,7 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
         badge = overall_status or result.status.upper()
         print(f"MANAGE run finished: {result.run_id} ({badge})")
         print(f"  Run directory: {result.run_dir}")
+        print(f"  SAM:           {result.provenance['settings']['sam_read']['text']}")
         if result.baseline_gdx:
             print(f"  Baseline GDX:  {result.baseline_gdx}")
         if result.artifacts is not None:
@@ -395,26 +415,47 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
-    from opengams.manage.custom_sam import create_sam_template
+def _manage_project_of(path: str) -> Optional[Path]:
+    """The MANAGE project that a file lies in, or None."""
+    folders = Path(path).resolve().parents
+    return next((f for f in folders if (f / "project.json").is_file() and (f / "model").is_dir()), None)
 
-    sectors = _parse_csv_items(args.sectors, flag="--sectors")
-    out_path = create_sam_template(
-        args.output,
-        country_code=args.country,
-        sectors=sectors,
-        overwrite=args.force,
-    )
+
+def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
+    from opengams.manage.custom_sam import SMALL_FORM, create_sam_template
+    from opengams.manage.runner import create_bridge_template, reads_bridge_workbook
+
+    project = _manage_project_of(args.output)
+    if project is not None and reads_bridge_workbook(project):
+        if args.sectors is not None:
+            raise OpenGAMSError("MANAGE-WB has its own list of sectors: leave out --sectors.")
+        print("Making a workbook from the GTAP data of the model; this takes about half a minute ...", file=sys.stderr)
+        out_path, country = create_bridge_template(project, args.output, country=args.country, overwrite=args.force)
+        print(f"Created SAM workbook: {out_path}")
+        print(f"  It is complete and holds the GTAP data of {country}. Replace them by your own: the sheet SAM, and gdp in the")
+        print("  sheet defPar; then labor, GDPComposition, Energy and the other sheets that belong to your country.")
+        print(f"  Check after editing: opengams manage sam-check {out_path}")
+        choice = f" --country {args.country}" if args.country else ""
+        print(f"  Then run:            opengams manage run {project} --sam {out_path}{choice}")
+        return 0
+
+    sectors = _parse_csv_items(args.sectors if args.sectors is not None else "agr,ind,srv", flag="--sectors")
+    country = args.country or "NEW"
+    out_path = create_sam_template(args.output, country_code=country, sectors=sectors, overwrite=args.force)
     print(f"Created SAM workbook template: {out_path}")
-    print(f"  Country: {args.country} | Sectors: {', '.join(sectors)}")
-    print(f"  Validate after editing: opengams manage sam-check {out_path}")
+    print(f"  Country: {country} | Sectors: {', '.join(sectors)}")
+    if project is None:
+        print(f"  {SMALL_FORM}")
+    else:
+        print(f"  Validate after editing: opengams manage sam-check {out_path}")
     return 0
 
 
 def _cmd_manage_sam_check(args: argparse.Namespace) -> int:
-    from opengams.manage.custom_sam import validate_sam_workbook
+    from opengams.manage.runner import check_sam_for_model
 
-    report = validate_sam_workbook(args.sam_file, balance_tol=args.balance_tol)
+    project = _manage_project_of(args.sam_file)
+    report = check_sam_for_model(args.sam_file, project and project / "model", balance_tol=args.balance_tol)
     if args.json:
         _print_result(json.dumps(report.to_dict(), indent=2))
     else:
@@ -556,15 +597,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Path to a local pinned MANAGE-WB .tar.gz/.tgz archive",
     )
     p_m_setup.add_argument("--source-dir", default=None, help="Path to a local MANAGE-WB source checkout")
-    p_m_setup.add_argument("--country", default="GHA", help="Default country/region code (default: GHA)")
-    p_m_setup.add_argument("--start-year", type=int, default=2015, help="Default base simulation year (default: 2015)")
-    p_m_setup.add_argument("--to", dest="to_year", type=int, default=2050, help="Default final simulation year (default: 2050)")
+    p_m_setup.add_argument("--country", default=None, help="Default country/region code (default: GHA)")
+    p_m_setup.add_argument("--start-year", type=int, default=None, help="First simulated year, the one after the base year of the SAM (default: 2015)")
+    p_m_setup.add_argument("--to", dest="to_year", type=int, default=None, help="Default final simulation year (default: 2050)")
     p_m_setup.add_argument(
         "--scenarios",
-        default="none,numtest",
+        default=None,
         help="Comma-separated default scenario list (default: none,numtest)",
     )
-    p_m_setup.add_argument("--solver", default="ipopt", help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
+    p_m_setup.add_argument("--solver", default=None, help="Default NLP/CNS solver written to manage.toml (default: ipopt)")
     p_m_setup.add_argument("--skip-preflight", action="store_true", help="Skip preflight readiness check")
     p_m_setup.add_argument("--force", action="store_true", help="Replace model/ even if it was edited; deletes all of it, also a .git folder")
     p_m_setup.set_defaults(func=_cmd_manage_setup)
@@ -584,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
              "Use 2 or more only if no scenario needs the results of another. On failure, later "
              "scenarios may have run already, and --resume runs them again.",
     )
-    p_m_run.add_argument("--sam", default=None, help="Path to a custom country SAM (.xlsx or .gdx)")
+    p_m_run.add_argument("--sam", default=None, help="Path to a SAM of your own; for MANAGE-WB a workbook as sam-template makes it")
     p_m_run.add_argument("--reference-dir", default=None, help="Directory with optional reference macro.csv / sector_output_xp.csv")
     p_m_run.add_argument("--resume", default=None, help="Resume an interrupted run directory from completed checkpoints")
     p_m_run.add_argument(
@@ -603,13 +644,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_m_run.add_argument("--j", dest="json", action="store_true", help=argparse.SUPPRESS)
     p_m_run.set_defaults(func=_cmd_manage_run)
 
-    p_m_tpl = manage_sub.add_parser("sam-template", help="Generate a starter Excel SAM workbook template")
-    p_m_tpl.add_argument("output", help="Output .xlsx path")
-    p_m_tpl.add_argument("--country", default="NEW", help="Country/region code for the template (default: NEW)")
+    p_m_tpl = manage_sub.add_parser("sam-template", help="Make an Excel SAM workbook to fill in")
+    p_m_tpl.add_argument("output", help="Output .xlsx path. For MANAGE-WB: a path in your project, as PROJECT/inputs/my_sam.xlsx")
+    p_m_tpl.add_argument("--country", default=None, help="Country/region code (default: that of the project, or NEW)")
     p_m_tpl.add_argument(
         "--sectors",
-        default="agr,ind,srv",
-        help="Comma-separated activity/commodity sector codes (default: agr,ind,srv)",
+        default=None,
+        help="Comma-separated sector codes for a model other than MANAGE-WB (default: agr,ind,srv)",
     )
     p_m_tpl.add_argument("--force", action="store_true", help="Overwrite the workbook if it exists")
     p_m_tpl.set_defaults(func=_cmd_manage_sam_template)
@@ -648,6 +689,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return code
     except _OutputClosed:
         return code or 1
+    except KeyboardInterrupt:
+        print("\nStopped.", file=sys.stderr)
+        return 130
     except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
     with suppress(_OutputClosed, OSError):  # one error is enough
