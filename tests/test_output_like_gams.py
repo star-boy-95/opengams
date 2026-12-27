@@ -7,7 +7,9 @@ Those made with 80 characters a line are run with ``pageWidth=80``.
 from __future__ import annotations
 
 import ast
+import csv
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -26,6 +28,7 @@ from opengams import context_to_dict, generate_listing, run_gams
 from opengams.api import Container, Equation, Model, Set, Sum, Variable, log
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile
+from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
 from opengams.ir import export_names
 from opengams.lang.put import format_number
@@ -518,6 +521,29 @@ o.. z =e= sum(ij, X(ij)); Model m / all /; solve m using lp min z; display p, ij
         quoted = context_to_dict(run_gams("""Set i / "'a'", a, 'a.b' /, j / "'b.c'", 'b.c', c /;
 Parameter p(i,j); p(i,j) = 1;"""))
         self.assertEqual(len(quoted["parameters"]["p"]["values"]), 9)
+
+    def test_all_files_have_one_order_of_the_labels(self) -> None:
+        """Also of those that only references have. UG_GAMSPrograms: the case of A to Z does not count, but Ä and ä are two labels."""
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = run_gams("""Set i / Zed, 'Ä', B /, j / t10, t2, 'ä', b, zeD /; Parameter P(*,*);
+                P('zed','T2') = na; P('b','b') = eps; P('ä','t10') = 2; P('Last','t2') = 4; P('Ä','t10') = 1;
+                execute_unload 'p.gdx'; execute_unload 'p.ogdx.json';""", base_dir=folder)
+            data = json.loads(Path(folder, "p.ogdx.json").read_text(encoding="utf-8"))
+            values = data["parameters"]["P"]["values"]
+            with GdxFile(Path(folder, "p.gdx")) as gdx:
+                self.assertEqual(gdx.uels, ["Zed", "Ä", "B", "t10", "t2", "ä", "Last"])
+                self.assertEqual(gdx.uels, data["labels"])
+                self.assertEqual([list(key) for key in gdx.load_all()["p"].records], [e["key"] for e in values])
+            self.assertEqual(data["labels"], context_to_dict(ctx)["labels"])
+            records = [*csv.reader(io.StringIO(export_symbol_csv(ctx, "p")))][1:]
+            self.assertEqual(records, [
+                ["Zed", "t2", "NA"], ["Ä", "t10", "1.0"], ["B", "B", "EPS"], ["ä", "t10", "2.0"], ["Last", "t2", "4.0"]])
+            self.assertEqual([[*e["key"], str(e["value"])] for e in values], records)
+            again = ExecutionContext()
+            load_ogdx(again, Path(folder, "p.ogdx.json"))
+            self.assertEqual(context_to_ogdx_dict(again)["parameters"]["p"]["values"], [
+                {**e, "key": [*map(fold_label, e["key"])]} for e in values])
+            self.assertRegex(generate_listing(run_gams("Set i /'Ä', 'ä'/; display i;")), "Ä,    ä")
 
     def test_ogdx_and_csv(self) -> None:
         data = context_to_ogdx_dict(self.ctx)

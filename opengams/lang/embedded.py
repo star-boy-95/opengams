@@ -15,6 +15,7 @@ import io
 import math
 import numbers
 import os
+import struct
 import sys
 import threading
 import traceback
@@ -25,9 +26,9 @@ from dataclasses import replace
 from types import CodeType
 from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
 
-from opengams.errors import NotSupportedError, OpenGAMSError, SourceError
+from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx import connect, transfer
-from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, is_eps, is_na
+from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, fold_label, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
 SV_EPS = 4.94066e-324
@@ -84,6 +85,11 @@ def _write(value: Any) -> float:
     if result == SV_EPS:
         return EPS
     return result + 0.0  # a plain -0.0 from Python is zero, not EPS
+
+
+def _bits(value: Any) -> bytes:
+    """Tells NA from UNDF and EPS from 0."""
+    return b"".join(struct.pack("<d", number) for number in (value if isinstance(value, tuple) else (value,)))
 
 
 def _defaults(info: GdxSymbol) -> tuple[float, ...]:
@@ -203,9 +209,9 @@ class _Symbol:
         wanted = [keys] if isinstance(keys, str) else list(keys or ())
         if len(wanted) != self.dimension:
             raise OpenGAMSError(f"symbol '{self.name}' has dimension {self.dimension}, got {len(wanted)} keys")
-        folded = [k.lower() for k in wanted]
+        folded = [fold_label(k) for k in wanted]
         for key, value in self._records().items():
-            if [k.lower() for k in key] == folded:
+            if [fold_label(k) for k in key] == folded:
                 return self._record(self, key, value)
         raise OpenGAMSError(f"cannot find record {wanted} in symbol '{self.name}'")
 
@@ -250,11 +256,13 @@ class GamsDatabase:
         names: Callable[[], list[str]],
         meta: Callable[[str], Optional[GdxSymbol]],
         load: Callable[[str], GdxSymbol],
+        file: str = "",
     ) -> None:
-        self._names, self._meta, self._load = names, meta, load
+        self._names, self._meta, self._load, self._file = names, meta, load, file
 
     def get_symbol(self, name: str) -> _Symbol:
-        info = _follow(name, self._meta)
+        with naming(*[self._file] if self._file else []):
+            info = _follow(name, self._meta)
         return _CLASSES[info.kind](self, self._meta(name).name, info)
 
     __getitem__ = get_symbol
@@ -308,7 +316,7 @@ class GamsWorkspace:
         if not os.path.exists(path) and self._find_file:
             path = self._find_file(gdx_file_name) or path
         gdx = GdxFile(path)
-        database = GamsDatabase(lambda: [s.name for s in gdx.symbols.values()], gdx.symbols.find, gdx.load)
+        database = GamsDatabase(lambda: [s.name for s in gdx.symbols.values()], gdx.symbols.find, gdx.load, path)
         weakref.finalize(database, gdx.close)  # symbols refer to their database, so it outlives them
         return database
 
@@ -462,8 +470,8 @@ def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -
                 raise error(f"record {item!r} needs {count} numeric value(s) after its keys")
             value = _write(rest[0]) if kind == "par" else tuple(map(_write, rest))
         keys = tuple(str(k) for k in keys)
-        key = spellings.setdefault(tuple(k.lower() for k in keys), keys)  # first spelling wins
-        if kind != "set" and key in records and repr(records[key]) != repr(value):
+        key = spellings.setdefault(tuple(fold_label(k) for k in keys), keys)  # first spelling wins
+        if kind != "set" and key in records and _bits(records[key]) != _bits(value):
             raise error(f"two different values for record {key}")
         records[key] = value
     return records

@@ -12,6 +12,7 @@ import ast
 import csv
 import datetime as dt
 import io
+import logging
 import math
 import operator
 import os
@@ -26,8 +27,10 @@ from opengams.gdx import excel
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import ConnectDatabase, Literal, Options, substitutions, symbol_options
 from opengams.gdx.exchange import default_extension, open_data, stored
-from opengams.gdx.model import EPS, FIELDS, NA, UNDF, GdxSymbol, Key, is_eps, special_name
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, GdxSymbol, Key, fold_label, is_eps, special_name, written_name
 from opengams.gdx.transfer import Container, column_names
+
+logger = logging.getLogger(__name__)
 
 _SPECIAL = {"INF": math.inf, "+INF": math.inf, "-INF": -math.inf, "EPS": EPS, "NA": NA, "UNDEF": UNDF}
 
@@ -38,7 +41,7 @@ def add(records: dict[Key, Any], seen: set[Key], where: str, key: Key, value: An
         if len(label.encode()) > 63 or any(char < " " for char in label) or '"' in label and "'" in label:
             raise OpenGAMSError(f"Connect: {where}: {label[:30]!r} cannot be a label: it has more than 63 bytes, a line break "
                                 "or TAB, or both kinds of quotes")
-    folded = tuple(map(str.lower, key))
+    folded = tuple(map(fold_label, key))
     if folded in seen:
         raise OpenGAMSError(f"Connect: {where}: record ({', '.join(key)}) occurs twice{hint}")
     seen.add(folded)
@@ -235,12 +238,16 @@ def read_csv(db: ConnectDatabase, options: Options) -> None:
     if set(index) & set(columns):
         raise OpenGAMSError(f"Connect: {where}: a column is in both indexColumns and valueColumns")
 
+    absent: set[str] = set()  # texts such as NA that count as blank cells
+
     def label(text: str) -> Optional[str]:
         """A label after substitution, None if it is missing."""
         missing = text in _MISSING
         for old, new in labels.items():
             if (old != old and missing) or (old == old and excel._label(old) == text):
                 return None if new is None or new != new else excel._label(new)
+        if missing and text:
+            absent.add(text)
         return None if missing else text.rstrip()
 
     stacked = isinstance(header, list) or (len(columns) > 1 if stack == "infer" else bool(stack))
@@ -302,8 +309,13 @@ def read_csv(db: ConnectDatabase, options: Options) -> None:
             for column in columns:
                 tail, cell = tails[column], cells[column]
                 value = blank if cell in _MISSING else convert(line, cell)
+                if value is None and cell in _MISSING and cell:
+                    absent.add(cell)
                 if tail is not None and value is not None:
                     add(records, seen, f"{where}: {file}, line {line}", (*key, *tail), value)
+    if absent:
+        logger.warning("Connect: %s: %s: cells with %s count as blank, as in GAMS; without a substitution for .nan their records "
+                       "are left out", where, file, ", ".join(sorted(absent)))
     dim = (auto_row is not None) + len(index) + (max(len(heads), 1) if isinstance(header, list) else int(stacked))
     # GAMS Transfer calls the index columns so, which shows in the header of a CSVWriter
     known = ["*"] * (auto_row is not None) + [titles[n] if titles and re.fullmatch(r"[A-Za-z]\w{0,62}", titles[n], re.ASCII) else "*"
@@ -333,7 +345,7 @@ def write_csv(db: ConnectDatabase, options: Options) -> None:
         raise OpenGAMSError(f"Connect: {where}: unstack does not fit a symbol of {symbol.dim} dimension(s) with values")
 
     def shown(value: Any) -> Any:
-        value = special_name(value) or value if symbol.kind == "par" else value
+        value = written_name(value) or value if symbol.kind == "par" else value
         for old, new in given.items():
             if type(old) is not bool and old == value:
                 value = "" if new is None or new != new else new
@@ -481,7 +493,7 @@ def project(db: ConnectDatabase, options: Options) -> None:
 
         def insert(match: re.Match[str]) -> str:
             if match[1] == "element_text":
-                return value if kind == "set" else special_name(value) or str(value) if kind == "par" else ""
+                return value if kind == "set" else written_name(value) or str(value) if kind == "par" else ""
             return key[indices.index(match[1])]
 
         return re.sub(r"\{(\w+)\}", insert, text)
@@ -499,7 +511,7 @@ def project(db: ConnectDatabase, options: Options) -> None:
     groups: dict[Key, tuple[Key, list[Any]]] = {}
     for key, value in items:
         short = tuple([key[place] for place in places])
-        groups.setdefault(tuple(map(str.lower, short)), (short, []))[1].append(value)
+        groups.setdefault(tuple(map(fold_label, short)), (short, []))[1].append(value)
     records = {}
     for key, values in groups.values():
         if not method and len(values) > 1 and not (kind == "set" and len(set(values)) == 1):
@@ -828,19 +840,19 @@ def write_raw_excel(db: ConnectDatabase, options: Options) -> None:
     spelling: dict[str, str] = {}  # Excel does not tell Data from DATA
     for sheet, title in records("ws", "set", 2, True):
         title = spelling.setdefault(title.lower(), title)
-        if sheets.setdefault(sheet.lower(), title) != title or not title:
-            raise fail(f"{names['ws']} must have one name for sheet {sheet!r}, not {sheets[sheet.lower()]!r} and {title!r}")
+        if sheets.setdefault(fold_label(sheet), title) != title or not title:
+            raise fail(f"{names['ws']} must have one name for sheet {sheet!r}, not {sheets[fold_label(sheet)]!r} and {title!r}")
 
     def place(key: Key) -> tuple[str, int, int]:
         at = []
         for prefix, label, most in ((labels["r"], key[1], excel._MAX_ROW), (labels["c"], key[2], excel._MAX_COL)):
             digits = label[len(prefix):]
-            if label[:len(prefix)].lower() != prefix.lower() or not digits.isdigit() or not 1 <= int(digits) <= most:
+            if fold_label(label[:len(prefix)]) != fold_label(prefix) or not digits.isdigit() or not 1 <= int(digits) <= most:
                 raise fail(f"{label!r} is not {prefix} and a number of the sheet")
             at.append(int(digits))
-        if key[0].lower() not in sheets:
+        if fold_label(key[0]) not in sheets:
             raise fail(f"{names['ws']} has no name for sheet {key[0]!r}")
-        return sheets[key[0].lower()], at[0], at[1]
+        return sheets[fold_label(key[0])], at[0], at[1]
 
     def by_cell(records: dict[Key, Any]) -> dict[tuple[str, int, int], tuple[Key, Any]]:
         """The records by the cell they stand for, which R1 and R01 share."""
@@ -853,7 +865,7 @@ def write_raw_excel(db: ConnectDatabase, options: Options) -> None:
     texts, numbers = by_cell(records("vs", "set", 3, False)), by_cell(records("vf", "par", 3, False))
     cells: list[tuple[str, int, int, Any]] = []
     for at, (key, value) in numbers.items():
-        special = special_name(value)
+        special = written_name(value)
         text = texts.get(at, (key, None))[1]
         if special and text is not None and text.upper() in _SPECIAL and special_name(_SPECIAL[text.upper()]) == special:
             continue  # a text such as INF, which stands for the number

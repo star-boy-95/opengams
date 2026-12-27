@@ -14,13 +14,14 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
-    KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
+    KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
+    wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_eps, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_eps, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -457,7 +458,7 @@ class GAMSRuntime:
         self._modes = program.modes
         self._env = dict(program.env)
         self._source_labels = program.labels
-        self.ctx.labels, self.ctx.names = self._labels, program.names()
+        self.ctx.names = program.names()
         for low, label in program.first_labels().items():  # after those of a program that ran before
             self.ctx.first_labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
@@ -598,7 +599,7 @@ class GAMSRuntime:
         else:
             raise EvaluationError(f"Unsupported statement type: {type(stmt).__name__}", stmt.line)
 
-    def _check_free(self, name: str, kind: str, line: int) -> None:
+    def check_free(self, name: str, kind: str, line: int = 0) -> None:
         """A name stands for one symbol, so it cannot be declared again as another kind."""
         ctx = self.ctx
         tables: dict[str, Any] = {
@@ -609,14 +610,20 @@ class GAMSRuntime:
             if other != kind and name in table:
                 raise EvaluationError(f"{name!r} is already declared as {other}, so it cannot be declared as {kind}", line)
 
+    def undeclared(self, symbols: Sequence[GdxSymbol], line: int = 0) -> list[GdxSymbol]:
+        """Those of a file that the program does not have, if all of them could be declared."""
+        for symbol in symbols:
+            self.check_free(symbol.name.lower(), KIND_NAMES[symbol.kind], line)
+        return [symbol for symbol in symbols if self._kind_of(symbol.name) is None]
+
     def _exec_declaration(self, stmt: ast.Statement) -> None:
         kind = DECLARATIONS[type(stmt)]
         if isinstance(stmt, ast.AcronymDecl):
             for name in stmt.names:
-                self._check_free(name, kind, stmt.line)
+                self.check_free(name, kind, stmt.line)
         elif not isinstance(stmt, ast.AliasDecl):  # which tests its new names
             for item in getattr(stmt, "items", None) or (stmt,):
-                self._check_free(item.name, kind, item.line)
+                self.check_free(item.name, kind, item.line)
         if isinstance(stmt, ast.SetDecl):
             self._exec_set_decl(stmt)
         elif isinstance(stmt, ast.AliasDecl):
@@ -725,7 +732,7 @@ class GAMSRuntime:
                     stmt.line,
                 )
         else:
-            self._check_free(vname, "parameter", stmt.line)
+            self.check_free(vname, "parameter", stmt.line)
             psym = ParamSymbol(name=vname, domain=[], is_scalar=True)
             self.ctx.params[vname] = psym
             self.ev.epoch += 1
@@ -971,7 +978,7 @@ class GAMSRuntime:
                         "(see option strictSingleton)",
                         line,
                     )
-                new_keys = new_keys[:1]
+                new_keys = [min(new_keys, key=self.rank)]
             target.clear()
             for pk in new_keys:
                 target.add(pk)
@@ -1073,7 +1080,7 @@ class GAMSRuntime:
                     "(see option strictSingleton)",
                     line,
                 )
-            result_tuples = result_tuples[:1]
+            result_tuples = [min(result_tuples, key=self.rank)]
 
         target.clear()
         for tup in result_tuples:
@@ -1230,6 +1237,7 @@ class GAMSRuntime:
                         f"Singleton set {ssym.name!r} with more than one element (see $onStrictSingleton)",
                         line,
                     )
+                ssym.arrange(self.rank)
                 ssym.discard(ssym.elements[1:])
             ssym.arrange(self.rank, data=True)
         self._learn_labels()
@@ -1284,6 +1292,7 @@ class GAMSRuntime:
                         raise EvaluationError(
                             f"Singleton set {item.name!r} with more than one element (see $onStrictSingleton)",
                             item.line)
+                    sym.arrange(self.rank)
                     sym.discard(sym.elements[1:])
                 self._learn_labels()
                 sym.arrange(self.rank, data=True)
@@ -1389,7 +1398,7 @@ class GAMSRuntime:
             raise EvaluationError(f"{what} references multiple distinct sets", line)
         new = [name for name in names if name not in known]
         for name in new:
-            self._check_free(name, "alias", line)
+            self.check_free(name, "alias", line)
         ctx.aliases.update(dict.fromkeys(new, roots[0]))
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
@@ -1432,12 +1441,12 @@ class GAMSRuntime:
         if expected_dim == 0:
             if raw_k in ("", (), []) or raw_k is None:
                 return ()
-            return (str(raw_k).strip().lower(),)
+            return (fold_label(str(raw_k).strip()),)
         if isinstance(raw_k, (tuple, list)):
-            return tuple(str(p).strip().lower() for p in raw_k)
+            return tuple(fold_label(str(p).strip()) for p in raw_k)
         raw_str = str(raw_k)
         if expected_dim == 1:
-            return (raw_str.strip().lower(),)
+            return (fold_label(raw_str.strip()),)
 
         # Multi-dimensional parameter override key
         if "'" in raw_str or '"' in raw_str:
@@ -1448,7 +1457,7 @@ class GAMSRuntime:
             except Exception:
                 pass
 
-        parts = tuple(p.strip().lower() for p in raw_str.split("."))
+        parts = tuple(fold_label(p.strip()) for p in raw_str.split("."))
         if len(parts) == expected_dim:
             return parts
 
@@ -1461,7 +1470,7 @@ class GAMSRuntime:
                 for split_idxs in itertools.combinations(dot_positions, expected_dim - 1):
                     bounds = (-1,) + split_idxs + (len(raw_str),)
                     cand = tuple(
-                        raw_str[bounds[k] + 1 : bounds[k + 1]].strip().lower()
+                        fold_label(raw_str[bounds[k] + 1 : bounds[k + 1]].strip())
                         for k in range(expected_dim)
                     )
                     valid = True
@@ -1956,19 +1965,20 @@ class GAMSRuntime:
             if not filename:
                 raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
                                     f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
-            if stmt.action == "unload":
-                from opengams.gdx.context import unload
+            with naming(filename):
+                if stmt.action == "unload":
+                    from opengams.gdx.context import unload
 
-                unload(
-                    self.ctx,
-                    self._path(default_extension(filename)),
-                    self._labels,
-                    stmt.items,
-                    wants_compression(self._env),
-                    eps_to_zero=bool(self._mode("epstozero", stmt.line)),
-                )
-            else:
-                self._load(stmt, filename)
+                    unload(
+                        self.ctx,
+                        self._path(default_extension(filename)),
+                        self._labels,
+                        stmt.items,
+                        wants_compression(self._env),
+                        eps_to_zero=bool(self._mode("epstozero", stmt.line)),
+                    )
+                else:
+                    self._load(stmt, filename)
 
     def _load(self, stmt: ast.GdxStmt, filename: str) -> None:
         path = self._find_file(default_extension(filename))
@@ -1990,16 +2000,13 @@ class GAMSRuntime:
                     return
             if not items:
                 known = [s for s in file.symbols.values() if s.kind != "alias"]
-                for symbol in known:
-                    self._check_free(symbol.name.lower(), KIND_NAMES[symbol.kind], stmt.line)
-                items = [LoadItem(s.name, s.name) for s in known]
-                new = [s for s in known if self._kind_of(s.name) is None]
-            self._store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
+                items, new = [LoadItem(s.name, s.name) for s in known], self.undeclared(known, stmt.line)
+            self.store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
                             f"execute_{stmt.action}", new, point, line=stmt.line)
         finally:
             file.close()
 
-    def _store_all(
+    def store_all(
         self,
         items: list[LoadItem],
         fetch: Callable[[LoadItem, str, Optional[int]], tuple[GdxSymbol, bool, bool]],
@@ -2007,12 +2014,13 @@ class GAMSRuntime:
         new: Sequence[GdxSymbol] = (),
         point: bool = False,
         line: int = 0,
+        exact: bool = False,
     ) -> None:
         """Check the records of all items, then store them: a failure changes nothing.
 
         ``fetch`` gives an item's records, whether the domain is enforced, and whether they
         replace the old ones. ``new`` symbols are declared first. Of variables and equations, a
-        ``point`` holds only the levels and marginals.
+        ``point`` holds only the levels and marginals. ``exact`` keeps the order of the file and defaults.
         """
         from opengams.gdx.context import check_declarable, declare, store
 
@@ -2023,7 +2031,34 @@ class GAMSRuntime:
         staged: list[tuple[str, GdxSymbol, dict[Key, Any], bool]] = []
         messages: list[str] = []
         uni = bool(self._mode("uni", line)) if line else False
-        for item in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain):
+
+        def labels() -> Iterator[str]:
+            """Those of the program, then those that it gets from this load."""
+            yield from self._labels
+            for _, _, records, _ in staged:
+                yield from map(fold_label, itertools.chain.from_iterable(records))
+
+        def taken(name: str, dim: int, records: dict[Key, Any], replace: bool) -> tuple[dict[Key, Any], bool]:
+            """What a set takes; ``sets`` learns what it holds then, before it serves as a domain."""
+            found = self.ctx.sets.get(name)
+            old = set() if replace or found is None else sets[name][1] if name in sets else found.element_set
+            if found is not None and found.singleton:
+                strict = bool(self.ctx.options.get("strictsingleton", 1))
+                records, first = one_element(name, records, old, strict, "option strictSingleton", labels())
+                old, replace = set() if first else old, replace or first
+            sets[name] = (dim, {tuple(map(fold_label, key)) for key in records} | old)
+            return records, replace
+
+        def entries(item: LoadItem) -> list[tuple[str, bool]]:
+            name = self.ctx.resolve_set_name(item.target)
+            declared = next((table[name] for table in (self.ctx.sets, self.ctx.params, self.ctx.vars, self.ctx.eqs) if name in table), None)
+            found = domain_entries(item, self._get_symbol_domain(name), getattr(declared, "implicit_domains", ()))
+            filled = [name for name, fills in found if fills]
+            self._validate_implicit_domains(filled, list(range(len(filled))), line)
+            return found
+
+        fetched: dict[LoadItem, tuple[GdxSymbol, bool, bool]] = {}
+        for item, filled in domains_first(items, self.ctx.resolve_set_name, self._get_symbol_domain, entries):
             name = self.ctx.resolve_set_name(item.target)
             if name in fresh:
                 kind, dim = fresh[name].kind, None
@@ -2031,121 +2066,48 @@ class GAMSRuntime:
                 kind, dim = self._kind_of(name) or "", self._dimension_of(name, sets)
             if not kind:
                 raise OpenGAMSError(f"{item.target!r} is not a declared set, parameter, variable or equation")
-            symbol, strict, replace = fetch(item, kind, dim)
-
-            # Implicit domain extraction from inline `p(i<)` or declared `Parameter p(i<);`
-            sym_obj: Any = (
-                self.ctx.sets.get(name)
-                or self.ctx.params.get(name)
-                or self.ctx.vars.get(name)
-                or self.ctx.eqs.get(name)
-            )
-            implicit_targets: list[tuple[int, str]] = []
-            if item.implicit:
-                dom_entries = item.domain or tuple(d or "*" for d in item.implicit)
-                offset = 0
-                offsets: list[int] = []
-                for d, imp_d in zip(dom_entries, item.implicit):
-                    offsets.append(offset)
-                    if imp_d is not None or d == "*":
-                        offset += 1
-                    else:
-                        offset += self.ctx.dimension([d], sets)
-                if offset != symbol.dim:
-                    raise OpenGAMSError(
-                        f"{what} {item.target}: expected {symbol.dim} domain position(s), got {offset}"
-                    )
-                implicit_targets = [(offsets[pos], d) for pos, d in enumerate(item.implicit) if d is not None]
-            elif sym_obj is not None and getattr(sym_obj, "implicit_domains", ()):
-                doms = self._get_symbol_domain(name)
-                offset = 0
-                offsets = []
-                for d in doms:
-                    offsets.append(offset)
-                    if d == "*":
-                        offset += 1
-                    else:
-                        offset += self.ctx.dimension([d], sets)
-                for pos in sym_obj.implicit_domains:
-                    if pos < len(doms):
-                        implicit_targets.append((offsets[pos], doms[pos]))
-            if implicit_targets:
-                dom_names = [d for _, d in implicit_targets]
-                self._validate_implicit_domains(dom_names, list(range(len(dom_names))), line)
-                source_records = symbol.records
-                if not uni:
-                    implicit_coords = {coord for coord, _ in implicit_targets}
-                    pre_members: list[Optional[tuple[int, set[Key]]]] = []
-                    coord_at = 0
-                    for domain in self._get_symbol_domain(name):
-                        if domain == "*":
-                            pre_members.append(None)
-                            coord_at += 1
-                            continue
-                        elements = self.ctx.resolve_set(domain)
-                        if elements is None:
-                            pre_members.append(None)
-                            coord_at += 1
-                            continue
-                        kdim, elem_set = sets.get(elements.name) or (
-                            self.ctx.dimension([domain], sets),
-                            elements.element_set,
-                        )
-                        if any(c in implicit_coords for c in range(coord_at, coord_at + kdim)):
-                            pre_members.extend([None] * kdim)
-                        else:
-                            pre_members.append((kdim, elem_set))
-                        coord_at += kdim
-                    if any(pre_members):
-                        source_records, _ = in_domain(symbol, name, pre_members, strict)
-                by_target: dict[str, dict[Key, str]] = {}
-                for coord, dname in implicit_targets:
-                    bucket = by_target.setdefault(dname, {})
-                    for key in source_records:
-                        if coord < len(key):
-                            bucket.setdefault((key[coord],), "")
-                for dname, extracted in by_target.items():
-                    dom_sym = GdxSymbol(dname, "set", 1, domain=["*"], records=extracted)
-                    kept_dom, _ = (
-                        (dom_sym.records, 0) if uni else self._in_domain(dom_sym, dname, strict, sets)
-                    )
-                    elements = {tuple(map(str.lower, k)) for k in kept_dom}
-                    if not replace:
-                        elements |= sets[dname][1] if dname in sets else self.ctx.sets[dname].element_set
-                    sets[dname] = (1, elements)
-                    staged.append((dname, dom_sym, kept_dom, replace))
+            if item not in fetched:
+                fetched[item] = fetch(item, kind, dim)
+            symbol, strict, replace = fetched[item]
+            if filled:  # a set takes the labels of all items over it, as under $onMulti
+                domain = entries(item)
+                skip = {name.lower() for name, fills in domain if fills}
+                records = symbol.records if uni else self.in_domain(symbol, name, strict, sets, skip)[0]
+                symbol = fill(filled, symbol, records, domain, lambda name: self.ctx.dimension([name], sets))
+                name, kind, replace = filled, "set", replace and filled not in sets
 
             records, dropped = (
-                (symbol.records, 0) if uni else self._in_domain(symbol, name, strict, sets)
+                (symbol.records, 0) if uni else self.in_domain(symbol, name, strict, sets)
             )
             if dropped:
-                messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
+                messages.append(f"{what} {filled or item.target}: {dropped} record(s) outside the domain left out")
             if kind == "set":
-                elements = {tuple(map(str.lower, key)) for key in records}
-                if not replace:
-                    elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
-                sets[name] = (symbol.dim, elements)
+                records, replace = taken(name, symbol.dim, records, replace)
             staged.append((name, symbol, records, replace))
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
-            store(self.ctx, name, symbol, records, self._labels, replace, point)
+            store(self.ctx, name, symbol, records, self._labels, replace, point, exact)
             self.ctx.assigned.add(name)
-            if name in self.ctx.sets:
+            if name in self.ctx.sets and not exact:
                 self.ctx.sets[name].arrange(self.rank)
-        self._learn_labels()
+        if not exact:
+            self._learn_labels()
         for message in messages:
             self._print(message)
 
-    def _in_domain(
-        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, set[Key]]]
+    def in_domain(
+        self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, Optional[set[Key]]]],
+        skip: Collection[str] = (),
     ) -> tuple[dict[Key, Any], int]:
-        """Records inside the declared domain of ``name``; ``sets`` holds sets about to change."""
-        members: list[Optional[tuple[int, set[Key]]]] = []
+        """Records inside the declared domain of ``name``, but for the sets ``skip``; ``sets`` holds sets about to change."""
+        members: list[Optional[tuple[int, Optional[set[Key]]]]] = []
         for domain in self._get_symbol_domain(name):
             elements = self.ctx.resolve_set(domain) if domain != "*" else None
             if elements is None:
                 members.append(None)
+            elif elements.name in skip:
+                members.append((self.ctx.dimension([domain], sets), None))
             else:
                 members.append(sets.get(elements.name) or (self.ctx.dimension([domain], sets), elements.element_set))
         return in_domain(symbol, name, members, strict)
@@ -2170,7 +2132,9 @@ class GAMSRuntime:
     @functools.cached_property
     def _labels(self) -> dict[str, str]:
         """Unique elements in the order GAMS would list them: lower case -> spelling."""
-        return dict(self._source_labels())
+        for label, spelling in self._source_labels().items():
+            self.ctx.labels.setdefault(label, spelling)
+        return self.ctx.labels
 
     def universe(self) -> SetSymbol:
         """All labels of the program: the set that ``*`` stands for."""
@@ -2380,7 +2344,7 @@ class GAMSRuntime:
                     name, symbol, merge, check = writes[int(item.source)]
                     return checked(LoadItem(name, symbol.name), symbol, kind, dim), check == "checked", merge == "replace"
 
-                self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(writes)], connected, "Connect")
+                self.store_all([LoadItem(write[0], str(n)) for n, write in enumerate(writes)], connected, "Connect")
                 return
             if block.language:
                 if block.language.lower() != "python":
@@ -2399,7 +2363,7 @@ class GAMSRuntime:
                 _, symbol, merge, check = staged[int(item.source)]
                 return symbol, check == "checked", merge == "replace"
 
-            self._store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
+            self.store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
             for key, value in changed.items():
                 self._env.pop(key, None)
                 self._env[key] = value
@@ -2455,11 +2419,12 @@ class GAMSRuntime:
         added = [key for key, member in records if member]
         if symbol.singleton:
             symbol.clear()
-            if len(added) > 1 and self.ctx.options.get("strictsingleton", 1):
-                raise EvaluationError(
-                    f"Multiple assignment to singleton set {symbol.name!r} not allowed (see option strictSingleton)",
-                    line)
-            del added[1:]
+            if len(added) > 1:
+                if self.ctx.options.get("strictsingleton", 1):
+                    raise EvaluationError(
+                        f"Multiple assignment to singleton set {symbol.name!r} not allowed (see option strictSingleton)",
+                        line)
+                added = [min(added, key=self.rank)]
         symbol.discard([key for key, member in records if not member])
         for key in added:
             symbol.add(key)

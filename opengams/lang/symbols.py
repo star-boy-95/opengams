@@ -14,7 +14,7 @@ from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
+from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, first_key, fold_label, is_eps
 
 # In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
 APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
@@ -67,6 +67,7 @@ class SymbolScanner:
         self.domains: dict[str, list[str]] = {}
         self.implicit_domains: dict[str, list[int]] = {}  # domain positions declared with '<'
         self.scalars: set[str] = set()
+        self.singletons: set[str] = set()
         self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
         self._unsure = False  # some data could not be read, so labels may be missing
         self._name_multi: Union[bool, str] = False
@@ -144,14 +145,17 @@ class SymbolScanner:
         if records is None or old is None:
             self.data[name] = None
             return
-        spelling = self.labels
+        spelling = {label: self.labels.setdefault(fold_label(label), label) for label in dict.fromkeys(chain.from_iterable(records))}
         for key, value in records.items():
-            key = tuple([spelling.setdefault(label.lower(), label) for label in key])
+            key = tuple(map(spelling.__getitem__, key))
             if value == 0.0 and not is_eps(value):  # erases, as in the runtime
                 old.pop(key, None)
             elif value != "" or key not in old:  # an element without text keeps the old text
                 old[key] = value
-        self.entries.append((self.place, len(spelling)))
+        if name in self.singletons and len(old) > 1:  # the runtime refuses this, or does the same
+            first = first_key(old, self.labels)
+            old = {first: old[first]}
+        self.entries.append((self.place, len(self.labels)))
         self.data[name] = old
 
     def content(self, name: str) -> Optional[Records]:
@@ -165,9 +169,9 @@ class SymbolScanner:
 
     def has_label(self, label: str) -> Optional[bool]:
         """Whether data introduced ``label``; None when that cannot be told here."""
-        if label.lower() in self.labels:
+        if fold_label(label) in self.labels:
             return True
-        return None if self._unsure or label.lower() in self.quoted else False
+        return None if self._unsure or fold_label(label) in self.quoted else False
 
     def first_labels(self, literals: Iterable[tuple[tuple[int, int], str]]) -> dict[str, str]:
         """The labels of the data and the quoted indices of the program, in the order and spelling of their first occurrence."""
@@ -177,9 +181,9 @@ class SymbolScanner:
         for place, count in [*self.entries, ((sys.maxsize, 0), len(labels))]:
             while waiting and waiting[-1][0] < place:
                 label = waiting.pop()[1]
-                out.setdefault(label.lower(), label)
+                out.setdefault(fold_label(label), label)
             for label in labels[done:count]:
-                out.setdefault(label.lower(), label)
+                out.setdefault(fold_label(label), label)
             done = max(done, count)
         return out
 
@@ -218,7 +222,8 @@ class SymbolScanner:
             dim = 1 if kind == "set" else 0
         domain = self.domains.get(low, [])
         out = GdxSymbol(name, kind, dim, self.texts.get(low, ""), list(domain) if len(domain) == dim else ["*"] * dim)
-        out.subtype = self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, "")
+        out.subtype = "singleton" if low in self.singletons else (
+            self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, ""))
         if records:
             content = self.data.get(low, {})
             if content is None:
@@ -237,7 +242,7 @@ class SymbolScanner:
         if records is None and kind in ("set", "par"):
             self._unsure = True
         for label in chain.from_iterable(records or ()):
-            self.labels.setdefault(label.lower(), label)
+            self.labels.setdefault(fold_label(label), label)
         if records and name in self.implicit_domains:
             self._populate_implicit_domains(name, records)
         if records and kind == "par":  # a zero erases, and is not stored
@@ -378,6 +383,8 @@ class SymbolScanner:
                     "nonpositive": "negative"}.get(
                     self._keyword, self._keyword
                 )
+            elif self._keyword == "singleton":
+                self.singletons.add(low)
             elif self._keyword in ("scalar", "scalars"):
                 self.scalars.add(low)
             self._depth = 0
@@ -467,7 +474,7 @@ class SymbolScanner:
     def _in_exec(self, token: str, low: str) -> None:
         firsts = self._firsts
         if token[0] in "'\"":
-            self.quoted.add(low[1:-1])
+            self.quoted.add(fold_label(token[1:-1]))
         if token in "([{":
             firsts.append(None)
         elif token in ")]}":

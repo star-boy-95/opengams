@@ -315,10 +315,94 @@ def snapshot(ctx):
     return repr((ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.assigned, ctx.log))
 
 
+def over(*domain, entry="elements"):
+    """An empty OGDX symbol."""
+    return {"domain": domain, entry: []}
+
+
 class LoadConsistencyTests(DataCase):
     """One load is one step, whatever the order and the file format."""
 
     FORMATS = ("gdx", "ogdx.json")
+
+    def test_case_counts_in_letters_beyond_ascii(self):
+        data = "Set i / 'Ä' upper, 'ä' lower, Bb /; Parameter p(i) / 'Ä' 1, 'ä' 2, bB 3 /; "
+        expected = {("Ä",): 1.0, ("ä",): 2.0, ("bb",): 3.0}
+        for fmt in self.FORMATS:
+            self.run_gams(f"{data} execute_unload 'x.{fmt}', i, p;")
+            for load in (f"execute_loaddc 'x.{fmt}', i, p;", f"\n$gdxin x.{fmt}\n$loaddc i p\n"):
+                with self.subTest(fmt=fmt, load=load):
+                    ctx = self.run_gams(f"Set i; Parameter p(i); {load}")
+                    self.assertEqual(ctx.params["p"].values, expected)
+                    self.assertEqual(ctx.sets["i"].element_descs, {("Ä",): "upper", ("ä",): "lower"})
+        ctx = self.run_gams(data + "p(i)$sameas(i,'Ä') = 7; p('BB') = 8;")
+        self.assertEqual(ctx.params["p"].values, {**expected, ("Ä",): 7.0, ("bb",): 8.0})
+        with self.assertRaisesRegex(OpenGAMSError, "ends must differ in one number"):
+            self.run_gams("Set i / 'Ä1'*'ä3' /;")
+        self.assertEqual(self.run_gams("Set i / 'ÄA1'*'Äa2' /;").sets["i"].elements, [("Äa1",), ("Äa2",)])
+        with self.assertRaisesRegex(EvaluationError, "'ä' is not a member"):
+            self.run_gams("Set i / 'Ä' /; Parameter p(i); p('ä') = 1;")
+
+    def test_singleton_sets_take_one_element(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set s / b, a /; Singleton Set one / b /; execute_unload 'x.{fmt}';")
+            ctx = self.run_gams(f"execute_load 'x.{fmt}'; one('c') = yes;")
+            self.assertEqual((ctx.sets["one"].elements, ctx.sets["s"].singleton), ([("c",)], False), fmt)
+            head, load = "Singleton Set s;\n", f"\n$gdxin x.{fmt}\n$load s\n"
+            for source, message in ((f"{head}execute_load 'x.{fmt}', s;", "option strictSingleton"), (head + load, "onStrictSingleton"),
+                                    (f"Singleton Set s / c /;\n$onMulti{load.replace('$load', '$loadm')}", "onStrictSingleton"),
+                                    (f"{head}Set d(s); execute_loaddc 'x.{fmt}', s, d=one;", "option strictSingleton")):
+                with self.subTest(fmt=fmt, source=source), self.assertRaisesRegex(OpenGAMSError, f"(?i)singleton set 's' .*{message}"):
+                    self.run_gams(source)
+            for source in (f"{head}option strictSingleton = 0; execute_load 'x.{fmt}', s;", f"$offStrictSingleton\n{head}{load}"):
+                with self.subTest(fmt=fmt, source=source):
+                    self.assertEqual(self.run_gams(source).sets["s"].elements, [("b",)])
+        ctx = self.run_gams("Singleton Set s / c /;")
+        with self.assertRaisesRegex(OpenGAMSError, "singleton set 's' cannot take more"):
+            load_ogdx(ctx, self.path("x.ogdx.json"), ["s"])
+        self.assertEqual(ctx.sets["s"].elements, [("c",)])
+
+    def test_a_singleton_set_is_cut_before_it_serves_as_a_domain(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set s / b, a /; Parameter p(s) / b 1, a 2 /; execute_unload 'x.{fmt}', s, p;")
+            for domain, items in (("s", "s, p"), ("s", "p, s"), ("s<", "p")):
+                run_time = f"Singleton Set s; Parameter p({domain}); option strictSingleton = 0; "
+                compile_time = f"$offStrictSingleton\nSingleton Set s; Parameter p({domain});\n$gdxin x.{fmt}\n"
+                for source in (f"{run_time}execute_load 'x.{fmt}', {items};", f"{compile_time}$load {items}\n"):
+                    with self.subTest(source=source):
+                        ctx = self.run_gams(source)
+                        self.assertEqual((ctx.sets["s"].elements, ctx.params["p"].values), ([("b",)], {("b",): 1.0}))
+                for source in (f"{run_time}execute_loaddc 'x.{fmt}', {items};", f"{compile_time}$loaddc {items}\n"):
+                    with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, "Domain violation loading 'p': 'a'"):
+                        self.run_gams(source)
+        merge = ("Singleton Set s / a /; Parameter p(s); option strictSingleton = 0;\nembeddedCode Connect:\n- GDXReader: {file: x.gdx}\n"
+                 "- GAMSWriter: {writeAll: true, mergeType: merge, domainCheckType: %s}\nendEmbeddedCode\n")
+        ctx = self.run_gams(merge % "filtered", allow_exec=True)
+        self.assertEqual((ctx.sets["s"].elements, ctx.params["p"].values), ([("a",)], {("a",): 2.0}))
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation loading 'p': 'b'"):
+            self.run_gams(merge % "checked", allow_exec=True)
+
+    def test_alias_in_the_list_is_written_as_a_set(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set i / a 'text', b /; Alias (i, k); execute_unload 'x.{fmt}', k;")
+            self.assertEqual(self.run_gams(f"Set k; execute_load 'x.{fmt}', k;").sets["k"].element_descs, {("a",): "text"}, fmt)
+        source = "Set i / a, b /; Alias (*, u); "
+        self.run_gams(source + "execute_unload 'x.gdx', u;")
+        self.assertEqual(self.run_gams("Set u; execute_load 'x.gdx', u;").sets["u"].elements, [("a",), ("b",)])
+        with self.assertRaisesRegex(OpenGAMSError, "'u' is an alias of the universe.*x.json"):
+            self.run_gams(source + "execute_unload 'x.json', u;")
+
+    def test_messages_name_the_file(self):
+        self.run_gams("Set i / a, b /; Parameter p(i) / b 1 /; execute_unload 'data.gdx';")
+        for source in ("Parameter q; execute_load 'data.gdx', q;", "Parameter i; execute_load 'data.gdx', i;",
+                       "Set i / a /; Parameter p(i); execute_loaddc 'data.gdx', p;", "Set q;\n$gdxin data.gdx\n$load q\n",
+                       "Set i / a /; Parameter p(i);\n$gdxin data.gdx\n$loaddc p\n", "execute_unload 'data.gdx', nosuch;",
+                       "Parameter p(*) / a 1 /;\n$gdxout data.gdx\n$unload nosuch\n$gdxout\n",
+                       "Acronym red; Parameter p(*) / a red /;\n$gdxout data.gdx\n$unload p\n$gdxout\n",
+                       "embeddedCode Python:\ngams.ws.add_database_from_gdx('data.gdx')['q']\nendEmbeddedCode\n",
+                       "embeddedCode Python:\nimport gams.transfer as gt\ngt.Container('data.gdx').read('data.gdx', 'q')\nendEmbeddedCode\n"):
+            with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, "data.gdx"):
+                self.run_gams(source, allow_exec=True)
 
     def write(self, source, fmt):
         self.run_gams(f"{source}\nexecute_unload 'x.{fmt}';")
@@ -484,17 +568,17 @@ class LoadConsistencyTests(DataCase):
         path = Path(self.path("bad.ogdx.json"))
         circular = {"a": {"domain": ["b"], "elements": []}, "b": {"domain": ["a"], "elements": []}}
         filled = {name: {**data, "elements": [["x"]]} for name, data in circular.items()}
-        double = {"t0": {"domain": ["*"]}, **{f"t{n}": {"domain": [f"t{n - 1}"] * 2} for n in range(1, 60)}}
+        double = {"t0": over("*"), **{f"t{n}": over(f"t{n - 1}", f"t{n - 1}") for n in range(1, 60)}}
         good = {"i": {"domain": ["*"], "elements": [["new"]]}}
         value = {"values": [{"key": ["new"], "value": 1}]}
         cases = {
-            "existing set over a circle": {"sets": {**good, **circular, "ij": {"domain": ["a"]}}},
-            "existing set in the circle": {"sets": {**good, "ij": {"domain": ["b"]}, "b": {"domain": ["ij"]}}},
+            "existing set over a circle": {"sets": {**good, **circular, "ij": over("a")}},
+            "existing set in the circle": {"sets": {**good, "ij": over("b"), "b": over("ij")}},
             "circle with elements": {"sets": {**good, **filled}},
-            "self": {"sets": {**good, "s": {"domain": ["s"]}}},
+            "self": {"sets": {**good, "s": over("s")}},
             "doubling": {"sets": {**good, **double}},
-            "parameter": {"sets": {**good, **circular}, "parameters": {"p": {"domain": ["i"], **value}, "q": {"domain": ["a"]}}},
-            "variable": {"sets": {**good, **circular}, "variables": {"x": {"domain": ["a"], "records": []}}},
+            "parameter": {"sets": {**good, **circular}, "parameters": {"p": {"domain": ["i"], **value}, "q": over("a", entry="values")}},
+            "variable": {"sets": {**good, **circular}, "variables": {"x": {**over("a", entry="records"), "type": "free"}}},
             "equation": {"sets": {**good, **circular}, "equations": {"e": {"domain": ["a"], "records": []}}},
         }
         source = ("Set i / old /, ij / old.old 'text' /; Parameter p(i) / old eps /; Variable x(i); x.l(i) = 3;\n"
@@ -518,14 +602,16 @@ class LoadConsistencyTests(DataCase):
 
         def payload(section, name, domain, sets):
             data = {"sets": dict(sets)}
-            data.setdefault(section, {})[name] = {"domain": domain}
+            data.setdefault(section, {})[name] = over(*domain, entry={"sets": "elements", "parameters": "values"}.get(section, "records"))
+            if section == "variables":
+                data[section][name]["type"] = "free"
             return data
 
         def attempt(data):
             path.write_text(json.dumps(data))
             ctx = self.run_gams(source)
             before = snapshot(ctx)
-            with self.assertRaisesRegex(OpenGAMSError, "more than 20 index positions"):
+            with self.assertRaisesRegex(OpenGAMSError, r"more than 20 index positions|has 1 dimension\(s\)"):
                 load_ogdx(ctx, path)
             self.assertEqual(snapshot(ctx), before)
 
@@ -546,7 +632,7 @@ class LoadConsistencyTests(DataCase):
             attempt({"sets": {**new_i, "t": {"domain": [], "elements": [["a"] * 21]}}})
 
     def test_many_chained_sets_load_in_linear_time(self):
-        sets = {"s0": {"domain": ["*", "*"]}, **{f"s{n}": {"domain": [f"s{n - 1}"]} for n in range(1, 20_000)}}
+        sets = {"s0": over("*", "*"), **{f"s{n}": over(f"s{n - 1}") for n in range(1, 20_000)}}
         Path(self.path("long.ogdx.json")).write_text(json.dumps({"sets": dict(reversed(sets.items()))}))
         start = time.perf_counter()
         load_ogdx(self.run_gams("Set s19999;"), self.path("long.ogdx.json"))
@@ -582,7 +668,7 @@ class LoadConsistencyTests(DataCase):
             self.assertEqual(gdx.symbols["e"].subtype, "l")
 
     def test_bad_equation_type_in_ogdx(self):
-        Path(self.path("b.ogdx.json")).write_text('{"equations": {"e": {"type": "q"}}}')
+        Path(self.path("b.ogdx.json")).write_text('{"equations": {"e": {"type": "q", "domain": [], "records": []}}}')
         self.assertIn("invalid equation type", self.runtime("execute_load 'b.ogdx.json';")[1])
 
     def test_empty_symbols_keep_their_dimension(self):
