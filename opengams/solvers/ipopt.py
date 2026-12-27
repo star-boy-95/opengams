@@ -8,8 +8,10 @@ import os
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Iterator, Optional
 
 from opengams.errors import EvaluationError, OpenGAMSError
@@ -84,6 +86,12 @@ _THREAD_ENV_VARS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"
 
 # MUMPS, IPOPT's usual linear solver, is not safe in several threads. Little is lost: callbacks hold Python's lock.
 _LOCK = InterruptibleLock()
+_SOLVING: ContextVar[bool] = ContextVar("_SOLVING", default=False)  # in the thread of a solve
+
+
+def _lock() -> Any:
+    """A solve in a callback of another one goes on in its turn: that one waits for it."""
+    return nullcontext() if _SOLVING.get() else _LOCK
 
 
 def _loaded_dll_handles(posix_names: tuple[str, ...], win_names: tuple[str, ...]) -> list[Any]:
@@ -274,16 +282,7 @@ class _Session:
 
         capi_lib = load_ipopt_library(required=False)
         if capi_lib is not None:
-            nlp: Any = IpoptCProblem(
-                n=system.n,
-                m=system.m,
-                problem_obj=Callbacks(),
-                lb=self.lb,
-                ub=self.ub,
-                cl=self.cl,
-                cu=self.cu,
-                lib=capi_lib,
-            )
+            create: Any = partial(IpoptCProblem, lib=capi_lib)
         else:
             try:
                 import cyipopt
@@ -292,9 +291,7 @@ class _Session:
                     "No IPOPT backend is available. Install opengams-ipopt, set OPENGAMS_IPOPT_LIB, "
                     "or install cyipopt."
                 ) from exc
-            nlp = cyipopt.Problem(
-                n=system.n, m=system.m, problem_obj=Callbacks(), lb=self.lb, ub=self.ub, cl=self.cl, cu=self.cu
-            )
+            create = cyipopt.Problem
 
         options: dict[str, Any] = {
             "print_level": 0,
@@ -327,8 +324,13 @@ class _Session:
                     continue
                 options[key_str] = val
 
-        def solve() -> Any:
+        nlps: list[Any] = []
+
+        def solve() -> Any:  # also creates and frees the problem, as no interrupt arrives in this thread
+            _SOLVING.set(True)
+            nlp = create(n=system.n, m=system.m, problem_obj=Callbacks(), lb=self.lb, ub=self.ub, cl=self.cl, cu=self.cu)
             try:
+                nlps.append(nlp)
                 for key, val in options.items():
                     nlp.add_option(key, val)
                 with _one_thread():
@@ -336,8 +338,13 @@ class _Session:
             finally:
                 nlp.close()
 
-        # cyipopt cannot be stopped inside an iteration
-        last.x, last.info = interruptible(solve, nlp.stop if capi_lib is not None else lambda: stopped.append(True))
+        def stop() -> None:
+            stopped.append(True)  # cyipopt cannot be stopped inside an iteration
+            if capi_lib is not None:
+                for nlp in nlps:
+                    nlp.stop()
+
+        last.x, last.info = interruptible(solve, stop)
         self.iterations += last.iterations
         return last
 
@@ -994,7 +1001,7 @@ def recheck_minimum(
         col = problem.objective_col
         x[col], duals[row], cost[col] = x[col] * factor, duals[row] / factor, cost[col] / factor
         duals, cost = duals * factor, cost * factor
-    with _LOCK:
+    with _lock():
         session = _Session(left, time.perf_counter() + float(left.options["reslim"]))  # type: ignore[arg-type]
         info = {"status": _SOLVED, "mult_g": np.array([-sign * duals[eq.row] for eq in session.system.rows]),
                 "mult_x_L": np.maximum(cost, 0.0), "mult_x_U": np.maximum(-cost, 0.0)}
@@ -1020,7 +1027,7 @@ class IPOPTSolver(SolverBackend):
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
         import_in_thread("opengams.solvers.nlsystem")
-        with _LOCK:
+        with _lock():
             if problem.problem_type in NO_OBJECTIVE_TYPES:  # verified as written by themselves
                 return self._solve_in_units(problem).result
             row = constant_objective(problem)

@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest import mock
 
 from opengams.ir import ObjSense, OptimizationProblem, ProblemType, VariableIR, VarType
+from opengams.lang.grid import SolveGrid
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers import base
 from opengams.solvers._ipopt_capi import load_ipopt_library
@@ -59,13 +60,15 @@ def in_solver():  # called when a solver starts
 class Running(dict):
     def __setitem__(self, key, value):
         super().__setitem__(key, value)
-        in_solver()
+        if value[0] is not bool:  # that is an import, which cannot be stopped
+            solving.set()
+            in_solver()
 
-wait, base.running = None, Running()
+wait, solving, base.running = None, threading.Event(), Running()
 
 def interrupted(source, seconds, later):
     global wait
-    run_gams(later)  # imports what the solver needs, which uses base.interruptible too
+    run_gams(later)  # imports what the solver needs
     wait = seconds
     try:
         run_gams(source)
@@ -74,8 +77,7 @@ def interrupted(source, seconds, later):
     else:
         raise AssertionError("the interrupt was lost")
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
-    while base.running:  # nothing works on
-        time.sleep(0.01)
+    assert not base.running, "a solver works on"
     result = run_gams(later).solves[-1].result
     assert result.is_optimal, result
 """
@@ -189,6 +191,95 @@ class CtrlCTests(unittest.TestCase):
                 """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;"),
                     later=SMALL.format(options=f"option mip = {solver};"))
 
+    def test_interrupt_while_the_program_waits_for_its_asynchronous_solves(self):
+        # Python 3.10-3.12: an interrupted Thread.join takes the thread for ended
+        self.child("""
+            from opengams.lang.grid import SolveGrid
+            solvers = type(DEFAULT_REGISTRY.get("bnb"))
+            real, end, working = solvers.solve, SolveGrid._end, []
+            def solve(self, problem):
+                working.append(1)
+                solving.set()
+                try:
+                    return real(self, problem)
+                finally:
+                    working.pop()
+            def waiting(grid):
+                if grid._threads:
+                    solving.wait()
+                    in_solver()
+                end(grid)
+            solvers.solve, SolveGrid._end = solve, waiting
+            for seconds in (0, 0.1, 0.3):
+                solving.clear()
+                wait = seconds
+                try:
+                    run_gams(source)
+                except KeyboardInterrupt:
+                    assert not working, "a solver works on"
+                else:
+                    raise AssertionError("the interrupt was lost")
+            assert run_gams(later).solves[-1].result.is_optimal
+        """, source=MIP.format(options="option mip = bnb; m.solveLink = 6;"), later=SMALL.format(options="option mip = bnb;"))
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_ipopt_in_a_callback_of_ipopt(self):
+        self.child("""
+            from opengams.solvers.nlsystem import CompiledNLSystem as system
+            real, inner = system.objective, []
+            def objective(self, x):
+                if not inner:
+                    inner.append(None)
+                    inner[0] = run_gams(nested).solves[-1].result
+                return real(self, x)
+            system.objective = objective
+            assert run_gams(later).solves[-1].result.is_optimal and inner[0].is_optimal
+            inner.clear()  # and an interrupt stops both
+            nested = source
+            try:
+                threading.Timer(0.3, signal.raise_signal, [signal.SIGINT]).start()
+                run_gams(later)
+            except KeyboardInterrupt:
+                assert not base.running
+            else:
+                raise AssertionError("the interrupt was lost")
+        """, source=NLP.format(options="option nlp = ipopt;"), nested=SMALL_NLP.format(options="option nlp = ipopt;"),
+            later=SMALL_NLP.format(options="option nlp = ipopt;"))
+
+    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+    def test_an_interrupt_leaves_no_ipopt_problem(self):
+        self.child("""
+            from opengams.solvers import ipopt
+            create, close, start, open_ = ipopt.IpoptCProblem.__init__, ipopt.IpoptCProblem.close, base._thread.start_new_thread, []
+            def init(self, *args, **options):
+                create(self, *args, **options)
+                open_.append(self)
+            def freed(self):
+                close(self)
+                open_[:] = [nlp for nlp in open_ if nlp is not self]
+            run_gams(source)
+            ipopt.IpoptCProblem.__init__, ipopt.IpoptCProblem.close = init, freed
+            for after in (False, True):  # just before the thread starts, and just after it
+                def start_new_thread(*args):
+                    if after:
+                        start(*args)
+                    raise KeyboardInterrupt
+                def interruptible(*args):
+                    base._thread.start_new_thread = start_new_thread
+                    try:
+                        return base.interruptible(*args)
+                    finally:
+                        base._thread.start_new_thread = start
+                ipopt.interruptible = interruptible
+                for _ in range(20):
+                    try:
+                        run_gams(source)
+                    except KeyboardInterrupt:
+                        assert not open_, "a problem was not freed"
+                    else:
+                        raise AssertionError("the interrupt was lost")
+        """, source=SMALL_NLP.format(options="option nlp = ipopt;"))
+
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
@@ -202,8 +293,7 @@ class CtrlCTests(unittest.TestCase):
             with self.subTest(solver):  # Studio solves in such threads
                 self.child("""
                     threading.Thread(target=run_gams, args=[source], daemon=True).start()
-                    while not base.running:
-                        time.sleep(0.01)
+                    solving.wait()
                 """, stderr="", source=models[solver])
 
     @unittest.skipIf(os.name == "nt" or signal.getsignal(signal.SIGINT) is signal.SIG_IGN, "no SIGINT for one process")
@@ -234,6 +324,15 @@ class CtrlCTests(unittest.TestCase):
                     signal.raise_signal(number)
                     assert os.fstat(dump.fileno()).st_size > size, "the handler in C is gone"
                     assert calls.pop() == number and signal.getsignal(number) is handler
+        """)
+
+    def test_a_program_with_small_thread_stacks(self):
+        self.child("""
+            def deep(n):  # needs a stack of C, also in new versions of Python
+                return sorted([n - 1], key=deep) if n else []
+            threading.stack_size(256 * 1024)
+            assert base.interruptible(lambda: deep(400), bool) == [399]
+            assert threading.stack_size() == 256 * 1024
         """)
 
     @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
@@ -283,7 +382,7 @@ class InterruptibleTests(unittest.TestCase):
             used.setdefault(threads, set()).add(solver.getThreadSchedulerNumThreads())
             return result
 
-        with mock.patch.object(highspy.Highs, "run", run, create=True):
+        with mock.patch.object(highspy.Highs, "run", run, create=True), mock.patch("os.cpu_count", return_value=4):
             for threads in (0, 2, 0, 1, 0):  # 0: as many as HiGHS likes
                 GAMSRuntime().run_source(LP.format(options=f"option lp = highs, threads = {threads};"))
         self.assertEqual((used[1], used[2], len(used[0])), ({1}, {2}, 1))
@@ -422,6 +521,79 @@ run_gams(source)
         self.assertGreaterEqual(stop.call_count, 3)
         self.assertEqual(base.running, {})
 
+    def test_interrupts_while_it_waits_for_the_solver_to_stop(self):
+        class Running(dict):
+            def __contains__(self, key):  # where the loop looks whether the solver still works
+                looks.append(1)
+                if len(looks) % 3:
+                    raise KeyboardInterrupt
+                return super().__contains__(key)
+
+        lock, working, end, looks, stops, free = base.InterruptibleLock(), threading.Event(), threading.Event(), [], [], []
+
+        def call():
+            working.set()
+            end.wait()
+            free.append(lock.acquire(blocking=False))
+
+        def stop():
+            stops.append(1)
+            if len(stops) == 5:
+                end.set()
+
+        real = base._thread.start_new_thread
+        start = lambda *args: (real(*args), working.wait(), signal.default_int_handler(2, None))  # noqa: E731
+        interrupts = mock.Mock(side_effect=KeyboardInterrupt)  # they come faster than the time between two stops
+        with mock.patch.object(base._thread, "start_new_thread", start), mock.patch.object(base, "running", Running()), \
+                mock.patch.object(base.time, "sleep", interrupts), self.assertRaises(KeyboardInterrupt), lock:
+            try:
+                base.interruptible(call, stop)
+            finally:
+                ended = end.is_set()
+                end.set()
+        self.assertTrue(ended, "it did not wait for the solver")
+        self.assertEqual(free, [False], "the lock was free while the solver worked")
+
+    @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX")
+    def test_a_storm_of_interrupts(self):
+        done = subprocess.run([sys.executable, "-c", """
+import signal, threading
+from opengams.solvers import base
+lock, busy, early, free = base.InterruptibleLock(), [], [], []
+def interrupt(*_):
+    if busy:
+        raise KeyboardInterrupt
+def call():
+    busy.append(1)
+    end.acquire()
+    free.append(lock.acquire(blocking=False))
+    busy.clear()
+def stop():
+    stops.append(1)
+    if len(stops) >= 20 and end.locked():  # an Event can stay locked if an interrupt hits it
+        end.release()
+signal.signal(signal.SIGALRM, interrupt)
+for n in range(200):
+    end, stops = threading.Lock(), []
+    end.acquire()
+    signal.setitimer(signal.ITIMER_REAL, 0.001, 0.0002 + 1e-6 * n)
+    try:
+        with lock:
+            base.interruptible(call, stop)
+    except KeyboardInterrupt:
+        early.append(bool(busy))
+    signal.setitimer(signal.ITIMER_REAL, 0)
+assert early == [False] * 200 and free == early, (early.count(True), free.count(True))
+"""], cwd=ROOT, capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+
+    def test_the_import_lock_of_the_caller(self):
+        _imp.acquire_lock()
+        try:
+            self.assertTrue(base.interruptible(lambda: (_imp.acquire_lock(), _imp.release_lock()), bool))
+        finally:
+            _imp.release_lock()  # RuntimeError if this thread does not have it any more
+
     @unittest.skipUnless(hasattr(signal, "setitimer"), "needs POSIX")
     def test_interrupts_around_a_lock(self):
         self.assertNotIn("__exit__", vars(base.InterruptibleLock))  # one in Python can be interrupted before it releases
@@ -476,11 +648,19 @@ assert left == [False] * 3000
                 raise KeyboardInterrupt
             return solve_problem(problem)
 
+        real, ends = SolveGrid._end, []
+
+        def end(grid):
+            ends.append(1)
+            if len(ends) == 1:
+                raise KeyboardInterrupt
+            real(grid)
+
         cases = ("Solve m using lp min z;", interrupt), ("m.solveLink = 6; Solve m using lp min z; m.solveLink = 2; Solve m using lp min z;", interrupt)
         for solves, callback in (*cases, ("m.solveLink = 6; Solve m using lp min z;", None)):  # the last one at the end
             with self.subTest(solves=solves):
                 runtime = GAMSRuntime(solve_callback=callback)
-                patch = nullcontext() if callback else mock.patch("opengams.lang.grid.SolveGrid._end", side_effect=KeyboardInterrupt)
+                patch = nullcontext() if callback else mock.patch.object(SolveGrid, "_end", end)
                 with patch, self.assertRaises(KeyboardInterrupt):
                     runtime.run_source(LP.replace("Solve m using lp minimizing z;", solves).format(options="option lp = simplex;"))
                 runtime.solve_callback = None

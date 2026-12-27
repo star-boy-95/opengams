@@ -18,7 +18,7 @@ from typing import Any, Callable, Optional, Sequence
 
 from opengams.errors import EvaluationError
 from opengams.ir import OptimizationProblem, SolveResult
-from opengams.solvers.base import give_back_import_lock
+from opengams.solvers.base import give_back_import_lock, to_the_end
 
 GRID, GRID_TEST, THREADS, THREADS_TEST = 3, 4, 6, 7
 ASYNC_LINKS = (GRID, GRID_TEST, THREADS, THREADS_TEST)
@@ -56,7 +56,9 @@ class SolveGrid:
         self.jobs: dict[float, SolveJob] = {}
         self._handles = 0
         self._workers = 0
-        self._threads: list[threading.Thread] = []
+        # For each thread a lock that it holds until its end, and whether it has begun. After an interrupt,
+        # Thread.join and is_alive of Python 3.10-3.12 take a thread that goes on for ended
+        self._threads: list[tuple[Any, list[bool]]] = []
         self._queue: Any = None  # of jobs, and None for each thread that shall end. Only there while threads are
         self._ended: Any = None  # a lock that is released when a job ends
         self._given_up: list[bool] = []  # not empty: start no more jobs
@@ -78,16 +80,21 @@ class SolveGrid:
         job.submitted, job.done, job.result, job.error = True, False, None, None
         self._queue.put(job)
         if len(self._threads) < self._workers:
-            args = self._queue, self._ended, self._given_up
-            self._threads.append(threading.Thread(target=self._work, args=args, name="opengams-solve", daemon=True))
-            self._threads[-1].start()
+            self._threads.append((threading.RLock(), []))
+            args = self._queue, self._ended, self._given_up, *self._threads[-1]
+            try:
+                threading.Thread(target=self._work, args=args, name="opengams-solve", daemon=True).start()
+            except Exception:  # no more threads
+                self._threads.pop()
+                raise
 
-    def _work(self, queue: Any, ended: Any, given_up: list[bool]) -> None:
+    def _work(self, queue: Any, ended: Any, given_up: list[bool], alive: Any, begun: list[bool]) -> None:
         thread = threading.get_ident()
-        with suppress(KeyboardInterrupt):  # of ``interrupt``, if it arrives after the solve
+        with alive, suppress(KeyboardInterrupt):  # of ``interrupt``, if it arrives after the solve
+            begun.append(True)
             while (job := queue.get()) is not None:
-                self._solving.add(thread)
                 try:
+                    self._solving.add(thread)
                     if not (given_up or job.deleted):
                         job.result = job.run()
                 except BaseException as exc:
@@ -108,26 +115,31 @@ class SolveGrid:
     def _end(self) -> None:
         for _ in self._threads:
             self._queue.put(None)
-        for thread in self._threads:
-            while thread.is_alive():
+        for alive, begun in self._threads:
+            # One that has not begun by an interrupt will find that it is given up. On Windows, Ctrl-C has to wait for the timeout
+            while not (alive.acquire(timeout=0.2) if begun else self._interrupted):
                 if self._interrupted:  # repeated, as Python drops an exception that arrives in a __del__ or the like
                     for solving in list(self._solving):
                         ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(solving), ctypes.py_object(KeyboardInterrupt))
-                thread.join(0.2)  # on Windows, Ctrl-C has to wait for the timeout
+                elif not begun:
+                    time.sleep(0.001)
         self._threads, self._queue = [], None
 
     def close(self) -> list[str]:
         """End all workers and describe the jobs whose solution was never collected."""
         jobs, self.jobs = self.jobs, {}
         self._given_up.append(True)
-        try:
+        interrupts: list[BaseException] = []
+
+        def end() -> None:
+            if interrupts:
+                self.interrupt()
             self._end()  # running solves may work on until their resLim
-        except BaseException:  # Ctrl-C
-            self.interrupt()
-            self._end()
-            raise
-        finally:
-            self._threads, self._queue, self._given_up, self._interrupted = [], None, [], False  # the next program starts anew
+
+        to_the_end(end, interrupts)
+        self._given_up, self._interrupted, self._solving = [], False, set()  # the next program starts anew
+        if interrupts:
+            raise interrupts[0]
         left = []
         for job in jobs.values():
             if not (job.collected or job.reported) and job.submitted:

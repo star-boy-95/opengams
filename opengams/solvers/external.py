@@ -602,6 +602,8 @@ class HiGHSSolver(LinearSolver):
             if threads := int(opts.get("threads") or 0):  # -n leaves n processors free
                 cpus = os.cpu_count() or 1
                 h.setOptionValue("threads", min(threads, cpus) if threads > 0 else max(1, cpus + threads))
+            elif not is_mip:  # HiGHS solves an LP on one thread anyway, and starting the others takes longer than a small one
+                h.setOptionValue("threads", 1)
 
             def _check_status(st: Any, op_name: str) -> None:
                 if k_error is not None and st == k_error:
@@ -931,14 +933,10 @@ def _interpret_scipy_mip_result(
 
 def run_scipy(call: Callable[[], Any]) -> Any:
     """``interruptible`` for milp and linprog, which offer no way to stop them."""
-    import numpy as np
-
     threads: list[int] = []
-    errors = np.geterr()
 
     def run() -> Any:
         threads.append(threading.get_ident())
-        np.seterr(**errors)  # before NumPy 2, each thread has its own
         try:
             return call()
         finally:

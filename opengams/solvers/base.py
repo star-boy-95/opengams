@@ -12,7 +12,7 @@ import sys
 import threading
 import time
 from abc import ABC, abstractmethod
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import replace
 from typing import Any, Callable, Optional
 
@@ -60,39 +60,83 @@ def _stop_running() -> None:
             thread.join(max(0.0, end - time.monotonic()))
 
 
+def to_the_end(step: Callable[[], Any], interrupts: list[BaseException], depth: int = 3) -> None:
+    """Call ``step`` until it gets to its end, whatever else is raised, and put that in ``interrupts``.
+
+    Python can raise an interrupt outside of the ``try`` too, as in the jump back to the start of the loop. The same
+    loop around this one catches that.
+    """
+    while True:
+        try:
+            if depth:
+                to_the_end(step, interrupts, depth - 1)
+            else:
+                step()
+            return
+        except BaseException as exc:
+            interrupts.append(exc)
+
+
+_STACK = (16 << 20) + (1 << 16)  # bytes. An unusual number: it tells whether it was set here or by the program
+_outer: contextvars.ContextVar[Any] = contextvars.ContextVar("_outer", default=())  # interrupts of the call around this one
+
+
 def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     """Run a compiled solver in a thread of its own, so that Ctrl-C does not have to wait for its end.
 
     Python handles signals only between its own instructions in the main thread. ``stop`` makes the solver give up.
+    An interrupt is raised here only when the solver has ended, so that nothing goes on unattended.
     """
     outcome: list[tuple[Any, Optional[BaseException]]] = []
-    given_up = False
+    interrupts: list[BaseException] = []
+    outer = _outer.get()
     caller = threading.current_thread()
+    numpy: Any = sys.modules.get("numpy")  # before version 2, each thread has its own error settings
+    settings = numpy.errstate(call=numpy.geterrcall(), **numpy.geterr()) if hasattr(numpy, "errstate") else nullcontext()
     done = _thread.allocate_lock()  # a threading.Event could stay locked if an interrupt hits it
     done.acquire()
 
     def work() -> None:
         running[done] = stop, caller
         try:
-            if not given_up:
-                outcome.append((call(), None))
+            if not interrupts:
+                _outer.set(interrupts)
+                with settings:
+                    outcome.append((call(), None))
         except BaseException as exc:
             outcome.append((None, exc))
         finally:
             running.pop(done, None)
             done.release()
 
-    try:
-        _thread.start_new_thread(contextvars.copy_context().run, (work,))
-        while not done.acquire(timeout=0.2):  # on Windows, Ctrl-C has to wait for the timeout
-            pass
-    except BaseException:
-        given_up = True
-        while done in running:
-            with suppress(BaseException):  # another Ctrl-C ends it no sooner, and it must not go on unattended
-                time.sleep(0.005)
+    def attend() -> None:
+        if not interrupts:
+            before = threading.stack_size(_STACK)  # a program may have set too little for its own callbacks
+            try:
+                _thread.start_new_thread(contextvars.copy_context().run, (work,))
+            finally:
+                if before != _STACK:
+                    threading.stack_size(before)
+            while not done.acquire(timeout=0.2):  # on Windows, Ctrl-C has to wait for the timeout
+                if outer:
+                    raise KeyboardInterrupt
+        while interrupts and done in running:
+            try:
                 stop()
-        raise
+            finally:
+                time.sleep(0.005)
+
+    held = give_back_import_lock()  # the thread may need it
+    try:
+        to_the_end(attend, interrupts)
+    finally:
+        for _ in range(held):
+            _imp.acquire_lock()
+    if interrupts:
+        try:
+            raise interrupts[0]
+        finally:
+            interrupts[:] = [KeyboardInterrupt()]  # without a traceback, which would keep this call in memory
     if done in _ended:
         raise SystemExit  # ends the thread silently: a traceback on stderr can abort Python while it ends
     value, error = outcome.pop()
@@ -101,11 +145,15 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     return value
 
 
-def give_back_import_lock() -> None:
-    """Python keeps the lock of its import system if an interrupt arrives in there, and other threads wait for it for ever."""
+def give_back_import_lock() -> int:
+    """How often this thread had the lock of the import system. Python keeps it if an interrupt arrives in there, and
+    other threads wait for it for ever."""
+    held = 0
     with suppress(RuntimeError):  # this thread does not have it
         while True:
             _imp.release_lock()
+            held += 1
+    return held
 
 
 def import_in_thread(name: str) -> Any:
@@ -115,7 +163,6 @@ def import_in_thread(name: str) -> Any:
     """
     module = sys.modules.get(name)
     if module is None or getattr(module.__spec__, "_initializing", False):  # another thread is at it
-        give_back_import_lock()
         module = interruptible(lambda: importlib.import_module(name), bool)
     return module
 
