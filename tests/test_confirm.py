@@ -1,0 +1,193 @@
+"""Points that a solver could not confirm are accepted with a proof, and only with one."""
+
+from __future__ import annotations
+
+import importlib.util
+import random
+import unittest
+from dataclasses import replace
+from unittest import mock
+
+from opengams.ir import ModelStatus, OptimizationProblem, SolveResult, SolveStatus, verify_primal_feasibility
+from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers import confirm
+from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.registry import solve_problem
+
+AVAILABLE = importlib.util.find_spec("highspy") is not None and importlib.util.find_spec("numpy") is not None
+
+# Factor use by household, of which some cells are next to nothing: the coefficients in cost(a) are up to 1e12
+TINY_CELLS = """Set a /1*6/, h /1*3/; Alias(a,aa);
+    Parameters f(a) /1 {tiny}, 3 0.004, 4 3, 5 80, 6 2500/, c(h) /1 0.25, 2 0.25, 3 0.5/, y(h), t(h,a);
+    y(h) = c(h)*sum(a, f(a)); t(h,a) = f(a)*c(h)*(1 + 0.3*sin(ord(h)*ord(a)));
+    Variable z; Positive Variable x(h,a); Equations obj, cost(a), income(h);
+    obj.. z*sum((h,a), 0.1) =e= sum((h,a), sqr((x(h,a) - t(h,a))/t(h,a)));
+    cost(a).. 1 =e= sum(h, x(h,a))/f(a); income(h).. 1 =e= sum(a, x(h,a))/y(h);
+    x.l(h,a) = t(h,a)*y(h)/sum(aa, t(h,aa));
+    Model m /all/; option iterlim = 1000; Solve m using NLP min z;"""
+
+def table(seed: int = 2) -> str:
+    """A table to be balanced, with cells from 1e-7 to 1e6. One balance follows from the others."""
+    rng, cells = random.Random(seed), []
+    for i in range(1, 11):
+        for j in range(1, 11):
+            if i != j and (rng.random() < 0.5 or j == i % 10 + 1):
+                cells.append(f"{i}.{j} {10 ** rng.uniform(-7, 6):.4e}")
+    return f"""Set i /1*10/; Alias(i,j); Parameter t(i,j) /{", ".join(cells)}/;
+        Variables z, x(i,j), r(i), c(i); Equations obj, row(i), col(i), bal(i);
+        obj.. z*sum((i,j)$t(i,j), 1) =e= sum((i,j)$t(i,j), sqr((x(i,j)-t(i,j))/(t(i,j)+1e-6)));
+        row(i).. r(i) =e= sum(j$t(i,j), x(i,j)); col(i).. c(i) =e= sum(j$t(j,i), x(j,i)); bal(i).. r(i) =e= c(i);
+        x.l(i,j) = t(i,j); x.lo(i,j)$t(i,j) = 1e-6; x.fx(i,j)$(not t(i,j)) = 0;
+        r.l(i) = sum(j, t(i,j)); c.l(i) = sum(j, t(j,i));
+        Model sam /all/; sam.holdfixed = 1; Solve sam using QCP min z;"""
+
+
+def instantiate(source: str) -> OptimizationProblem:
+    """The model of the last solve statement."""
+    return GAMSRuntime(check_only=True).run_source(source).solves[-1].problem
+
+
+def confirmed(problem: OptimizationProblem, values: dict[str, float]) -> object:
+    """What the proof says about the point with these values, without a solve that would lead to another point."""
+    x = [values.get(v.full_name.lower(), v.initial) for v in problem.variables]
+    refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL, primal=x)
+    with mock.patch.object(confirm, "_solve_sharply", mock.Mock(side_effect=ValueError)):
+        return confirm.confirm_result(problem, refused, 0.0)
+
+
+@unittest.skipUnless(AVAILABLE, "requires highspy and numpy")
+class ProofTests(unittest.TestCase):
+    """The proof by itself, at points that are given."""
+
+    def check(self, model: str, values: dict[str, float], holds: bool, sense: str = "min") -> object:
+        names = sorted({name.split("(")[0] for name in values} - {"z"})
+        problem = instantiate(f"Variables z, {', '.join(names)}; {model} Model m /all/; Solve m using NLP {sense} z;")
+        result = confirmed(problem, values)
+        with self.subTest(model=model, values=values):
+            self.assertEqual(result is not None, holds)
+        return result
+
+    def test_optimal_points_are_proven(self):
+        for model, values, sense in (
+            ("Equation e; e.. z =e= sqr(x-3);", {"x": 3, "z": 0}, "min"),
+            ("Equation e; e.. z =e= 5 - sqr(x-3);", {"x": 3, "z": 5}, "max"),
+            ("Equation e; e.. 0 =e= sqr(x) - 4*x - 2*z; x.up = 1;", {"x": 1, "z": -1.5}, "min"),
+            ("Equation e; e.. z =e= 3*sqr(x) - 2*sqr(x) + sqr(2*x - 1)/4 + y; y.lo = 0;", {"x": 0.25, "y": 0, "z": 0.125}, "min"),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. x + y =g= 2;", {"x": 1, "y": 1, "z": 2}, "min"),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. 1 =e= (x + y)/2;", {"x": 1, "y": 1, "z": 2}, "min"),
+        ):
+            result = self.check(model, values, True, sense)
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+            self.assertAlmostEqual(result.objective_value, values["z"])
+
+    def test_marginals_are_those_of_gams(self):
+        """They are the change of the objective per unit of the right hand side, in the sense of the model."""
+        for sense, sign in (("min", 1), ("max", -1)):
+            source = f"""Variables z, x, y; Equations c, e; e.. 2*z =e= {sign}*(sqr(x) + sqr(y)); c.. x + 2*y =e= 5; y.lo = 3;
+                Model m /all/; Solve m using NLP {sense} z;"""
+            problem = instantiate(source)
+            result = confirmed(problem, {"x": -1, "y": 3, "z": sign * 5})
+            duals = {eq.symbol.lower(): result.duals[eq.row] for eq in problem.equations}
+            costs = {v.symbol.lower(): result.reduced_costs[v.col] for v in problem.variables}
+            for name, value in {"c": -sign, "e": 0.5}.items():
+                self.assertAlmostEqual(duals[name], value)
+            for name, value in {"x": 0, "y": 5 * sign, "z": 0}.items():
+                self.assertAlmostEqual(costs[name], value)
+
+    def test_multipliers_of_dependent_rows_are_found(self):
+        self.check("Equations e, a, b, c; e.. z =e= sqr(x) + sqr(y); a.. x + y =e= 2; b.. 3*x + 3*y =e= 6; c.. x + y =g= 2;",
+                   {"x": 1, "y": 1, "z": 2}, True)
+
+    def test_wrong_points_are_refused(self):
+        for model, values in (
+            ("Equation e; e.. z =e= sqr(x-3);", {"x": 3.1, "z": 0.01}),  # not optimal
+            ("Equation e; e.. z =e= sqr(x-3);", {"x": 3.002, "z": 4e-6}),
+            ("Equation e; e.. z =e= -sqr(x); x.lo = -1; x.up = 1;", {"x": 0, "z": 0}),  # a maximum
+            ("Equations e, c; e.. z =e= sqr(x) - 0.01*sqr(y); c.. x =e= 0;", {"x": 0, "y": 0, "z": 0}),  # a saddle
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. x + y =g= 2;", {"x": 1.5, "y": 0.5, "z": 2.5}),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. x + y =l= 2;", {"x": 1, "y": 1, "z": 2}),  # wrong sign
+            ("Equation e; e.. z =e= -x; x.up = 1;", {"x": 1e-9, "z": -1e-9}),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. x + y =e= 2;", {"x": 0.9, "y": 0.9, "z": 1.62}),  # infeasible
+            ("Equations e, c; e.. z =e= sqr(x); c.. 1e-3*x =e= 1e-3;", {"x": 0.999, "z": 0.998001}),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. 1e16*x + y - 1e16*x =e= 1;", {"x": 0, "y": 0, "z": 0}),
+        ):
+            self.check(model, values, False)
+
+    def test_rounding_does_not_hide_a_descent(self):
+        """Floats lose the small curvature or slope next to the large one."""
+        box = "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;"
+        for objective, values in (
+            ("1e16*sqr(x) - 1e16*sqr(x) - 0.01*sqr(x) + sqr(y)", {"x": 0, "y": 0, "z": 0}),
+            ("1e16*sqr(x) - 0.01*sqr(x) - 1e16*sqr(x) + sqr(y)", {"x": 0, "y": 0, "z": 0}),
+            ("1e16*sqr(y+1) + y - 1e16*sqr(y) - 2e16*y - 1e16 + sqr(x)", {"x": 0, "y": 0, "z": 0}),
+            ("1e16*sqr(x+y) - 0.01*sqr(x-y)", {"x": 0, "y": 0, "z": 0}),
+            ("1e16*sqr(x+y) - 0.01*sqr(x-y)", {"x": 1, "y": -1, "z": -0.04}),
+        ):
+            self.check(f"Equation e; e.. z =e= {objective}; {box}", values, False)
+        # The slope of y disappears next to 4e16. The minimum is -0.877, at y = -1
+        self.check(f"""Equations e, c; e.. z =e= 1e10*sqr(x-0.123) + x + v; {box} w.lo = -1; w.up = 1;
+            c.. v =e= 1e16*sqr(y+w+1) + y + 1e16*sqr(y+w-1) - 2e16;""", {"x": 0.123, "y": 0, "w": 0, "v": 0, "z": 0.123}, False)
+
+    def test_other_models_are_left_alone(self):
+        """Also at their optima: only a convex separable quadratic objective and linear equations are covered."""
+        for model, values in (
+            ("Equation e; e.. z =e= exp(x) - x;", {"x": 0, "z": 1}),
+            ("Equation e; e.. z =e= sqr(sqr(x));", {"x": 0, "z": 0}),
+            ("Equation e; e.. z =e= sqr(x+y) + sqr(y);", {"x": 0, "y": 0, "z": 0}),
+            ("Equations e, c; e.. z =e= sqr(x) + sqr(y); c.. x*y =e= 1;", {"x": 1, "y": 1, "z": 2}),
+            ("Equations e, c; e.. z =e= sqr(x) + y; c.. y =g= sqr(x);", {"x": 0, "y": 0, "z": 0}),
+            ("Equations e, c; e.. z =e= sqr(x); c.. z =l= 5;", {"x": 0, "z": 0}),
+            ("Equation e; e.. sqr(z) + z =e= sqr(x);", {"x": 0, "z": 0}),
+        ):
+            self.check(model, values, False)
+
+    def test_a_tiny_objective_is_not_taken_for_a_flat_one(self):
+        """The optimum is 2/3. Every point is within 1e-6 of its value, but not next to the size of the objective."""
+        source = "Equations e, c; e.. z =e= 1e-8*(sqr(x) + 2*sqr(y)); c.. x + y =e= 1; x.lo = 0; y.lo = 0;"
+        self.check(source, {"x": 0.479, "y": 0.521, "z": 1e-8 * (0.479**2 + 2 * 0.521**2)}, False)
+        self.check(source, {"x": 2 / 3, "y": 1 / 3, "z": 2e-8 / 3}, True)
+
+    def test_the_numbers_of_the_solver_are_kept(self):
+        """Two cells at their bounds, as the solver leaves them. On the bounds, their sum would be exactly 0."""
+        low, up = 0.9999e-6, -0.9998e-6
+        result = self.check("Equation e; e.. z =e= sqr(x) + sqr(y) + sqr(w-1); x.lo = 1e-6; y.up = -1e-6;",
+                            {"x": low, "y": up, "w": 1, "z": 0}, True)
+        self.assertIn(low, result.primal)
+        self.assertIn(up, result.primal)
+
+
+@unittest.skipUnless(AVAILABLE and IPOPTSolver().is_available(), "requires IPOPT and highspy")
+class SolveTests(unittest.TestCase):
+    """Whole solves of the kinds of model for which IPOPT finds the optimum, but its answer proves nothing."""
+
+    def solve(self, source: str, **options: object) -> tuple[OptimizationProblem, SolveResult]:
+        problem = instantiate(source)
+        problem = replace(problem, options={**problem.options, **options})
+        result = solve_problem(problem, solver_name="ipopt")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertTrue(verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0])
+        return problem, result
+
+    def test_balancing_a_table_with_tiny_and_huge_cells(self):
+        self.solve(table(), ipopt_options={"tol": 1e-11, "constr_viol_tol": 1e-9})
+
+    def test_a_cell_near_zero_does_not_hide_its_equation(self):
+        """IPOPT scales a row with such coefficients down until any gap in it looks closed."""
+        for tiny in ("2e-12, 2 7e-12", "2e-8, 2 7e-8"):
+            with self.subTest(tiny=tiny):
+                self.solve(TINY_CELLS.format(tiny=tiny))
+
+    def test_what_the_solver_confirms_is_not_touched(self):
+        problem = instantiate("Variables z, x; Equation e; e.. z =e= sqr(x-1); Model m /all/; Solve m using NLP min z;")
+        with mock.patch("opengams.solvers.registry.confirm_result", side_effect=AssertionError):
+            self.assertTrue(solve_problem(problem).is_optimal)
+
+    def test_a_solve_that_was_cut_short_gets_no_more_iterations(self):
+        problem = instantiate(table())
+        result = solve_problem(replace(problem, options={**problem.options, "iterlim": 2}), solver_name="ipopt")
+        self.assertFalse(result.is_optimal)
+        self.assertLessEqual(result.iterations, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -26,6 +26,7 @@ from opengams.ir import (
 from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
+from opengams.solvers.confirm import confirm_result
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import IPOPTSolver, recheck_minimum
@@ -388,7 +389,27 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
-        return result
+        return result if undecided else self._confirm(problem, solver_name, result, time.perf_counter() - started)
+
+    def _confirm(
+        self, problem: OptimizationProblem, solver_name: Optional[str], result: SolveResult, elapsed: float
+    ) -> SolveResult:
+        """What the solver found, but could not confirm, is accepted with a proof only. All other results stay as they are."""
+        if (
+            problem.problem_type not in NONLINEAR_TYPES or problem.problem_type in NO_OBJECTIVE_TYPES
+            or result.is_optimal or result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.UNBOUNDED)
+            or not result.primal or result.solve_status == SolveStatus.RESOURCE_INTERRUPT
+            or not self._solvers["ipopt"].is_available()
+            or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()  # was here as "ipopt"
+        ):
+            return result
+        proven = confirm_result(problem, result, elapsed)
+        if (
+            proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
+            or misjudged_rows(problem, proven.primal, local=True)
+        ):
+            return result
+        return proven
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
         requested = self._solvers.get((solver_name or "").lower())
