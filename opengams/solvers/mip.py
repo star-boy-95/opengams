@@ -131,6 +131,12 @@ class BranchAndBoundMIPSolver(SolverBackend):
             )
             return self.lp_solver.solve(sub_prob)
 
+        claim = _Claim(problem, SolveResult(self.name, SolveStatus.NORMAL_COMPLETION, ModelStatus.NO_SOLUTION), self.lp_solver.solve)
+
+        def _keeps_rows(primal: list[float]) -> bool:
+            """Within the usual tolerance, but n = 1000 does not keep n =g= 1000.0000005."""
+            return verify_primal_feasibility(problem, primal, feas_tol=1e-6, int_tol=1e-7, check_integrality=True)[0] and claim.fits(primal, 1e-6)
+
         def _proof_tol(value: float) -> float:
             """The gap that still counts as none."""
             return min(OPT_PROOF_TOL, max(optca, optcr * abs(value)))
@@ -225,10 +231,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
             # If already exact integer within STRICT_INT_TOL, check feasibility directly first. Not for a small gap:
             # 1 - 1e-17 is 1 in floats, but the binary x of x + y <= 1 with y >= 1e-17 can only be 0
             if max_frac <= STRICT_INT_TOL and not is_strict:
-                ok, _, _ = verify_primal_feasibility(
-                    problem, snapped, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
-                )
-                if ok:
+                if _keeps_rows(snapped):
                     cand = copy.copy(lp_res)
                     cand.primal = snapped
                     return cand, None
@@ -249,10 +252,7 @@ class BranchAndBoundMIPSolver(SolverBackend):
                 fixed_primal = list(fixed_res.primal)
                 for c in discrete_cols:
                     fixed_primal[c] = float(round(fixed_primal[c]))
-                ok, _, _ = verify_primal_feasibility(
-                    problem, fixed_primal, feas_tol=1e-6, int_tol=1e-7, check_integrality=True
-                )
-                if ok:
+                if _keeps_rows(fixed_primal):
                     fixed_res.primal = fixed_primal
                     fixed_obj = sense_sign * fixed_res.objective_value
                     # If rounding worsened the objective relative to node relaxation AND

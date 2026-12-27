@@ -1,6 +1,6 @@
 """Optional SCIP solver adapter (via pyscipopt) for LP, MIP, QCP, NLP, MIQCP, and MINLP models.
 
-Linear models (LP, RMIP, MIP) are verified in rational arithmetic through ``opengams.solvers.duality.confirm``.
+Linear models (LP, RMIP, MIP) are verified in rational arithmetic through ``opengams.solvers.duality.solve_and_confirm``.
 Nonlinear and quadratic models (QCP, RMIQCP, MIQCP, NLP, RMINLP, MINLP) are checked against strict primal
 feasibility, integrality, user ``optCr``/``optCa`` tolerances, and ``misjudged_rows`` without certifying
 unproven global optimality, infeasibility, or unboundedness from floating-point SCIP search.
@@ -32,7 +32,7 @@ from opengams.ir import (
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar, sigmoid
 from opengams.solvers.base import SolverBackend
-from opengams.solvers.duality import confirm
+from opengams.solvers.duality import solve_and_confirm
 from opengams.solvers.external import (
     _clean_zero,
     _compute_obj_shift,
@@ -674,9 +674,7 @@ class SCIPSolver(SolverBackend):
         if not self.is_available():
             raise SolverError("pyscipopt is not installed (pip install 'opengams[scip]')")
         if problem.problem_type in _LINEAR_TYPES:
-            result = self._solve_raw(problem)
-            if self.prove:
-                result = confirm(problem, result, self._solve_raw)
+            result = solve_and_confirm(problem, self._solve_raw) if self.prove else self._solve_raw(problem)
             return self._apply_misjudged_gate(problem, result)
         return without_large_offsets(problem, self._solve_nonlinear_gated)
 

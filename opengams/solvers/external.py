@@ -551,15 +551,7 @@ class HiGHSSolver(LinearSolver):
     def is_available(self) -> bool:
         return importlib.util.find_spec("highspy") is not None
 
-    def integer_tolerance(self, problem: OptimizationProblem) -> float:
-        # The presolver of HiGHS 1.16 cuts off optima if the rounding of large numbers exceeds the tolerance, which was
-        # seen from 1e-15 of them on. More than necessary lets it miss optima next to points that are not integral
-        return min(1e-6, 1e-9 * max(1.0, integer_reach(problem) / REACH))
-
-    def _solve_carefully(self, problem: OptimizationProblem) -> SolveResult:
-        return self._solve(problem, careful=True)
-
-    def _solve(self, problem: OptimizationProblem, careful: bool = False) -> SolveResult:
+    def _solve(self, problem: OptimizationProblem) -> SolveResult:
         if not self.is_available():
             raise SolverError("highspy is not installed (pip install highspy)")
         import highspy  # type: ignore
@@ -583,7 +575,9 @@ class HiGHSSolver(LinearSolver):
 
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
         ruiz_r, ruiz_c = _compute_ruiz_scales(problem, tight_bounds)
-        mip_tol = 1e-9 if careful or not is_mip else self.integer_tolerance(problem)
+        # The presolver of HiGHS 1.16 cuts off optima if the rounding of large numbers exceeds the tolerance, which was
+        # seen from 1e-15 of them on
+        integer_tolerance = min(1e-6, 1e-9 * max(1.0, integer_reach(problem) / REACH)) if is_mip else 1e-9
 
         def _build_and_run_highs(
             r_scales: list[float], c_scales: list[float]
@@ -592,9 +586,7 @@ class HiGHSSolver(LinearSolver):
             h.silent()
             h.setOptionValue("primal_feasibility_tolerance", 1e-9)
             h.setOptionValue("dual_feasibility_tolerance", 1e-9)
-            h.setOptionValue("mip_feasibility_tolerance", mip_tol)
-            if careful or is_mip and integer_reach(problem) > 1e3 * REACH:
-                h.setOptionValue("presolve", "off")
+            h.setOptionValue("mip_feasibility_tolerance", integer_tolerance)
             # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
             h.setOptionValue("small_matrix_value", 1e-12)
             if "reslim" in opts and opts["reslim"] is not None:
@@ -684,12 +676,6 @@ class HiGHSSolver(LinearSolver):
                 message="HiGHS dropped nonzero matrix coefficient(s) at or below small_matrix_value=1e-12",
             )
 
-        blur = 0.0
-        if is_mip and mip_tol > 1e-9:  # the bound is off, too. A constant in the objective must not hide a gap, though
-            constants = [eq.rhs / eq.linear_coeffs[problem.objective_col] for eq in problem.equations
-                         if eq.sense != EqSense.FREE and eq.linear_coeffs.get(problem.objective_col)]
-            value = float(info.objective_function_value) + obj_shift
-            blur = mip_tol * max(1.0, min((abs(value - constant) for constant in constants), default=0.0))
         return _interpret_highs_result(
             problem=problem,
             highspy_mod=highspy,
@@ -701,7 +687,6 @@ class HiGHSSolver(LinearSolver):
             row_scales=row_scales,
             col_scales=col_scales,
             obj_shift=obj_shift,
-            blur=blur,
         )
 
 
@@ -716,7 +701,6 @@ def _interpret_highs_result(
     row_scales: Optional[list[float]] = None,
     col_scales: Optional[list[float]] = None,
     obj_shift: float = 0.0,
-    blur: float = 0.0,
 ) -> SolveResult:
     """Translate HiGHS status, primal, dual, and reduced cost vectors to SolveResult."""
     is_mip = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
@@ -751,7 +735,7 @@ def _interpret_highs_result(
 
     solve_status = SolveStatus.NORMAL_COMPLETION
     if status == k_opt:
-        if is_mip and mip_gap is not None and mip_gap > 1e-9 and not abs(info.objective_function_value - info.mip_dual_bound) <= blur:
+        if is_mip and mip_gap is not None and mip_gap > 1e-9:
             mstat = ModelStatus.INTEGER_SOLUTION
         else:
             mstat = ModelStatus.OPTIMAL
@@ -975,8 +959,7 @@ class SciPySolver(LinearSolver):
         obj_shift_row, obj_shift = _compute_obj_shift(problem, tight_bounds)
         has_int = problem.has_discrete_vars and problem.problem_type == ProblemType.MIP
 
-        # For SciPy MIPs, bypass Ruiz scaling on well-conditioned models (presolve=False handles
-        # ordinary 1e+-3 MIPs cleanly without scaling distortion) and apply Ruiz only when extreme
+        # For SciPy MIPs, bypass Ruiz scaling on well-conditioned models and apply Ruiz only when extreme
         # coefficients or bounds are present (e.g. k=1e6 / k=1e9 MIPs).
         use_ruiz = True
         if has_int:
@@ -1069,22 +1052,29 @@ class SciPySolver(LinearSolver):
                 1 if v.var_type in (VarType.BINARY, VarType.INTEGER) else 0
                 for v in problem.variables
             ])
-            mip_options: dict[str, Any] = {"presolve": False}
-            if "reslim" in opts and opts["reslim"] is not None:
-                mip_options["time_limit"] = float(opts["reslim"])
+            # With a tolerance of 1e-6, the presolver cuts off optima of badly scaled models. Without it, the bound was wrong
+            # for integers with bounds from 1e8 on
+            is_far = any(1e6 < abs(end) < math.inf for v, ends in zip(problem.variables, tight_bounds) for end in ends
+                         if v.var_type == VarType.INTEGER)
+            mip_options: dict[str, Any] = {}
             if "optcr" in opts and opts["optcr"] is not None:
                 mip_options["mip_rel_gap"] = float(opts["optcr"])
             if opts.get("nodlim"):
                 mip_options["node_limit"] = int(opts["nodlim"])
 
             constraints = LinearConstraint(A, lb, ub) if m > 0 else ()
-            res = milp(
-                c=c,
-                integrality=integrality,
-                bounds=Bounds(lo, up),
-                constraints=constraints,
-                options=mip_options,
-            )
+            for presolve in (True, False) if is_far else (False,):
+                if "reslim" in opts and opts["reslim"] is not None:
+                    mip_options["time_limit"] = max(0.0, float(opts["reslim"]) - (time.perf_counter() - t0))
+                res = milp(
+                    c=c,
+                    integrality=integrality,
+                    bounds=Bounds(lo, up),
+                    constraints=constraints,
+                    options={**mip_options, "presolve": presolve},
+                )
+                if "unbounded or infeasible" not in str(res.message):  # the presolver does not say which
+                    break
             return _interpret_scipy_mip_result(
                 problem,
                 res,
