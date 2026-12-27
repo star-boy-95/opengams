@@ -113,6 +113,8 @@ class WorkDir(unittest.TestCase):
 
 
 class HandoffTests(WorkDir):
+    """What a simulation needs from the baseline runtime and its GDX file."""
+
     def test_copied_runtime_records_each_scenario_in_its_own_context(self):
         for check_only in (False, True):
             with self.subTest(check_only=check_only):
@@ -136,8 +138,6 @@ class HandoffTests(WorkDir):
                     self.assertIs(record.result, runtime.ctx.models["scenario"].last_result)
                     if not check_only:
                         self.assertAlmostEqual(record.result.primal[0], target)
-
-    """What a simulation needs from the baseline's GDX file; no solver involved."""
 
     def test_everything_survives_and_past_years_can_be_released(self):
         self.run_gams(

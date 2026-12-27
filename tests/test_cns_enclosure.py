@@ -124,18 +124,22 @@ class CNSEnclosureTests(unittest.TestCase):
         with self.assertRaises(EvaluationError):
             rt.original_rows("e", columns, None)
 
-    def test_only_proven_nonzero_factors_skip_decimal(self):
-        factor = NLBinOp("/", NLConst(1), NLConst(3))
-        with patch.object(ir, "precise_interval", wraps=precise_interval) as decimal:
-            self.assertFalse(ir.vanishing_factor(factor))
-            decimal.assert_not_called()
+    def test_product_and_quotient_enclose_all_four_corners(self):
+        # Cancellation widens each input enough that a missing corner exceeds the final padding.
+        def interval(value):
+            large = NLConst(1e15)
+            return NLBinOp("-", NLBinOp("+", large, NLConst(value)), large)
 
-        for node in (NLBinOp("-", NLConst(1), NLConst(1)),
-                     NLBinOp("-", NLBinOp("+", NLConst(1e16), NLConst(1)), NLConst(1e16)),
-                     NLBinOp("/", NLConst(1), NLConst(0))):
-            with patch.object(ir, "precise_interval", wraps=precise_interval) as decimal:
-                self.assertEqual(ir.vanishing_factor(node), precise_interval(node, ()) == (0.0, 0.0))
-                decimal.assert_called_once_with(node, ())
+        for sign in (1, -1):
+            left, right = interval(sign * 2.0), interval(3.0)
+            for op in ("*", "/"):
+                with self.subTest(sign=sign, op=op):
+                    low, high = ir._cns_enclosure(NLBinOp(op, left, right), ())
+                    for x in ir._cns_enclosure(left, ()):
+                        for y in ir._cns_enclosure(right, ()):
+                            corner = x * y if op == "*" else x / y
+                            self.assertLessEqual(low, corner)
+                            self.assertLessEqual(corner, high)
 
     def test_random_graphs_enclose_decimal_endpoints(self):
         rng = random.Random(935)
