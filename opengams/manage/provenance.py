@@ -207,13 +207,6 @@ def infer_solve_year(problem: OptimizationProblem) -> Optional[str]:
     return None
 
 
-def unique_solve_year(problem: OptimizationProblem) -> Optional[str]:
-    """A year safe to display, independent of the inference used for saved records and retries."""
-    years = {label for rows in (problem.equations, problem.variables) for row in rows
-             for label in row.indices if _YEAR_RE.fullmatch(label)}
-    return years.pop() if len(years) == 1 else None
-
-
 def compute_max_residual(problem: OptimizationProblem, primal: Sequence[float]) -> Optional[float]:
     """Compute the largest unscaled primal constraint or bound violation at ``primal``."""
     if not primal or len(primal) < problem.num_vars:

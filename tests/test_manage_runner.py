@@ -2517,7 +2517,7 @@ class TestStoppedRun(unittest.TestCase):
         message, _ = self.failure(self.project(data))
         self.assertIn("Aborted: SAM balancing failed\nSYN, step data, model hpd.", message)
 
-    def test_ambiguous_year_is_omitted_without_changing_the_record(self) -> None:
+    def test_indices_are_not_reported_as_solve_years(self) -> None:
         data = """Set t /2015,2016/; Positive Variable investment(t); Variable cost;
             investment.fx('2015') = 5; investment.up('2016') = 10;
             Equations capital, obj;
@@ -2528,6 +2528,18 @@ class TestStoppedRun(unittest.TestCase):
         message, (solve,) = self.failure(self.project(data))
         self.assertEqual(solve["year"], "2015")
         self.assertIn("Aborted: 2016 capital plan failed\nSYN, step data, model cge_invest.", message)
+
+        data = """Set sector /2011/; Positive Variable x(sector); Variable cost;
+            Equations required(sector), obj;
+            required(sector).. x(sector) =e= -1;
+            obj.. cost =e= sum(sector, x(sector));
+            Model allocation /all/; solve allocation using lp minimizing cost;"""
+        project = self.project(data)
+        message, (solve,) = self.failure(project)
+        self.assertEqual(solve["year"], "2011")
+        self.assertIn("SYN, step data, model allocation.", message)
+        folder, = (project / "runs").iterdir()
+        self.assertNotIn("allocation (2011)", (folder / "logs/data.log").read_text())
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
@@ -2554,7 +2566,8 @@ class TestStoppedRun(unittest.TestCase):
         self.assertFalse(failed["has_feasible_solution"])
         self.assertTrue(solved["has_feasible_solution"])
         self.assertIn("bal_stb", message)
-        self.assertIn("A later solve succeeded. The earlier failure still counts.", message)
+        self.assertIn("Another solve of this model succeeded later.", message)
+        self.assertNotIn("earlier attempt", message)
         self.assertFalse(list((project / "runs").glob("*/outputs/baseline.gdx")))
 
     def test_small_gap_on_large_totals(self) -> None:

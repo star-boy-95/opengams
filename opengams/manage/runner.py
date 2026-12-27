@@ -60,7 +60,6 @@ from opengams.manage.provenance import (
     infer_solve_year,
     largest_equation_gap,
     summarize_solve_record,
-    unique_solve_year,
     write_provenance,
 )
 from opengams.manage.trust import (
@@ -1395,7 +1394,7 @@ def _execute_step(
     solve_summaries: list[dict[str, Any]] = []
     pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
-    reports: dict[int, tuple[Optional[str], str]] = {}  # keep explanations out of the saved solve records
+    reports: dict[int, str] = {}  # keep explanations out of the saved solve records
 
     def explain(read: Optional[set[str]] = None) -> Optional[str]:
         i = _failed_solve(solve_summaries, read)
@@ -1404,25 +1403,20 @@ def _execute_step(
         solve = solve_summaries[i]
         name = solve["model_name"]
         attempts = [s for s in solve_summaries if s["model_name"] == name]
-        succeeded = _evaluate_record(attempts[-1])[0]
-        if not succeeded:
-            solve = attempts[-1]
-        year, report = reports[id(solve)]
-        when = f" in {year}" if year else ""
-        heading = f"{country}{when}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
+        heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
         subject = "The solver"
-        if succeeded:
-            heading += " A later solve succeeded. The earlier failure still counts."
-            subject = "On the earlier attempt, the solver"
-        elif any(id(s) in reports and s["year"] == solve["year"] for s in attempts[:-1]):
-            subject = "On the last attempt, the solver"
-        return f"{heading}\n{subject} {report}"
+        if _evaluate_record(attempts[-1])[0]:
+            heading += " Another solve of this model succeeded later."
+        else:
+            solve = attempts[-1]
+            if any(id(s) in reports for s in attempts[:-1]):
+                subject = "On the last attempt, the solver"
+        return f"{heading}\n{subject} {reports[id(solve)]}"
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
         solve_counter += 1
-        record_year = infer_solve_year(problem)
-        year = unique_solve_year(problem)
+        year = infer_solve_year(problem)
         if year is not None and year not in seen_years:
             seen_years.add(year)
             year_counter += 1
@@ -1445,7 +1439,7 @@ def _execute_step(
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct,
-                message=f"[{step_name}] Solving {problem.model_name}" + (f" (year {year})" if year else ""),
+                message=f"[{step_name}] Solving {problem.model_name}",
                 status="running",
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
@@ -1480,8 +1474,8 @@ def _execute_step(
             previous = collected_solves[-1] if collected_solves else None
             if (
                 not res.is_optimal and res.solver_name == "ipopt" and problem.problem_type == ProblemType.DNLP
-                and step_kind != "data" and record_year and previous and not previous["is_optimal"]
-                and previous["year"] == record_year and previous["model_name"] == problem.model_name
+                and step_kind != "data" and year and previous and not previous["is_optimal"]
+                and previous["year"] == year and previous["model_name"] == problem.model_name
                 and 200 <= int(problem.options.get("iterlim", 100000)) < 1000  # type: ignore[call-overload]
                 and constant_objective(problem) is not None
             ):
@@ -1497,23 +1491,20 @@ def _execute_step(
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
             SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
-            year=record_year,
+            year=year,
             step=step_name,
         )
         if retry_note:
             summary["ipopt_retry"] = retry_note
-            line = f"[{step_name}] {problem.model_name}" + (f" ({year})" if year else "") + f" {retry_note}"
+            line = f"[{step_name}] {problem.model_name} {retry_note}"
             collected_logs.append(line)
             rt.ctx.log.append(line)
         if not _evaluate_record(summary)[0]:
-            reports[id(summary)] = year, _solver_report(problem, last, own_sam)
+            reports[id(summary)] = _solver_report(problem, last, own_sam)
         collected_solves.append(summary)
         pending[id(problem), id(res)] = summary
-        collected_logs.append(
-            f"[{step_name}] Solved {problem.model_name}"
-            + (f" ({year})" if year else "")
-            + f": {res.model_status.name}"
-        )
+        message = f"[{step_name}] Solved {problem.model_name}: {res.model_status.name}"
+        collected_logs.append(message)
 
         done_frac = 0.5
         if expected_years and year_counter > 0:
@@ -1532,11 +1523,7 @@ def _execute_step(
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct_done,
-                message=(
-                    f"[{step_name}] Solved {problem.model_name}"
-                    + (f" ({year})" if year else "")
-                    + f": {res.model_status.name}"
-                ),
+                message=message,
                 status=res.model_status.name,
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
@@ -1549,7 +1536,7 @@ def _execute_step(
         if summary is None:
             summary = summarize_solve_record(rec, step=step_name)
             if not _evaluate_record(summary)[0]:
-                reports[id(summary)] = unique_solve_year(rec.problem), _solver_report(rec.problem, rec.result, own_sam)
+                reports[id(summary)] = _solver_report(rec.problem, rec.result, own_sam)
             collected_solves.append(summary)
         solve_summaries.append(summary)
 
