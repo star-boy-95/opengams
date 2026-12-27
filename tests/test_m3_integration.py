@@ -558,7 +558,7 @@ class LoadConsistencyTests(DataCase):
         top = f"s{depth - 1}"
         ctx = self.run_gams(f"{chain}Equation e({top});\ne(i,j).. 0 =e= 0;\n")
         self.assertIsNotNone(ctx.eqs["e"].definition)
-        with self.assertRaisesRegex(EvaluationError, "Domain mismatch"):
+        with self.assertRaisesRegex(EvaluationError, "Domain violation for 'e'"):
             self.run_gams(f"{chain}Equation e({top});\ne(j,i).. 0 =e= 0;\n")
         fill = "".join(f"s{n}('a','b') = yes;\n" for n in range(depth))
         ctx = self.run_gams(f"{chain}{fill}Parameter p({top}), n; p('a','b') = 2;\n"

@@ -1481,6 +1481,10 @@ class CompileTimeMatchesRuntime(TreeCase):
             for switch in self.SWITCHES:
                 for second, expected in ((f"{kind} a /2/;", 2.0), (f"{kind} a;", 1.0)):
                     body = f"{kind} a /1/;\n{switch}{second}"
+                    if "$onmulti" not in switch and "/" in second:
+                        with self.subTest(body=body), self.assertRaisesRegex(EvaluationError, "already got its data"):
+                            self.values(body, "a")
+                        continue
                     with self.subTest(body=body):
                         self.assertEqual(self.values(body, "a"), (expected, expected))
 
@@ -1493,7 +1497,11 @@ class CompileTimeMatchesRuntime(TreeCase):
             steps = [switch + declaration + "\n" for switch in self.SWITCHES for declaration in declarations]
             for first, second in itertools.product(steps, repeat=2):
                 body = declarations[0] + "\n" + first + second
-                compiled, actual = self.values(body, expression)
+                try:
+                    compiled, actual = self.values(body, expression)
+                except EvaluationError as exc:  # UG_DollarControlOptions, "$onMulti"
+                    self.assertIn("already got its data", str(exc))
+                    continue
                 self.assertEqual(compiled, actual, body)
 
     def test_empty_data(self):

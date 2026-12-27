@@ -269,8 +269,8 @@ class DataTests(unittest.TestCase):
     def test_set_layout(self):
         self.assertEqual(self.keys("1990*1992"), [("1990",), ("1991",), ("1992",)])
         self.assertEqual(self.keys("(a,\n b).c\n d . e"), [("a", "c"), ("b", "c"), ("d", "e")])
-        elements = statements('Set s / a  first element\n b "second, quoted"\n c (see a, b) /;')[0].items[0].elements
-        self.assertEqual([e.key for e in elements], [("a",), ("b",), ("c",), ("b",)])
+        elements = statements('Set s / a  first element\n b "second, quoted"\n c (see a, d) /;')[0].items[0].elements
+        self.assertEqual([e.key for e in elements], [("a",), ("b",), ("c",), ("d",)])
         for empty in ("Set s / /;", "Set s //;"):
             item = statements(empty)[0].items[0]
             self.assertEqual((item.elements, item.has_data), ([], True))

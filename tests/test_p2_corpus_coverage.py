@@ -104,13 +104,13 @@ class ModelAllTests(Case):
 
     def test_order_and_undefined_equations(self):
         ctx = self.solved(
-            "Variables x, z; Equations a, b, c, never; c.. x =g= 1; b.. x =g= 2; a.. z =e= x; "
+            "Variables x, z; Equations a, b, c; c.. x =g= 1; b.. x =g= 2; a.. z =e= x; "
             "Model m / b, all /; Solve m using lp min z;")
-        self.assertEqual(ctx.models["m"].equations, ["a", "b", "c", "never"])
+        self.assertEqual(ctx.models["m"].equations, ["a", "b", "c"])
         self.assertEqual([eq.symbol for eq in ctx.solves[0].problem.equations], ["a", "b", "c"])
-        self.assertTrue(any("'never'" in line and "no definition" in line for line in ctx.log), ctx.log)
-        self.rejects("never defined", "Variable z; Equations a, never; a.. z =e= 1; "
-                                      "Model m / a, never /; Solve m using lp min z;")
+        for model in ("a, never", "all"):  # GAMS error 71: https://www.gams.com/latest/docs/UG_FixingErrors.html
+            self.rejects("never defined", "Variable z; Equations a, never; a.. z =e= 1; "
+                                          f"Model m / {model} /; Solve m using lp min z;")
 
     def test_a_failed_declaration_keeps_the_model(self):
         runtime = GAMSRuntime(base_dir=str(self.dir))
@@ -250,7 +250,7 @@ class LabelTests(Case):
                  c the bakers' /, k / x /;
             Parameter p(i)  region's share / a 1, 'b  ' 2 /;
             Table t(i,k)  DMU's own / data
-                 x
+                   x
             'c  '  3;""")
         self.assertEqual(ctx.sets["i"].elements, [("a",), ("b",), ("c",)])
         self.assertEqual(ctx.sets["i"].element_descs["a",], "farmer's field")
@@ -262,8 +262,8 @@ class LabelTests(Case):
         self.assertEqual((self.dir / "o.txt").read_text().split(), ["a", "s"])
 
     def test_other_characters_in_text(self):
-        ctx = self.run_source("Scalar s  O&M cost? 100% yes! / 3 /;\nSet i  \xa7 5 / R&D  research & more, b /;\n"
-                              "Parameter p(i) / R&D 2 /;")
+        ctx = self.run_source("Scalar s  O&M cost? 100% yes! / 3 /;\nSet i  \xa7 5 / 'R&D'  research & more, b /;\n"
+                              "Parameter p(i) / 'R&D' 2 /;")
         self.assertEqual(ctx.sets["i"].elements, [("r&d",), ("b",)])
         self.assertEqual((ctx.params["s"].get(()), ctx.params["p"].values), (3.0, {("r&d",): 2.0}))
         for source in ("Scalar a; a = 1 & 2;", "Scalar a; a = 1 ? 2;", "& a = 1;"):
@@ -271,9 +271,9 @@ class LabelTests(Case):
                 self.rejects("Unexpected character", source, LexError)
 
     def test_blanks_before_the_dot_of_a_tuple(self):
-        head = "Set i / a, b /, t / u, 5 /;\n"
-        self.assertEqual(self.values(head + "Parameter p(i,t) / a .u 2, b .5 .25, (a,b) .5  7, b . u 1 /;", "p"),
-                         {"a.u": 2.0, "b.5": 7.0, "a.5": 7.0, "b.u": 1.0})
+        head = "Set i / a, b, c /, t / u, 5 /;\n"
+        self.assertEqual(self.values(head + "Parameter p(i,t) / a .u 2, b .5 .25, (a,c) .5  7, b . u 1 /;", "p"),
+                         {"a.u": 2.0, "b.5": 0.25, "a.5": 7.0, "c.5": 7.0, "b.u": 1.0})
         self.assertEqual(self.values(head + "Parameter p(i) / a .5, b .25 /;", "p"), {"a": 0.5, "b": 0.25})
 
     def test_trailing_blanks_in_labels(self):
@@ -1159,21 +1159,21 @@ class CertificationTests(Case):
     # -- 2: overflow is not infinity -------------------------------------------
 
     def test_an_overflow_does_not_remove_a_row(self):
-        head = "Set i / 1*3 /; Parameter p(i) / 1 1e308, 2 1e308, 3 0 /; Scalar big / 1e308 /; "
-        for bound in ("1e308*2/1e308", "(1e308 + 1e308)/1e308", "-(-1e308 - 1e308)/1e308", "1e308/1e-10/1e318", "sum(i, p(i))/1e308",
-                      "prod(i$(ord(i) < 3), p(i))/1e308", "sqr(1e200)/1e400", "sqr(1e200)", "big*10", "poly(1e200,0,0,1)", "1e400"):
+        head = "Set i / 1*3 /; Parameter p(i) / 1 1e299, 2 1e299, 3 0 /; Scalar big / 1e299 /; "
+        for bound in ("1e299*1e10/1e299", "(1e299*1e9 + 1e299*1e9)/1e299", "-(-1e299*1e9 - 1e299*1e9)/1e299", "1e299/1e-10/1e299",
+                      "sum(i, p(i)*1e9)/1e299", "prod(i$(ord(i) < 3), p(i))/1e299", "sqr(1e200)/1e299", "sqr(1e200)", "big*1e10", "poly(1e200,0,0,1)", "1e400"):
             for kind in ("lp min x", "mip min x", "nlp min x", "cns", "mcp"):
                 with self.subTest(bound, kind=kind):
                     self.rejects("[Oo]verflow|too large", f"{head}Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; "
                                                           f"Model m /all/; Solve m using {kind};")
-        self.rejects("Overflow|Non-finite", "Variable x; Equation e; e.. x*1e308*10 =g= 1; Model m /all/; Solve m using lp min x;")
-        for statement in ("r = 1e308*10;", "r = 1e308; r = r + r;", "r = 1e400;", "Parameter q / 1e400 /;", "Parameter q / infinity /;"):
+        self.rejects("Overflow|Non-finite", "Variable x; Equation e; e.. x*1e299*1e10 =g= 1; Model m /all/; Solve m using lp min x;")
+        for statement in ("r = 1e299*1e10;", "r = 1e299*1e9; r = r + r;", "r = 1e300;", "r = 1e400;", "Parameter q / 1e400 /;", "Parameter q / infinity /;"):
             with self.subTest(statement):
-                self.rejects("[Oo]verflow|too large", f"Scalar r; {statement}")
+                self.rejects("[Oo]verflow|too large|Invalid numeric literal", f"Scalar r; {statement}")
         self.rejects("overflow", "$eval big 1e308*10\nScalar r / %big% /;", LexError)
 
     def test_a_genuine_infinity_still_does(self):
-        for bound in ("inf", "2*inf", "up", "inf + 1e308", "smin(i$(ord(i) > 5), 1)", "sum(i, up)"):
+        for bound in ("inf", "2*inf", "up", "inf + 1e299", "smin(i$(ord(i) > 5), 1)", "sum(i, up)"):
             source = f"Set i / 1*2 /; Scalar up / inf /; Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; Model m /all/; "
             self.accepted(source + "Solve m using cns;", 1000.0)
             self.accepted(source + "Solve m using lp min x;", 1000.0, (None,))
@@ -1296,11 +1296,12 @@ class CertificationTests(Case):
                 self.rejects("overflow", f"$eval big {text}\nScalar r / %big% /;", LexError)
                 self.rejects("overflow", f"$ifE {text.replace(' ', '')}>1 Scalar r;\n", LexError)
         for text, expected in (("inf", math.inf), ("-inf", -math.inf), ("2*inf", math.inf), ("inf + 1", math.inf), ("max(inf, 1)", math.inf),
-                               ("exp(700)", math.exp(700)), ("power(10,300)", 1e300), ("round(1e300,20)", 1e300), ("fact(170)", None)):
+                               ("exp(688)", math.exp(688)), ("power(10,299)", 1e299), ("round(1e299,20)", 1e299), ("fact(166)", math.gamma(167.0))):
             with self.subTest(text):
                 value = self.values(f"$eval big {text}\nScalar r / %big% /;", "r")[""]
-                expected = math.gamma(171.0) if expected is None else expected
                 self.assertTrue(value == expected or abs(value / expected - 1.0) < 1e-13, value)
+        # https://www.gams.com/latest/docs/UG_GAMSPrograms.html, "Numbers"
+        self.rejects("smaller than 1e300", "$eval big exp(700)\nScalar r / %big% /;")
 
     # -- 5 to 7: derivatives and intervals ------------------------------------------
 

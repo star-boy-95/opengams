@@ -998,7 +998,10 @@ class Evaluator:
             for arg in ref.indices
         ):
             return None
-        return Atom(symbol, self.key(ref.indices, sc).parts)
+        plan = self.key(ref.indices, sc)
+        if symbol.domain:
+            self.check(ref.name, symbol.domain, plan, ref.line)
+        return Atom(symbol, plan.parts)
 
     def _control(self, items: Sequence[ast.IndexArg], sc: Scope, line: int, strict: bool = True,
                  ) -> tuple[list[tuple[str, Bind]], list[ast.SymbolRef]]:

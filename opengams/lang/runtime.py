@@ -44,6 +44,7 @@ from opengams.lang.ad import (
     format_affine_equation, sym_neg, sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
+from opengams.lang.compile_check import check_program
 from opengams.lang.evaluator import (
     DERIVED_ATTRS, LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
@@ -229,7 +230,6 @@ class ModelSymbol:
     description: str = ""
     equations: list[str] = field(default_factory=list)
     excluded_equations: list[str] = field(default_factory=list)
-    from_all: frozenset[str] = frozenset()  # equations that `all` stood for when the model was declared
     pairs: dict[str, Match] = field(default_factory=dict)  # of an MCP, by equation
     options: dict[str, Any] = field(default_factory=dict)
     results: dict[str, float] = field(default_factory=dict)  # of the last solve, or assigned
@@ -414,6 +414,7 @@ class GAMSRuntime:
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
+        check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
             for stmt in program.statements:
                 self._exec_top(stmt, program)
@@ -1633,8 +1634,9 @@ class GAMSRuntime:
             self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
-        # Auto-declare if omitted (convenient extension)
-        eq = self.ctx.eqs.get(stmt.name) or EqSymbol(name=stmt.name, domain=[])
+        eq = self.ctx.eqs.get(stmt.name)
+        if eq is None:
+            raise EvaluationError(f"Equation {stmt.name!r} is defined, but was never declared", stmt.line)
         if eq.definition is not None and self._mode("multi", stmt.line) != "r":
             raise EvaluationError(f"Equation {stmt.name!r} is already defined (use $onMultiR to replace it)", stmt.line)
         if stmt.indices and not eq.domain:  # the definition supplies the domain
@@ -1652,7 +1654,6 @@ class GAMSRuntime:
         else:
             self._check_equation_head(stmt, eq.domain, stmt.line)
             eq.always_scalar = not eq.domain
-        self.ctx.eqs[stmt.name] = eq
         eq.definition = stmt
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
@@ -1738,7 +1739,6 @@ class GAMSRuntime:
             equations: dict[str, None] = {}
             excluded: dict[str, None] = {}
             pairs: dict[str, Match] = {}
-            from_all: set[str] = set()
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-")
                 matches: Mapping[str, Match] = {}
@@ -1755,10 +1755,8 @@ class GAMSRuntime:
                 if name == "all" and "all" not in self.ctx.eqs:
                     # The equations declared up to here, also those removed before, in the order of declaration
                     equations = dict.fromkeys([*self.ctx.eqs, *equations])
-                    from_all.update(self.ctx.eqs)
                     excluded.clear()
                     continue
-                from_all.discard(name)
                 target, other = (excluded, equations) if remove else (equations, excluded)
                 for en in self._model_equations(name):
                     target[en] = None
@@ -1777,7 +1775,7 @@ class GAMSRuntime:
             if model.defined and self._mode("multi", item.line) != "r":
                 raise EvaluationError(f"Model {item.name!r} is already defined (use $onMultiR to replace it)", item.line)
             model.equations, model.excluded_equations, model.defined = list(equations), list(excluded), True
-            model.pairs, model.from_all = pairs, frozenset(from_all)
+            model.pairs = pairs
 
     def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
         """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
@@ -2492,9 +2490,6 @@ class GAMSRuntime:
                 if en not in self.ctx.eqs:
                     raise ModelError(f"Model {model_name!r} references unknown equation {en!r}")
                 if self.ctx.eqs[en].definition is None:
-                    if en in m.from_all:
-                        self.notice(f"Model {m.name!r}: equation {en!r} of 'all' has no definition and is left out")
-                        continue
                     raise ModelError(f"Equation {en!r} declared but never defined with '..'")
                 if en not in eq_names:
                     eq_names.append(en)
