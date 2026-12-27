@@ -629,6 +629,8 @@ class _Claim:
             moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
         rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
         floor = 1e-9 * max(1.0, abs(value - shift))
+        if goal in moves:  # an improvement must exceed the rounding of the objective's own terms
+            floor = max(floor, 4e-15 * (abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())) / abs(line[goal]))
         tolerance = max(self.optca, self.optcr * abs(value), floor)
         fits = self.fits(rounded, moves)
         fake = not fits or abs(moves.get(goal, 0.0)) > 1e-6

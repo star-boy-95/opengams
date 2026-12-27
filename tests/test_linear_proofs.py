@@ -858,6 +858,8 @@ class ProofTests(unittest.TestCase):
                       "d.. y =e= 1; o.. 0.0001*z =e= 1000000.4*a + 2000000.4*b - 3000000.8*y;"),
             *((name, "Binary Variables a, b, y; Variable z; Equations o, c; o.. z =e= 3 - a - b - y;"
                      "c.. 10000000000.9*a + 20000000000.5*b =e= 30000000001.4*y;") for name in ("highs", "scipy")),
+            *((name, "Set i /1*251/; Positive Variables w(i), y; Binary Variables a, b; Variable z; Equations o, c, d; c.. a + b =g= 2;"
+                     "d.. y =e= 1; o.. 0.0001*z =e= 2000002.1*a + 3000000.8*b - 5000002.9*y + sum(i, w(i)); z.lo = -1e6;") for name in ("highs", "scipy")),
         ):
             if is_available(solver):
                 with self.subTest(text=text, solver=solver):
