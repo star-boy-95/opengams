@@ -9,7 +9,7 @@ from typing import Any, Callable, Collection, Mapping, NamedTuple, Optional, Pro
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile, is_gdx
-from opengams.gdx.model import GdxSymbol, Key, SymbolTable, is_eps
+from opengams.gdx.model import GdxSymbol, Key, SymbolTable, fold_label, is_eps
 
 _SUFFIXES = {"l": 0, "m": 1, "lo": 2, "up": 3, "scale": 4}
 KIND_NAMES = {"set": "set", "par": "parameter", "var": "variable", "equ": "equation"}
@@ -102,7 +102,7 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
             ((label,) for label in file.uels), "")), kind, dim)
     source = file.symbols.find(item.source)
     if source is None:
-        raise OpenGAMSError(f"Symbol {item.source!r} is not in the file {file.path}")
+        raise OpenGAMSError(f"Symbol {item.source!r} is not in the file")
     root = file.symbols.follow(item.source)
     if root is None or root.kind == "alias":  # an alias of the universe
         return select(file, item._replace(source="*"), kind, dim)
@@ -181,13 +181,13 @@ def in_domain(symbol: GdxSymbol, target: str, members: Members, strict: bool) ->
             checks.append((at, at + size, member[1]))
         at += size
     if all(end - start == 1 for start, end, _ in checks) and all(
-        (label.lower(),) in elements  # labels repeat, so testing the different ones is much faster
+        (fold_label(label),) in elements  # labels repeat, so testing the different ones is much faster
         for start, _, elements in checks for label in set(map(itemgetter(start), symbol.records))
     ):
         return symbol.records, 0
     kept: dict[Key, Any] = {}
     for key, value in symbol.records.items():
-        low = tuple([label.lower() for label in key])
+        low = tuple([fold_label(label) for label in key])
         for start, end, elements in checks:
             if low[start:end] not in elements:
                 if strict:

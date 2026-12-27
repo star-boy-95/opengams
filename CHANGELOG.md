@@ -14,8 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. Fixes #121.
-- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled or unknown entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x. GDX files in which two records of a symbol differ only in the case of letters such as `É` and `é` are refused, too; one of them used to be lost.
+- **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. All other messages about a data file name it, too. Fixes #121.
+- **OGDX files keep everything**: `NA`, `UNDF` (both came back as nothing), `EPS` in variables and equations, acronyms by name, set texts, `.scale` and the bounds of equations. Older files still load; see [Getting Started](docs/GETTING_STARTED.md) for what is assumed.
+- **OGDX files are checked strictly.** Now refused, where data used to be cut, dropped or guessed: set elements of the wrong length, duplicate names, elements and keys, misspelled, unknown or missing entries, labels that are not text or whole numbers, numbers too large for a float, and versions other than 1.x.
+- **Labels such as `Ä` and `ä` are different**, as in GAMS. They were taken for the same label, so that one of two records was lost. A program that spells such a label in both ways now gets a domain error.
+- `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
+- Very long lines and many text blocks in Connect instructions are read in linear time.
 
 ## [0.4.1] - 2026-12-27
 

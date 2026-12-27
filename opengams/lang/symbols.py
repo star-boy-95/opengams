@@ -9,10 +9,11 @@ from __future__ import annotations
 
 import re
 from contextlib import contextmanager
+from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, is_eps
+from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, fold_label, is_eps
 
 # In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
 APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
@@ -139,9 +140,9 @@ class SymbolScanner:
         if records is None or old is None:
             self.data[name] = None
             return
-        spelling = self.labels
+        spelling = {label: self.labels.setdefault(fold_label(label), label) for label in dict.fromkeys(chain.from_iterable(records))}
         for key, value in records.items():
-            key = tuple([spelling.setdefault(label.lower(), label) for label in key])
+            key = tuple(map(spelling.__getitem__, key))
             if value == 0.0 and not is_eps(value):  # erases, as in the runtime
                 old.pop(key, None)
             elif value != "" or key not in old:  # an element without text keeps the old text
@@ -159,9 +160,9 @@ class SymbolScanner:
 
     def has_label(self, label: str) -> Optional[bool]:
         """Whether data introduced ``label``; None when that cannot be told here."""
-        if label.lower() in self.labels:
+        if fold_label(label) in self.labels:
             return True
-        return None if self._unsure or label.lower() in self.quoted else False
+        return None if self._unsure or fold_label(label) in self.quoted else False
 
     def scalar(self, name: str) -> Optional[float]:
         if self.kinds.get(name) != "par" or self.domains.get(name) or name not in self.data:
@@ -223,7 +224,7 @@ class SymbolScanner:
             for key in zeros:
                 del records[key]
                 for label in key:
-                    self.labels.setdefault(label.lower(), label)
+                    self.labels.setdefault(fold_label(label), label)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par") or name not in self.data:
@@ -446,7 +447,7 @@ class SymbolScanner:
     def _in_exec(self, token: str, low: str) -> None:
         firsts = self._firsts
         if token[0] in "'\"":
-            self.quoted.add(low[1:-1])
+            self.quoted.add(fold_label(token[1:-1]))
         if token in "([{":
             firsts.append(None)
         elif token in ")]}":

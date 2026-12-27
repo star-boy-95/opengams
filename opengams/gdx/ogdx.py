@@ -8,45 +8,67 @@ import json
 import math
 import re
 from pathlib import Path
-from typing import AbstractSet, Any, Iterator, Optional
+from typing import TYPE_CHECKING, AbstractSet, Any, Callable, Iterator, Optional, Sequence, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, MAX_DIM, domain_dimension, is_eps
+from opengams.gdx.binary import reader_acronym
+from opengams.gdx.model import ACRONYM, EPS, EQU_TYPES, MAX_DIM, NA, UNDF, domain_dimension, fold_label, is_eps, is_na
 from opengams.ir import VarType
+from opengams.lang.arith import acronym_number
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
+
+if TYPE_CHECKING:
+    from opengams.gdx.context import OgdxFile
 
 
 _NAME = re.compile(r"[^\W\d]\w*")
 
 
-def _clean_num(val: float) -> Any:
-    if math.isnan(val):
-        return None
+_SPECIAL = {"NA": NA, "UNDF": UNDF, "EPS": EPS, "+INF": math.inf, "INF": math.inf, "-INF": -math.inf}
+
+
+def _written(val: float, acronyms: Sequence[str], eps_to_zero: bool = False) -> Any:
+    """A number, or the name of a special value or acronym."""
+    if -ACRONYM < val < ACRONYM:
+        return val if val else "EPS" if is_eps(val) and not eps_to_zero else 0.0
+    if val != val:
+        return "NA" if is_na(val) else "UNDF"
     if math.isinf(val):
         return "+INF" if val > 0 else "-INF"
-    return 0.0 if val == 0.0 else val
+    if val < 0:
+        return val
+    number = acronym_number(val)
+    if number > len(acronyms) or val != ACRONYM * number:
+        raise OpenGAMSError(f"{val!r} is in the range OGDX reserves for acronyms")
+    return acronyms[number - 1]
 
 
-def _parse_num(val: Any, where: str) -> Optional[float]:
-    if val is None:
-        return None
+def _parse_num(val: Any, where: str, acronyms: Sequence[str], adopt: Callable[[float], float]) -> float:
+    """``acronyms`` are those of the file, in capitals; ``adopt`` gives the reader's number of one."""
+    if val is None:  # how OpenGAMS 0.4.1 and older wrote both NA and UNDF
+        return NA
     if isinstance(val, bool):
         raise OpenGAMSError(f"{where}: invalid non-numeric OGDX value: {val!r}")
     if isinstance(val, str):
         up = val.strip().upper()
-        if up in ("+INF", "INF"):
-            return float("inf")
-        if up == "-INF":
-            return float("-inf")
+        if up in _SPECIAL:
+            return _SPECIAL[up]
+        if up in acronyms:
+            val = ACRONYM * (acronyms.index(up) + 1)
     try:
         out = float(val)
     except (TypeError, ValueError, OverflowError) as exc:
         raise OpenGAMSError(f"{where}: invalid non-numeric OGDX value: {str(val)[:80]!r}") from exc
     if math.isnan(out):
         raise OpenGAMSError(f"{where}: invalid NaN OGDX value: {val!r}")
+    if -ACRONYM < out < ACRONYM:
+        return out + 0.0  # a written -0.0 is zero, not EPS
     if math.isinf(out) and not (isinstance(val, str) and "INF" in up):
         raise OpenGAMSError(f"{where}: number too large (infinity is written as \"+INF\")")
-    return out
+    try:
+        return adopt(out) if 0.0 < out < math.inf else out
+    except (OpenGAMSError, ValueError) as exc:
+        raise OpenGAMSError(f"{where}: {exc}") from exc
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -57,18 +79,9 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return out
 
 
-def _var_record_keys(sym: VarSymbol) -> list[tuple[str, ...]]:
-    """Collect all variable keys across levels, marginals, and explicit bounds."""
-    keys = (
-        set(sym.level.keys())
-        | set(sym.marginal.keys())
-        | set(sym.lower.keys())
-        | set(sym.upper.keys())
-    )
-    fixed_map = getattr(sym, "fixed", None)
-    if fixed_map:
-        keys |= set(fixed_map.keys())
-    return sorted(keys)
+def _record_keys(sym: Union[VarSymbol, EqSymbol]) -> list[tuple[str, ...]]:
+    """All keys with a level, a marginal, an explicit bound or a scale."""
+    return sorted(set().union(*sym.fields()))
 
 
 def context_to_ogdx_dict(
@@ -90,6 +103,12 @@ def context_to_ogdx_dict(
         "equations": {},
     }
 
+    if ctx.acronyms:
+        payload["acronyms"] = list(ctx.acronyms)
+
+    def number(value: float) -> Any:
+        return _written(value, ctx.acronyms, eps_to_zero)
+
     def flat(domain: list[str]) -> list[str]:
         """One entry per position: the file may lack the multi-dimensional sets of the domain."""
         dim = ctx.dimension(domain)
@@ -103,17 +122,13 @@ def context_to_ogdx_dict(
             "description": sym.description,
             "elements": [list(e) for e in sym.elements],
         }
+        if any(sym.element_descs.values()):
+            payload["sets"][name]["texts"] = [sym.element_descs.get(e, "") for e in sym.elements]
 
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
-        entries = [
-            {
-                "key": list(k),
-                "value": 0.0 if (eps_to_zero and is_eps(v)) else (_clean_num(v) if v else "EPS"),
-            }
-            for k, v in sym.values.items()
-        ]
+        entries = [{"key": list(k), "value": number(v)} for k, v in sym.values.items()]
         payload["parameters"][name] = {
             "domain": flat(sym.domain),
             "description": sym.description,
@@ -125,7 +140,6 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        keys = _var_record_keys(sym)
         payload["variables"][name] = {
             "domain": flat(sym.domain),
             "type": sym.var_type.value,
@@ -133,12 +147,13 @@ def context_to_ogdx_dict(
             "records": [
                 {
                     "key": list(k),
-                    "level": _clean_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_num(sym.marginal.get(k, 0.0)),
-                    "lower": _clean_num(sym.effective_bounds(k)[0]),
-                    "upper": _clean_num(sym.effective_bounds(k)[1]),
+                    "level": number(sym.level[k]),
+                    "marginal": number(sym.marginal[k]),
+                    "lower": number(sym.lower[k]),
+                    "upper": number(sym.upper[k]),
+                    **({"scale": number(sym.scale[k])} if k in sym.scale else {}),
                 }
-                for k in keys
+                for k in _record_keys(sym)
             ],
         }
 
@@ -146,7 +161,6 @@ def context_to_ogdx_dict(
         if want is not None and name not in want:
             continue
         sym.expand(ctx.members)
-        keys = sorted(set(sym.level.keys()) | set(sym.marginal.keys()))
         payload["equations"][name] = {
             "domain": flat(sym.domain),
             "type": sym.type_letter,
@@ -154,10 +168,12 @@ def context_to_ogdx_dict(
             "records": [
                 {
                     "key": list(k),
-                    "level": _clean_num(sym.level.get(k, 0.0)),
-                    "marginal": _clean_num(sym.marginal.get(k, 0.0)),
+                    "level": number(sym.level[k]),
+                    "marginal": number(sym.marginal[k]),
+                    # the defaults of the bounds depend on the type of the equation
+                    **{field: number(getattr(sym, field)[k]) for field in ("lower", "upper", "scale") if k in getattr(sym, field)},
                 }
-                for k in keys
+                for k in _record_keys(sym)
             ],
         }
 
@@ -184,14 +200,14 @@ def load_ogdx(
     path: str | Path,
     symbols: Optional[list[str]] = None,
     *,
-    _param_records: Optional[dict[str, dict[tuple[str, ...], float]]] = None,
+    _file: Optional[OgdxFile] = None,
 ) -> set[str]:
     """Load sets, parameters, variables, and equations from an OGDX JSON file into an ExecutionContext.
 
     Returns the names of the loaded sets and parameters.
     """
     try:
-        return _load(ctx, Path(path), symbols, _param_records)
+        return _load(ctx, Path(path), symbols, _file)
     except OpenGAMSError as exc:
         if str(path) in str(exc):
             raise
@@ -202,7 +218,7 @@ def _load(
     ctx: ExecutionContext,
     target: Path,
     symbols: Optional[list[str]],
-    _param_records: Optional[dict[str, dict[tuple[str, ...], float]]],
+    _file: Optional[OgdxFile],
 ) -> set[str]:
     if not target.exists():
         raise OpenGAMSError(f"OGDX file not found: {target}")
@@ -215,15 +231,18 @@ def _load(
     except (OSError, RecursionError, ValueError) as exc:
         raise OpenGAMSError(f"Invalid OGDX JSON file {target}: {exc}") from exc
 
-    def _require_dict(val: Any, ctx_msg: str, known: AbstractSet[str]) -> dict[str, Any]:
+    def _require_dict(val: Any, ctx_msg: str, required: AbstractSet[str], optional: AbstractSet[str]) -> dict[str, Any]:
         if not isinstance(val, dict):
             raise OpenGAMSError(f"{ctx_msg} must be an object")
-        if not val.keys() <= known:
-            raise OpenGAMSError(f"{ctx_msg} has an unknown entry {min(val.keys() - known)!r}")
+        if val.keys() != required:
+            if missing := required - val.keys():
+                raise OpenGAMSError(f"{ctx_msg} has no {min(missing)!r}")
+            if unknown := val.keys() - required - optional:
+                raise OpenGAMSError(f"{ctx_msg} has an unknown entry {min(unknown)!r}")
         return val
 
     sections = ("sets", "parameters", "variables", "equations")
-    _require_dict(data, "root JSON value", {"format", "version", "title", *sections})
+    _require_dict(data, "root JSON value", set(), {"format", "version", "title", "acronyms", *sections})
     if data.get("format", "ogdx") != "ogdx" or str(data.get("version", "1")).split(".")[0] != "1":
         raise OpenGAMSError(f"format {data.get('format')!r}, version {data.get('version')!r} is not supported (only ogdx 1.x)")
     all_available: set[str] = set()
@@ -267,7 +286,23 @@ def _load(
         for x in raw_k:
             if type(x) is not str and type(x) is not int:
                 raise OpenGAMSError(f"{ctx_msg}: {str(x)[:80]!r} is not a label")
-        return tuple([str(x).lower() for x in raw_k])
+        return tuple([fold_label(x) if type(x) is str else str(x) for x in raw_k])
+
+    acronyms = [_require_str(name, "acronyms").upper() for name in _require_list(data.get("acronyms", []), "acronyms")]
+    if len({*acronyms, *_SPECIAL}) < len(acronyms) + len(_SPECIAL):
+        raise OpenGAMSError("acronyms must be different names, and not those of special values")
+    if _file is not None:
+        ctx.acronyms = [name.lower() for name in acronyms]
+
+    def adopt(value: float) -> float:
+        if _file is not None:  # which learns later what the reading program declares
+            _file.has_acronyms = True
+            return value
+        # OpenGAMS 0.4.1 and older wrote only the numbers: assume that the reader declares the same acronyms in the same order
+        return reader_acronym(value, dict(enumerate(acronyms or ctx.acronyms, 1)), ctx.acronyms)
+
+    def _number(val: Any, where: str) -> float:
+        return _parse_num(val, where, acronyms, adopt)
 
     def _parse_domain(val: Any, ctx_msg: str) -> list[str]:
         names = list(_parse_key(val, ctx_msg))
@@ -277,14 +312,14 @@ def _load(
         return names
 
     # Stage all validated symbol payloads BEFORE mutating ctx (fully transactional load)
-    staged_sets: list[tuple[str, list[str], str, list[tuple[str, ...]]]] = []
+    staged_sets: list[tuple[str, list[str], str, dict[tuple[str, ...], str]]] = []
     for low, sdata_raw in sets_map.items():
         if want is not None and low not in want:
             continue
-        sdata = _require_dict(sdata_raw, f"set {low!r}", {"domain", "description", "elements"})
-        dom = _parse_domain(sdata.get("domain", []), f"set {low!r}.domain")
+        sdata = _require_dict(sdata_raw, f"set {low!r}", {"domain", "elements"}, {"description", "texts"})
+        dom = _parse_domain(sdata["domain"], f"set {low!r}.domain")
         desc = _require_str(sdata.get("description", ""), f"set {low!r}.description")
-        elems_raw = _require_list(sdata.get("elements", []), f"set {low!r}.elements")
+        elems_raw = _require_list(sdata["elements"], f"set {low!r}.elements")
         elems = [_parse_key(el, f"set {low!r}.elements[{i}]") for i, el in enumerate(elems_raw)]
         if any(len(elem) > MAX_DIM for elem in elems):
             raise OpenGAMSError(f"Set {low!r} has elements with more than {MAX_DIM} index positions")
@@ -294,11 +329,15 @@ def _load(
                 raise OpenGAMSError(f"set {low!r}.elements[{i}]: {elem!r} has {len(elem)} label(s), {elems[0]!r} has {len(elems[0])}")
             if first_at.setdefault(elem, i) != i:
                 raise OpenGAMSError(f"set {low!r}.elements[{i}]: {elem!r} occurs twice")
-        staged_sets.append((low, dom, desc, elems))
+        texts = _require_list(sdata.get("texts", [""] * len(elems)), f"set {low!r}.texts")
+        if len(texts) != len(elems):
+            raise OpenGAMSError(f"set {low!r} has {len(elems)} elements, but {len(texts)} texts")
+        staged_sets.append((low, dom, desc, {
+            elem: _require_str(text, f"set {low!r}.texts[{i}]") for i, (elem, text) in enumerate(zip(elems, texts))}))
 
-    staged_params: list[tuple[str, list[str], str, bool, list[tuple[tuple[str, ...], bool, Optional[float]]]]] = []
+    staged_params: list[tuple[str, list[str], str, bool, dict[tuple[str, ...], float]]] = []
     # Build a temporary set lookup including staged sets for domain validation
-    staged_set_elems = {low: set(elems) for low, _, _, elems in staged_sets}
+    staged_set_elems = {low: elems for low, _, _, elems in staged_sets}
     staged_domains = {low: ctx.sets[low].domain if low in ctx.sets else dom for low, dom, _, _ in staged_sets}
 
     def _size_and_domain(name: str) -> Optional[tuple[int, list[str]]]:
@@ -356,16 +395,16 @@ def _load(
                     )
 
     def _records(
-        kind: str, sym_name: str, data: dict[str, Any], field: str, existing: Any, *fields: str
+        kind: str, sym_name: str, data: dict[str, Any], field: str, existing: Any, required: AbstractSet[str], optional: AbstractSet[str] = frozenset()
     ) -> Iterator[tuple[str, tuple[str, ...], dict[str, Any]]]:
         """Place, key and content of each record."""
         eff_domain = existing.domain if existing is not None else dom
-        place, known = f"{kind} {sym_name!r}.{field}", {"key", *fields}
+        place = f"{kind} {sym_name!r}.{field}"
         seen: set[tuple[str, ...]] = set()
-        for idx_r, rec_raw in enumerate(_require_list(data.get(field, []), place)):
+        for idx_r, rec_raw in enumerate(_require_list(data[field], place)):
             where = f"{place}[{idx_r}]"
-            rec = _require_dict(rec_raw, where, known)
-            key = _parse_key(rec.get("key", []), where)
+            rec = _require_dict(rec_raw, where, required, optional)
+            key = _parse_key(rec["key"], where)
             _validate_staged_key(kind, sym_name, eff_domain, key, existing is not None)
             if key in seen:
                 raise OpenGAMSError(f"{where}: key {key!r} occurs twice")
@@ -375,68 +414,47 @@ def _load(
     for low, pdata_raw in params_map.items():
         if want is not None and low not in want:
             continue
-        pdata = _require_dict(pdata_raw, f"parameter {low!r}", {"domain", "description", "is_scalar", "values"})
-        dom = _parse_domain(pdata.get("domain", []), f"parameter {low!r}.domain")
+        pdata = _require_dict(pdata_raw, f"parameter {low!r}", {"domain", "values"}, {"description", "is_scalar"})
+        dom = _parse_domain(pdata["domain"], f"parameter {low!r}.domain")
         desc = _require_str(pdata.get("description", ""), f"parameter {low!r}.description")
         is_scalar = pdata.get("is_scalar", False)
         if not isinstance(is_scalar, bool):
             raise OpenGAMSError(f"parameter {low!r}.is_scalar must be true or false")
-        parsed_entries: list[tuple[tuple[str, ...], bool, Optional[float]]] = []
-        for where, key, rec in _records("parameter", low, pdata, "values", ctx.params.get(low), "value", "eps"):
-            raw_val, eps = rec.get("value"), rec.get("eps", False)
-            if not isinstance(eps, bool) or not eps and "value" not in rec:
-                raise OpenGAMSError(f"{where} needs a value")
-            if eps or isinstance(raw_val, str) and raw_val.strip().upper() == "EPS":
-                parsed_entries.append((key, True, None))
-            else:
-                parsed_entries.append((key, False, _parse_num(raw_val, where)))
-        staged_params.append((low, dom, desc, is_scalar, parsed_entries))
+        values = {key: _number(rec["value"], where) for where, key, rec in _records(
+            "parameter", low, pdata, "values", ctx.params.get(low), {"key", "value"})}
+        staged_params.append((low, dom, desc, is_scalar, values))
 
-    staged_vars: list[
-        tuple[
-            str,
-            list[str],
-            VarType,
-            str,
-            list[tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]],
-        ]
-    ] = []
+    # the values of a record by the name of their attribute
+    Values = list[tuple[tuple[str, ...], dict[str, float]]]
+    staged_vars: list[tuple[str, list[str], VarType, str, Values]] = []
     for low, vdata_raw in vars_map.items():
         if want is not None and low not in want:
             continue
-        vdata = _require_dict(vdata_raw, f"variable {low!r}", {"domain", "type", "description", "records"})
-        dom = _parse_domain(vdata.get("domain", []), f"variable {low!r}.domain")
+        vdata = _require_dict(vdata_raw, f"variable {low!r}", {"domain", "type", "records"}, {"description"})
+        dom = _parse_domain(vdata["domain"], f"variable {low!r}.domain")
         desc = _require_str(vdata.get("description", ""), f"variable {low!r}.description")
-        raw_vtype = _require_str(vdata.get("type", "free"), f"variable {low!r}.type")
+        raw_vtype = _require_str(vdata["type"], f"variable {low!r}.type")
         try:
             vtype = VarType(raw_vtype.strip().lower())
         except ValueError as exc:
             raise OpenGAMSError(f"invalid variable type {raw_vtype!r} for {low!r}") from exc
-        parsed_vrecs: list[
-            tuple[tuple[str, ...], Optional[float], Optional[float], Optional[float], Optional[float]]
-        ] = []
-        fields = ("level", "marginal", "lower", "upper")
-        for where, key, rec in _records("variable", low, vdata, "records", ctx.vars.get(low), *fields):
-            lvl, mrg, lo, up = [_parse_num(rec.get(name), where) for name in fields]
-            parsed_vrecs.append((key, lvl, mrg, lo, up))
-        staged_vars.append((low, dom, vtype, desc, parsed_vrecs))
+        vrecs = [(key, {field: _number(rec[field], where) for field in rec if field != "key"}) for where, key, rec in _records(
+            "variable", low, vdata, "records", ctx.vars.get(low), {"key", "level", "marginal", "lower", "upper"}, {"scale"})]
+        staged_vars.append((low, dom, vtype, desc, vrecs))
 
-    staged_eqs: list[
-        tuple[str, list[str], str, str, list[tuple[tuple[str, ...], Optional[float], Optional[float]]]]
-    ] = []
+    staged_eqs: list[tuple[str, list[str], str, str, Values]] = []
     for low, edata_raw in eqs_map.items():
         if want is not None and low not in want:
             continue
-        edata = _require_dict(edata_raw, f"equation {low!r}", {"domain", "type", "description", "records"})
-        dom = _parse_domain(edata.get("domain", []), f"equation {low!r}.domain")
+        edata = _require_dict(edata_raw, f"equation {low!r}", {"domain", "records"}, {"type", "description"})
+        dom = _parse_domain(edata["domain"], f"equation {low!r}.domain")
         desc = _require_str(edata.get("description", ""), f"equation {low!r}.description")
         etype = edata.get("type", "")  # absent in files of OpenGAMS 0.1.2 and older
         if etype != "" and etype not in EQU_TYPES.values():
             raise OpenGAMSError(f"invalid equation type {etype!r} for {low!r}")
-        parsed_erecs: list[tuple[tuple[str, ...], Optional[float], Optional[float]]] = []
-        for where, key, rec in _records("equation", low, edata, "records", ctx.eqs.get(low), "level", "marginal"):
-            parsed_erecs.append((key, _parse_num(rec.get("level"), where), _parse_num(rec.get("marginal"), where)))
-        staged_eqs.append((low, dom, desc, etype, parsed_erecs))
+        erecs = [(key, {field: _number(rec[field], where) for field in rec if field != "key"}) for where, key, rec in _records(
+            "equation", low, edata, "records", ctx.eqs.get(low), {"key", "level", "marginal"}, {"lower", "upper", "scale"})]
+        staged_eqs.append((low, dom, desc, etype, erecs))
 
     # Every domain must have a size, in the file itself and together with the sets of ctx
     file_domains = {low: dom for low, dom, _, _ in staged_sets}
@@ -448,8 +466,9 @@ def _load(
         set_dims.setdefault(staged[0], dim)  # sets come first
     for low, dom, _, elems in staged_sets:
         dom = ctx.sets[low].domain or dom if low in ctx.sets else dom
-        if dom and elems and len(elems[0]) != domain_dimension(dom, _size_and_domain, sizes):
-            raise OpenGAMSError(f"set {low!r}.elements[0]: {elems[0]!r} does not fit the domain {dom}")
+        first = next(iter(elems), None)
+        if dom and first is not None and len(first) != domain_dimension(dom, _size_and_domain, sizes):
+            raise OpenGAMSError(f"set {low!r}.elements[0]: {first!r} does not fit the domain {dom}")
 
     # Commit staged symbols atomically now that all validation succeeded
     for low, dom, desc, elems in staged_sets:
@@ -460,70 +479,41 @@ def _load(
             sym.clear()
             if not sym.domain and set_dims[low] > 1:
                 sym.domain = ["*"] * set_dims[low]
-        for elem in elems:
-            sym.add(elem)
+        for elem, text in elems.items():
+            sym.add(elem, text)
         ctx.sets[low] = sym
 
-    for low, dom, desc, is_scalar, parsed_entries in staged_params:
+    for low, dom, desc, is_scalar, values in staged_params:
         sym = ctx.params.get(low)
         if sym is None:
             sym = ParamSymbol(name=low, domain=dom, description=desc, is_scalar=is_scalar)
         sym.clear()
-        raw_recs: dict[tuple[str, ...], float] = {}
-        for key, is_eps_flag, val in parsed_entries:
-            if is_eps_flag:
-                sym.set(key, 0.0, True)
-                raw_recs[key] = EPS
-            elif val is not None:
-                sym.set(key, val, False)
-                raw_recs[key] = float(val) + 0.0
-        if _param_records is not None:
-            _param_records[low] = raw_recs
+        sym.update(values.items())
+        if _file is not None:
+            _file.param_records[low] = values
         ctx.params[low] = sym
 
-    for low, dom, vtype, desc, parsed_vrecs in staged_vars:
+    for low, dom, vtype, desc, vrecs in staged_vars:
         sym = ctx.vars.get(low)
         if sym is None:
             sym = VarSymbol(name=low, domain=dom, var_type=vtype, description=desc)
-        else:
-            sym.clear()
-        dlo, dup = sym.default_bounds()
-        for key, lvl, mrg, lo, up in parsed_vrecs:
-            if lvl is not None:
-                sym.level[key] = lvl
-            if mrg is not None:
-                sym.marginal[key] = mrg
-            if (
-                lo is not None
-                and up is not None
-                and math.isfinite(lo)
-                and math.isfinite(up)
-                and lo == up
-            ):
-                sym.lower[key] = lo
-                sym.upper[key] = up
-                if hasattr(sym, "fixed"):
-                    sym.fixed[key] = lo
-            else:
-                if lo is not None and lo != dlo:
-                    sym.lower[key] = lo
-                if up is not None and up != dup:
-                    sym.upper[key] = up
+        sym.clear()
+        for key, fields in vrecs:
+            for field, value in fields.items():
+                target = getattr(sym, field)
+                if field in ("level", "marginal") or not target.is_base(value):
+                    target[key] = value
         ctx.vars[low] = sym
 
-    for low, dom, desc, etype, parsed_erecs in staged_eqs:
+    for low, dom, desc, etype, erecs in staged_eqs:
         sym = ctx.eqs.get(low)
         if sym is None:
             sym = EqSymbol(name=low, domain=dom, description=desc)
-        else:
-            sym.level.clear()
-            sym.marginal.clear()
+        sym.clear()
         sym.loaded_type = etype
-        for key, lvl, mrg in parsed_erecs:
-            if lvl is not None:
-                sym.level[key] = lvl
-            if mrg is not None:
-                sym.marginal[key] = mrg
+        for key, fields in erecs:
+            for field, value in fields.items():
+                getattr(sym, field)[key] = value
         ctx.eqs[low] = sym
 
     return {staged[0] for staged in (*staged_sets, *staged_params)}
@@ -535,12 +525,15 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
 
+    def cell(value: float) -> Any:
+        return value if math.isinf(value) else _written(value, ctx.acronyms)
+
     if name in ctx.params:
         p = ctx.params[name]
         headers = list(p.domain) + ["value"]
         writer.writerow(headers)
         for k, v in p.values.items():
-            writer.writerow(list(k) + [v or "EPS"])
+            writer.writerow([*k, cell(v)])
         return buf.getvalue()
 
     if name in ctx.vars:
@@ -548,10 +541,9 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         v.expand(ctx.members)
         headers = list(v.domain) + ["lower", "level", "upper", "marginal"]
         writer.writerow(headers)
-        keys = _var_record_keys(v)
-        for k in keys:
+        for k in _record_keys(v):
             lo, up = v.effective_bounds(k)
-            writer.writerow(list(k) + [lo, v.level.get(k, 0.0), up, v.marginal.get(k, 0.0)])
+            writer.writerow([*k, *map(cell, (lo, v.level[k], up, v.marginal[k]))])
         return buf.getvalue()
 
     if name in ctx.eqs:
@@ -559,9 +551,8 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         e.expand(ctx.members)
         headers = list(e.domain) + ["level", "marginal"]
         writer.writerow(headers)
-        keys = sorted(set(e.level.keys()) | set(e.marginal.keys()))
-        for k in keys:
-            writer.writerow(list(k) + [e.level.get(k, 0.0), e.marginal.get(k, 0.0)])
+        for k in sorted(set(e.level) | set(e.marginal)):
+            writer.writerow([*k, *map(cell, (e.level[k], e.marginal[k]))])
         return buf.getvalue()
 
     raise OpenGAMSError(f"Unknown symbol {symbol_name!r} for CSV export")

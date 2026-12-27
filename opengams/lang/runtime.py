@@ -13,13 +13,13 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, is_eps, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_eps, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -1297,12 +1297,12 @@ class GAMSRuntime:
         if expected_dim == 0:
             if raw_k in ("", (), []) or raw_k is None:
                 return ()
-            return (str(raw_k).strip().lower(),)
+            return (fold_label(str(raw_k).strip()),)
         if isinstance(raw_k, (tuple, list)):
-            return tuple(str(p).strip().lower() for p in raw_k)
+            return tuple(fold_label(str(p).strip()) for p in raw_k)
         raw_str = str(raw_k)
         if expected_dim == 1:
-            return (raw_str.strip().lower(),)
+            return (fold_label(raw_str.strip()),)
 
         # Multi-dimensional parameter override key
         if "'" in raw_str or '"' in raw_str:
@@ -1313,7 +1313,7 @@ class GAMSRuntime:
             except Exception:
                 pass
 
-        parts = tuple(p.strip().lower() for p in raw_str.split("."))
+        parts = tuple(fold_label(p.strip()) for p in raw_str.split("."))
         if len(parts) == expected_dim:
             return parts
 
@@ -1326,7 +1326,7 @@ class GAMSRuntime:
                 for split_idxs in itertools.combinations(dot_positions, expected_dim - 1):
                     bounds = (-1,) + split_idxs + (len(raw_str),)
                     cand = tuple(
-                        raw_str[bounds[k] + 1 : bounds[k + 1]].strip().lower()
+                        fold_label(raw_str[bounds[k] + 1 : bounds[k + 1]].strip())
                         for k in range(expected_dim)
                     )
                     valid = True
@@ -1821,19 +1821,20 @@ class GAMSRuntime:
             if not filename:
                 raise OpenGAMSError(f"execute_{stmt.action} without a file name needs put_utility "
                                     f"'{'gdxout' if stmt.action == 'unload' else 'gdxin'}' first")
-            if stmt.action == "unload":
-                from opengams.gdx.context import unload
+            with naming(filename):
+                if stmt.action == "unload":
+                    from opengams.gdx.context import unload
 
-                unload(
-                    self.ctx,
-                    self._path(default_extension(filename)),
-                    self._labels,
-                    stmt.items,
-                    wants_compression(self._env),
-                    eps_to_zero=bool(self._mode("epstozero", stmt.line)),
-                )
-            else:
-                self._load(stmt, filename)
+                    unload(
+                        self.ctx,
+                        self._path(default_extension(filename)),
+                        self._labels,
+                        stmt.items,
+                        wants_compression(self._env),
+                        eps_to_zero=bool(self._mode("epstozero", stmt.line)),
+                    )
+                else:
+                    self._load(stmt, filename)
 
     def _load(self, stmt: ast.GdxStmt, filename: str) -> None:
         path = self._find_file(default_extension(filename))
@@ -1974,7 +1975,7 @@ class GAMSRuntime:
                     kept_dom, _ = (
                         (dom_sym.records, 0) if uni else self._in_domain(dom_sym, dname, strict, sets)
                     )
-                    elements = {tuple(map(str.lower, k)) for k in kept_dom}
+                    elements = {tuple(map(fold_label, k)) for k in kept_dom}
                     if not replace:
                         elements |= sets[dname][1] if dname in sets else self.ctx.sets[dname].element_set
                     sets[dname] = (1, elements)
@@ -1986,7 +1987,7 @@ class GAMSRuntime:
             if dropped:
                 messages.append(f"{what} {item.target}: {dropped} record(s) outside the domain left out")
             if kind == "set":
-                elements = {tuple(map(str.lower, key)) for key in records}
+                elements = {tuple(map(fold_label, key)) for key in records}
                 if not replace:
                     elements |= sets[name][1] if name in sets else self.ctx.sets[name].element_set
                 sets[name] = (symbol.dim, elements)

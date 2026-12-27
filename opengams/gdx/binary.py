@@ -20,11 +20,11 @@ import zlib
 from bisect import bisect_right
 from contextlib import contextmanager
 from itertools import pairwise
-from typing import Any, Iterable, Iterator, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from opengams._version import __version__
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol, SymbolTable, is_na
+from opengams.gdx.model import ACRONYM, EPS, EQU_TYPES, NA, UNDF, VAR_TYPES, GdxSymbol, SymbolTable, fold_label, is_na
 
 _VERSION = 7
 _BYTE_ORDER = struct.pack("<BHBiBd", 2, 0x1234, 4, 0x12345678, 8, math.pi)
@@ -34,7 +34,6 @@ _BLOCK = 32 * 1024
 _KINDS = ("set", "par", "var", "equ", "alias")  # file type codes
 _NVALS = (1, 1, 5, 5, 0)
 _EQU_BASE = 53
-_ACRONYM = 10.0e300  # finite values from here on encode acronyms
 # value byte -> value; byte 10 announces a double
 _SPECIAL = (UNDF, NA, math.inf, -math.inf, EPS, 0.0, 1.0, -1.0, 0.5, 2.0)
 _IDENT = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,62}")
@@ -293,7 +292,7 @@ class GdxFile:
         cur = self._section(uels_at, "_UEL_")
         self.uels = cur.strings(cur.count(_MAX_UELS))
         cur.mark("_UEL_")
-        self._clashes = len(set(map(str.lower, self.uels))) < len(self.uels)
+        self._clashes = len(set(map(fold_label, self.uels))) < len(self.uels)
 
         cur = self._section(acronyms_at, "_ACRO_")
         self._acronyms: dict[int, str] = {}
@@ -339,7 +338,7 @@ class GdxFile:
             raise OpenGAMSError(f"{self.path}: file is closed, cannot load {symbol.name}")
         with self._guard(symbol.name), _no_gc():
             records = self._read_records(symbol.dim, *self._info[key])
-            if self._clashes and len({tuple(map(str.lower, labels)) for labels in records}) < len(records):
+            if self._clashes and len({tuple(map(fold_label, labels)) for labels in records}) < len(records):
                 raise ValueError("two records differ only in case")
             symbol.records = records
         self._loaded.add(key)
@@ -378,7 +377,7 @@ class GdxFile:
         texts = self._texts
         special = _SPECIAL
         unpack_f64, unpack_i32 = _F64.unpack_from, _I32.unpack_from
-        inf, acronym = math.inf, _ACRONYM
+        inf, acronym = math.inf, ACRONYM
         is_set, one_value, five = code == 0, nvals == 1, range(5)
         values = [0.0] * 5
         # element numbers so far; len(labels) is out of range, so a bogus first record fails
@@ -459,14 +458,18 @@ class GdxFile:
         return records
 
     def _acronym(self, value: float) -> float:
-        """The number that the reading program gave the acronym stored as ``value``."""
-        index = round(value / _ACRONYM)
-        if not math.isclose(value, index * _ACRONYM):
-            raise ValueError(f"impossible value {value!r}")
-        name = self._acronyms.get(index) or f"number {index}"
-        if name.lower() not in self.acronyms:
-            raise OpenGAMSError(f"acronym {name} is not declared by the reading program")
-        return _ACRONYM * (self.acronyms.index(name.lower()) + 1)
+        return reader_acronym(value, self._acronyms, self.acronyms)
+
+
+def reader_acronym(value: float, names: Mapping[int, str], reader: Sequence[str]) -> float:
+    """The number that the reading program gave the acronym stored as ``value``; ``names`` are those of the file."""
+    index = round(value / ACRONYM)
+    if not math.isclose(value, index * ACRONYM):
+        raise ValueError(f"impossible value {value!r}")
+    name = names.get(index) or f"number {index}"
+    if name.lower() not in reader:
+        raise OpenGAMSError(f"acronym {name} is not declared by the reading program")
+    return ACRONYM * (reader.index(name.lower()) + 1)
 
 
 def _string(text: str, what: str, limit: int = 255) -> bytes:
@@ -505,7 +508,7 @@ class _Uels:
         if not isinstance(label, str):
             raise OpenGAMSError(f"{what}: element label is not a string: {label!r}")
         text = label.rstrip(_BLANKS)
-        folded = text.lower()
+        folded = fold_label(text)
         nr = self._folded.get(folded)
         if nr is None:
             raw = _string(text, what, 63)
@@ -524,7 +527,7 @@ def _put_value(out: bytearray, value: float, what: str, acronyms: int) -> None:
         out.append(4 if math.copysign(1.0, value) < 0 else 5)
     elif value != value:
         out.append(1 if is_na(value) else 0)
-    elif value >= _ACRONYM and value not in [_ACRONYM * (n + 1) for n in range(acronyms)]:
+    elif value >= ACRONYM and value not in [ACRONYM * (n + 1) for n in range(acronyms)]:
         raise OpenGAMSError(f"{what}: {value!r} is in the range GDX reserves for acronyms")
     else:
         out += _TAGGED_F64.pack(10, value)

@@ -315,10 +315,40 @@ def snapshot(ctx):
     return repr((ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.assigned, ctx.log))
 
 
+def over(*domain, entry="elements"):
+    """An empty OGDX symbol."""
+    return {"domain": domain, entry: []}
+
+
 class LoadConsistencyTests(DataCase):
     """One load is one step, whatever the order and the file format."""
 
     FORMATS = ("gdx", "ogdx.json")
+
+    def test_case_counts_in_letters_beyond_ascii(self):
+        data = "Set i / 'Ä' upper, 'ä' lower, Bb /; Parameter p(i) / 'Ä' 1, 'ä' 2, bB 3 /; "
+        expected = {("Ä",): 1.0, ("ä",): 2.0, ("bb",): 3.0}
+        for fmt in self.FORMATS:
+            self.run_gams(f"{data} execute_unload 'x.{fmt}', i, p;")
+            for load in (f"execute_loaddc 'x.{fmt}', i, p;", f"\n$gdxin x.{fmt}\n$loaddc i p\n"):
+                with self.subTest(fmt=fmt, load=load):
+                    ctx = self.run_gams(f"Set i; Parameter p(i); {load}")
+                    self.assertEqual(ctx.params["p"].values, expected)
+                    self.assertEqual(ctx.sets["i"].element_descs, {("Ä",): "upper", ("ä",): "lower"})
+        ctx = self.run_gams(data + "p(i)$sameas(i,'Ä') = 7; p('BB') = 8;")
+        self.assertEqual(ctx.params["p"].values, {**expected, ("Ä",): 7.0, ("bb",): 8.0})
+        with self.assertRaisesRegex(EvaluationError, "'ä' is not a member"):
+            self.run_gams("Set i / 'Ä' /; Parameter p(i); p('ä') = 1;")
+
+    def test_messages_name_the_file(self):
+        self.run_gams("Set i / a, b /; Parameter p(i) / b 1 /; execute_unload 'data.gdx';")
+        for source in ("Parameter q; execute_load 'data.gdx', q;", "Parameter i; execute_load 'data.gdx', i;",
+                       "Set i / a /; Parameter p(i); execute_loaddc 'data.gdx', p;", "Set q;\n$gdxin data.gdx\n$load q\n",
+                       "Set i / a /; Parameter p(i);\n$gdxin data.gdx\n$loaddc p\n", "execute_unload 'data.gdx', nosuch;",
+                       "embeddedCode Python:\ngams.ws.add_database_from_gdx('data.gdx')['q']\nendEmbeddedCode\n",
+                       "embeddedCode Python:\nimport gams.transfer as gt\ngt.Container('data.gdx').read('data.gdx', 'q')\nendEmbeddedCode\n"):
+            with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, "data.gdx"):
+                self.run_gams(source, allow_exec=True)
 
     def write(self, source, fmt):
         self.run_gams(f"{source}\nexecute_unload 'x.{fmt}';")
@@ -484,17 +514,17 @@ class LoadConsistencyTests(DataCase):
         path = Path(self.path("bad.ogdx.json"))
         circular = {"a": {"domain": ["b"], "elements": []}, "b": {"domain": ["a"], "elements": []}}
         filled = {name: {**data, "elements": [["x"]]} for name, data in circular.items()}
-        double = {"t0": {"domain": ["*"]}, **{f"t{n}": {"domain": [f"t{n - 1}"] * 2} for n in range(1, 60)}}
+        double = {"t0": over("*"), **{f"t{n}": over(f"t{n - 1}", f"t{n - 1}") for n in range(1, 60)}}
         good = {"i": {"domain": ["*"], "elements": [["new"]]}}
         value = {"values": [{"key": ["new"], "value": 1}]}
         cases = {
-            "existing set over a circle": {"sets": {**good, **circular, "ij": {"domain": ["a"]}}},
-            "existing set in the circle": {"sets": {**good, "ij": {"domain": ["b"]}, "b": {"domain": ["ij"]}}},
+            "existing set over a circle": {"sets": {**good, **circular, "ij": over("a")}},
+            "existing set in the circle": {"sets": {**good, "ij": over("b"), "b": over("ij")}},
             "circle with elements": {"sets": {**good, **filled}},
-            "self": {"sets": {**good, "s": {"domain": ["s"]}}},
+            "self": {"sets": {**good, "s": over("s")}},
             "doubling": {"sets": {**good, **double}},
-            "parameter": {"sets": {**good, **circular}, "parameters": {"p": {"domain": ["i"], **value}, "q": {"domain": ["a"]}}},
-            "variable": {"sets": {**good, **circular}, "variables": {"x": {"domain": ["a"], "records": []}}},
+            "parameter": {"sets": {**good, **circular}, "parameters": {"p": {"domain": ["i"], **value}, "q": over("a", entry="values")}},
+            "variable": {"sets": {**good, **circular}, "variables": {"x": {**over("a", entry="records"), "type": "free"}}},
             "equation": {"sets": {**good, **circular}, "equations": {"e": {"domain": ["a"], "records": []}}},
         }
         source = ("Set i / old /, ij / old.old 'text' /; Parameter p(i) / old eps /; Variable x(i); x.l(i) = 3;\n"
@@ -518,7 +548,9 @@ class LoadConsistencyTests(DataCase):
 
         def payload(section, name, domain, sets):
             data = {"sets": dict(sets)}
-            data.setdefault(section, {})[name] = {"domain": domain}
+            data.setdefault(section, {})[name] = over(*domain, entry={"sets": "elements", "parameters": "values"}.get(section, "records"))
+            if section == "variables":
+                data[section][name]["type"] = "free"
             return data
 
         def attempt(data):
@@ -546,7 +578,7 @@ class LoadConsistencyTests(DataCase):
             attempt({"sets": {**new_i, "t": {"domain": [], "elements": [["a"] * 21]}}})
 
     def test_many_chained_sets_load_in_linear_time(self):
-        sets = {"s0": {"domain": ["*", "*"]}, **{f"s{n}": {"domain": [f"s{n - 1}"]} for n in range(1, 20_000)}}
+        sets = {"s0": over("*", "*"), **{f"s{n}": over(f"s{n - 1}") for n in range(1, 20_000)}}
         Path(self.path("long.ogdx.json")).write_text(json.dumps({"sets": dict(reversed(sets.items()))}))
         start = time.perf_counter()
         load_ogdx(self.run_gams("Set s19999;"), self.path("long.ogdx.json"))
@@ -582,7 +614,7 @@ class LoadConsistencyTests(DataCase):
             self.assertEqual(gdx.symbols["e"].subtype, "l")
 
     def test_bad_equation_type_in_ogdx(self):
-        Path(self.path("b.ogdx.json")).write_text('{"equations": {"e": {"type": "q"}}}')
+        Path(self.path("b.ogdx.json")).write_text('{"equations": {"e": {"type": "q", "domain": [], "records": []}}}')
         self.assertIn("invalid equation type", self.runtime("execute_load 'b.ogdx.json';")[1])
 
     def test_empty_symbols_keep_their_dimension(self):

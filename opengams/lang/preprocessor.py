@@ -26,13 +26,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
 
-from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin
+from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin, naming
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
     DataFile, LoadItem, checked, default_extension, domains_first, in_domain, open_data, select, wants_compression
 )
-from opengams.gdx.model import EPS, GdxSymbol, is_eps
+from opengams.gdx.model import EPS, GdxSymbol, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
 from opengams.lang.embedded import EmbeddedPython
 from opengams.lang.external import ignore_case, read_source, run_command
@@ -1412,7 +1412,7 @@ class Preprocessor:
         elif name == "gdxout" and self.gdx_out is not None:
             path, symbols = self.gdx_out
             self.gdx_out = None
-            with self._errors():
+            with self._errors(), naming(path):
                 write_gdx(path, symbols, self.symbols.labels.values(), wants_compression(self.env), self.symbols.acronyms)
 
     @contextmanager
@@ -1449,8 +1449,9 @@ class Preprocessor:
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
                 file = self.gdx_in
-                self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
-                                f"${name}")
+                with naming(file.path):
+                    self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
+                                    f"${name}")
                 if not action.items:
                     self.result.log.append(f"{action.text or name}: " + ", ".join(
                         f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))
@@ -1603,7 +1604,7 @@ class Preprocessor:
                     content = table.content(domain)
                     if content is None:
                         self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
-                    pre_members.append((kdim, {tuple(map(str.lower, key)) for key in content}))
+                    pre_members.append((kdim, {tuple(map(fold_label, key)) for key in content}))
                 coord_at += kdim
             if any(pre_members):
                 source_records, _ = in_domain(symbol, name, pre_members, strict)
@@ -1626,7 +1627,7 @@ class Preprocessor:
                     pcontent = table.content(pdom)
                     if pcontent is None:
                         self._fail(f"{what}: the elements of {pdom!r}, the domain of {dlow!r}, are not known")
-                    parent_members.append((table.dimension(pdom) or 1, {tuple(map(str.lower, k)) for k in pcontent}))
+                    parent_members.append((table.dimension(pdom) or 1, {tuple(map(fold_label, k)) for k in pcontent}))
             dom_sym = GdxSymbol(dlow, "set", 1, domain=["*"], records=extracted)
             kept_dom, _ = in_domain(dom_sym, dlow, parent_members, strict)
             table.store(dlow, kept_dom, replace=mode == "r")
@@ -1641,7 +1642,7 @@ class Preprocessor:
                 content = table.content(domain)
                 if content is None:
                     self._fail(f"{what}: the elements of {domain!r}, the domain of {name!r}, are not known")
-                members.append((table.dimension(domain) or 1, {tuple(map(str.lower, key)) for key in content}))
+                members.append((table.dimension(domain) or 1, {tuple(map(fold_label, key)) for key in content}))
         records, dropped = in_domain(symbol, name, members, strict)
         if dropped:
             self.result.log.append(f"{what} {name}: {dropped} record(s) outside the domain left out")

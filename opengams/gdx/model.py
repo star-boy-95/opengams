@@ -19,6 +19,8 @@ UNDF = math.nan
 NA: float = struct.unpack("<d", struct.pack("<Q", 0x7FF8_0000_0000_07A2))[0]
 _NA_BITS = struct.pack("<d", NA)
 
+ACRONYM = 1e301  # acronyms are stored as in GDX files, as numbers no computation reaches: ACRONYM * n for the n-th one
+
 MAX_DIM = 20
 FIELDS = ("level", "marginal", "lower", "upper", "scale")  # order of variable and equation records
 
@@ -40,6 +42,14 @@ VAR_DEFAULTS: dict[str, tuple[float, ...]] = {
 EQU_TYPES = {53: "e", 54: "g", 55: "l", 56: "n", 57: "x", 58: "c", 59: "b"}
 
 
+_ASCII_LOWER = {ord(letter): letter.lower() for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+
+
+def fold_label(label: str) -> str:
+    """The form in which labels are compared. As in GAMS, A is a, but the labels Ä and ä are different ones."""
+    return label.lower() if label.isascii() else label.translate(_ASCII_LOWER)
+
+
 def is_eps(value: float) -> bool:
     return value == 0.0 and math.copysign(1.0, value) < 0.0
 
@@ -50,6 +60,8 @@ def is_na(value: float) -> bool:
 
 def special_name(value: float) -> str:
     """How GAMS Connect writes a special value; empty for an ordinary number."""
+    if ACRONYM <= value < math.inf:
+        raise OpenGAMSError("acronyms can only be written to GDX and OGDX files")
     if value != value:
         return "NA" if is_na(value) else "UNDEF"
     return "EPS" if is_eps(value) else "INF" if value == math.inf else "-INF" if value == -math.inf else ""

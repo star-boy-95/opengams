@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import math
 import os
 from itertools import chain
 from operator import itemgetter
 from typing import Any, Iterable, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.binary import write_gdx
+from opengams.gdx.binary import reader_acronym, write_gdx
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, is_eps
+from opengams.gdx.model import ACRONYM, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps
 from opengams.gdx.ogdx import load_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
@@ -24,21 +25,38 @@ class OgdxFile:
     def __init__(self, path: str) -> None:
         self.path = path
         ctx = ExecutionContext()
-        param_records: dict[str, dict[Key, float]] = {}
-        load_ogdx(ctx, path, _param_records=param_records)
+        self.param_records: dict[str, dict[Key, float]] = {}
+        self.has_acronyms = False
+        load_ogdx(ctx, path, _file=self)
         exported = export_symbols(ctx, {})
         for sym in exported:
-            if sym.kind == "par" and sym.name.lower() in param_records:
-                raw = param_records[sym.name.lower()]
+            if sym.kind == "par" and sym.name.lower() in self.param_records:
+                raw = self.param_records[sym.name.lower()]  # with zeros, which a parameter does not store
                 sym.records = raw
                 if raw and sym.dim == 0:
                     sym.dim = len(next(iter(raw)))
                     sym.domain = ["*"] * sym.dim
+        self._acronyms = ctx.acronyms
+        self._loaded: set[str] = set()
         self.symbols = SymbolTable(exported)
         self.uels = list(dict.fromkeys(label for s in self.symbols.values() for label in s.labels()))
 
     def load(self, name: str) -> GdxSymbol:
-        return self.symbols[name.lower()]
+        symbol = self.symbols[name.lower()]
+        if self.has_acronyms and symbol.name.lower() not in self._loaded and symbol.kind != "set":
+            # without names as in load_ogdx
+            names = dict(enumerate(self._acronyms or self.acronyms, 1))
+
+            def adopt(value: float) -> float:
+                return reader_acronym(value, names, self.acronyms) if ACRONYM <= value < math.inf else value
+
+            try:
+                symbol.records = {key: tuple(map(adopt, value)) if isinstance(value, tuple) else adopt(value)
+                                  for key, value in symbol.records.items()}
+            except (OpenGAMSError, ValueError) as exc:
+                raise OpenGAMSError(f"{self.path}, symbol {symbol.name}: {exc}") from exc
+            self._loaded.add(symbol.name.lower())
+        return symbol
 
     def close(self) -> None:
         pass
@@ -53,7 +71,7 @@ def store(
     With ``point``, a variable or equation takes only levels and marginals, also those that are 0.
     """
     name = ctx.resolve_set_name(name)
-    folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
+    folded = {label: fold_label(label) for label in dict.fromkeys(chain.from_iterable(records))}
     for label, low in folded.items():
         labels.setdefault(low, label)
     if symbol.dim and (

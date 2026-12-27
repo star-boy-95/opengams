@@ -252,18 +252,23 @@ class DamagedOgdxTest(Temp):
             (sets([None]), "is not a label"),
             (sets(domain=["i j"]), "not the name of a set"),
             (values(a, a), r"parameter 'p'.values\[1\]: key .* occurs twice"),
-            (values({"key": ["a"]}), "needs a value"),
-            (values({**a, "eps": "no"}), "needs a value"),
+            (values({"key": ["a"]}), "has no 'value'"),
             (values({**a, "valeu": 2}), "unknown entry 'valeu'"),
             (values({**a, "value": 10**400}), "non-numeric"),
-            ('{"parameters": {"p": {"values": [{"value": 1e999}]}}}', "too large"),
+            ('{"parameters": {"p": {"domain": [], "values": [{"key": [], "value": 1e999}]}}}', "too large"),
             ('{"sets": {"i": {}, "I": {}}}', "symbol 'I' is given twice"),
             ('{"sets": {"i": {}, "i": {}}}', "'i' is given twice"),
             ({"sets": {"i": {}}, "parameters": {"i": {}}}, "'i' is given twice"),
             ({"sets": {"": {}}}, "not a symbol name"),
-            ({"sets": {"i": {"description": None}}}, "must be a string"),
+            ({"sets": {"i": {"domain": [], "elements": [], "description": None}}}, "must be a string"),
             ({"version": "2.0"}, "version '2.0' is not supported"),
-            ('{"sets": {"i": {"elements": [["\\ud800"]]}}}', "surrogates not allowed"),
+            ('{"sets": {"i": {"domain": [], "elements": [["\\ud800"]]}}}', "surrogates not allowed"),
+            ({"sets": {"i": {"domain": ["*"]}}}, "set 'i' has no 'elements'"),
+            ({"parameters": {"p": {"domain": ["*"]}}}, "parameter 'p' has no 'values'"),
+            ({"variables": {"x": {"domain": ["*"], "type": "free"}}}, "variable 'x' has no 'records'"),
+            ({"equations": {"e": {"domain": [], "records": [{"key": [], "level": 1}]}}}, r"records\[0\] has no 'marginal'"),
+            ({"sets": {"i": {"domain": ["*"], "elements": [["a"]], "texts": []}}}, "1 elements, but 0 texts"),
+            ({"acronyms": ["na"]}, "not those of special values"),
             ('{"sets":' * 100_000, "recursion"),
         ):
             with self.subTest(message=message):
@@ -271,6 +276,39 @@ class DamagedOgdxTest(Temp):
                     file.write(data if isinstance(data, str) else json.dumps(data))
                 with self.assertRaisesRegex(OpenGAMSError, "t.gdx.*" + message):
                     run_gams("Set t; Parameter p; execute_load 't.gdx';", base_dir=self.dir)
+
+    def test_special_values_texts_and_acronyms_survive(self):
+        values = (NA, UNDF, EPS, INF, -INF, 1e301, 2e301, -5.0)
+        keys = [(f"k{n}",) for n in range(len(values))]
+        source = [sym("k", "set", 1, {key: text for key, text in zip(keys, ("", "NA", "é", "", "", "", "", ""))}),
+                  sym("p", "par", 1, dict(zip(keys, values))), sym("s", "par", records={(): NA})]
+        for kind, subtype in (("var", "free"), ("var", "positive"), ("var", "binary"), ("equ", "e"), ("equ", "g")):
+            for field in range(5):
+                source.append(sym(f"{kind}_{subtype}_{field}", kind, 1, {
+                    key: tuple(v if n == field else n + 1.5 for n in range(5)) for key, v in zip(keys, values)}, subtype=subtype))
+        write_gdx(self.path, source, acronyms=("red", "blue"))
+        run_gams("Acronym red, blue; execute_load 't.gdx'; execute_unload 'a.json';", base_dir=self.dir)
+        run_gams("Acronym blue, red; execute_load 'a.json'; execute_unload 'b.gdx';", base_dir=self.dir)
+        with GdxFile(os.path.join(self.dir, "b.gdx")) as g:
+            g.acronyms = ("red", "blue")
+            got = g.load_all()
+        for symbol in source:
+            with self.subTest(symbol=symbol.name):
+                self.assertEqual({k: bits(v) for k, v in got[symbol.name].records.items()},
+                                 {k: bits(v) for k, v in symbol.records.items()})
+        with self.assertRaisesRegex(OpenGAMSError, "a.json, symbol p: acronym blue is not declared"):
+            run_gams("Acronym red; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
+
+    def test_files_of_older_versions(self):
+        records = [{"key": ["a"], "value": None}, {"key": ["b"], "value": "EPS"}, {"key": ["c"], "value": 2e301}]
+        with open(self.path, "w", encoding="utf-8") as file:
+            json.dump({"format": "ogdx", "version": "1.0", "title": "", "sets": {}, "variables": {}, "equations": {}, "parameters": {
+                "p": {"domain": ["*"], "description": "", "is_scalar": False, "values": records}}}, file)
+        load = "Parameter p(*); execute_load 't.gdx', p;"
+        ctx = run_gams("Acronym red, blue; " + load, base_dir=self.dir)  # NA, and the second acronym of the reader
+        self.assertEqual([bits(v) for v in ctx.params["p"].values.values()], [bits(v) for v in (NA, EPS, 2e301)])
+        with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared"):
+            run_gams("Acronym red; " + load, base_dir=self.dir)
 
     def test_infinity_literals_and_byte_order_mark(self):
         with open(self.path, "w", encoding="utf-8-sig") as file:

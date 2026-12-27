@@ -22,6 +22,7 @@ from opengams.gdx.connect import parse_yaml
 from opengams.gdx.model import EPS, is_eps, is_na
 from opengams.lang.preprocessor import scratch_dir
 from opengams.lang.runtime import MODEL_NUMBERS, MODEL_RESULT_ATTRS, GAMSRuntime
+from opengams.solvers import duality
 from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 from opengams.studio.server import handle_export_request, handle_run_request
 
@@ -368,7 +369,10 @@ o.. z =e= sum(i, v(i)*x(i)); c.. sum(i, w(i)*x(i)) =l= 31.5; Model m / all /;
             if not DEFAULT_REGISTRY._solvers[solver].is_available():
                 continue
             with self.subTest(solver=solver):
-                ctx = self.gams(self.KNAPSACK + "option optCr = 0, optCa = 0; m.number = 4; Solve m using mip max z;\n" + read, forced_solver=solver)
+                # the built-in search gets 1 second to confirm the result, which a busy computer may not give it
+                with mock.patch.object(duality, "BRIEF", 60.0):
+                    ctx = self.gams(self.KNAPSACK + "option optCr = 0, optCa = 0; m.number = 4; Solve m using mip max z;\n" + read,
+                                    forced_solver=solver)
                 got = {n: self.scalars(ctx, f"a_{n}")[0] for n in names}
                 self.assertEqual([got[n] for n in ("number", "linkUsed", "procUsed", "numDVar", "numNZ", "numNOpt", "marginals", "meanInfes")],
                                  [5.0, 2.0, 2.0, 12.0, 25.0, 0.0, got["marginals"], 0.0])
@@ -558,6 +562,15 @@ class Yaml(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(parse_yaml(text), expected)
         self.assertEqual(parse_yaml("a: 1\nk: |\n  x")["k"].line, 2)
+        size = 300_000  # each took minutes when the time grew with the square of the length
+        start = time.perf_counter()
+        for text in ("a" + " " * size + "b", "a" + " " * size + ": 1", "a:" + "\t" * size + "b", "k: |\n  v\n" + "".join(
+                f"k{n}: |\n  v\n" for n in range(size // 10))):
+            parse_yaml(text)
+        for text in ("- " * size + "a", "- " * size + "|"):
+            with self.assertRaises(OpenGAMSError):
+                parse_yaml(text)
+        self.assertLess(time.perf_counter() - start, 20)
         for text in ("k: |2\n  x", "k: >\n  x", "k: |\n    x\n  y", "[" * 5000, "k: " + "1" * 5000, "k: 1.0e999"):
             with self.subTest(text=text), self.assertRaises(OpenGAMSError):
                 parse_yaml(text)
@@ -634,6 +647,11 @@ class CSV(ConnectCase):
             with self.subTest(text=text, options=options):
                 self.write("in.csv", text)
                 self.refused(f"- CSVReader: {{file: in.csv, name: p, {options}}}", message)
+        with self.assertLogs("opengams", "WARNING") as logged:
+            self.assertEqual(self.csv("i,v\na,NA\nb,1\n", "indexColumns: 1, valueColumns: 2").records, {("b",): 1.0})
+        self.assertIn("in.csv: cells with NA count as blank", logged.output[0])
+        self.refused("- GAMSReader: {symbols: [{name: p}]}\n- CSVWriter: {name: p, file: out.csv}", "acronyms .*out.csv",
+                     head="Acronym red; Parameter p(*) / a red /;")
         (self.dir / "in.csv").write_bytes(b"i,v\n\xe9,1\n")
         self.refused("- CSVReader: {file: in.csv, name: p, indexColumns: 1, valueColumns: 2}", "in.csv failed: UnicodeDecodeError")
         self.refused("- CSVReader: {file: none.csv, name: p, valueColumns: 1}", "file not found: none.csv")

@@ -22,8 +22,8 @@ from decimal import ROUND_HALF_UP, Decimal, localcontext
 from typing import Any, Callable, Optional
 from xml.dom import minidom
 
-from ..errors import OpenGAMSError
-from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, is_eps, is_na
+from ..errors import OpenGAMSError, naming
+from .model import EPS, FIELDS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, fold_label, is_eps, is_na, special_name
 
 _log = logging.getLogger(__name__)
 
@@ -1387,7 +1387,7 @@ def _to_gdx(source: str, target: str, command: _Command, notes: _Notes) -> None:
             raise OpenGAMSError(f"gdxxrw: {entry.name} is listed twice with different type or dimension")
         seen = spellings.setdefault(name, {})
         for key, value in records:
-            folded = tuple(label.lower() for label in key)
+            folded = tuple(fold_label(label) for label in key)
             if folded not in seen:
                 seen[folded] = key
                 symbol.records[key] = value
@@ -1664,7 +1664,7 @@ def _cell_value(entry: _Entry, symbol: GdxSymbol, record: Any, opts: dict) -> An
         default = VAR_DEFAULTS[symbol.subtype or "free"] if symbol.kind == "var" else (0.0, 0.0)
         if opts.get("squeeze", True) and position < len(default) and value == default[position] and not is_eps(value):
             return None
-    if is_eps(value):
+    if special_name(value) == "EPS":
         key = "epsout"
     elif is_na(value):
         key = "naout"
@@ -1701,13 +1701,13 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
     top, left = row + cdim, col + rdim
 
     def place(label: str) -> int:
-        return order.get(label.lower(), len(order))
+        return order.get(fold_label(label), len(order))
 
     values = {}
     row_keys, column_keys = {}, {}  # folded key -> key
     for key, record in symbol.records.items():
         head, tail = key[:rdim], key[rdim:]
-        row_fold, column_fold = tuple(map(str.lower, head)), tuple(map(str.lower, tail))
+        row_fold, column_fold = tuple(map(fold_label, head)), tuple(map(fold_label, tail))
         row_keys.setdefault(row_fold, head)
         column_keys.setdefault(column_fold, tail)
         values[row_fold, column_fold] = _cell_value(entry, symbol, record, opts)
@@ -1724,8 +1724,8 @@ def _write_symbol(sheet: _SheetXml, old: Optional[_Book], entry: _Entry, symbol:
             cells, skip = found.filled() if opts.get("cmerge") else found.values, opts.get("skipempty", 1)
             columns = _within(cells, left, last_col, 1, range(row, top), skip) if cdim else [left]
             rows = _within(cells, top, last_row, 0, range(col, left), skip) if rdim else [top]
-            rows_at = {tuple(_label(cells.get((r, c))).lower() for c in range(col, left)): r for r in rows}
-            columns_at = {tuple(_label(cells.get((r, c))).lower() for r in range(row, top)): c for c in columns}
+            rows_at = {tuple(fold_label(_label(cells.get((r, c)))) for c in range(col, left)): r for r in rows}
+            columns_at = {tuple(fold_label(_label(cells.get((r, c)))) for r in range(row, top)): c for c in columns}
             if clear:
                 for r in rows:
                     for c in columns:
@@ -1781,7 +1781,7 @@ def _to_excel(source: str, target: str, command: _Command, notes: _Notes) -> Non
     if not entries:
         raise OpenGAMSError("gdxxrw: no symbols to write (give par=, set=, var= or equ=)")
     with GdxFile(source) as gdx:
-        order = {label.lower(): i for i, label in enumerate(gdx.uels)}
+        order = {fold_label(label): i for i, label in enumerate(gdx.uels)}
         loaded = []
         for entry in entries:
             found = gdx.symbols.follow(entry.name)
@@ -1858,9 +1858,10 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
             raise OpenGAMSError(f"gdxxrw: file not found: {path}")
         return found
 
-    notes, parsed = _Notes(), None
+    notes, files = _Notes(), [command]
     try:
         parsed = _parse(command, existing)
+        files = [parsed.opts[key] for key in ("i", "o") if key in parsed.opts]
         if "i" not in parsed.opts:
             raise OpenGAMSError("gdxxrw: no input file")
         source = existing(parsed.opts["i"])
@@ -1880,10 +1881,10 @@ def run_gdxxrw(command: str, work_dir: str, find_file: Callable[[str], Optional[
         if found and os.path.abspath(found).lower() == os.path.abspath(target).lower():
             target = found
         require_openpyxl("gdxxrw")
-        (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
+        with naming(*files):
+            (_to_excel if to_excel else _to_gdx)(source, target, parsed, notes)
     except OpenGAMSError:
         raise
     except Exception as error:  # openpyxl may raise anything on a damaged workbook
-        files = " to ".join(parsed.opts[key] for key in ("i", "o") if key in parsed.opts) if parsed else command
-        raise OpenGAMSError(f"gdxxrw failed: {files}: {type(error).__name__}: {error}") from error
+        raise OpenGAMSError(f"gdxxrw failed: {' to '.join(files)}: {type(error).__name__}: {error}") from error
     return "\n".join(f"gdxxrw: {note}" for note in notes)

@@ -11,7 +11,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import EPS, NA, UNDF
+from opengams.gdx.model import EPS, NA, UNDF, fold_label
 from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import ACRONYM, FUNCTIONS
 from opengams.lang.symbols import APOSTROPHE
@@ -1946,7 +1946,7 @@ class GAMSParser:
             self.advance()
             return ast.IndexArg(
                 line=tok.line,
-                expr=ast.StringLit(line=tok.line, value=tok.value.rstrip().lower()),
+                expr=ast.StringLit(line=tok.line, value=fold_label(tok.value.rstrip())),
                 is_literal=True,
             )
 
@@ -2157,7 +2157,7 @@ def _delimited_table(
             if column is None:
                 raise ParseError(f"Value {value!r} has no column label in the comma delimited line {rows[n].strip()!r}", line)
             key = labels + column
-            out.append((tuple(map(str.lower, key)) if fold else key, value, n))
+            out.append((tuple(map(fold_label, key)) if fold else key, value, n))
     return out
 
 
@@ -2280,7 +2280,7 @@ def _consume_label_expr(
             else:
                 raise ParseError("Unterminated quoted label in data block", line)
             label = "".join(buf).rstrip()  # blanks at the end of a label do not count
-            label = label.lower() if fold else label
+            label = fold_label(label) if fold else label
             if star := _STAR.match(text, idx):
                 return _range(label, star.end())
             return [(label,)], idx
@@ -2321,7 +2321,7 @@ def _consume_label_expr(
             idx += 1
         if idx == start:
             raise ParseError(f"Unexpected character {text[idx]!r} in data label", line)
-        atom = text[start:idx].lower() if fold else text[start:idx]
+        atom = fold_label(text[start:idx]) if fold else text[start:idx]
         if atom.lower() == "set" and (match := _SET_NAME.match(text, idx)):
             return [(SET_REFERENCE + match[1].lower(),)], match.end()
         if "*" in atom:
@@ -2341,7 +2341,7 @@ def _consume_label_expr(
         if end is None:
             raise ParseError(f"Expected a label after '*' in the set range {left!r}*", line)
         right = end[1] or end[2] or end[3]
-        return [(item,) for item in _expand_range(left, right.lower() if fold else right, line)], end.end()
+        return [(item,) for item in _expand_range(left, fold_label(right) if fold else right, line)], end.end()
 
     tuples, pos = _parse_factor(pos)
     while True:

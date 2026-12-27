@@ -17,7 +17,7 @@ from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError
-from opengams.gdx.model import EPS, UNDF, Key, is_eps
+from opengams.gdx.model import EPS, UNDF, Key, fold_label, is_eps
 from opengams.lang import ast_nodes as ast
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
@@ -279,7 +279,7 @@ class Evaluator:
             expr = arg.expr
             if arg.is_literal or isinstance(expr, ast.StringLit):
                 assert isinstance(expr, ast.StringLit)
-                label = expr.value.lower()
+                label = fold_label(expr.value)
                 plan.parts.append(KeyPart(sc.unit.slot(label), literal=label))
             elif not isinstance(expr, ast.SymbolRef):
                 raise EvaluationError(f"Unsupported index argument: {arg}", arg.line)
@@ -756,7 +756,7 @@ class Evaluator:
             return lambda f: ".".join([str(f[s]) for s in slots])
         if self.is_text(arg):
             text = self.text(arg, sc)
-            return lambda f: text(f).lower()
+            return lambda f: fold_label(text(f))
         number = self.num(arg, sc)
         return lambda f: str(number(f))
 

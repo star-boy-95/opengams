@@ -386,6 +386,7 @@ class VerificationChecksTests(unittest.TestCase):
 
     def test_reads_solve_records_from_provenance_json_and_supports_ogdx(self) -> None:
         ogdx_path = self.run_dir / "SYN_BaU.ogdx"
+        rest = {"marginal": 0.0, "lower": 0.0, "upper": "+INF"}
         ogdx_payload = {
             "format": "ogdx",
             "version": "1.0",
@@ -393,16 +394,16 @@ class VerificationChecksTests(unittest.TestCase):
             "parameters": {},
             "variables": {
                 "rgdpmp": {"domain": ["t"], "type": "free", "records": [
-                    {"key": ["2020"], "level": 500.0}, {"key": ["2021"], "level": 520.0}
+                    {"key": ["2020"], "level": 500.0, **rest}, {"key": ["2021"], "level": 520.0, **rest}
                 ]},
                 "gdpmp": {"domain": ["t"], "type": "free", "records": [
-                    {"key": ["2020"], "level": 500.0}, {"key": ["2021"], "level": 530.0}
+                    {"key": ["2020"], "level": 500.0, **rest}, {"key": ["2021"], "level": 530.0, **rest}
                 ]},
                 "er": {"domain": ["t"], "type": "free", "records": [
-                    {"key": ["2020"], "level": 1.0}, {"key": ["2021"], "level": 1.0}
+                    {"key": ["2020"], "level": 1.0, **rest}, {"key": ["2021"], "level": 1.0, **rest}
                 ]},
                 "xp": {"domain": ["*", "t"], "type": "positive", "records": [
-                    {"key": ["agr", "2020"], "level": 200.0}, {"key": ["agr", "2021"], "level": 210.0}
+                    {"key": ["agr", "2020"], "level": 200.0, **rest}, {"key": ["agr", "2021"], "level": 210.0, **rest}
                 ]},
             },
             "equations": {},
