@@ -155,6 +155,14 @@ class ProofTests(unittest.TestCase):
             self.assertEqual([result.duals[eq.row] for eq in problem.equations if eq.symbol.lower() != "obj"], [0.0] * 6)
         self.assertIsNone(confirm._prove(confirm._Model(problem), near(problem, 0.0).primal, 30.0))  # else this shows nothing
 
+    def test_a_start_at_the_targets_is_taken_after_the_solver_ran_out_far_from_them(self):
+        problem = instantiate(shares().replace("Model m /all/;", "x.l(i,j) = t(i,j); Model m /all/; option iterlim = 100;"))
+        far = SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN,
+                          primal=[0.0] * problem.num_vars, iterations=100)
+        result = confirm.confirm_result(problem, far, 0.0)
+        self.assertEqual((result.model_status, result.iterations), (ModelStatus.LOCALLY_OPTIMAL, 100))
+        self.assertLess(abs(result.objective_value), 1e-30)
+
     def test_rows_with_an_exact_point_are_not_read_as_dependent(self):
         """The targets miss b by 9e-16 only, but the only point that keeps a and b exactly is another one."""
         problem = instantiate("""Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x-1) + sqr(y); a.. x + y =e= 1;

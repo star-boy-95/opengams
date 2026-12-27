@@ -613,7 +613,7 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         result.iterations += used
     targets = not isinstance(proof, _Proof)  # only for what has no proof with multipliers
     if targets:
-        proof = _at_targets(model, (result.primal, primal), deadline)
+        proof = _at_targets(model, (result.primal, primal, starts[1][0]), deadline)  # the start takes no iteration
         if proof is None:
             return None
     x = _rounded(model, proof)
