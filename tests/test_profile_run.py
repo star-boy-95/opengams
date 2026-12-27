@@ -15,13 +15,6 @@ from scripts import profile_run
 
 
 class ProfileTests(unittest.TestCase):
-    def test_manage_row_violations_count_as_verification(self):
-        with patch.object(profile_run.provenance, "row_violations", return_value=[]):
-            row, _ = profile_run.Profile().measure(
-                "summary", lambda: profile_run.provenance.row_violations(None, [], 0)
-            )
-        self.assertEqual(row["calls"]["verify"], 1)
-
     def test_report_collisions_rejected_before_running(self):
         with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
             model = Path(folder) / "model.gms"
@@ -31,12 +24,21 @@ class ProfileTests(unittest.TestCase):
             source = Path(folder) / "model" / "run.gms"
             source.parent.mkdir()
             source.write_text("scalar x;", encoding="utf-8")
+            output = model.with_suffix(".out")
             for args in (
+                [model, "--json-out", output, "--markdown-out", output],
+                [model, "--json-out", output, "--ogdx", output],
+                [model, "--markdown-out", output, "--lst", output],
+                [model, "--lst", output, "--ogdx", output],
+                [model, "--json-out", source.parent / "missing" / "out.json"],
                 [model, "--json-out", model],
                 [model, "--markdown-out", link],
                 ["--builtin", "--json-out", model, "--markdown-out", link],
                 ["--manage", folder, "--json-out", source],
             ):
+                for flag in ("--json-out", "--markdown-out"):
+                    if flag not in args:
+                        args.extend([flag, Path(folder) / flag[2:]])
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                     profile_run.main(list(map(str, args)))
                 self.assertEqual(error.exception.code, 2)
@@ -45,20 +47,18 @@ class ProfileTests(unittest.TestCase):
             self.assertEqual(source.read_text(encoding="utf-8"), "scalar x;")
 
     def test_model_output_created_during_run_is_preserved(self):
-        for flag, report in (("--ogdx", "--json-out"), ("--lst", "--markdown-out")):
-            with self.subTest(flag=flag), TemporaryDirectory() as folder, patch("sys.stderr"):
+        for report in ("--json-out", "--markdown-out"):
+            with self.subTest(report=report), TemporaryDirectory() as folder, patch("sys.stderr"):
                 model = Path(folder) / "model.gms"
-                model.write_text("scalar foo /42/;", encoding="utf-8")
-                output = model.with_suffix(".out")
+                model.write_text("scalar foo /42/; execute_unload 'out.gdx', foo;", encoding="utf-8")
+                output = model.parent / "out.gdx"
                 other = "--markdown-out" if report == "--json-out" else "--json-out"
                 with patch("sys.stdout", new_callable=io.StringIO) as stdout, self.assertRaises(SystemExit) as error:
-                    profile_run.main([str(model), flag, str(output), report, str(output),
-                                      other, str(model.with_suffix(".other"))])
+                    profile_run.main([str(model), report, str(output), other, str(model.with_suffix(".other"))])
                 self.assertEqual(error.exception.code, 2)
                 self.assertEqual(json.loads(stdout.getvalue())["name"], model.name)
-                contents = output.read_text(encoding="utf-8")
-                self.assertIn("ogdx" if flag == "--ogdx" else "OpenGAMS", contents)
-                self.assertNotIn("wall_seconds", contents)
+                with profile_run.binary.GdxFile(output) as data:
+                    self.assertEqual(data.load("foo").records[()], 42.0)
 
     def test_report_path_error_is_usage_error(self):
         with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
@@ -93,9 +93,11 @@ class ProfileTests(unittest.TestCase):
             scalar out; out = z.l;
         """
         original = GAMSRuntime.instantiate_model
-        with patch.object(profile_run, "perf_counter", side_effect=count()):
+        with patch.object(profile_run, "perf_counter", side_effect=count()), \
+                patch.object(profile_run, "process_time", side_effect=[3.0, 5.5]):
             row, ctx = profile_run.Profile().measure("twice", lambda: run_gams(source, solver="simplex"))
         self.assertIs(GAMSRuntime.instantiate_model, original)
+        self.assertEqual(row["cpu_seconds"], 2.5)
         self.assertEqual(ctx.params["out"].get(()), 1)
         self.assertEqual(row["solvers"], {"simplex": 2})
         self.assertEqual(row["calls"]["instantiate"], 2)

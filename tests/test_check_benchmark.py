@@ -15,7 +15,7 @@ class BenchmarkGateTests(unittest.TestCase):
         cases = [
             ([1.2, 1.2, 10, 1.2, 1.2], 0),
             ([1.3] * 5 + [1.0] * 5, 0),
-            ([1.3] * 10, 1),
+            ([1.25] * 10, 1),
         ]
         for ratios, expected in cases:
             with self.subTest(ratios=ratios), TemporaryDirectory() as directory:
@@ -39,8 +39,8 @@ class BenchmarkGateTests(unittest.TestCase):
 
     def test_invalid_timing_report(self):
         reports = [
-            '{"wall_seconds": true}', '{"wall_seconds": NaN}', '{"wall_seconds": 0}',
-            '{"wall_seconds": "1"}', '{}', '[]', 'invalid',
+            '{"cpu_seconds": true}', '{"cpu_seconds": NaN}', '{"cpu_seconds": 0}',
+            '{"cpu_seconds": "1"}', '{}', '[]', 'invalid',
         ]
         with TemporaryDirectory() as directory:
             output = Path(directory) / "trial"
@@ -56,7 +56,7 @@ class BenchmarkGateTests(unittest.TestCase):
         with TemporaryDirectory() as directory, patch.object(check_benchmark.subprocess, "run") as run:
             tree = Path(directory).resolve()
             output = tree / "trial"
-            row = {"wall_seconds": 1, "opengams_path": str(tree / "opengams" / "__init__.py"),
+            row = {"cpu_seconds": 1, "wall_seconds": 9, "opengams_path": str(tree / "opengams" / "__init__.py"),
                    "solvers": {"ipopt": 3}}
             run.side_effect = lambda *args, **kwargs: output.with_suffix(".json").write_text(
                 json.dumps(row), encoding="utf-8"

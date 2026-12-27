@@ -59,6 +59,7 @@ jobs:
           python -m opengams solvers
 
       - name: Run built-in 7-model solver comparison
+        id: builtin
         run: |
           git config --global --add safe.directory "${GITHUB_WORKSPACE}"
           mkdir -p "${BENCH_OUT_DIR}"
@@ -77,7 +78,7 @@ jobs:
             --markdown-out "${BENCH_OUT_DIR}/builtin-profile.md"
           cat "${BENCH_OUT_DIR}/builtin-profile.md" >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Check synthetic timing against the v0.4.x baseline
+      - name: Check synthetic CPU time against the pinned release
         shell: bash
         env:
           BASELINE_SHA: 706261e86eab313668fd5b294afd25e4e37370bd # v0.4.1
@@ -92,7 +93,7 @@ jobs:
             | tee "${BENCH_OUT_DIR}/synthetic-gate.md" >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Run 47-repo public corpus sweep and solver comparison
-        if: env.BENCH_SCOPE == 'corpus'
+        if: ${{ !cancelled() && steps.builtin.outcome == 'success' && env.BENCH_SCOPE == 'corpus' }}
         run: |
           mkdir -p "${BENCH_OUT_DIR}" "${CORPUS_CACHE_DIR}"
           python -I scripts/corpus_sweep.py \

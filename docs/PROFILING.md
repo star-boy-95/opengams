@@ -1,9 +1,11 @@
 # Profiling OpenGAMS
 
 Run from the repository root. The default outputs are `profile.json` and `profile.md`.
-Choose two unused paths for each run. The profiler refuses existing paths before
-running. If a report cannot be created afterward, the profiler prints the JSON
-report to stdout, preserves existing files and exits with status 2.
+Choose two unused report paths in existing directories. The profiler rejects
+existing reports, missing output directories and duplicate resolved paths among
+the reports, `--lst` and `--ogdx`. Some aliases only become apparent when files
+are created. Reports use exclusive creation. If creation fails, the profiler
+preserves existing files, prints the JSON report to stdout and exits with status 2.
 
 ```bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
@@ -27,7 +29,9 @@ runs have no profiling hooks. Exclusive wall seconds sum to `wall_seconds` befor
 rounding. JSON also includes hook counts, the solver returned for each synchronous
 solve (aggregated by name), and per-model or per-step breakdowns. Counts include
 nested calls, so use the times to compare costs. Timings omit interpreter startup,
-loading the harness and writing the profile itself.
+loading the harness and writing the profile itself. Solver counts refer to
+synchronous GAMS solve statements. Extra solver calls made inside SAM
+sensitivity draws are not counted separately.
 
 - `preprocess` runs directives. `parse` includes tokenization.
 - `data_calibration` covers statements through the first solve, `inter_solve`
@@ -57,12 +61,23 @@ IPOPT backend. It exercises nonlinear generation, level updates and CNS verifica
 It does not reproduce the private model's GDX workload or auxiliary solves.
 
 The [benchmark workflow](../.github/workflows/benchmark.yml) compares the same
-fixture and profiler on the current tree and the pinned v0.4.1 source on one
-runner. After a warm-up per tree, five pairs alternate starting order, each in
+fixture and profiler on the current tree and the pinned release on one
+runner. The gate uses process CPU time (`cpu_seconds`) so waits for a busy
+runner do not count. The phase table still shows wall time. After a warm-up
+per tree, five pairs alternate starting order, each in
 fresh processes. A median candidate/baseline ratio above 1.20 triggers another
 five pairs with reversed starting order. Two medians above 1.20 fail the job.
-A failed solve, missing report or invalid timing fails immediately. JSON and
-Markdown reports are retained as artifacts. To run locally, pass a baseline
+A failed solve, missing report or invalid timing fails the gate immediately.
+The monthly corpus sweep still runs after a gate failure. JSON and Markdown
+reports are retained as artifacts.
+
+This check detects sustained increases in CPU work on this fixture. It can
+miss I/O delays, individual slow phases and changes masked by host variability
+or earlier speedups. For example, a release using half the pinned CPU time
+could regress by 50% and still pass. Update `BASELINE_SHA` after each release.
+Use a quiet machine and compare wall time for end-to-end claims.
+
+To run locally, pass a baseline
 source directory, candidate directory and report directory to
 `python scripts/check_benchmark.py`.
 

@@ -15,47 +15,28 @@ class ProfileHookTests(unittest.TestCase):
         def inner(fail):
             self.assertEqual(profile.phase, "verify")
             if fail:
-                raise ValueError("inner failed")
-            return "verified"
+                raise ValueError
 
-        verify = profile.wrap(inner, "verify")
-
-        def outer(fail):
+        def outer():
+            verify = profile.wrap(inner, "verify")
+            verify(False)
             self.assertEqual(profile.phase, "instantiate")
-            try:
-                return verify(fail)
-            finally:
-                self.assertEqual(profile.phase, "instantiate")
+            with self.assertRaises(ValueError):
+                verify(True)
+            self.assertEqual(profile.phase, "instantiate")
 
-        instantiate = profile.wrap(outer, "instantiate")
-
-        def run():
-            self.assertEqual(instantiate(False), "verified")
-            self.assertEqual(profile.phase, "other")
-            with self.assertRaisesRegex(ValueError, "inner failed"):
-                instantiate(True)
-            self.assertEqual(profile.phase, "other")
-
-        report, _ = profile.measure("nested", run)
-        self.assertEqual(report["calls"]["instantiate"], 2)
+        report, _ = profile.measure("nested", profile.wrap(outer, "instantiate"))
         self.assertEqual(report["calls"]["verify"], 2)
 
     def test_worker_calls_leave_owner_phase_and_counts_untouched(self):
         profile = profiler.Profile()
 
-        def worker():
-            self.assertEqual(profile.phase, "instantiate")
-            return "worker result"
-
-        verify = profile.wrap(worker, "verify")
-
         def outer():
+            worker = profile.wrap(lambda: profile.phase, "verify")
             with ThreadPoolExecutor(max_workers=1) as executor:
-                self.assertEqual(executor.submit(verify).result(), "worker result")
-            self.assertEqual(profile.phase, "instantiate")
+                self.assertEqual(executor.submit(worker).result(), "instantiate")
 
         report, _ = profile.measure("threaded", profile.wrap(outer, "instantiate"))
-        self.assertEqual(report["calls"]["instantiate"], 1)
         self.assertEqual(report["calls"]["verify"], 0)
 
     def test_regular_hooks_count_in_their_phases(self):

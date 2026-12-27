@@ -10,7 +10,7 @@ from collections import Counter
 from contextlib import ExitStack
 from functools import wraps
 from pathlib import Path
-from time import perf_counter
+from time import perf_counter, process_time
 from unittest.mock import patch
 
 import opengams
@@ -150,11 +150,13 @@ class Profile:
             stack.enter_context(patch.object(rt, "run_program", self.program(rt.run_program)))
             stack.enter_context(patch.object(rt, "_exec_solve", self.solve_statement(rt._exec_solve)))
             self.last_solve = None
+            cpu_start = process_time()
             self.since = start = perf_counter()
             result = run()
             self.switch("other")
             return {
-                "name": name, "wall_seconds": self.since - start, "solvers": self.solvers,
+                "name": name, "wall_seconds": self.since - start, "cpu_seconds": process_time() - cpu_start,
+                "solvers": self.solvers,
                 "seconds": self.seconds, "calls": self.calls, "steps": self.steps,
             }, result
 
@@ -172,6 +174,7 @@ def builtin():
         "name": "builtin", "steps": steps,
         "solvers": sum((row["solvers"] for row in steps), Counter()),
         "wall_seconds": sum(row["wall_seconds"] for row in steps),
+        "cpu_seconds": sum(row["cpu_seconds"] for row in steps),
         **{key: {p: sum(row[key][p] for row in steps) for p in PHASES}
            for key in ("seconds", "calls")},
     }
@@ -210,12 +213,29 @@ def main(argv=None):
     if extra and (args.builtin or args.synthetic):
         parser.error(f"unexpected benchmark arguments: {extra}")
 
-    for output in (args.json_out, args.markdown_out):
+    reports = (args.json_out, args.markdown_out)
+    outputs = list(reports)
+    if not (args.builtin or args.synthetic):
+        command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
+        options = cli.build_parser().parse_args(command + extra)
+        if not args.manage:
+            outputs.extend(Path(p) for p in (options.lst, options.ogdx) if p)
+
+    destinations = set()
+    for output in outputs:
         try:
+            if not output.parent.is_dir():
+                parser.error(f"output directory does not exist: {output.parent}")
+            path = output.resolve()
+            if path in destinations:
+                parser.error(f"duplicate output path: {output}")
+            destinations.add(path)
+            if output not in reports:
+                continue
             output.lstat()  # An existing link, including a dangling one, is occupied.
         except FileNotFoundError:
             continue
-        except OSError as exc:
+        except (OSError, RuntimeError) as exc:
             parser.error(str(exc))
         parser.error(f"report path already exists: {output}")
 
@@ -226,8 +246,6 @@ def main(argv=None):
         path = Path(__file__).resolve().parent / "benchmarks" / "synthetic.gms"
         report = benchmark("synthetic", read_source(str(path)), "ipopt")
     else:
-        command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
-        options = cli.build_parser().parse_args(command + extra)
         name = "manage" if args.manage else Path(options.file).name
         report, status = Profile().measure(name, lambda: cli.main(command + extra))
 

@@ -1,4 +1,4 @@
-"""Check synthetic wall time against a baseline using paired runs."""
+"""Check synthetic process CPU time against a baseline using paired runs."""
 
 import argparse
 import json
@@ -29,9 +29,9 @@ def profile(tree: Path, output: Path) -> float:
         stdout=sys.stderr,
     )
     data = json.loads(report.read_text(encoding="utf-8"))
-    seconds = data.get("wall_seconds") if isinstance(data, dict) else None
+    seconds = data.get("cpu_seconds") if isinstance(data, dict) else None
     if type(seconds) not in (int, float) or not math.isfinite(seconds) or seconds <= 0:
-        raise ValueError(f"{report}: wall_seconds must be a finite positive number")
+        raise ValueError(f"{report}: cpu_seconds must be a finite positive number")
     if data.get("opengams_path") != str(tree.resolve() / "opengams" / "__init__.py"):
         raise ValueError(f"{report}: expected OpenGAMS from {tree}, got {data.get('opengams_path')}")
     if data.get("solvers") != {"ipopt": 3}:
@@ -45,7 +45,7 @@ def check(baseline: Path, candidate: Path, output: Path) -> int:
     for name, tree in trees.items():
         profile(tree, output / f"synthetic-warmup-{name}")
 
-    print("## Synthetic timing vs the v0.4.x baseline", flush=True)
+    print("## Synthetic CPU time vs the pinned release", flush=True)
     for batch in range(2):
         ratios = []
         for pair in range(PAIRS):
