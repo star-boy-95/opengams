@@ -100,8 +100,8 @@ class NLNode:
                     stack.append((child, False))
         return order
 
-    def eval_and_grad(self, x: list[float]) -> tuple[float, dict[int, float]]:
-        """Evaluate value and exact sparse gradient via iterative reverse-mode AD."""
+    def eval_and_grad(self, x: list[float], flat: float = 1e-18) -> tuple[float, dict[int, float]]:
+        """Evaluate value and exact sparse gradient via iterative reverse-mode AD, without slopes of ``flat`` or less."""
         order, values = self._sweep(x)
         adjoints: dict[int, float] = {id(self): 1.0}
         grad: dict[int, float] = {}
@@ -113,7 +113,7 @@ class NLNode:
             node._backward(adj, values, adjoints, grad)
 
         # The solvers scale by these slopes and take a missing one for flat; the compiled tape keeps them all
-        grad = {k: v for k, v in grad.items() if abs(v) > 1e-18}
+        grad = {k: v for k, v in grad.items() if abs(v) > flat}
         for k, v in grad.items():
             if not math.isfinite(v):
                 raise EvaluationError(f"Non-finite derivative ({v}) during nonlinear evaluation")

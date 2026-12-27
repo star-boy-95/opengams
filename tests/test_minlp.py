@@ -37,6 +37,7 @@ from opengams.solvers.simplex import SimplexLPSolver
 
 HAS_IPOPT = IPOPTSolver().is_available()
 NLP_SOLVERS = ("auglag", "ipopt") if HAS_IPOPT else ("auglag",)
+DEFAULT_NLP = "ipopt" if HAS_IPOPT else "auglag"
 OPTIMAL, LOCAL, INTEGER = ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION
 CLAIMS_POINT = (OPTIMAL, LOCAL, INTEGER, ModelStatus.INTERMEDIATE_NONOPTIMAL)
 CLAIMS_INFEASIBLE = (ModelStatus.INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE)
@@ -562,7 +563,7 @@ class LanguageTests(Case):
                     self.assertIn(f"Requested solver {name!r} is not available; using 'minlp'", result.message)
             for kind in ("rminlp", "rmiqcp"):
                 result = solve(f"option {kind} = dicopt; " + self.SQUARE + f"Solve m using {kind} min z;")
-                self.assertEqual((result.model_status, result.solver_name), (LOCAL, "auglag"))
+                self.assertEqual((result.model_status, result.solver_name), (LOCAL, DEFAULT_NLP))
         self.assertEqual(len(log.output), 2 * len(names) + 2)
         self.assertEqual(solve("option solver = sbb; " + self.SQUARE + "Solve m using minlp min z;").solver_name, "minlp")
         with self.assertRaisesRegex(SolverError, "does not support MINLP"):
@@ -753,7 +754,7 @@ class BonminTests(Case):
         with self.fake(self.solution([good[name] for name in names])):
             result = solve(source)
             relaxed = solve("option rminlp = bonmin; " + self.SQUARE + "Solve m using RMINLP min z;")  # not one of its types
-        self.assertEqual((relaxed.solver_name, relaxed.model_status), ("auglag", LOCAL), relaxed.message)
+        self.assertEqual((relaxed.solver_name, relaxed.model_status), (DEFAULT_NLP, LOCAL), relaxed.message)
         self.assertEqual((result.solver_name, result.model_status), ("bonmin", INTEGER), result.message)
         self.assertAlmostEqual(result.objective_value, 1 + 0.5 - math.log2(1.5) + 0.5 + 3, places=4)
         with self.fake(self.solution([good[name] for name in names], code=421)):

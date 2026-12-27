@@ -995,7 +995,61 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
         kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
         comp_tol = 1e-4 * max(1.0, obj_grad_norm)
-        kkt_ok = (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
+        # With income in currency units every gradient is tiny and passes the test above at any point. So stationarity
+        # must also hold per relative change of a variable, against the largest term that has to cancel. The gradient a
+        # step away gives the size where it vanishes, as in least squares.
+        size = [max(1.0, abs(v)) for v in x]
+        largest = [1.0 if j == obj_col else 0.0 for j in range(n)]
+        balance = list(largest)
+        for eq in problem.equations:
+            for step in (0.0, 0.1, -0.1, 0.01, -0.01, 1e-3, -1e-3):  # a step may leave the function's domain
+                try:
+                    slopes = eq.all_slopes([min(max(v + step * s, a), b) for v, s, a, b in zip(x, size, lo, up)])
+                except (EvaluationError, OverflowError, ValueError):
+                    continue
+                for j, g in slopes.items():
+                    largest[j] = max(largest[j], abs(duals[eq.row] * g) * size[j])
+                    if step == 0.0:
+                        balance[j] -= duals[eq.row] * g
+                if step != 0.0:
+                    break
+        # Terms compare only among variables that constraints connect: a steep term of another variable, or of a fixed
+        # one, says nothing about these. The objective's row connects all variables, so it does not count, nor does a
+        # row without a multiplier.
+        rows = {eq.row: [j for j in eq_grads[eq.row] if lo[j] < up[j]] for eq in problem.equations}
+        links = [
+            rows[eq.row] for eq in problem.equations
+            if len(rows[eq.row]) > 1 and obj_col not in rows[eq.row] and (eq.sense == EqSense.EQ or duals[eq.row])
+        ]
+        spreading = True
+        while spreading:
+            spreading = False
+            for cols in links:
+                top = max(largest[j] for j in cols)
+                if any(largest[j] < top for j in cols):
+                    spreading = True
+                    for j in cols:
+                        largest[j] = top
+        for j in range(n):
+            viol = sense_sign * balance[j]
+            if x[j] <= lo[j] + min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = min(viol, 0.0)
+            if x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = max(viol, 0.0)
+            balance[j] = viol * size[j] / largest[j] if lo[j] < up[j] and largest[j] else 0.0
+        # The multipliers found are only good to 1e-5, which may be much for these terms, so ask for the best ones. That
+        # of an inequality must keep its sign.
+        balance = _least_residual(balance, [
+            ({j: eq_grads[eq.row][j] * size[j] / largest[j] for j in rows[eq.row] if largest[j]},
+             math.inf if eq.sense == EqSense.EQ else abs(duals[eq.row]))
+            for eq in problem.equations if eq.row != obj_eq_idx and (eq.sense == EqSense.EQ or duals[eq.row])
+        ])
+        kkt_ok = (
+            (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
+            and max(map(abs, balance)) <= 1e-4
+            and all(abs(duals[eq.row] * eq.eval_residual(x)[0]) <= 1e-4 * max((largest[j] for j in rows[eq.row]), default=0.0)
+                    for eq, _ in ineq_constraints)
+        )
         inner_converged = (
             converged
             or last_lbfgs_status == "converged"
@@ -1041,6 +1095,32 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             solve_time=elapsed,
             message=msg,
         )
+
+
+def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], float]]) -> list[float]:
+    """The residual less the best combination of the rows, by conjugate gradients.
+
+    Each row has a limit for its factor. If the best combination exceeds one, the residual is returned as it is.
+    """
+    tops = [max(map(abs, row.values()), default=0.0) or 1.0 for row, _ in rows]
+    scaled = [{j: a / top for j, a in row.items()} for (row, _), top in zip(rows, tops)]
+    r, factors = list(residual), [0.0] * len(rows)
+    slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
+    direction, square = slopes, sum(s * s for s in slopes)
+    for _ in range(2 * len(rows)):
+        if square <= 1e-20:
+            break
+        change = [0.0] * len(r)
+        for d, row in zip(direction, scaled):
+            for j, a in row.items():
+                change[j] += d * a
+        step = square / sum(c * c for c in change)
+        r = [value - step * c for value, c in zip(r, change)]
+        factors = [f + step * d for f, d in zip(factors, direction)]
+        slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
+        last, square = square, sum(s * s for s in slopes)
+        direction = [s + square / last * d for s, d in zip(slopes, direction)]
+    return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
 
 
 def _estimate_constraint_scale(

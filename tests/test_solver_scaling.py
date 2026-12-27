@@ -1,0 +1,393 @@
+"""Ordinary economic models in ordinary units: currency amounts, tiny marginal utilities, millions."""
+
+from __future__ import annotations
+
+import math
+import unittest
+
+from unittest.mock import patch
+
+from opengams import run_gams
+from opengams.ir import ModelStatus, SolveResult, SolveStatus
+from opengams.solvers import ipopt, registry
+from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.mcp import SemismoothMCPSolver
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
+
+HAS_IPOPT = IPOPTSolver().is_available()
+
+# Two periods of consumption out of lifetime income; c1 = budget / (1 + beta) with log utility
+SAVING = """Positive Variables c1, c2; Variable u; Equations util, bud;
+util.. u =e= log(c1) + 0.96*log(c2); bud.. c1 + c2/1.04 =e= 5e7;
+c1.lo = 1; c2.lo = 1; c1.l = 2.5e7; c2.l = 2.5e7; Model m /all/; Solve m using nlp maximizing u;"""
+
+# The same budget split over two goods with marginal utility c**-3, which is 1e-15 at these amounts
+CURVED = """Positive Variables c1, c2; Variable u; Equations util, bud;
+util.. u =e= c1**(-2)/(-2) + c2**(-2)/(-2); bud.. c1 + c2 =e= %(budget)s;
+c1.lo = 100; c2.lo = 100; c1.l = %(budget)s*0.2; c2.l = %(budget)s*0.8; Model m /all/; Solve m using nlp maximizing u;"""
+
+# The same with a term that is fixed, and larger than all others
+FIXED_TERM = """Positive Variables c1, c2; Variables u, k; Equations util, bud; k.fx = 1;
+util.. u =e= k + c1**(-2)/(-2) + c2**(-2)/(-2); bud.. c1 + c2 =e= 1e6;
+c1.lo = 100; c2.lo = 100; c1.l = 2e5; c2.l = 8e5; Model m /all/; Solve m using nlp maximizing u;"""
+
+# A two-sector CGE with factor incomes in units of a million
+CGE = """Set i / agr, man /, h / lab, cap /;
+Table f0(h,i)
+       agr  man
+lab     40   20
+cap     20   40 ;
+Parameter x0(i), ff(h), alpha(i), beta(h,i), a(i), y0;
+f0(h,i) = f0(h,i)*1e6; x0(i) = sum(h, f0(h,i)); ff(h) = sum(i, f0(h,i)); y0 = sum(h, ff(h));
+alpha(i) = x0(i)/y0; beta(h,i) = f0(h,i)/x0(i); a(i) = x0(i)/prod(h, f0(h,i)**beta(h,i));
+Positive Variables x(i), fd(h,i), px(i), pf(h), y; Variable dum;
+Equations eqx(i), eqf(h,i), eqd(i), eqm(h), eqy, obj;
+eqx(i).. x(i) =e= a(i)*prod(h, fd(h,i)**beta(h,i));
+eqf(h,i).. pf(h)*fd(h,i) =e= beta(h,i)*px(i)*x(i);
+eqd(i).. px(i)*x(i) =e= alpha(i)*y;
+eqm(h)$(ord(h) > 1).. sum(i, fd(h,i)) =e= ff(h);
+eqy.. y =e= sum(h, pf(h)*ff(h));
+obj.. dum =e= 0;
+x.l(i) = x0(i); fd.l(h,i) = f0(h,i); px.l(i) = 1; pf.l(h) = 1; y.l = y0;
+x.lo(i) = 0.001; fd.lo(h,i) = 0.001; px.lo(i) = 0.001; pf.lo(h) = 0.001; pf.fx('lab') = 1;
+ff('cap') = 1.1*ff('cap');
+Model cge / eqx, eqf, eqd, eqm, eqy %(obj)s /;
+Solve cge using %(how)s;"""
+
+# A social accounting matrix balanced by least squares
+SAM = """Set i / a, b, c /; Alias (i, j);
+Table s0(i,j)
+     a    b    c
+a  226  370  839
+b  846  528  850
+c  872  679  600;
+Positive Variable s(i,j); Variable z; Equations obj, bal(i), tot;
+obj.. z =e= %(sign)s*sum((i,j), sqr(s(i,j) - s0(i,j)));
+bal(i)$(ord(i) < 3).. sum(j, s(i,j)) =e= sum(j, s(j,i));
+tot.. sum((i,j), s(i,j)) =e= 1.1*sum((i,j), s0(i,j));
+s.l(i,j) = s0(i,j); s.up('a','a') = %(cap)s;
+Model m /all/; Solve m using nlp %(sense)s z;"""
+
+
+def solve(source, solver=None):
+    context = run_gams(source, solver=solver)
+    return context, context.solves[-1].result
+
+
+def level(context, result, name):
+    return next(result.primal[v.col] for v in context.solves[-1].problem.variables if v.full_name == name)
+
+
+class BuiltinStoppingTests(unittest.TestCase):
+    def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
+        context, result = solve(SAVING, "auglag")
+        if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
+            self.assertAlmostEqual(level(context, result, "c1"), 5e7 / 1.96, delta=1e3)
+        else:
+            self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_slopes_below_the_flat_threshold_do_not_pass_as_stationary(self):
+        _, result = solve(CURVED % {"budget": "1e6"}, "auglag")
+        self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_other_variables_do_not_hide_the_size_of_the_terms(self):
+        for source in (
+            FIXED_TERM,
+            "Variables c1, c2, u, y; Equations util, bud; util.. u =e= 1e-8*c1 - 1e6*sqr(y); bud.. c1 + c2 =e= 1e6; "
+            "c1.lo = 100; c2.lo = 100; c1.l = 2e5; c2.l = 8e5; y.l = 1; option iterlim = 500; "
+            "Model m /all/; Solve m using nlp maximizing u;",
+            # A row that is far from binding does not connect the two
+            "Variables c1, c2, u, y; Equations util, bud, slack; util.. u =e= 1e-8*c1 - 1e6*sqr(y); bud.. c1 + c2 =e= 1e6; "
+            "slack.. c1 + y =l= 1e8; c1.lo = 100; c2.lo = 100; c1.l = 2e5; c2.l = 8e5; y.l = 1; option iterlim = 500; "
+            "Model m /all/; Solve m using nlp maximizing u;",
+        ):
+            with self.subTest(source=source):
+                _, result = solve(source, "auglag")
+                self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+
+    def test_exact_optima_are_confirmed(self):
+        # The multiplier found is off by 2e-4 here
+        _, result = solve("Variables x, y, u; Equations util, bud; util.. u =e= 0.4*log(x) + 0.6*log(y); bud.. 10*x + 20*y =l= 1000; "
+                          "x.lo = 0.1; y.lo = 0.1; x.l = 0.1; y.l = 0.1; Model m /all/; Solve m using nlp maximizing u;", "auglag")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        for objective, best in (("sqr(log(1-x) - log(0.05))", 0.95), ("sqr(sqrt(1-x) - 0.2)", 0.96)):
+            for other in ("", " + sqr(log(y) - log(0.05))"):  # leaves its domain on the other side
+                with self.subTest(objective=objective + other):
+                    context, result = solve(
+                        f"Variables x, y, z; Equation e; e.. z =e= {objective}{other}; x.l = 0.5; y.l = 0.5; "
+                        "Model m /all/; Solve m using nlp minimizing z;", "auglag")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(level(context, result, "x"), best, places=6)
+        _, result = solve("Positive Variable x; Equation e; e.. sqr(x) =g= 4; x.l = 5; "
+                          "Model m /all/; Solve m using nlp minimizing x;", "auglag")  # x is the objective itself
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+
+
+@unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
+class IPOPTUnitTests(unittest.TestCase):
+    def test_ipopt_is_the_default_for_small_models(self):
+        context, result = solve(SAVING)
+        self.assertEqual((result.solver_name, result.model_status), ("ipopt", ModelStatus.LOCALLY_OPTIMAL), result.message)
+        self.assertAlmostEqual(level(context, result, "c1"), 5e7 / 1.96, delta=1.0)
+
+    def test_tiny_objective(self):
+        for budget in (1e5, 1e6):
+            with self.subTest(budget=budget):
+                context, result = solve(CURVED % {"budget": budget}, "ipopt")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                for name in ("c1", "c2"):
+                    self.assertAlmostEqual(level(context, result, name) / budget, 0.5, places=6)
+                half = budget / 2
+                self.assertAlmostEqual(result.objective_value / -(half**-2), 1.0, places=6)
+                # GAMS marginals, in the model's own units: d(u)/d(budget) = c**-3
+                self.assertAlmostEqual(result.duals[1] / half**-3, 1.0, places=5)
+
+    def test_a_fixed_term_does_not_hide_a_tiny_objective(self):
+        for solver in (None, "ipopt"):
+            context, result = solve(FIXED_TERM, solver)
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+            self.assertAlmostEqual(level(context, result, "c1"), 5e5, delta=1.0)
+
+    def test_values_in_millions(self):
+        context, result = solve(CGE % {"how": "cns", "obj": ""}, "ipopt")
+        self.assertEqual(result.model_status, ModelStatus.SOLVED, result.message)
+        self.assertAlmostEqual(level(context, result, "x(agr)") / 61936810.0, 1.0, places=6)
+        self.assertAlmostEqual(level(context, result, "pf(cap)"), 0.9090909, places=6)
+
+    def test_another_formulation_gives_rejected_points_no_second_chance(self):
+        # Unbounded below, with inflections at x = 2*pi*k, one of which a solve in other units runs into
+        for fill in (0, 497, 498, 600):
+            for steep, y in (("sqr(1e4*w)", "y.fx(i) = 0;"), ("sqr(sin(w/0.0001))", "y.l(i) = 0.5;")):
+                for solver in (None, "ipopt"):
+                    with self.subTest(fill=fill, steep=steep, solver=solver):
+                        _, result = solve(
+                            f"Set i / 1*{max(fill, 1)} /; Variables x, w, z, y(i); Equation e; e.. z =e= -0.1*sqr(x - sin(x)) "
+                            f"+ {steep}" + " + sum(i, sqr(y(i) - 0.5))" * (fill > 0) + f"; {y} "
+                            "Model m /all/; Solve m using nlp minimizing z;", solver)
+                        self.assertFalse(result.is_optimal, result.message)
+
+    def test_a_valley_between_two_samples_of_the_descent_check(self):
+        for objective, best in (("power(8*x, 24)*(sqr(8*x) - 1) + sqr(y)", -0.0294382082), ("5e-5*power(x, 6)*(sqr(x) - 1) + sqr(y)", -5.2734375e-6)):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(objective=objective, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}({objective}); Model m /all/; Solve m using nlp {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), -best, places=8)
+
+    def test_a_better_point_beyond_the_directions_of_the_descent_check(self):
+        # x = y = 0 is stationary, and the objective falls only along y = x/2, y = x**3 and y = 0.3*x
+        for objective, best in (
+            ("sqr(x)*(sqr(2*y - x) - 0.25*sqr(x) + power(x, 4))", -1 / 432),
+            ("sqr(y - power(x, 3)) + power(x, 6)*(sqr(x) - 0.5)", -27 / 4096),
+            ("sqr(y)*(sqr(0.3*x - y) - 0.25*sqr(y)) + power(x, 8) + 0.01*power(y, 8)", -8.46117e-6),
+            ("100*(sqr(x)*(sqr(0.3*y - x) - 0.05*sqr(x)) + 0.1*power(x, 12) + 0.1*power(y, 12))", -1.3402948e-3),
+        ):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(objective=objective, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}({objective}); Model m /all/; Solve m using nlp {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), -best, delta=1e-7)
+
+    def test_a_start_at_a_kink(self):
+        # The curvature at x = y = 0 is that of one side
+        for kind in ("nlp", "dnlp"):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(kind=kind, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}(sqr(x) + sqr(y) - max(0, 4*x*y)); x.lo = -1; y.lo = -1; "
+                                      f"x.up = 1; y.up = 1; Model m /all/; Solve m using {kind} {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), 2, places=6)
+        for objective, sense, limits, best in (  # IPOPT ends at the kink from another start
+            ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", "min", "x.lo = 0; x.up = 2; y.lo = 0; y.up = 2;", -1 / 15),
+            ("max(0, 6*x*y - 6*sqr(y)) - sqr(x) - 2*sqr(y)", "max", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1; x.l = 1; y.l = 0.1;", 1 / 8),
+            ("sqr(x) + sqr(y) - 2*signpower(x + y, 2) + power(x, 4) + power(y, 4)", "min", "", -4.5),  # only the curvature jumps
+            ("2*sqr(x - y) + sqr(arctan2(-x*y, -1))", "min", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;", 9*math.pi**2/16),
+        ):
+            with self.subTest(objective=objective):
+                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; {limits} Model m /all/; Solve m using dnlp {sense} z;")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, best, places=6)
+        for objective, low, up, best in (
+            ("sqr(x) + sqr(y) - max(0, 4*x*y)", -1, 1, -2),
+            ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", 0, 2, -1 / 15),
+        ):
+            for limit in range(3, 40):  # with too few iterations left for auglag the point is not confirmed
+                with self.subTest(objective=objective, iterlim=limit):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; x.lo = {low}; y.lo = {low}; "
+                                      f"x.up = {up}; y.up = {up}; option iterlim = {limit}; Model m /all/; Solve m using dnlp min z;")
+                    self.assertFalse(result.is_optimal and result.objective_value > best + 1e-6, result.message)
+        # No solver confirms this one, but a feasible point is reported
+        _, result = solve("Variables x, y, z; Equation e; e.. z =e= abs(x) + sqr(y); option iterlim = 3200; Model m /all/; Solve m using dnlp min z;")
+        self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, 0)
+
+    def test_a_better_point_found_as_the_limit_runs_out(self):
+        for limit in (15, 25, 26, 40):
+            with self.subTest(iterlim=limit):
+                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= sqr(y - power(x, 3)) + power(x, 6)*(sqr(x) - 0.5); option iterlim = {limit}; "
+                                  "Model m /all/; Solve m using nlp min z;")
+                self.assertLessEqual(result.iterations, limit)
+                self.assertLess(result.objective_value, -1e-4)
+                if limit < 20:
+                    self.assertEqual(result.solve_status, SolveStatus.ITERATION_INTERRUPT)
+                    self.assertFalse(result.is_optimal)
+
+    def test_verdicts_after_a_better_point(self):
+        """The first point is a flat one at 0, auglag finds -5, and IPOPT continues from there."""
+        def result(solver, status, value, **more):
+            return SolveResult(solver, SolveStatus.NORMAL_COMPLETION, status, value, [value, value], [0.0, 0.0], [value, value], [1.0, 1.0], **more)
+
+        optimal, open_, unbounded = ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.UNBOUNDED
+        for second, third, descent, status, value in (
+            (open_, (unbounded, -9.0), False, unbounded, -9.0),
+            (open_, (optimal, 0.0), False, optimal, 0.0),  # back at the first point
+            (open_, (optimal, 3.0), False, open_, -5.0),
+            (open_, (ModelStatus.ERROR_UNKNOWN, 3.0), False, open_, -5.0),
+            (optimal, (ModelStatus.ERROR_UNKNOWN, 3.0), False, optimal, -5.0),
+            (optimal, (optimal, 3.0), True, open_, -5.0),  # auglag stopped at a saddle
+        ):
+            answers = iter([result("ipopt", optimal, 0.0, degenerate=True), result("auglag", second, -5.0), result("ipopt", *third)])
+            with self.subTest(second=second, third=third, descent=descent), \
+                    patch.object(registry.SolverRegistry, "_solve", lambda *_: next(answers)), \
+                    patch.object(registry, "recheck_minimum", lambda *_: (False, descent)):
+                # The slack of the row, whose multiplier is not zero, is no violation
+                _, got = solve("Variables x, z; Equations e, f; e.. z =e= x; f.. x =l= 10; x.lo = -10; Model m /all/; Solve m using nlp min z;")
+                self.assertEqual((got.model_status, got.objective_value), (status, value))
+
+    def test_tiny_objectives_without_a_minimum(self):
+        for objective, start in (("power(x - 3, 3)", 3), ("-sqr(x - 2)", 2), ("sqr(w) - sqr(x)", 0), ("x - sin(x)", 0)):
+            for solver in (None, "ipopt"):
+                with self.subTest(objective=objective, solver=solver):
+                    _, result = solve(f"Variables x, w, z; Equation e; e.. z =e= 1e-8*({objective} + sqr(1e4*(w - 1))); "
+                                      f"x.l = {start}; w.l = 1; Model m /all/; Solve m using nlp minimizing z;", solver)
+                    self.assertFalse(result.is_optimal, result.message)
+
+    def test_the_worst_point_of_a_tiny_objective_is_no_optimum(self):
+        context, result = solve(
+            "Positive Variables a, b; Variable z; Equations e, g; e.. z =e= 1e-9*(log(a) + log(b)); g.. a + b =e= 2e6; "
+            "a.lo = 1e3; b.lo = 1e3; a.l = 1e6; b.l = 1e6; Model m /all/; Solve m using nlp min z;")
+        if result.is_optimal:
+            self.assertAlmostEqual(min(level(context, result, name) for name in "ab"), 1e3, delta=1.0)
+
+    def check_marginals(self, context, result):
+        """c - A'y - rc = 0 in the model's own units, relative to the largest term of each variable."""
+        problem = context.solves[-1].problem
+        terms = [[1.0 if v.col == problem.objective_col else 0.0, -rc] for v, rc in zip(problem.variables, result.reduced_costs)]
+        for eq in problem.equations:
+            for col, slope in eq.all_slopes(result.primal).items():
+                terms[col].append(-result.duals[eq.row] * slope)
+        for v, parts in zip(problem.variables, terms):
+            self.assertLessEqual(abs(sum(parts)), 1e-5 * max(map(abs, parts)), (v.full_name, parts))
+
+    def test_marginals_of_a_tiny_objective(self):
+        for sense in ("max", "min"):
+            for coef in (2, -2):
+                for bounds, marginal in (("z.up = 1e-5; z.lo = -1e-5;", 1.0), ("", 0.0), ("k.fx = 3;", 0.0)):
+                    with self.subTest(sense=sense, coef=coef, bounds=bounds):
+                        context, result = solve(
+                            f"Variables x, k, z; Equation e; e.. {coef}*z =e= 1e-5*x + 1e-6*k; x.lo = -10; x.up = 10; "
+                            f"k.lo = -1; k.up = 1; {bounds} Model m /all/; Solve m using nlp {sense} z;", "ipopt")
+                        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                        self.assertIn("objective scaled", result.message)
+                        z = context.solves[-1].problem.objective_col
+                        self.assertAlmostEqual(result.reduced_costs[z], marginal, places=5)
+                        self.check_marginals(context, result)
+
+    def test_marginals_with_variables_in_other_units(self):
+        real, attempts = IPOPTSolver._solve, []
+
+        def tiny_steps_first(solver, problem):
+            attempt = real(solver, problem)
+            attempts.append(attempt)
+            if len(attempts) == 1:  # which IPOPT does here on its own, but not in every version
+                attempt.tiny_steps, attempt.result.model_status = True, ModelStatus.ERROR_UNKNOWN
+            return attempt
+
+        for sense, sign in (("min", "1"), ("max", "(-1)")):
+            for cap in (245, 250, 260):
+                with self.subTest(sense=sense, cap=cap):
+                    attempts.clear()
+                    with patch.object(IPOPTSolver, "_solve", tiny_steps_first):
+                        context, result = solve(SAM % {"sense": sense, "sign": sign, "cap": cap}, "ipopt")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertIn("variables counted", result.message)
+                    self.check_marginals(context, result)
+
+    def test_equation_levels_after_a_change_of_units(self):
+        # .l, .lo and .up are those of the row as written, with its constants on the right
+        for source, old, new, note, expected in (
+            (CURVED % {"budget": "1e6"}, "Model m /all/;",
+             "Equation row; row.. sqr(c1/1e5) + 5 =l= 3*c1/1e5 + 30; Model m /all/;", "objective scaled", (10.0, -math.inf, 25.0)),
+            (CGE % {"how": "cns", "obj": ""}, "eqx(i).. x(i) =e= ", "eqx(i).. x(i) + 5 =e= 6 + ", "variables counted", (1.0, 1.0, 1.0)),
+        ):
+            with self.subTest(note=note):
+                self.assertIn(old, source)
+                row = "row" if "Equation row" in new else "eqx.%s('agr')"
+                read = "".join(f" Scalar {key}; {key} = {row % key if '%' in row else f'{row}.{key}'};" for key in ("l", "lo", "up"))
+                context, result = solve(source.replace(old, new) + read, "ipopt")
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertIn(note, result.message)
+                for key, value in zip(("l", "lo", "up"), expected):
+                    self.assertAlmostEqual(context.params[key].get(()), value, places=4, msg=key)
+
+    def test_definite_verdicts_are_kept(self):
+        for source, solver, status in (
+            ("Variables x, z; Equation e; e.. z =e= 1e-8*x; Model m /all/; Solve m using nlp max z;",
+             None, ModelStatus.UNBOUNDED),
+            ("Variables x, y, z; Equations o, e1, e2, e3; x.lo = 1; y.l = 1; o.. z =e= -sqr(x); e1.. y =e= 1; "
+             "e2.. 2*y =e= 2; e3.. 3*y =e= 3; Model m /all/; Solve m using nlp min z;", None, ModelStatus.UNBOUNDED),
+            ("Variables x, z; Equations a, b, e; a.. x =g= 2; b.. x =l= 1; e.. z =e= 1e-8*x; option iterlim = 13; "
+             "Model m /all/; Solve m using nlp min z;", "ipopt", ModelStatus.LOCALLY_INFEASIBLE),
+        ):
+            with self.subTest(source=source):
+                _, result = solve(source, solver)
+                self.assertEqual(result.model_status, status, result.message)
+
+    def test_results_without_a_point(self):
+        empty = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.ERROR_UNKNOWN)
+        with patch.object(IPOPTSolver, "_solve", lambda self, problem: ipopt._Attempt(empty, tiny_steps=True)):
+            self.assertIs(solve(SAVING, "ipopt")[1], empty)
+
+        def solve_scaled(solver, problem, real=IPOPTSolver._solve):
+            if problem.equations[0].nl_node.referenced_vars() and problem.equations[0].exact is None:
+                return ipopt._Attempt(SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.UNBOUNDED))
+            return real(solver, problem)
+
+        with patch.object(IPOPTSolver, "_solve", solve_scaled):
+            self.assertEqual(solve(CURVED % {"budget": "1e6"}, "ipopt")[1].model_status, ModelStatus.UNBOUNDED)
+
+    def test_all_attempts_share_the_limits(self):
+        used = []
+
+        def counted(method):
+            def run(*args, **kwargs):
+                outcome = method(*args, **kwargs)
+                used.append(outcome.iterations)
+                return outcome
+            return run
+
+        square = "Variables x, y; Equations a, b; a.. x*y =e= 2; b.. sqr(x) + y =e= 30; Model m /all/; Solve m using cns;"
+        sources = {
+            "abs": "Variables x, z; Equation e; e.. z =e= abs(x) + 1e-6*sqr(x); x.lo = -10; x.up = 10; x.l = 5; "
+                   "Model m /all/; Solve m using dnlp min z;",
+            "plain": "Variables x, z; Equation e; e.. z =e= sqr(x - 2); Model m /all/; Solve m using nlp min z;",
+            "curved": CURVED % {"budget": "1e6"}, "cge": CGE % {"how": "nlp minimizing dum", "obj": ", obj"}, "cns": square,
+        }
+        with patch.object(ipopt._Session, "_run", counted(ipopt._Session._run)), \
+                patch.object(AugmentedLagrangianNLPSolver, "solve", counted(AugmentedLagrangianNLPSolver.solve)), \
+                patch.object(SemismoothMCPSolver, "solve", counted(SemismoothMCPSolver.solve)):
+            for name, source in sources.items():
+                for limit in (1, 2, 20, 60, 3500):
+                    for solver in (None, "ipopt"):
+                        with self.subTest(model=name, limit=limit, solver=solver):
+                            used.clear()
+                            _, result = solve(f"option iterlim = {limit}; {source}", solver)
+                            self.assertEqual(result.iterations, sum(used), used)
+                            self.assertLessEqual(result.iterations, limit, used)
+                used.clear()
+                solve(f"option reslim = 0; {source}")
+                self.assertEqual(len(used), 1, name)
+
+
+if __name__ == "__main__":
+    unittest.main()
