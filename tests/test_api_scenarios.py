@@ -6,9 +6,9 @@ import json
 import math
 import pickle
 import unittest
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
+from decimal import Decimal
 from threading import Event
 
 from opengams import Container, Equation, Model, Parameter, Set, Sum, Variable, run_gams
@@ -92,6 +92,22 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(self.model.solve().objective_value, 12)
         self.assertEqual(self.x.l, {("1",): 5, ("2",): 7})
 
+    def test_numeric_domain_does_not_conflate_python_equal_labels(self):
+        self.i.records = [1, 2]
+        self.p.records = {("1",): 7}
+        self.assertEqual(self.p[1], 7)
+        for key in (1.0, True, (True,), (1.0,)):
+            with self.assertRaises(EvaluationError):
+                self.p[key]
+
+    def test_duplicate_callable_rows(self):
+        rows = Equation(self.c, "limit", [self.i])
+        rows.define(lambda k: self.z >= 1)
+        for labels in (["a", "A"], ["1", 1]):
+            self.i.records = labels
+            with self.assertRaisesRegex(ModelError, f"limit.*duplicate.*key.*'{labels[0]}'"):
+                self.model.build_ir()
+
     def test_rows_and_sets_match_gams(self):
         i, p, x = self.i, self.p, self.x
         rows = Equation(self.c, "row", [i])
@@ -134,7 +150,7 @@ class ScenarioTest(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("NumPy is optional")
-        self.x.up = {np.int64(1): 2}
+        self.x.up[np.int64(1)] = 2
         self.x.up["1",] = 4
         self.assertEqual(self.x.up[np.int64(1)], 4)
         self.e.define(lambda: self.z == float(np.sqrt(self.p["a"])))
@@ -191,22 +207,56 @@ class ScenarioTest(unittest.TestCase):
             self.assertEqual(result.result().objective_value, 4)
         self.assertEqual(self.x.l, {("a",): 4})
 
-    def test_assigned_dictionaries_are_independent(self):
+    def test_scalar_parameter_in_bounds_and_levels(self):
+        q = Parameter(self.c, "q", records=4)
+        self.x.up["a"] = self.x.l["a"] = q
+        self.e.define(self.z == -self.x["a"])
+        for value in (4, 9):
+            q[()] = value
+            self.assertIs(self.x.up["A",], q)
+            self.assertEqual(self.model.build_ir().variables[0].initial, value)
+            self.assertEqual(self.model.solve().objective_value, -value)
+            self.assertEqual(self.x.records[0]["upper"], value)
+            self.x.l["a"] = q  # solve wrote back the solution
+
+    def test_values_retain_python_precision(self):
+        p = self.p
+        for records in (p.records, {}):
+            p.records = records
+            records["a",] = 2**55 + 4
+            self.e.define(self.z == p["a"] - 2**55)
+            self.assertEqual(self.model.solve().objective_value, 4)
+            records.update({("a",): Decimal("0.1"), ("b",): Decimal("0.3")})
+            self.e.define(self.z == (100 if 3 * p["a"] <= p["b"] else 0))
+            self.assertEqual(self.model.solve().objective_value, 100)
+
+    def test_assigned_dictionaries_remain_linked(self):
         x, p = self.x, self.p
-        cap = {"a": 4}
-        x.up = x.l = p.records = cap
-        x.set_lower("a", 1)
+        x.up = cap = {"a": 4}
+        self.e.define(self.z == -x["a"])
+        self.assertEqual(self.model.solve().objective_value, -4)
+        cap["a"] = 9
+        self.assertEqual(self.model.solve().objective_value, -9)
+        self.assertEqual(json.loads(json.dumps(x.up)), {"a": 9})
+        p.records = prices = {("a",): 4}
+        for value in (4, 9):
+            prices["a",] = value
+            self.e.define(self.z == p["a"])
+            self.assertEqual(self.model.solve().objective_value, value)
+        x.l = out = {}
+        x.lo["a",] = 2
         self.e.define(self.z == x["a"])
-        self.assertEqual(self.model.solve().objective_value, 1)
-        self.assertEqual(cap, {"a": 4})
-        x.l["A"] = 3
-        self.assertEqual(self.model.build_ir().variables[0].initial, 3)
-        x.up["a",] = 9
-        self.assertEqual((len(x.up), len(x.records), p["a"]), (1, 1, 4))
-        self.assertEqual(json.loads(json.dumps(x.records))[0]["upper"], 9)
-        self.e.define(self.z == x.l["a"] + x.up["a"])
-        x.l["a"] = x.up["a"] = 7
-        self.assertEqual(self.model.solve().objective_value, 12)
+        self.model.solve()
+        self.assertEqual(out, {("a",): 2})
+        for saved, levels in copy.deepcopy((x, out)), pickle.loads(pickle.dumps((x, out))):
+            self.assertIs(saved.l, levels)
+
+    def test_mapping_equality_and_iteration(self):
+        q = Parameter(self.c, "q", [self.i], {"b": 2, "a": 4})
+        self.assertEqual(q.records, self.p.records)
+        self.assertFalse(q.records != self.p.records)
+        self.assertEqual(list(reversed(q.records.keys())), [("a",), ("b",)])
+        self.assertEqual(q.records.keys().mapping, self.p.records)
 
     def test_aliases_and_bulk_operations(self):
         x, e = self.x, self.e
@@ -214,19 +264,21 @@ class ScenarioTest(unittest.TestCase):
         x.up["A"] = 4
         e.define(self.z == -x["a"])
         self.assertEqual(self.model.solve().objective_value, -4)
-        for obj, attr in ((x, "lo"), (x, "up"), (x, "l"), (x, "m"), (e, "l"), (e, "m"), (self.p, "records")):
-            setattr(obj, attr, {"NY": 2, ("ny",): 3})
-            d = getattr(obj, attr)
+        for d in x.lo, x.up, x.l, x.m, e.l, e.m, self.p.records:
+            d.clear()
+            d.update({"NY": 2, ("ny",): 3})
             self.assertEqual(d, {("ny",): 3})
             d.update([("ny", 2), (("NY",), 3), ("ny", 4)])
             self.assertEqual(d.setdefault("Ny", 9), 4)
-            self.assertIn("NY", d.keys())
+            self.assertIn("NY", d)
             self.assertEqual((d | {"NY": 5, ("ny",): 6})["NY"], 6)
-            self.assertEqual(OrderedDict(NY=3) | d, {("ny",): 4})
+            self.assertEqual({"NY": 3} | d, {("ny",): 4})
             d |= {"Ny": 8}
             for other in d.copy(), copy.copy(d), copy.deepcopy(d), pickle.loads(pickle.dumps(d)):
                 self.assertEqual(other.pop("NY"), 8)
                 self.assertFalse(other)
+            self.assertIsNone(d.setdefault(1))
+            self.assertIsNone(d["1"])
             d[1] = 7
             self.assertEqual(d.get("1"), 7)
             del d["1",]

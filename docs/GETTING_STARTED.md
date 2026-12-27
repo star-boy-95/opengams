@@ -158,16 +158,25 @@ res = m.solve(solver="auto")
 print(res.model_status.name, res.objective_value)
 p["b"] = 2  # The price falls below the guaranteed price of 4
 print(m.solve().objective_value)  # 40
+x.up["b"] = 2
+x.up["a"] = 6
+print(m.solve().objective_value)  # 32 from selling eight units
+x.up["a"] = 8
+print(m.solve().objective_value)  # 40 from selling ten units
 print(m.to_gams())
 ```
 
 ### Changing prices and sets between solves
 
-**Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets. For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows.
+**Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets.
+
+For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows. To switch back to assigning individual rows, create a new equation. When reporting total sales, use `sum(x.l[k] for k in i)` because `x.l` can still contain levels for markets that have left the set.
 
 **A fixed equation keeps the original numbers without warning.** If `p["a"]` is 4 when you write `obj.define(z == p["a"])`, setting `p["a"] = 9` and solving again still gives 4. Write `obj.define(lambda: z == p["a"])` and the next solve gives 9. The same rule applies to a level `x.l["a"]`, marginal `x.m["a"]` or bound `x.up["a"]` read in an equation. A number calculated outside the function stays fixed too.
 
-OpenGAMS reads bounds and starting levels at each solve. In `.lo`, `.up`, `.l`, `.m` and parameter records, `"A"` and `("a",)` refer to one entry. The last assignment wins. Assigning a dictionary copies it. After `x.up = cap`, change `x.up["a"]` directly or assign `cap` again. Keys are lowercase tuples. For JSON, export `x.records`.
+OpenGAMS reads bounds and starting levels at each solve. In the dictionaries it creates for `.lo`, `.up`, `.l`, `.m` and parameter records, `"A"` and `("a",)` refer to one entry. The last assignment wins. Keys are lowercase tuples. For JSON, export `x.records`.
+
+**A dictionary you assign stays yours.** After `x.up = capacity`, edits to `capacity` affect the next solve. After `x.l = results`, OpenGAMS writes levels into `results`. Use one spelling per label in your dictionary. Lowercase tuple keys such as `("a",)` work for both parameter records and results.
 
 Keep the calculations in a definition free of changes to model data. For an independent copy of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because the functions can still refer to the original model.
 

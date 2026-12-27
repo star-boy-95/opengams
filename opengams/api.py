@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import functools
 import math
-from collections import OrderedDict
 from collections.abc import MutableMapping
 from dataclasses import dataclass
 from itertools import product
@@ -260,7 +259,9 @@ def _domain_key(symbol_name: str, domain: list[Set], raw: Any) -> tuple[str, ...
             raise EvaluationError(f"Scalar symbol {symbol_name!r} cannot be indexed with {key!r}")
         return key
     # In a loop the label usually comes directly from the set.
-    if len(domain) == 1 and len(key) == _set_dim(domain[0]) and raw in domain[0].records:
+    # Python equates True, 1 and 1.0, but their GAMS labels differ.
+    strings = isinstance(raw, str) or (isinstance(raw, tuple) and all(isinstance(k, str) for k in raw))
+    if strings and len(domain) == 1 and len(key) == _set_dim(domain[0]) and raw in domain[0].records:
         return key
     expected_dim = sum(_set_dim(d) for d in domain)
     if len(key) != expected_dim:
@@ -356,7 +357,7 @@ class Set:
         return f"Set({self.name!r}, {self.records!r})"
 
 
-class _AttributeMap(OrderedDict):
+class _AttributeMap(dict):
     """Store one entry per GAMS key, including on bulk updates and unions."""
 
     def __init__(self, *args, **kwargs):
@@ -367,27 +368,25 @@ class _AttributeMap(OrderedDict):
         return dict.__getitem__(self, _norm_key(key))
 
     def __setitem__(self, key, value):
-        OrderedDict.__setitem__(self, _norm_key(key), float(value) if value is not None else None)
+        dict.__setitem__(self, _norm_key(key), value)
 
     def __delitem__(self, key):
-        OrderedDict.__delitem__(self, _norm_key(key))
+        dict.__delitem__(self, _norm_key(key))
 
     def __contains__(self, key):
         return dict.__contains__(self, _norm_key(key))
 
-    # Unlike dict's C implementations these go through our normalized operations,
-    # including repeated keys in an iterable of pairs.
-    get = MutableMapping.get
-    keys = MutableMapping.keys
+    # Apply each write in order, even when several spellings refer to one key.
     update = MutableMapping.update
 
+    def get(self, key, default=None):
+        return dict.get(self, _norm_key(key), default)
+
     def setdefault(self, key, default=None):
-        if key not in self:
-            self[key] = default
-        return self[key]
+        return dict.setdefault(self, _norm_key(key), default)
 
     def pop(self, key, *default):
-        return OrderedDict.pop(self, _norm_key(key), *default)
+        return dict.pop(self, _norm_key(key), *default)
 
     def copy(self):
         return _AttributeMap(self)
@@ -411,19 +410,7 @@ class _AttributeMap(OrderedDict):
         return result
 
 
-class _MappedAttributes:
-    def __setattr__(self, name, value):
-        if name in ("lo", "up", "l", "m", "records") and value is not vars(self).get(name):
-            value = _AttributeMap(value)
-        super().__setattr__(name, value)
-
-    def __setstate__(self, state):
-        # Older pickles contain ordinary dictionaries.
-        for name, value in state.items():
-            setattr(self, name, value)
-
-
-class Parameter(_MappedAttributes):
+class Parameter:
     def __init__(
         self,
         container: Container,
@@ -436,7 +423,7 @@ class Parameter(_MappedAttributes):
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        self.records: dict[tuple[str, ...], float] = {}
+        self.records: dict[tuple[str, ...], float] = _AttributeMap()
         if records is not None:
             if not self.domain and isinstance(records, (int, float)):
                 self.records[()] = float(records)
@@ -448,7 +435,7 @@ class Parameter(_MappedAttributes):
 
     def __getitem__(self, key: Any) -> float:
         nk = _domain_key(self.name, self.domain, key)
-        return dict.get(self.records, nk, 0.0)
+        return self.records.get(nk, 0.0)
 
     def __setitem__(self, key: Any, value: float) -> None:
         nk = _domain_key(self.name, self.domain, key)
@@ -501,7 +488,7 @@ class Parameter(_MappedAttributes):
         return other ** self._as_scalar_expr()
 
 
-class Variable(_MappedAttributes):
+class Variable:
     def __init__(
         self,
         container: Container,
@@ -515,18 +502,36 @@ class Variable(_MappedAttributes):
         self.var_type = VarType(type.lower())
         self.domain = list(domain or [])
         self.description = description
-        self.lo: dict[tuple[str, ...], float] = {}
-        self.up: dict[tuple[str, ...], float] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.lo: dict[tuple[str, ...], float] = _AttributeMap()
+        self.up: dict[tuple[str, ...], float] = _AttributeMap()
+        self.l: dict[tuple[str, ...], float] = _AttributeMap()
+        self.m: dict[tuple[str, ...], float] = _AttributeMap()
         container.variables[self.name] = self
 
+    @staticmethod
+    def _lookup_attr(mapping: dict[Any, float], key: tuple[str, ...]) -> Optional[float]:
+        if key in mapping:
+            return float(mapping[key])
+        if isinstance(mapping, _AttributeMap):
+            return None  # The canonical key is the only possible spelling.
+        if len(key) == 1 and key[0] in mapping:
+            return float(mapping[key[0]])
+        for mk, mv in mapping.items():
+            if _norm_key(mk) == key:
+                return float(mv)
+        return None
+
     def _initial_level(self, key: tuple[str, ...]) -> float:
-        return dict.get(self.l, key, 0.0)
+        val = self._lookup_attr(self.l, key)
+        return val if val is not None else 0.0
 
     def _effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
         dlo, dup = _default_var_bounds(self.var_type)
-        return dict.get(self.lo, key, dlo), dict.get(self.up, key, dup)
+        lo = self._lookup_attr(self.lo, key)
+        up = self._lookup_attr(self.up, key)
+        lo_val = dlo if lo is None else lo
+        up_val = dup if up is None else up
+        return (lo_val, up_val)
 
     def __getitem__(self, key: Any) -> PyExpr:
         k = _domain_key(self.name, self.domain, key)
@@ -563,12 +568,25 @@ class Variable(_MappedAttributes):
 
     @property
     def records(self) -> list[dict[str, Any]]:
-        dlo, dup = _default_var_bounds(self.var_type)
-        return [
-            {"key": k, "lower": self.lo.get(k, dlo), "level": self.l.get(k, 0.0),
-             "upper": self.up.get(k, dup), "marginal": self.m.get(k, 0.0)}
-            for k in sorted(self.l.keys() | self.m.keys() | self.lo.keys() | self.up.keys())
-        ]
+        out = []
+        keys = sorted(
+            {_norm_key(k) for k in self.l}
+            | {_norm_key(k) for k in self.m}
+            | {_norm_key(k) for k in self.lo}
+            | {_norm_key(k) for k in self.up}
+        )
+        for k in keys:
+            lo, up = self._effective_bounds(k)
+            lvl = self._lookup_attr(self.l, k)
+            mrg = self._lookup_attr(self.m, k)
+            out.append({
+                "key": k,
+                "lower": lo,
+                "level": lvl if lvl is not None else 0.0,
+                "upper": up,
+                "marginal": mrg if mrg is not None else 0.0,
+            })
+        return out
 
     # Support using scalar Variable directly in expressions (e.g. `z == Sum(...)`, `-z`, `z/2`, `z**2`)
     def __neg__(self) -> PyExpr:
@@ -617,7 +635,7 @@ class Variable(_MappedAttributes):
         return self[()] == other
 
 
-class Equation(_MappedAttributes):
+class Equation:
     _definition: Optional[Callable[..., ConstraintSpec]] = None
 
     def __getstate__(self):
@@ -640,8 +658,8 @@ class Equation(_MappedAttributes):
         self.domain = list(domain or [])
         self.description = description
         self.instances: dict[tuple[str, ...], ConstraintSpec] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.l: dict[tuple[str, ...], float] = _AttributeMap()
+        self.m: dict[tuple[str, ...], float] = _AttributeMap()
         container.equations[self.name] = self
 
     def __setitem__(self, key: Any, spec: ConstraintSpec) -> None:
@@ -665,12 +683,17 @@ class Equation(_MappedAttributes):
         if self._definition is None:
             yield from self.instances.items()
             return
+        seen = set()
         for labels in product(*self.domain):
             args = tuple(k for label in labels for k in (label if isinstance(label, tuple) else (label,)))
+            key = _norm_key(args)
+            if key in seen:
+                raise ModelError(f"Equation {self.name!r} produces duplicate rows for key {key!r}")
+            seen.add(key)
             spec = self._definition(*args)
             if not isinstance(spec, ConstraintSpec):
                 raise ModelError(f"Definition of {self.name!r} must return a comparison (==, <=, >=)")
-            yield _norm_key(args), spec
+            yield key, spec
 
 
 class Model:
