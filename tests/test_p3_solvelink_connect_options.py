@@ -240,9 +240,11 @@ loop(p$(handleStatus(h(p)) = 2), m.handle = h(p); execute_loadhandle m; res(p) =
                 self.fails(message, head + tail, EvaluationError)
         with self.assertRaisesRegex(EvaluationError, "not ready yet"):
             gate = Gate()
-            threading.Timer(0.3, gate.open.set).start()
+            timer = threading.Timer(0.3, gate.open.set)
+            timer.start()
+            self.addCleanup(timer.join)
+            self.addCleanup(timer.cancel)
             self.gams(head + "m.solveLink = 3; Solve m using lp max z; execute_loadhandle m;", solve_callback=gate)
-        time.sleep(0.05)  # for the thread of the timer
 
     def test_two_models_and_symbols_they_share(self):
         ctx = self.gams("""
@@ -282,11 +284,13 @@ r = readyCollect(ha); r = handleCollect(ha); second = z.l;
         self.fails("Aborted", many + "abort 'now';", EvaluationError)
         started = time.monotonic()  # solves that have not started are given up
         gate = Gate()
-        threading.Timer(0.2, gate.open.set).start()
+        timer = threading.Timer(0.2, gate.open.set)
+        timer.start()
+        self.addCleanup(timer.join)
+        self.addCleanup(timer.cancel)
         with self.assertRaisesRegex(EvaluationError, "Aborted"):
             self.gams("option threadsAsync = 1;" + many + "abort 'now';", solve_callback=gate)
         self.assertLess(time.monotonic() - started, 5.0)
-        time.sleep(0.05)
 
     def test_check_runs_and_studio(self):
         source = self.LOOP.format(model=LP, link="m.solveLink = 3;", how="lp max z", var="z").replace("$handleDelete", "$0*handleDelete")
