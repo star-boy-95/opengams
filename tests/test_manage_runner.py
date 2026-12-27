@@ -8,8 +8,10 @@ fast with zero third-party dependencies.
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import queue
+import signal
 import tempfile
 import unittest
 from concurrent.futures import Future
@@ -19,7 +21,7 @@ from typing import Any
 from unittest import mock
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.ir import OptimizationProblem, SolveResult
 from opengams.manage.provenance import (
@@ -782,16 +784,83 @@ $endif
         self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
         self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
 
+    def test_parallel_failure_preserves_source_error_and_resumes(self) -> None:
+        marker = self.project.parent / "abort-scenario"
+        marker.touch()
+        self._append_run_code(f"""
+$iftheni %shk_file%==numtest
+$if exist "{marker}" abort 'deliberate scenario abort';
+$endif
+""")
+        options = dict(self.options, scenarios=("numtest", "extra"))
+        with self.assertRaises(EvaluationError) as serial:
+            run_project(self.project, **options)
+        prior_runs = set((self.project / "runs").iterdir())
+        with self.assertRaises(EvaluationError) as parallel:
+            run_project(self.project, jobs=2, **options)
+        expected, actual = serial.exception, parallel.exception
+        self.assertIs(type(actual), type(expected))
+        self.assertEqual(str(actual), str(expected))
+        for name in ("message", "file", "line", "col", "include_chain", "located"):
+            self.assertEqual(getattr(actual, name), getattr(expected, name))
+        self.assertEqual(actual.file, "run.gms")
+        self.assertGreater(actual.line, 0)
+        (run_dir,) = set((self.project / "runs").iterdir()) - prior_runs
+        self.assertEqual(Path(actual.step_result.log_path).parent, run_dir.resolve() / "logs")
+        self.assertTrue(Path(actual.step_result.log_path).is_file())
+        marker.unlink()
+        self._assert_parallel_resume(run_dir, "failed")
+
+    def test_parallel_sigint_resumes(self) -> None:
+        def interrupt(event: ProgressEvent) -> None:
+            if event.event == "step_started" and event.step.startswith("scenario:"):
+                signal.raise_signal(signal.SIGINT)
+
+        previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+        self.addCleanup(signal.signal, signal.SIGINT, previous)
+        children = {child.pid for child in multiprocessing.active_children()}
+        with self.assertRaises(KeyboardInterrupt):
+            run_project(self.project, scenarios=("numtest", "extra"), jobs=2,
+                        progress_callback=interrupt, **self.options)
+        self.assertFalse({child.pid for child in multiprocessing.active_children()} - children)
+        (run_dir,) = (self.project / "runs").iterdir()
+        self._assert_parallel_resume(run_dir, "interrupted")
+
+    def _assert_parallel_resume(self, run_dir: Path, status: str) -> None:
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual(state["status"], status)
+        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
+        self.assertFalse(list(run_dir.glob(".scenarios-*")))
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
+        self.assertEqual(resumed.status, "completed")
+        self.assertTrue(resumed.steps["baseline"].resumed_from_checkpoint)
+        self.assertEqual(list(resumed.scenario_gdxs), ["numtest", "extra"])
+        for scenario in resumed.scenario_gdxs:
+            self.assertFalse(resumed.steps[f"scenario:{scenario}"].resumed_from_checkpoint)
+
     def test_real_spawn_matches_serial_scenarios_and_sensitivity(self) -> None:
         events = []
+        serial_events = []
         options = dict(
             **self.options,
             scenarios=("numtest", "none"),
             sam_sensitivity=True,
             sensitivity_epsilon=0.05,
+            sensitivity_perturbations=2,
         )
-        serial = run_project(self.project, jobs=1, **options)
+        serial = run_project(self.project, progress_callback=serial_events.append, **options)
         parallel = run_project(self.project, jobs=2, progress_callback=events.append, **options)
+        self.assertEqual(
+            [e.event for e in serial_events if e.event.startswith("sensitivity_")],
+            ["sensitivity_started", "sensitivity_completed"],
+        )
+        self.assertEqual(
+            [e.event for e in events if e.event.startswith("sensitivity_")],
+            ["sensitivity_started", "sensitivity_draw_completed",
+             "sensitivity_draw_completed", "sensitivity_completed"],
+        )
+        self.assertEqual([e.pct for e in events if e.event == "sensitivity_draw_completed"], [50.0, 100.0])
         self.assertEqual(list(parallel.steps), list(serial.steps))
         self.assertEqual(list(parallel.scenario_gdxs), ["numtest", "none"])
         self.assertEqual(

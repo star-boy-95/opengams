@@ -79,7 +79,9 @@ Common options:
 
 MANAGE runs serially by default. Data preparation and the main baseline also
 run serially when you opt in with `--jobs 2` or higher. Workers use one
-BLAS/OpenMP thread each. Only use multiple workers for independent scenarios.
+BLAS/OpenMP thread each. Asynchronous solves with `solvelink = 3` can still
+start their own solve threads inside each worker. Only use multiple workers
+for independent scenarios.
 Each scenario gets its own copy of the files this run's data and baseline steps
 left in `%gams.scrdir%`. An earlier serial run's process scratch is unavailable
 when switching to parallel mode on resume. Start the run in parallel mode if
@@ -89,9 +91,10 @@ The parent publishes scenario artifacts and checkpoints in the requested order.
 With multiple workers, later scenarios may already have run and populated
 their workspaces when an earlier scenario fails. Resume reuses
 completed checkpoints and reruns unpublished scenarios, so their side effects
-can repeat. On a normal interruption, shutdown waits for workers that have
-already started. Sensitivity draws are reported in their original seed order
-and are rerun together on resume.
+can repeat. After a failure or normal interruption, shutdown waits for workers
+that have already started. Sensitivity draws are reported in their original
+seed order and are rerun together on resume. When draws run in parallel,
+progress callbacks also receive a `sensitivity_draw_completed` event per draw.
 
 ### Pinned Execution Consent (`--trust-model`)
 

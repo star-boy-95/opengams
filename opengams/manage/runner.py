@@ -19,6 +19,7 @@ import json
 import math
 import multiprocessing
 import os
+import pickle
 import queue
 import random
 import re
@@ -404,7 +405,7 @@ def _worker_pool(jobs: int) -> Iterator[tuple[ProcessPoolExecutor, Any]]:
 def _await_scenario(
     future: Future, events: Any, on_progress: Callable[[ProgressEvent], Any],
     step_name: str, delivered: set[str],
-) -> tuple[StepResult, Optional[ProgressEvent]]:
+) -> tuple[StepResult, Optional[ProgressEvent], Optional[bytes]]:
     # A result can arrive before its progress events on the separate queue.
     while step_name not in delivered:
         if future.done():
@@ -1340,8 +1341,9 @@ def _scenario_scratch(baseline_scratch: Path) -> Iterator[None]:
 
 def _run_scenario_worker(
     source: Path, workdir: Path, artifacts: Path, baseline_scratch: Path, step_args: dict[str, Any]
-) -> tuple[StepResult, Optional[ProgressEvent]]:
+) -> tuple[StepResult, Optional[ProgressEvent], Optional[bytes]]:
     completed = None
+    failure = None
 
     def progress(event: ProgressEvent) -> None:
         nonlocal completed
@@ -1358,14 +1360,20 @@ def _run_scenario_worker(
                 outputs_dir=artifacts / "outputs", progress_callback=progress,
             )
     except Exception as exc:
-        # Exceptions may carry runtime objects that cannot cross a process boundary.
         result = getattr(exc, "step_result", None)
         if result is None:
             result = StepResult(step=step_args["step_name"], status="failed", wall_seconds=0.0,
                                 error=str(exc) or type(exc).__name__)
+        if isinstance(exc, OpenGAMSError):
+            attributes = vars(exc).copy()
+            attributes.pop("step_result", None)
+            # Keep the rendered args and source details without pickling the exception itself.
+            # Its constructor may expect different arguments, and custom state may be unpicklable.
+            with suppress(Exception):
+                failure = pickle.dumps((type(exc), exc.args, attributes))
     finally:
         _worker_events.put(step_args["step_name"])
-    return result, completed
+    return result, completed, failure
 
 
 def _publish_worker_file(path: Optional[str], directory: Path) -> Optional[str]:
@@ -2390,13 +2398,20 @@ def run_project(
                                 _run_scenario_worker, workspace_dir, run_dir / "workspace_scenarios" / scenario,
                                 staging / str(planned_index), baseline_scratch, args,
                             )
-                    sres, completed_event = _await_scenario(
+                    sres, completed_event, failure = _await_scenario(
                         futures[step_name], events, parallel_progress, step_name, delivered
                     )
                     sres.log_path = _publish_worker_file(sres.log_path, logs_dir)
                     sres.output_gdx = _publish_worker_file(sres.output_gdx, outputs_dir)
                     if sres.status == "failed":
-                        error = RunnerError(sres.error or f"Step {step_name} failed")
+                        error: OpenGAMSError
+                        if failure is None:
+                            error = RunnerError(sres.error or f"Step {step_name} failed")
+                        else:
+                            error_type, args, attributes = pickle.loads(failure)
+                            error = BaseException.__new__(error_type)
+                            BaseException.__init__(error, *args)
+                            vars(error).update(attributes)
                         error.step_result = sres
                         raise error
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
