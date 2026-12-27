@@ -1111,6 +1111,7 @@ $endif
         run, pids = self._start_blocked_run()
         if os.name != "nt":
             os.kill(run.pid, signal.SIGSTOP)  # so that it cannot clean up after the workers
+            os.waitpid(run.pid, os.WUNTRACED)  # until it has really stopped
         workers, programs = pids[::2], pids[1::2]
         for pid in (*workers, run.pid):
             os.kill(pid, 9)
@@ -1471,6 +1472,30 @@ $endif
                     run_project(self.project, resume_dir=complete.run_dir, jobs=jobs, progress_callback=interrupt, **options)
                 changed = [path.name for path, content in files().items() if before.get(path) != content]
                 self.assertEqual((changed, len(files())), ([], len(before)), (jobs, step))
+
+    def test_interrupt_while_the_workspace_is_hashed(self) -> None:
+        from opengams.manage import runner
+
+        self._append_run_code("""
+$iftheni %task%==Baseline
+$echo * a file that belongs to the workspace from now on > made.inc
+$endif
+""")
+        compute = runner._compute_workspace_manifest_sha256
+
+        def interrupt(run_dir: Path, **options: Any) -> str:
+            seen.append(run_dir)
+            if len(seen) == number:
+                raise KeyboardInterrupt
+            return compute(run_dir, **options)
+
+        for number in (2, 3, 4):  # after data, the baseline and the scenario; the first one is before all steps
+            seen: list[Path] = []
+            with mock.patch.object(runner, "_compute_workspace_manifest_sha256", interrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    run_project(self.project, scenarios=("one",), **self.options)
+            resumed = run_project(self.project, resume_dir=seen[0], **self.options)
+            self.assertEqual((resumed.status, list(resumed.scenario_gdxs)), ("completed", ["one"]))
 
     def test_provenance_keeps_the_steps_of_earlier_calls(self) -> None:
         self._append_run_code("""

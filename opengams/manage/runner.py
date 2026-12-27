@@ -2344,9 +2344,10 @@ def run_project(
         _publish_worker_files(result, run_dir)
 
     def record_completed(step_name: str, result: StepResult) -> None:
+        # First, as it takes a while: an interrupt must not leave a completed step with the old digest.
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
         step_results[step_name] = result
         state_steps[step_name] = {**result.to_dict(), "completed_at": _utc_now_iso()}
-        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
         state["updated_at"] = _utc_now_iso()
         save_state()
 
