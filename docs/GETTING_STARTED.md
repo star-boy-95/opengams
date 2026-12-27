@@ -170,7 +170,7 @@ print(m.to_gams())
 
 **Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets.
 
-For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows. To switch back to assigning individual rows, create a new equation. When reporting total sales, use `sum(x.l[k] for k in i)` because `x.l` can still contain levels for markets that have left the set.
+For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows. To switch back to assigning individual rows, create a new equation. When reporting total sales, use `sum(x.l[(k,)] for k in i)` because `x.l` can still contain levels for markets that have left the set.
 
 **A fixed equation keeps the original numbers without warning.** If `p["a"]` is 4 when you write `obj.define(z == p["a"])`, setting `p["a"] = 9` and solving again still gives 4. Write `obj.define(lambda: z == p["a"])` and the next solve gives 9. The same rule applies to a level `x.l["a"]`, marginal `x.m["a"]` or bound `x.up["a"]` read in an equation. A number calculated outside the function stays fixed too.
 

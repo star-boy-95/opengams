@@ -170,6 +170,20 @@ class ScenarioTest(unittest.TestCase):
         with self.assertRaisesRegex(ModelError, "comparison"):
             self.model.build_ir()
 
+    def test_pairs_assigned_as_lists(self):
+        c = Container()
+        i = Set(c, "i", ["a", "b"])
+        arcs = Set(c, "arcs", domain=[i, i])
+        arcs.records = [["a", "b"], ["b", "a"]]
+        cost = Parameter(c, "cost", [arcs], {("a", "b"): 2, ("b", "a"): 3})
+        x, z = Variable(c, "x", domain=[arcs]), Variable(c, "z")
+        limit, obj = Equation(c, "limit", [arcs]), Equation(c, "obj")
+        limit.define(lambda u, v: x[u, v] >= cost[u, v])
+        obj.define(lambda: z == Sum(x[u, v] for u, v in arcs))
+        model = Model(c, "m", objective=z)
+        self.assertEqual(model.solve(solver="simplex").objective_value, 5)
+        self.assertEqual(run_gams(model.to_gams()).solves[-1].result.objective_value, 5)
+
     def test_copy_and_pickle(self):
         self.e.define(self.z == self.p["a"])
         self.model.solve()

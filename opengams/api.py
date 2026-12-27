@@ -224,7 +224,7 @@ def sqr(e: Any) -> PyExpr:
 def _norm_key(key: Any) -> tuple[str, ...]:
     if key is None:
         return ()
-    if isinstance(key, tuple):
+    if isinstance(key, (tuple, list)):
         return tuple(str(k).lower() for k in key)
     return (str(key).lower(),)
 
@@ -245,7 +245,7 @@ def _quote_gams_label(label: str) -> str:
 def _set_dim(s: Set) -> int:
     if s.records:
         first = s.records[0]
-        return len(first) if isinstance(first, tuple) else 1
+        return len(first) if isinstance(first, (tuple, list)) else 1
     if s.domain:
         return sum(_set_dim(d) for d in s.domain)
     return 1
@@ -685,7 +685,7 @@ class Equation:
             return
         seen = set()
         for labels in product(*self.domain):
-            args = tuple(k for label in labels for k in (label if isinstance(label, tuple) else (label,)))
+            args = tuple(k for label in labels for k in (label if isinstance(label, (tuple, list)) else (label,)))
             key = _norm_key(args)
             if key in seen:
                 raise ModelError(f"Equation {self.name!r} produces duplicate rows for key {key!r}")
@@ -919,7 +919,7 @@ class Model:
                 if s.records:
                     elems = ", ".join(
                         ".".join(_quote_gams_label(str(x)) for x in r)
-                        if isinstance(r, tuple)
+                        if isinstance(r, (tuple, list))
                         else _quote_gams_label(str(r))
                         for r in s.records
                     )
