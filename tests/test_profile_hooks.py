@@ -1,5 +1,6 @@
 """Phase attribution for profiler wrappers and instrumentation hooks."""
 
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -27,6 +28,33 @@ class ProfileHookTests(unittest.TestCase):
 
         report, _ = profile.measure("nested", profile.wrap(outer, "instantiate"))
         self.assertEqual(report["calls"]["verify"], 2)
+
+    def test_deep_program_runs_as_without_profiler(self):
+        limit = sys.getrecursionlimit()
+
+        source = f"scalar foo; foo={'(' * 40}1{')' * 40};"
+
+        def below(frames, run):
+            return below(frames - 1, run) if frames else run()
+
+        def room(run):
+            """Stack frames left over when the program just runs."""
+            for frames in range(limit):
+                try:
+                    below(frames, run)
+                except RecursionError:
+                    return frames
+
+        plain = room(lambda: profiler.run_gams(source))
+        profiled = room(lambda: profiler.Profile().measure("deep", lambda: profiler.run_gams(source)))
+        self.assertGreaterEqual(profiled, plain)
+        self.assertEqual(sys.getrecursionlimit(), limit)
+
+    def test_reused_profile_keeps_reports_apart(self):
+        profile = profiler.Profile()
+        source = "variable z; equation e; e.. z=e=1; model m /e/; solve m using lp minimizing z;"
+        reports = [profile.measure(name, lambda: profiler.run_gams(source, solver="simplex"))[0] for name in "ab"]
+        self.assertEqual([r["solvers"]["simplex"] for r in reports], [1, 1])
 
     def test_worker_calls_leave_owner_phase_and_counts_untouched(self):
         profile = profiler.Profile()

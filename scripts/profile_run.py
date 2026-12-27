@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import platform
+import sys
 import threading
 from collections import Counter
 from contextlib import ExitStack
@@ -114,8 +115,13 @@ class Profile:
         return timed
 
     def measure(self, name, run):
+        self.__init__()  # earlier reports keep their own numbers
         rt = runtime.GAMSRuntime
         with ExitStack() as stack:
+            # The wrappers add frames; deep programs that run normally must also run here.
+            stack.callback(sys.setrecursionlimit, sys.getrecursionlimit())
+            sys.setrecursionlimit(sys.getrecursionlimit() + 100)
+
             def hook(obj, method, phase):
                 stack.enter_context(patch.object(obj, method, self.wrap(getattr(obj, method), phase)))
 
