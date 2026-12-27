@@ -1182,9 +1182,6 @@ class SolverRegistry:
                         sizes = _variable_sizes(problem, start)
                     model = _in_units(problem, start, sizes)
                     scaled = _scaled_objective(model, [v.initial for v in model.variables])
-                    shift = problem.equations[row].level_shift - problem.equations[row].rhs
-                    if not (first.is_optimal or restart or sizes or scaled or math.ulp(shift) > 1e-6) and backend.name == "ipopt":
-                        break  # IPOPT has just given up at this very point of this very model, and _center_objective keeps it
                     left = timer.remaining(scaled[0] if scaled else model, used)
                     if left is None:
                         break

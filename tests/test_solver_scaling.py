@@ -759,27 +759,21 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertEqual(limits, [registry.IPOPT_FIRST_ITERS] * 2)
 
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
-    def test_refinement_does_not_repeat_the_solve_that_gave_up(self):
-        # IPOPT stops at x = 0, where the slope is unbounded. From there, on the same model, it only runs out of its limits
-        source = ("Variables x,z; x.lo=0; x.up=5; Equation o; o.. z =e= x**0.3 - x + 1e6; option iterlim=1000; "
-                  "Model m /all/; Solve m using nlp min z;")
-        with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
-            _, first = solve(source, "ipopt")
-        self.assertEqual(first.model_status, ModelStatus.ERROR_UNKNOWN)
-        _, result = solve(source, "ipopt")
-        self.assertEqual((result.model_status, result.iterations, result.message),
-                         (first.model_status, first.iterations, first.message))
-
-    @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
-    def test_refinement_repeats_a_solve_without_a_large_constant(self):
-        # Beside 1e12, IPOPT cannot see the last gains. The retry removes the constant, so it is not the same model
-        source = ("Variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; Equation o; o.. z =e= 1000*(x - 2*log(x)) + 1e12; "
-                  "Model m /all/; Solve m using nlp min z;")
-        with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
-            self.assertFalse(solve(source, "ipopt")[1].is_optimal)
-        _, result = solve(source, "ipopt")
-        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
-        self.assertAlmostEqual(result.primal[1], 2, delta=1e-5)
+    def test_refinement_solves_again_from_where_ipopt_gave_up(self):
+        # A fresh start from the point that IPOPT reached settles what the first solve could not
+        for source, x in (
+            ("Variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; Equation o; o.. z =e= 1000*(x - 2*log(x)) + 1e12;", 2),
+            ("Variables x,z; x.lo=1e-6; x.up=1000; x.l=0.1; Equation o; o.. z =e= 1000*(x - 2*log(x) + 1e9);", 2),
+            ("Positive Variables x,y; Variable z; Equations o,c; o.. z =e= 10000*(3.38*x + 1.26*y + 0.1*sqr(x-y)); "
+             "c.. x*y =g= 1; x.lo=1e-4; y.lo=1e-4; x.l=0.1; y.l=5;", 0.666383),
+        ):
+            with self.subTest(source=source):
+                source += " Model m /all/; Solve m using nlp min z;"
+                with patch.object(registry.SolverRegistry, "_refine", lambda _, p, first, timer: first):
+                    self.assertFalse(solve(source, "ipopt")[1].is_optimal)
+                context, result = solve(source, "ipopt")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+                self.assertAlmostEqual(level(context, result, "x"), x, delta=1e-5)
 
     def test_interrupted_line_search_counts_completed_trials(self):
         p = run_gams("Variables x,z; Equation o; o..z=e=sqr(x-1); option reslim=1; "
