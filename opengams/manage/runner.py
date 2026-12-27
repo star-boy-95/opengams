@@ -2384,20 +2384,15 @@ def run_project(
                         pool, events = stack.enter_context(_worker_pool(min(jobs, len(parallel_scenarios))))
                         for planned_index, name, scenario in parallel_scenarios:
                             args = dict(step_args, step_index=planned_index, step_name=name, scenario=scenario)
-                            # Match the canonical workspace depth for model-relative paths.
+                            # Models can refer to their own workspace by name as well as by depth.
+                            assert scenario is not None
                             futures[name] = pool.submit(
-                                _run_scenario_worker, workspace_dir, staging / str(planned_index),
-                                staging / "artifacts" / str(planned_index), baseline_scratch, args,
+                                _run_scenario_worker, workspace_dir, run_dir / "workspace_scenarios" / scenario,
+                                staging / str(planned_index), baseline_scratch, args,
                             )
                     sres, completed_event = _await_scenario(
                         futures[step_name], events, parallel_progress, step_name, delivered
                     )
-                    staged_workspace = staging / str(idx)
-                    if staged_workspace.exists():
-                        step_workdir.parent.mkdir(parents=True, exist_ok=True)
-                        if step_workdir.exists():
-                            shutil.rmtree(step_workdir)
-                        staged_workspace.replace(step_workdir)
                     sres.log_path = _publish_worker_file(sres.log_path, logs_dir)
                     sres.output_gdx = _publish_worker_file(sres.output_gdx, outputs_dir)
                     if sres.status == "failed":

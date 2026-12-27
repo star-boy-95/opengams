@@ -86,7 +86,8 @@ when switching to parallel mode on resume. Start the run in parallel mode if
 the scenarios need those files.
 
 The parent publishes scenario artifacts and checkpoints in the requested order.
-If a scenario fails, later scenarios may have already run. Resume reuses
+With multiple workers, later scenarios may already have run and populated
+their workspaces when an earlier scenario fails. Resume reuses
 completed checkpoints and reruns unpublished scenarios, so their side effects
 can repeat. On a normal interruption, shutdown waits for workers that have
 already started. Sensitivity draws are reported in their original seed order

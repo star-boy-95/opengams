@@ -659,6 +659,8 @@ class TestParallelManage(unittest.TestCase):
         self._append_run_code("""
 $iftheni %task%==Simulation
 $if not exist "../../workspace/sectors.inc" $abort missing baseline input
+$if not exist "../%shk_file%/sectors.inc" $abort missing scenario directory
+$if not exist "../../workspace_scenarios/%shk_file%/sectors.inc" $abort wrong workspace path
 $endif
 """)
         result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
