@@ -620,23 +620,74 @@ def constant_objective(problem: OptimizationProblem) -> Optional[EquationIR]:
 def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
     """Whether x passes the check of a CNS, and rightly: its tolerances follow the slopes, which floats may have wrong.
     So the rows also have to be as written at a point nearby."""
-    if complementarity_failures(replace(problem, problem_type=ProblemType.CNS), x) != []:
+    try:
+        return (next(_square_failures(problem, x), None) is None
+                and _different_nearby(problem, x, strict=True) is None)
+    except (OpenGAMSError, ArithmeticError, ValueError):
         return False
+
+
+def _may_lose_coefficient(eq: EquationIR) -> bool:
+    """A repeated variable can cancel, and a computed constant can cancel before it multiplies a variable."""
+    root = eq.exact() if eq.exact is not None else None
+    if root is None:
+        return False
+    columns: set[int] = set()
+    todo = [root]
+    seen: set[int] = set()
+    while todo:
+        node = todo.pop()
+        if isinstance(node, NLVar):
+            if node.col in columns:
+                return True
+            columns.add(node.col)
+        elif not isinstance(node, NLConst):
+            if id(node) in seen:
+                return True
+            seen.add(id(node))
+            if isinstance(node, NLBinOp) and node.op not in ("+", "-") and not (
+                isinstance(node.left, NLConst) or isinstance(node.right, NLConst)
+                or isinstance(node.left, NLVar) and isinstance(node.right, NLVar)
+            ):
+                return True
+            todo.extend(node.children())
+    return False
+
+
+def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: bool = False) -> Optional[str]:
+    """A lost coefficient may be invisible at x, yet set the tolerance for its own row."""
     nearby = []
     for v in problem.variables:
         value = x[v.col]
         step = (0.05 + 0.05 * (0.618 * v.col % 1.0)) * max(1.0, abs(value))  # uneven, so that errors do not cancel
         nearby.append(min(value + step, v.upper) if v.upper - value >= value - v.lower else max(value - step, v.lower))
     for eq in problem.equations:
-        if eq.sense != EqSense.FREE:
+        if eq.sense == EqSense.FREE or (not strict and not _may_lose_coefficient(eq)):
+            continue
+        # In an affine row a much larger term could hide the difference even at the second point.
+        affine = exact_row(eq, {}) if eq.is_linear and not strict else None
+        if affine is not None:
+            tolerance = STRICT_TOLERANCE
+            for j in affine[1].keys() | eq.linear_coeffs.keys():
+                low, high = affine[1].get(j, (0.0, 0.0))
+                have = eq.linear_coeffs.get(j, 0.0)
+                if not (math.isclose(have, low, rel_tol=1e-12) and math.isclose(have, high, rel_tol=1e-12)):
+                    # Only a small move in the column with the lost slope can excuse a residual.
+                    tolerance = min(tolerance, STRICT_TOLERANCE * max(0.0, low, -high))
+            differs = tolerance < STRICT_TOLERANCE
+        else:
+            tolerance = 0.0
             try:
-                value, grad = eq.eval_residual(nearby)  # type: ignore[arg-type]
+                value, grad = eq.eval_residual(nearby)
                 exact = exact_residual(eq, nearby)
-                if exact is None or abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby):  # more than rounding
-                    return False
+                differs = strict if exact is None else abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby)
             except (OpenGAMSError, ArithmeticError, ValueError):
-                return False
-    return True
+                differs = strict
+        if differs:
+            allowed = (-INF if eq.sense == EqSense.LE else -tolerance, INF if eq.sense == EqSense.GE else tolerance)
+            if strict or not _settle(residual_interval(eq, x), allowed):
+                return eq.full_name
+    return None
 
 
 def _nonlinear_row_differs(
@@ -906,7 +957,13 @@ def _failures(
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         raise ValueError("not a point")
     if problem.problem_type == ProblemType.CNS:
-        yield from _square_failures(problem, x, last_digit)
+        failures = _square_failures(problem, x, last_digit)
+        first = next(failures, None)
+        if first is not None:
+            yield first
+            yield from failures
+        elif (row := _different_nearby(problem, x)) is not None:
+            yield 0.0, f"{row}: cancellation changes a coefficient used to check the solution"
         return
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)

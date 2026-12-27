@@ -23,12 +23,12 @@ from opengams.ir import (
     validate_problem,
     verify_primal_feasibility,
 )
-from opengams.solvers.base import SolverBackend, remaining
+from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
-from opengams.solvers.ipopt import IPOPTSolver, recheck_minimum
+from opengams.solvers.ipopt import IPOPT_FIRST_ITERS, IPOPTSolver, SolveTimer, recheck_minimum
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
@@ -70,7 +70,6 @@ _DEFINITE = (
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
 SMALL_NLP = 500  # the built-in NLP solver is impractical beyond this many rows or columns
-IPOPT_FIRST_ITERS = 3000
 
 _UNSETTLED = (
     ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
@@ -254,27 +253,27 @@ class SolverRegistry:
         return [self._solvers[name] for name in names if self._solvers[name].is_available()]
 
     def _solve_mcp(self, problem: OptimizationProblem) -> SolveResult:
-        started = time.perf_counter()
+        timer = SolveTimer()
         results: list[SolveResult] = []
         for backend in self._mcp_solvers(problem):
             used = results[-1].iterations if results else 0
-            left = remaining(problem, started, used) if results else problem
+            left = timer.remaining(problem, used) if results else problem
             if left is None:
                 break
             result = self.solve(left, backend.name)
             result.iterations += used
-            result.solve_time = time.perf_counter() - started
+            result.solve_time = time.perf_counter() - timer.started
             interrupted = result.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
             if result.is_optimal or interrupted:
                 return result
             results.append(result)
         results[0].message = "; ".join(f"{result.solver_name}: {result.message}" for result in results)
         results[0].iterations = results[-1].iterations
-        results[0].solve_time = time.perf_counter() - started
+        results[0].solve_time = time.perf_counter() - timer.started
         return results[0]
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
-        started = time.perf_counter()
+        timer = SolveTimer()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
         if broken:
@@ -294,7 +293,7 @@ class SolverRegistry:
         result = self._solve(first, solver_name)
 
         def again(name: str, model: OptimizationProblem = problem) -> Optional[SolveResult]:
-            left = remaining(model, started, result.iterations)
+            left = timer.remaining(model, result.iterations)
             if left is None:
                 return None
             other = self._solve(left, name)
@@ -308,7 +307,7 @@ class SolverRegistry:
         ):  # the built-in solver sometimes settles a small model that IPOPT cannot
             stopped = capped and result.iterations >= IPOPT_FIRST_ITERS and result.model_status != ModelStatus.LOCALLY_INFEASIBLE
             second = again("auglag")
-            if second and second.is_optimal and recheck_minimum(problem, result, second, started)[1]:
+            if second and second.is_optimal and recheck_minimum(problem, result, second, timer)[1]:
                 second = None  # auglag does not look for descent, so it accepts saddles
             if second and (second.is_optimal or second.model_status == ModelStatus.UNBOUNDED):  # it proves the latter
                 second.iterations = result.iterations
@@ -333,13 +332,13 @@ class SolverRegistry:
             )
         ):
             # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
-            seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - started + 5.0)  # type: ignore[arg-type]
             alone = result.iterations
-            second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
+            limit = min(int(problem.options.get("iterlim", 100000)), alone + IPOPT_FIRST_ITERS)  # type: ignore[call-overload]
+            second = again("auglag", replace(problem, options={**problem.options, "iterlim": limit}))
             if second is None or (
                 # Cut short by the limits of the user, it is an opinion only if it had as many iterations as IPOPT
                 second.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT)
-                and remaining(problem, started, result.iterations) is None
+                and timer.remaining(problem, result.iterations) is None
                 and result.iterations < 2 * alone and not _is_better(problem, second, result)
             ):
                 out_of_time = result.iterations < int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
@@ -357,7 +356,7 @@ class SolverRegistry:
                     result = third
                 elif second.is_optimal or not (third and third.is_optimal) or _is_better(problem, result, third):
                     # Otherwise IPOPT is back at the first point or at one as good
-                    if second.is_optimal and recheck_minimum(problem, result, second, started)[1]:
+                    if second.is_optimal and recheck_minimum(problem, result, second, timer)[1]:
                         second.solve_status, second.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
                         second.message = "the objective still falls from there"
                     # Even without a confirmed optimum, the better point refutes the first one
@@ -371,7 +370,7 @@ class SolverRegistry:
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
             exact = again("mcp")
             result = exact if exact and exact.is_optimal else result
-        result.solve_time = time.perf_counter() - started
+        result.solve_time = time.perf_counter() - timer.started
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES
         if result.model_status in _DEFINITE and not certified and (

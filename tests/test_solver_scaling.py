@@ -6,10 +6,11 @@ import math
 import time
 import unittest
 
+from dataclasses import replace
 from unittest.mock import patch
 
 from opengams import run_gams
-from opengams.ir import ModelStatus, SolveResult, SolveStatus
+from opengams.ir import ModelStatus, SolveResult, SolveStatus, _solves_square, complementarity_failures, misjudged_rows
 from opengams.solvers import ipopt, registry
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
@@ -80,6 +81,74 @@ def level(context, result, name):
 
 
 class BuiltinStoppingTests(unittest.TestCase):
+    def test_unequal_units_at_a_corner(self):
+        for relation in ("=e=", "=g="):
+            context, result = solve(
+                f"Positive Variables x, y; Variable z; Equations obj, bal; obj.. z =e= 1e-8*(x + 2*y); "
+                f"bal.. x + y {relation} 1e6; y.l = 1e6; Model m /all/; Solve m using nlp minimizing z;", "auglag")
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertEqual(level(context, result, "x"), 1e6)
+            self.assertEqual(level(context, result, "y"), 0)
+
+        # A binding row cannot balance x without also balancing y.
+        for relation in ("=e=", "=l="):
+            _, result = solve(
+                f"Positive Variables x, y; Variable z; Equations obj, bal; obj.. z =e= 1e-5*log(x); "
+                f"bal.. x + y {relation} 1e6; x.l=5e5; y.l=5e5; Model m /all/; Solve m using nlp maximizing z;", "auglag")
+            self.assertFalse(result.is_optimal, result.message)
+
+    def test_binding_cap_with_a_missing_multiplier(self):
+        for objective, cap, marginal in (("1e-4*log(x)", 10, 1e-5), ("log(x)", 1e6, 1e-6), ("1e14 + log(x)", 1e10, 1e-10)):
+            for relation, sign, sense in ((f"x =l= {cap}", "", "max"), (f"{cap} =g= x", "-", "min")):
+                for solver in ("auglag", None):
+                    with self.subTest(objective=objective, sense=sense, solver=solver):
+                        context, result = solve(
+                            f"Positive Variable x; Variable z; Equations o, b; o.. z =e= {sign}({objective}); b.. {relation}; "
+                            f"x.l={cap}; Model m /all/; Solve m using nlp {sense} z;", solver)
+                        self.assertTrue(result.is_optimal, result.message)
+                        self.assertAlmostEqual(level(context, result, "x") / cap, 1, delta=1e-6)
+                        self.assertAlmostEqual(result.duals[1] / marginal, 1, delta=1e-4)
+
+    def test_flat_scalar_and_large_cap_from_other_starts(self):
+        for obj, x in (("power(x-0.37,4)", 0.37), ("-(1e14 + log(x))", 1e10)):
+            context, result = solve(
+                f"Positive Variable x; Variable z; Equations o, b; o.. z =e= {obj}; b.. x =l= 1e10; x.l=1; "
+                "Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertAlmostEqual(level(context, result, "x") / x, 1, delta=1e-6)
+
+    def test_opposite_domain_edges(self):
+        context, result = solve(
+            "Variables x,y,z; Equation e; e.. z =e= sqr(log(1-x)-log(5e-4)) + sqr(log(y)-log(5e-4)); "
+            "x.l=0.5; y.l=0.5; Model m /all/; Solve m using nlp min z;", "auglag")
+        self.assertTrue(result.is_optimal, result.message)
+        self.assertAlmostEqual(level(context, result, "x"), 0.9995)
+        self.assertAlmostEqual(level(context, result, "y"), 0.0005)
+
+    def test_callback_outside_its_domain_near_a_square_solution(self):
+        context, _ = solve("Variables x,z; Equations e,o; x.up=0.02; x.l=0.01; e.. log(x)=e=log(0.01); o.. z=e=0; "
+                           "Model m /all/; Solve m using nlp max z;", "auglag")
+        problem = context.solves[-1].problem
+        col = next(v.col for v in problem.variables if v.symbol == "x")
+        row = replace(problem.equations[0], nl_node=None, exact=None,
+                      nl_eval=lambda x: (math.log(x[col] / 0.01), {col: 1 / x[col]}))
+        problem = replace(problem, equations=[row, problem.equations[1]])
+        x = [v.initial for v in problem.variables]
+        self.assertFalse(_solves_square(problem, x))
+        self.assertEqual(misjudged_rows(problem, x, local=True), [])
+
+    def test_lost_coefficient_in_a_square_system(self):
+        source = ("Variables x,y; Equations a,b; a.. y + x =e= (1e16+1-1e16)*x + 1e-8*(1-x) + 1e9; "
+                  "b.. y =e= 1e9; Model m /all/; Solve m using cns;")
+        for solver, offset in (("mcp", "1e9"), (None, "1e9"), ("mcp", "1e14")):
+            context, result = solve(source.replace("1e9", offset), solver)
+            problem = context.solves[-1].problem
+            for x in (0, 1):
+                point = [x if v.symbol == "x" else float(offset) for v in problem.variables]
+                self.assertEqual(complementarity_failures(problem, point) == [], x == 1)
+            if result.is_optimal:
+                self.assertAlmostEqual(level(context, result, "x"), 1)
+
     def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
         context, result = solve(SAVING, "auglag")
         if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
@@ -130,6 +199,25 @@ class IPOPTUnitTests(unittest.TestCase):
         context, result = solve(SAVING)
         self.assertEqual((result.solver_name, result.model_status), ("ipopt", ModelStatus.LOCALLY_OPTIMAL), result.message)
         self.assertAlmostEqual(level(context, result, "c1"), 5e7 / 1.96, delta=1.0)
+
+    def test_a_steep_start_does_not_set_the_final_scale(self):
+        for power, budget, start in ((2, 1e5, 10), (3, 1e6, 1)):
+            source = (f"Positive Variables a,b; Variable z; Equations u,c; u.. z=e=-(a**(-{power})+b**(-{power})); "
+                      f"c.. a+b=e={budget}; a.lo={start}; b.lo={start}; a.l={start}; b.l={budget-start}; "
+                      "Model m /all/; Solve m using nlp max z;")
+            context, result = solve(source, "ipopt")
+            self.assertTrue(result.is_optimal, result.message)
+            self.assertAlmostEqual(level(context, result, "a") / budget, 0.5, places=6)
+            self.assertAlmostEqual(result.duals[1] / (power * (budget / 2)**(-power - 1)), 1, places=4)
+
+    def test_scaled_retry_preserves_interrupt_status(self):
+        for status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT):
+            first = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, -4e-10, [-4e-10, 5e4, 5e4])
+            second = SolveResult("ipopt", status, ModelStatus.ERROR_UNKNOWN, iterations=2)
+            with patch.object(IPOPTSolver, "_solve_in_units", side_effect=[ipopt._Attempt(first), ipopt._Attempt(second)]):
+                _, result = solve(CURVED % {"budget": "1e5"}, "ipopt")
+            self.assertFalse(result.is_optimal)
+            self.assertEqual(result.solve_status, status)
 
     def test_tiny_objective(self):
         for budget in (1e5, 1e6):
@@ -393,13 +481,30 @@ class IPOPTUnitTests(unittest.TestCase):
 
         compile_ = nlsystem.CompiledNLSystem.__init__
 
+        now = 0.0
+
         def slow(self, problem):
-            time.sleep(0.3)
+            nonlocal now
+            now += 100
             compile_(self, problem)
 
-        with patch.object(nlsystem.CompiledNLSystem, "__init__", slow):
-            _, result = solve("Variable x; Equation e; e.. sqr(x) =e= 4; x.l = 1; option reslim = 0.2; Model m /all/; Solve m using cns;", "ipopt")
-        self.assertEqual(result.model_status, ModelStatus.SOLVED, result.message)
+        with patch.object(time, "perf_counter", lambda: now), patch.object(nlsystem.CompiledNLSystem, "__init__", slow):
+            for source in ("Variable x; Equation e; e.. sqr(x) =e= 4; x.l = 1; Model m /all/; Solve m using cns;",
+                           "Variable x; Equation e; e.. x =n= 4; Model m /e.x/; Solve m using mcp;",
+                           CURVED % {"budget": "1e5"}):
+                _, result = solve("option reslim=1; " + source, "ipopt")
+                self.assertTrue(result.is_optimal, result.message)
+            self.assertIn("objective scaled", result.message)
+
+            timer = ipopt.SolveTimer()
+            context, result = solve("option reslim=1; " + SAVING, "ipopt")
+            first = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.ERROR_UNKNOWN)
+            def check(session, run, found_elsewhere):
+                self.assertTrue(found_elsewhere)
+                self.assertEqual(session.deadline - now, 1)
+                return run, True, ""
+            with patch.object(ipopt._Session, "confirm_minimum", check):
+                self.assertEqual(ipopt.recheck_minimum(context.solves[-1].problem, first, result, timer), (True, False))
 
     def test_results_without_a_point(self):
         empty = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.ERROR_UNKNOWN)

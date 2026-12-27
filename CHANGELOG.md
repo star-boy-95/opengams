@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
+
 ### Added
 
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
