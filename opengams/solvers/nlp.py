@@ -752,6 +752,17 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 message="Nonlinear function evaluation error during solve",
             )
 
+        # A bound written as a row can have a large price even at a tiny violation.
+        if converged:
+            for eq, sign in ineq_constraints:
+                if eq.is_linear and len(eq.linear_coeffs) == 1:
+                    j, a = next(iter(eq.linear_coeffs.items()))
+                    if a and 0 < sign * (a * x[j] - eq.rhs) <= 1e-6 * abs(a) and lo[j] <= eq.rhs / a <= up[j]:
+                        trial = list(x)
+                        trial[j] = eq.rhs / a
+                        if _try_eval_all(trial):
+                            x = trial
+
         # A small derivative need not mean a small error in the last free direction.
         free = [j for j, moving in enumerate(free_mask) if moving]
         if converged and len(free) > 1 and not eq_constraints and ineq_constraints:
@@ -794,6 +805,14 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                         resolution = min(resolution, math.sqrt(math.ulp(1.0)) * abs(x[j]))
                     trial = list(x)
                     b = None
+                    # A stationary point already bracketed to working precision
+                    # needs no search, even if its computed slope is nonzero.
+                    if g and end > resolution:
+                        for k, d in line.items():
+                            trial[k] = start[k] + direction * resolution * d
+                        _, nearby = obj_rest_node.eval_and_grad(trial, flat=0.0)
+                        if direction * (-sense_sign * along(nearby) / obj_eq_coef) >= 0:
+                            end = 0.0
                     while a < end:
                         if total_inner_iters >= iterlim or time.perf_counter() >= deadline:
                             hit_iterlim = total_inner_iters >= iterlim
@@ -969,7 +988,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             elif x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
                 if active:
                     fit.append(({j: 1.0}, 0.0))
-        _, corrections = _least_residual(balance, fit)
+        corrections: list[float] = []
+        if any(abs(g) > 1e-4 and x[j] != (lo[j] if g > 0 else up[j]) for j, g in enumerate(balance)):
+            _, corrections = _least_residual(balance, fit)
         for (eq, _, sign), correction in zip(active, corrections):
             delta = sign * sense_sign * correction
             duals[eq.row] += delta

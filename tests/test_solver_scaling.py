@@ -153,6 +153,62 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertTrue(r.is_optimal, r.message)
         self.assertAlmostEqual(level(context, r, "x") / 3.2e-5, 1, places=6)
 
+    def test_bounded_share_and_converged_scalar_with_little_budget(self):
+        for solver in (["auglag", "ipopt", None] if HAS_IPOPT else ["auglag"]):
+            for upper, limit in ((0.05, 250), (1, 10 if solver == "auglag" else 250)):
+                context, r = solve("Positive Variable x; Variable z; Equation o; o.. z=e=log(x)-30*x; "
+                                   f"x.lo=0.001; x.up={upper}; x.l=0.01; option iterlim={limit}; "
+                                   "Model m /all/; Solve m using nlp max z;", solver)
+                self.assertTrue(r.is_optimal, r.message)
+                self.assertAlmostEqual(level(context, r, "x"), 1/30)
+                p = context.solves[-1].problem
+                x = 0.999 / 30
+                self.assertTrue(registry._optimality_failure(p, replace(r, primal=[math.log(x)-30*x, x])))
+
+    def test_demand_fixed_by_other_equations(self):
+        for q, cost, chain in ((1e-6, 1e9, False), (1e-4, 1e6, False), (1e-7, 1e9, True)):
+            pin = f"p.. d=e=2*h; c.. h=e={q/2};" if chain else f"p.. d=e={q};"
+            context, r = solve(f"Positive Variables x,y,d,h; Variable z; Equations o,b,p{',c' if chain else ''}; "
+                               f"o.. z=e={cost}*(x+y+(sqr(x)+2*sqr(y))/{q}); b.. x+y=e=d; {pin} "
+                               f"x.lo={1e-4*q}; y.lo={1e-4*q}; x.l={0.4*q}; y.l={0.6*q}; "
+                               "option iterlim=250; Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(r.objective_value / (cost*q), 5/3, places=5)
+            self.assertAlmostEqual(level(context, r, "x") / q, 2/3, places=5)
+            wrong = replace(r, primal=[cost*q*0.00020003, q*1e-4, q*1e-4, 0] + ([q/2] if chain else []))
+            self.assertIn("balance", registry._optimality_failure(context.solves[-1].problem, wrong))
+
+    def test_small_cost_on_a_chain_of_balances(self):
+        context, r = solve("Positive Variables x,y,d,h; Variable z; Equations o,b,p,c; "
+                           "o..z=e=1e-6*(x+y+(sqr(x)+2*sqr(y))/1e-4); b..x+y=g=d; p..d=e=h; c..h=e=1e-4; "
+                           "x.lo=1e-8; y.lo=1e-8; x.l=4e-5; y.l=6e-5; option iterlim=250; "
+                           "Model m /all/; Solve m using nlp min z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(level(context, r, "x") / 1e-4, 2/3, places=5)
+        self.assertAlmostEqual(r.objective_value / 1e-10, 5/3, places=5)
+        self.assertTrue(math.isclose(r.duals[1], 7e-6/3, rel_tol=1e-4))
+
+    def test_expensive_bound_written_as_a_row(self):
+        context, r = solve("Variables x,y,z; Equations o,b,c; o..z=e=100*(10001*x+y+sqr(x)); "
+                           "b..x+y=e=1; c..x=g=0; y.l=1; y.lo=0; Model m /all/; Solve m using nlp min z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertEqual(level(context, r, "x"), 0)
+        self.assertAlmostEqual(r.objective_value, 100, places=4)
+
+    def test_fixed_demand_in_nonlinear_balances(self):
+        for production in ("x+sqr(x)+y", "sqr(0.4*sqrt(x)+0.6*sqrt(y))"):
+            answers = []
+            for demand in ("1e-6", "d"):
+                context, r = solve("Positive Variables x,y,d; Variable z; Equations o,b; "
+                                   "o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); "
+                                   f"b..{production}-{demand}=g=0; d.fx=1e-6; x.l=4e-7; y.l=6e-7; "
+                                   "option iterlim=250; Model m/all/; Solve m using nlp min z;", "auglag")
+                self.assertTrue(r.is_optimal, r.message)
+                p = context.solves[-1].problem
+                self.assertLess(abs(p.equations[1].eval_residual(r.primal)[0]), 1e-10)
+                answers.append(r.objective_value)
+            self.assertTrue(math.isclose(*answers, rel_tol=1e-5))
+
     def test_fixed_demand_and_small_cost_marginal(self):
         for solver, cost in [("auglag", 1e9)] + ([("ipopt", 1e-6)] if HAS_IPOPT else []):
             for row in (("x+y=e=d", "x+y=g=d", "d=l=x+y") if solver == "auglag" else ("x+y=e=1e-6",)):
@@ -323,12 +379,33 @@ class BuiltinStoppingTests(unittest.TestCase):
             return residual, [1e8] * len(rows)
 
         with patch.object(time, "perf_counter", lambda: now), patch("opengams.solvers.nlp._least_residual", late_fit):
-            _, r = solve("Variables x,z; Equations e,g; e.. z=e=-log(x); g.. x=l=10; x.l=10; "
+            _, r = solve("Variables x,z; Equations e,g; e.. z=e=-1e-4*log(x); g.. x=l=10; x.l=10; "
                          "option reslim=1; Model m /all/; Solve m using nlp min z;", "auglag")
         self.assertEqual(r.solve_status, SolveStatus.RESOURCE_INTERRUPT)
         self.assertFalse(r.is_optimal)
         self.assertLess(abs(r.duals[1]), 1)
         self.assertLess(abs(r.reduced_costs[1]), 1)
+
+    def test_final_checks_share_the_solve_deadline(self):
+        for function, model in (
+            ("_nearby_descent", "Set i /1*30/; Variables x,y,w,z; Equation o; "
+             "o.. z=e=sum(i,sqr(x*ord(i))+sqr(y*ord(i))+sqr(w*ord(i)));"),
+            ("_balance_units", "Positive Variables x,y; Variable z; Equations o,b; "
+             "o.. z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); b.. x+y=e=1e-6; "
+             "x.lo=1e-10; y.lo=1e-10; x.l=4e-7; y.l=6e-7;"),
+        ):
+            now = 0.0
+            original = getattr(registry, function)
+
+            def expire(*args):
+                nonlocal now
+                now = 2.0
+                return original(*args)
+
+            with patch.object(time, "perf_counter", lambda: now), patch.object(registry, function, expire):
+                _, r = solve(model + "option reslim=1; Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertEqual(r.solve_status, SolveStatus.RESOURCE_INTERRUPT)
+            self.assertFalse(r.is_optimal)
 
     def test_a_boundary_derivative_does_not_prevent_scaling(self):
         context, _ = solve("Positive Variable x; Variable z; Equation e; e.. z=e=1e-8*log(x); "
@@ -433,6 +510,13 @@ class BuiltinStoppingTests(unittest.TestCase):
                 if fn != "sqrt":  # The singular derivative may prevent a solve, but must not escape.
                     self.assertTrue(r.is_optimal, r.message)
 
+    def test_cancelled_sines_do_not_hide_a_lost_term(self):
+        for error in (0, 1e-11):
+            p = run_gams(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{error}*(1-x)"
+                         "+1e9+1e5*(sin(y)-sin(y))=e=1e9; b.. y=e=1e9; Model m /all/; Solve m using cns;",
+                         check_only=True).solves[-1].problem
+            self.assertEqual(bool(complementarity_failures(p, [0, 1e9])), bool(error))
+
     def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
         context, result = solve(SAVING, "auglag")
         if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
@@ -488,6 +572,19 @@ class IPOPTUnitTests(unittest.TestCase):
             self.assertTrue(r.is_optimal, r.message)
             self.assertAlmostEqual(level(context, r, "y"), 1)
             self.assertAlmostEqual(r.objective_value, 0, places=5)
+
+    def test_price_of_remaining_room_at_a_narrow_bound(self):
+        context, r = solve("Positive Variables x,y; Variable z; Equation o; o..z=e=1e-3*x+sqr(y-2); "
+                           "x.up=1e-4; y.up=10; Model m /all/; Solve m using nlp min z;", "ipopt")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertLess(abs(r.objective_value), 1e-9)
+        for x in (0, 1e-7, 1e-5):
+            point = replace(r, primal=[1e-3*x, x, 2])
+            self.assertEqual(bool(registry._optimality_failure(context.solves[-1].problem, point)), x == 1e-5)
+        _, r = solve("Positive Variables q,t; Variable z; Equations o,b; o..z=e=q*(1+t)+1e-3*t; "
+                     "b..q*(1+t)=g=10; t.up=1e-4; q.l=10; Model m /all/; Solve m using nlp min z;", "ipopt")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(r.objective_value, 10, places=8)
 
     def test_returning_to_a_flat_start_does_not_confirm_a_saddle(self):
         _, r = solve("Variables x,y,z; Equations o,g; o.. z=e=-100*(sqr(y)*(sqr(1.5*x-y)-0.25*sqr(y))"

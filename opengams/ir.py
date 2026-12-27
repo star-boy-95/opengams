@@ -657,7 +657,10 @@ def _may_lose_coefficient(eq: EquationIR) -> bool:
 
 def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: Interval) -> bool:
     """Can a last-digit change in an unpinned coordinate bracket zero in the written row?"""
-    if residual[0] <= 0 <= residual[1] and middle(residual) is not None and _float_residual(eq, x) == 0:
+    # A wide enclosure can straddle zero even when its center reveals a lost term.
+    center = middle(residual)
+    if (residual[0] <= 0 <= residual[1] and center is not None and abs(center) <= 2.0**-49
+            and _float_residual(eq, x) == 0):
         return True
     # A coordinate cannot move if its unit vector is in the span of
     # the other affine rows, including rows that pin it only jointly.

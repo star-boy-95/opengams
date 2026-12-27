@@ -240,6 +240,9 @@ class SolveTimer:
     def remaining(self, problem: OptimizationProblem, iterations: int) -> Optional[OptimizationProblem]:
         return remaining(problem, self.started + (_compiled.get() - self.compiled), iterations)
 
+    def deadline(self, problem: OptimizationProblem) -> float:
+        return self.started + (_compiled.get() - self.compiled) + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
+
 
 class _Session:
     """Repeated IPOPT solves of one compiled problem under a shared time and iteration budget."""
@@ -1002,6 +1005,16 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
     return replace(problem, variables=variables, equations=rows), row, factor
 
 
+def _restore_objective(problem: OptimizationProblem, result: SolveResult, row: int, factor: float) -> None:
+    col = problem.objective_col
+    result.primal[col] /= factor
+    result.objective_value = result.primal[col]
+    result.equation_levels = [_equation_level(eq, result.primal) for eq in problem.equations]
+    result.duals = [lam if i == row else lam / factor for i, lam in enumerate(result.duals)]
+    # The objective variable and its bounds are scaled like the objective, so its own marginal is not
+    result.reduced_costs = [rc if j == col else rc / factor for j, rc in enumerate(result.reduced_costs)]
+
+
 def _variable_sizes(problem: OptimizationProblem, x: list[float]) -> dict[int, float]:
     """The size of each variable that is large enough for another unit to help. The objective keeps its own."""
     sizes = {v.col: max(abs(x[v.col]), abs(v.initial)) for v in problem.variables if v.col != problem.objective_col}
@@ -1117,13 +1130,7 @@ class IPOPTSolver(SolverBackend):
             if result.is_optimal or result.model_status == ModelStatus.UNBOUNDED:
                 result.message += f"; objective scaled by {factor:.0e}"
                 if result.primal:
-                    col = problem.objective_col
-                    result.primal[col] /= factor
-                    result.objective_value = result.primal[col]
-                    result.equation_levels = [_equation_level(eq, result.primal) for eq in problem.equations]
-                    result.duals = [lam if i == row else lam / factor for i, lam in enumerate(result.duals)]
-                    # The objective variable and its bounds are scaled like the objective, so its own marginal is not
-                    result.reduced_costs = [rc if j == col else rc / factor for j, rc in enumerate(result.reduced_costs)]
+                    _restore_objective(problem, result, row, factor)
                 return result
         if first.is_optimal:
             if first.solve_status == SolveStatus.NORMAL_COMPLETION:
