@@ -9,6 +9,10 @@ import base64
 import http.client
 import json
 import os
+import queue
+import shutil
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +21,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from opengams.errors import OpenGAMSError
 from opengams.manage.web import (
@@ -1216,6 +1221,137 @@ class TestManageUIAccessibilityAndStaticAssets(unittest.TestCase):
                     self.assertEqual(st, 200)
                     self.assertIn(expected_ct, hdrs.get("content-type", ""))
                     self.assertGreater(len(body), 100)
+
+
+# Runs in the page after app.js: what the user sees and what the page sends
+_PAGE_SCRIPT = """
+(async () => {
+  const el = (id) => document.getElementById(id), seen = {};
+  const until = async (done) => { while (!done()) await new Promise((r) => setTimeout(r, 20)); };
+  const shown = (id) => el(id).getClientRects().length > 0;
+  const change = (id, value, event) => { el(id).value = value; el(id).dispatchEvent(new Event(event, { bubbles: true })); };
+  const choose = (name) => {
+    const files = new DataTransfer();
+    files.items.add(new File(["PK\\x03\\x04"], name));
+    el("samFileInput").files = files.files;
+    el("samFileInput").dispatchEvent(new Event("change", { bubbles: true }));
+  };
+  const told = () => until(() => /^This run (will|cannot)/.test(el("runDataText").textContent));
+  await until(() => el("countrySelect").options.length > 1 && !el("runBtn").disabled);
+  await told();
+  seen.start = [shown("customSamPanel"), shown("customCountryCodeWrap"), el("runDataText").textContent];
+  change("countrySelect", "__CUSTOM__", "change");
+  choose("bad_syn.xlsx");
+  change("customCountryInput", "SYN", "input");
+  el("runBtn").click();
+  await until(() => shown("formErrorBanner"));
+  seen.bad = [el("formErrorBanner").textContent, el("samStatusHint").textContent];
+  choose("mine.xlsx");
+  change("toYearInput", "20x", "input");
+  el("runBtn").click();
+  await until(() => el("formErrorBanner").textContent.includes("year"));
+  change("toYearInput", "2030", "input");
+  await told();
+  seen.good = [shown("customSamPanel"), shown("customCountryCodeWrap"), el("runDataText").textContent];
+  el("runBtn").click();
+  await until(() => el("liveSamText").textContent);
+  seen.live = el("liveSamText").textContent;
+  // the run has its folder a moment after its start
+  await until(() => el("pastRunsList").textContent.includes("20261227-101112-SYN-abc123") || el("refreshRunsBtn").click());
+  seen.runs = el("pastRunsList").textContent.split("20261227-101112-SYN-abc123").length - 1;
+  await fetch("/api/sam/validate", { method: "POST", body: JSON.stringify({ seen }), headers: {
+    "Content-Type": "application/json",
+    "X-OpenGAMS-Manage-Token": document.querySelector('meta[name="opengams-manage-token"]').content } });
+})();
+"""
+
+
+class TestManagePageInBrowser(unittest.TestCase):
+    """What the page shows is what it sends."""
+
+    def test_run_uses_the_workbook_on_the_page(self) -> None:
+        names = ("chromium", "chromium-browser", "google-chrome", "chrome")
+        browser = next(filter(None, map(shutil.which, names)), None)
+        if browser is None:
+            self.skipTest("no Chromium browser installed")
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        project = _make_sample_project(Path(tmp.name))
+        static = Path(tmp.name, "static")
+        shutil.copytree(MANAGE_STATIC_DIR, static)
+        with open(static / "app.js", "a", encoding="utf-8") as script:
+            script.write(_PAGE_SCRIPT)
+        used: list[dict[str, Any]] = []
+        done = threading.Event()
+        self.addCleanup(done.set)
+
+        def run(project_dir: Path, **choices: Any) -> dict[str, Any]:
+            used.append(choices)
+            run_id = "20261227-101112-SYN-abc123"
+            (project_dir / "runs" / run_id).mkdir()
+            choices["progress_callback"]({"event": "run_started", "run_id": run_id, "message": "Starting"})
+            done.wait(60)
+            return {"status": "completed"}
+
+        def check(path: Path) -> dict[str, Any]:
+            return {"valid": "bad_syn" not in path.name, "issues": []}
+
+        app = ManageWebApp(project, preflight_fn=_ok_preflight, validate_sam_fn=check, run_project_fn=run)
+        info = app.get_project_info()
+        app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        told: queue.Queue[dict[str, Any]] = queue.Queue()
+        validate = app.validate_sam
+
+        def validate_or_tell(payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            if "seen" not in payload:
+                return validate(payload)
+            told.put(payload["seen"])
+            return 200, {}
+
+        app.validate_sam = validate_or_tell  # type: ignore[method-assign]
+        with mock.patch("opengams.manage.web.STATIC_DIR", static), _RunningServer(project, app=app) as srv:
+            page = subprocess.Popen(
+                [browser, "--headless=new", "--no-sandbox", "--disable-gpu", f"--user-data-dir={tmp.name}/profile",
+                 f"http://127.0.0.1:{srv.port}/"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                seen = told.get(timeout=60)  # it comes as soon as the page is through, however long that takes
+            finally:
+                done.set()
+                page.terminate()
+                page.wait()
+        self.assertEqual(seen["start"][:2], [False, False])
+        self.assertIn("no SAM of your own", seen["start"][2])
+        self.assertIn("no run was started", seen["bad"][0])
+        self.assertIn("bad_syn.xlsx cannot be used", seen["bad"][1])
+        self.assertEqual(seen["good"][:2], [True, True])
+        self.assertRegex(seen["good"][2], r"country SYN, \S*mine\S*\.xlsx")
+        self.assertEqual(len(used), 1)
+        self.assertIn("mine", Path(used[0]["sam_path"]).name)
+        self.assertEqual((used[0]["country"], used[0]["to_year"]), ("SYN", 2030))
+        self.assertIn("mine", seen["live"])
+        self.assertEqual(seen["runs"], 1, "a running run is listed once")
+
+
+class TestStartMessage(unittest.TestCase):
+    def test_start_message_reaches_a_file_at_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = _make_sample_project(Path(tmp))
+            for command in (["studio"], ["manage", "ui", str(project)]):
+                with self.subTest(command=command):
+                    server = subprocess.Popen(
+                        [sys.executable, "-m", "opengams", *command, "--port", "0", "--no-open"], cwd=REPO_ROOT,
+                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                    )
+                    killer = threading.Timer(30, server.kill)
+                    killer.start()
+                    try:
+                        assert server.stdout is not None
+                        self.assertIn("http://127.0.0.1:", server.stdout.readline())
+                    finally:
+                        killer.cancel()
+                        server.kill()
+                        server.communicate()
 
 
 class TestStudioSandboxNotWeakened(unittest.TestCase):

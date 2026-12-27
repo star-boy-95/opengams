@@ -462,6 +462,16 @@ def _extract_provenance_summary(
     return country, run_id, og_ver, pinned, manifest, ipopt_str, source_mode
 
 
+def _sam_read(provenance: Mapping[str, Any]) -> str:
+    """What SAM the baseline read, with the checksum of the file, or nothing if the run did not record it."""
+    settings = provenance.get("settings")
+    read = settings.get("sam_read") if isinstance(settings, Mapping) else None
+    if not isinstance(read, Mapping) or not read.get("text"):
+        return ""
+    digest = f" (SHA-256 of {read['file']} in the run folder: {str(read['sha256'])[:12]}…)" if read.get("sha256") else ""
+    return f"{read['text']}{digest}"
+
+
 def _build_sheet_tables(
     verification: VerificationReport,
     dataset: Mapping[str, Any],
@@ -477,6 +487,7 @@ def _build_sheet_tables(
         ["OpenGAMS MANAGE Run Summary", ""],
         ["Overall Verification Status", verification.overall_status],
         ["Country", country],
+        ["SAM", _sam_read(provenance) or "—"],
         ["Run ID", run_id],
         ["OpenGAMS Version", og_ver],
         ["Report Generated (UTC)", now_iso],
@@ -743,6 +754,8 @@ def _render_markdown(
         f"**OpenGAMS:** `{og_ver}`",
         "",
     ]
+    if sam := _sam_read(provenance):
+        lines += [f"**SAM:** {sam}", ""]
 
     # Prominent Do Not Use / Caveats box
     lines.append("## Do Not Use / Caveats")
@@ -1069,6 +1082,7 @@ def _render_html(
     <div>
       <h1>MANAGE Run Summary &mdash; {_h(country)}</h1>
       <p class="meta-line">Run ID: <code>{_h(run_id)}</code> &middot; OpenGAMS <code>{_h(og_ver)}</code></p>
+      <p class="meta-line">SAM: {_h(_sam_read(provenance) or "—")}</p>
     </div>
     <div class="badge {badge_class}" aria-label="Overall verification status {_h(status_upper)}">{_h(status_upper)}</div>
   </header>

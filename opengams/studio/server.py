@@ -570,7 +570,7 @@ def run_studio_server(
             )
         elif allowed_hosts:
             print(f"Allowed Host headers: {', '.join(sorted(server.allowed_hosts))}")
-    print(f"OpenGAMS Studio & MIRO running at {url}  (Press Ctrl+C to stop)")
+    print(f"OpenGAMS Studio & MIRO running at {url}  (Press Ctrl+C to stop)", flush=True)
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
     try:

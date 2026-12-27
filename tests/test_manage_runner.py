@@ -872,6 +872,51 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         with self.assertRaises(TrustError):
             run_project(self.project, resume_dir=finished, trust_callback=lambda prompt: False, **options)
 
+    def test_what_is_accepted_and_what_is_recorded_come_from_one_reading(self) -> None:
+        """Files that change back while they are read are not accepted by one reading and recorded by another."""
+        from opengams.manage.runner import _compute_workspace_manifest_sha256
+
+        run_dir = self._interrupt_in_baseline(**self.options)
+        model, state_file, read = self.project / "model", run_dir / STATE_FILENAME, Path.read_bytes
+        self._leave_system_files(model)
+        self._leave_system_files(run_dir / "workspace")
+        old = compute_manifest_sha256(model, system_files=True)
+        state = json.loads(state_file.read_text())
+        state["manifest_sha256"] = old  # as 0.4.1 did
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir, system_files=True)
+        state_file.write_text(json.dumps(state))
+
+        def resume(trust_model: bool = True) -> Any:
+            return run_project(self.project, resume_dir=run_dir, **dict(self.options, trust_model=trust_model))
+
+        def consent() -> None:
+            record_trust(self.project, pinned_commit="4de012a", manifest_sha256=old)
+            ensure_trusted(self.project, pinned_commit="4de012a", model_dir=model, trust_callback=lambda prompt: False)
+
+        for folder, call, error in (
+            (model, consent, "consent declined"),
+            (model, resume, "model manifest changed since the run started"),
+            (run_dir / "workspace", resume, "workspace files inside .* were modified"),
+        ):
+            file = folder / "sectors.inc"
+            good = file.read_bytes()
+            file.write_bytes(good + b"* changed\n")
+
+            def then_change_back(path: Path) -> bytes:
+                data = read(path)
+                if path == file.resolve():
+                    file.write_bytes(good)
+                return data
+
+            with self.subTest(error), mock.patch.object(Path, "read_bytes", then_change_back):
+                with self.assertRaisesRegex(OpenGAMSError, error):
+                    call()
+            file.write_bytes(good)
+        record_trust(self.project, pinned_commit="4de012a", manifest_sha256=old)
+        for _ in range(2):
+            self.assertEqual(resume(trust_model=False).status, "completed")
+            self.assertEqual(json.loads(state_file.read_text())["manifest_sha256"], compute_manifest_sha256(model))
+
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_links_to_folders_above_and_a_run_by_two_names(self) -> None:
         root = self.project.resolve() / "root"
@@ -1056,10 +1101,10 @@ $endif
             "for name in ('SIGTERM', 'SIGHUP'):\n"
             "    if hasattr(signal, name): signal.signal(getattr(signal, name), signal.SIG_DFL)\n"
             # Windows cannot send Ctrl-C to a single process, so a line of input stands for it there.
-            "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\ntry:\n"
-            f"    code = main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
-            "          '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
-            "except KeyboardInterrupt:\n    print('stopped', file=sys.stderr, flush=True)\n    keys.join()\n    raise\nsys.exit(code)\n"
+            "keys = threading.Thread(target=lambda: [_thread.interrupt_main() for _ in sys.stdin])\nkeys.start()\n"
+            f"code = main(['manage', 'run', {str(self.project)!r}, '--country', 'SYN', '--to', '2015', '-j', '2',\n"
+            "             '--scenarios', 'one,two,three', '--trust-model', '--skip-preflight'])\n"
+            "if code == 130: print('stopped', file=sys.stderr, flush=True)\nkeys.join()\nsys.exit(code)\n"
         )
         temporary = self.project / "temporary"
         temporary.mkdir()
@@ -1139,6 +1184,19 @@ $endif
         with mock.patch("opengams.manage.workers.subprocess.run", return_value=listing):
             self.assertEqual(_programs(lock), "scenario:one (process 11)")
 
+    def _lines_before(self, stream: Any, last: str) -> list[str]:
+        lines = []
+        for line in stream:
+            if line == last:
+                return lines
+            lines.append(line)
+        self.fail("The program ended too early:\n" + "".join(lines))
+
+    def test_reading_the_output_ends_with_the_program(self) -> None:
+        self.assertEqual(self._lines_before(io.StringIO("a\nstopped\n"), "stopped\n"), ["a\n"])
+        with self.assertRaisesRegex(AssertionError, "ended too early:\nTraceback"):
+            self._lines_before(io.StringIO("Traceback\n"), "stopped\n")
+
     def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
         run, pids = self._start_blocked_run()
         self._ctrl_c(run)
@@ -1147,10 +1205,13 @@ $endif
         self.assertIn("scenario:one, scenario:two to finish; the results are kept", message)
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
-        self.assertIn("stopped\n", run.stderr)
-        self._wait_until(lambda: not any(map(self._alive, pids)))
+        rest = self._lines_before(run.stderr, "stopped\n")
+        self.assertFalse(any(map(self._alive, pids)))
         run.communicate(timeout=30)
-        self.assertEqual(run.returncode, 0xC000013A if os.name == "nt" else -signal.SIGINT)
+        self.assertEqual(run.returncode, 130)
+        self.assertNotIn("Traceback", "".join(rest))
+        self.assertIn("Stopped. To go on with the steps that are left: opengams manage run ", rest[-1])
+        self.assertIn(" --resume ", rest[-1])
         self.assertFalse((self.project / "three.pids").exists())
         self.assertEqual(list((self.project / "temporary").glob("opengams-*")), [])  # solver libraries leave others
         run_dir, = (self.project / "runs").iterdir()
@@ -1762,6 +1823,7 @@ $endif
 
         reference = self.project / "reference"
         reference.mkdir()
+        (reference / "macro.csv").write_text("variable,year,value\n", encoding="utf-8")
         options = dict(self.options, to_year=2015)
         for error, status in ((KeyboardInterrupt, "interrupted"), (MemoryError, "failed")):
             with mock.patch.object(runner, "_invoke_reports", side_effect=error), self.assertRaises(error):

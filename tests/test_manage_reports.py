@@ -758,6 +758,51 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
             with self.assertRaises(OpenGAMSError):
                 validate_sam_workbook(path, balance_tol=tol)
 
+    def test_balance_check_does_not_depend_on_the_unit(self) -> None:
+        import openpyxl
+
+        source = self._create_syn_sam()
+        path = source.with_name("scaled.xlsx")
+        for unit in (1e-6, 1.0, 1e9):
+            for share, valid, note in ((1e-12, True, False), (1e-6, True, True), (1e-3, False, False)):
+                wb = openpyxl.load_workbook(source)
+                cells = [c for row in wb["SAM"].iter_rows(min_row=2, min_col=2) for c in row if isinstance(c.value, (int, float)) and c.value]
+                for cell in cells:
+                    cell.value *= unit
+                max(cells, key=lambda c: c.value).value *= 1 + share
+                wb.save(path)
+                wb.close()
+                with self.subTest(unit=unit, share=share):
+                    report = validate_sam_workbook(path)
+                    self.assertEqual((report.valid, [i.code for i in report.warnings]), (valid, ["rounding"] * note))
+                    if note:
+                        self.assertIn(f"The largest difference is {report.max_imbalance:.6g}", report.format_text())
+                    # no model of its own stands behind this form, so the option decides alone
+                    self.assertTrue(validate_sam_workbook(path, balance_tol=report.max_imbalance).valid)
+                    self.assertFalse(validate_sam_workbook(path, balance_tol=report.max_imbalance / 2).valid and note)
+
+    def test_balance_check_accepts_rounded_numbers_in_small_accounts(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        source = openpyxl.load_workbook(path)
+        ws = source["SAM"]
+        for row in ws.iter_rows(min_row=2, min_col=2, max_row=ws.max_row, max_col=ws.max_column):
+            for cell in row:
+                cell.value = None
+        for largest, received, paid, valid in (
+            (61.235, 0.013, 0.012, True), (61.235, 0.014, 0.012, False),  # billions
+            (1_000_000, 13, 12, True), (1_000_000, 14, 12, False),
+            (100, 13, 12, False),  # rounded, too, but not small in this economy
+        ):
+            ws["C2"], ws["B3"], ws["E4"], ws["D5"] = largest, largest, received, paid
+            source.save(path)
+            with self.subTest(largest=largest, received=received):
+                report = validate_sam_workbook(path)
+                self.assertEqual("imbalance" not in [i.code for i in report.errors], valid, report.format_text())
+                self.assertEqual("rounding" in [i.code for i in report.warnings], valid)
+        source.close()
+
     def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
         import openpyxl
 

@@ -138,10 +138,11 @@ def collect_input_hashes(
     *,
     model_dir: Optional[Union[Path, str]] = None,
     extra_files: Sequence[Union[Path, str]] = (),
+    model_files: Optional[Mapping[str, dict[str, Any]]] = None,
 ) -> dict[str, dict[str, Any]]:
-    """Compute SHA-256 and byte sizes for project config, model files, and extra inputs."""
+    """Compute SHA-256 and byte sizes for project config, model files (unless ``model_files`` has them), and extra inputs."""
     proj = Path(project_dir).resolve()
-    entries: dict[str, dict[str, Any]] = {}
+    entries: dict[str, dict[str, Any]] = {f"model/{name}": entry for name, entry in (model_files or {}).items()}
 
     def _record(label: str, file_path: Path) -> None:
         if not file_path.is_file():
@@ -163,7 +164,7 @@ def collect_input_hashes(
             _record(config_name, cfg)
 
     mdir = Path(model_dir).resolve() if model_dir is not None else (proj / "model").resolve()
-    if mdir.is_dir():
+    if model_files is None and mdir.is_dir():
         for dirpath, dirnames, filenames in os.walk(mdir, followlinks=False):
             dirnames[:] = sorted(d for d in dirnames if d not in _IGNORED_DIRS)
             cur = Path(dirpath)
