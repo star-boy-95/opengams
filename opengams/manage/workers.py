@@ -24,7 +24,6 @@ import time
 import traceback
 from collections import deque
 from contextlib import ExitStack, contextmanager, suppress
-from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional
 
@@ -33,8 +32,7 @@ from opengams.manage import runner
 
 logger = logging.getLogger(__name__)
 
-FOLDER = ".opengams-parallel"  # inside the run folder; locks and results that are not published yet
-_held_run: ContextVar[Optional[Path]] = ContextVar("_held_run", default=None)
+FOLDER = ".opengams-lock"  # inside the run folder while a call works on it; locks and unpublished results
 
 # The module search path comes from the parent, so that nothing in the current folder is imported by accident.
 _START = "import sys; sys.path[:] = sys.argv[2:]; from opengams.manage.workers import _main; _main(sys.argv[1])"
@@ -45,7 +43,7 @@ _OWN_GROUP: dict[str, Any] = (
 
 
 def _lock(path: Path) -> Optional[int]:
-    """Lock a file until its descriptor is closed or this process ends; None if another process holds the lock."""
+    """Lock a file until its descriptor is closed or this process ends; None if another call holds the lock."""
     descriptor = os.open(path, os.O_RDWR | os.O_CREAT)
     try:
         if os.name == "nt":
@@ -57,11 +55,18 @@ def _lock(path: Path) -> Optional[int]:
             import fcntl
 
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except (BlockingIOError, PermissionError):
+            if not os.path.samestat(os.fstat(descriptor), os.stat(path)):
+                raise FileNotFoundError(path)  # the last holder has just removed it
+    except BaseException as exc:
         os.close(descriptor)
-        return None
-    os.lseek(descriptor, 0, os.SEEK_END)
-    os.write(descriptor, f"\n{os.getpid()}".encode())
+        if isinstance(exc, (BlockingIOError, PermissionError)):
+            return None
+        if isinstance(exc, OSError) and not isinstance(exc, FileNotFoundError):
+            raise runner.RunnerError(f"The disk of {path.parent.parent} has no file locks ({exc}). Run without -j.") from exc
+        raise
+    with suppress(OSError):  # only messages need it
+        os.lseek(descriptor, 0, os.SEEK_END)
+        os.write(descriptor, f"\n{os.getpid()}".encode())
     return descriptor
 
 
@@ -130,22 +135,32 @@ def _programs(lock: Path) -> str:
 
 
 @contextmanager
-def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
-    """Keep other calls out of a run, once nothing of an earlier, killed one can still write there."""
-    run_dir = run_dir.resolve()
-    if _held_run.get() == run_dir:  # by the caller already
-        yield
-        return
+def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[None]:
+    """Keep every other call out of a run, once nothing of an earlier, killed one can still write there."""
     folder = run_dir / FOLDER
-    folder.mkdir(exist_ok=True)
-    parent = folder / "parent.lock"
-    held = _lock(parent)
-    if held is None:
-        process = "".join(_read(parent).split()[-1:]) or "unknown"
-        raise runner.RunnerError(f"OpenGAMS already works on {run_dir} (process {process}).")
-    try:
+    own = folder / "run.lock"
+    fresh = not folder.exists()
+    with ExitStack() as stack:
+        while True:
+            try:
+                with suppress(FileExistsError):
+                    folder.mkdir(parents=True)
+                held = _lock(own)
+                break
+            except FileNotFoundError:  # the last holder is removing the folder
+                continue
+            except (OSError, runner.RunnerError) as exc:
+                if fresh:
+                    _remove(own)
+                if jobs > 1 or isinstance(exc, OSError):
+                    raise
+                yield  # without a lock, as OpenGAMS 0.4.1
+                return
+        if held is None:
+            raise runner.RunnerError(f"OpenGAMS already works on {run_dir} (process {''.join(_read(own).split()[-1:])}).")
+        stack.callback(_remove, own, held)
         deadline = time.monotonic() + seconds
-        for path in set(folder.glob("*.lock")) - {parent}:
+        for path in (folder / name for name in os.listdir(folder) if name.endswith(".lock") and name != own.name):
             while (free := _lock(path)) is None:
                 if time.monotonic() > deadline:
                     raise runner.RunnerError(
@@ -153,18 +168,29 @@ def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
                     )
                 time.sleep(0.05)
             os.close(free)
-        token = _held_run.set(run_dir)
-        try:
-            yield
-        finally:
-            _held_run.reset(token)
-            shutil.rmtree(folder, ignore_errors=True)
-    finally:
-        os.close(held)
-        if os.name == "nt":  # it kept the open file; if the next caller has opened it already, it stays
+        stack.callback(_empty, folder, own.name)
+        yield
+
+
+def _empty(folder: Path, but: str) -> None:
+    """Remove all but the lock, which ``_remove`` takes away in one step: after that, it can be the one of the next call."""
+    for path in folder.glob("*"):
+        if path.name != but:
+            shutil.rmtree(path, ignore_errors=True)
             with suppress(OSError):
-                parent.unlink()
-                folder.rmdir()
+                path.unlink()
+
+
+def _remove(own: Path, held: Optional[int] = None) -> None:
+    """Give up the lock of a run, and leave nothing behind but what others still need."""
+    with suppress(OSError):  # before anybody else can get the lock
+        own.unlink()
+    if held is not None:
+        os.close(held)
+    with suppress(OSError):
+        if os.name == "nt":  # which keeps an open file, also the one of the next call
+            own.unlink()
+        own.parent.rmdir()
 
 
 def copy_scratch(source: str, target: Path) -> None:
@@ -196,7 +222,7 @@ class Workers:
     """
 
     def __init__(self, run_dir: Path, jobs: int, on_event: Callable[[Any], Any]) -> None:
-        self.folder = run_dir / FOLDER  # removed at the end
+        self.folder = run_dir / FOLDER  # of the caller, who holds the run
         self._jobs = jobs
         self._on_event = on_event
         self._waiting: deque[tuple[str, bytes]] = deque()
@@ -209,8 +235,6 @@ class Workers:
         self._caller_handler: Any = None
 
     def __enter__(self) -> Workers:
-        self._stack = ExitStack()
-        self._stack.enter_context(hold_run(self.folder.parent))
         self._scratch = tempfile.TemporaryDirectory(prefix="opengams-", ignore_cleanup_errors=True)
         return self
 
@@ -354,7 +378,6 @@ class Workers:
             if self._caller_handler and signal.getsignal(signal.SIGINT) == self._interrupt:
                 signal.signal(signal.SIGINT, self._caller_handler)
             self._scratch.cleanup()
-            self._stack.close()
 
 
 def _restore(text: str, trace: str, step_result: Any, content: bytes) -> BaseException:

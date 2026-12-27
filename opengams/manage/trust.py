@@ -532,6 +532,9 @@ def ensure_trusted(
     if status.trusted:
         rec = load_trust_record(proj)
         assert rec is not None
+        if rec.manifest_sha256 != status.manifest_sha256:  # the digest of 0.4.1, with files of the system
+            rec = record_trust(proj, pinned_commit=pinned_commit, manifest_sha256=status.manifest_sha256,
+                               method=rec.method, summary=rec.summary)
         return rec
 
     live_hash = status.manifest_sha256

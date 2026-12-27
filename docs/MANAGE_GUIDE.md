@@ -99,7 +99,7 @@ Your model gives the same results either way, except in the cases listed under "
 
 **If a scenario fails.** Scenarios already running are allowed to finish, and no new ones start. Results are saved in the order of your list, so a later scenario may have run without its results being kept. `--resume` keeps the saved scenarios and runs the others again. Anything they write outside the run folder is then written again.
 
-**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`. While a run with `-j` still works, a second call for the same run stops with a message.
+**To stop a run,** press Ctrl-C once: no new scenario starts, and OpenGAMS waits for the running ones, which can take a while. Press Ctrl-C again to end them at once. Continue later with `--resume`. While a run still works, with or without `-j`, a second call for the same run stops with a message. For this, the run folder has a folder `.opengams-lock` until the run ends; do not delete it. If your disk has no file locks, as on some network drives, run without `-j`.
 
 **Temporary files.** Each scenario and each draw gets its own copy of the files that data preparation and the baseline left in GAMS's scratch folder (`%gams.scrdir%`). These files are gone when OpenGAMS ends, with or without `-j`, so a run that you continue with `--resume` no longer has them.
 

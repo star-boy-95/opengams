@@ -8,10 +8,12 @@ fast with zero third-party dependencies.
 from __future__ import annotations
 
 import _thread
+import contextlib
 import errno
 import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -828,6 +830,8 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
             (run_dir / STATE_FILENAME).write_text(json.dumps(state))
             for _ in range(2):
                 self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+        self._leave_system_files(model)  # the new digests were recorded, so that this does not count
+        self.assertEqual(run_project(self.project, resume_dir=finished, **options).status, "completed")
         (model / "sectors.inc").write_text(SYNTHETIC_INC + "* changed\n")
         with self.assertRaises(TrustError):
             run_project(self.project, resume_dir=finished, trust_callback=lambda prompt: False, **options)
@@ -856,8 +860,9 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         (copy / "again" / "active").symlink_to("b")
         self.assertEqual([(copy / "again" / name).read_text() for name in ("x", "far")], ["b", "b"])
         (self.project / "same").symlink_to(root)
-        with hold_run(root), hold_run(self.project / "same"):
-            pass
+        with hold_run(root), self.assertRaisesRegex(RunnerError, "already works on"):
+            with hold_run(self.project / "same"):
+                pass
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
     def test_scenarios_work_on_copies_of_the_scratch_folder(self) -> None:
@@ -1217,19 +1222,101 @@ $endif
                          ["scenario_one.gdx", "scenario_three.gdx", "scenario_two.gdx"])
         self.assertFalse((run_dir / FOLDER).exists())
 
-    def test_a_run_stays_held_until_its_final_state(self) -> None:
-        from opengams.manage.workers import _lock
+    def test_every_public_call_holds_its_run_until_all_is_written(self) -> None:
+        from opengams.manage import runner
 
-        locks = []
+        options = dict(self.options, to_year=2015)
+        write = runner._atomic_write_json
+        refused = []
 
-        def look(event: ProgressEvent) -> None:
-            if event.event in ("step_started", "sensitivity_started", "reports_started"):
-                run_dir, = (self.project / "runs").iterdir()
-                locks.append(_lock(run_dir / FOLDER / "parent.lock"))
+        def try_others(*_: Any) -> None:
+            """Every second call is refused, also one from a callback of the first."""
+            run_dir, = (self.project / "runs").iterdir()
+            for jobs in (1, 2):
+                with self.assertRaisesRegex(RunnerError, rf"already works on .* \(process {os.getpid()}\)"):
+                    run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
+                with self.assertRaisesRegex(RunnerError, "already works on"):
+                    run_sam_sensitivity(self.project, run_dir, baseline_gdx=run_dir / "outputs" / "baseline.gdx", jobs=jobs)
+            refused.append(json.loads((run_dir / STATE_FILENAME).read_text())["status"])
 
-        run_project(self.project, scenarios=("one",), jobs=2, sam_sensitivity=True, sensitivity_perturbations=1,
-                    progress_callback=look, **dict(self.options, to_year=2015))
-        self.assertEqual(locks, [None] * 5)
+        def write_and_try(path: Path, content: Any) -> None:
+            write(path, content)
+            if path.exists() and path.parent.name != "project":
+                try_others()
+
+        for jobs in (1, 2):
+            shutil.rmtree(self.project / "runs", ignore_errors=True)
+            refused.clear()
+            with mock.patch.object(runner, "_atomic_write_json", write_and_try):
+                result = run_project(self.project, scenarios=("one",), jobs=jobs, sam_sensitivity=True,
+                                     sensitivity_perturbations=1, progress_callback=try_others, **options)
+            self.assertGreater(len(refused), 10)
+            self.assertEqual([p.name for p in result.run_dir.glob(".*")], [])
+
+            refused.clear()
+            with mock.patch.object(runner, "_atomic_write_json", write_and_try):
+                run_sam_sensitivity(self.project, result.run_dir, baseline_gdx=result.baseline_gdx, country="SYN",
+                                    to_year=2015, num_perturbations=1, jobs=jobs, progress_callback=try_others)
+            self.assertEqual(set(refused[1:-2]), {"running"})  # from the first change to the report
+            self.assertEqual(refused[-1], "completed")
+            self.assertEqual([p.name for p in result.run_dir.glob(".*")], [])
+
+    def test_disk_without_locks_or_space(self) -> None:
+        options = dict(self.options, to_year=2015, scenarios=("one", "two"))
+        name = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        used = []
+
+        def no_locks(descriptor: int, *_: Any) -> None:
+            used.append(descriptor)
+            raise OSError(errno.ENOLCK, "No locks available")
+
+        with mock.patch(name, no_locks):
+            with self.assertRaisesRegex(RunnerError, "has no file locks .* Run without -j"):
+                run_project(self.project, jobs=2, **options)
+            with self.assertRaises(OSError):
+                os.fstat(used[0])
+            self.assertEqual(list((self.project / "runs").iterdir()), [])
+            run_dir = run_project(self.project, **options).run_dir
+            with self.assertRaisesRegex(RunnerError, "has no file locks"):
+                run_project(self.project, resume_dir=run_dir, jobs=2, **options)
+            self.assertFalse((run_dir / FOLDER).exists())
+            self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+            self.assertFalse((run_dir / FOLDER).exists())
+        with mock.patch("opengams.manage.workers.os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+            self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
+        self.assertEqual(run_project(self.project, resume_dir=run_dir, jobs=2, **options).status, "completed")
+
+    def test_only_one_call_at_a_time_holds_a_run(self) -> None:
+        from opengams.manage.workers import hold_run
+
+        holders, most, errors = [], [], []
+
+        def hold_often() -> None:
+            try:
+                for _ in range(300):
+                    with contextlib.suppress(RunnerError), hold_run(self.project):
+                        holders.append(1)
+                        most.append(len(holders))
+                        holders.pop()
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=hold_often) for _ in range(3)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual((errors, max(most)), ([], 1))
+        self.assertFalse((self.project / FOLDER).exists())
+
+    def test_unreadable_lock_folder_is_not_taken_for_empty(self) -> None:
+        from opengams.manage.workers import hold_run
+
+        with mock.patch("os.listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")):
+            with self.assertRaises(PermissionError), hold_run(self.project):
+                pass
+        with hold_run(self.project):
+            pass
 
     def test_two_quick_ctrl_c_end_the_workers(self) -> None:
         from opengams.manage import runner

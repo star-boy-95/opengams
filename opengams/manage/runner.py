@@ -27,9 +27,9 @@ import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
-from functools import partial
+from functools import partial, wraps
 from pathlib import Path
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.exchange import open_data
@@ -64,7 +64,7 @@ from opengams.manage.trust import (
     raise_unreadable,
     revoke_trust,
 )
-from opengams.manage.workers import FOLDER, Workers, hold_run
+from opengams.manage.workers import Workers, hold_run
 from opengams.solvers.registry import solve_problem
 
 STATE_FILENAME = "state.json"
@@ -1605,6 +1605,21 @@ def _run_sensitivity_draw(
     }, pert_outputs
 
 
+_Function = TypeVar("_Function", bound=Callable[..., Any])
+
+
+def _holds_run(function: _Function) -> _Function:
+    """Every public call holds the run it works on, from its call of ``_hold`` until it returns."""
+    @wraps(function)
+    def call(*args: Any, **options: Any) -> Any:
+        with ExitStack() as stack:
+            options.setdefault("_hold", lambda *run: stack.enter_context(hold_run(*run)))
+            return function(*args, **options)
+
+    return call  # type: ignore[return-value]
+
+
+@_holds_run
 def run_sam_sensitivity(
     project_dir: Union[Path, str],
     run_dir: Union[Path, str],
@@ -1623,6 +1638,7 @@ def run_sam_sensitivity(
     progress_callback: Optional[Callable[[ProgressEvent], Any]] = None,
     run_id: str = "",
     jobs: int = 1,
+    _hold: Any = None,
 ) -> SamSensitivityReport:
     """Probe flat-valley SAM sensitivity with deterministic near-optimal perturbations.
 
@@ -1633,8 +1649,9 @@ def run_sam_sensitivity(
     ``threshold`` (default 5%) as an informational data-flatness finding (never an error).
     """
     _validate_jobs(jobs)
-    proj_info = _resolve_project_info(project_dir)
     rdir = Path(run_dir).resolve()
+    _hold(rdir, jobs)
+    proj_info = _resolve_project_info(project_dir)
     base_gdx_path = Path(baseline_gdx).resolve()
     if not base_gdx_path.is_file():
         raise RunnerError(f"Baseline GDX not found for SAM sensitivity: {base_gdx_path}")
@@ -1678,6 +1695,14 @@ def run_sam_sensitivity(
             elapsed_seconds=0.0,
         ),
     )
+
+    state_path = rdir / STATE_FILENAME
+    state: Any = None
+    with suppress(OSError, ValueError):
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+    finished = isinstance(state, dict) and state.get("status") == "completed"  # not while its draws change
+    if finished:
+        _atomic_write_json(state_path, {**state, "status": "running"})
 
     sens_root = rdir / "sensitivity"
     sens_root.mkdir(parents=True, exist_ok=True)
@@ -1809,6 +1834,8 @@ def run_sam_sensitivity(
         summary=summary,
     )
     _atomic_write_json(rdir / SENSITIVITY_FILENAME, report.to_dict())
+    if finished:
+        _atomic_write_json(state_path, state)
 
     _emit_progress(
         progress_callback,
@@ -1891,6 +1918,7 @@ def _invoke_reports(
     return verification, artifacts
 
 
+@_holds_run
 def run_project(
     project_dir: Union[Path, str],
     *,
@@ -1911,6 +1939,7 @@ def run_project(
     sensitivity_threshold: float = DEFAULT_SENSITIVITY_THRESHOLD,
     sensitivity_perturbations: int = DEFAULT_SENSITIVITY_PERTURBATIONS,
     sensitivity_epsilon: float = DEFAULT_SENSITIVITY_EPSILON,
+    _hold: Any = None,
 ) -> RunResult:
     """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one)."""
     _validate_jobs(jobs)
@@ -1938,6 +1967,7 @@ def run_project(
         state_path = cand_resume / STATE_FILENAME
         if not cand_resume.is_dir() or not state_path.is_file() or state_path.is_symlink():
             raise RunnerError(f"Cannot resume: missing run directory or {STATE_FILENAME} in {resume_dir}")
+        _hold(cand_resume, jobs)
         try:
             loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -2050,9 +2080,6 @@ def run_project(
                 f"Cannot resume run {run_id}: model manifest changed since the run started "
                 f"({str(prior_manifest)[:12]} != {live_manifest_sha256[:12]}). Start a new run instead."
             )
-        if (run_dir / FOLDER).exists():
-            with hold_run(run_dir):  # waits for what an earlier run left
-                pass
         workspace_dir = run_dir / "workspace"
         if not workspace_dir.is_dir():
             _copy_clean_workspace(project.model_dir, workspace_dir)
@@ -2079,6 +2106,12 @@ def run_project(
     else:
         _check_scenario_names(project.runs_dir, safe_scenarios)
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
+        try:
+            _hold(run_dir, jobs)
+        except BaseException:
+            with suppress(OSError):
+                run_dir.rmdir()
+            raise
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
         _copy_clean_workspace(project.model_dir, workspace_dir)
@@ -2230,8 +2263,6 @@ def run_project(
 
     workers: Optional[Workers] = None
     with ExitStack() as stack:
-        if jobs > 1:
-            stack.enter_context(hold_run(run_dir))
         for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
             prior = completed_checkpoint(step_name)
             if prior is not None:
@@ -2404,115 +2435,116 @@ def run_project(
                 )
                 raise
 
-        if state.get("status") != "running":  # a resumed run whose steps are complete; its other files change from here on
-            state["status"] = "running"
-            state.pop("completed_at", None)
-            _atomic_write_json(run_dir / STATE_FILENAME, state)
-
-        # 6. Optional flat-valley SAM sensitivity (informational finding only)
-        sensitivity_report: Optional[SamSensitivityReport] = None
-        if sam_sensitivity and baseline_gdx is not None and baseline_gdx.is_file():
-            if sam_mode == "manage_bridge":
-                sensitivity_report = SamSensitivityReport(
-                    status="skipped",
-                    threshold=float(sensitivity_threshold),
-                    epsilon=float(sensitivity_epsilon),
-                    num_perturbations=int(sensitivity_perturbations),
-                    summary=(
-                        "SAM balancing sensitivity was skipped because a pre-built MANAGE-WB bridge "
-                        "workbook was supplied via --sam (the GTAP SAM balancing step is not executed "
-                        "in bridge mode, so perturbing GTAP data would not reflect the supplied bridge)."
-                    ),
-                )
-                _atomic_write_json(run_dir / SENSITIVITY_FILENAME, sensitivity_report.to_dict())
-            else:
-                sensitivity_report = run_sam_sensitivity(
-                    proj_path,
-                    run_dir,
-                    baseline_gdx=baseline_gdx,
-                    country=safe_country,
-                    to_year=safe_to_year,
-                    sam_path=resolved_sam,
-                    num_perturbations=sensitivity_perturbations,
-                    epsilon=sensitivity_epsilon,
-                    threshold=sensitivity_threshold,
-                    progress_callback=progress_callback,
-                    run_id=run_id,
-                    jobs=jobs,
-                )
-
-        # 7. Write full provenance.json
-        provenance = build_provenance(
-            run_id=run_id,
-            project_dir=proj_path,
-            pinned_commit=project.pinned_commit,
-            manifest_sha256=live_manifest_sha256,
-            input_hashes=input_hashes,
-            settings=resolved_settings,
-            steps={k: v.to_dict() for k, v in step_results.items()},
-            created_at=created_at,
-            applied_patches=project.applied_patches,
-            source_mode=project.source_mode,
-            ipopt_info=ipopt_info,
-            sam_sensitivity=sensitivity_report.to_dict() if sensitivity_report else None,
-        )
-        provenance_path = write_provenance(run_dir, provenance)
-
-        # 8. Invoke automated checks and reports with explicit target_years
-        _emit_progress(
-            progress_callback,
-            ProgressEvent(
-                event="reports_started",
-                run_id=run_id,
-                step="reports",
-                step_index=total_steps,
-                total_steps=total_steps,
-                pct=98.0,
-                message="Running automated result checks and generating reports",
-                status="running",
-                elapsed_seconds=time.perf_counter() - run_started_perf,
-            ),
-        )
-        solve_records_by_step = {k: list(v.solves) for k, v in step_results.items()}
-        target_years = (
-            [str(y) for y in range(project.start_year, safe_to_year + 1)]
-            if project.start_year <= safe_to_year
-            else [str(safe_to_year)]
-        )
-        checks_obj, artifacts_obj = _invoke_reports(
-            run_dir,
-            baseline_gdx=baseline_gdx,
-            scenario_gdxs=scenario_gdxs,
-            solve_records_by_step=solve_records_by_step,
-            reference_dir=resolved_ref,
-            sam_sensitivity=sensitivity_report,
-            provenance=provenance,
-            reports_fn=reports_fn,
-            target_years=target_years,
-        )
-        _emit_progress(
-            progress_callback,
-            ProgressEvent(
-                event="reports_completed",
-                run_id=run_id,
-                step="reports",
-                step_index=total_steps,
-                total_steps=total_steps,
-                pct=100.0,
-                message="Completed checks and report generation",
-                status="completed",
-                elapsed_seconds=time.perf_counter() - run_started_perf,
-            ),
-        )
-
-        state["status"] = final_status
-        state.pop("error", None)  # of an earlier attempt
-        state["completed_at"] = _utc_now_iso()
-        state["updated_at"] = _utc_now_iso()
-        state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
-        state["scenario_gdxs"] = {k: str(v) for k, v in scenario_gdxs.items()}
-        state["provenance_path"] = str(provenance_path)
+    if state.get("status") != "running":  # a resumed run whose steps are complete; its other files change from here on
+        state["status"] = "running"
+        state.pop("completed_at", None)
         _atomic_write_json(run_dir / STATE_FILENAME, state)
+
+    # 6. Optional flat-valley SAM sensitivity (informational finding only)
+    sensitivity_report: Optional[SamSensitivityReport] = None
+    if sam_sensitivity and baseline_gdx is not None and baseline_gdx.is_file():
+        if sam_mode == "manage_bridge":
+            sensitivity_report = SamSensitivityReport(
+                status="skipped",
+                threshold=float(sensitivity_threshold),
+                epsilon=float(sensitivity_epsilon),
+                num_perturbations=int(sensitivity_perturbations),
+                summary=(
+                    "SAM balancing sensitivity was skipped because a pre-built MANAGE-WB bridge "
+                    "workbook was supplied via --sam (the GTAP SAM balancing step is not executed "
+                    "in bridge mode, so perturbing GTAP data would not reflect the supplied bridge)."
+                ),
+            )
+            _atomic_write_json(run_dir / SENSITIVITY_FILENAME, sensitivity_report.to_dict())
+        else:
+            sensitivity_report = run_sam_sensitivity(
+                proj_path,
+                run_dir,
+                baseline_gdx=baseline_gdx,
+                country=safe_country,
+                to_year=safe_to_year,
+                sam_path=resolved_sam,
+                num_perturbations=sensitivity_perturbations,
+                epsilon=sensitivity_epsilon,
+                threshold=sensitivity_threshold,
+                progress_callback=progress_callback,
+                run_id=run_id,
+                jobs=jobs,
+                _hold=lambda *_: None,  # held already
+            )
+
+    # 7. Write full provenance.json
+    provenance = build_provenance(
+        run_id=run_id,
+        project_dir=proj_path,
+        pinned_commit=project.pinned_commit,
+        manifest_sha256=live_manifest_sha256,
+        input_hashes=input_hashes,
+        settings=resolved_settings,
+        steps={k: v.to_dict() for k, v in step_results.items()},
+        created_at=created_at,
+        applied_patches=project.applied_patches,
+        source_mode=project.source_mode,
+        ipopt_info=ipopt_info,
+        sam_sensitivity=sensitivity_report.to_dict() if sensitivity_report else None,
+    )
+    provenance_path = write_provenance(run_dir, provenance)
+
+    # 8. Invoke automated checks and reports with explicit target_years
+    _emit_progress(
+        progress_callback,
+        ProgressEvent(
+            event="reports_started",
+            run_id=run_id,
+            step="reports",
+            step_index=total_steps,
+            total_steps=total_steps,
+            pct=98.0,
+            message="Running automated result checks and generating reports",
+            status="running",
+            elapsed_seconds=time.perf_counter() - run_started_perf,
+        ),
+    )
+    solve_records_by_step = {k: list(v.solves) for k, v in step_results.items()}
+    target_years = (
+        [str(y) for y in range(project.start_year, safe_to_year + 1)]
+        if project.start_year <= safe_to_year
+        else [str(safe_to_year)]
+    )
+    checks_obj, artifacts_obj = _invoke_reports(
+        run_dir,
+        baseline_gdx=baseline_gdx,
+        scenario_gdxs=scenario_gdxs,
+        solve_records_by_step=solve_records_by_step,
+        reference_dir=resolved_ref,
+        sam_sensitivity=sensitivity_report,
+        provenance=provenance,
+        reports_fn=reports_fn,
+        target_years=target_years,
+    )
+    _emit_progress(
+        progress_callback,
+        ProgressEvent(
+            event="reports_completed",
+            run_id=run_id,
+            step="reports",
+            step_index=total_steps,
+            total_steps=total_steps,
+            pct=100.0,
+            message="Completed checks and report generation",
+            status="completed",
+            elapsed_seconds=time.perf_counter() - run_started_perf,
+        ),
+    )
+
+    state["status"] = final_status
+    state.pop("error", None)  # of an earlier attempt
+    state["completed_at"] = _utc_now_iso()
+    state["updated_at"] = _utc_now_iso()
+    state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
+    state["scenario_gdxs"] = {k: str(v) for k, v in scenario_gdxs.items()}
+    state["provenance_path"] = str(provenance_path)
+    _atomic_write_json(run_dir / STATE_FILENAME, state)
 
     _emit_progress(
         progress_callback,
