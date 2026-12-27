@@ -651,9 +651,81 @@ class TestParallelManage(unittest.TestCase):
         self.project = _build_synthetic_project(Path(tmp.name), flat_curv="1e-4")
         self.options = dict(country="SYN", to_year=2016, trust_model=True, skip_preflight=True)
 
+    def _append_run_code(self, code: str) -> None:
+        with mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", SYNTHETIC_RUN_GMS + code):
+            _build_synthetic_project(self.project.parent, flat_curv="1e-4")
+
+    def test_parallel_preserves_workspace_depth(self) -> None:
+        self._append_run_code("""
+$iftheni %task%==Simulation
+$if not exist "../../workspace/sectors.inc" $abort missing baseline input
+$endif
+""")
+        result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
+        self.assertEqual(list(result.scenario_gdxs), ["numtest", "extra"])
+
+    def test_parallel_copies_only_this_runs_baseline_scratch(self) -> None:
+        from opengams.lang.preprocessor import use_scratch_dir
+
+        self._append_run_code("""
+$if exist "%gams.scrdir%unrelated.txt" $abort unrelated scratch was copied
+$iftheni %task%==Baseline
+execute_unload '%gams.scrdir%probe.gdx', shock_val;
+$else
+$if not exist "%gams.scrdir%probe.gdx" $abort missing baseline scratch file
+$if exist "%gams.scrdir%scenario.gdx" $abort scenario scratch was shared
+execute_unload '%gams.scrdir%scenario.gdx', shock_val;
+$endif
+""")
+        with tempfile.TemporaryDirectory() as unrelated_scratch:
+            (Path(unrelated_scratch) / "unrelated.txt").touch()
+            with use_scratch_dir(unrelated_scratch):
+                result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
+        self.assertEqual(list(result.scenario_gdxs), ["numtest", "extra"])
+        self.assertEqual(
+            [p.name for p in (result.run_dir / ".baseline-scratch").iterdir()], ["probe.gdx"],
+        )
+
+    def test_cli_default_stops_before_later_scenario_side_effects(self) -> None:
+        from opengams.cli import main
+
+        marker = self.project.parent / "extra.txt"
+        self._append_run_code(f"""
+$iftheni %shk_file%==numtest
+abort 'scenario fails';
+$endif
+$iftheni %shk_file%==extra
+file marker / '{marker}' /;
+put marker; put 'extra'; putclose marker;
+$endif
+""")
+        with mock.patch("sys.stderr"):
+            status = main([
+                "manage", "run", str(self.project), "--country", "SYN", "--to", "2016",
+                "--scenarios", "numtest,extra", "--trust-model", "--skip-preflight", "--json",
+            ])
+        self.assertEqual(status, 2)
+        self.assertFalse(marker.exists())
+        run_dir = next((self.project / "runs").iterdir())
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual(state["steps"]["scenario:numtest"]["status"], "failed")
+        self.assertEqual(state["steps"]["scenario:extra"]["status"], "pending")
+        self.assertFalse((run_dir / "workspace_scenarios" / "extra").exists())
+        self.assertFalse((run_dir / ".baseline-scratch").exists())
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        self.assertNotIn("jobs", provenance["settings"])
+        self.assertNotIn("scenario:extra", provenance["steps"])
+
     def test_mock_pool_commits_in_order_and_resumes_after_failure(self) -> None:
         from opengams.manage import runner
 
+        self._append_run_code("""
+$iftheni %task%==Baseline
+execute_unload '%gams.scrdir%probe.gdx', shock_val;
+$else
+$if not exist "%gams.scrdir%probe.gdx" $abort missing scratch on resume
+$endif
+""")
         events = queue.Queue()
         submissions = []
         execution_order = []
@@ -703,7 +775,7 @@ class TestParallelManage(unittest.TestCase):
         self.assertEqual(provenance["settings"]["jobs"], 2)
         self.assertNotIn("scenario:extra", provenance["steps"])
 
-        resumed = run_project(self.project, resume_dir=run_dir, jobs=1, **self.options)
+        resumed = run_project(self.project, resume_dir=run_dir, **self.options)
         self.assertEqual(list(resumed.scenario_gdxs), ["none", "numtest", "extra"])
         self.assertTrue(resumed.steps["scenario:none"].resumed_from_checkpoint)
         self.assertFalse(resumed.steps["scenario:extra"].resumed_from_checkpoint)
@@ -748,6 +820,7 @@ class TestParallelManage(unittest.TestCase):
         from opengams.cli import build_parser
 
         parser = build_parser()
+        self.assertEqual(parser.parse_args(["manage", "run", "."]).jobs, 1)
         for flag in ("-j", "--jobs"):
             self.assertEqual(parser.parse_args(["manage", "run", ".", flag, "1"]).jobs, 1)
         with self.assertRaisesRegex(RunnerError, "positive integer"):

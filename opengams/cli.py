@@ -338,7 +338,7 @@ def _cmd_manage_setup(args: argparse.Namespace) -> int:
 
 
 def _cmd_manage_run(args: argparse.Namespace) -> int:
-    from opengams.manage.runner import ProgressEvent, default_jobs, run_project
+    from opengams.manage.runner import ProgressEvent, run_project
 
     country = args.country
     to_year = args.to_year
@@ -361,7 +361,7 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
         trust_model=args.trust_model,
         progress_callback=_on_progress,
         sam_sensitivity=args.sam_sensitivity,
-        jobs=default_jobs() if args.jobs is None else args.jobs,
+        jobs=args.jobs,
         skip_preflight=args.skip_preflight,
     )
 
@@ -578,7 +578,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Comma-separated scenario names (default: from manage.toml or none,numtest)",
     )
-    p_m_run.add_argument("-j", "--jobs", type=int, help="Maximum worker processes for scenarios and sensitivity draws")
+    p_m_run.add_argument(
+        "-j", "--jobs", type=int, default=1,
+        help="Maximum workers for scenarios and sensitivity draws (default: 1). "
+             "Use 2 or more only for independent scenarios. On failure, later scenarios "
+             "may have already run and their side effects can repeat on resume.",
+    )
     p_m_run.add_argument("--sam", default=None, help="Path to a custom country SAM (.xlsx or .gdx)")
     p_m_run.add_argument("--reference-dir", default=None, help="Directory with optional reference macro.csv / sector_output_xp.csv")
     p_m_run.add_argument("--resume", default=None, help="Resume an interrupted run directory from completed checkpoints")

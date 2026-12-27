@@ -25,7 +25,6 @@ import re
 import secrets
 import shutil
 import signal
-import sys
 import tempfile
 import threading
 import time
@@ -34,6 +33,7 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from functools import partial
+from itertools import chain
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
@@ -48,6 +48,7 @@ from opengams.ir import (
     accurate_residual,
     verify_primal_feasibility,
 )
+from opengams.lang import preprocessor
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
 from opengams.lang.external import read_source
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
@@ -356,29 +357,6 @@ def _single_thread_blas_openmp() -> Iterator[None]:
                 os.environ[var] = prev_val
 
 
-def default_jobs() -> int:
-    """Use two workers only when the host has sufficient CPU and memory."""
-    cpu_count = getattr(os, "process_cpu_count", os.cpu_count)()
-    if (cpu_count or 1) < 2:
-        return 1
-    try:
-        memory = max(0, os.sysconf("SC_PAGE_SIZE")) * max(0, os.sysconf("SC_PHYS_PAGES"))
-    except (AttributeError, OSError, ValueError):
-        memory = 0
-    if not memory and sys.platform == "darwin":
-        size = ctypes.c_size_t(8)
-        capacity = ctypes.c_uint64()
-        with suppress(OSError, AttributeError):
-            sysctl = ctypes.CDLL(None).sysctlbyname
-            if sysctl(b"hw.memsize", ctypes.byref(capacity), ctypes.byref(size), None, 0) == 0:
-                memory = capacity.value
-    # A container can have a tighter limit than the host.
-    for limit_path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        with suppress(OSError, ValueError):
-            memory = min(memory, int(Path(limit_path).read_text()))
-    return 2 if memory >= 16 * 1024**3 else 1
-
-
 def _validate_jobs(jobs: int) -> None:
     if type(jobs) is not int or jobs < 1:
         raise RunnerError("--jobs must be a positive integer")
@@ -656,7 +634,7 @@ def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
 def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     """Hash all non-output regular files inside ``run_dir/workspace/`` for ``--resume`` integrity.
 
-    Hashes ONLY ``run_dir/workspace/`` (not transient ``workspace_scenarios/`` copies, which
+    Hashes ``run_dir/workspace/`` and any opt-in baseline scratch checkpoint (not transient ``workspace_scenarios/`` copies, which
     are regenerated from ``workspace/`` on resume) so SIGKILL mid-scenario never invalidates a
     clean workspace checkpoint. Excludes ONLY:
       - Exact top-level auto-generated ``fromGuiToRun.gms`` (nested ``sub/fromGuiToRun.gms`` IS hashed)
@@ -680,15 +658,24 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
     if not ws_root.is_dir():
         return hashlib.sha256(b"").hexdigest()
 
+    baseline_scratch = run_dir / ".baseline-scratch"
+    if baseline_scratch.is_symlink() or (baseline_scratch.exists() and not baseline_scratch.is_dir()):
+        raise TrustError(f"Refusing to resume: invalid baseline scratch directory {baseline_scratch}")
+
     entries: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(ws_root, onerror=raise_unreadable, followlinks=False):
+    walks = (
+        os.walk(root, onerror=raise_unreadable, followlinks=False)
+        for root in (ws_root, baseline_scratch) if root.is_dir()
+    )
+    for dirpath, dirnames, filenames in chain.from_iterable(walks):
         cur = Path(dirpath)
-        rel_dir_parts = cur.relative_to(ws_root).parts
+        in_scratch = cur.is_relative_to(baseline_scratch)
+        rel_dir_parts = () if in_scratch else cur.relative_to(ws_root).parts
         in_output_top_dir = bool(rel_dir_parts) and rel_dir_parts[0].lower() in output_top_dirs
         kept: list[str] = []
         for d in sorted(dirnames):
             low_d = d.lower()
-            if low_d in excluded_any_dirs:
+            if not in_scratch and low_d in excluded_any_dirs:
                 continue
             dpath = cur / d
             if dpath.is_symlink():
@@ -699,6 +686,11 @@ def _compute_workspace_manifest_sha256(run_dir: Path) -> str:
             fpath = cur / fname
             if fpath.is_symlink():
                 raise TrustError(f"Refusing to resume: symlinked file in workspace: {fpath}")
+            if in_scratch:
+                if not fpath.is_file():
+                    raise TrustError(f"Refusing to use non-regular baseline scratch file {fpath}")
+                entries.append(("../" + fpath.relative_to(run_dir).as_posix(), fpath))
+                continue
             rel_posix = fpath.relative_to(ws_root).as_posix()
             # Exclude ONLY exact top-level generated fromGuiToRun.gms (never nested files!)
             if rel_posix.lower() == "fromguitorun.gms":
@@ -1338,8 +1330,16 @@ def _execute_step(
     return result, ctx, canonical_gdx
 
 
+@contextmanager
+def _scenario_scratch(baseline_scratch: Path) -> Iterator[None]:
+    with tempfile.TemporaryDirectory(prefix="opengams-scenario-") as scratch:
+        shutil.copytree(baseline_scratch, scratch, dirs_exist_ok=True)
+        with preprocessor.use_scratch_dir(scratch):
+            yield
+
+
 def _run_scenario_worker(
-    source: Path, staging: Path, step_args: dict[str, Any]
+    source: Path, workdir: Path, artifacts: Path, baseline_scratch: Path, step_args: dict[str, Any]
 ) -> tuple[StepResult, Optional[ProgressEvent]]:
     completed = None
 
@@ -1351,11 +1351,12 @@ def _run_scenario_worker(
             _worker_events.put(event)
 
     try:
-        _copy_clean_workspace(source, staging / "workspace")
-        result, _, _ = _execute_step(
-            **step_args, workdir=staging / "workspace", logs_dir=staging / "logs",
-            outputs_dir=staging / "outputs", progress_callback=progress,
-        )
+        _copy_clean_workspace(source, workdir)
+        with _scenario_scratch(baseline_scratch):
+            result, _, _ = _execute_step(
+                **step_args, workdir=workdir, logs_dir=artifacts / "logs",
+                outputs_dir=artifacts / "outputs", progress_callback=progress,
+            )
     except Exception as exc:
         # Exceptions may carry runtime objects that cannot cross a process boundary.
         result = getattr(exc, "step_result", None)
@@ -2298,6 +2299,8 @@ def run_project(
         parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
+    baseline_scratch = run_dir / ".baseline-scratch"
+    isolated_scratch = baseline_scratch.is_dir() or jobs > 1
     futures: dict[str, Future] = {}
     delivered: set[str] = set()
     with ExitStack() as stack:
@@ -2376,15 +2379,20 @@ def run_project(
                 completed_event = None
                 if parallel_step:
                     if not futures:
+                        baseline_scratch.mkdir(mode=0o700, exist_ok=True)
                         staging = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix=".scenarios-", dir=run_dir)))
                         pool, events = stack.enter_context(_worker_pool(min(jobs, len(parallel_scenarios))))
                         for planned_index, name, scenario in parallel_scenarios:
                             args = dict(step_args, step_index=planned_index, step_name=name, scenario=scenario)
-                            futures[name] = pool.submit(_run_scenario_worker, workspace_dir, staging / str(planned_index), args)
+                            # Match the canonical workspace depth for model-relative paths.
+                            futures[name] = pool.submit(
+                                _run_scenario_worker, workspace_dir, staging / str(planned_index),
+                                staging / "artifacts" / str(planned_index), baseline_scratch, args,
+                            )
                     sres, completed_event = _await_scenario(
                         futures[step_name], events, parallel_progress, step_name, delivered
                     )
-                    staged_workspace = staging / str(idx) / "workspace"
+                    staged_workspace = staging / str(idx)
                     if staged_workspace.exists():
                         step_workdir.parent.mkdir(parents=True, exist_ok=True)
                         if step_workdir.exists():
@@ -2398,10 +2406,19 @@ def run_project(
                         raise error
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
                 else:
-                    sres, _, out_gdx = _execute_step(
-                        **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
-                        progress_callback=progress_callback,
-                    )
+                    with ExitStack() as step_stack:
+                        if isolated_scratch:
+                            if step_kind == "data" and resume_dir is not None and baseline_scratch.exists():
+                                shutil.rmtree(baseline_scratch)
+                            baseline_scratch.mkdir(mode=0o700, exist_ok=True)
+                            if step_kind == "scenario":
+                                step_stack.enter_context(_scenario_scratch(baseline_scratch))
+                            else:
+                                step_stack.enter_context(preprocessor.use_scratch_dir(str(baseline_scratch)))
+                        sres, _, out_gdx = _execute_step(
+                            **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
+                            progress_callback=progress_callback,
+                        )
                 step_results[step_name] = sres
                 if step_kind == "baseline" and out_gdx is not None:
                     baseline_gdx = out_gdx
