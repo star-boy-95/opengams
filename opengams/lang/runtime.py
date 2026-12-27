@@ -765,13 +765,13 @@ class GAMSRuntime:
 
         if stmt.downto:
             step_val = -step_val
-        # Exact arithmetic. Multiples of 2**-20 are stored exactly, unlike 0.1. Otherwise the numbers are read as decimals, so
-        # that 0 to 100 by 0.01 reaches 100, or as the binary numbers that they are, so that 0 to 2**-30 by 2**-32 reaches
-        # its end: the reading with more passes counts, or else the one that meets the end
+        # Exact arithmetic. A number of up to 15 digits is the decimal that was written, so that 0 to 100 by 0.01 reaches 100;
+        # longer ones, such as 1+1/131072, are taken as they are stored. Or all are taken as stored, if that gives more passes
+        # or else meets the end, for steps such as 2**-60 that happen to have a short decimal form.
         values = [float(value) for value in (start_val, end_val, step_val)]
-        readings = [[Fraction(value) for value in values]]
-        if any(number.denominator > 2**20 for number in readings[0]):
-            readings.insert(0, [Fraction(repr(value)) for value in values])
+        stored = [Fraction(value) for value in values]
+        written = [Fraction(repr(value)) if float(f"{value:.15g}") == value else exact for value, exact in zip(values, stored)]
+        readings = [written, stored]
         numbers = max(readings, key=lambda reading: (
             (reading[1] - reading[0]) // reading[2], not (reading[1] - reading[0]) % reading[2]))
         scale = math.lcm(*[number.denominator for number in numbers])
