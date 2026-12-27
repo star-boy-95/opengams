@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import tempfile
 import unittest
 import unittest.mock
@@ -355,13 +356,11 @@ class FailedDeclarationTests(Case):
                     return [{name: {k: v for k, v in vars(symbol).items() if k not in ("keys", "_cached")} for name, symbol in table.items()}
                             for table in (ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params)]
 
-                self.run_lines(before, mode)
-                expected = state()
-                with self.assertRaisesRegex(OpenGAMSError, message) as caught:
-                    self.run_lines(before, mode, statement)
-                if not mode and "already got its data" in str(caught.exception):
-                    continue  # the program did not start
-                self.assertNotIn("already got its data", str(caught.exception))
+                self.run_lines(before)
+                # Finish the assignments before compiling the declaration that must roll back.
+                expected = copy.deepcopy(state())
+                with self.assertRaisesRegex(OpenGAMSError, message):
+                    self.runtime.run_source(mode + "\n" + statement)
                 self.assertEqual(state(), expected)
 
     def test_variables(self):
@@ -389,15 +388,13 @@ class FailedDeclarationTests(Case):
         self.rejects("changes its dimension", "Equations e(i), f(i) 'text'; e(i).. y =g= 1;", "Equations new, f, e 'late', e(i,i);")
 
     def test_sets_and_parameters(self):
-        # Without $onMulti a second data statement is an error of its own: UG_DollarControlOptions, "$onMulti"
-        again = "already got its data"
-        self.rejects(f"Domain violation|{again}", "Set s(i) / u /; Parameter q(s) / u 1 /;", "Set s(i) 'late' / u, v, zz /;")
+        self.rejects("Domain violation", "Set s(i) / u /; Parameter q(s) / u 1 /;", "Set s(i) 'late' / u, v, zz /;")
         self.rejects("Domain violation", "Set s / u, zz /;", "Set s(i);")
-        self.rejects(f"more than one element|{again}", "Singleton Set s(i) / u /;", "Set s(i) / u, v /;")
-        self.rejects(f"Domain violation|{again}", "Parameter q(i) / u 1 /;", "Parameter q(i) / v 2, outside 3 /;")
+        self.rejects("more than one element", "Singleton Set s(i) / u /;", "Set s(i) / u, v /;")
+        self.rejects("Domain violation", "Parameter q(i) / u 1 /;", "Parameter q(i) / v 2, outside 3 /;")
         self.rejects("Domain violation|follows an assignment", "Parameter q; q('u') = 1;", "Parameter r / 5 /, q(i) / v 2, outside 3 /;")
-        self.rejects(f"Domain violation|{again}", "Parameter q(i,i) / u.u 1 /;", "Table q(i,i)\n   u  outside\nu  2  3\n;")
-        self.rejects(f"changes its dimension|{again}", "Scalar r / 1 /; Parameter q(i) / u 1 /;", "Scalars r / 2 /, q / 3 /;")
+        self.rejects("Domain violation", "Parameter q(i,i) / u.u 1 /;", "Table q(i,i)\n   u  outside\nu  2  3\n;")
+        self.rejects("changes its dimension", "Scalar r / 1 /; Parameter q(i) / u 1 /;", "Scalars r / 2 /, q / 3 /;")
 
     def test_aliases(self):
         before = "Alias (*,all); Parameter p; Variable w; Model mod / all /; Acronym red; File out;"

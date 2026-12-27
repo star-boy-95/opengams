@@ -790,6 +790,21 @@ Model m / all /; solve m using mip min z;"""
             with self.assertRaisesRegex(ModelError, "numbers must be smaller than 1e300"):
                 case.to_gams()
 
+    def test_gms_file_leaves_room_for_suffixes(self) -> None:
+        for name in ("a" * 62, "b" * 63, "execute_" + "t" * 55):
+            with self.subTest(name=name):
+                c = Container()
+                for n in range(2, 12):
+                    suffix = f"_{n}"
+                    Set(c, name[:63 - len(suffix)].upper() + suffix, records=["a"])
+                z = Variable(c, name, "positive")
+                e = Equation(c, name.upper())
+                e[()] = z >= 3
+                text = Model(c, name, [e], "lp", "min", z).to_gams()
+                ctx = run_gams(text)
+                self.assertAlmostEqual(ctx.solves[0].result.objective_value, 3)
+                self.assertTrue(all(len(n) <= 63 for n in ctx.names))
+
     def test_gms_file_with_names_that_gams_does_not_allow(self) -> None:
         c = Container()
         i = Set(c, "my set", records=["a", "b"], description="two\nlines")

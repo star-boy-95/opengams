@@ -45,14 +45,14 @@ class Model:
 def check_program(program: ast.Program, ctx: ExecutionContext, provided: Iterable[str] = (), files: Iterable[str] = ()) -> None:
     """Raise the first error. ``provided`` names the symbols that get their data from outside the text."""
     checker = Checker(program, ctx, provided, files)
-    for stmt in program.statements:
-        try:
-            with nesting(lambda: stmt.line):
+    try:
+        with nesting(lambda: stmt.line):
+            for stmt in program.statements:
                 checker.statement(stmt)
-        except (EvaluationError, ParseError) as exc:
-            if program.source_map is not None:
-                exc.locate(program.source_map.origin(exc.line or stmt.line))
-            raise
+    except (EvaluationError, ParseError) as exc:
+        if program.source_map is not None:
+            exc.locate(program.source_map.origin(exc.line or stmt.line))
+        raise
 
 
 class Checker:
@@ -65,6 +65,8 @@ class Checker:
         self.definitions: dict[str, ast.EqDef] = {}
         self.given = {name.lower() for name in provided} | set(ctx.assigned)
         self.loaded = {load.name for load in program.loads}
+        self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
+                           for item in stmt.items if item.initial_attrs)
         self.dynamic: set[str] = set()
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one
@@ -354,11 +356,13 @@ class Checker:
     def _AssignStmt(self, stmt: ast.AssignStmt) -> None:
         target = stmt.target
         self._reference(target)
-        self._domain_expressions(target.indices)
-        for index in self._index_names(target.indices):
-            self._need(index, target.line)
-        for expr in (stmt.cond, stmt.expr):
-            self.expression(expr)
+        if target.indices:
+            self._domain_expressions(target.indices)
+            for index in self._index_names(target.indices):
+                self._need(index, target.line)
+        if stmt.cond is not None:
+            self.expression(stmt.cond)
+        self.expression(stmt.expr)
         self._assigned(target.name, stmt.line)
 
     def _assigned(self, name: str, line: int, loaded: bool = False) -> None:
@@ -457,9 +461,12 @@ class Checker:
         if stmt.block is None:
             return
         self._outputs(stmt.block.outputs, stmt.line)
-        # Connect writes symbols that no list of outputs names
-        self.given.update(name for name in stmt.block.body.lower().replace("'", " ").replace('"', " ").split() if name in self.symbols)
-        if "gamswriter" in stmt.block.body.lower():
+        # Implicit outputs may also supply the sets in their domains.
+        body = stmt.block.body.lower()
+        for name in body.replace("'", " ").replace('"', " ").split():
+            if (root := self._root(name)) in self.symbols:
+                self._gets_data(root)
+        if "gamswriter" in body:
             self.given.update(self.symbols)
 
     # -- expressions ----------------------------------------------------
@@ -473,9 +480,10 @@ class Checker:
                 self._reference(node, bare)
                 if not in_equation:
                     self._use(node)
-                todo += self._parts(node.indices)
+                if node.indices:
+                    todo += self._parts(node.indices)
             elif isinstance(node, ast.BinaryOp):
-                if node.op in ORDER_ATTRS:
+                if self.acronyms and node.op in ORDER_ATTRS:
                     self._no_acronym(node, node.left, node.right)
                 todo += (node.right, node.left)
             elif isinstance(node, ast.UnaryOp):
@@ -579,7 +587,7 @@ class Checker:
     def _reference(self, ref: ast.SymbolRef, bare: bool = False) -> None:
         """Number and sets of the indices against the declaration."""
         symbol = self.symbols.get(self._root(ref.name))
-        if symbol is None or symbol.domain is None or not ref.indices and (bare or symbol.kind == "set"):
+        if symbol is None or symbol.domain is None or not ref.indices and (not symbol.domain or bare or symbol.kind == "set"):
             return
         found: list[tuple[list[str], str]] = []  # per position the sets that restrict it, and the index as written
         for arg in ref.indices:

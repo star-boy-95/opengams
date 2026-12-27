@@ -499,8 +499,7 @@ class GAMSRuntime:
             return self.ctx
         check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
-            for stmt in program.statements:
-                self._exec_top(stmt, program)
+            self._execute(program)
         except NormalAbort:
             pass
         except Exception:
@@ -523,6 +522,37 @@ class GAMSRuntime:
         )
         return self.ctx
 
+    def _execution_order(self, statements: list[ast.Statement]) -> Iterable[ast.Statement]:
+        """Run attribute initializers before assignments and solves, in declaration order."""
+        first = dict.fromkeys((*self.ctx.vars, *self.ctx.eqs), -1)
+        start, end, action = len(statements), -1, -1
+        for n, stmt in enumerate(statements):
+            if type(stmt) not in DECLARATIONS:
+                action = n
+            elif isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
+                for item in stmt.items:
+                    declared = first.setdefault(item.name, n)
+                    if item.initial_attrs and declared < action:
+                        start, end = min(start, declared + 1), n
+        if end < 0:
+            return statements
+        # Keep domain data in order. A definition replaced between solves must stay between them.
+        early, later = [], []
+        defined = {name for name, eq in self.ctx.eqs.items() if eq.definition}
+        defined.update(name for name, model in self.ctx.models.items() if model.defined)
+        for n, stmt in enumerate(statements[:end + 1]):
+            names = []
+            if isinstance(stmt, ast.EqDef):
+                names.append(stmt.name)
+            elif isinstance(stmt, ast.ModelDecl):
+                names.extend(item.name for item in stmt.items if item.has_data)
+            if n >= start and (type(stmt) not in DECLARATIONS or not defined.isdisjoint(names)):
+                later.append(stmt)
+            else:
+                early.append(stmt)
+            defined.update(names)
+        return itertools.chain(early, later, statements[end + 1:])
+
     def _check_execerror(self, line: int = 0) -> None:
         """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
         if self.system.execerror > 0:
@@ -533,10 +563,11 @@ class GAMSRuntime:
         self._print(f"*** {message}")
         self.system.execerror += 1
 
-    def _exec_top(self, stmt: ast.Statement, program: ast.Program) -> None:
+    def _execute(self, program: ast.Program) -> None:
         try:
             with nesting(lambda: stmt.line):
-                self._exec_stmt(stmt, env={})
+                for stmt in self._execution_order(program.statements):
+                    self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
                 raise
@@ -1308,26 +1339,23 @@ class GAMSRuntime:
             if item.has_data:
                 self._check_data_order(item.name, item.line)
                 records = [
-                    (key, entry.description, entry.line)
-                    for entry in item.elements if not entry.remove for key in self._expand_key(entry.key, entry.line)
+                    (key, entry) for entry in item.elements for key in self._expand_key(entry.key, entry.line)
                 ]
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and sym.domain:
-                    self._populate_implicit_domains(sym.domain, implicit, [k for k, _, _ in records], item.line)
+                    self._populate_implicit_domains(sym.domain, implicit, [key for key, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
-                    self._check_replaceable(sym, {key for key, _, _ in records}, item.line)
+                    self._check_replaceable(sym, {key for key, entry in records if not entry.remove}, item.line)
                     sym.clear()
-                for key, text, line in records:
+                for key, entry in records:
                     if sym.domain:
-                        self._validate_key(item.name, sym.domain, key, line)
+                        self._validate_key(item.name, sym.domain, key, entry.line)
+                    if entry.remove:
+                        sym.remove(key)
+                        continue
                     for label in key:
                         self._labels.setdefault(label, label)
-                    sym.add(key, text)
-                for entry in item.elements:
-                    if entry.remove:
-                        if sym.domain:
-                            self._validate_key(item.name, sym.domain, entry.key, entry.line)
-                        sym.remove(entry.key)
+                    sym.add(key, entry.description)
                 if sym.singleton and len(sym.elements) > 1:
                     if self._mode("strictsingleton", item.line) is not False or not self._switched("strictsingleton"):
                         raise EvaluationError(
@@ -1767,13 +1795,10 @@ class GAMSRuntime:
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
         if data and self._mode("multi", item.line) == "r":
-            self._check_data_order(item.name, item.line)
             symbol.clear()
         for key, attr, value, line in data:
             for name in ("lo", "up", "l") if attr == "fx" else (attr,):
                 values = getattr(symbol, FIELD_OPTIONS[name])
-                if key in values:
-                    self._check_data_order(item.name, line)
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
                 else:

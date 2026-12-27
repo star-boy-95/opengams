@@ -340,7 +340,7 @@ class DataListTests(Case):
 
     def test_constants_and_formulas_agree(self):  # UG_CondExpr, "Mixed Logical Conditions", Table 5
         for text, expected in (
-            ("2 * -3**2", -18), ("-3**2", -9), ("2**-1", 0.5), ("2**3**2", 64), ("-2**2 + 5", 1), ("3 - -2", 5),
+            ("2 * -3**2", -18), ("3*-3**2", -27), ("-3**2", -9), ("2**-1", 0.5), ("2**3**2", 64), ("-2**2 + 5", 1), ("3 - -2", 5),
             ("0 -> 1", 1), ("1 -> 0", 0), ("1 <=> 0", 0), ("1 <= 0 <=> 0", 1), ("not not 0.5", 1), ("not 0 and 1", 1),
             ("1 or 1 xor 1", 0), ("6 / 2 * 3", 9), ("2 < 3 + 1", 1),
         ):
@@ -367,6 +367,16 @@ class DataListTests(Case):
             ("fact(-1)", "undf"), ("fact(167)", "undf"), ("1e200*1e200", "inf"), ("na", "na"), ("eps", "eps")):
             with self.subTest(text):
                 self.assertEqual(self.value(f"$onUNDF\nScalar a / [{text}] /, b / {expected} /, r;\nr = 1$(a = b and mapval(a) = mapval(b));"), 1)
+
+    def test_special_value_equality(self):
+        for left in ("na", "undf"):
+            for right in ("na", "undf"):
+                for op in ("=", "<>"):
+                    expr = f"({left} {op} {right})"
+                    with self.subTest(expr):
+                        source = f"$onUNDF\n$eval k {expr}\nScalars a /%k%/, b /[{expr}]/, r; r = {expr};"
+                        params = self.run_source(source).params
+                        self.assertEqual([params[n].get(()) for n in "abr"], [int((left == right) == (op == "="))] * 3)
 
     def test_functions_at_compile_time(self):  # UG_DollarControlOptions, "$eval" lists sameas and uniform
         found = self.run_source("$eval a uniform(2,3)\n$eval b uniform(2,3)\n$eval c sameas('X y', \"x Y\") + sameas (u,v)\n"
@@ -595,6 +605,52 @@ class AttributeDataTests(Case):
         source = "Variables x, z / fx 3 /; Equation e 'rule' / l 3, m -9, up 0 /; e.. x =g= z; Scalar r; r = e.l + e.m + z.lo + z.up;"
         self.assertEqual(self.value(source), 0)
 
+    def test_equation_data_before_assignment_and_solve(self):
+        for mode in ("", "$onMulti", "$onMultiR"):
+            data = f"\n{mode}\nEquation e / l 2 /;\n"
+            for before, after in ((data, ""), ("", data)):
+                with self.subTest(mode=mode, before=before):
+                    self.assertEqual(self.value(f"Equation e;{before}e.l = 4;{after}Scalar r; r = e.l;"), 4)
+                    source = ("Variable z; Equation e; e.. z =e= 1; Model m /e/;"
+                              f"{before}solve m using lp min z;{after}"
+                              "Scalar r; r = e.l; Variable w; Equation price; price.. w =e= r;"
+                              "Model nextModel /price/; solve nextModel using lp min w;")
+                    ctx = self.run_source(source)
+                    self.assertEqual([s.result.objective_value for s in ctx.solves], [1, 1])
+
+    def test_attribute_data_before_assignment(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            for kind in ("Variable", "Equation"):
+                for attr in ("l", "lo", "up", "m", "scale"):
+                    for key in ("a", "b"):
+                        with self.subTest(mode=mode, kind=kind, attr=attr, key=key):
+                            head = f"Set i /a,b/; {kind} x(i) /a.l 1, b.l 2/;\n"
+                            data = f"{mode}\n{kind} x(i) /{key}.{attr} 4/;\n"
+                            assign = "x.l('a') = 5;\n"
+                            read = f"Scalar r; r = x.l('a') + x.{attr}('{key}');"
+                            expected = 10 if (key, attr) == ("a", "l") else 9
+                            for body in (assign + data, data + assign):
+                                self.assertEqual(self.value(head + body + read), expected)
+            self.assertEqual(self.value(f"Variable x /lo 3/; x.l = 5;\n{mode}\nVariable x /lo 4/;"
+                                        "Scalar r; r = x.l + x.lo;"), 9)
+
+    def test_late_data_are_visible_to_earlier_reads(self):
+        source = ("Variable x; Equation e; Scalar r; r = x.l + e.m; x.l = x.l + 1;\n"
+                  "Variable x / l 4 /; Equation e / m 3 /;")
+        ctx = self.run_source(source)
+        self.assertEqual((ctx.params["r"].get(()), ctx.vars["x"].level[()]), (7, 5))
+
+    def test_data_do_not_move_an_equation_replacement(self):
+        source = ("Variable z; Equation e; e.. z =e= 1; Model m /all/; solve m using lp min z;\n"
+                  "$onMultiR\ne.. z =e= 3; Equation e /l 2/; solve m using lp min z;")
+        self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 3])
+
+    def test_late_bounds_affect_the_solve(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            source = ("Variable x /lo 1/; Equation e; e.. x =g= 0; Model m /e/; solve m using lp min x;\n"
+                      f"{mode}\nVariable x / lo 4, l 2 /; Scalar r; r = x.l;")
+            self.assertEqual(self.value(source), 4)
+
     def test_the_type_stays(self):  # vardat01
         found = self.run_source("Integer Variable b; Variable b / up 1000 /; Positive Variable p; Free Variable p;").vars
         self.assertEqual((found["b"].var_type.value, found["b"].bounds(()), found["p"].var_type.value), ("integer", (0, 1000), "free"))
@@ -605,7 +661,7 @@ class AttributeDataTests(Case):
         self.assertEqual(self.attributes(self.run_source(head + "$onMulti\nEquation z / up 100, l 0 /;").eqs["z"]),
                          {"marginal": {(): -9}, "upper": {(): 100}})
         self.assertEqual(self.attributes(self.run_source(head + "$onMultiR\nEquation z / up 100 /;").eqs["z"]), {"upper": {(): 100}})
-        self.refused("Variable x; x.l = 3;\n$onMulti\nVariable x / l 5 /;", "follows an assignment", line=3)
+        self.assertEqual(self.value("Variable x; x.l = 3;\n$onMulti\nVariable x / l 5 /; Scalar r; r = x.l;"), 3)
 
     def test_errors(self):
         head = "Set i / a, b /;\n"
@@ -637,6 +693,14 @@ class EmbeddedCodeTests(Case):
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
 
+    def test_unlisted_output_defines_its_domain(self):
+        for outputs in ("", "q", "q p"):
+            with self.subTest(outputs):
+                source = ("Set i; Parameter p(i<); Scalar q;\nEmbeddedCode Python:\n"
+                          "gams.set('P', [('a', 3), ('b', 5)])\ngams.set('q', [1])\n"
+                          f"endEmbeddedCode {outputs}\nScalar r; r = sum(i, p(i)) + card(i);")
+                self.assertEqual(self.value(source), 10)
+
     def test_implicit_loading_switched_off(self):
         off = "$offECImplicitLoad", "option ECImplicitLoad = off;"
         for source in self.both(self.CODE, "s", off):
@@ -664,6 +728,17 @@ class ImplicitSetTests(Case):
 
     def elements(self, source, name="j", **options):
         return [key for key, in self.run_source(source, **options).sets[name].elements]
+
+    def test_set_table_defines_domains_even_for_absent_elements(self):
+        for head in ("Set Table s(i<,j<)", "Set s(i<,j<); Table s(i,j)"):
+            for mode in ("", "$onMulti", "$onMultiR"):
+                with self.subTest(head=head, mode=mode):
+                    source = (f"Set i, j;\n{mode}\n{head}\n   x    y\na  no   0\nb  yes  no;\n"
+                              "$eval n 100*card(i)+10*card(j)+card(s)\n"
+                              "Scalars n /%n%/, r; r = 100*card(i)+10*card(j)+card(s);")
+                    ctx = self.run_source(source)
+                    self.assertEqual([ctx.params[n].get(()) for n in "nr"], [221, 221])
+                    self.assertEqual(ctx.sets["s"].elements, [("b", "x")])
 
     def test_zeros_and_defaults_add_elements(self):
         for source, expected in (

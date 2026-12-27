@@ -8,6 +8,7 @@ import re
 from typing import Callable, Optional
 
 from opengams.gdx.model import NA
+from opengams.lang.arith import equal
 
 NAN = math.nan
 
@@ -209,8 +210,8 @@ class CTExpr:
             right = self._sum()
             if op in ("=", "==", "<>", "!="):
                 # GAMS compares with a relative tolerance: (a-b)/(1+|b|) < 1e-12
-                equal = left == right or left != left and right != right or abs(left - right) / (1.0 + abs(right)) < 1e-12
-                left = float(equal == (op in ("=", "==")))
+                same = equal(left, right) or abs(left - right) / (1.0 + abs(right)) < 1e-12
+                left = float(same == (op in ("=", "==")))
             else:
                 left = self._truth(
                     {"<": left < right, "<=": left <= right, ">": left > right, ">=": left >= right}[op], left, right)

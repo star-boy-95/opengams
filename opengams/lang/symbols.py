@@ -255,8 +255,7 @@ class SymbolScanner:
             self.labels.setdefault(fold_label(label), label)
         self.entries.append((self.place, len(self.labels)))
         if name in self.implicit_domains:
-            self._populate_implicit_domains(
-                name, [key for key, value in records.items() if kind != "set" or value != 0.0] if records is not None else None)
+            self._populate_implicit_domains(name, records)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par"):
