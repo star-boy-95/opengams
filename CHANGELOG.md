@@ -40,6 +40,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- When a solve stops `opengams manage run`, the message names the country and the equation with the largest gap, and says what is known about the reason: the data contradict each other, the solver could not confirm a solution in which every equation holds, or it ran into a limit. With your own SAM it names your file. The [guide](docs/MANAGE_GUIDE.md#which-countries-run) lists the countries that run.
+- The summary of a run said PASS even if all draws of `--sam-sensitivity` failed. Failed draws are now a caveat.
 - Files that macOS and Windows leave in folders (`.DS_Store`, `Thumbs.db`, `desktop.ini`, and `._*` if macOS wrote it) no longer revoke the consent to run a model or make `--resume` refuse. They are not copied into runs, and a resumed run removes them from its workspace. Your own files with a name like `._draft.inc` count as before. Consent and runs from 0.4.1 stay valid.
 - While a finished run is resumed for new sensitivity draws or reports, its `state.json` no longer says `completed`. A run that completes after an earlier failure no longer keeps the old error message there.
 - `opengams manage run --resume` also finishes the `--sam-sensitivity` and `--reference-dir` parts of an interrupted run. Before, the run became `completed` without them, and without a message.

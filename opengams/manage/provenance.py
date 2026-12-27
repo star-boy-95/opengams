@@ -29,6 +29,7 @@ from opengams.ir import (
     accurate_residual,
     complementarity_failures,
     row_violations,
+    verify_primal_feasibility,
 )
 from opengams.lang.runtime import SolveRecord
 from opengams.manage.trust import is_system_file
@@ -309,6 +310,9 @@ def summarize_solve_record(
         "max_residual": _clean_float(max_res),
         "message": res.message,
     }
+    if res.primal:  # without a point there is nothing to say about the equations
+        summary["equations_hold"], _, worst = verify_primal_feasibility(prob, res.primal, primal_tol)
+        summary["worst_violation"] = worst.partition(" (norm ")[0] or None
     if step is not None:
         summary["step"] = step
     return summary

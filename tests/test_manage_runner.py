@@ -30,7 +30,7 @@ from opengams._version import __version__
 from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import GdxFile
-from opengams.ir import OptimizationProblem, SolveResult
+from opengams.ir import ModelStatus, OptimizationProblem, SolveResult, SolveStatus
 from opengams.lang import external
 from opengams.manage.provenance import (
     PROVENANCE_FILENAME,
@@ -2476,6 +2476,20 @@ class TestSamBalancingAndSensitivity(unittest.TestCase):
         self.assertEqual(observed[0]["OMP_NUM_THREADS"], "1")
         self.assertEqual(observed[0]["OPENBLAS_NUM_THREADS"], "1")
         self.assertEqual(observed[0]["MKL_NUM_THREADS"], "1")
+
+    def test_a_model_that_stops_itself_after_a_failed_solve_still_explains_it(self) -> None:
+        proj = _build_synthetic_project(self.root)
+        self.assertIn('abort$(hpd.modelstat > 2) "SAM balancing failed";', (proj / "model" / "gtapSamV6.gms").read_text())
+
+        def solve(problem: OptimizationProblem, solver_name: str | None = None) -> SolveResult:
+            result = solve_problem(problem, solver_name=solver_name)
+            result.model_status, result.solve_status = ModelStatus.INTERMEDIATE_NONOPTIMAL, SolveStatus.TERMINATED_BY_SOLVER
+            return result
+
+        with (mock.patch("opengams.manage.runner.solve_problem", side_effect=solve),
+              self.assertRaisesRegex(EvaluationError, "(?s)SAM balancing failed.*for SYN.*not an error in the data") as caught):
+            run_project(proj, country="SYN", to_year=2016, scenarios=(), trust_model=True, skip_preflight=True)
+        self.assertEqual(str(caught.exception).count("for SYN"), 1)
 
     def test_sam_balancing_is_repeatable_across_runs(self) -> None:
         proj = _build_synthetic_project(self.root)

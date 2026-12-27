@@ -34,7 +34,7 @@ from functools import lru_cache, partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
-from opengams.errors import OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.exchange import open_data
 from opengams.gdx.model import fold_label
 from opengams.ir import (
@@ -1263,25 +1263,65 @@ def _emit_progress(
         callback(event)
 
 
-def _step_has_failure(step_kind: str, solves: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """Return an error message if a primary model solve in this step failed."""
-    if not solves:
-        return None
+def _step_has_failure(
+    step_kind: str, solves: Sequence[Mapping[str, Any]], *, country: str = "", own_sam: Optional[str] = None, stopped: bool = False,
+) -> Optional[str]:
+    """Return an error message if a primary model solve in this step failed.
+
+    If the model stopped by itself, its last solve may be the reason, also that of an auxiliary model.
+    """
     superseded = superseded_solves(solves)
     for index, s in enumerate(solves):
         if index in superseded:
             continue
         # Auxiliary models (e.g. m_ghgInv) are allowed to fail without aborting the run;
         # reports/checks surface them prominently as Do-Not-Use caveats.
-        if s.get("auxiliary"):
+        if s.get("auxiliary") and not (stopped and index == len(solves) - 1):
             continue
         clean, reason, *_ = _evaluate_record(s)
         if not clean or not s.get("has_feasible_solution", False):
+            kind = "Auxiliary" if s.get("auxiliary") else "Primary"
+            year = f" (year={s['year']})" if s.get("year") else ""
             return (
-                f"Primary model {s.get('model_name')!r} (year={s.get('year')}) failed in step "
-                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})"
+                f"{kind} model {s.get('model_name')!r}{year} failed in step "
+                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})\n"
+                + _explain_failure(step_kind, s, country or "this country", own_sam)
             )
     return None
+
+
+_ISSUES = "https://github.com/star-boy-95/opengams/issues"
+
+
+def _explain_failure(step_kind: str, solve: Mapping[str, Any], country: str, own_sam: Optional[str]) -> str:
+    """What stopped the solver, and whether the data can be the reason: for the person who chose the country or made the SAM."""
+    data, status, holds = step_kind == "data", solve.get("solve_status"), solve.get("equations_hold")
+    where = f"{country} in {solve['year']}" if solve.get("year") else country
+    limit = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iterations", "iterlim")}.get(str(status))
+    if limit:
+        return (f"The solver used up its limit of {limit[0]} for {where} before it was done. This says nothing about the data. "
+                f"You can raise {limit[1]} under [globals] in manage.toml, unless the model sets its own limit for this solve."
+                + " On a busy computer, run fewer things at the same time." * (limit[0] == "time"))
+    if holds is None:
+        said = f" It said: {solve['message']}" if solve.get("message") else ""
+        return f"The solver returned no values for {where}, so it is not known whether the data are the reason.{said}"
+    if holds:
+        found = "a SAM in which every account balances" if data else "values that satisfy every equation"
+        return (f"The solver found {found} for {where}, but could not confirm that it is the solution. This is a limit "
+                f"of the solver, not an error in the data. Please report it at {_ISSUES}.")
+    gap = solve.get("worst_violation") or "unknown"
+    inputs = own_sam or f"the GTAP data of {country}"
+    if data:
+        check = f"Look at the entries of this account in {inputs}" + (
+            "." if own_sam else ", or use a SAM of your own that balances (guide: \"Use your own SAM\").")
+    else:
+        check = (f"Look at the accounts of this equation in {inputs}, and compare the assumptions for this period, such as "
+                 "growth rates and shocks, with those of the years before.")
+    if status == "NORMAL_COMPLETION" and "INFEASIBLE" in str(solve.get("model_status")):
+        found = "The data contradict each other" if data else "The solver found no values that satisfy every equation"
+        return f"{found} for {where}. The largest gap that remains: {gap}. {check}"
+    return (f"The solver stopped for {where} before every equation held. The largest gap: {gap}. There are two possible reasons: "
+            f"the data contradict each other there, or the solver did not get to the end. {check} If they are right, please report it at {_ISSUES}.")
 
 
 def _execute_step(
@@ -1310,6 +1350,8 @@ def _execute_step(
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
     # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
     safe_ctry = _validate_safe_identifier(country, "country")
+    own_sam = Path(sam_file).name if sam_file else f"{bridge_file}.xlsx" if bridge_file else None
+    explain = partial(_step_has_failure, step_kind, country=country, own_sam=own_sam)
     (workdir / "reg" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "res" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "scr").mkdir(parents=True, exist_ok=True)
@@ -1484,6 +1526,9 @@ def _execute_step(
         ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
+        if isinstance(exc, EvaluationError) and (why := explain(collected_solves, stopped=True)):
+            # The text of an abort in the model names neither the country nor the reason
+            exc.args = (f"{exc}\n{why}",)
         log_lines = [
             f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
             *collected_logs,
@@ -1548,7 +1593,7 @@ def _execute_step(
             canonical_gdx = outputs_dir / f"{safe_step_file}.gdx"
         shutil.copy2(discovered_gdx, canonical_gdx)
 
-    step_err = _step_has_failure(step_kind, solve_summaries)
+    step_err = explain(solve_summaries)
     status = "failed" if step_err else "completed"
     result = StepResult(
         step=step_name,
