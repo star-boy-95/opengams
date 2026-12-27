@@ -1,6 +1,9 @@
 # Profiling OpenGAMS
 
-Run from the repository root. Each command writes `profile.json` and `profile.md` by default.
+Run from the repository root. The default outputs are `profile.json` and `profile.md`.
+Choose two unused paths for each run. The profiler refuses existing paths before
+running. If a report cannot be created afterward, the profiler prints the JSON
+report to stdout, preserves existing files and exits with status 2.
 
 ```bash
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1

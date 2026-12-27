@@ -17,7 +17,6 @@ HARNESS = Path(__file__).resolve().with_name("profile_run.py")
 
 def profile(tree: Path, output: Path) -> float:
     report = output.with_suffix(".json")
-    report.unlink(missing_ok=True)
     subprocess.run(
         [
             sys.executable, str(HARNESS), "--synthetic",

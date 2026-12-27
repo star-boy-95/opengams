@@ -19,7 +19,7 @@ from opengams.gdx import binary
 from opengams.lang import parser, runtime
 from opengams.lang.external import read_source
 from opengams.manage import provenance, runner
-from opengams.models import MODELS_DIR, get_library_model_source, list_library_models
+from opengams.models import get_library_model_source, list_library_models
 from opengams.solvers import clarabel, duality, ipopt, mcp, minlp, mip, nlp, registry, scip, simplex
 
 PHASES = (
@@ -210,31 +210,24 @@ def main(argv=None):
     if extra and (args.builtin or args.synthetic):
         parser.error(f"unexpected benchmark arguments: {extra}")
 
-    def check_paths(*paths):
-        protected = [Path(p) for p in paths if p]
-        for output in (args.json_out, args.markdown_out):
-            for other in protected:
-                if output.resolve() == other.resolve() or (
-                    output.exists() and other.exists() and output.samefile(other)
-                ):
-                    parser.error(f"choose a separate report path for {output} (conflicts with {other})")
-            protected.append(output)
+    for output in (args.json_out, args.markdown_out):
+        try:
+            output.lstat()  # An existing link, including a dangling one, is occupied.
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            parser.error(str(exc))
+        parser.error(f"report path already exists: {output}")
 
     status = 0
     if args.builtin:
-        check_paths(*(MODELS_DIR / f"{m['name']}.gms" for m in list_library_models()))
         report = builtin()
     elif args.synthetic:
         path = Path(__file__).resolve().parent / "benchmarks" / "synthetic.gms"
-        check_paths(path)
         report = benchmark("synthetic", read_source(str(path)), "ipopt")
     else:
         command = ["manage", "run", args.manage] if args.manage else ["run", "--quiet"]
         options = cli.build_parser().parse_args(command + extra)
-        if args.manage:
-            check_paths(Path(args.manage) / "project.json", options.sam)
-        else:
-            check_paths(options.file, options.lst, options.ogdx)
         name = "manage" if args.manage else Path(options.file).name
         report, status = Profile().measure(name, lambda: cli.main(command + extra))
 
@@ -243,8 +236,14 @@ def main(argv=None):
         opengams_path=str(Path(opengams.__file__).resolve()),
         platform=platform.system() + " " + platform.machine(), exit_code=status,
     )
-    args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    args.markdown_out.write_text(markdown(report), encoding="utf-8")
+    encoded = json.dumps(report, indent=2) + "\n"
+    try:
+        for path, content in ((args.json_out, encoded), (args.markdown_out, markdown(report))):
+            with path.open("x", encoding="utf-8") as stream:
+                stream.write(content)
+    except OSError as exc:
+        print(encoded, end="")
+        parser.error(str(exc))
     return status
 
 

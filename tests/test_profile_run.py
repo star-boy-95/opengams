@@ -1,5 +1,6 @@
 """The profiler measures the ordinary execution path, including failed runs."""
 
+import io
 import json
 import unittest
 from itertools import count
@@ -27,21 +28,49 @@ class ProfileTests(unittest.TestCase):
             model.write_text("scalar foo /42/;", encoding="utf-8")
             link = model.with_suffix(".link")
             link.hardlink_to(model)
-            output = model.with_suffix(".json")
+            source = Path(folder) / "model" / "run.gms"
+            source.parent.mkdir()
+            source.write_text("scalar x;", encoding="utf-8")
             for args in (
                 [model, "--json-out", model],
                 [model, "--markdown-out", link],
-                [model, "--lst", output, "--markdown-out", output],
-                [model, "--ogdx", "profile.json"],
                 ["--builtin", "--json-out", model, "--markdown-out", link],
-                ["--manage", folder, "--sam", model, "--json-out", link],
+                ["--manage", folder, "--json-out", source],
             ):
                 with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                     profile_run.main(list(map(str, args)))
                 self.assertEqual(error.exception.code, 2)
             run.assert_not_called()
             self.assertEqual(model.read_text(encoding="utf-8"), "scalar foo /42/;")
-            self.assertFalse(output.exists())
+            self.assertEqual(source.read_text(encoding="utf-8"), "scalar x;")
+
+    def test_model_output_created_during_run_is_preserved(self):
+        for flag, report in (("--ogdx", "--json-out"), ("--lst", "--markdown-out")):
+            with self.subTest(flag=flag), TemporaryDirectory() as folder, patch("sys.stderr"):
+                model = Path(folder) / "model.gms"
+                model.write_text("scalar foo /42/;", encoding="utf-8")
+                output = model.with_suffix(".out")
+                other = "--markdown-out" if report == "--json-out" else "--json-out"
+                with patch("sys.stdout", new_callable=io.StringIO) as stdout, self.assertRaises(SystemExit) as error:
+                    profile_run.main([str(model), flag, str(output), report, str(output),
+                                      other, str(model.with_suffix(".other"))])
+                self.assertEqual(error.exception.code, 2)
+                self.assertEqual(json.loads(stdout.getvalue())["name"], model.name)
+                contents = output.read_text(encoding="utf-8")
+                self.assertIn("ogdx" if flag == "--ogdx" else "OpenGAMS", contents)
+                self.assertNotIn("wall_seconds", contents)
+
+    def test_report_path_error_is_usage_error(self):
+        with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
+            loop = Path(folder) / "loop"
+            try:
+                loop.symlink_to(loop)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            with self.assertRaises(SystemExit) as error:
+                profile_run.main(["model.gms", "--json-out", str(loop / "out")])
+            self.assertEqual(error.exception.code, 2)
+            run.assert_not_called()
 
     def test_report_cannot_alias_future_listing(self):
         with TemporaryDirectory() as folder, patch("sys.stderr"), patch.object(profile_run.cli, "main") as run:
@@ -88,6 +117,8 @@ class ProfileTests(unittest.TestCase):
             self.assertTrue((path.parent / "out.gdx").is_file())
             self.assertIn(f"{row['wall_seconds']:.6f}", table.read_text(encoding="utf-8"))
             self.assertEqual(row["seconds"]["reporting"], 0)
+            report.unlink()
+            table.unlink()
             path.write_text("abort 'expected';", encoding="utf-8")
             with patch("sys.stderr"):
                 self.assertNotEqual(profile_run.main(args), 0)
