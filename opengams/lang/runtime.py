@@ -558,7 +558,8 @@ class GAMSRuntime:
         env maps active index variable name (e.g. 'i' or alias 'ip' or multi-dim 'arc')
         -> (canonical_set_name, element_tuple).
         """
-        self.model_results_read.clear()
+        if not isinstance(stmt, ast.AbortStmt) or stmt.cond is not None:  # keep the guard of if(..., abort ...)
+            self.model_results_read.clear()
         if type(stmt) in DECLARATIONS:
             self.ev.epoch += 1
             with self._all_or_nothing(stmt):

@@ -60,6 +60,7 @@ from opengams.manage.provenance import (
     infer_solve_year,
     largest_equation_gap,
     summarize_solve_record,
+    unique_solve_year,
     write_provenance,
 )
 from opengams.manage.trust import (
@@ -1311,7 +1312,10 @@ def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optio
             if not steps:
                 steps.append("You could check the inputs and starting values for this equation.")
     if sam and sam.lower().endswith(".xlsx"):
-        steps.append(f"To check the workbook, you could run opengams manage sam-check {sam}")
+        from opengams.cli import _command_line
+
+        command = _command_line(["opengams", "manage", "sam-check", sam])
+        steps.append(f"From the project folder, you could run {command}")
     return "\n".join([fact, *steps])
 
 
@@ -1330,7 +1334,7 @@ def _execute_step(
     to_year: int,
     scenario: Optional[str],
     sam_file: Optional[str],
-    bridge_workbook: Optional[str] = None,
+    sam_path: Optional[Path] = None,
     progress_callback: Optional[Callable[[ProgressEvent], Any]],
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
@@ -1341,7 +1345,9 @@ def _execute_step(
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
     # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
     safe_ctry = _validate_safe_identifier(country, "country")
-    own_sam = Path(sam_file).name if sam_file else bridge_workbook
+    if sam_path and sam_path.is_relative_to(project.project_dir):
+        sam_path = sam_path.relative_to(project.project_dir)
+    own_sam = sam_path.as_posix() if sam_path else None
     (workdir / "reg" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "res" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "scr").mkdir(parents=True, exist_ok=True)
@@ -1353,7 +1359,7 @@ def _execute_step(
         to_year=to_year,
         scenario=scenario,
         sam_file=sam_file,
-        bridge_file=Path(bridge_workbook).stem if bridge_workbook else None,
+        bridge_file=sam_path.stem if sam_path and not sam_file else None,
     )
     entry_path = workdir / entry_gms
     if not entry_path.is_file():
@@ -1389,35 +1395,34 @@ def _execute_step(
     solve_summaries: list[dict[str, Any]] = []
     pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
-    reports: dict[int, str] = {}  # keep explanations out of the saved solve records
+    reports: dict[int, tuple[Optional[str], str]] = {}  # keep explanations out of the saved solve records
 
     def explain(read: Optional[set[str]] = None) -> Optional[str]:
         i = _failed_solve(solve_summaries, read)
         if i is None:
             return None
         solve = solve_summaries[i]
-        name, year = solve["model_name"], solve.get("year")
+        name = solve["model_name"]
+        attempts = [s for s in solve_summaries if s["model_name"] == name]
+        succeeded = _evaluate_record(attempts[-1])[0]
+        if not succeeded:
+            solve = attempts[-1]
+        year, report = reports[id(solve)]
         when = f" in {year}" if year else ""
         heading = f"{country}{when}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
         subject = "The solver"
-        if i and solve_summaries[i - 1]["model_name"] == name and solve_summaries[i - 1].get("year") == year:
+        if succeeded:
+            heading += " A later solve succeeded. The earlier failure still counts."
+            subject = "On the earlier attempt, the solver"
+        elif any(id(s) in reports and s["year"] == solve["year"] for s in attempts[:-1]):
             subject = "On the last attempt, the solver"
-        if read is None:
-            for later in solve_summaries[i + 1:]:
-                if later["model_name"] != name or later.get("year") != year:
-                    break
-                if _evaluate_record(later)[0]:
-                    heading += " A later solve succeeded. The earlier failure still counts."
-                    subject = "On the earlier attempt, the solver"
-                    break
-                solve = later
-                subject = "On the last attempt, the solver"
-        return f"{heading}\n{subject} {reports[id(solve)]}"
+        return f"{heading}\n{subject} {report}"
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
         solve_counter += 1
-        year = infer_solve_year(problem)
+        record_year = infer_solve_year(problem)
+        year = unique_solve_year(problem)
         if year is not None and year not in seen_years:
             seen_years.add(year)
             year_counter += 1
@@ -1475,8 +1480,8 @@ def _execute_step(
             previous = collected_solves[-1] if collected_solves else None
             if (
                 not res.is_optimal and res.solver_name == "ipopt" and problem.problem_type == ProblemType.DNLP
-                and step_kind != "data" and year and previous and not previous["is_optimal"]
-                and previous["year"] == year and previous["model_name"] == problem.model_name
+                and step_kind != "data" and record_year and previous and not previous["is_optimal"]
+                and previous["year"] == record_year and previous["model_name"] == problem.model_name
                 and 200 <= int(problem.options.get("iterlim", 100000)) < 1000  # type: ignore[call-overload]
                 and constant_objective(problem) is not None
             ):
@@ -1492,16 +1497,16 @@ def _execute_step(
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
             SolveRecord(model_name=problem.model_name, line=0, problem=effective_problem, result=res),
-            year=year,
+            year=record_year,
             step=step_name,
         )
         if retry_note:
             summary["ipopt_retry"] = retry_note
-            line = f"[{step_name}] {problem.model_name} ({year}) {retry_note}"
+            line = f"[{step_name}] {problem.model_name}" + (f" ({year})" if year else "") + f" {retry_note}"
             collected_logs.append(line)
             rt.ctx.log.append(line)
         if not _evaluate_record(summary)[0]:
-            reports[id(summary)] = _solver_report(problem, last, own_sam)
+            reports[id(summary)] = year, _solver_report(problem, last, own_sam)
         collected_solves.append(summary)
         pending[id(problem), id(res)] = summary
         collected_logs.append(
@@ -1544,7 +1549,7 @@ def _execute_step(
         if summary is None:
             summary = summarize_solve_record(rec, step=step_name)
             if not _evaluate_record(summary)[0]:
-                reports[id(summary)] = _solver_report(rec.problem, rec.result, own_sam)
+                reports[id(summary)] = unique_solve_year(rec.problem), _solver_report(rec.problem, rec.result, own_sam)
             collected_solves.append(summary)
         solve_summaries.append(summary)
 
@@ -1569,7 +1574,7 @@ def _execute_step(
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):
-            if why := explain(rt.model_results_read):
+            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read)):
                 exc.args = (f"{exc}\n{why}",)
             elif (not own_sam and re.fullmatch("X[A-Z]{2}", country) and project.project_config
                   and project.project_config.settings.gtap_version == "gtapData9"):
@@ -2162,6 +2167,7 @@ def _run_sensitivity_draw(
             to_year=inputs.to_year,
             scenario=None,
             sam_file=inputs.sam_file,
+            sam_path=inputs.sam,
             progress_callback=None,
             run_started_perf=started,
             custom_solve_wrapper=_pert_solve,
@@ -2180,6 +2186,7 @@ def _run_sensitivity_draw(
             to_year=inputs.to_year,
             scenario=None,
             sam_file=inputs.sam_file,
+            sam_path=inputs.sam,
             progress_callback=None,
             run_started_perf=started,
         )
@@ -2726,12 +2733,15 @@ def run_project(
     check_folder()
 
     # From here on the run has its own copy of the SAM
-    if inputs.sam is not None and sam_data is not None:
-        copy = run_dir / "inputs" / inputs.sam.name
-        if inputs.sam != copy:
+    sam_source = inputs.sam
+    if sam_source is not None and sam_data is not None:
+        copy = run_dir / "inputs" / sam_source.name
+        if sam_source != copy:
             copy.parent.mkdir(exist_ok=True)
             copy.write_bytes(sam_data)
         inputs = replace(inputs, sam=copy)
+        if not sam_source.is_relative_to(proj_path):
+            sam_source = copy
     if fresh:
         _prepare_workspace(inputs, workspace_dir)
         state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
@@ -2955,7 +2965,7 @@ def run_project(
                     to_year=safe_to_year,
                     scenario=scenario_name,
                     sam_file=inputs.sam_file,
-                    bridge_workbook=inputs.sam.name if inputs.sam and inputs.bridge_stem else None,
+                    sam_path=sam_source,
                     run_started_perf=run_started_perf,
                 )
                 if parallel_step:

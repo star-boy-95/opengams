@@ -1402,17 +1402,19 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         self.assertIn('Division by zero\nFor data coverage in XCF, see "Which countries run"', str(caught.exception))
 
     def test_stopped_run_names_the_original_workbook(self) -> None:
-        _write_bridge_workbook(self.project / "inputs" / "MyCountry.XLSX")
+        path = Path("inputs", "my country", "My.Country.XLSX")
+        (self.project / path).parent.mkdir()
+        _write_bridge_workbook(self.project / path)
         model = self.project / "model" / "run.gms"
         model.write_text(model.read_text().replace("Solve cge", "x.up(i) = 1; Solve cge"))
         app = self._app()
         code, started = app.start_run({"country": "GHA", "to_year": 2015, "scenarios": ["none"],
-                                       "sam_path": "inputs/MyCountry.XLSX"})
+                                       "sam_path": path.as_posix()})
         self.assertEqual(code, 202, started)
         app._worker_threads[started["run_id"]].join(timeout=60)
         run = app.get_run_status(started["run_id"])[1]["run"]
         self.assertEqual(run["status"], "failed")
-        self.assertIn("opengams manage sam-check MyCountry.XLSX", run["error"])
+        self.assertIn(_command_line(["opengams", "manage", "sam-check", path.as_posix()]), run["error"])
         folder, = (self.project / "runs").iterdir()
         self.assertEqual(app.get_run_summary(folder.name)[1]["summary"]["error"], run["error"])
 

@@ -2494,6 +2494,7 @@ class TestStoppedRun(unittest.TestCase):
 
     def test_unrelated_error_after_auxiliary_failure(self) -> None:
         for statement, reason in (('abort "Missing population data";', "Aborted: Missing population data"),
+                                  ("scalar bad; bad = m_ghgInv.modelstat / (1 - 1);", "division by zero"),
                                   ("scalar bad; bad = 1 / 0;", "division by zero")):
             with self.subTest(statement=statement):
                 message, (aux,) = self.failure(self.project(SYNTHETIC_DATA_GMS, after_aux=statement), "baseline")
@@ -2509,6 +2510,24 @@ class TestStoppedRun(unittest.TestCase):
                                           'scalar status; status = hpd.modelstat; abort "Missing <data>";')
         message, _ = self.failure(self.project(data.replace("tot_stb / 100.0", "tot_stb / 199.0")))
         self.assertTrue(message.endswith("Aborted: Missing <data>"))
+
+    def test_if_guarded_abort_reports_the_failed_model(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace("tot_stb / 100.0", "tot_stb / 199.0").replace(
+            'abort$(hpd.modelstat > 2) "SAM balancing failed";', 'if(hpd.modelstat > 2, abort "SAM balancing failed";);')
+        message, _ = self.failure(self.project(data))
+        self.assertIn("Aborted: SAM balancing failed\nSYN, step data, model hpd.", message)
+
+    def test_ambiguous_year_is_omitted_without_changing_the_record(self) -> None:
+        data = """Set t /2015,2016/; Positive Variable investment(t); Variable cost;
+            investment.fx('2015') = 5; investment.up('2016') = 10;
+            Equations capital, obj;
+            capital.. investment('2015') + investment('2016') =e= 20;
+            obj.. cost =e= investment('2016');
+            Model cge_invest /all/; solve cge_invest using lp minimizing cost;
+            abort$(cge_invest.modelstat > 2) "2016 capital plan failed";"""
+        message, (solve,) = self.failure(self.project(data))
+        self.assertEqual(solve["year"], "2015")
+        self.assertIn("Aborted: 2016 capital plan failed\nSYN, step data, model cge_invest.", message)
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
@@ -2569,6 +2588,22 @@ class TestStoppedRun(unittest.TestCase):
         self.assertIn("bal_stb", message)
         self.assertIn("starting point", message)
         self.assertNotIn("resLim", message)
+
+    def test_last_attempt_after_an_intervening_model(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace(self.solve, f"""
+            tot_stb = 199; hpd.reslim = 0.00001; {self.solve}
+            hpd.reslim = 20; hpd.iterlim = 1; {self.solve}
+            model estimate /bal_flt, obj_hpd/; solve estimate using qcp minimizing z;
+            hpd.iterlim = 400; {self.solve}
+        """).replace('abort$(hpd.modelstat > 2) "SAM balancing failed";', "")
+        message, (first, second, estimate, last) = self.failure(self.ipopt(data))
+        self.assertEqual(first["solve_status"], "RESOURCE_INTERRUPT")
+        self.assertEqual(second["solve_status"], "ITERATION_INTERRUPT")
+        self.assertTrue(estimate["has_feasible_solution"])
+        self.assertEqual(last["model_status"], "LOCALLY_INFEASIBLE")
+        self.assertIn("On the last attempt, the solver found no point", message)
+        self.assertIn("bal_stb (1 in model units)", message)
+        self.assertNotIn("iterlim", message)
 
     def test_too_few_degrees_of_freedom(self) -> None:
         data = SYNTHETIC_DATA_GMS.replace("Model hpd /", """Equations a,b,c;
