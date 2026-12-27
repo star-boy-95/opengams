@@ -1408,7 +1408,7 @@ def _execute_step(
         attempts = [s for s in solve_summaries if s["model_name"] == name]
         heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
         if name in background:  # collected in any order, twice or never: which result counts is unknown
-            return f"{heading}\nAt least one solve of this model failed. logs/{step_name.replace(':', '_')}.log lists all solves."
+            return f"{heading}\nAt least one solve of this model failed."
         subject = "The solver"
         if _evaluate_record(attempts[-1])[0]:
             heading += " Another solve of this model succeeded later."

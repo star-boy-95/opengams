@@ -2575,8 +2575,7 @@ class TestStoppedRun(unittest.TestCase):
         for collect in (both, both + "abort$(allocation.modelstat > 2) 'Check';", "got = handleCollect(h('2015'));"):
             with self.subTest(collect=collect):
                 message, _ = self.failure(self.project(source + collect))
-                self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed. "
-                                                 "logs/data.log lists all solves."), message)
+                self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed."), message)
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
