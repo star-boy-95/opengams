@@ -844,6 +844,17 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         copy_scratch(str(root / "scratch"), copy)
         self.assertEqual((copy / "up").resolve(), root)
         self.assertEqual((copy / "sub" / "top").resolve(), copy)
+        # a link through a link follows when the link in between is changed
+        for name in "ab":
+            (root / "scratch" / name).mkdir()
+            (root / "scratch" / name / "x").write_text(name)
+        (root / "scratch" / "active").symlink_to("a")
+        (root / "scratch" / "x").symlink_to("active/x")
+        (root / "scratch" / "far").symlink_to(root / "scratch" / "active" / "x")
+        copy_scratch(str(root / "scratch"), copy / "again")
+        (copy / "again" / "active").unlink()
+        (copy / "again" / "active").symlink_to("b")
+        self.assertEqual([(copy / "again" / name).read_text() for name in ("x", "far")], ["b", "b"])
         (self.project / "same").symlink_to(root)
         with hold_run(root), hold_run(self.project / "same"):
             pass
@@ -860,8 +871,7 @@ $call cd %gams.scrdir% && mkdir sub && echo 7 > probe.txt && ln -s probe.txt rel
 $call cd %gams.scrdir% && ln -s ../probe.txt sub/up.txt && ln -s sub folder && ln -s later.txt later && ln -s '{outside}' outside.txt
 $else
 $if exist "%gams.scrdir%scenario.txt" $abort scenario scratch was shared
-$if not exist "%gams.scrdir%outside.txt" $abort file outside was not copied
-$call cd %gams.scrdir% && echo %shk_file% > probe.txt && echo later > later.txt && echo changed > outside.txt
+$call cd %gams.scrdir% && echo %shk_file% > probe.txt && echo later > later.txt
 $call cd %gams.scrdir% && cat relative.txt absolute.txt folder/up.txt later outside.txt > scenario.txt && cp scenario.txt "%gams.workdir%seen.txt"
 $endif
 """)
@@ -869,10 +879,9 @@ $endif
             result = run_project(self.project, scenarios=("numtest", "extra"), jobs=2, **self.options)
             self.assertEqual((Path(scratch) / "probe.txt").read_text(), "7\n")
             self.assertFalse((Path(scratch) / "scenario.txt").exists())
-        self.assertEqual(outside.read_text(), "9\n")
         for name in ("numtest", "extra"):
             seen = (result.run_dir / "workspace_scenarios" / name / "seen.txt").read_text().split()
-            self.assertEqual(seen, [name, name, name, "later", "changed"])
+            self.assertEqual(seen, [name, name, name, "later", "9"])
 
     def test_parallel_sensitivity_draws_isolate_baseline_scratch(self) -> None:
         self._append_run_code("""
@@ -1313,6 +1322,8 @@ $endif
         started = []
 
         def start(*args: Any, **options: Any) -> subprocess.Popen[bytes]:
+            if args[0][0] != sys.executable:  # "ps", on macOS before Python 3.13
+                return popen(*args, **options)
             started.append(popen(*args, **options))
             for done in (lambda: workers._interrupted, lambda: workers._stopped):  # Ctrl-C twice
                 _thread.interrupt_main()

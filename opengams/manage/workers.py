@@ -168,31 +168,24 @@ def hold_run(run_dir: Path, seconds: float = 30.0) -> Iterator[None]:
 
 
 def copy_scratch(source: str, target: Path) -> None:
-    """Copy a scratch folder. Links inside it lead into the copy; what links elsewhere becomes a file or folder."""
+    """Copy a scratch folder with its links as they are. Those that lead into the folder then lead into the copy."""
     root = os.path.realpath(source)
-    links: list[tuple[Path, str, bool]] = []
-
-    def leave_out(folder: str, names: list[str]) -> set[str]:
-        skipped = set()
-        for name in names:
-            path = os.path.join(folder, name)
-            if os.path.islink(path):
-                goal = os.path.join(os.path.realpath(folder), os.readlink(path))
-                if os.path.basename(goal) in (".", ".."):
-                    goal = os.path.realpath(goal)
-                goal = os.path.join(os.path.realpath(os.path.dirname(goal)), os.path.basename(goal))
-                inside = Path(goal).is_relative_to(root)
-                if inside or Path(root).is_relative_to(os.path.realpath(path)):  # the latter would copy itself for ever
-                    copied = target / os.path.relpath(path, source)
-                    links.append((copied, os.path.relpath(goal, os.path.realpath(folder)) if inside else goal, os.path.isdir(path)))
-                    skipped.add(name)
-                elif not os.path.exists(path):
-                    skipped.add(name)
-        return skipped
-
-    shutil.copytree(source, target, ignore=leave_out)
-    for path, goal, to_folder in links:
-        path.symlink_to(goal, target_is_directory=to_folder)
+    shutil.copytree(root, target, symlinks=True)
+    for folder, folders, files in os.walk(target):
+        original = os.path.join(root, os.path.relpath(folder, target))
+        for path in (Path(folder, name) for name in folders + files if os.path.islink(os.path.join(folder, name))):
+            text = goal = os.readlink(path)
+            if not os.path.isabs(text):
+                goal = os.path.join(original, text)
+            inside = [Path(os.path.normpath(goal)).relative_to(top) for top in (root, os.path.abspath(source))
+                      if Path(os.path.normpath(goal)).is_relative_to(top)]
+            if os.path.isabs(text) and inside:
+                goal = str(target / inside[0])
+            elif inside:
+                continue
+            to_folder = os.path.isdir(goal)
+            path.unlink()
+            path.symlink_to(goal, target_is_directory=to_folder)
 
 
 class Workers:
