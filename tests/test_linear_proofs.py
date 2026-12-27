@@ -842,6 +842,15 @@ class ProofTests(unittest.TestCase):
             with mock.patch("subprocess.run", run), mock.patch.object(type(glpk), "is_available", lambda self: True):
                 self.assertEqual(glpk._solve(problem).model_status, expected)
 
+    def test_rounding_in_a_row_of_integers(self):
+        """0.1 + 0.2 - 0.3 is 3e-17 in floats. That is no reason to discard the solution."""
+        text = ("Binary Variables a, b, y; Variable z; Equations o, c; o.. z =e= 3 - a - b - y; c.. 0.1*a + 0.2*b =e= 0.3*y;"
+                "Model m /all/; m.iterLim = 0; Solve m using mip minimizing z;")
+        for solver in (*(name for name in ("highs", "scipy", "glpk") if is_available(name)), None):
+            with self.subTest(solver=solver):
+                result = run_gams(text, solver=solver).solves[-1].result
+                self.assertEqual((result.objective_value, result.model_status), (0.0, OPTIMAL), result.message)
+
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""
         variables = [VariableIR(0, "z", ())]

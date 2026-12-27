@@ -556,7 +556,8 @@ class _Claim:
             # Rounding an integer cannot explain a relative error in an unrelated continuous row.
             if not self.integers.isdisjoint(line):
                 size = abs(eq.rhs) + sum(abs(c * x[j]) for j, c in line.items() if j not in self.integers)
-                if abs(error) > 1e-3 * size:
+                rounding = 1e-15 * sum(abs(c * x[j]) for j, c in line.items())  # 0.1*a + 0.2*b =e= 0.3*y misses by 3e-17
+                if abs(error) > max(1e-3 * size, rounding):
                     return False
         return True
 
