@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import _thread
 import atexit
+import contextvars
+import importlib
 import os
+import threading
 import time
 from abc import ABC, abstractmethod
 from contextlib import suppress
 from dataclasses import replace
-from queue import Empty, SimpleQueue
 from typing import Any, Callable, Optional
 
 from opengams.ir import OptimizationProblem, ProblemType, SolveResult
@@ -34,8 +36,11 @@ class SolverBackend(ABC):
         """Solve an OptimizationProblem and return a SolveResult."""
 
 
-# What stops each compiled solver that works now
+# What stops each compiled solver that works now, and what the end of the program has stopped
 running: set[Callable[[], Any]] = set()
+_ended: set[Callable[[], Any]] = set()
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=lambda: running.clear())  # only the thread that forks goes on in the child
 
 
 @atexit.register
@@ -44,59 +49,75 @@ def _stop_running() -> None:
     end = time.monotonic() + 5
     while running and time.monotonic() < end:
         for stop in list(running):
+            _ended.add(stop)
             with suppress(Exception):
                 stop()
         time.sleep(0.01)
 
 
-# The threads that wait for work, by the queue they read. They stay, as HiGHS keeps workers of its own for each.
-_idle: list[SimpleQueue[Any]] = []
-if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_idle.clear)
-
-
-def _work(calls: SimpleQueue[Any]) -> None:
-    while True:
-        call, stop, result = calls.get()
-        running.add(stop)
-        try:
-            outcome: tuple[Any, Optional[BaseException]] = call(), None
-        except BaseException as exc:
-            outcome = None, exc
-        running.discard(stop)
-        _idle.append(calls)
-        result.put(outcome)
-        del call, stop, result, outcome
-
-
 def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
-    """Run a compiled solver in another thread, so that Ctrl-C does not have to wait for its end.
+    """Run a compiled solver in a thread of its own, so that Ctrl-C does not have to wait for its end.
 
     Python handles signals only between its own instructions in the main thread. ``stop`` makes the solver give up.
     """
+    outcome: list[tuple[Any, Optional[BaseException]]] = []
+    given_up = False
+    done = _thread.allocate_lock()  # a threading.Event could stay locked if an interrupt hits it
+    done.acquire()
+
+    def work() -> None:
+        running.add(stop)
+        try:
+            if not given_up:
+                outcome.append((call(), None))
+        except BaseException as exc:
+            outcome.append((None, exc))
+        finally:
+            running.discard(stop)
+            done.release()
+
     try:
-        calls = _idle.pop()
-    except IndexError:
-        calls = SimpleQueue()
-        _thread.start_new_thread(_work, (calls,))
-    result: SimpleQueue[Any] = SimpleQueue()
-    try:
-        calls.put((call, stop, result))
-        while True:
-            with suppress(Empty):
-                value, error = result.get(timeout=0.2)  # on Windows, Ctrl-C has to wait for the timeout
-                break
+        _thread.start_new_thread(contextvars.copy_context().run, (work,))
+        while not done.acquire(timeout=0.2):  # on Windows, Ctrl-C has to wait for the timeout
+            pass
     except BaseException:
-        for _ in range(50):
-            with suppress(Exception):  # the solver may be about to start, or have ended
+        given_up = True
+        while stop in running:
+            with suppress(BaseException):  # another Ctrl-C ends it no sooner, and it must not go on unattended
+                time.sleep(0.005)
                 stop()
-            with suppress(Empty):
-                result.get(timeout=0.1)
-                break
         raise
+    if stop in _ended:
+        raise SystemExit  # ends the thread silently: a traceback on stderr can abort Python while it ends
+    value, error = outcome.pop()
     if error is not None:
         raise error
     return value
+
+
+def import_in_thread(name: str) -> Any:
+    """Import a module without Ctrl-C in between, which compiled ones turn into an ImportError, as if they were not installed."""
+    return interruptible(lambda: importlib.import_module(name), bool)
+
+
+class InterruptibleLock:
+    """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> None:
+        nested = self._lock._is_owned()  # type: ignore[attr-defined]
+        try:
+            while not self._lock.acquire(timeout=0.2):
+                pass
+        except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
+            if self._lock._is_owned() and not nested:  # type: ignore[attr-defined]
+                self._lock.release()
+            raise
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
 
 
 def remaining(problem: OptimizationProblem, started: float, iterations: int) -> Optional[OptimizationProblem]:

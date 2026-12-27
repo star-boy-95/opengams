@@ -15,7 +15,6 @@ from typing import Callable, Collection, Optional, Sequence
 
 from opengams.errors import EvaluationError
 from opengams.ir import OptimizationProblem, SolveResult
-from opengams.solvers._ipopt_capi import interrupt_thread
 
 GRID, GRID_TEST, THREADS, THREADS_TEST = 3, 4, 6, 7
 ASYNC_LINKS = (GRID, GRID_TEST, THREADS, THREADS_TEST)
@@ -53,7 +52,7 @@ class SolveGrid:
         self._workers = 0
         self._running: set[Future[SolveResult]] = set()
         self._solving: set[int] = set()  # threads
-        self._interrupted = False
+        self._interrupted: list[bool] = []  # not empty: this pool ends. A runtime can be copied, an Event cannot
 
     def submit(self, job: SolveJob, workers: int) -> None:
         if self._pool is not None and workers != self._workers:
@@ -66,15 +65,15 @@ class SolveGrid:
         self.jobs[job.handle] = job
 
     def _start(self, pool: ThreadPoolExecutor, job: SolveJob) -> None:
-        job.future = pool.submit(self._run, job)
+        job.future = pool.submit(self._run, job, self._interrupted)
         self._running.add(job.future)
         job.future.add_done_callback(self._running.discard)
 
-    def _run(self, job: SolveJob) -> SolveResult:
+    def _run(self, job: SolveJob, interrupted: list[bool]) -> SolveResult:
         thread = threading.get_ident()
         self._solving.add(thread)
         try:
-            if self._interrupted:
+            if interrupted:
                 raise KeyboardInterrupt
             return job.run()
         finally:
@@ -82,9 +81,11 @@ class SolveGrid:
 
     def interrupt(self) -> None:
         """On Ctrl-C: raise KeyboardInterrupt in the running solves too."""
-        self._interrupted = True
+        import ctypes
+
+        self._interrupted.append(True)
         for thread in list(self._solving):
-            interrupt_thread(thread)
+            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread), ctypes.py_object(KeyboardInterrupt))
 
     def _end(self, cancel: bool) -> None:
         if self._pool is not None:
@@ -95,17 +96,20 @@ class SolveGrid:
 
     def close(self) -> list[str]:
         """End all workers and describe the jobs whose solution was never collected."""
+        jobs, self.jobs = self.jobs, {}
         try:
             self._end(cancel=True)  # running solves may work on until their resLim
         except BaseException:  # Ctrl-C
             self.interrupt()
+            self._end(cancel=True)
             raise
+        finally:
+            self._pool, self._interrupted = None, []  # the next program starts anew
         left = []
-        for job in self.jobs.values():
+        for job in jobs.values():
             if not (job.collected or job.reported) and job.future is not None:
                 error = None if job.future.cancelled() else job.future.exception()
                 left.append(f"{job.model} (handle {job.handle:g}{f': {error}' if error else ''})")
-        self.jobs.clear()
         return left
 
     def function(self, name: str) -> Optional[tuple[Callable[..., float], int]]:

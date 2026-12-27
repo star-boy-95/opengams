@@ -655,10 +655,9 @@ class HiGHSSolver(LinearSolver):
                 return None, None, None, True
 
             def run() -> None:
-                if threads:
-                    # HiGHS keeps the workers of the last solve in this thread, and refuses another number of them
-                    getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
                 h.run()
+                # The workers that HiGHS keeps for this thread end here: on Windows, they could block the end of the thread
+                getattr(highspy.Highs, "resetGlobalScheduler", lambda blocking: None)(True)
 
             interruptible(run, stop=lambda: h.setOptionValue("time_limit", 0.0))
             return h.getModelStatus(), h.getSolution(), h.getInfo(), False
@@ -932,15 +931,22 @@ def _interpret_scipy_mip_result(
 
 def run_scipy(call: Callable[[], Any]) -> Any:
     """``interruptible`` for milp and linprog, which offer no way to stop them."""
+    import numpy as np
+
     threads: list[int] = []
+    errors = np.geterr()
 
     def run() -> Any:
         threads.append(threading.get_ident())
-        return call()
+        np.seterr(**errors)  # before NumPy 2, each thread has its own
+        try:
+            return call()
+        finally:
+            threads.clear()  # the next thread can get the same number
 
     def stop() -> None:
         # The HiGHS of SciPy is a local variable. Left alone, it could crash when the program ends before it.
-        frame = sys._current_frames().get(threads[0])
+        frame = sys._current_frames().get(threads[0]) if threads else None
         while frame is not None and frame.f_code.co_name != "_highs_wrapper":
             frame = frame.f_back
         if frame is not None:

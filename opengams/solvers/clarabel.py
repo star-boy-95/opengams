@@ -38,7 +38,7 @@ from opengams.ir import (
     without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar
-from opengams.solvers.base import SolverBackend, interruptible
+from opengams.solvers.base import SolverBackend, import_in_thread, interruptible
 from opengams.solvers.duality import as_written, confirm
 from opengams.solvers.external import (
     _clean_zero,
@@ -69,10 +69,8 @@ def _check_clarabel_available() -> bool:
             _CLARABEL_AVAILABLE = False
         else:
             try:
-                import clarabel  # type: ignore  # noqa: F401
-                import numpy  # type: ignore  # noqa: F401
-                from scipy import sparse  # type: ignore  # noqa: F401
-
+                for name in ("clarabel", "numpy", "scipy.sparse"):
+                    import_in_thread(name)
                 _CLARABEL_AVAILABLE = True
             except (ImportError, OSError):
                 _CLARABEL_AVAILABLE = False

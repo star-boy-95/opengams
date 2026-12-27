@@ -8,7 +8,7 @@ import os
 import sys
 import time
 from collections.abc import Mapping
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, replace
 from typing import Any, Iterator, Optional
 
@@ -34,14 +34,12 @@ from opengams.ir import (
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, remap_columns
 from opengams.solvers._ipopt_capi import (
-    InterruptibleLock,
     IpoptCProblem,
     IpoptLibraryError,
-    exceptions_recorded,
     ipopt_backend_info,
     load_ipopt_library,
 )
-from opengams.solvers.base import SolverBackend, remaining
+from opengams.solvers.base import InterruptibleLock, SolverBackend, interruptible, remaining
 from opengams.solvers.mcp import mcp_result, start_point
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
 
@@ -250,7 +248,7 @@ class _Session:
         system = self.system
         session = self
         last = _Run(x0, {}, 0, 0.0)
-        interrupts: list[BaseException] = []
+        stopped: list[bool] = []
 
         class Callbacks:
             objective = staticmethod(system.objective)
@@ -273,7 +271,7 @@ class _Session:
             ) -> bool:
                 last.iterations = iter_count
                 last.regularization = regularization_size
-                return not interrupts and time.perf_counter() < session.deadline
+                return not stopped and time.perf_counter() < session.deadline
 
         capi_lib = load_ipopt_library(required=False)
         if capi_lib is not None:
@@ -330,16 +328,17 @@ class _Session:
                     continue
                 options[key_str] = val
 
-        try:
-            for key, val in options.items():
-                nlp.add_option(key, val)
-            # IpoptCProblem records them itself; cyipopt goes on with values that were never set
-            with _one_thread(), nullcontext() if capi_lib is not None else exceptions_recorded(interrupts.append):
-                last.x, last.info = nlp.solve(x0)
-            if interrupts:
-                raise interrupts[0]
-        finally:
-            nlp.close()
+        def solve() -> Any:
+            try:
+                for key, val in options.items():
+                    nlp.add_option(key, val)
+                with _one_thread():
+                    return nlp.solve(x0)
+            finally:
+                nlp.close()
+
+        # cyipopt cannot be stopped inside an iteration
+        last.x, last.info = interruptible(solve, nlp.stop if capi_lib is not None else lambda: stopped.append(True))
         self.iterations += last.iterations
         return last
 

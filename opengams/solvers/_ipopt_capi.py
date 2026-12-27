@@ -19,16 +19,14 @@ import importlib.metadata
 import importlib.util
 import os
 import re
-import signal
 import sys
-import threading
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Iterator, Optional
 
 from opengams.errors import SolverError
-from opengams.solvers.base import running
+from opengams.solvers.base import import_in_thread
 
 # ---------------------------------------------------------------------------
 # IpStdCInterface C ABI types
@@ -385,7 +383,7 @@ def _try_load_bundled() -> tuple[Optional[BoundIpoptLibrary], Optional[str]]:
     if not _has_module("opengams_ipopt"):
         return None, None
     try:
-        pkg = importlib.import_module("opengams_ipopt")
+        pkg = import_in_thread("opengams_ipopt")
     except Exception as exc:
         return None, f"opengams_ipopt import failed: {exc}"
 
@@ -476,7 +474,7 @@ def _cyipopt_info() -> tuple[bool, Optional[str], Optional[str], Optional[str]]:
     if not _has_module("cyipopt"):
         return False, None, None, None
     try:
-        mod = importlib.import_module("cyipopt")
+        mod = import_in_thread("cyipopt")
     except Exception as exc:
         return False, None, None, f"cyipopt import failed: {exc}"
     lib_path = getattr(mod, "__file__", None)
@@ -627,89 +625,12 @@ def _as_readonly_array(ptr: Any, length: int, np: Any) -> Any:
     return arr
 
 
-# What to call with an exception for a thread that runs IPOPT
-_recorders: dict[int, Callable[[BaseException], Any]] = {}
-_RECORDERS_LOCK = threading.Lock()
-
-
-def interrupt_thread(ident: int) -> None:
-    """Raise KeyboardInterrupt in another thread, or let it stop IPOPT and raise it then."""
-    with _RECORDERS_LOCK:
-        if ident in _recorders:
-            _recorders[ident](KeyboardInterrupt())
-        else:
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(ident), ctypes.py_object(KeyboardInterrupt))
-
-
-class InterruptibleLock:
-    """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked."""
-
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-
-    def __enter__(self) -> None:
-        nested = self._lock._is_owned()  # type: ignore[attr-defined]
-        try:
-            while not self._lock.acquire(timeout=0.2):
-                pass
-        except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
-            if self._lock._is_owned() and not nested:  # type: ignore[attr-defined]
-                self._lock.release()
-            raise
-
-    def __exit__(self, *_: object) -> None:
-        self._lock.release()
-
-
-@contextmanager
-def exceptions_recorded(record: Callable[[BaseException], Any]) -> Iterator[None]:
-    """Give ``record`` what would be raised in this thread from outside, such as KeyboardInterrupt.
-
-    Python can run a signal handler as soon as it enters a function. If that function is a callback, ctypes drops
-    the exception before the callback can catch it, and IPOPT goes on with values that were never set.
-    """
-    ident = threading.get_ident()
-    handlers: dict[signal.Signals, tuple[Any, Any]] = {}
-
-    def stop() -> None:
-        record(SystemExit())  # ends a thread silently: a traceback on stderr can abort Python while it ends
-
-    def recording(handler: Any) -> Any:
-        def handle(number: int, frame: Any) -> None:
-            try:
-                handler(number, frame)
-            except BaseException as exc:
-                record(exc)
-
-        return handle
-
-    try:
-        with _RECORDERS_LOCK:
-            _recorders[ident] = record
-        running.add(stop)
-        if threading.current_thread() is threading.main_thread():  # signal handlers run in no other
-            # Ctrl-C first, so that it is given back last and cannot leave another handler replaced
-            for number in (signal.SIGINT, *(signal.valid_signals() - {signal.SIGINT})):
-                handler = signal.getsignal(number)
-                if callable(handler):
-                    handlers[number] = handler, recording(handler)
-                    signal.signal(number, handlers[number][1])
-        yield
-    finally:
-        with _RECORDERS_LOCK:  # nothing is recorded after this, when nobody would raise it
-            _recorders.pop(ident, None)
-        running.discard(stop)
-        for number, (handler, replacement) in reversed(handlers.items()):
-            if signal.getsignal(number) is replacement:  # else the handler has set another one
-                signal.signal(number, handler)
-
-
 class IpoptCProblem:
     """Drop-in ctypes wrapper around IPOPT's ``IpStdCInterface`` C API.
 
     Mirrors ``cyipopt.Problem``'s callback protocol and return structure while
     retaining strong references to all ``CFUNCTYPE`` callbacks until after
-    ``FreeIpoptProblem`` completes.
+    ``FreeIpoptProblem`` completes. Call ``close``: a ``__del__`` would lose an interrupt that arrives in it.
     """
 
     def __init__(
@@ -1035,8 +956,16 @@ class IpoptCProblem:
         if not bool(ok):
             raise IpoptOptionError(f"IPOPT rejected option {keyword!r}={val!r}")
 
+    def stop(self) -> None:
+        """Make a solve in another thread give up."""
+        self._record_error(KeyboardInterrupt())
+
     def solve(self, x0: Any) -> tuple[Any, dict[str, Any]]:
-        """Run ``IpoptSolve`` from starting point ``x0`` and return ``(x, info)``."""
+        """Run ``IpoptSolve`` from starting point ``x0`` and return ``(x, info)``.
+
+        Not for the main thread: a signal handler that raises as a callback starts is outside its ``try``. ctypes drops
+        the exception, and IPOPT goes on with values that were never set.
+        """
         self._ensure_open()
         assert self._lib is not None
         np = self._np
@@ -1053,19 +982,18 @@ class IpoptCProblem:
         mult_x_u = np.zeros(self.n, dtype=np.float64)
 
         self._last_callback_error = None
-        with exceptions_recorded(self._record_error):
-            status = int(
-                self._lib.IpoptSolve(
-                    self._handle,
-                    _double_ptr(x),
-                    _double_ptr(g),
-                    ctypes.byref(obj_val),
-                    _double_ptr(mult_g),
-                    _double_ptr(mult_x_l),
-                    _double_ptr(mult_x_u),
-                    None,
-                )
+        status = int(
+            self._lib.IpoptSolve(
+                self._handle,
+                _double_ptr(x),
+                _double_ptr(g),
+                ctypes.byref(obj_val),
+                _double_ptr(mult_g),
+                _double_ptr(mult_x_l),
+                _double_ptr(mult_x_u),
+                None,
             )
+        )
         cb_err = self._last_callback_error
         if cb_err is not None:
             raise cb_err
@@ -1105,7 +1033,3 @@ class IpoptCProblem:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
-
-    def __del__(self) -> None:
-        with suppress(Exception):
-            self.close()

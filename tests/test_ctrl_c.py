@@ -1,50 +1,69 @@
 """Ctrl-C during a solve ends the program at once, without a crash, and later solves work (issue #120)."""
 
+import contextvars
+import ctypes
+import importlib.util
 import os
-import re
 import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
+from unittest import mock
 
+from opengams.lang.runtime import GAMSRuntime
+from opengams.solvers import base
 from opengams.solvers._ipopt_capi import load_ipopt_library
-from opengams.solvers.registry import DEFAULT_REGISTRY
+from opengams.solvers.registry import DEFAULT_REGISTRY, solve_problem
 
 ROOT = Path(__file__).resolve().parents[1]
 HAS_IPOPT = load_ipopt_library(required=False) is not None
 SOLVERS = {solver["name"] for solver in DEFAULT_REGISTRY.list_solvers() if solver["available"]}
 
+# Both would run for many minutes, so that a test in which Ctrl-C is lost exceeds its time limit
 NLP = """
 Positive Variable x; x.up = 1e11; Variable z; Equation f; f.. z =e= 1e-6*sqr(x);
-Model m / all /; {options} Solve m using nlp maximizing z;
+Set r / r1*r1000 /; Model m / all /; {options} loop(r, Solve m using nlp maximizing z; );
 """
-# Market split problems: tiny, and out of reach of branch and bound within the time limit
 MIP = """
 Set i / i1*i6 /, j / j1*j50 /; Parameter a(i,j), b(i); a(i,j) = uniformint(0,99); b(i) = floor(sum(j, a(i,j))/2);
 Binary Variable x(j); Positive Variable s(i), t(i); Variable z; Equation e(i), o;
 e(i).. sum(j, a(i,j)*x(j)) + s(i) - t(i) =e= b(i); o.. z =e= sum(i, s(i) + t(i));
-Model m / all /; option resLim = 20, optCr = 0; {options} Solve m using mip minimizing z;
+Model m / all /; option resLim = 1000, optCr = 0; {options} Solve m using mip minimizing z;
 """
+LP = "Positive Variable x; Variable z; Equation e; e.. z =e= x; Model m / all /; {options} Solve m using lp minimizing z;"
 # Runs in a process of its own, as the old code crashed
 START = """
-import os, signal, subprocess, sys, threading, time
+import os, signal, sys, threading, time
 from opengams import run_gams
+from opengams.solvers import base
+from opengams.solvers.registry import DEFAULT_REGISTRY
 
 signal.signal(signal.SIGINT, signal.default_int_handler)  # a shell starts background jobs without it
 
-def ctrl_c_after(seconds):
-    print("sent", time.time() + seconds, flush=True)
-    if os.name == "nt":
-        threading.Timer(seconds, signal.raise_signal, [signal.SIGINT]).start()
-    else:  # from outside, as an old PySCIPOpt lets no other thread run
-        subprocess.Popen(["sh", "-c", f"sleep {seconds}; kill -INT {os.getpid()}"])
+def in_solver():  # called when a solver starts
+    global wait
+    if wait is not None and os.name == "nt":
+        threading.Timer(wait, signal.raise_signal, [signal.SIGINT]).start()
+    elif wait is not None:
+        print("interrupt after", wait, flush=True)
+    wait = None
 
-def interrupted(source, seconds):
-    ctrl_c_after(seconds)
+class Running(set):
+    def add(self, stop):
+        super().add(stop)
+        in_solver()
+
+wait, base.running = None, Running()
+
+def interrupted(source, seconds, later):
+    global wait
+    wait = seconds
     try:
         run_gams(source)
     except KeyboardInterrupt:
@@ -52,26 +71,36 @@ def interrupted(source, seconds):
     else:
         raise AssertionError("the interrupt was lost")
     assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
-    later = run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model q / all /; Solve q using nlp minimizing z;")
-    assert later.solves[-1].result.is_optimal
+    while base.running:  # nothing works on
+        time.sleep(0.01)
+    result = run_gams(later).solves[-1].result
+    assert result.is_optimal, result
 """
-# Compiled modules can turn an interrupt during their import into an ImportError
-LOAD = """
-run_gams(f"Binary Variable x; Variable z; Equation e; e.. z =e= x; Model q / all /; option mip = {solver}; Solve q using mip min z;")
-"""
+SMALL = """Binary Variable x; Variable z; Equation e; e.. z =e= x; Model m / all /; {options}
+Solve m using mip min z;"""
+SMALL_NLP = "Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model m / all /; {options} Solve m using nlp min z;"
 
 
 class CtrlCTests(unittest.TestCase):
     def child(self, code, stderr=None, **values):
         header = "".join(f"{name} = {value!r}\n" for name, value in values.items())
-        done = subprocess.run([sys.executable, "-c", header + START + textwrap.dedent(code)], cwd=ROOT,
-                              capture_output=True, text=True, timeout=120, check=False)
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr[-3000:])
-        self.assertNotIn("Exception ignored", done.stderr)
+        with tempfile.TemporaryFile("w+") as errors:
+            with subprocess.Popen([sys.executable, "-c", header + START + textwrap.dedent(code)], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=errors, text=True) as process:
+                timer = threading.Timer(120, process.kill)
+                timer.start()
+                for line in process.stdout:
+                    if line.startswith("interrupt after"):  # it is in the solver now
+                        time.sleep(float(line.split()[-1]))
+                        process.send_signal(signal.SIGINT)
+                process.wait()
+                timer.cancel()
+            errors.seek(0)
+            printed = errors.read()
+        self.assertEqual(process.returncode, 0, printed[-3000:])
+        self.assertNotIn("Exception ignored", printed)
         if stderr is not None:
-            self.assertEqual(done.stderr, stderr)
-        for sent in re.findall(r"^sent (.*)", done.stdout, re.M)[-1:]:
-            self.assertLess(time.time() - float(sent), 10, "seconds from Ctrl-C to the end of the process")
+            self.assertEqual(printed, stderr)
 
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_an_exception_in_any_callback_stops_ipopt(self):
@@ -102,42 +131,80 @@ class CtrlCTests(unittest.TestCase):
     def test_ipopt_at_many_moments(self):
         self.child("""
             for n in range(15):
-                interrupted(source, 0.1 + 0.01 * n)
-        """, source=NLP.format(options="option nlp = ipopt;"))
+                interrupted(source, 0.01 * n, later)
+        """, source=NLP.format(options="option nlp = ipopt;"), later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
     def test_compiled_and_built_in_solvers(self):
         for solver in ("highs", "scipy", "scip", "glpk", "bnb"):
             with self.subTest(solver):
                 if solver not in SOLVERS:
                     self.skipTest(f"{solver} is not installed")
-                self.child(LOAD + "interrupted(source, 1.0)", solver=solver, source=MIP.format(options=f"option mip = {solver};"))
+                self.child("""
+                    if solver in ("glpk", "bnb"):  # these do not use base.interruptible
+                        solvers = type(DEFAULT_REGISTRY.get(solver))
+                        real = solvers.solve
+                        solvers.solve = lambda self, problem: (in_solver(), real(self, problem))[1]
+                    for seconds in (0, 0.5):
+                        interrupted(source, seconds, later)
+                """, solver=solver, source=MIP.format(options=f"option mip = {solver};"),
+                    later=SMALL.format(options=f"option mip = {solver};"))
+
+    @unittest.skipUnless("clarabel" in SOLVERS, "needs Clarabel")
+    def test_clarabel(self):
+        self.child("""
+            import clarabel
+            if not hasattr(clarabel.DefaultSolver, "set_termination_callback"):
+                sys.exit()  # it cannot be stopped before version 0.11
+            class Slow:  # solves until it is stopped, as Clarabel is fast
+                def __init__(self, *args):
+                    self.real = real(*args)
+                def set_termination_callback(self, callback):
+                    self.callback = callback
+                def solve(self):
+                    while not self.callback(None):
+                        solution = self.real.solve()
+                    return solution
+            real = clarabel.DefaultSolver
+            for seconds in (0, 0.2):
+                clarabel.DefaultSolver = Slow
+                try:
+                    run = run_gams
+                    def run_gams(source):
+                        if source == later:
+                            clarabel.DefaultSolver = real
+                        return run(source)
+                    interrupted(later + " ", seconds, later)
+                finally:
+                    run_gams = run
+        """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
     def test_asynchronous_solves(self):
         for solver in SOLVERS & {"highs", "bnb"}:
             with self.subTest(solver):
-                options = f"option mip = {solver}, threadsAsync = 2; m.solveLink = 6; Solve m using mip minimizing z;"
-                self.child(LOAD + "interrupted(source, 1.0)", solver=solver, source=MIP.format(options=options))
+                options = f"option mip = {solver}, threadsAsync = 2; m.solveLink = 6;"
+                self.child("""
+                    if solver == "bnb":
+                        solvers = type(DEFAULT_REGISTRY.get(solver))
+                        real = solvers.solve
+                        solvers.solve = lambda self, problem: (in_solver(), real(self, problem))[1]
+                    interrupted(source, 0.1, later)
+                """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;"),
+                    later=SMALL.format(options=f"option mip = {solver};"))
 
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
-        options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6; Solve m using nlp maximizing z;"
-        self.child("""
-            from opengams.solvers.nlsystem import CompiledNLSystem as system
-            real = system.constraints
-            system.constraints = lambda self, x: (time.sleep(0.01), real(self, x))[1]
-            interrupted(source, 0.5)
-        """, source=NLP.format(options=options))
+        options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
+        self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options),
+                   later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
     def test_a_program_that_ends_during_a_solve_in_a_thread(self):
-        models = {"ipopt": NLP.format(options="option nlp = ipopt, resLim = 20;"), "highs": MIP.format(options="option mip = highs;")}
+        models = {"ipopt": NLP.format(options="option nlp = ipopt;"), "highs": MIP.format(options="option mip = highs;")}
         for solver in SOLVERS & set(models):
             with self.subTest(solver):  # Studio solves in such threads
                 self.child("""
-                    from opengams.solvers.nlsystem import CompiledNLSystem as system
-                    real = system.constraints
-                    system.constraints = lambda self, x: (time.sleep(0.001), real(self, x))[1]
                     threading.Thread(target=run_gams, args=[source], daemon=True).start()
-                    time.sleep(0.7)
+                    while not base.running:
+                        time.sleep(0.01)
                 """, stderr="", source=models[solver])
 
     @unittest.skipIf(os.name == "nt" or signal.getsignal(signal.SIGINT) is signal.SIG_IGN, "no SIGINT for one process")
@@ -151,6 +218,184 @@ class CtrlCTests(unittest.TestCase):
                 process.send_signal(signal.SIGINT)
                 process.stderr.read()
             self.assertEqual(process.returncode, -signal.SIGINT)
+
+    @unittest.skipUnless(hasattr(signal, "SIGUSR1") and HAS_IPOPT, "needs POSIX and IPOPT")
+    def test_ipopt_leaves_signal_handlers_alone(self):
+        self.child("""
+            import faulthandler, tempfile
+            calls = []
+            handlers = {number: lambda number, frame: calls.append(number) for number in (signal.SIGUSR1, signal.SIGINT)}
+            with tempfile.TemporaryFile() as dump:
+                for number, handler in handlers.items():
+                    signal.signal(number, handler)
+                    faulthandler.register(number, dump, chain=True)  # in C, unknown to the signal module
+                run_gams("Variable x, z; Equation e; e.. z =e= sqr(x - 1); Model q / all /; option nlp = ipopt; Solve q using nlp min z;")
+                for number, handler in handlers.items():
+                    size = os.fstat(dump.fileno()).st_size
+                    signal.raise_signal(number)
+                    assert os.fstat(dump.fileno()).st_size > size, "the handler in C is gone"
+                    assert calls.pop() == number and signal.getsignal(number) is handler
+        """)
+
+    @unittest.skipUnless(hasattr(os, "fork"), "needs fork")
+    def test_fork_during_a_solve(self):
+        self.child("""
+            import warnings
+            warnings.simplefilter("ignore")  # Python 3.12 warns of every fork with threads
+            solving, end = threading.Event(), threading.Event()
+            def solve():
+                solving.set()
+                end.wait()
+            thread = threading.Thread(target=base.interruptible, args=(solve, end.set), daemon=True)
+            thread.start()
+            solving.wait()
+            child = os.fork()
+            if not child:  # it has no other thread, so there is nothing to wait for when it ends
+                os._exit(0 if not base.running and base.interruptible(lambda: 5, bool) == 5 else 1)
+            assert os.waitpid(child, 0)[1] == 0
+            assert base.running
+            end.set()
+            thread.join()
+        """)
+
+
+class InterruptibleTests(unittest.TestCase):
+    def test_every_call_has_a_fresh_thread(self):
+        local, calls = threading.local(), []
+
+        def call():
+            calls.append(getattr(local, "used", False))
+            local.used = True
+
+        for _ in range(3):
+            base.interruptible(call, bool)
+        self.assertEqual(calls, [False] * 3)
+
+    @unittest.skipUnless("highs" in SOLVERS, "needs HiGHS")
+    def test_highs_uses_the_threads_of_this_solve(self):
+        import highspy
+
+        if not hasattr(highspy.Highs, "getThreadSchedulerNumThreads"):
+            self.skipTest("this HiGHS does not tell the number of its threads")
+        real, used = highspy.Highs.run, {}
+
+        def run(solver):
+            result = real(solver)
+            used.setdefault(threads, set()).add(solver.getThreadSchedulerNumThreads())
+            return result
+
+        with mock.patch.object(highspy.Highs, "run", run, create=True):
+            for threads in (0, 2, 0, 1, 0):  # 0: as many as HiGHS likes
+                GAMSRuntime().run_source(LP.format(options=f"option lp = highs, threads = {threads};"))
+        self.assertEqual((used[1], used[2], len(used[0])), ({1}, {2}, 1))
+
+    def test_the_context_of_the_caller(self):
+        variable = contextvars.ContextVar("variable", default=0)
+        for value in (1, 2):
+            variable.set(value)
+            self.assertEqual(base.interruptible(lambda: (variable.get(), variable.set(9))[0], bool), value)
+            self.assertEqual(variable.get(), value)
+
+    @unittest.skipUnless(importlib.util.find_spec("scipy"), "needs SciPy")
+    def test_scipy_has_the_numpy_error_settings_of_the_caller(self):
+        import numpy as np
+        import scipy.optimize
+
+        real, seen = scipy.optimize.linprog, []
+
+        def linprog(*args, **options):
+            seen.append(np.geterr()["invalid"])
+            np.seterr(invalid="ignore")
+            return real(*args, **options)
+
+        with mock.patch("scipy.optimize.linprog", linprog):
+            for setting in ("raise", "print"):
+                with np.errstate(invalid=setting):
+                    GAMSRuntime().run_source(LP.format(options="option lp = scipy;"))
+                    self.assertEqual(np.geterr()["invalid"], setting)
+        self.assertEqual(seen, ["raise", "print"])
+
+    @unittest.skipUnless("scipy" in SOLVERS, "needs SciPy")
+    def test_a_late_stop_reaches_no_other_scipy_solve(self):
+        from opengams.solvers import external
+
+        stops, frames = [], mock.Mock()
+        with mock.patch.object(external, "interruptible", lambda call, stop: (stops.append(stop), call())[1]):
+            self.assertEqual(external.run_scipy(lambda: 5), 5)
+            with mock.patch.object(external.sys, "_current_frames", frames):
+                stops[0]()
+        frames.assert_not_called()
+
+    def test_interrupt_when_the_solver_has_just_ended(self):
+        real, stop = base._thread.allocate_lock, mock.Mock()
+
+        def allocate_lock():
+            lock = real()
+
+            def acquire(timeout=None):
+                lock.acquire()
+                if timeout is not None:
+                    raise KeyboardInterrupt
+
+            return mock.Mock(acquire=acquire, release=lock.release)
+
+        with mock.patch.object(base._thread, "allocate_lock", allocate_lock), self.assertRaises(KeyboardInterrupt):
+            base.interruptible(bool, stop)
+        stop.assert_not_called()
+
+    def test_interrupts_while_the_solver_works(self):
+        working, end, stop = threading.Event(), threading.Event(), mock.Mock()
+        stop.side_effect = lambda: end.set() if stop.call_count == 3 else signal.default_int_handler(2, None)
+
+        def call():
+            working.set()
+            end.wait()
+
+        real = base._thread.start_new_thread
+        start = lambda *args: (real(*args), working.wait(), signal.default_int_handler(2, None))  # noqa: E731
+        with mock.patch.object(base._thread, "start_new_thread", start), self.assertRaises(KeyboardInterrupt):
+            base.interruptible(call, stop)
+        self.assertGreaterEqual(stop.call_count, 3)
+        self.assertEqual(base.running, set())
+
+    def test_interrupt_while_waiting_for_a_lock(self):
+        for _ in range(10):
+            lock, raised, waiting = base.InterruptibleLock(), [], threading.Event()
+
+            def wait():
+                try:
+                    waiting.set()
+                    with lock:
+                        pass
+                except KeyboardInterrupt:
+                    raised.append(True)
+
+            thread = threading.Thread(target=wait)
+            with lock:
+                thread.start()
+                waiting.wait()  # it is past the start of the try now, or in it
+                error = ctypes.py_object(KeyboardInterrupt)
+                ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(thread.ident), error)
+            thread.join()
+            self.assertEqual(raised, [True])
+            self.assertTrue(lock._lock.acquire(timeout=60), "the lock was never released")
+
+    def test_a_runtime_after_an_interrupt(self):
+        def interrupt(problem, *_):
+            if threading.current_thread() is threading.main_thread():
+                raise KeyboardInterrupt
+            return solve_problem(problem)
+
+        cases = ("Solve m using lp min z;", interrupt), ("m.solveLink = 6; Solve m using lp min z; m.solveLink = 2; Solve m using lp min z;", interrupt)
+        for solves, callback in (*cases, ("m.solveLink = 6; Solve m using lp min z;", None)):  # the last one at the end
+            with self.subTest(solves=solves):
+                runtime = GAMSRuntime(solve_callback=callback)
+                patch = nullcontext() if callback else mock.patch("opengams.lang.grid._wait", side_effect=KeyboardInterrupt)
+                with patch, self.assertRaises(KeyboardInterrupt):
+                    runtime.run_source(LP.replace("Solve m using lp minimizing z;", solves).format(options="option lp = simplex;"))
+                runtime.solve_callback = None
+                ctx = runtime.run_source("m.solveLink = 7; Solve m using lp min z;")
+                self.assertTrue(ctx.solves[-1].result.is_optimal)
 
 
 if __name__ == "__main__":

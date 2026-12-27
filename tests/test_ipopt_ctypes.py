@@ -8,11 +8,8 @@ import importlib
 import json
 import math
 import os
-import signal
 import sys
 import tempfile
-import threading
-import time
 import types
 import unittest
 from pathlib import Path
@@ -29,7 +26,6 @@ from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers import _ipopt_capi as capi
 from opengams.solvers._ipopt_capi import (
     Index,
-    InterruptibleLock,
     IpoptCProblem,
     IpoptLibraryError,
     IpoptOptionError,
@@ -37,7 +33,6 @@ from opengams.solvers._ipopt_capi import (
     _bind_symbols,
     _candidate_system_libraries,
     clear_library_cache,
-    interrupt_thread,
     ipopt_backend_info,
     load_ipopt_library,
 )
@@ -663,70 +658,23 @@ class TestIpoptCapiCore(_BaseIpoptTestCase):
     def problem(fake: FakeIpoptCDLL, **callbacks: Any) -> IpoptCProblem:
         functions = {
             "objective": lambda x: 0.0, "gradient": lambda x: np.array([1.0]), "constraints": lambda x: np.array([0.0]),
-            "jacobianstructure": lambda: (np.array([0]), np.array([0])), "jacobian": lambda x: np.array([1.0]), **callbacks,
+            "jacobianstructure": lambda: (np.array([0]), np.array([0])), "jacobian": lambda x: np.array([1.0]),
+            "intermediate": lambda *_: True, **callbacks,
         }
         return IpoptCProblem(
             n=1, m=1, problem_obj=types.SimpleNamespace(**functions), lb=[0.0], ub=[2.0], cl=[0.0], cu=[0.0],
             lib=_bound_fake(fake),
         )
 
-    def signals(self, handler: Any) -> tuple[Any, FakeIpoptCDLL]:
-        """Solve with this handler of the caller and a signal between two callbacks. The handler has to be back afterwards."""
-        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: signal.raise_signal(signal.SIGINT) or {"x": [1.0], "status": 0})
-        before = signal.signal(signal.SIGINT, handler)
-        try:
-            with self.problem(fake) as nlp:
-                return nlp.solve([0.5]), fake
-        except BaseException as exc:
-            return exc, fake
-        finally:
-            self.assertIs(signal.signal(signal.SIGINT, before), handler)
-
-    def test_interrupt_outside_the_callbacks_stops_ipopt_first(self) -> None:
-        class Mine(Exception):
-            pass
-
-        for handler, error in ((signal.default_int_handler, KeyboardInterrupt), (mock.Mock(side_effect=Mine), Mine)):
-            result, fake = self.signals(handler)
-            self.assertIsInstance(result, error)
-            self.assertEqual([fake.last_trace[ok] for ok in ("ok_f", "ok_grad", "ok_jac_v")], [False] * 3)
-            self.assertTrue(fake.last_trace["ok_g"])  # IPOPT crashes after FALSE
-            self.assertTrue(math.isnan(fake.last_trace["g"][0]))
-
-    def test_signal_handler_of_the_caller_that_goes_on(self) -> None:
-        handler = mock.Mock()
-        (x, info), _ = self.signals(handler)
-        self.assertEqual((x.tolist(), info["status"], handler.call_count), ([1.0], 0, 1))
-
-    def test_signal_handler_of_the_caller_that_sets_another(self) -> None:
-        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: signal.raise_signal(signal.SIGINT) or {"x": [1.0], "status": 0})
-        before = signal.signal(signal.SIGINT, lambda *_: signal.signal(signal.SIGINT, signal.SIG_IGN))
-        self.addCleanup(signal.signal, signal.SIGINT, before)
+    def test_stop_ends_ipopt(self) -> None:
+        fake = FakeIpoptCDLL(solve_hook=lambda st, x0: nlp.stop() or {"x": [1.0], "status": 0})
         with self.problem(fake) as nlp:
-            nlp.solve([0.5])
-        self.assertIs(signal.getsignal(signal.SIGINT), signal.SIG_IGN)
-
-    def test_interrupt_of_a_solve_in_another_thread(self) -> None:
-        before = signal.getsignal(signal.SIGINT)
-        found: list[Any] = []
-
-        def hook(state: Any, x0: Any) -> dict[str, Any]:
-            found.append(signal.getsignal(signal.SIGINT))
-            interrupt_thread(threading.get_ident())
-            return {"x": [1.0], "status": 0}
-
-        def solve() -> None:
-            try:
-                with self.problem(FakeIpoptCDLL(solve_hook=hook)) as nlp:
-                    nlp.solve([0.5])
-            except KeyboardInterrupt as exc:
-                found.append(exc)
-
-        thread = threading.Thread(target=solve)
-        thread.start()
-        thread.join()
-        self.assertIs(found[0], before)
-        self.assertIsInstance(found[1], KeyboardInterrupt)
+            with self.assertRaises(KeyboardInterrupt):
+                nlp.solve([0.5])
+        self.assertEqual([fake.last_trace[ok] for ok in ("ok_f", "ok_grad", "ok_jac_v")], [False] * 3)
+        self.assertEqual(fake.last_trace["intermediate_returns"], [0])
+        self.assertTrue(fake.last_trace["ok_g"])  # IPOPT crashes after FALSE
+        self.assertTrue(math.isnan(fake.last_trace["g"][0]))
 
     def test_callback_keyboard_interrupt_always_reraises(self) -> None:
         class InterruptedNLP:
@@ -746,27 +694,6 @@ class TestIpoptCapiCore(_BaseIpoptTestCase):
             with self.assertRaisesRegex(KeyboardInterrupt, "user cancelled"):
                 nlp.solve([0.5])
         self.assertEqual(fake.freed_handles, fake.created_handles)
-
-    def test_interrupt_while_waiting_for_the_lock(self) -> None:
-        lock, raised = InterruptibleLock(), []
-
-        def wait() -> None:
-            try:
-                with lock:
-                    pass
-            except KeyboardInterrupt:
-                raised.append(True)
-
-        for _ in range(10):
-            thread = threading.Thread(target=wait)
-            with lock:
-                thread.start()
-                time.sleep(0.01)
-                interrupt_thread(thread.ident)
-            thread.join()
-            self.assertTrue(lock._lock.acquire(timeout=5), "the lock was never released")
-            lock._lock.release()
-        self.assertEqual(len(raised), 10)
 
     def test_compiled_nlsystem_int64_indices_marshal_to_c_int_0based_lower_triangle(self) -> None:
         """Real CompiledNLSystem (int64 sparse indices) marshals cleanly into 32-bit c_int buffers."""
