@@ -47,7 +47,7 @@ GAP_TOL = 1e-6  # the most that may be left open, relative to the objective with
 ROUNDING = 1e-8, 1e-11  # of the terms that make up a slope; solvers stop at 1e-9 of scaled ones
 NEAR = 1e4  # within this distance the tolerances of a solver, at most 1e-9, do no harm
 REACH = 1e5  # from about 1e6 on, HiGHS cuts off optima with its usual tolerance; see integer_reach
-LIMIT = 1e8  # from about 5e8 on, it does so even with a tolerance of 1e-6
+LIMIT = 1e9  # from about 1e10 on, it does so even with a tolerance of 1e-6
 SEARCH_SECONDS = 10.0  # for bnb, where the solution of an external solver is not proven
 PROOF_SECONDS = 20.0  # shortcut: enough for dense cores of 2000 rows; modular elimination would allow larger ones
 
@@ -281,8 +281,35 @@ def with_slack(cuts: Sequence[Cut], goal: int) -> list[Cut]:
     return relaxed
 
 
+def carried_numbers(problem: OptimizationProblem, rows: Iterable[EquationIR]) -> dict[int, float]:
+    """The largest numbers that substitution can carry into the other rows of a variable, whose rounding then comes with them.
+
+    ``3*x =e= 300000001; x - y =e= 100000000`` give y = 1/3, but only to 1e-8.
+    """
+    sizes: dict[int, float] = {}
+    known = []
+    for eq in rows:
+        line = [(col, abs(c)) for col, c in eq.linear_coeffs.items() if c]
+        known.append((line, abs(eq.rhs) + sum(c * largest_end(problem.variables[col]) for col, c in line)))
+    for _ in range(20):  # shortcut: enough for chains of 20 rows in any order, and for longer ones in their order
+        is_changed = False
+        for line, own in known:
+            # Solvers divide by large coefficients. If small ones counted, numbers would grow without end in a cycle of rows
+            passed = max((c * sizes.get(col, 0.0) for col, c in line), default=0.0) / max((c for _, c in line), default=1.0)
+            for col, c in line:
+                if (size := max(own / c, passed)) > 1.001 * sizes.get(col, 0.0):
+                    sizes[col], is_changed = size, True
+        if not is_changed:
+            break
+    return sizes
+
+
+def largest_end(v: VariableIR) -> float:
+    return max((abs(end) for end in (v.lower, v.upper) if math.isfinite(end)), default=0.0)
+
+
 def integer_reach(problem: OptimizationProblem) -> float:
-    """The largest number in a row with integers, counted in steps of them.
+    """The numbers in a row with integers, added up and counted in steps of them, for the row where they are largest.
 
     Rows give bounds to the integers, and rounding makes 5.000000002 of 5 where the numbers are around 1e7. A solver whose
     tolerance is 1e-9 then takes 6 for the least integer. Two things do not count: the row that defines a free objective,
@@ -293,20 +320,23 @@ def integer_reach(problem: OptimizationProblem) -> float:
     goal = problem.variables[problem.objective_col]
     defining = [eq for eq in problem.equations if eq.sense != EqSense.FREE and eq.linear_coeffs.get(goal.col)]
     is_free = len(defining) == 1 and defining[0].sense == EqSense.EQ and goal.col not in integers and goal.lower == -INF and goal.upper == INF
+    carried = carried_numbers(problem, [
+        eq for eq in problem.equations if eq.sense == EqSense.EQ and not (is_free and eq is defining[0]) and not integers & eq.linear_coeffs.keys()])
     largest = 0.0
     for eq in problem.equations:
         steps = [abs(c) for col, c in eq.linear_coeffs.items() if c and col in integers]
         if not steps or eq.sense == EqSense.FREE or is_free and eq is defining[0]:
             continue
         # The other variables carry the rounding of the right-hand side to other rows
-        numbers = [abs(eq.rhs) * min(steps) / min(abs(c) for c in eq.linear_coeffs.values() if c)]
+        total = abs(eq.rhs) * min(steps) / min(abs(c) for c in eq.linear_coeffs.values() if c)
         for col, c in eq.linear_coeffs.items():
             v = problem.variables[col]
-            ends = [v.lower, v.upper]
             if len(steps) == 1 and col in integers and eq.sense != EqSense.EQ:
-                ends = [v.upper if (eq.sense == EqSense.LE) == (c > 0.0) else v.lower]
-            numbers += [abs(c * end) for end in ends if c and math.isfinite(end)]
-        largest = max(largest, max(numbers) / min(steps))
+                end = v.upper if (eq.sense == EqSense.LE) == (c > 0.0) else v.lower
+                total += abs(c * end) if c and math.isfinite(end) else 0.0
+            else:
+                total += abs(c) * max(largest_end(v), carried.get(col, 0.0))
+        largest = max(largest, total / min(steps))
     return largest
 
 
@@ -724,8 +754,13 @@ def confirm(
     return result
 
 
-def solve_and_confirm(problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]) -> SolveResult:
-    """Solve a linear problem, a MIP only once, and check what ``solve`` claims, all within resLim."""
+def solve_and_confirm(
+    problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult], limit: float = LIMIT
+) -> SolveResult:
+    """Solve a linear problem, a MIP only once, and check what ``solve`` claims, all within resLim.
+
+    ``limit`` is the integer_reach up to which the rounding stays below the tolerance of the solver.
+    """
     if problem.problem_type != ProblemType.MIP:
         return confirm(problem, solve(problem), solve)
     started, reslim = time.perf_counter(), float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
@@ -740,9 +775,9 @@ def solve_and_confirm(problem: OptimizationProblem, solve: Callable[[Optimizatio
     part = within_rows(problem) if is_far else problem
     result = within_time(part)
     claimed, is_done = result.model_status, result.solve_status == SolveStatus.NORMAL_COMPLETION
-    if result.primal and is_far and integer_reach(part) > LIMIT:
+    if result.primal and is_far and integer_reach(part) > limit:
         result.best_bound = proven_bound(problem, result, within_time)
-    elif result.best_bound is None and claimed == ModelStatus.OPTIMAL:
+    elif result.primal and result.best_bound is None and claimed == ModelStatus.OPTIMAL:
         result.best_bound = result.primal[problem.objective_col]
     if result.primal:
         make_strict(problem, result, within_time)
@@ -776,9 +811,12 @@ def search(problem: OptimizationProblem, result: SolveResult) -> None:
     result.nodes, result.iterations = result.nodes + other.nodes, result.iterations + other.iterations
     is_better = bool(other.primal) and (not result.primal or claim.sign * (other.primal[goal] - result.primal[goal]) < 0.0)
     if other.model_status == ModelStatus.OPTIMAL or is_better or other.model_status == ModelStatus.INTEGER_INFEASIBLE and not result.primal:
-        result.solve_status, result.model_status = SolveStatus.NORMAL_COMPLETION, other.model_status
+        result.solve_status, result.model_status = other.solve_status, other.model_status
         result.primal, result.objective_value, result.equation_levels = other.primal, other.objective_value, other.equation_levels
         result.best_bound, result.mip_gap = other.best_bound, other.mip_gap
+        result.message += f"; bnb: {other.message}"
+    elif not result.primal and other.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
+        result.solve_status = other.solve_status
         result.message += f"; bnb: {other.message}"
 
 

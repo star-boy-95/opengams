@@ -21,7 +21,7 @@ from opengams import run_gams
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
-from opengams.solvers.duality import _Claim, _solve_exactly, integer_reach, is_unproven, make_strict, within_rows
+from opengams.solvers.duality import _Claim, _solve_exactly, integer_reach, is_unproven, make_strict, search, solve_and_confirm, within_rows
 from opengams.solvers.external import _highs_gave_up, _interpret_highs_result
 from opengams.solvers.registry import DEFAULT_REGISTRY
 from opengams.solvers.simplex import SimplexLPSolver, _solve_in_rationals
@@ -523,7 +523,7 @@ class ProofTests(unittest.TestCase):
                             ("e.. 5*x + 0.5*b =g= 1; x.lo = -1e6; f.. z =e= b;", 1e7), ("e.. x =l= 1e9; f.. z =e= x + 0.5*b;", 0.0),
                             ("e.. x =l= 1e3*b; x.up = 1; z.up = 1e6; f.. z =e= 1000*x + b;", 1e6)):
             text = f"Variables x, z; Binary Variable b; Equations e, f; {rows} Model m /all/; Solve m using mip minimizing z;"
-            self.assertAlmostEqual(integer_reach(run_gams(text, solver="bnb").solves[-1].problem), reach, msg=rows)
+            self.assertAlmostEqual(integer_reach(run_gams(text, solver="bnb").solves[-1].problem), reach, delta=2.0 + 0.001 * reach, msg=rows)
 
     def test_within_rows(self):
         """Rows bring far bounds closer, without a known solution. The objective stays free, and nearer bounds stay."""
@@ -643,6 +643,63 @@ class ProofTests(unittest.TestCase):
                     if result.model_status == OPTIMAL or size == 1 and solver is None:
                         self.assertEqual(result.model_status, OPTIMAL, result.message)
                         self.assertAlmostEqual(result.objective_value, 9.0, places=6)
+
+    def test_numbers_of_a_row_add_up(self):
+        """100 terms of 5e7 that cancel: each is harmless, but HiGHS rounded at every step and gave 48 for 44, also as its bound."""
+        for seed in range(12):
+            rng = random.Random(seed)
+            half = [round(5e7 * rng.uniform(0.9, 1.0), rng.choice([1, 3])) for _ in range(50)]
+            data = ", ".join(f"{i} {value!r}" for i, value in enumerate([*half, *(-value for value in half)], 1))
+            text = (f"Set i /1*100/, p /1*200/; Parameter a(i) /{data}/; Integer Variables n, k; Variables x(i), z; Positive Variable w(p);"
+                    "Equations o, e, g, h(i); x.lo(i) = -6e7; x.up(i) = 6e7; o.. z =e= 4*n + 6*k + sum(p, w(p)); e.. n + sum(i, x(i)) =g= 5;"
+                    "g.. k =g= 4; h(i).. x(i) =e= a(i); Model m /all/; Solve m using mip minimizing z;")
+            for solver in (*(name for name in ("highs", "scipy") if is_available(name)), None):
+                with self.subTest(seed=seed, solver=solver):
+                    result = run_gams(text, solver=solver).solves[-1].result
+                    if result.model_status == OPTIMAL or solver is None and is_available("highs"):
+                        self.assertIn(result.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), result.message)
+                        self.assertAlmostEqual(result.objective_value, 44.0, places=5)
+
+    def test_numbers_of_rows_without_integers(self):
+        """y is 1/3, but floats give 0.33333333 where numbers of 1e8 are substituted, so that n = 15 was cut off and gave 88 for 84."""
+        for far in ("1e8", "1e7", "1e9"):
+            for links in ("", "k1.. v =e= x; k2.. y =e= u;"):
+                x, y = ("v", "u") if links else ("x", "y")
+                text = (f"Set p /1*260/; Integer Variable n; Positive Variable w(p); Variables x, y, u, v, z; Equations o, a, b, e{', k1, k2' if links else ''};"
+                        f"n.up = 100; o.. z =e= 4*n + 24 + sum(p, w(p)); b.. {x} - {y} =e= {far}; {links} a.. 3*x =e= 3*{far} + 1; e.. n + 3*y =g= 16;"
+                        "Model m /all/; Solve m using mip minimizing z;")
+                for solver in (*(name for name in ("highs", "scipy", "scip") if is_available(name)), None):
+                    with self.subTest(far=far, links=links, solver=solver):
+                        result = run_gams(text, solver=solver).solves[-1].result
+                        if result.model_status == OPTIMAL:
+                            self.assertAlmostEqual(result.objective_value, 84.0, places=5)
+                        else:
+                            self.assertIn(result.model_status, (ModelStatus.INTEGER_SOLUTION, ModelStatus.NO_SOLUTION, UNDECIDED), result.message)
+
+    def test_search_says_that_it_was_interrupted(self):
+        """bnb may stop at a limit: its solution, or that it found none, then comes with that status."""
+        done, late, stopped = SolveStatus.NORMAL_COMPLETION, SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT
+        none, feasible, infeasible = ModelStatus.NO_SOLUTION, ModelStatus.INTEGER_SOLUTION, ModelStatus.INTEGER_INFEASIBLE
+        problem = OptimizationProblem("m", ProblemType.MIP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", ())], [])
+        for known, found, expected in (
+            ([], (late, none, []), (late, none, [])), ([], (stopped, none, []), (stopped, none, [])), ([], (late, feasible, [3.0]), (late, feasible, [3.0])),
+            ([], (done, infeasible, []), (done, infeasible, [])), ([5.0], (late, feasible, [3.0]), (late, feasible, [3.0])),
+            ([5.0], (late, feasible, [6.0]), (done, feasible, [5.0])), ([5.0], (late, none, []), (done, feasible, [5.0])),
+            ([5.0], (done, OPTIMAL, [3.0]), (done, OPTIMAL, [3.0])),
+        ):
+            with self.subTest(known=known, found=found):
+                result = SolveResult("highs", done, feasible if known else none, known[0] if known else None, known)
+                other = SolveResult("bnb", found[0], found[1], found[2][0] if found[2] else None, found[2])
+                with mock.patch("opengams.solvers.mip.BranchAndBoundMIPSolver.solve", return_value=other):
+                    search(problem, result)
+                self.assertEqual((result.solve_status, result.model_status, result.primal), expected)
+
+    def test_optimal_without_a_point(self):
+        """A solver that calls a model optimal and returns no point has proven nothing."""
+        problem = run_gams("Integer Variable n; Variable z; Equation o; n.up = 3; o.. z =e= n; Model m /all/; Solve m using mip minimizing z;",
+                           solver="bnb").solves[-1].problem
+        result = solve_and_confirm(problem, lambda part: SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL))
+        self.assertTrue(is_unproven(result), result.message)
 
     @unittest.skipUnless(is_available("scipy"), "needs scipy")
     def test_scipy_with_and_without_the_presolver(self):
