@@ -33,7 +33,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
-from opengams.manage.trust import raise_unreadable
+from opengams.manage.trust import is_system_file, is_unchanged, raise_unreadable
 from opengams.manage.xml_settings import (
     ManageSettings,
     ManageXmlSchema,
@@ -144,7 +144,7 @@ def _iter_manifest_files(model_dir: str | Path) -> list[tuple[str, Path]]:
             fpath = cur / fname
             if fpath.is_symlink():
                 raise OpenGAMSError(f"Symlink file is not permitted in model manifest: {fpath}")
-            if fpath.is_file():
+            if fpath.is_file() and not is_system_file(fpath):
                 rel = fpath.relative_to(root).as_posix()
                 files.append((rel, fpath))
 
@@ -590,7 +590,7 @@ def _safe_copy_source_dir(source_dir: Path, target_dir: Path) -> None:
             src_file = cur / fname
             if src_file.is_symlink():
                 raise OpenGAMSError(f"Disallowed symlink file in source_dir: {src_file}")
-            if fname == ".DS_Store":  # Finder rewrites it, which would look like an edited model
+            if src_file.is_file() and is_system_file(src_file):
                 continue
             dest_file = (out_dir / fname).resolve()
             if not dest_file.is_relative_to(dst_root):
@@ -950,11 +950,7 @@ def _refuse_edited_model(model: Path, project_path: Path) -> None:
         recorded = None
     # The manifest leaves .git out
     git = any(".git" in dirnames for _, dirnames, _ in os.walk(model, onerror=raise_unreadable))
-    files = _iter_manifest_files(model)
-    if git or (
-        recorded != _hash_manifest_files(files)
-        and recorded != _hash_manifest_files([item for item in files if item[1].name != ".DS_Store"])
-    ):
+    if git or not is_unchanged(model, str(recorded)):
         raise OpenGAMSError(
             f"{name} has files that setup did not write or that changed since"
             f"{' (a .git repository)' if git else ''}; "

@@ -16,6 +16,7 @@ from opengams.gdx.excel import is_gdxxrw, run_gdxxrw
 from opengams.lang.lhs import run_lhs
 
 logger = logging.getLogger(__name__)
+KEPT_OPEN: tuple[int, ...] = ()  # file descriptors that programs inherit (not on Windows)
 
 FindFile = Callable[[str], Optional[str]]
 
@@ -179,7 +180,7 @@ def _process(command: str, work_dir: str, env: Mapping[str, Optional[str]], find
     full_env = {**os.environ, **{k: v for k, v in env.items() if v is not None}}
     for name in (k for k, v in env.items() if v is None):
         full_env.pop(name, None)
-    options: dict[str, Any] = {"cwd": work_dir, "env": full_env, "stdin": subprocess.DEVNULL}
+    options: dict[str, Any] = {"cwd": work_dir, "env": full_env, "stdin": subprocess.DEVNULL, "pass_fds": KEPT_OPEN}
     if _is_program(command, "gams", "gams.exe"):
         # started where the package lies, so that "-m" finds it and nothing in the model's folder
         options["cwd"] = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
