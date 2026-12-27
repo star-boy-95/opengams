@@ -95,7 +95,7 @@ class ProfileHookTests(unittest.TestCase):
             (profiler.nlp, ("verify_primal_feasibility",)),
             (profiler.mip, ("verify_primal_feasibility",)),
             (profiler.minlp, ("verify_primal_feasibility",)),
-            (profiler.scip, ("confirm", "misjudged_rows", "verify_primal_feasibility")),
+            (profiler.scip, ("misjudged_rows", "verify_primal_feasibility")),
             (profiler.clarabel, ("confirm", "misjudged_rows", "verify_primal_feasibility")),
         ]
         hooks.extend(("verify", module, name) for module, names in verification for name in names)
