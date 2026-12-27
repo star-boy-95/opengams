@@ -181,7 +181,7 @@ class BuiltinStoppingTests(unittest.TestCase):
             (1000000, "0.0003*(x+y+w)", "", ""),
             (1000, "0.0003*(x+y)+1e5*w", "+w", ""),
         ):
-            p = run_gams(f"Positive Variables x,y,w; Variable z; Equations o,b,h; o..z=e={cost}; "
+            p = run_gams(f"Positive Variables x,y,w; Variable z; Equations o,b{',h' if cap else ''}; o..z=e={cost}; "
                          f"b..x+y-{2.5e-5/q}*sqr(x-y){supply}=g={2*q}; {cap} "
                          f"x.l={1.800032*q};y.l={0.200032*q}; option iterlim=250; "
                          "Model m/all/;Solve m using nlp min z;", check_only=True).solves[-1].problem
@@ -198,6 +198,59 @@ class BuiltinStoppingTests(unittest.TestCase):
             confirm.assert_called_once()
             if r.is_optimal:
                 self.assertAlmostEqual(r.objective_value, 0.0006*q, delta=1e-6*max(1, 0.0006*q))
+
+    def test_confirmation_cannot_move_back_to_a_saddle_at_the_same_cost(self):
+        context, r = solve("Positive Variables x,y; Variables z,w,v,t; Equations o,b,h; "
+                           "o..z=e=0.0003*x+sqr(v)+sqr(w)-4*w*v+0.1*sqr(t)+10*y*sqr(t); "
+                           "b..x=g=1; h..t=e=v+w; x.l=1; w.lo=-1;w.up=1;v.lo=-1;v.up=1;y.up=1; "
+                           "option nlp=auglag,iterlim=250; Model m/all/; Solve m using nlp min z;")
+        if r.is_optimal and abs(level(context, r, "v")) < 1e-6:
+            # Along v=w=s, t=2s the quadratic coefficient is 40*y - 1.6.
+            self.assertGreater(level(context, r, "y"), 0.04)
+        p = context.solves[-1].problem
+        x = [v.initial for v in p.variables]
+        x[p.objective_col] = 0.0003
+        point = replace(r, primal=x, duals=[1, 0.0003, 0])
+        self.assertFalse(registry._passes_curvature(p, point))
+        other = replace(point, solver_name="auglag", primal=x[:], model_status=ModelStatus.LOCALLY_OPTIMAL,
+                        solve_status=SolveStatus.NORMAL_COMPLETION, iterations=1)
+        other.primal[next(v.col for v in p.variables if v.symbol == "y")] = 0.5
+        self.assertTrue(registry._passes_curvature(p, other))
+        with patch.object(AugmentedLagrangianNLPSolver, "solve", return_value=other):
+            confirmed = registry.SolverRegistry()._confirm_refinement(p, IPOPTSolver(), point, ipopt.SolveTimer())
+        self.assertIs(confirmed, other)
+
+    def test_confirmation_must_resolve_small_quantities(self):
+        for q in (1e-5, 2e-5):
+            context, r = solve(f"Positive Variables x,y; Variable z; Equations o,a; "
+                               f"o..z=e=1e-6*(sqr(x-{q})+sqr(y-{q})); a..sqr(x-{q})=l=y-{q}; "
+                               f"x.l={q/2}; y.l={q/2}; option iterlim=250; Model m/all/; Solve m using nlp min z;", "auglag")
+            p = context.solves[-1].problem
+            wrong = [0, q * 1.016, q * 1.008]
+            wrong[0] = registry._objective(p, wrong)
+            self.assertFalse(registry._stationary(p, replace(r, primal=wrong), math.inf))
+            if r.is_optimal:
+                for name in ("x", "y"):
+                    self.assertAlmostEqual(level(context, r, name) / q, 1, delta=1e-4)
+
+    def test_refused_kink_cannot_be_promoted_by_agreement(self):
+        with patch.object(registry.SolverRegistry, "_confirm_refinement", side_effect=AssertionError):
+            _, r = solve("Positive Variables x,y; Variables z,w,v,t; Equations o,b,h; "
+                         "o..z=e=0.0003*(x+y)+sqr(v)+sqr(w)-max(0,4*w*v)+0.1*sqr(t); "
+                         "b..x+y-2.5e-8*sqr(x-y)=g=2000; h..t=e=v+w; x.up=1800.032; y.lo=200.032; "
+                         "x.l=1800.032; y.l=200.032; w.lo=-1; w.up=1; v.lo=-1; v.up=1; "
+                         "option dnlp=auglag,iterlim=250; Model m/all/; Solve m using dnlp min z;")
+        self.assertFalse(r.is_optimal, r.message)
+
+    def test_curvature_includes_active_row_prices_and_objective_sense(self):
+        for sense, sign in (("min", 1), ("max", -1)):
+            for k in (-1, 1):
+                p = run_gams(f"Variables x,y,z; Equations o,b; o..z=e={sign}*y; "
+                             f"b..y=g={k}*sqr(x); Model m/all/; Solve m using nlp {sense} z;",
+                             check_only=True).solves[-1].problem
+                point = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                                    0, [0, 0, 0], duals=[1, sign])
+                self.assertEqual(registry._passes_curvature(p, point), k > 0)
 
     def test_confirmation_needs_convergence_within_the_remaining_budget(self):
         p = run_gams("Variables x,z; Equation o; o..z=e=1e14+sqr(x); x.l=3; option iterlim=10; "
