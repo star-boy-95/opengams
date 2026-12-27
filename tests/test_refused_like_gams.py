@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 from opengams.errors import OpenGAMSError
@@ -633,27 +634,48 @@ class AttributeDataTests(Case):
                     ctx = self.run_source(source)
                     self.assertEqual([s.result.objective_value for s in ctx.solves], [1, 1])
 
-    def test_attribute_data_before_assignment(self):
+    def test_equation_data_keep_assigned_records(self):
         for mode in ("$onMulti", "$onMultiR"):
-            for kind in ("Variable", "Equation"):
-                for attr in ("l", "lo", "up", "m", "scale"):
-                    for key in ("a", "b"):
-                        with self.subTest(mode=mode, kind=kind, attr=attr, key=key):
-                            head = f"Set i /a,b/; {kind} x(i) /a.l 1, b.l 2/;\n"
-                            data = f"{mode}\n{kind} x(i) /{key}.{attr} 4/;\n"
-                            assign = "x.l('a') = 5;\n"
-                            read = f"Scalar r; r = x.l('a') + x.{attr}('{key}');"
-                            expected = 10 if (key, attr) == ("a", "l") else 9
-                            for body in (assign + data, data + assign):
-                                self.assertEqual(self.value(head + body + read), expected)
-            self.assertEqual(self.value(f"Variable x /lo 3/; x.l = 5;\n{mode}\nVariable x /lo 4/;"
-                                        "Scalar r; r = x.l + x.lo;"), 9)
+            for value in (0, 5):
+                with self.subTest(mode=mode, value=value):
+                    source = (f"Set i /a,b/; Equation e(i) /a.l 1/; e.l('a') = {value}; e.m('b') = {value};\n"
+                              f"{mode}\nEquation e(i) /a.l 2,b.l 3,a.m 4,b.m 6/;")
+                    e = self.run_source(source).eqs["e"]
+                    self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(value, 4), (3, value)])
 
-    def test_late_data_are_visible_to_earlier_reads(self):
-        source = ("Variable x; Equation e; Scalar r; r = x.l + e.m; x.l = x.l + 1;\n"
-                  "Variable x / l 4 /; Equation e / m 3 /;")
-        ctx = self.run_source(source)
-        self.assertEqual((ctx.params["r"].get(()), ctx.vars["x"].level[()]), (7, 5))
+    def test_equation_data_keep_solved_records(self):
+        source = ("Set i /a,b/; Variable z; Equation e(i); e('a').. z =e= 1; Model m /e/; "
+                  "solve m using lp min z;\n$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 4,b.m 6/;")
+        e = self.run_source(source).eqs["e"]
+        self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(1, 1), (3, 6)])
+
+    def test_equation_data_after_a_bulk_assignment(self):
+        runtime = GAMSRuntime()
+        with unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", 1):
+            runtime.run_source("Set i /a,b/, skip(i) /b/; Equation e(i); e.l(i)$(not skip(i)) = 0; e.m(i) = 4;")
+        e = runtime.run_source("$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
+        self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
+
+    def test_variable_data_follow_assignments(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            with self.subTest(mode=mode):
+                head = f"Variable x /lo 3/; x.l = 5;\n{mode}\n"
+                self.assertEqual(self.value(head + "Variable x /lo 4/; Scalar r; r = x.l + x.lo;"), 9)
+                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"), 5)
+
+    def test_late_data_do_not_change_an_earlier_solve(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            with self.subTest(mode=mode):
+                source = ("Set i /a/; Alias(i,ii); Variable x(i) /a.lo 1/, z; Equation obj; obj.. z =e= x('a'); "
+                          f"Model m /obj/; solve m using lp min z;\n{mode}\n"
+                          "Variable x(i) /a.lo 2/; Variable x(ii) /a.lo 1/; solve m using lp min z;")
+                self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 1])
+
+    def test_late_data_keep_symbols_in_step(self):
+        source = ("Set i /a/; Alias(i,ii); Variables x(i) /a.l 1/, y(i) /a.l 1/; "
+                  "abort$(x.l('a') <> y.l('a')) 'different starts';\n$onMulti\n"
+                  "Variables x(i) /a.l 3/, y(ii) /a.l 3/; Scalar r; r = sum(i,x.l(i)+y.l(i));")
+        self.assertEqual(self.value(source), 6)
 
     def test_attribute_data_do_not_move_other_declarations(self):
         for mode in ("$onMulti", "$onMultiR"):
@@ -687,7 +709,6 @@ class AttributeDataTests(Case):
         self.assertEqual(ctx.vars["x"].lower[()], float("-inf"))
         self.assertEqual(ctx.solves[0].result.objective_value, -5)
         self.assertEqual(self.value("Variable x; Scalar r; r = 1; Integer Variable x; r = x.lo; Variable x /lo 3/;"), 0)
-        self.assertEqual(self.value("Integer Variable x; Scalar r; r = x.lo; Integer Variable x /lo 3/;"), 3)
 
     def test_late_data_supply_the_domain(self):
         self.assertEqual(self.value("Set i /a/; Variable x; Scalar r; r = x.l('a'); Variable x(i) /a.l 3/;"), 0)
@@ -721,17 +742,17 @@ class AttributeDataTests(Case):
         source = ("Scalar r; r = 0; Variable x /lo 3, up 7/; x.l = x.lo;\n"
                   "$onMulti\nVariable x /lo 4/;\n$onMultiR\nVariable x /lo 6, up 9/;\n"
                   "$onMulti\nVariable x /up 8/;\n$offMulti\nr = x.l + x.up;")
-        self.assertEqual(self.value(source), 14)
+        self.assertEqual(self.value(source), 11)
 
     def test_loop_and_include_keep_their_order(self):
         with tempfile.TemporaryDirectory() as folder:
             Path(folder, "more.inc").write_text("Scalar d /2/;\nVariable x /lo 3, l 2/;\n", encoding="utf-8")
-            source = ("Set i /a,b/; Scalar d /1/; Variable x; Parameter r(i);\n"
+            source = ("Set i /a,b/; Scalar d /1/; Variable x /lo 0/; Parameter r(i);\n"
                       "loop(i, x.l = d + x.lo; r(i) = x.l;);\n$onMulti\n$include more.inc\n"
                       "Scalar d /1/; Scalar t; t = x.l;")
             ctx = GAMSRuntime(base_dir=folder).run_source(source)
-            self.assertEqual(ctx.params["r"].values, {("a",): 4, ("b",): 4})
-            self.assertEqual(ctx.params["t"].get(()), 4)
+            self.assertEqual(ctx.params["r"].values, {("a",): 1, ("b",): 1})
+            self.assertEqual(ctx.params["t"].get(()), 2)
 
     def test_nested_models_keep_replacements_in_order(self):
         for models in ("Model m /b/; Model k /m/;", "Models m /b/, n /b/; Model k /n/;"):
@@ -745,12 +766,6 @@ class AttributeDataTests(Case):
                   "$onMultiR\ne.. z =e= 3; Equation e /l 2/; solve m using lp min z;")
         self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 3])
 
-    def test_late_bounds_affect_the_solve(self):
-        for mode in ("$onMulti", "$onMultiR"):
-            source = ("Variable x /lo 1/; Equation e; e.. x =g= 0; Model m /e/; solve m using lp min x;\n"
-                      f"{mode}\nVariable x / lo 4, l 2 /; Scalar r; r = x.l;")
-            self.assertEqual(self.value(source), 4)
-
     def test_the_type_stays(self):  # vardat01
         found = self.run_source("Integer Variable b; Variable b / up 1000 /; Positive Variable p; Free Variable p;").vars
         self.assertEqual((found["b"].var_type.value, found["b"].bounds(()), found["p"].var_type.value), ("integer", (0, 1000), "free"))
@@ -761,7 +776,6 @@ class AttributeDataTests(Case):
         self.assertEqual(self.attributes(self.run_source(head + "$onMulti\nEquation z / up 100, l 0 /;").eqs["z"]),
                          {"marginal": {(): -9}, "upper": {(): 100}})
         self.assertEqual(self.attributes(self.run_source(head + "$onMultiR\nEquation z / up 100 /;").eqs["z"]), {"upper": {(): 100}})
-        self.assertEqual(self.value("Variable x; x.l = 3;\n$onMulti\nVariable x / l 5 /; Scalar r; r = x.l;"), 3)
 
     def test_errors(self):
         head = "Set i / a, b /;\n"

@@ -462,7 +462,6 @@ class GAMSRuntime:
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._loads: dict[str, list[CompileLoad]] = {}  # of symbols that are not declared yet
         self._loaded: dict[str, list[CompileLoad]] = {}
-        self._initialized: set[int] = set()
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
@@ -523,39 +522,6 @@ class GAMSRuntime:
         )
         return self.ctx
 
-    def _initialize_attributes(
-        self, program: ast.Program, pending: list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]], at: int,
-    ) -> None:
-        """Only literal data independent of later declarations can take effect early."""
-        deferred = set()
-        for pos, item in sorted(pending, key=lambda pair: pair[0]):
-            if pos < at or item.name in deferred:
-                continue
-            stmt = program.statements[pos]
-            variable = isinstance(stmt, ast.VarDecl)
-            symbol = (self.ctx.vars if variable else self.ctx.eqs)[item.name]
-            if not self._can_initialize(symbol, stmt, item):
-                # Later $onMulti[R] data for this symbol must stay after these data.
-                deferred.add(item.name)
-            elif item.initial_attrs:
-                with self._all_or_nothing(item):
-                    self._store_attributes(symbol, "variable" if variable else "equation", item)
-                self._initialized.add(id(item))
-
-    def _can_initialize(
-        self, symbol: VarSymbol | EqSymbol, stmt: ast.Statement, item: ast.VarDeclItem | ast.EqDeclItem,
-    ) -> bool:
-        if isinstance(stmt, ast.VarDecl) and stmt.var_type:
-            if not isinstance(symbol, VarSymbol) or stmt.var_type != symbol.var_type:
-                return False
-        if item.implicit_domains or symbol.implicit_domains:
-            return False
-        if item.domain and (symbol.domain_inferred or item.domain != symbol.domain):
-            return False
-        dim = self.ctx.dimension(symbol.domain)
-        return all(len(key) == dim and not any(part.startswith((SET_REFERENCE, MATCH_EXPR)) for part in key)
-                   and self._key_in_symbol_domain(symbol, key) for key, _, _, _ in item.initial_attrs)
-
     def _check_execerror(self, line: int = 0) -> None:
         """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
         if self.system.execerror > 0:
@@ -567,18 +533,9 @@ class GAMSRuntime:
         self.system.execerror += 1
 
     def _execute(self, program: ast.Program) -> None:
-        self._initialized.clear()
-        data = dict(program.attribute_data)
-        pending = [pair for name in (*self.ctx.vars, *self.ctx.eqs) for pair in data.pop(name, ())]
         try:
             with nesting(lambda: stmt.line):
-                for n, stmt in enumerate(program.statements):
-                    if data and isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
-                        for item in stmt.items:
-                            pending.extend(data.pop(item.name, ()))
-                    if pending and type(stmt) not in DECLARATIONS:
-                        self._initialize_attributes(program, pending, n)
-                        pending.clear()
+                for stmt in program.statements:
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
@@ -951,10 +908,8 @@ class GAMSRuntime:
             return []
         return ["*"] * len(next(iter(sym.values)))
 
-    def _key_in_symbol_domain(
-        self, sym: SetSymbol | ParamSymbol | VarSymbol | EqSymbol, key: Key, line: Optional[int] = None,
-    ) -> bool:
-        if not sym.domain or (line is not None and self._mode("uni", line)):
+    def _key_in_symbol_domain(self, sym: Union[SetSymbol, ParamSymbol], key: Key, line: int) -> bool:
+        if not sym.domain or self._mode("uni", line):
             return True
         offset = 0
         for d in sym.domain:
@@ -963,8 +918,6 @@ class GAMSRuntime:
                 continue
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
-                if line is None:
-                    return False
                 raise EvaluationError(f"Unknown domain set {d!r} for {sym.name!r}", line)
             kdim = self.ctx.set_dimension(ssym)
             if key[offset : offset + kdim] not in ssym.element_set:
@@ -1799,8 +1752,6 @@ class GAMSRuntime:
         self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem,
     ) -> None:
         """Store the data of a variable or equation, then what was loaded into it."""
-        if id(item) in self._initialized:
-            return
         data = [(key, attr, value, line) for raw, attr, value, line in item.initial_attrs for key in self._expand_key(raw, line)]
         if data:
             if symbol.implicit_domains and symbol.domain:
@@ -1814,10 +1765,18 @@ class GAMSRuntime:
                 raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
-        if data and self._mode("multi", item.line) == "r":
-            symbol.clear()
+        if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
+            for name, field in FIELD_OPTIONS.items():
+                values = getattr(symbol, field)
+                for key in list(values):
+                    if name in ("lo", "up") and key in symbol.solved:
+                        continue
+                    if not symbol.has_result(name, key):
+                        values.reset(key)
         for key, attr, value, line in data:
             for name in ("lo", "up", "l") if attr == "fx" else (attr,):
+                if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
+                    continue
                 values = getattr(symbol, FIELD_OPTIONS[name])
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
@@ -2999,6 +2958,7 @@ class GAMSRuntime:
 
             for eq in problem.equations:
                 esym = self.ctx.eqs[eq.symbol]
+                esym.solved.add(eq.indices)
                 if result.equation_levels and eq.row < len(result.equation_levels):
                     esym.level[eq.indices] = result.equation_levels[eq.row] - eq.level_shift + 0.0
                 else:

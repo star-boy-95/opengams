@@ -44,7 +44,7 @@ A feature that is not listed stops the model with an error, too.
 - A macro replaces its parameters in quoted text too, and drops every `&`, as GAMS 55.2 does.
 - `$setenv` changes `%sysenv.NAME%` and the environment of `$call` commands, not the calling process.
 - The 255-character limit on compile-time variables is not enforced; a line may grow to 80,000 characters.
-- A second data statement for a symbol needs `$onmulti` or `$onmultir`, as in GAMS. Late variable and equation data initialize attributes before assignments and solves only when the type and domain stay the same and all labels are already in the domain. Implicit sets, set references and other declarations take effect in source order. For sets and parameters, OpenGAMS may refuse data after an assignment because GAMS would apply the data first.
+- GAMS applies all declaration data before execution. OpenGAMS processes set, parameter and attribute data in source order, may reject set or parameter data after an assignment, and preserves equation levels and marginals already assigned or solved.
 - GDX loads and embedded code run while preprocessing, so later directives see their results. In a dry run they are only listed; conditions that depend on them count as false and are listed in `PreprocessedSource.assumptions`.
 - `$load` and embedded code leave out records outside the declared domain and log how many; `$loaddc` and `$offfiltered` make them an error. A symbol that already has data needs `$onmulti[r]`, `$loadm` or `$loadr`.
 - Execution statements see loaded data even when they come before the `$load`, as in GAMS.

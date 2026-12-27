@@ -65,7 +65,8 @@ class Checker:
         self.definitions: dict[str, ast.EqDef] = {}
         self.given = {name.lower() for name in provided} | set(ctx.assigned)
         self.loaded = {load.name for load in program.loads}
-        self.loaded.update(program.attribute_data)
+        self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
+                           for item in stmt.items if item.initial_attrs)
         self.dynamic: set[str] = set()
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one

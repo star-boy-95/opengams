@@ -45,7 +45,7 @@ from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
 from opengams.lang.precise import loses_constants, precise_interval
-from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
+from opengams.lang.storage import EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
@@ -1231,15 +1231,18 @@ class Evaluator:
         blanket = self._blanket(stmt.expr, symbol, conds, domain, plan)
         targets = [symbol.lower, symbol.upper, symbol.level] if attr == "fx" else [
             getattr(symbol, FIELD_NAMES[attr or ""])]
+        written = symbol.written.get(attr) if isinstance(symbol, EqSymbol) else None
 
         def store(f: Frame) -> None:
             if blanket is not None:
                 keys = blanket[1]()
                 for values in targets:
                     values.cover(blanket[0], keys)
+                if written is not None:
+                    written.cover(1, keys)
                 return
             records = staged(f)
-            if attr != "fx":
+            if attr != "fx" and written is None:
                 values = targets[0]
                 default = values.default
                 # Finite, non-default records need neither deletion nor special-value tracking.
@@ -1254,6 +1257,8 @@ class Evaluator:
                     raise EvaluationError(f"NaN is not allowed for {name}.{attr}", line)
                 if attr == "fx" and v - v != 0.0:
                     raise EvaluationError(f"Variable bound {name}.fx must be finite, got {v}", line)
+            if written is not None:
+                written.update((key, 1) for key, _ in records)
             for values in targets:
                 default = values.default
                 for key, v in records:
