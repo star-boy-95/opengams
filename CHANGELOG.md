@@ -30,7 +30,7 @@ The following changes can affect results without a diagnostic.
 - In `$eval`, `$set.eval` and `$ifE`, exponentiation now takes precedence over a minus sign after multiplication or division. For example, `$eval x 3*-3**2` gave 27 in 0.4.1 and now gives -27. A leading minus sign already worked correctly (`$eval x -3**2` gives -9).
 - `$onEps`, `$onUNDF` and `$onMulti` inside a data list, or in a file included there, count from their line on. The state at the start of the list counted for `$onUNDF` and `$onMulti`, and that at the label for `$onEps`.
 - Embedded Python code loads every symbol that it sets, as GAMS does (`$onECImplicitLoad`). Symbols that were not listed after `$offEmbeddedCode` or `endEmbeddedCode` were lost.
-- Variable and equation data now initialize attributes before assignments and solves. For example, in `Variable x; x.l = 5; Variable x / l 2 /;`, the level stays 5. A late declaration could overwrite an assignment.
+- Literal variable and equation data now initialize attributes before assignments and solves when the type and domain are unchanged, every label is already in its domain and no implicit set is involved. For example, in `Variable x; x.l = 5; Variable x / l 2 /;`, the level stays 5. A late declaration could overwrite an assignment.
 - `Variable b / up 1000 /` after `Integer Variable b` keeps the type. It made `b` free, with the lower bound -INF.
 - In `$eval`, UNDF stays UNDF in `max`, `min`, `sign`, `ifthen` and conditions (`max(0,undf)` gave 0), `ceil`, `floor` and `trunc` keep INF, and `power(x,n)` is UNDF if `n` is not a whole number. A condition of `$ifE` without a defined value is an error.
 

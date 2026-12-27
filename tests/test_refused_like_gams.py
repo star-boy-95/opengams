@@ -678,7 +678,44 @@ class AttributeDataTests(Case):
     def test_late_attributes_do_not_move_implicit_set_data(self):
         source = ("Set i; Variable x(i<) /a.l 1/; Scalar r; r = card(i); x.l('a') = 5;\n"
                   "$onMulti\nVariable x(i) /a.l 2, b.l 3/; r = 100*r + 10*card(i) + sum(i,x.l(i));")
-        self.assertEqual(self.value(source), 128)
+        self.assertEqual(self.value(source), 125)
+
+    def test_late_type_sets_the_defaults_before_data(self):
+        source = ("Variable x; Scalar q; q = 1; Integer Variable x /lo -inf/; "
+                  "Equation e; e.. x =g= -5; Model m /e/; solve m using mip min x;")
+        ctx = self.run_source(source)
+        self.assertEqual(ctx.vars["x"].lower[()], float("-inf"))
+        self.assertEqual(ctx.solves[0].result.objective_value, -5)
+        self.assertEqual(self.value("Variable x; Scalar r; r = 1; Integer Variable x; r = x.lo; Variable x /lo 3/;"), 0)
+        self.assertEqual(self.value("Integer Variable x; Scalar r; r = x.lo; Integer Variable x /lo 3/;"), 3)
+
+    def test_late_data_supply_the_domain(self):
+        self.assertEqual(self.value("Set i /a/; Variable x; Scalar r; r = x.l('a'); Variable x(i) /a.l 3/;"), 0)
+        for kind in ("Variable", "Equation"):
+            for split in (False, True):
+                with self.subTest(kind=kind, split=split):
+                    runtime = GAMSRuntime()
+                    head = f"Set i; {kind} x; Scalar q, r;"
+                    if split:
+                        runtime.run_source(head)
+                        head = ""
+                    ctx = runtime.run_source(f"{head} q = 1; {kind} x(i<) /a.l 3/; r = x.l('a');")
+                    self.assertEqual(ctx.params["r"].get(()), 3)
+                    self.assertEqual(ctx.sets["i"].elements, [("a",)])
+
+    def test_late_data_use_the_current_set(self):
+        for ref in ("#j", "set.j"):
+            for mode in ("$onMulti", "$onMultiR"):
+                with self.subTest(ref=ref, mode=mode):
+                    source = ("Set i /a,b/; Set j(i) /a/; Variable x(i); Scalar q, r; q = 1;\n"
+                              f"{mode}\nSet j(i) /b/; Variable x(i) /{ref}.lo 3/; r = x.lo('b');")
+                    self.assertEqual(self.value(source), 3)
+
+    def test_late_data_wait_for_labels_and_keep_order(self):
+        source = ("Set i /a/; Variable x(i); Scalar r; r = x.l('a');\n"
+                  "$onMulti\nSet i /b/; Variable x(i) /b.l 3/; Variable x(i) /a.l 4/; "
+                  "r = 100*r + sum(i,x.l(i));")
+        self.assertEqual(self.value(source), 7)
 
     def test_late_attributes_keep_data_order(self):
         source = ("Scalar r; r = 0; Variable x /lo 3, up 7/; x.l = x.lo;\n"

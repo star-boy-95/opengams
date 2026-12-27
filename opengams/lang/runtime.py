@@ -523,22 +523,38 @@ class GAMSRuntime:
         )
         return self.ctx
 
-    def _initialize_attributes(self, pending: list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]], at: int) -> None:
-        """Only attribute data take effect early. Keep every statement at its original position."""
+    def _initialize_attributes(
+        self, program: ast.Program, pending: list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]], at: int,
+    ) -> None:
+        """Only literal data independent of later declarations can take effect early."""
         deferred = set()
         for pos, item in sorted(pending, key=lambda pair: pair[0]):
             if pos < at or item.name in deferred:
                 continue
-            variable = isinstance(item, ast.VarDeclItem)
+            stmt = program.statements[pos]
+            variable = isinstance(stmt, ast.VarDecl)
             symbol = (self.ctx.vars if variable else self.ctx.eqs)[item.name]
-            try:
-                with self._all_or_nothing(item):
-                    self._store_attributes(symbol, "variable" if variable else "equation", item, early=True)
-            except EvaluationError:
-                # A domain or a #set reference may only be available at the declaration.
+            if not self._can_initialize(symbol, stmt, item):
+                # Later $onMulti[R] data for this symbol must stay after these data.
                 deferred.add(item.name)
-            else:
+            elif item.initial_attrs:
+                with self._all_or_nothing(item):
+                    self._store_attributes(symbol, "variable" if variable else "equation", item)
                 self._initialized.add(id(item))
+
+    def _can_initialize(
+        self, symbol: VarSymbol | EqSymbol, stmt: ast.Statement, item: ast.VarDeclItem | ast.EqDeclItem,
+    ) -> bool:
+        if isinstance(stmt, ast.VarDecl) and stmt.var_type:
+            if not isinstance(symbol, VarSymbol) or stmt.var_type != symbol.var_type:
+                return False
+        if item.implicit_domains or symbol.implicit_domains:
+            return False
+        if item.domain and (symbol.domain_inferred or item.domain != symbol.domain):
+            return False
+        dim = self.ctx.dimension(symbol.domain)
+        return all(len(key) == dim and not any(part.startswith((SET_REFERENCE, MATCH_EXPR)) for part in key)
+                   and self._key_in_symbol_domain(symbol, key) for key, _, _, _ in item.initial_attrs)
 
     def _check_execerror(self, line: int = 0) -> None:
         """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
@@ -561,7 +577,7 @@ class GAMSRuntime:
                         for item in stmt.items:
                             pending.extend(data.pop(item.name, ()))
                     if pending and type(stmt) not in DECLARATIONS:
-                        self._initialize_attributes(pending, n)
+                        self._initialize_attributes(program, pending, n)
                         pending.clear()
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
@@ -935,8 +951,10 @@ class GAMSRuntime:
             return []
         return ["*"] * len(next(iter(sym.values)))
 
-    def _key_in_symbol_domain(self, sym: Union[SetSymbol, ParamSymbol], key: Key, line: int) -> bool:
-        if not sym.domain or self._mode("uni", line):
+    def _key_in_symbol_domain(
+        self, sym: SetSymbol | ParamSymbol | VarSymbol | EqSymbol, key: Key, line: Optional[int] = None,
+    ) -> bool:
+        if not sym.domain or (line is not None and self._mode("uni", line)):
             return True
         offset = 0
         for d in sym.domain:
@@ -945,6 +963,8 @@ class GAMSRuntime:
                 continue
             ssym = self.ctx.resolve_set(d)
             if ssym is None:
+                if line is None:
+                    return False
                 raise EvaluationError(f"Unknown domain set {d!r} for {sym.name!r}", line)
             kdim = self.ctx.set_dimension(ssym)
             if key[offset : offset + kdim] not in ssym.element_set:
@@ -1776,29 +1796,24 @@ class GAMSRuntime:
         return symbol
 
     def _store_attributes(
-        self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem, *, early: bool = False,
+        self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem,
     ) -> None:
         """Store the data of a variable or equation, then what was loaded into it."""
-        initialized = id(item) in self._initialized
-        if initialized and not symbol.implicit_domains:
+        if id(item) in self._initialized:
             return
         data = [(key, attr, value, line) for raw, attr, value, line in item.initial_attrs for key in self._expand_key(raw, line)]
         if data:
-            # Implicit sets still get their labels at the declaration.
-            if not early and symbol.implicit_domains and symbol.domain:
+            if symbol.implicit_domains and symbol.domain:
                 self._populate_implicit_domains(
                     symbol.domain, symbol.implicit_domains, [key for key, _, _, _ in data], item.line)
             self.ev.infer_domain(symbol, len(data[0][0]))
             symbol.always_scalar = not symbol.domain
         for key, attr, value, line in data:
-            if not early or not symbol.implicit_domains:
-                self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
+            self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
             if math.isnan(value):
                 raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
-        if initialized:
-            return
         if data and self._mode("multi", item.line) == "r":
             symbol.clear()
         for key, attr, value, line in data:

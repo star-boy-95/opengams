@@ -228,7 +228,7 @@ class GAMSParser:
 
     def parse_program(self) -> ast.Program:
         stmts: list[ast.Statement] = []
-        attribute_data: dict[str, list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]]] = {}
+        declarations: dict[str, list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]]] = {}
         while True:
             self.skip_newlines()
             tok = self.peek()
@@ -240,11 +240,11 @@ class GAMSParser:
             stmt = self.parse_statement()
             if isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
                 for item in stmt.items:
-                    if item.initial_attrs:
-                        attribute_data.setdefault(item.name, []).append((len(stmts), item))
+                    declarations.setdefault(item.name, []).append((len(stmts), item))
             stmts.append(stmt)
         return ast.Program(
-            attribute_data=attribute_data,
+            # An intervening declaration can change the type or domain even without data.
+            attribute_data={name: items for name, items in declarations.items() if any(i.initial_attrs for _, i in items)},
             line=1,
             title=self.pre.title,
             statements=stmts,
