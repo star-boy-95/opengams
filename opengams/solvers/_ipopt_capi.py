@@ -696,11 +696,12 @@ def exceptions_recorded(record: Callable[[BaseException], Any]) -> Iterator[None
                     signal.signal(number, handlers[number][1])
         yield
     finally:
+        with _RECORDERS_LOCK:  # nothing is recorded after this, when nobody would raise it
+            _recorders.pop(ident, None)
+        running.discard(stop)
         for number, (handler, replacement) in reversed(handlers.items()):
             if signal.getsignal(number) is replacement:  # else the handler has set another one
                 signal.signal(number, handler)
-        _recorders.pop(ident, None)
-        running.discard(stop)
 
 
 class IpoptCProblem:
