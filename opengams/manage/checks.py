@@ -12,6 +12,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.exchange import open_data
+from opengams.gdx.model import fold_label
 from opengams.ir import ModelStatus, SolveStatus
 
 CORE_VARIABLES: tuple[str, ...] = ("rgdpmp", "gdpmp", "er", "xp")
@@ -403,7 +404,7 @@ def read_gdx_levels(
                     val = float(rec)
                 else:
                     continue
-                low_key = tuple(str(k).lower() for k in key)
+                low_key = tuple(fold_label(str(k)) for k in key)
                 sym_vals[low_key] = val
                 sym_keys[low_key] = tuple(str(k) for k in key)
             values[low_name] = sym_vals
@@ -452,7 +453,7 @@ def _compare_variables(
     base_years = set(_extract_years(base_data))
     scen_years = set(_extract_years(scen_data))
     if target_years is not None:
-        wanted_years = {str(y).lower() for y in target_years}
+        wanted_years = {fold_label(str(y)) for y in target_years}
         missing_in_scen = sorted(wanted_years - scen_years, key=_year_sort_key)
         missing_in_base = sorted(wanted_years - base_years, key=_year_sort_key)
         compare_years = sorted(wanted_years & base_years & scen_years, key=_year_sort_key)
@@ -715,7 +716,7 @@ def _check_reference(
             missing_years: list[str] = []
             checked = 0
             for row in rows:
-                year = (row.get("year") or "").strip().lower()
+                year = fold_label((row.get("year") or "").strip())
                 raw_expected = (row.get(var) or "").strip()
                 if not year or not raw_expected:
                     continue
@@ -763,8 +764,8 @@ def _check_reference(
             missing_pairs: list[str] = []
             checked = 0
             for row in rows:
-                act = (row.get("activity") or row.get("sector") or "").strip().lower()
-                year = (row.get("year") or "").strip().lower()
+                act = fold_label((row.get("activity") or row.get("sector") or "").strip())
+                year = fold_label((row.get("year") or "").strip())
                 raw_val = (row.get("level") or row.get("xp") or row.get("value") or "").strip()
                 if not act or not year or not raw_val:
                     continue
@@ -1240,7 +1241,7 @@ def check_run_results(
 
             year_ratios: dict[str, float] = {}
             for k in overlap_er:
-                yr = str(k[-1]).lower()
+                yr = fold_label(str(k[-1]))
                 if abs(b_er[k]) > 1e-12 and math.isfinite(s_er[k]) and math.isfinite(b_er[k]):
                     year_ratios[yr] = s_er[k] / b_er[k]
 
@@ -1310,7 +1311,7 @@ def check_run_results(
                 )
             else:
                 # Filter target years if provided: compare base years at 1.0x and shocked years at factor
-                req_years = {str(y).lower() for y in target_year_strs} if target_year_strs is not None else None
+                req_years = {fold_label(str(y)) for y in target_year_strs} if target_year_strs is not None else None
                 base_cmp_years = [y for y in unshocked_years if req_years is None or y in req_years]
                 shocked_cmp_years = [y for y in shocked_years if req_years is None or y in req_years]
 

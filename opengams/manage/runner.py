@@ -33,7 +33,9 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
 from opengams.errors import OpenGAMSError
+from opengams.gdx.excel import checked_parts
 from opengams.gdx.exchange import open_data
+from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -731,6 +733,7 @@ def _validate_and_classify_sam(
     import openpyxl
 
     try:
+        checked_parts(str(sam_path))
         wb = openpyxl.load_workbook(sam_path, read_only=True, data_only=True)
     except Exception as exc:
         raise RunnerError(f"Failed to open --sam workbook {sam_path}: {exc}") from exc
@@ -1458,10 +1461,10 @@ def _extract_sector_outputs(
             if not math.isfinite(level):
                 continue
             if len(key) >= 2:
-                sector = str(key[0]).lower()
+                sector = fold_label(str(key[0]))
                 year = str(key[-1])
             elif len(key) == 1:
-                sector = str(key[0]).lower()
+                sector = fold_label(str(key[0]))
                 year = ""
             else:
                 continue
