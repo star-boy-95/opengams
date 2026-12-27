@@ -211,31 +211,33 @@ def compute_manifest_sha256(
     *,
     extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS,
     system_files: bool = False,
-    files: Optional[dict[str, dict[str, Any]]] = None,
 ) -> str:
     """Compute a deterministic SHA-256 digest over all regular files under ``model_dir``.
 
     Matches the canonical length-framed format used by ``opengams.manage.setup.compute_manifest_sha256``:
     hashes every regular file (excluding ``.git/``, ``__pycache__/`` and system files) so modifying any
     ``.gms``, ``.inc``, ``.xml``, ``.py``, or option file invalidates recorded trust.
-    ``files`` receives the entry of each file for the provenance, from the same reading.
     """
-    root = Path(model_dir)
-    hasher = hashlib.sha256()
-    for rel_posix, path in _iter_manifest_files(root, extensions=extensions, system_files=system_files):
+    return read_manifests(model_dir, extensions=extensions, system_files=system_files)[0][-1]
+
+
+def read_manifests(
+    model_dir: Union[Path, str], *, extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS, system_files: bool = False,
+) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
+    """The digest of the model files, with ``system_files`` also the one of OpenGAMS 0.4.1, which counted them, and the
+    entry of each model file for the provenance. All come from one reading, so they are of the same state."""
+    hashers = [hashlib.sha256() for _ in range(1 + system_files)]
+    files: dict[str, dict[str, Any]] = {}
+    for rel_posix, path in _iter_manifest_files(Path(model_dir), extensions=extensions, system_files=system_files):
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
-        if files is not None:
+        framed = f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n"
+        of_system = system_files and is_system_file(path)
+        if not of_system:
             files[f"model/{rel_posix}"] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
-        hasher.update(
-            f"{len(rel)}:".encode("ascii")
-            + rel
-            + b"\0"
-            + f"{len(data)}:".encode("ascii")
-            + data
-            + b"\n"
-        )
-    return hasher.hexdigest()
+        for hasher in hashers[of_system:]:
+            hasher.update(framed)
+    return tuple(hasher.hexdigest() for hasher in hashers), files
 
 
 def is_unchanged(model_dir: Union[Path, str], recorded: str) -> bool:

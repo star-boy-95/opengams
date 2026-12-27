@@ -67,6 +67,7 @@ from opengams.manage.trust import (
     ensure_trusted,
     is_system_file,
     raise_unreadable,
+    read_manifests,
     revoke_trust,
 )
 from opengams.manage.setup import sha256_file, shock_files
@@ -789,7 +790,7 @@ class RunInputs:
     """All that a run is made from, found and checked once. No step reads manage.toml or looks for a workbook again."""
 
     project: _ResolvedProject
-    manifest_sha256: str  # of the files of the model
+    manifests: tuple[str, ...]  # of the files of the model; at a resume also as OpenGAMS 0.4.1 counted them
     model_files: Mapping[str, dict[str, Any]]  # the same files one by one, for the provenance
     country: str
     to_year: int
@@ -802,6 +803,10 @@ class RunInputs:
     sam: Optional[Path]  # a finished SAM; None if the data step makes one
     sam_sha256: Optional[str]
     sam_mode: Optional[str]
+
+    @property
+    def manifest_sha256(self) -> str:
+        return self.manifests[0]
 
     @property
     def bridge_stem(self) -> Optional[str]:
@@ -893,11 +898,11 @@ def _check_inputs(
     sam: Optional[Path],
     reference_dir: Optional[Union[Path, str]] = None,
     sam_sensitivity: bool = False,
+    resumed: bool = False,
 ) -> RunInputs:
     """Check every choice for a run before anything is written, so that none is found wrong late or silently not used."""
     model = project.model_dir
-    model_files: dict[str, dict[str, Any]] = {}
-    manifest = compute_manifest_sha256(model, files=model_files)  # first, so that a later change is noticed
+    manifests, model_files = read_manifests(model, system_files=resumed)  # first, so that a later change is noticed
     _check_project_settings(project)
     country = _validate_safe_identifier(country, "country")
     to_year = int(to_year)
@@ -987,7 +992,7 @@ def _check_inputs(
         if not any((reference / name).is_file() for name in ("macro.csv", "sector_output_xp.csv")):
             raise RunnerError(f"The reference folder {reference} has neither macro.csv nor sector_output_xp.csv, so there is nothing to compare with.")
     return RunInputs(
-        project, manifest, model_files, country, to_year, scenarios, reference, sam_sensitivity, data_step and not own_workbook,
+        project, manifests, model_files, country, to_year, scenarios, reference, sam_sensitivity, data_step and not own_workbook,
         settings is not None and reads_bridge or own_workbook, sam_text, sam, checksum, sam_mode,
     )
 
@@ -1704,7 +1709,7 @@ def _inputs_of_run(
     inputs = _check_inputs(
         project, country=orig_country, to_year=orig_to_year, scenarios=orig_scenarios,
         sam=copy if copy is not None and copy.is_file() else original,
-        reference_dir=reference_dir, sam_sensitivity=sam_sensitivity,
+        reference_dir=reference_dir, sam_sensitivity=sam_sensitivity, resumed=True,
     )
     if inputs.sam is not None:
         started_with = _sam_checksum(run_dir, state, orig_country, inputs.sam.name) or inputs.sam_sha256
@@ -1721,10 +1726,7 @@ def _inputs_of_run(
 
 def _check_model_of_run(inputs: RunInputs, run_dir: Path, state: Mapping[str, Any]) -> None:
     started_from = state.get("manifest_sha256")
-    # OpenGAMS 0.4.1 also counted the files of the system
-    if started_from and started_from not in (
-        inputs.manifest_sha256, compute_manifest_sha256(inputs.project.model_dir, system_files=True),
-    ):
+    if started_from and started_from not in inputs.manifests:
         raise RunnerError(
             f"Cannot resume run {state.get('run_id', run_dir.name)}: model manifest changed since the run started "
             f"({str(started_from)[:12]} != {inputs.manifest_sha256[:12]}). Start a new run instead."
