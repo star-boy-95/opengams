@@ -1028,6 +1028,13 @@ class IPOPTSolver(SolverBackend):
         """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
         started = time.perf_counter()
         equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
+        own = problem.options.get("ipopt_options")
+        # IPOPT accepts a step that worsens the equations if it leads away from the bounds. That may serve an objective, but
+        # here it loses the way: the gain has to match the error (gamma_phi), except while IPOPT restores feasibility.
+        options = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
+        limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+        # The NLP below also gets a chance, but rarely are more than 100 iterations of use here, and fewer often do not settle it
+        equations.options = {**problem.options, "ipopt_options": options, "iterlim": min(limit, max(100, (limit + 1) // 2))}
         result = self._solve_in_units(equations).result
         if result.primal:
             result.objective_value = result.primal[problem.objective_col]

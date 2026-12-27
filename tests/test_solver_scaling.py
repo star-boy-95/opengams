@@ -388,6 +388,30 @@ class IPOPTUnitTests(unittest.TestCase):
                 _, result = solve(f"Variables x, y, dummy; Equations e, o; {rows} Model m /all/; Solve m using nlp maximizing dummy;")
                 self.assertFalse(result.is_optimal, result.message)
 
+    def test_bounds_far_from_the_start_do_not_mislead_a_square_model(self):
+        model = ("Variables x, y, dummy; Equations a, b, o; a.. x + power(x, 3) =e= 18; b.. exp(0.3*y) + 0.9*x =e= 2.4; "
+                 "o.. dummy =e= 0; x.l = 0.1; y.l = -1; %s Model m /all/; Solve m using dnlp maximizing dummy;")
+        _, free = solve(model % "", "ipopt")
+        self.assertEqual(free.model_status, ModelStatus.LOCALLY_OPTIMAL, free.message)
+        for bounds in ("x.lo = 1e-16;", "x.lo = 1e-10; y.lo = -1e10;"):
+            with self.subTest(bounds=bounds):  # IPOPT used to call this infeasible, but not without the bounds
+                context, result = solve(model % bounds, "ipopt")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(level(context, result, "x"), 2.493656, places=5)
+                self.assertLessEqual(result.iterations, 2 * free.iterations)
+        for bounds in ("x.lo = 2.6; x.l = 2.6;", "x.up = 2.4;", "y.lo = -6;"):  # the only solution is outside
+            with self.subTest(bounds=bounds):
+                self.assertFalse(solve(model % bounds)[1].is_optimal)
+        limits = []
+
+        def out_of_iterations(solver, problem):
+            limits.append(problem.options["iterlim"])
+            return ipopt._Attempt(SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN, iterations=limits[-1]))
+
+        with patch.object(IPOPTSolver, "_solve", out_of_iterations):
+            _, result = solve(model % "option iterlim = 201;", "ipopt")
+        self.assertEqual((limits, result.iterations), ([101, 100], 201))  # the objective gets its turn within the limit
+
     def test_the_time_limit_starts_after_the_equations_are_compiled(self):
         from opengams.solvers import nlsystem  # needs numpy
 
