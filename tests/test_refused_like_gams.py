@@ -6,6 +6,7 @@ has the rule. The programs next to the refused ones are valid and keep their res
 
 from __future__ import annotations
 
+import itertools
 import tempfile
 import threading
 import time
@@ -656,6 +657,35 @@ class AttributeDataTests(Case):
         e = runtime.run_source("$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
         self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
 
+    def test_compile_load_is_consumed_once(self):
+        for indexed in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                if indexed:
+                    head = ("Set i /a,b/; Variable x(i), z; Equations e(i), obj; e(i).. x(i) =e= 1; "
+                            "obj.. z =e= x('a'); Model m /e,obj/;")
+                    var, domain, index = "x", "(i)", "('a')"
+                else:
+                    head = "Variable z; Equation e; e.. z =e= 1; Model m /e/;"
+                    var, domain, index = "z", "", ""
+                GAMSRuntime(base_dir=folder).run_source(
+                    f"{head} e.l{domain} = 8; {var}.l{domain} = 8; execute_unload 'start.gdx', e, {var};")
+                for load, mode, (kind, name), solve, key in itertools.product(
+                    ("$load", "$loadM", "$loadR"), ("$onMulti", "$onMultiR"), (("Variable", var), ("Equation", "e")),
+                    (True, False), ("a.", "b.") if indexed else ("",),
+                ):
+                    with self.subTest(load=load, mode=mode, name=name, solve=solve, key=key):
+                        level = f"{name}.l{index}"
+                        action = "solve m using lp min z;" if solve else f"{level} = 5;"
+                        source = (f"{head} Scalars first, saved, finalVal; first = {level}; {action} saved = {level};\n"
+                                  f"{mode}\n{kind} {name}{domain} /{key}m 9/;\n$gdxIn start.gdx\n{load} {name}\n$gdxIn\n"
+                                  f"finalVal = {level}; Variable w; Equation price; price.. w =e= finalVal; "
+                                  "Model nextModel /price/; solve nextModel using lp min w;")
+                        ctx = GAMSRuntime(base_dir=folder).run_source(source)
+                        expected = 1 if solve else 5
+                        self.assertEqual([ctx.params[n].get(()) for n in ("first", "saved", "finalval")],
+                                         [8, expected, expected])
+                        self.assertEqual(ctx.solves[-1].result.objective_value, expected)
+
     def test_variable_data_follow_assignments(self):
         for mode in ("$onMulti", "$onMultiR"):
             with self.subTest(mode=mode):
@@ -883,15 +913,17 @@ class ImplicitSetTests(Case):
                         f"$onMulti\nSet j; Parameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
                     self.assertEqual(found.params["b"].values, {("n",): 2, ("o",): EPS})
 
-    def test_data_and_loads_count_in_their_order(self):
-        """All of this happens while GAMS compiles, so the later one of a data statement and a load wins."""
+    def test_load_applies_only_at_first_declaration(self):
         with tempfile.TemporaryDirectory() as folder:
             write_gdx(Path(folder, "z.gdx"), [GdxSymbol("p", "par", 1, domain=["*"], records={("a",): 2.0, ("b",): 0.0})])
             data, load = "Parameter p(*) / a 1, b 5 /;\n", "$gdxIn z.gdx\n$load p\n$gdxIn\n"
-            for source, expected in ((data + load, {("a",): 2}), (load + data, {("a",): 1, ("b",): 5}),
-                                     (data + load + "Parameter p(*) / b 7 /;", {("a",): 2, ("b",): 7})):
+            declare = "Parameter p(*);\n"
+            for source, expected in ((data + load, {("a",): 2}),
+                                     (declare + data + load, {("a",): 1, ("b",): 5}),
+                                     (declare + load + data, {("a",): 1, ("b",): 5}),
+                                     (declare + data + load + "Parameter p(*) / b 7 /;", {("a",): 1, ("b",): 7})):
                 with self.subTest(source):
-                    found = GAMSRuntime(base_dir=folder).run_source("Parameter p(*);\n$onMulti\n" + source + "\ndisplay p;")
+                    found = GAMSRuntime(base_dir=folder).run_source("$onMulti\n" + source + "\ndisplay p;")
                     self.assertEqual(found.params["p"].values, expected)
 
     def test_loaded_zeros_and_several_contributions(self):
@@ -903,7 +935,7 @@ class ImplicitSetTests(Case):
             for load in ("$load b=q c=p", "$loadDC b=q c=p"):
                 with self.subTest(load):
                     found = GAMSRuntime(base_dir=folder).run_source(
-                        f"$onMulti\nSet j; Parameter b(j<), c(j<);\nParameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
+                        f"$onMulti\nSet j; Parameter b(j<) / m 5 /, c(j<);\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
                     self.assertEqual(sorted(found.sets["j"].elements), [("k",), ("m",), ("Ä",), ("ä",)])
                     self.assertEqual(found.params["b"].values, {("Ä",): 2})
                     self.assertEqual(found.params["c"].values, {("m",): 7, ("ä",): 1})

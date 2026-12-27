@@ -460,8 +460,8 @@ class GAMSRuntime:
         self._same = SetSymbol("sameas", ["*", "*"])
         self._notices: set[str] = set()
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
-        self._loads: dict[str, list[CompileLoad]] = {}  # of symbols that are not declared yet
-        self._loaded: dict[str, list[CompileLoad]] = {}
+        self._loads: dict[str, list[CompileLoad]] = {}
+        self._set_loads: dict[str, list[CompileLoad]] = {}
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
@@ -484,15 +484,17 @@ class GAMSRuntime:
         self._modes = program.modes
         self._env = dict(program.env)
         self._source_labels = program.labels
-        self._loaded.clear()
         self.ctx.values_read = program.values_read
         self.ctx.names = program.names()
         for low, label in program.first_labels().items():  # after those of a program that ran before
             self.ctx.first_labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
+        self._set_loads.clear()
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
+            if load.symbol.kind == "set":
+                self._set_loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
             for msg in program.compile_log:
                 self._print(msg)
@@ -1252,8 +1254,9 @@ class GAMSRuntime:
             if not deduped:
                 continue
             self._check_data_order(ssym.name, line)
-            below = {key for load in self._loaded.get(ssym.name, ()) if load.line > line for key in load.symbol.records}
-            if not multi and not ssym.element_set <= below:  # what is loaded further down is there already
+            # Labels loaded below this declaration do not count as earlier data.
+            below = {key for load in self._set_loads.get(ssym.name, ()) if load.line > line for key in load.symbol.records}
+            if not multi and not ssym.element_set <= below:
                 raise EvaluationError(
                     f"Implicit set {ssym.name!r} already has data (use $onMulti to merge or $onMultiR to replace)",
                     line,
@@ -1275,7 +1278,6 @@ class GAMSRuntime:
                 ssym.arrange(self.rank)
                 ssym.discard(ssym.elements[1:])
             ssym.arrange(self.rank, data=True)
-            self._apply_loads(ssym.name, line)
         self._learn_labels()
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
@@ -1334,7 +1336,7 @@ class GAMSRuntime:
                     sym.discard(sym.elements[1:])
                 self._learn_labels()
                 sym.arrange(self.rank, data=True)
-            self._apply_loads(item.name, item.line if item.has_data else None)
+            self._apply_loads(item.name)
 
     def _switched(self, name: str) -> bool:
         """Whether the program uses $on<name> or $off<name> at all."""
@@ -1386,21 +1388,16 @@ class GAMSRuntime:
             choices.append(found.elements)
         return [tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*choices)]
 
-    def _apply_loads(self, name: str, data_at: Optional[int] = None) -> None:
+    def _apply_loads(self, name: str) -> None:
         """Give a symbol what $load and compile-time code loaded, right after its declaration.
 
-        GAMS loads while compiling, so every statement of the program sees the loaded records. What is
-        loaded below a data statement, which is in line ``data_at``, counts more than its data.
+        GAMS loads while compiling, so every statement of the program sees the loaded records.
         """
-        if name in self._loads:
-            loads = self._loaded[name] = self._loads.pop(name)
-        elif data_at is not None and name in self._loaded:
-            loads = [load for load in self._loaded[name] if load.line > data_at]
-        else:
+        if name not in self._loads:
             return
         from opengams.gdx.context import store
 
-        for load in loads:
+        for load in self._loads.pop(name):
             store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if name in self.ctx.sets:
             self.ctx.sets[name].arrange(self.rank)
@@ -1474,7 +1471,7 @@ class GAMSRuntime:
                 self._loads.pop(item.name, None)
             sym.set((), val, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name, item.line if item.has_data else None)
+            self._apply_loads(item.name)
             if sym.has_initial_data or overridden:
                 sym.has_initial_data = True
                 self.ctx.initial_params[item.name] = sym.clone()
@@ -1622,7 +1619,7 @@ class GAMSRuntime:
                     self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name, item.line if item.has_data else None)
+            self._apply_loads(item.name)
             # Apply MIRO/CLI parameter overrides if provided
             overridden = False
             if item.name in self.param_overrides:
@@ -1704,7 +1701,7 @@ class GAMSRuntime:
             self._validate_key(stmt.name, stmt.domain, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
-        self._apply_loads(stmt.name, stmt.line if stmt.has_data else None)
+        self._apply_loads(stmt.name)
         if stmt.name in self.param_overrides:
             ov = self.param_overrides[stmt.name]
             if not isinstance(ov, dict):
@@ -1782,7 +1779,7 @@ class GAMSRuntime:
                     values.reset(key)
                 else:
                     values[key] = value
-        self._apply_loads(item.name, item.line if data else None)
+        self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
         eq = self.ctx.eqs.get(stmt.name)

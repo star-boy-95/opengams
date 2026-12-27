@@ -108,7 +108,6 @@ The following changes can affect results without a diagnostic.
 - Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
 - Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
-- **`$load` below a second data statement**: with `Parameter p(*);`, `$onMulti`, `Parameter p(*) / a 1 /;` and then `$load p`, the value 1 replaced the loaded one. The later of the two now counts, as in GAMS, and a loaded zero clears the value.
 - Data statements load faster: 100,000 records of a parameter take 2.3 instead of 11 seconds, because the preprocessor copied the text before every word.
 
 ### Fixed

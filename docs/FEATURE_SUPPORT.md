@@ -47,7 +47,7 @@ A feature that is not listed stops the model with an error, too.
 - GAMS applies all declaration data before execution. OpenGAMS processes set, parameter and attribute data in source order, may reject set or parameter data after an assignment, and preserves equation levels and marginals already assigned or solved.
 - GDX loads and embedded code run while preprocessing, so later directives see their results. In a dry run they are only listed; conditions that depend on them count as false and are listed in `PreprocessedSource.assumptions`.
 - `$load` and embedded code leave out records outside the declared domain and log how many; `$loaddc` and `$offfiltered` make them an error. A symbol that already has data needs `$onmulti[r]`, `$loadm` or `$loadr`.
-- Execution statements see loaded data even when they come before the `$load`, as in GAMS.
+- OpenGAMS applies each compile-time load once, at the symbol’s first declaration. Execution statements can see the data before the `$load` line. A second declaration can replace those data.
 
 ---
 
