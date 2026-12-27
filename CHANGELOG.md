@@ -104,7 +104,6 @@ The following changes can affect results without a diagnostic.
 - `gams.set` with both `NA` and `UNDF` for one record is an error, as for any two values; the last one used to win.
 - `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
 - Very long lines and many text blocks in Connect instructions are read in linear time.
-- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 - Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
 - Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
