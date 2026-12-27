@@ -12,7 +12,10 @@
     runs: [],
     activeRunId: null,
     selectedRunId: null,
-    validatedSamPath: null,
+    checkedSam: null, // {path, name} of the workbook on the page once its check has passed
+    samCheckId: 0,
+    runDataId: 0,
+    shownSam: null,
     pollTimer: null,
     pendingRunAfterConsent: false,
     lastFocusedBeforeModal: null,
@@ -152,7 +155,6 @@
     } else {
       select.value = project.country || countries[0];
     }
-    syncCustomSamVisibility();
 
     // Target year default
     const yearInput = el("toYearInput");
@@ -182,6 +184,7 @@
       nodes.push(label);
     });
     boxWrap.replaceChildren(...nodes);
+    syncCustomSamVisibility();
   }
 
   function renderTrust(trust) {
@@ -237,10 +240,79 @@
     }
   }
 
+  function isCustomCountry() {
+    return el("countrySelect").value === CUSTOM_COUNTRY_VALUE;
+  }
+
+  function chosenSamName() {
+    const files = el("samFileInput").files;
+    return files && files.length > 0 ? files[0].name : el("samPathInput").value.trim();
+  }
+
   function syncCustomSamVisibility() {
-    const isCustom = el("countrySelect").value === CUSTOM_COUNTRY_VALUE;
+    const isCustom = isCustomCountry();
     el("customSamPanel").hidden = !isCustom;
     el("customCountryCodeWrap").hidden = !isCustom;
+    renderRunData();
+  }
+
+  // What is missing in the form, or "".
+  function missingChoice() {
+    if (isCustomCountry() && !el("customCountryInput").value.trim()) {
+      return "Type the code of the country, for example KEN.";
+    }
+    if (!Number.isInteger(Number(el("toYearInput").value)) || !el("toYearInput").value) {
+      return "The target year has to be a whole number, for example 2030.";
+    }
+    return document.querySelector('#scenarioCheckboxes input[type="checkbox"]:checked') ? "" : "Select at least one scenario to run.";
+  }
+
+  // Says which data the run will use. The answer comes from the check that also starts the run.
+  async function renderRunData() {
+    const text = el("runDataText");
+    state.runDataId += 1;
+    const checkId = state.runDataId;
+    state.shownSam = null;
+    if (isCustomCountry() && chosenSamName() && !state.checkedSam) {
+      text.textContent = "Your workbook " + chosenSamName() + " is not checked yet. This happens before the run starts.";
+      return;
+    }
+    if (missingChoice()) {
+      text.textContent = missingChoice();
+      return;
+    }
+    text.textContent = "Looking up the data for this run…";
+    await new Promise((resolve) => setTimeout(resolve, 250)); // more typing may follow
+    if (checkId !== state.runDataId) {
+      return;
+    }
+    let data;
+    try {
+      ({ data } = await apiPost("/api/run/check", collectRunPayload()));
+    } catch (e) {
+      data = { ok: false, error: e.message };
+    }
+    if (checkId !== state.runDataId) {
+      return;
+    }
+    if (data.ok) {
+      state.shownSam = data.sam_id;
+      text.textContent = "This run will use: country " + data.country + ", " + data.sam + ".";
+    } else {
+      text.textContent = "This run cannot start. " + data.error;
+    }
+  }
+
+  // A changed choice needs a new check; the last one of file and path counts.
+  function samChoiceChanged(changedId, otherId) {
+    state.checkedSam = null;
+    state.samCheckId += 1;
+    if (el(changedId).value) {
+      el(otherId).value = "";
+    }
+    el("samValidationOutput").hidden = true;
+    el("samStatusHint").textContent = chosenSamName() ? "Not checked yet." : "";
+    renderRunData();
   }
 
   function openConsentModal(pendingRun) {
@@ -344,64 +416,60 @@
     box.replaceChildren(...children);
   }
 
+  // Returns whether the workbook on the page can be used.
   async function validateSamWorkbook() {
     const hint = el("samStatusHint");
     const fileInput = el("samFileInput");
     const pathInput = el("samPathInput");
+    const name = chosenSamName();
+    state.checkedSam = null;
+    if (!name) {
+      hint.textContent = "Select a .xlsx file or enter a project-relative SAM path first.";
+      return false;
+    }
+    state.samCheckId += 1;
+    const checkId = state.samCheckId;
     hint.textContent = "Validating SAM workbook…";
 
+    let report;
     try {
       let payload;
       if (fileInput.files && fileInput.files.length > 0) {
-        const file = fileInput.files[0];
-        const contentBase64 = await readFileAsBase64(file);
-        payload = { filename: file.name, content_base64: contentBase64 };
-      } else if (pathInput.value.trim()) {
-        payload = { sam_path: pathInput.value.trim() };
+        payload = { filename: name, content_base64: await readFileAsBase64(fileInput.files[0]) };
       } else {
-        hint.textContent = "Select a .xlsx file or enter a project-relative SAM path first.";
-        return;
+        payload = { sam_path: pathInput.value.trim() };
       }
-
       const { status, data } = await apiPost("/api/sam/validate", payload);
-      if (status !== 200 || !data.ok) {
-        hint.textContent = "";
-        renderSamValidation({
-          valid: false,
-          summary: data.error || "SAM validation failed.",
-          issues: [],
-          warnings: [],
-        });
-        return;
-      }
-      const report = data.validation;
-      if (report.sam_path) {
-        state.validatedSamPath = report.sam_path;
-        pathInput.value = report.sam_path;
-      }
-      hint.textContent = report.valid ? "SAM validated and ready to run." : "Review the SAM issues below.";
-      renderSamValidation(report);
+      report = status === 200 && data.ok
+        ? data.validation
+        : { valid: false, summary: data.error || "SAM validation failed." };
     } catch (e) {
-      hint.textContent = "";
-      renderSamValidation({
-        valid: false,
-        summary: "Validation error: " + e.message,
-        issues: [],
-        warnings: [],
-      });
+      report = { valid: false, summary: "Validation error: " + e.message };
     }
+    if (checkId !== state.samCheckId) {
+      return false; // another workbook was chosen in the meantime
+    }
+    if (report.valid) {
+      state.checkedSam = { path: report.sam_path, name };
+      const code = el("customCountryInput");
+      if (!code.value.trim() && report.country_code) {
+        code.value = report.country_code;
+      }
+      hint.textContent = name + " is checked and will be used for the run.";
+    } else {
+      hint.textContent = name + " cannot be used. See below.";
+    }
+    renderSamValidation(report);
+    renderRunData();
+    return Boolean(report.valid);
   }
 
   function collectRunPayload() {
-    const selectVal = el("countrySelect").value;
-    let country = selectVal;
-    let samPath = null;
-    if (selectVal === CUSTOM_COUNTRY_VALUE) {
-      country = el("customCountryInput").value.trim() || "CUSTOM";
-      samPath = el("samPathInput").value.trim() || state.validatedSamPath || null;
-    }
+    const custom = isCustomCountry();
+    const country = custom ? el("customCountryInput").value.trim() : el("countrySelect").value;
+    const samPath = custom && state.checkedSam ? state.checkedSam.path : null;
 
-    const toYear = Number.parseInt(el("toYearInput").value, 10);
+    const toYear = Number(el("toYearInput").value);
     const scenarios = [];
     document.querySelectorAll('#scenarioCheckboxes input[type="checkbox"]:checked').forEach((cb) => {
       scenarios.push(cb.value);
@@ -422,6 +490,15 @@
 
   async function submitRunForm() {
     showFormError("");
+    const custom = isCustomCountry();
+    if (custom && chosenSamName() && !state.checkedSam && !(await validateSamWorkbook())) {
+      showFormError("The SAM workbook cannot be used, so no run was started. See the messages below its name.");
+      return;
+    }
+    if (missingChoice()) {
+      showFormError(missingChoice());
+      return;
+    }
     if (!state.preflight || !state.preflight.ready) {
       showFormError("System readiness checks must pass before starting a run.");
       return;
@@ -431,11 +508,14 @@
       return;
     }
 
-    const payload = collectRunPayload();
-    if (!payload.scenarios.length) {
-      showFormError("Select at least one scenario to run.");
+    if (!state.shownSam) {
+      await renderRunData();
+    }
+    if (!state.shownSam) {
+      showFormError(el("runDataText").textContent);
       return;
     }
+    const payload = { ...collectRunPayload(), shown_sam: state.shownSam };
 
     try {
       const { status, data } = await apiPost("/api/run", payload);
@@ -453,6 +533,7 @@
       }
       if (!data.ok) {
         showFormError(data.error || "Could not start run.");
+        renderRunData();
         return;
       }
       state.activeRunId = data.run_id;
@@ -490,6 +571,10 @@
     const logEl = el("liveLogTail");
     logEl.textContent = lines.length ? lines.join("\n") : "Waiting for output…";
     logEl.scrollTop = logEl.scrollHeight;
+    el("liveSamText").textContent = run.sam ? "SAM: " + run.sam : "";
+    const error = el("liveRunError");
+    error.textContent = run.error || "";
+    error.hidden = !run.error;
   }
 
   function stopPollingRun() {
@@ -609,11 +694,16 @@
       fragments.push(alertBox);
     }
 
+    if (summary.error) {
+      fragments.push(createNode("div", { class: "alert-banner alert-danger" }, "This run stopped: " + summary.error));
+    }
+
     // Metadata tiles
     const metaGrid = createNode("div", { class: "summary-meta-grid" });
     const tiles = [
       ["Run ID", summary.run_id],
       ["Country", summary.country || "—"],
+      ["SAM", summary.sam || "—"],
       ["Target Year", summary.to_year || "—"],
       ["Scenarios", Array.isArray(summary.scenarios) ? summary.scenarios.join(", ") : "—"],
     ];
@@ -724,7 +814,13 @@
   async function init() {
     readSessionToken();
 
+    el("runForm").addEventListener("input", () => {
+      showFormError(""); // the message was about the old choice
+      renderRunData();
+    });
     el("countrySelect").addEventListener("change", syncCustomSamVisibility);
+    el("samFileInput").addEventListener("change", () => samChoiceChanged("samFileInput", "samPathInput"));
+    el("samPathInput").addEventListener("input", () => samChoiceChanged("samPathInput", "samFileInput"));
     el("recheckReadinessBtn").addEventListener("click", refreshPreflight);
     el("refreshRunsBtn").addEventListener("click", refreshPastRuns);
     el("validateSamBtn").addEventListener("click", validateSamWorkbook);

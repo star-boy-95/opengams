@@ -203,6 +203,7 @@ class PreprocessedSource:
     env: dict[str, Optional[str]] = field(default_factory=dict)
     libraries: dict[str, str] = field(default_factory=dict)  # $funcLibIn: internal -> external name
     global_vars: dict[str, str] = field(default_factory=dict)
+    values_read: dict[str, list[str]] = field(default_factory=dict)  # of each %variable%, without repetitions in a row
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
@@ -652,13 +653,22 @@ class Preprocessor:
                     self._fail(f"Unknown constant {match[0]}")
                 return str(_CONSTANTS[family][key])
             return self._environment(match[3].partition(".")[2]) if family == "sysenv" else None
-        if name in self.frame.local:
-            return self.frame.local[name]
-        scope = self._scope_of(name)
-        if scope is not None or name in self.global_vars:
-            return (scope or self.global_vars)[name]
+        value = self._value(name)
+        if value is not None:
+            return value
         # what the Windows interface of a model sets; "gams model.gms" in a command runs OpenGAMS
         return "gams" if name == "gamsexe" and self.allow_exec else None
+
+    def _value(self, name: str) -> Optional[str]:
+        """What ``name`` stands for here, noted in ``values_read``."""
+        if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
+            return self.frame.local[name]
+        return self._note(name, (self._scope_of(name) or self.global_vars).get(name))
+
+    def _note(self, name: str, value: Optional[str]) -> Optional[str]:
+        if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
+            read.append(value)
+        return value
 
     def _scope_of(self, name: str) -> Optional[dict[str, str]]:
         """The innermost file whose scoped ($set) variables contain ``name``."""
@@ -940,11 +950,11 @@ class Preprocessor:
         types = {"settype": "set", "partype": "par", "vartype": "var", "equtype": "equ", "modtype": "mod",
                  "filtype": "fil", "acrtype": "acr"}
         if name == "set":
-            found = low in self.frame.local or self._scope_of(low) is not None or low in self.global_vars
+            found = self._value(low) is not None
         elif name == "setlocal":
             found = low in self.frame.local
         elif name == "setglobal":
-            found = low in self.global_vars
+            found = self._note(low, self.global_vars.get(low)) is not None  # also where another $set hides it
         elif name == "setenv":
             found = self._environment(arg) is not None
         elif name == "defined":

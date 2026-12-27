@@ -279,6 +279,7 @@ class ExecutionContext:
     assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
     applied_overrides: set[str] = field(default_factory=set)
     unknown_param_overrides: list[str] = field(default_factory=list)
+    values_read: dict[str, list[str]] = field(default_factory=dict)  # of each compile-time %variable%
     vars: dict[str, VarSymbol] = field(default_factory=dict)
     eqs: dict[str, EqSymbol] = field(default_factory=dict)
     models: dict[str, ModelSymbol] = field(default_factory=dict)
@@ -475,6 +476,7 @@ class GAMSRuntime:
         self._modes = program.modes
         self._env = dict(program.env)
         self._source_labels = program.labels
+        self.ctx.values_read = program.values_read
         self.ctx.names = program.names()
         for low, label in program.first_labels().items():  # after those of a program that ran before
             self.ctx.first_labels.setdefault(low, label)
