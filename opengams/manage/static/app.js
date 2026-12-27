@@ -556,6 +556,7 @@
 
     const stepNum = run.step_index ? " (" + run.step_index + "/" + run.total_steps + ")" : "";
     el("liveStepText").textContent = "Step: " + (run.step || "running") + stepNum;
+    el("liveYearText").textContent = run.year ? "Year: " + run.year + " / " + run.to_year : "";
     el("liveElapsedText").textContent =
       run.elapsed_seconds !== undefined && run.elapsed_seconds !== null
         ? "Elapsed: " + run.elapsed_seconds + "s"

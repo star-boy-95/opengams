@@ -1410,7 +1410,7 @@ def _execute_step(
         else:
             solve = attempts[-1]
             if any(id(s) in reports for s in attempts[:-1]):
-                subject = "On the last attempt, the solver"
+                subject = "On the last solve of this model, the solver"
         return f"{heading}\n{subject} {reports[id(solve)]}"
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
@@ -1439,7 +1439,7 @@ def _execute_step(
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct,
-                message=f"[{step_name}] Solving {problem.model_name}",
+                message=f"[{step_name}] Solving {problem.model_name}" + (f" (year {year})" if year else ""),
                 status="running",
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
@@ -1466,11 +1466,11 @@ def _execute_step(
 
         # Keep BLAS/OpenMP single-threaded across all solves for reproducibility and to avoid
         # multi-thread sparse linear-algebra contention on small fronts.
+        other = None
         retry_note = ""
         with _single_thread_blas_openmp():
             started = time.perf_counter()
             res = _invoke()
-            last = res
             previous = collected_solves[-1] if collected_solves else None
             if (
                 not res.is_optimal and res.solver_name == "ipopt" and problem.problem_type == ProblemType.DNLP
@@ -1483,10 +1483,10 @@ def _execute_step(
                 options = {**effective_problem.options, **strict_retry_options(effective_problem)}
                 extra = remaining(replace(effective_problem, options=options), started, 0)
                 if extra is not None:
-                    last = solve_problem(extra, solver_name="ipopt")
-                    retry_note = f"Additional IPOPT attempt used {last.iterations} iterations ({last.model_status.name})."
-                    res = replace(last if last.is_optimal else res, iterations=res.iterations + last.iterations,
-                                  solve_time=res.solve_time + last.solve_time)
+                    other = solve_problem(extra, solver_name="ipopt")
+                    retry_note = f"Additional IPOPT attempt used {other.iterations} iterations ({other.model_status.name})."
+                    res = replace(other if other.is_optimal else res, iterations=res.iterations + other.iterations,
+                                  solve_time=res.solve_time + other.solve_time)
 
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
@@ -1496,15 +1496,19 @@ def _execute_step(
         )
         if retry_note:
             summary["ipopt_retry"] = retry_note
-            line = f"[{step_name}] {problem.model_name} {retry_note}"
+            line = f"[{step_name}] {problem.model_name} ({year}) {retry_note}"
             collected_logs.append(line)
             rt.ctx.log.append(line)
-        if not _evaluate_record(summary)[0]:
-            reports[id(summary)] = _solver_report(problem, last, own_sam)
         collected_solves.append(summary)
         pending[id(problem), id(res)] = summary
-        message = f"[{step_name}] Solved {problem.model_name}: {res.model_status.name}"
-        collected_logs.append(message)
+        collected_logs.append(
+            f"[{step_name}] Solved {problem.model_name}"
+            + (f" ({year})" if year else "")
+            + f": {res.model_status.name}"
+        )
+
+        if not _evaluate_record(summary)[0]:
+            reports[id(summary)] = _solver_report(problem, other if other is not None else res, own_sam)
 
         done_frac = 0.5
         if expected_years and year_counter > 0:
@@ -1523,7 +1527,11 @@ def _execute_step(
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct_done,
-                message=message,
+                message=(
+                    f"[{step_name}] Solved {problem.model_name}"
+                    + (f" ({year})" if year else "")
+                    + f": {res.model_status.name}"
+                ),
                 status=res.model_status.name,
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),

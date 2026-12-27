@@ -638,6 +638,17 @@ class TestImmutableRunsAndProgress(unittest.TestCase):
             e.year for e in events if e.step == "baseline" and e.event == "solve_completed" and e.year
         ]
         self.assertEqual(bau_years_emitted, ["2015", "2016", "2017"])
+        self.assertEqual(
+            [e.message for e in events if e.step == "baseline" and e.model_name == "cge"],
+            [
+                "[baseline] Solving cge (year 2015)",
+                "[baseline] Solved cge (2015): SOLVED",
+                "[baseline] Solving cge (year 2016)",
+                "[baseline] Solved cge (2016): SOLVED",
+                "[baseline] Solving cge (year 2017)",
+                "[baseline] Solved cge (2017): SOLVED",
+            ],
+        )
 
         # Verify reports hook was invoked with full contract
         self.assertEqual(len(reports_calls), 1)
@@ -2337,8 +2348,9 @@ class TestProvenance(unittest.TestCase):
         self.assertEqual(attempts[2].options["ipopt_options"], {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8})
         record = load_provenance(run.run_dir)["steps"]["baseline"]["solves"][-2]
         self.assertGreater(record["iterations"], 200)
-        for path in ("logs/baseline.log", "summary.md"):
-            self.assertIn(record["ipopt_retry"], (run.run_dir / path).read_text(encoding="utf-8"))
+        log = (run.run_dir / "logs/baseline.log").read_text(encoding="utf-8")
+        self.assertIn(f"[baseline] probe (2015) {record['ipopt_retry']}", log)
+        self.assertIn(record["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
 
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
@@ -2534,12 +2546,22 @@ class TestStoppedRun(unittest.TestCase):
             required(sector).. x(sector) =e= -1;
             obj.. cost =e= sum(sector, x(sector));
             Model allocation /all/; solve allocation using lp minimizing cost;"""
-        project = self.project(data)
-        message, (solve,) = self.failure(project)
+        message, (solve,) = self.failure(self.project(data))
         self.assertEqual(solve["year"], "2011")
         self.assertIn("SYN, step data, model allocation.", message)
-        folder, = (project / "runs").iterdir()
-        self.assertNotIn("allocation (2011)", (folder / "logs/data.log").read_text())
+
+        data = """Set t /2015,2016/, active(t) /2015/; Scalar target /-1/;
+            Positive Variable x(t); Variable cost; Equations required(t), obj;
+            required(t)$active(t).. x(t) =e= target;
+            obj.. cost =e= sum(active, x(active));
+            Model allocation /all/; solve allocation using lp minimizing cost;
+            target = 1; solve allocation using lp minimizing cost;
+            active('2015') = no; active('2016') = yes;
+            target = -1; solve allocation using lp minimizing cost;"""
+        message, solves = self.failure(self.project(data))
+        self.assertEqual([(s["year"], s["has_feasible_solution"]) for s in solves],
+                         [("2015", False), ("2015", True), ("2016", False)])
+        self.assertIn("On the last solve of this model, the solver found no solution.", message)
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
@@ -2597,7 +2619,7 @@ class TestStoppedRun(unittest.TestCase):
         self.assertEqual(first["solve_status"], "RESOURCE_INTERRUPT")
         self.assertEqual(last["model_status"], "LOCALLY_INFEASIBLE")
         self.assertIn("Aborted: SAM balancing failed\n", message)
-        self.assertIn("last attempt", message)
+        self.assertIn("On the last solve of this model, the solver found no point", message)
         self.assertIn("bal_stb", message)
         self.assertIn("starting point", message)
         self.assertNotIn("resLim", message)
@@ -2614,7 +2636,7 @@ class TestStoppedRun(unittest.TestCase):
         self.assertEqual(second["solve_status"], "ITERATION_INTERRUPT")
         self.assertTrue(estimate["has_feasible_solution"])
         self.assertEqual(last["model_status"], "LOCALLY_INFEASIBLE")
-        self.assertIn("On the last attempt, the solver found no point", message)
+        self.assertIn("On the last solve of this model, the solver found no point", message)
         self.assertIn("bal_stb (1 in model units)", message)
         self.assertNotIn("iterlim", message)
 
