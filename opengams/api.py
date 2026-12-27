@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError
+from opengams.errors import EvaluationError, ModelError, OpenGAMSError
 from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
@@ -54,7 +54,7 @@ from opengams.lang.ad import (
     sym_var,
 )
 from opengams.lang.parser import RESERVED_WORDS
-from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE
+from opengams.lang.preprocessor import _CODE_BLOCK, _VARIABLE, preprocess_gams
 from opengams.lang.runtime import ExecutionContext, GAMSRuntime
 from opengams.solvers.registry import solve_problem
 
@@ -277,17 +277,31 @@ def _wrapped(statement: str) -> list[str]:
     return lines
 
 
+def _stays(text: str) -> bool:
+    """Whether the preprocessor leaves the text alone: it replaces known %names% and runs embedded code, also between quotes."""
+    if "%" not in text and "embeddedcode" not in text.lower():
+        return True
+    line = f"x {text}"
+    try:
+        return preprocess_gams(line).text == line
+    except OpenGAMSError:
+        return False
+
+
 def _are_gams_labels(labels: set[str]) -> bool:
     """Whether GAMS allows all of them, tells them apart and reads them as they are."""
     return len({fold_label(label.rstrip()) for label in labels}) == len(labels) and not any(
         len(label) > 63 or not label.strip() or "'" in label and '"' in label or not label.isprintable()
-        or _VARIABLE.search(label) or _CODE_BLOCK.search(label) for label in labels  # also between quotes
+        or not _stays(label) for label in labels
     )
 
 
 def _gams_text(text: str) -> str:
     """One line of explanatory text that is read as it is."""
-    text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), " ".join(text.split()))
+    text = " ".join(text.split())
+    if _stays(text):
+        return text
+    text = _VARIABLE.sub(lambda match: match[0].replace("%", "% "), text)
     return _CODE_BLOCK.sub(lambda match: match[0].replace(":", " "), text)
 
 

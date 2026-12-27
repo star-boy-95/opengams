@@ -828,7 +828,8 @@ Model m / all /; solve m using mip min z;"""
 
     def test_gms_file_leaves_out_only_what_cannot_be_read(self) -> None:
         c = Container()
-        plain = Set(c, "plain", records=["myEmbeddedCodeBook", "embeddedCode", "50%off", "100%:x", "a:b", "x%y"])
+        plain = Set(c, "plain", records=["myEmbeddedCodeBook", "embeddedCode", "50%off", "100%:x", "a:b", "x%y",
+                                        "tariff %fuel.tax%", "10%20", "50%2025", "%unknown%", "%1"])
         pairs = Set(c, "pairs", records=[("a%b", "c%d"), ("embeddedCode", "12:00"), ("set", "plain"), ("Set", "x")])
         bad, code = Set(c, "bad", records=["%gams.lp%", "b"]), Set(c, "code", records=["embeddedCode Python:"])
         Set(c, "part", records=["b"], domain=[bad])
@@ -887,6 +888,9 @@ class RefusedTest(unittest.TestCase):
             ("1e15 to 1000000000999999 by 1e6", 1, 1e15), ("1e15 downto 999999999000001 by 1e6", 1, 1e15),
             ("1e9 to 1000000000.9999995 by 1", 1, 1e9), ("1e9 downto 999999999.0000005 by 1", 1, 1e9),
             ("3e15 to 3000000000000009 by 10", 1, 3e15), ("1e5 to 100001-1/68719476736", 1, 1e5),
+            ("1e17 to 1e17+48 by 25", 2, 1e17 + 32), ("1e17+48 downto 1e17 by 25", 2, 1e17 + 16),
+            ("1e15 to 1000000000000001.75 by 0.59375", 3, 1000000000000001.1875),
+            ("1000000000000001.75 downto 1e15 by 0.59375", 3, 1000000000000000.5625),
             ("1 to 1+1/131072 by 1/131072", 2, 1 + 1 / 131072),
             ("1e17 to 1e17+32 by 16", 3, 1e17 + 32), ("1e17+32 downto 1e17 by 16", 3, 1e17),
             ("1e5 to 1e5-1/68719476736", 0, None),
