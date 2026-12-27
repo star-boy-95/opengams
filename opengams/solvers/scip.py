@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+import signal
 import time
 from typing import Any, Mapping, Optional, Sequence
 
@@ -31,7 +32,7 @@ from opengams.ir import (
     without_large_offsets,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLSmoothMin, NLUnaryOp, NLVar, sigmoid
-from opengams.solvers.base import SolverBackend
+from opengams.solvers.base import SolverBackend, import_in_thread, interruptible
 from opengams.solvers.duality import confirm
 from opengams.solvers.external import (
     _clean_zero,
@@ -92,8 +93,7 @@ def _check_pyscipopt_available() -> bool:
             _PYSCIPOPT_AVAILABLE = False
         else:
             try:
-                import pyscipopt  # type: ignore  # noqa: F401
-
+                import_in_thread("pyscipopt")
                 _PYSCIPOPT_AVAILABLE = True
             except (ImportError, OSError):
                 _PYSCIPOPT_AVAILABLE = False
@@ -833,10 +833,21 @@ class SCIPSolver(SolverBackend):
                 cons = model.addCons(lhs_expr >= rhs_val, name=eq.lp_name)
             scip_cons[eq.row] = cons
 
+        taken = False
         try:
-            model.optimize()
+            if hasattr(model, "optimizeNogil"):
+                # SCIP's own handler of Ctrl-C prints, which can crash if it interrupts malloc
+                _set_param_safe(model, "setBoolParam", "misc/catchctrlc", False)
+                # In stage 8, SCIP_STAGE_INITSOLVE, it refuses to stop, and prints that
+                interruptible(model.optimizeNogil, stop=lambda: model.getStage() == 8 or model.interruptSolve())
+            else:  # PySCIPOpt before 5.5 lets nothing else run
+                model.optimize()
+                taken = model.getStatus() == "userinterrupt"  # SCIP took Ctrl-C for itself
         except Exception as exc:
             raise SolverError(f"SCIP optimization failed: {exc}") from exc
+        if taken:
+            signal.raise_signal(signal.SIGINT)
+            raise KeyboardInterrupt  # in another thread, or if the handler of the caller goes on: there is no result
 
         return _interpret_scip_result(
             problem=problem,
