@@ -396,8 +396,8 @@ class SolverRegistry:
             check = _Claim(mip, result, highs.solve if highs.is_available() else SimplexLPSolver(prove=False).solve)
             try:
                 result = check.recheck(highs)
-            except (ArithmeticError, SolverError, ValueError):
-                pass  # no contradiction
+            except Exception:  # whatever goes wrong in this additional check must not cost the result
+                pass
             result.solve_time = time.perf_counter() - started
         return result
 

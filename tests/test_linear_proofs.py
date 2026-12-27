@@ -866,6 +866,22 @@ class ProofTests(unittest.TestCase):
                     result = run_gams(text + "Model m /all/; Solve m using mip minimizing z;", solver=solver).solves[-1].result
                     self.assertEqual((result.objective_value, result.model_status), (0.0, OPTIMAL), result.message)
 
+    @unittest.skipUnless(is_available("scipy"), "scipy is not installed")
+    def test_no_better_point_is_no_contradiction(self):
+        """The solver has y = 0.9999999. The LP with y = 1 reaches a limit, or misses another row by 1e-14."""
+        chain = ("Binary Variable y; Positive Variables x, u; Variables t, z; Equations o, c, d, l; o.. z =e= t + 2*u; c.. x =l= 1000*y;"
+                 "d.. x + u =e= 999.9999; l.. t =e= 1000*y;")
+        for text in (
+            chain + "Model m /all/; m.iterLim = 0;",
+            chain + "Set i /1*251/; Positive Variable w(i); Equations e, f(i); w.up(i) = 1; f(i).. w(i) =e= 0.07;"
+                    "e.. sum(i, 1e6*w(i)) =e= 17570000; Model m /all/;",
+            "Integer Variable z; Positive Variables x, u; Equations c, d; c.. x =g= 1e6*(1 - z); d.. x + u =e= 0.1; Model m /all/;",
+        ):
+            with self.subTest(text=text):
+                result = run_gams(text + "Solve m using mip minimizing z;", solver="scipy").solves[-1].result
+                self.assertEqual(result.model_status, OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, 1000.0 if "=l= 1000" in text else 1.0, delta=1e-3)
+
     def test_large_model_is_fast(self):
         """A thousand free variables that depend on each other over time, with decimal numbers."""
         variables = [VariableIR(0, "z", ())]

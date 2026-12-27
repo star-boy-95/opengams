@@ -622,18 +622,16 @@ class _Claim:
         value = result.primal[goal]
         moves = {j: round(result.primal[j]) - result.primal[j] for j in self.integers if result.primal[j] != round(result.primal[j])}
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
-        shift = 0.0
-        if len(rows) == 1 and rows[0].sense == EqSense.EQ:
+        floor = 1e-9 * max(1.0, abs(value))
+        if len(rows) == 1 and rows[0].sense == EqSense.EQ and goal not in self.integers:
             line = rows[0].linear_coeffs
-            shift = rows[0].rhs / line[goal]
             moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
+            # An improvement must exceed the rounding of the objective's own terms, but a constant does not hide it.
+            terms = abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())
+            floor = max(1e-9 * max(1.0, abs(value - rows[0].rhs / line[goal])), 4e-15 * terms / abs(line[goal]))
         rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
-        floor = 1e-9 * max(1.0, abs(value - shift))
-        if goal in moves:  # an improvement must exceed the rounding of the objective's own terms
-            floor = max(floor, 4e-15 * (abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())) / abs(line[goal]))
         tolerance = max(self.optca, self.optcr * abs(value), floor)
-        fits = self.fits(rounded, moves)
-        fake = not fits or abs(moves.get(goal, 0.0)) > 1e-6
+        fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > 1e-6
         best = None
         interrupted = None
         if fake:
@@ -645,9 +643,9 @@ class _Claim:
                     interrupted = lp.solve_status
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
+                # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
+                fake = abs(best[goal] - value) > tolerance if best else not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible()
             except (ArithmeticError, SolverError, ValueError):
-                pass
-            if best and abs(best[goal] - value) <= tolerance or not best and fits:
                 fake = False
         if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:
             until = min(self.stop, time.perf_counter() + max(BRIEF, 2 * result.solve_time))
