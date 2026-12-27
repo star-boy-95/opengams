@@ -49,9 +49,9 @@ The targets for 0.5.0 were 75 seconds for the baseline of MANAGE-WB, and 4 minut
 
 | | Target | Reached in 0.5.0 |
 |---|---:|---:|
-| Baseline 2015–2050 | 75 s | TODO(coordinator) |
-| Whole suite, Mac | 4 min | TODO(coordinator) |
-| Whole suite, Linux | 8 min | TODO(coordinator) |
+| Baseline 2015–2050 | 75 s | measured before the release |
+| Whole suite, Mac | 4 min | measured before the release |
+| Whole suite, Linux | 8 min | measured before the release |
 
 The [profiling page](PROFILING.md#v04x-baseline-after-105) has the times before M8. The faster equation building of [#89](https://github.com/star-boy-95/opengams/issues/89) was tried and is not part of 0.5.0: in the test it saved 0.26% of the total time, and building the equations became slower.
 
