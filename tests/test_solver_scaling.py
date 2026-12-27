@@ -174,6 +174,20 @@ class IPOPTUnitTests(unittest.TestCase):
                     self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                     self.assertAlmostEqual(abs(result.objective_value), -best, places=8)
 
+    def test_a_better_point_beyond_the_directions_of_the_descent_check(self):
+        # x = y = 0 is stationary, and the objective falls only along y = x/2, y = x**3 and y = 0.3*x
+        for objective, best in (
+            ("sqr(x)*(sqr(2*y - x) - 0.25*sqr(x) + power(x, 4))", -1 / 432),
+            ("sqr(y - power(x, 3)) + power(x, 6)*(sqr(x) - 0.5)", -27 / 4096),
+            ("sqr(y)*(sqr(0.3*x - y) - 0.25*sqr(y)) + power(x, 8) + 0.01*power(y, 8)", -8.46117e-6),
+            ("100*(sqr(x)*(sqr(0.3*y - x) - 0.05*sqr(x)) + 0.1*power(x, 12) + 0.1*power(y, 12))", -1.3402948e-3),
+        ):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(objective=objective, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}({objective}); Model m /all/; Solve m using nlp {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), -best, delta=1e-7)
+
     def test_tiny_objectives_without_a_minimum(self):
         for objective, start in (("power(x - 3, 3)", 3), ("-sqr(x - 2)", 2), ("sqr(w) - sqr(x)", 0), ("x - sin(x)", 0)):
             for solver in (None, "ipopt"):

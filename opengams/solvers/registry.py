@@ -12,6 +12,7 @@ from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
     ModelStatus,
+    ObjSense,
     OptimizationProblem,
     ProblemType,
     SolveResult,
@@ -73,6 +74,17 @@ IPOPT_FIRST_ITERS = 3000
 _UNSETTLED = (
     ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
 )
+
+
+def _is_better(problem: OptimizationProblem, result: SolveResult, than: SolveResult) -> bool:
+    """Whether the point is feasible and its objective better by more than 1e-6 and what the violations within tolerance are worth."""
+    if result.objective_value is None or than.objective_value is None:
+        return False
+    if not verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0]:
+        return False
+    gain = than.objective_value - result.objective_value
+    slack = sum(abs(result.duals[eq.row] * eq.eval_residual(result.primal)[0]) for eq in problem.equations if result.duals[eq.row])
+    return (gain if problem.sense == ObjSense.MIN else -gain) > 1e-6 + slack
 
 
 class SolverRegistry:
@@ -250,8 +262,8 @@ class SolverRegistry:
         first = replace(problem, options={**problem.options, "iterlim": IPOPT_FIRST_ITERS}) if capped else problem
         result = self._solve(first, solver_name)
 
-        def again(name: str) -> Optional[SolveResult]:
-            left = remaining(problem, started, result.iterations)
+        def again(name: str, model: OptimizationProblem = problem) -> Optional[SolveResult]:
+            left = remaining(model, started, result.iterations)
             if left is None:
                 return None
             other = self._solve(left, name)
@@ -275,6 +287,25 @@ class SolverRegistry:
                 third.model_status in _DEFINITE or result.solve_status == SolveStatus.ITERATION_INTERRUPT
             ):
                 result = third
+        elif second_chance and result.solver_name == "ipopt" and result.degenerate:
+            # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
+            seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - started + 5.0)  # type: ignore[arg-type]
+            second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
+            if second and second.model_status == ModelStatus.UNBOUNDED:  # it proves this
+                second.message = f"ipopt found only a flat point; using 'auglag' instead; {second.message}"
+                result = second
+            elif second and _is_better(problem, second, result):
+                start = [replace(v, initial=second.primal[v.col]) for v in problem.variables]
+                third = again("ipopt", replace(problem, variables=start))
+                if not (third and third.is_optimal and _is_better(problem, third, result)):
+                    if not second.is_optimal:
+                        third = None
+                    elif not recheck_minimum(problem, result, second, started)[1]:
+                        third = second
+                if third:
+                    third.iterations = result.iterations
+                    third.message = f"started from a better point that 'auglag' found; {third.message}"
+                    result = third
         if (
             problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
             and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP

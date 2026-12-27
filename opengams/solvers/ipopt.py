@@ -236,6 +236,7 @@ class _Session:
         self.iterlim = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
         self.iterations = 0
         self.found_descent = False  # from a point that the descent check was asked to confirm
+        self.weak = False  # the point judged last has directions of no clear curvature
         self.system = CompiledNLSystem(problem)
         senses = [eq.sense for eq in self.system.rows]
         self.lb = np.array([v.lower for v in problem.variables])
@@ -558,6 +559,15 @@ class _Session:
                     if len(flat) > 2:
                         yield corrected(d + other)
                     yield corrected(d - other)
+        # Two flat directions can hide a narrow valley between their diagonals.
+        # shortcut: small models only, as each direction costs many restorations; larger ones rely on the pairs above
+        if len(flat) <= 3 and t.n <= 100:
+            for i, d in enumerate(flat):
+                for other in flat[:i]:
+                    for degrees in range(5, 180, 5):
+                        if degrees % 45:
+                            angle = math.radians(degrees)
+                            yield corrected(math.cos(angle) * d + math.sin(angle) * other)
 
     def _restore(
         self, point: Any, scale: Any, active: Any, fixed: Any, objective: Any, lam: Any
@@ -723,6 +733,7 @@ class _Session:
             if self._leaks(run):
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
             scale = np.maximum(1.0, np.abs(run.x))
+            self.weak = False
             if self._dual_bound(run, scale) <= _OBJ_TOL:
                 return run, True, ""
             if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
@@ -730,7 +741,7 @@ class _Session:
             try:
                 with _one_thread():
                     probe = self._probe(run, scale)
-                    descent = probe.descent
+                    descent, self.weak = probe.descent, probe.weak
             except (np.linalg.LinAlgError, TimeoutError):
                 return run, False, "could not complete the local descent check"
             if time.perf_counter() >= self.deadline:
@@ -1139,6 +1150,7 @@ class IPOPTSolver(SolverBackend):
             model_status=model_status,
             iterations=session.iterations,
             message=message,
+            degenerate=certified and session.weak,
         )
         if all(map(math.isfinite, x)):
             result.primal = x

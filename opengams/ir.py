@@ -258,6 +258,7 @@ class SolveResult:
     mip_gap: Optional[float] = None
     best_bound: Optional[float] = None  # on the objective value, from a search over discrete variables
     message: str = ""
+    degenerate: bool = False  # a local optimum with directions of no clear curvature, along which descent was only sampled
 
     @property
     def is_optimal(self) -> bool:
