@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Any
 
 import opengams.manage as manage_pkg
-from opengams.cli import build_parser, main as cli_main
+from opengams.cli import _command_line, build_parser, main as cli_main
 from opengams.manage import (
     ManageWebApp,
     ProjectConfig,
@@ -1649,6 +1649,37 @@ class TestChoicesAreUsedOrRefused(unittest.TestCase):
         Path(result.steps["baseline"].output_gdx).unlink()
         result = self._run(resume_dir=run_dir)  # the baseline needs the workbook of the data step
         self.assertFalse(any(step.resumed_from_checkpoint for step in result.steps.values()))
+
+    def test_resume_after_an_interrupt_while_the_workspace_is_made(self) -> None:
+        def stop(event: Any) -> None:
+            if event.event == "step_started":
+                raise KeyboardInterrupt
+
+        for place, moved in (("_compute_workspace_manifest_sha256", True), ("_copy_clean_workspace", False)):
+            with self.subTest(place):
+                before = set((self.project / "runs").iterdir())
+                if moved:
+                    run_dir = self._stopped_run()
+                    (run_dir / "workspace").rename(self.root / "away")
+                else:  # in the data step, which then starts again with a clean copy
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._run(to_year=2015, progress_callback=stop)
+                    run_dir, = set((self.project / "runs").iterdir()) - before
+                copy = runner._copy_clean_workspace
+
+                def half_a_copy(source: Path, target: Path) -> None:
+                    copy(source, target)
+                    (target / "run.gms").unlink()
+                    raise KeyboardInterrupt
+
+                change = KeyboardInterrupt if moved else half_a_copy
+                command = ["manage", "run", str(self.project), "--resume", str(run_dir)]
+                with unittest.mock.patch.object(runner, place, side_effect=change):
+                    rc, _, err = _run_cli([*command, "--skip-preflight"])
+                self.assertEqual(rc, 130, err)
+                self.assertIn(f"steps that are left: {_command_line(['opengams', *command])}\n", err)
+                rc, _, err = _run_cli([*command, "--skip-preflight"])  # with the consent of before
+                self.assertEqual(rc, 0, err)
 
     def test_run_says_which_options_the_model_did_not_use(self) -> None:
         self._settings(extra_globals={"ownSwitch": "1", "keptSwitch": "on", "fixedSwitch": "7", "shadowSwitch": "7", "deadSwitch": "7", "askedSwitch": "7"})

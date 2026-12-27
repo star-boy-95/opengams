@@ -2577,7 +2577,7 @@ def run_project(
         state["manifest_sha256"] = inputs.manifest_sha256
         state.setdefault("project_settings", project.project_config.settings.to_dict() if project.project_config is not None else None)
         if fresh:  # else the first step that is left says so: until then nothing has changed
-            state["status"] = "running"
+            state.update(status="running", workspace_manifest_sha256=None)  # the old checksum is not of the new workspace
     else:
         _check_scenario_names(project.runs_dir, safe_scenarios)
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
@@ -2846,6 +2846,8 @@ def run_project(
                     _copy_clean_workspace(workspace_dir, step_workdir)
             else:
                 if step_kind == "data" and not fresh:
+                    state["workspace_manifest_sha256"] = None
+                    save_state()
                     _prepare_workspace(inputs, workspace_dir)
                 step_workdir = workspace_dir
 
