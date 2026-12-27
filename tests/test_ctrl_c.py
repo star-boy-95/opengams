@@ -185,6 +185,7 @@ class CtrlCTests(unittest.TestCase):
         """, later=LP.format(options="x.lo = 1; option lp = clarabel;"))
 
     def test_asynchronous_solves(self):
+        wait = "Scalar s; s = readyCollect(m.handle);"  # the end of the program would give up what has not started
         for solver in SOLVERS & {"highs", "bnb"}:
             with self.subTest(solver):
                 options = f"option mip = {solver}, threadsAsync = 2; m.solveLink = 6;"
@@ -194,7 +195,7 @@ class CtrlCTests(unittest.TestCase):
                         real = solvers.solve
                         solvers.solve = lambda self, problem: (in_solver(), real(self, problem))[1]
                     interrupted(source, 0.1, later)
-                """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;"),
+                """, solver=solver, source=MIP.format(options=options + "Solve m using mip minimizing z;") + wait,
                     later=SMALL.format(options=f"option mip = {solver};"))
 
     def test_interrupt_while_the_program_waits_for_its_asynchronous_solves(self):
@@ -212,10 +213,14 @@ class CtrlCTests(unittest.TestCase):
                     working.pop()
             def waiting(grid):
                 if grid._threads:
-                    solving.wait()
                     in_solver()
                 end(grid)
-            solvers.solve, SolveGrid._end = solve, waiting
+            def closing(grid):
+                if grid._threads:
+                    solving.wait()  # close gives up what has not started
+                return close(grid)
+            close = SolveGrid.close
+            solvers.solve, SolveGrid._end, SolveGrid.close = solve, waiting, closing
             for seconds in (0, 0.1, 0.3):
                 solving.clear()
                 wait = seconds
@@ -289,7 +294,8 @@ class CtrlCTests(unittest.TestCase):
     @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
     def test_asynchronous_ipopt(self):
         options = "option nlp = ipopt, threadsAsync = 2; m.solveLink = 6;"
-        self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options),
+        wait = "Scalar s; s = readyCollect(m.handle);"
+        self.child("interrupted(source, 0.1, later)", source=NLP.format(options=options) + wait,
                    later=SMALL_NLP.format(options="option nlp = ipopt;"))
 
     def test_a_program_that_ends_during_a_solve_in_a_thread(self):
@@ -647,6 +653,51 @@ assert left == [False] * 3000
             thread.join()
             self.assertEqual(raised, [True])
             self.assertTrue(lock.acquire(timeout=60), "the lock was never released")
+
+    def test_a_key_held_down_during_an_asynchronous_solve(self):
+        solving, end = threading.Event(), time.monotonic() + 30
+
+        class Alive:  # each wait for the worker is interrupted
+            def __init__(self, lock):
+                self.lock = lock
+
+            def acquire(self, timeout):
+                if not self.lock.acquire(timeout=0.001):
+                    raise KeyboardInterrupt
+                return True
+
+        def solve(*_):
+            solving.set()
+            while time.monotonic() < end:
+                time.sleep(0.001)
+
+        def closing(grid):
+            solving.wait()
+            grid._threads = [(Alive(lock), begun) for lock, begun in grid._threads]
+            return close(grid)
+
+        close = SolveGrid.close
+        with mock.patch.object(SolveGrid, "close", closing), self.assertRaises(KeyboardInterrupt):
+            GAMSRuntime(solve_callback=solve).run_source(LP.format(options="option lp = simplex; m.solveLink = 6;"))
+        self.assertLess(time.monotonic(), end, "the solve was not interrupted")
+
+    def test_threads_started_at_the_same_time_have_a_large_stack(self):
+        size, seen, real = [256 * 1024], [], base._thread.start_new_thread
+
+        def stack_size(new):
+            before = size[0]
+            time.sleep(0.0005)  # so that another thread gets in between
+            size[0] = new
+            return before
+
+        start = lambda *args: (time.sleep(0.0005), seen.append(size[0]), real(*args))  # noqa: E731
+        threads = [threading.Thread(target=lambda: [base.interruptible(bool, bool) for _ in range(20)]) for _ in range(8)]
+        with mock.patch.object(base.threading, "stack_size", stack_size), mock.patch.object(base._thread, "start_new_thread", start):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        self.assertEqual((set(seen), size), ({16 << 20}, [256 * 1024]))
 
     def test_no_interrupt_arrives_in_the_start_of_a_worker(self):
         real, starts = threading.Thread.start, []

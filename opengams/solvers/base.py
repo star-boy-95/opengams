@@ -77,7 +77,6 @@ def to_the_end(step: Callable[[], Any], interrupts: list[BaseException], depth: 
             interrupts.append(exc)
 
 
-_STACK = (16 << 20) + (1 << 16)  # bytes. An unusual number: it tells whether it was set here or by the program
 _outer: contextvars.ContextVar[Any] = contextvars.ContextVar("_outer", default=())  # interrupts of the call around this one
 
 
@@ -111,11 +110,11 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
 
     def attend() -> None:
         if not interrupts:
-            before = threading.stack_size(_STACK)  # a program may have set too little for its own callbacks
-            try:
-                _thread.start_new_thread(contextvars.copy_context().run, (work,))
-            finally:
-                if before != _STACK:
+            with _starting:  # the size applies to all threads
+                before = threading.stack_size(16 << 20)  # a program may have set too little for its own callbacks
+                try:
+                    _thread.start_new_thread(contextvars.copy_context().run, (work,))
+                finally:
                     threading.stack_size(before)
             while not done.acquire(timeout=0.2):  # on Windows, Ctrl-C has to wait for the timeout
                 if outer:
@@ -183,6 +182,11 @@ class InterruptibleLock(_thread.RLock):  # type: ignore[misc]
                 self.release()
             raise
         return True
+
+
+_starting = InterruptibleLock()  # while a thread of ``interruptible`` is started
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_starting._at_fork_reinit)  # another thread may have had it
 
 
 def remaining(problem: OptimizationProblem, started: float, iterations: int) -> Optional[OptimizationProblem]:

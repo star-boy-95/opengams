@@ -117,12 +117,15 @@ class SolveGrid:
         for _ in self._threads:
             self._queue.put(None)
         for alive, begun in self._threads:
-            # One that has not begun by an interrupt will find that it is given up. On Windows, Ctrl-C has to wait for the timeout
-            while not (alive.acquire(timeout=0.2) if begun else self._interrupted):
-                if self._interrupted:  # repeated, as Python drops an exception that arrives in a __del__ or the like
+            while True:
+                if self._interrupted:  # before the wait, which more interrupts can cut short each time
+                    # Repeated, as Python drops an exception that arrives in a __del__ or the like
                     for solving in list(self._solving):
                         ctypes.pythonapi.PyThreadState_SetAsyncExc(ctypes.c_ulong(solving), ctypes.py_object(KeyboardInterrupt))
-                elif not begun:
+                # One that has not begun by an interrupt will find that it is given up. On Windows, Ctrl-C has to wait for the timeout
+                if alive.acquire(timeout=0.2) if begun else self._interrupted:
+                    break
+                if not begun:
                     time.sleep(0.001)
         self._threads, self._queue = [], None
 
