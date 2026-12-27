@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -1395,6 +1396,8 @@ def _execute_step(
     pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
     reports: dict[int, str] = {}  # keep explanations out of the saved solve records
+    thread = threading.get_ident()
+    background: set[str] = set()  # models solved with solveLink 3, 4, 6 or 7
 
     def explain(read: Optional[set[str]] = None) -> Optional[str]:
         i = _failed_solve(solve_summaries, read)
@@ -1402,9 +1405,10 @@ def _execute_step(
             return None
         solve = solve_summaries[i]
         name = solve["model_name"]
-        read_back = {id(s) for s in solve_summaries}  # in the order they ran, without results the model never collected
-        attempts = [s for s in collected_solves if s["model_name"] == name and id(s) in read_back]
+        attempts = [s for s in solve_summaries if s["model_name"] == name]
         heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
+        if name in background:  # collected in any order, twice or never: which result counts is unknown
+            return f"{heading}\nAt least one solve of this model failed. logs/{step_name.replace(':', '_')}.log lists all solves."
         subject = "The solver"
         if _evaluate_record(attempts[-1])[0]:
             heading += " Another solve of this model succeeded later."
@@ -1417,6 +1421,8 @@ def _execute_step(
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
         solve_counter += 1
+        if threading.get_ident() != thread:
+            background.add(problem.model_name)
         year = infer_solve_year(problem)
         if year is not None and year not in seen_years:
             seen_years.add(year)
