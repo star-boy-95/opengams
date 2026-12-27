@@ -113,11 +113,60 @@ class BuiltinStoppingTests(unittest.TestCase):
 
     def test_descent_persists_in_flat_valleys(self):
         for expression in ("sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,10)+power(y,10)",
+                           "sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,6)+0.1*power(y,6)",
+                           "0.01*(sqr(y-power(x,4))-0.01*power(x,6)+0.01*power(x,12)+0.01*power(y,12))",
                            "0.001*(cos(x)-1+0.5*sqr(0.5*x))+power(x,4)",
-                           "-0.001*(cos(x)-1+0.5*sqr(x))+power(x,6)+power(y,6)+0.1*power(w,6)"):
+                           "-(cos(x)-1+0.5*sqr(x))+power(x,6)+power(y,6)+0.1*power(w,6)"):
             _, r = solve(f"Variables x,y,w,z; Equation o; o.. z=e={expression}; "
                          "Model m /all/; Solve m using nlp min z;", "auglag")
             self.assertFalse(r.is_optimal and r.objective_value == 0, r.message)
+
+    def test_flat_direction_with_negligible_gain(self):
+        for expression in ("-0.001*(cos(x)-1+0.5*sqr(x))+power(x,6)+power(y,6)+0.1*power(w,6)",
+                           "sqr(x-1)+power(y,12)"):
+            _, r = solve(f"Variables x,y,w,z; Equation o; o..z=e={expression}; "
+                         "Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+
+    def test_slack_demand_does_not_set_the_units(self):
+        for objective, row in (("x+y-2*log(x)-2*log(y)", "x+y=g=1e-6"),
+                               ("sqr(x-2)+sqr(y-2)", "x=g=0.0001")):
+            context, r = solve(f"Positive Variables x,y; Variable z; Equations o,g; o.. z=e={objective}; "
+                               f"g.. {row}; x.l=3; y.l=3; x.lo=1e-9; y.lo=1e-9; "
+                               "Model m /all/; Solve m using nlp min z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            for name in ("x", "y"):
+                self.assertAlmostEqual(level(context, r, name), 2)
+
+    def test_exact_bound_marginal_needs_no_correction(self):
+        for cap in (1e-6, 1e-4):
+            _, r = solve("Positive Variables x,y; Variable z; Equations o,g; o.. z=e=1e9*log(x); "
+                         f"g.. x+2*y=e=1; x.up={cap}; x.lo=1e-10; x.l={cap}; y.l=(1-{cap})/2; "
+                         "option iterlim=250; Model m /all/; Solve m using nlp max z;", "auglag")
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertEqual((r.duals[1], r.reduced_costs[2]), (0, 0))
+            self.assertAlmostEqual(r.reduced_costs[1]*cap/1e9, 1)
+
+    def test_small_supply_refinement(self):
+        context, r = solve("Positive Variable x; Variable z; Equation o; o..z=e=1e-6*(2*sqrt(3.2e-5*x)-x); "
+                           "x.lo=3.2e-9; x.l=1.28e-5; option iterlim=250; Model m /all/; Solve m using nlp max z;", "auglag")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(level(context, r, "x") / 3.2e-5, 1, places=6)
+
+    def test_fixed_demand_and_small_cost_marginal(self):
+        for solver, cost in [("auglag", 1e9)] + ([("ipopt", 1e-6)] if HAS_IPOPT else []):
+            for row in (("x+y=e=d", "x+y=g=d", "d=l=x+y") if solver == "auglag" else ("x+y=e=1e-6",)):
+                source = (f"Positive Variables x,y,d; Variable z; Equations o,b; o..z=e={cost}*(x+y+(sqr(x)+2*sqr(y))/1e-6); "
+                          f"b.. {row}; d.fx=1e-6; x.lo=1e-10; y.lo=1e-10; x.l=4e-7; y.l=6e-7; "
+                          "option iterlim=250; Model m /all/; Solve m using nlp min z;")
+                context, r = solve(source, solver)
+                self.assertTrue(r.is_optimal, r.message)
+                self.assertLessEqual(r.iterations, 250)
+                self.assertAlmostEqual(level(context, r, "x") / 1e-6, 2/3, places=6)
+                self.assertAlmostEqual(r.duals[1] / cost, -7/3 if row.startswith("d") else 7/3, places=6)
+                _, limited = solve(source.replace("iterlim=250", "iterlim=2"), solver)
+                self.assertLessEqual(limited.iterations, 2)
+                self.assertFalse(limited.is_optimal)
 
     def test_cost_of_relaxing_a_binding_production_constraint(self):
         for production, cost, optimum in (("sqrt(x*y)", "4*x+y", 40000),
@@ -367,6 +416,23 @@ class BuiltinStoppingTests(unittest.TestCase):
                 self.assertTrue(r.is_optimal, r.message)
                 self.assertNotEqual(complementarity_failures(context.solves[-1].problem, [0, r.primal[1]+1e-8]), [])
 
+    def test_coupled_coordinates_and_exact_function_values(self):
+        for solver in (None, "mcp"):
+            for term in ("x", "sqr(x)"):
+                context, r = solve("Positive Variable x; Variables y,v; Equations a,b,c; "
+                                   f"a.. y+x=e=(1e16+1-1e16)*x+1e-8*(1-{term})+1e9; "
+                                   "b.. y+v=e=1e9; c.. y-v=e=1e9; y.l=1e9; Model m /all/; Solve m using cns;", solver)
+                p = context.solves[-1].problem
+                self.assertTrue(complementarity_failures(p, [1e9, 0, 0]))
+                self.assertFalse(complementarity_failures(p, [1e9, 1, 0]))
+                if r.is_optimal:
+                    self.assertAlmostEqual(level(context, r, "x"), 1)
+            for fn, start, rhs in (("log", 1, 0), ("exp", 0, 1), ("sin", 0, 0), ("cos", 0, 1), ("sqrt", 0, 0)):
+                _, r = solve(f"Variables x,y; Equations a,b; a.. (1e16+1-1e16)*x-x+{fn}(y)=e={rhs}; "
+                             f"b.. x=e=0; y.l={start}; y.lo=-1; Model m /all/; Solve m using cns;", solver)
+                if fn != "sqrt":  # The singular derivative may prevent a solve, but must not escape.
+                    self.assertTrue(r.is_optimal, r.message)
+
     def test_tiny_marginal_utilities_do_not_pass_as_stationary(self):
         context, result = solve(SAVING, "auglag")
         if result.model_status == ModelStatus.LOCALLY_OPTIMAL:
@@ -415,6 +481,20 @@ class BuiltinStoppingTests(unittest.TestCase):
 
 @unittest.skipUnless(HAS_IPOPT, "needs IPOPT")
 class IPOPTUnitTests(unittest.TestCase):
+    def test_probe_must_pay_for_exceeding_a_cap(self):
+        for solver in (None, "ipopt"):
+            context, r = solve("Variables x,y,z; Equations o,b,c; o.. z=e=1e9*x+1e-2*sqr(y-1); "
+                               "b.. x+y=e=1; c.. y=l=1; Model m /all/; Solve m using nlp min z;", solver)
+            self.assertTrue(r.is_optimal, r.message)
+            self.assertAlmostEqual(level(context, r, "y"), 1)
+            self.assertAlmostEqual(r.objective_value, 0, places=5)
+
+    def test_returning_to_a_flat_start_does_not_confirm_a_saddle(self):
+        _, r = solve("Variables x,y,z; Equations o,g; o.. z=e=-100*(sqr(y)*(sqr(1.5*x-y)-0.25*sqr(y))"
+                     "+0.1*power(x,6)+0.1*power(y,6)); g.. x+y=l=0; Model m /all/; Solve m using nlp max z;")
+        if r.is_optimal:
+            self.assertAlmostEqual(r.objective_value, 19.8895936159, places=5)
+
     def test_restart_from_a_downhill_sample(self):
         for expr, best in (
             ("0.01*(sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,8)+0.01*power(y,8))", -6.03948986e-8),

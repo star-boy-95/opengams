@@ -657,23 +657,39 @@ def _may_lose_coefficient(eq: EquationIR) -> bool:
 
 def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: Interval) -> bool:
     """Can a last-digit change in an unpinned coordinate bracket zero in the written row?"""
-    pinned = {v.col for v in problem.variables if v.lower == v.upper}
-    rows = [set(row.linear_coeffs) for row in problem.equations
-            if row is not eq and row.is_linear and row.sense == EqSense.EQ]
-    while True:
-        before = len(pinned)
-        for cols in rows:
-            if len(left := cols - pinned) == 1:
-                pinned.update(left)
-        if len(pinned) == before:
-            break
-    for j in eq.all_slopes(list(x)).keys() - pinned:
+    if residual[0] <= 0 <= residual[1] and middle(residual) is not None and _float_residual(eq, x) == 0:
+        return True
+    # A coordinate cannot move if its unit vector is in the span of
+    # the other affine rows, including rows that pin it only jointly.
+    basis: dict[int, dict[int, Fraction]] = {}
+
+    def reduce_row(row: dict[int, Fraction]) -> dict[int, Fraction]:
+        while row and (pivot := min(row)) in basis:
+            factor = row[pivot] / basis[pivot][pivot]
+            for k, a in basis[pivot].items():
+                row[k] = row.get(k, Fraction()) - factor * a
+                if not row[k]:
+                    del row[k]
+        return row
+
+    for other in problem.equations:
+        if other is eq or not other.is_linear or other.sense != EqSense.EQ:
+            continue
+        row = reduce_row({j: Fraction(a) for j, a in other.linear_coeffs.items()
+                          if a and problem.variables[j].lower < problem.variables[j].upper})
+        if row:
+            basis[min(row)] = row
+    for j in eq.all_slopes(list(x)):
+        if problem.variables[j].lower == problem.variables[j].upper or not reduce_row({j: Fraction(1)}):
+            continue
         v = problem.variables[j]
         trial = list(x)
+        low, high = residual
         for bound in (v.lower, v.upper):
             trial[j] = math.nextafter(x[j], bound)
-            low, high = residual_interval(eq, trial)
-            if high <= 0 <= residual[0] or residual[1] <= 0 <= low:
+            lower, upper = residual_interval(eq, trial)
+            low, high = max(low, lower), min(high, upper)
+            if high <= 0 <= low:
                 return True
     return False
 
@@ -715,9 +731,13 @@ def _different_nearby(problem: OptimizationProblem, x: Sequence[float], strict: 
             if strict:
                 return eq.full_name
             allowed = (-INF if eq.sense == EqSense.LE else -tolerance, INF if eq.sense == EqSense.GE else tolerance)
-            interval = residual_interval(eq, x)
-            if not _settle(interval, allowed) and not _rounds_to_solution(problem, eq, x, interval):
-                return eq.full_name
+            try:
+                interval = residual_interval(eq, x)
+                if _settle(interval, allowed) or _rounds_to_solution(problem, eq, x, interval):
+                    continue
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                pass
+            return eq.full_name
     return None
 
 

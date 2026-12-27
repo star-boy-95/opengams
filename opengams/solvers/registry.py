@@ -13,6 +13,8 @@ from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
     EqSense,
+    EquationIR,
+    STRICT_TOLERANCE,
     ModelStatus,
     ObjSense,
     OptimizationProblem,
@@ -36,7 +38,7 @@ from opengams.solvers.ipopt import IPOPT_FIRST_ITERS, IPOPTSolver, SolveTimer, r
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _least_residual, _without_constant
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _in_units, _least_residual, _without_constant
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
 
@@ -119,6 +121,33 @@ def _at_kink(problem: OptimizationProblem) -> Optional[SolveResult]:
                        message="Starting point attains the objective bound. Use DNLP for nonsmooth functions.")
 
 
+def _demand(eq: EquationIR, problem: OptimizationProblem) -> float:
+    """Move fixed quantities to the right of a balance, including a fixed demand variable."""
+    return abs(math.fsum([eq.rhs - eq.level_shift] + [
+        -a * problem.variables[j].lower for j, a in eq.linear_coeffs.items()
+        if problem.variables[j].lower == problem.variables[j].upper
+    ]))
+
+
+def _balance_units(problem: OptimizationProblem, x: list[float]) -> dict[int, float]:
+    sizes: dict[int, float] = {}
+    for eq in problem.equations:
+        demand = _demand(eq, problem)
+        if not 0 < demand < math.sqrt(STRICT_TOLERANCE) or eq.sense == EqSense.FREE:
+            continue
+        residual, slopes = eq.eval_residual(x)
+        if problem.objective_col in slopes:
+            continue
+        if eq.sense != EqSense.EQ and (residual if eq.sense == EqSense.GE else -residual) > 1e-4 * demand:
+            continue
+        for j, g in slopes.items():
+            if g:
+                size = demand / abs(g)
+                if size and max(size, abs(x[j])) < math.sqrt(STRICT_TOLERANCE):
+                    sizes[j] = max(sizes.get(j, 0.0), size)
+    return sizes
+
+
 def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> str:
     """Check the returned multipliers and point after undoing all changes of units."""
     if result.solve_status != SolveStatus.NORMAL_COMPLETION or result.iterations > int(problem.options.get("iterlim", 100000)):
@@ -148,12 +177,17 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> st
     relaxation = 0.0
     objective_scale = 0.0
     for eq, dual in zip(problem.equations, multipliers):
-        if eq.is_linear and eq.rhs and eq.sense == EqSense.EQ and problem.objective_col not in eq.linear_coeffs:
-            error = abs(accurate_residual(eq, x)[0])
-            scale = max(abs(eq.rhs), sum(abs(a * x[j]) for j, a in eq.linear_coeffs.items()))
-            if error > 1e-4 * scale:
-                return f"material balance error on {eq.full_name}"
-            relaxation += abs(dual) * error
+        if eq.sense != EqSense.FREE and (eq.is_linear or 0 < abs(eq.rhs - eq.level_shift) < math.sqrt(STRICT_TOLERANCE)):
+            demand = _demand(eq, problem)
+            if ((eq.sense == EqSense.EQ or 0 < demand < math.sqrt(STRICT_TOLERANCE))
+                    and problem.objective_col not in (eq.linear_coeffs if eq.is_linear else eq.all_slopes(x))):
+                residual, grad = accurate_residual(eq, x)
+                error = abs(residual) if eq.sense == EqSense.EQ else max(0.0, residual if eq.sense == EqSense.LE else -residual)
+                scale = max(demand, sum(abs(a * x[j]) for j, a in grad.items()
+                                        if problem.variables[j].lower < problem.variables[j].upper))
+                if demand and error > 1e-4 * scale:
+                    return f"material balance error on {eq.full_name}"
+                relaxation += abs(dual) * error
         if not dual or eq.sense == EqSense.FREE:
             continue
         if eq.sense != EqSense.EQ:
@@ -163,18 +197,21 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult) -> st
                 return f"nonzero multiplier on slack row {eq.full_name}"
         slopes = eq.all_slopes(x)
         if problem.objective_col in slopes:
-            objective_scale += sum(abs(dual * g * x[j]) for j, g in slopes.items() if j != problem.objective_col)
+            objective_scale += sum(abs(dual * g) * max(1.0, abs(x[j])) for j, g in slopes.items() if j != problem.objective_col)
         for j, slope in slopes.items():
             terms[j].append(-dual * slope)
     if relaxation > 1e-4 * max(1.0, objective_scale):
         return "balance errors materially change the objective"
+    units = _balance_units(problem, x)
     for v, column in zip(problem.variables, terms):
         if v.lower == v.upper:
             continue
         j = v.col
         grad = sign * math.fsum(column)
         room = x[j] - v.lower if grad > 0 else v.upper - x[j]
-        if room > 1e-5 and abs(grad) > 1e-4 * max(1.0, max(map(abs, column))):
+        tolerance = min(1e-5, 1e-4 * min(v.upper - v.lower, units.get(j, 1.0)))
+        scale = sum(map(abs, column)) if tolerance < 1e-5 else max(1.0, max(map(abs, column)))
+        if room > tolerance and abs(grad) > 1e-4 * scale:
             return f"uncancelled slope on {v.full_name}"
     if problem.num_vars <= 16 and _nearby_descent(problem, x, sign):
         return "feasible descent near the reported solution"
@@ -199,35 +236,69 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> 
         if pivot is not None:
             free.remove(pivot)
 
-    def falls(direction: dict[int, float]) -> bool:
+    def improvement(direction: dict[int, float], follow: bool = False) -> Optional[float]:
         if pivot is not None:
             direction[pivot] = -sum(coeff.get(j, 0.0) * d for j, d in direction.items()) / coeff[pivot]
         trial = list(x)
         for j, d in direction.items():
             trial[j] += d
             if not problem.variables[j].lower <= trial[j] <= problem.variables[j].upper:
-                return False
+                return None
         try:
             value, slope = rest.eval_and_grad(trial, flat=0.0)
+            # A valley may bend. On extension only, take a secant step
+            # in the steepest transverse coordinate before measuring gain.
+            if follow and not equal:
+                other = max((j for j in free if j not in direction), key=lambda j: abs(slope.get(j, 0.0)), default=None)
+                if other is not None and slope.get(other):
+                    radius = max(map(abs, direction.values()))
+                    neighbor = list(trial)
+                    neighbor[other] += math.copysign(radius, sign * slope[other] / coef)
+                    if problem.variables[other].lower <= neighbor[other] <= problem.variables[other].upper:
+                        _, dg = rest.eval_and_grad(neighbor, flat=0.0)
+                        change = slope[other] - dg.get(other, 0.0)
+                        if change and 0 < slope[other] / change <= 1:
+                            correction = (neighbor[other] - trial[other]) * slope[other] / change
+                            bent = improvement({**direction, other: correction})
+                            if bent is not None and bent > sign * (value - base) / coef:
+                                return bent
             downhill = sign * sum(slope.get(j, 0.0) * d for j, d in direction.items()) / coef
             if downhill <= 0:
-                return False
+                return None
             gain = sign * (value - base) / coef
             if gain <= 0:
                 # On a rounded plateau the derivative can still show a steepening descent.
                 rounding = 64 * math.ulp(max(1.0, abs(value - base))) / abs(coef)
                 start = sign * sum(grad.get(j, 0.0) * d for j, d in direction.items()) / coef
                 if gain < -rounding or not 0 <= start < downhill:
-                    return False
+                    return None
             trial[problem.objective_col] = x[problem.objective_col] - sign * gain
-            return all((eq.eval_residual(trial)[0] == 0 if eq.sense == EqSense.EQ else
-                        eq.eval_residual(trial)[0] * (1 if eq.sense == EqSense.LE else -1) <= 0) for eq in rows)
+            for eq in rows:
+                residual = eq.eval_residual(trial)[0]
+                if ((eq.sense != EqSense.GE and residual > 0) or (eq.sense != EqSense.LE and residual < 0)
+                        or not math.isfinite(residual)):
+                    return None
+            return gain
         except (ArithmeticError, EvaluationError, ValueError):
-            return False
+            return None
 
     def descends(direction: dict[int, float]) -> bool:
-        # A farther point may be in another basin. Demand downhill steps back toward x.
-        return all(falls({j: scale * d for j, d in direction.items()}) for scale in (1.0, 0.1, 0.01))
+        # Require local descent before following the ray to measure its worth.
+        for scale in (0.01, 0.1, 1.0):
+            gain = improvement({j: scale * d for j, d in direction.items()})
+            if gain is None:
+                return False
+        tolerance = 1e-9 * max(1.0, abs(base / coef))
+        end = 1.0 / math.ulp(1.0)
+        while gain <= tolerance and end - scale > 0.01 * scale:
+            # Doubling can jump over a valley at the end of a rounded plateau.
+            step = min(2 * scale, (scale + end) / 2)
+            larger = improvement({j: step * d for j, d in direction.items()}, follow=True)
+            if larger is None or larger < gain:
+                end = step
+            else:
+                scale, gain = step, larger
+        return gain > tolerance
 
     for j in free:
         v = problem.variables[j]
@@ -235,14 +306,27 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int) -> 
         for d in (step, -step):
             # Distinguish a flat power close to its minimum from continued descent.
             if descends({j: d}) and (not grad.get(j) or x[j] in (v.lower, v.upper)
-                                    or falls({j: math.copysign(0.01 * max(1.0, abs(x[j])), d)})):
+                                    or improvement({j: math.copysign(0.01 * max(1.0, abs(x[j])), d)}) is not None):
                 return True
-    # Use the same angles as IPOPT when the gradient vanishes in a small model.
+    # A solver can stop just short of a flat saddle it started at. Follow
+    # the downhill segment to that point before probing its other directions.
+    if 2 <= len(free) <= 3 and any(grad.values()):
+        start = [v.initial for v in problem.variables]
+        back = {j: start[j] - x[j] for j in free}
+        if any(back.values()) and all(improvement({j: a * d for j, d in back.items()}) is not None
+                                      for a in (0.001, 0.01, 0.1, 0.5, 0.99)):
+            try:
+                value, slope = rest.eval_and_grad(start, flat=0.0)
+                if not any(slope.values()) and sign * (value - base) / coef >= 0:
+                    return _nearby_descent(problem, start, sign)
+            except (ArithmeticError, EvaluationError, ValueError):
+                pass
+    # Include the midpoints of IPOPT's angular grid when checking a flat start.
     if 2 <= len(free) <= 3 and not any(grad.values()):
         for k, j in enumerate(free):
             for other in free[:k]:
-                for degrees in range(5, 360, 5):
-                    angle = math.radians(degrees)
+                for k_angle in range(1, 144):
+                    angle = math.radians(2.5 * k_angle)
                     if descends({j: 1e-4 * math.cos(angle), other: 1e-4 * math.sin(angle)}):
                         return True
     return False
@@ -605,6 +689,7 @@ class SolverRegistry:
         else:
             backend = self.select_default(problem)
         nonlinear = problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
+        timer = SolveTimer()
         initial = _at_kink(problem) if nonlinear and problem.num_vars <= 50 and backend.name in ("ipopt", "auglag") else None
         if initial is not None:
             result = initial
@@ -694,6 +779,30 @@ class SolverRegistry:
                     result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
                     result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                     result.message += f"; {failure}"
+        if (nonlinear and backend.name in ("ipopt", "auglag") and result.primal and result.model_status in _UNSETTLED
+                and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
+                and constant_objective(problem) is None and not any(eq.nl_node is None and eq.nl_eval for eq in problem.equations)):
+            # A small RHS only suggests different units after the original point failed.
+            try:
+                sizes = _balance_units(problem, result.primal)
+                left = timer.remaining(_in_units(problem, [v.initial for v in problem.variables], sizes),
+                                       result.iterations) if sizes else None
+                if left is not None:
+                    retry = backend.solve(left)
+                    result.iterations += retry.iterations
+                    if retry.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
+                        result.solve_status = retry.solve_status
+                        result.message += f"; retry in other units: {retry.message}"
+                    if retry.is_optimal:
+                        for j, size in sizes.items():
+                            v = problem.variables[j]
+                            retry.primal[j] = min(v.upper, max(v.lower, retry.primal[j] * size))
+                            retry.reduced_costs[j] /= size
+                        retry.iterations = result.iterations
+                        if verify_primal_feasibility(problem, retry.primal, feas_tol=1e-6)[0] and not _optimality_failure(problem, retry):
+                            return retry
+            except (ArithmeticError, EvaluationError, ValueError):
+                pass
         return result
 
 

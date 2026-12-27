@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from fractions import Fraction
 from typing import Any, Iterator, Optional
 
 from opengams.errors import EvaluationError, OpenGAMSError, SolverError
@@ -384,16 +385,17 @@ class _Session:
     def _leaks(self, run: _Run) -> bool:
         return run.leak > max(_OBJ_TOL, math.ulp(self.system.objective(run.x)))
 
-    def _objective_leak(self, run: _Run) -> float:
-        """First-order estimate of the objective gained by exceeding bounds and inequality rows."""
+    def _objective_leak(self, run: _Run, trial: Any = None) -> float:
+        """Price bound and row violations at the candidate multipliers, including equalities on trial steps."""
         import numpy as np
 
-        g = self.system.constraints(run.x)
+        x = run.x if trial is None else trial
+        g = self.system.constraints(x)
         return float(
-            np.dot(run.info["mult_x_L"], np.maximum(self.lb - run.x, 0.0))
-            + np.dot(run.info["mult_x_U"], np.maximum(run.x - self.ub, 0.0))
+            np.dot(run.info["mult_x_L"], np.maximum(self.lb - x, 0.0))
+            + np.dot(run.info["mult_x_U"], np.maximum(x - self.ub, 0.0))
             + np.dot(
-                np.abs(run.info["mult_g"]) * (self.cl != self.cu),
+                np.abs(run.info["mult_g"]) * ((self.cl != self.cu) if trial is None else 1),
                 np.maximum(np.maximum(self.cl - g, g - self.cu), 0.0),
             )
         )
@@ -420,6 +422,16 @@ class _Session:
         if (np.any(lam[np.isinf(self.cu)] > 0) or np.any(lam[np.isinf(self.cl)] < 0)
                 or np.any(lo < 0) or np.any(up < 0)):
             return math.inf
+        # An explicit objective fixes its own equality multiplier. Even one
+        # ulp of error there can be amplified by a large cost coefficient.
+        jac = t.raw_jacobian(x)
+        gradient = t.gradient(x)
+        slots = np.flatnonzero(t.jac_cols == t.obj_col)
+        if len(slots) == 1 and jac[slots[0]]:
+            i = t.jac_rows[slots[0]]
+            if self.cl[i] == self.cu[i] and not (lo[t.obj_col] or up[t.obj_col]):
+                lam = lam.copy()
+                lam[i] = -gradient[t.obj_col] / jac[slots[0]]
         curvature = t.convex_curvature(x, lam)
         if curvature is None:
             return math.inf
@@ -427,14 +439,21 @@ class _Session:
         for mult, bound in ((lo, self.lb), (up, self.ub)):
             used = mult != 0
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
-        residual = t.gradient(x) - lo + up
-        terms = lam[t.jac_rows] * t.raw_jacobian(x)
+        residual = gradient - lo + up
+        terms = lam[t.jac_rows] * jac
         np.add.at(residual, t.jac_cols, terms)
         # Opposing multipliers on dependent constraints can swallow the entire objective gradient.
         count = np.bincount(t.jac_cols, minlength=t.n)
         magnitude = np.bincount(t.jac_cols, weights=np.abs(terms), minlength=t.n)
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
         rounding = np.where(count > 1, count * np.finfo(float).eps * magnitude, 0.0)
+        # Resolve ambiguous sums exactly when the rounding bound alone would force a restart.
+        if t.n <= _SMALL and np.any(rounding * reach > _OBJ_TOL / t.n):
+            for j in np.flatnonzero(rounding * reach > _OBJ_TOL / t.n):
+                total = Fraction(gradient[j]) - Fraction(lo[j]) + Fraction(up[j])
+                for k in np.flatnonzero(t.jac_cols == j):
+                    total += Fraction(lam[t.jac_rows[k]]) * Fraction(jac[k])
+                residual[j], rounding[j] = float(total), 0.0
         slope = np.maximum(np.abs(residual), rounding)
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
         with np.errstate(all="ignore"):
@@ -723,7 +742,7 @@ class _Session:
                             if best is None and previous < start:
                                 valley = power
                             break
-                        if value < previous and start - value > _OBJ_TOL:
+                        if value < previous and start - value > _OBJ_TOL + self._objective_leak(run, point):
                             if verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
                                 best = point
                         previous = min(previous, value)
@@ -735,7 +754,7 @@ class _Session:
                     # Down, then up: the bottom may lie between the last three samples
                     for k in range(1, 16) if valley is not None else ():
                         point = at(valley - k / 8)
-                        if (point is not None and start - t.objective(point) > _OBJ_TOL
+                        if (point is not None and start - t.objective(point) > _OBJ_TOL + self._objective_leak(run, point)
                                 and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]):
                             best = point
                             break

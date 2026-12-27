@@ -23,7 +23,6 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
-    STRICT_TOLERANCE,
     constant_objective,
     verify_primal_feasibility,
     without_large_offsets,
@@ -51,33 +50,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 if result.model_status == ModelStatus.OPTIMAL:
                     result.model_status = ModelStatus.LOCALLY_OPTIMAL
                 return result
-        return _center_objective(problem, lambda p: without_large_offsets(p, self._solve_balances))
-
-    def _solve_balances(self, problem: OptimizationProblem) -> SolveResult:
-        # A small demand can fit entirely inside the absolute feasibility tolerance.
-        sizes = {}
-        start = [v.initial for v in problem.variables]
-        for eq in problem.equations:
-            demand = abs(eq.rhs - eq.level_shift)
-            if not 0 < demand < math.sqrt(STRICT_TOLERANCE) or eq.sense == EqSense.FREE:
-                continue
-            try:
-                slopes = eq.all_slopes(start)
-            except (ArithmeticError, EvaluationError, ValueError):
-                continue
-            if problem.objective_col not in slopes:
-                for j, a in slopes.items():
-                    if a and 0 < demand / abs(a) < math.sqrt(STRICT_TOLERANCE):
-                        sizes[j] = max(sizes.get(j, 0.0), demand / abs(a))
-        if not sizes or constant_objective(problem) or any(eq.nl_node is None and eq.nl_eval for eq in problem.equations):
-            return self._solve(problem)
-        result = self._solve(_in_units(problem, start, sizes))
-        for j, size in sizes.items():
-            if result.primal:
-                result.primal[j] *= size
-            if result.reduced_costs:
-                result.reduced_costs[j] /= size
-        return result
+        return _center_objective(problem, lambda p: without_large_offsets(p, self._solve))
 
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
@@ -816,6 +789,9 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     scale = min(max(1.0, abs(x[k])) / abs(d) for k, d in line.items())
                     resolution = math.sqrt(math.ulp(1.0)) * scale
                     step = resolution
+                    # Keep the initial walk, but resolve a small coordinate in its own units.
+                    if x[j]:
+                        resolution = min(resolution, math.sqrt(math.ulp(1.0)) * abs(x[j]))
                     trial = list(x)
                     b = None
                     while a < end:
@@ -1012,6 +988,18 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             return [math.fsum(column) for column in terms]
 
         raw_reduced_costs = costs(duals)
+        if corrections:
+            # A large bound marginal can spill roundoff into an otherwise
+            # balanced column. Compare the projected costs in original units.
+            previous = costs(original_duals)
+            for j, (old, new) in enumerate(zip(previous, raw_reduced_costs)):
+                if x[j] == (lo[j] if sense_sign * new > 0 else up[j]):
+                    continue
+                if x[j] == (lo[j] if sense_sign * old > 0 else up[j]):
+                    old = 0.0
+                if abs(new) > max(abs(old), 1e-4 * max(1.0, abs(final_obj_grad[j]))):
+                    duals, raw_reduced_costs = original_duals, previous
+                    break
         relative = 0.0
         # Mandatory independent primal feasibility gate (tight 1e-6 with normalized residual checks)
         is_feas, max_feas_viol, feas_msg = verify_primal_feasibility(
