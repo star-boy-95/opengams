@@ -38,9 +38,9 @@ class SolverBackend(ABC):
         """Solve an OptimizationProblem and return a SolveResult."""
 
 
-# What stops each compiled solver that works now, with the thread that waits for it
-running: dict[Callable[[], Any], threading.Thread] = {}
-_ended: dict[Callable[[], Any], threading.Thread] = {}  # those that the end of the program has stopped
+# For each call of ``interruptible`` that works now: what stops it, and the thread that waits for it
+running: dict[Any, tuple[Callable[[], Any], threading.Thread]] = {}
+_ended: dict[Any, threading.Thread] = {}  # those that the end of the program has stopped
 if hasattr(os, "register_at_fork"):
     os.register_at_fork(after_in_child=lambda: running.clear())  # only the thread that forks goes on in the child
 
@@ -50,8 +50,8 @@ def _stop_running() -> None:
     """A thread that the program does not wait for, as in Studio, must not come back from a solver after the end of Python."""
     end = time.monotonic() + 5
     while running and time.monotonic() < end:
-        for stop, thread in list(running.items()):
-            _ended[stop] = thread
+        for key, (stop, thread) in list(running.items()):
+            _ended[key] = thread
             with suppress(Exception):
                 stop()
         time.sleep(0.01)
@@ -72,14 +72,14 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
     done.acquire()
 
     def work() -> None:
-        running[stop] = caller
+        running[done] = stop, caller
         try:
             if not given_up:
                 outcome.append((call(), None))
         except BaseException as exc:
             outcome.append((None, exc))
         finally:
-            running.pop(stop, None)
+            running.pop(done, None)
             done.release()
 
     try:
@@ -88,12 +88,12 @@ def interruptible(call: Callable[[], Any], stop: Callable[[], Any]) -> Any:
             pass
     except BaseException:
         given_up = True
-        while stop in running:
+        while done in running:
             with suppress(BaseException):  # another Ctrl-C ends it no sooner, and it must not go on unattended
                 time.sleep(0.005)
                 stop()
         raise
-    if stop in _ended:
+    if done in _ended:
         raise SystemExit  # ends the thread silently: a traceback on stderr can abort Python while it ends
     value, error = outcome.pop()
     if error is not None:

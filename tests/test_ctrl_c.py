@@ -57,8 +57,8 @@ def in_solver():  # called when a solver starts
         print("interrupt after", seconds, flush=True)
 
 class Running(dict):
-    def __setitem__(self, stop, thread):
-        super().__setitem__(stop, thread)
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
         in_solver()
 
 wait, base.running = None, Running()
@@ -392,6 +392,20 @@ run_gams(source)
         with mock.patch.object(base._thread, "allocate_lock", allocate_lock), self.assertRaises(KeyboardInterrupt):
             base.interruptible(bool, stop)
         stop.assert_not_called()
+
+    def test_calls_that_share_their_stop_function(self):
+        ends = [threading.Event(), threading.Event()]
+        threads = [threading.Thread(target=base.interruptible, args=(end.wait, bool)) for end in ends]
+        for thread in threads:
+            thread.start()
+        while len(base.running) < 2:
+            time.sleep(0.001)
+        ends[0].set()
+        threads[0].join()
+        self.assertEqual(len(base.running), 1)
+        ends[1].set()
+        threads[1].join()
+        self.assertEqual(base.running, {})
 
     def test_interrupts_while_the_solver_works(self):
         working, end, stop = threading.Event(), threading.Event(), mock.Mock()
