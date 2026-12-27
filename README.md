@@ -111,21 +111,23 @@ x = Variable(m, "x", type="positive", domain=[i, j])
 z = Variable(m, "z", type="free")
 
 cost = Equation(m, "cost")
-cost.define(z == Sum(c[ii, jj] * x[ii, jj] for ii in i for jj in j))
+cost.define(lambda: z == Sum(max(c[ii, jj], 0.12) * x[ii, jj] for ii in i for jj in j))
 
 supply = Equation(m, "supply", [i])
-for ii in i:
-    supply[ii] = Sum(x[ii, jj] for jj in j) <= a[ii]
+supply.define(lambda ii: Sum(x[ii, jj] for jj in j) <= a[ii])
 
 demand = Equation(m, "demand", [j])
-for jj in j:
-    demand[jj] = Sum(x[ii, jj] for ii in i) >= b[jj]
+demand.define(lambda jj: Sum(x[ii, jj] for ii in i) >= b[jj])
 
 transport = Model(m, "transport", problem="LP", sense="MIN", objective=z)
 res = transport.solve()
 print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
-print(transport.to_gams())  # Export directly to .gms syntax
+c["seattle", "chicago"] = 0.10  # The price falls below the floor of 0.12
+print(f"New cost: {transport.solve().objective_value:.4f}")
+print(transport.to_gams())
 ```
+
+Each solve repeats the calculation inside the function, so the second solve uses the price floor of 0.12. A fixed equation keeps its original numbers without warning. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
 
 ### Web Studio & Turnkey MANAGE-WB Runner
 

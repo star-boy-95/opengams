@@ -15,7 +15,7 @@ from statistics import NormalDist
 from typing import Callable, Optional
 
 from opengams.errors import EvaluationError
-from opengams.gdx.model import EPS, NA, UNDF, is_eps, is_na
+from opengams.gdx.model import ACRONYM, EPS, NA, UNDF, is_eps, is_na
 from opengams.lang.ad import (
     SMOOTH_MIN_FUNCS,
     SMOOTH_UNARY_DEFAULTS,
@@ -26,8 +26,6 @@ from opengams.lang.ad import (
 )
 
 INF = math.inf
-# Acronyms are stored as in GDX files, as numbers no computation reaches: ACRONYM * n for the n-th one
-ACRONYM = 1e301
 
 
 def is_true(value: float) -> bool:
