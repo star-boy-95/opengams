@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError
+from opengams.errors import OpenGAMSError, naming
 from opengams.gdx.context import unload
+from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
 from opengams.lang.external import read_source
 from opengams.lang.parser import parse_gams
@@ -65,7 +66,7 @@ def _parse_param_overrides(raw_params: list[str]) -> dict[str, Any]:
         if "." in lhs_clean:
             pname, idx = lhs_clean.split(".", 1)
             pname_low = pname.strip().lower()
-            idx_low = idx.strip().lower()
+            idx_low = fold_label(idx.strip())
             if not pname_low or not idx_low:
                 raise OpenGAMSError(f"Invalid --param format {item!r}; expected name.idx=value")
             existing = overrides.get(pname_low)
@@ -160,10 +161,11 @@ def _cmd_run(args: argparse.Namespace) -> int:
     else:
         listing = None
     if args.ogdx:
-        if args.ogdx.lower().endswith(".gdx"):
-            unload(ctx, args.ogdx, rt._labels)
-        else:
-            save_ogdx(ctx, args.ogdx)
+        with naming(args.ogdx):
+            if args.ogdx.lower().endswith(".gdx"):
+                unload(ctx, args.ogdx, rt._labels)
+            else:
+                save_ogdx(ctx, args.ogdx)
 
     if args.json:
         _print_result(json.dumps(context_to_dict(ctx), indent=2))
