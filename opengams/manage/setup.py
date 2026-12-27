@@ -49,6 +49,8 @@ UPSTREAM_REPO = "worldbank/MANAGE-WB"
 PINNED_COMMIT = "4de012a"
 PINNED_COMMIT_FULL = "4de012abe131d5ad2ab82133c07f7029b7c24d8f"
 PINNED_ARCHIVE_URL = f"https://github.com/{UPSTREAM_REPO}/archive/{PINNED_COMMIT}.tar.gz"
+# compute_manifest_sha256 of the files in that archive, before the patches: tells a local copy of them
+PINNED_FILES_SHA256 = "27af4e58999092284a25a33d082a2ebddde8efcdf3acc5625c385711547f6c41"
 # Expected SHA-256 hex digest of PINNED_ARCHIVE_URL (verified against upstream GitHub archive).
 PINNED_ARCHIVE_SHA256 = "7bdb26985a7c1d8b083e4e98c913b8fbc6832086a036968d613ef5c8e24ec4bc"
 
@@ -85,6 +87,11 @@ _FILESYS_GUARD_RE = re.compile(r"%system\.filesys%", re.IGNORECASE)
 
 _CALL_COPY_RE = re.compile(
     r"""^([ \t]*\$\$?call[ \t]+)copy(?:\s+/y)?\s+("[^"]+"|\S+)\s+("[^"]+"|\S+)\s*$""",
+    re.IGNORECASE,
+)
+# the same with the whole command in one pair of quotes: $call "copy a b"
+_CALL_QUOTED_COPY_RE = re.compile(
+    r'''^([ \t]*\$\$?call[ \t]+)"copy(?:\s+/y)?\s+([^"\s]+)\s+([^"\s]+)\s*"\s*$''',
     re.IGNORECASE,
 )
 _CALL_DEL_RE = re.compile(
@@ -179,6 +186,24 @@ def _hash_manifest_files(files: Sequence[tuple[str, Path]]) -> str:
     return h.hexdigest()
 
 
+def shock_files(model_dir: Path, country: str, *, own_workbook: bool = False) -> tuple[str, ...]:
+    """Names of the scenarios that the model has a shock file for; empty if it does not keep them as MANAGE-WB does."""
+
+    def names(*parts: str) -> set[str]:
+        folder = model_dir
+        for part in parts:
+            found = [p for p in folder.iterdir() if p.name.lower() == part.lower()] if folder.is_dir() else []
+            if not found:
+                return set()
+            folder = found[0]
+        return {p.stem for p in folder.iterdir() if p.suffix.lower() == ".inc"} if folder.is_dir() else set()
+
+    shared, own = names("inc", "shockFiles"), names("reg", country, "sim")
+    if "none" in own and not own_workbook:  # then the data step does not copy the shared ones
+        shared = set()
+    return tuple(sorted(shared | own, key=str.lower))
+
+
 @dataclass
 class ProjectConfig:
     """Loaded metadata and settings for an initialized OpenGAMS MANAGE-WB project."""
@@ -247,9 +272,11 @@ class ProjectConfig:
     @property
     def available_scenarios(self) -> tuple[str, ...]:
         found = list(self.xml_schema.available_scenarios()) if self.xml_schema is not None else []
-        for scen in self.settings.scenarios:
-            if scen not in found:
-                found.append(scen)
+        found += [scen for scen in self.settings.scenarios if scen not in found]
+        files = shock_files(self.model_dir, self.country)
+        if files:  # the model can only run what has a file; the usual ones first
+            names = {name.lower(): name for name in files}
+            found = [names.pop(scen.lower()) for scen in found if scen.lower() in names] + list(names.values())
         return tuple(found)
 
     def to_dict(self) -> dict[str, Any]:
@@ -674,12 +701,11 @@ def _patch_gms_text(
             if "%curDir%\\" in updated:
                 updated = updated.replace("%curDir%\\", "%curDir%%system.dirsep%")
             if updated != raw_no_nl:
-                out.append(f"{updated}{nl}")
+                raw_no_nl, line = updated, f"{updated}{nl}"
                 if "posix-call-case-and-sep" not in applied_ids:
                     applied_ids.append("posix-call-case-and-sep")
-                continue
 
-        m_copy = _CALL_COPY_RE.match(raw_no_nl)
+        m_copy = _CALL_COPY_RE.match(raw_no_nl) or _CALL_QUOTED_COPY_RE.match(raw_no_nl)
         if m_copy:
             prefix, src, dst = m_copy.group(1), m_copy.group(2), m_copy.group(3)
             out.append(f"{_PATCH_MARKER}posix-copy-command]{nl}")
@@ -1034,17 +1060,20 @@ def setup_project(
     expected_sha256: Optional[str] = None,
     skip_preflight: bool = False,
     preflight_fn: Optional[Callable[..., Any]] = None,
-    country: str = "GHA",
-    start_year: int = 2015,
-    end_year: int = 2050,
-    scenarios: Sequence[str] = ("none", "numtest"),
-    solver: str = "ipopt",
+    country: Optional[str] = None,
+    start_year: Optional[int] = None,
+    end_year: Optional[int] = None,
+    scenarios: Optional[Sequence[str]] = None,
+    solver: Optional[str] = None,
     force: bool = False,
 ) -> ProjectConfig:
     """Initialize a pinned MANAGE-WB project directory cleanly and idempotently.
 
     Preflight checks, archive SHA-256 verification, and safe tar extraction all run
     BEFORE creating or modifying any files in ``project_dir``.
+
+    ``country``, ``start_year``, ``end_year``, ``scenarios`` and ``solver`` go into a new ``manage.toml`` (default: GHA,
+    2015 to 2050, none and numtest, ipopt). An existing one is kept, so a different value here is an error.
     """
     if archive_path is not None and source_dir is not None:
         raise OpenGAMSError("Specify at most one of archive_path or source_dir, not both")
@@ -1054,14 +1083,20 @@ def setup_project(
         raise OpenGAMSError(f"Project path exists and is not a directory: {project_path}")
 
     # Validate default settings up front (zero disk mutation on invalid arguments)
-    default_settings = ManageSettings(
-        country=country,
-        start_year=start_year,
-        end_year=end_year,
-        scenarios=tuple(scenarios),
-        solver=solver,
-        qcp_solver=solver,
-    )
+    chosen: dict[str, Any] = {
+        "country": country, "start_year": start_year, "end_year": end_year,
+        "scenarios": None if scenarios is None else tuple(scenarios), "solver": solver, "qcp_solver": solver,
+    }
+    chosen = {name: value for name, value in chosen.items() if value is not None}
+    default_settings = ManageSettings(**chosen)
+    if (project_path / "manage.toml").is_file():
+        kept = read_manage_toml(project_path / "manage.toml")
+        for name in chosen:
+            if name != "qcp_solver" and getattr(kept, name) != getattr(default_settings, name):
+                raise OpenGAMSError(
+                    f"{project_path / 'manage.toml'} says {name} = {getattr(kept, name)!r}, and setup keeps this file. "
+                    f"Change {name} there, or leave it out here."
+                )
 
     if archive_path is not None:
         arch = Path(archive_path)
@@ -1094,6 +1129,8 @@ def setup_project(
             recorded_commit, recorded_commit_full, source_mode = _detect_source_commit(Path(source_dir))
             recorded_archive_url = None
             _safe_copy_source_dir(Path(source_dir), staged_model)
+            if compute_manifest_sha256(staged_model) == PINNED_FILES_SHA256:
+                recorded_commit, recorded_commit_full, source_mode = PINNED_COMMIT, PINNED_COMMIT_FULL, "source_dir"
         else:
             if archive_path is not None:
                 source_mode = "archive"

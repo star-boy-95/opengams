@@ -846,6 +846,7 @@ def check_run_results(
     reference_macro_tol: float = 1e-4,
     reference_sector_tol: float = 1e-3,
     target_years: Optional[Sequence[str | int]] = None,
+    option_notes: Sequence[str] = (),
     write_json: bool = True,
 ) -> VerificationReport:
     """Run all 5 automated post-run verification checks and produce plain-English caveats.
@@ -1527,6 +1528,7 @@ def check_run_results(
             )
         )
 
+    caveats += [CaveatItem("option_not_used", "warn", "all", note, "Check this option in manage.toml.") for note in option_notes]
     do_not_use_count = sum(1 for c in caveats if c.severity == "do_not_use")
     warn_caveat_count = sum(1 for c in caveats if c.severity == "warn")
     if do_not_use_count or warn_caveat_count:

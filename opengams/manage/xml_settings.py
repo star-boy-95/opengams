@@ -1096,6 +1096,13 @@ def step_gams_args(
     }
 
 
+# What a step sets itself from the settings and the choices for the run
+STEP_GLOBALS = frozenset((
+    "java curdir datdir scrdir task version regname qcpsolver samtol reggtapname bridgefile firstsimyear startyear lastyear "
+    "lastsimyear shk_file nlpsolver outputgdx baufile optdir samfile out"
+).split())
+
+
 def resolve_step_globals(
     settings_or_project: Any,
     step: str,
