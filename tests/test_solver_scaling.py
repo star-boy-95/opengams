@@ -215,10 +215,33 @@ class BuiltinStoppingTests(unittest.TestCase):
         other = replace(point, solver_name="auglag", primal=x[:], model_status=ModelStatus.LOCALLY_OPTIMAL,
                         solve_status=SolveStatus.NORMAL_COMPLETION, iterations=1)
         other.primal[next(v.col for v in p.variables if v.symbol == "y")] = 0.5
-        self.assertTrue(registry._passes_curvature(p, other))
+        # The quadratic in v,w is now positive, but y is still flat.
+        self.assertFalse(registry._passes_curvature(p, other))
         with patch.object(AugmentedLagrangianNLPSolver, "solve", return_value=other):
             confirmed = registry.SolverRegistry()._confirm_refinement(p, IPOPTSolver(), point, ipopt.SolveTimer())
         self.assertIs(confirmed, other)
+
+    def test_confirmation_preserves_refusal_on_flat_directions(self):
+        # At v=s, w=s², t=s³, x=1+s⁶ and y=t/2 the first objective falls by 0.2497*s⁶.
+        for cost, links in (("sqr(y)-y*t", "h..t=e=v*w; g..w=e=sqr(v);"),
+                            ("sqr(y)+sqr(t)", "h..t=e=v*w; g..w=e=sqr(v);"),
+                            ("sqr(y)+sqr(t)", "h..t=e=0; g..w=e=v;")):
+            with self.subTest(cost=cost, links=links):
+                _, r = solve("Positive Variable x; Variables z,y,t,v,w; Equations o,b,h,g; "
+                             f"o..z=e=0.0003*x+{cost}; b..x=g=1+sqr(t); {links} "
+                             "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
+                             "Model m/all/; Solve m using nlp min z;")
+                self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+
+    def test_builtin_curvature_distinguishes_quadratic_and_flat_minima(self):
+        for power in (2, 4):
+            p = run_gams("Variables x,y,z; Equations o,b; o..z=e=0.0003*(1e-6*x+y); "
+                         f"b..1e-6*x+y-1e-8*power(1e-6*x-y,{power})=g=2000; "
+                         "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+            point = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                                0.6, [0.6, 1e9, 1000], duals=[1, 0.0003])
+            with patch.dict("sys.modules", {"numpy": None}):
+                self.assertEqual(registry._passes_curvature(p, point), power == 2)
 
     def test_confirmation_must_resolve_small_quantities(self):
         for q in (1e-5, 2e-5):

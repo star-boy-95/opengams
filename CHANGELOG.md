@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Nonlinear solves now catch wrong optima in badly scaled models, recognize more valid solutions at limits, and report which solve limit stopped a retry.
+- Nonlinear solves catch more wrong optima in badly scaled models, recognize more valid solutions at limits, keep a refusal when a direction is flat, and report which solve limit stopped a retry.
 
 ## [Unreleased]
 

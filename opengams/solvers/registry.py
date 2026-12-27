@@ -145,31 +145,54 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
     from opengams.solvers.relaxation import _eliminate
 
     n = len(free)
-    normals = [{k: a for k, a in enumerate(row) if a} for row in rows]
+    # Project and difference in the same units, including when the quantities differ by orders of magnitude.
+    sizes = [abs(x[j]) or 1.0 for j in free]
+    normals = []
+    for row in rows:
+        norm = max(abs(a * b) for a, b in zip(row, sizes)) or 1.0
+        normals.append({k: a * sizes[k] / norm for k, a in enumerate(row) if a})
     tangent = [_least_squares([float(i == j) for j in range(n)], normals)[0] for i in range(n)]
     eps = math.ulp(1.0) ** (1 / 3)
-    h = []
-    for j in free:
-        step = eps * (abs(x[j]) or 1.0)
+
+    def difference(j: int, size: float, step: float) -> list[float]:
         left, right = x[:], x[:]
-        left[j] -= step
-        right[j] += step
+        left[j] -= size * step
+        right[j] += size * step
         slopes = [(eq.all_slopes(left), eq.all_slopes(right), w) for eq, w in terms if w and not eq.is_linear]
-        h.append([math.fsum(w * (b.get(k, 0.0) - a.get(k, 0.0)) for a, b, w in slopes) / (2 * step) for k in free])
-    if not all(math.isfinite(a) for row in h for a in row):
+        return [s * math.fsum(w * (b.get(k, 0.0) - a.get(k, 0.0)) for a, b, w in slopes) / (2 * step)
+                for k, s in zip(free, sizes)]
+
+    h = []
+    error = [0.0] * n
+    for i, (j, size) in enumerate(zip(free, sizes)):
+        h.append(difference(j, size, eps))
+        # A flat fourth power looks strictly convex at any one step size.
+        for k, (a, b) in enumerate(zip(h[-1], difference(j, size, 2 * eps))):
+            # Bound each uncertain cross term using 2|uv| <= u² + v².
+            error[i] += abs(a - b) / 2
+            error[k] += abs(a - b) / 2
+    if not all(map(math.isfinite, error)) or not all(math.isfinite(a) for row in h for a in row):
         return False
-    margin = eps**2 * n * max(abs(a) for row in h for a in row)
+    scale = max(abs(a) for row in h for a in row) or 1.0
+    for i in range(n):
+        h[i][i] -= eps**2 * n * scale + error[i]
 
     def dot(a: list[float], b: list[float]) -> float:
         return math.fsum(u * v for u, v in zip(a, b))
 
     projected = [[dot(d, row) for row in h] for d in tangent]
-    return _eliminate([[dot(d, row) + (margin if i == j else 0.0)
-                        for j, row in enumerate(projected)] for i, d in enumerate(tangent)])
+    # P H P is zero on constraint normals. Add I - P there before testing strict positivity.
+    matrix = [[dot(d, row) + scale * ((i == j) - d[j])
+               for j, row in enumerate(projected)] for i, d in enumerate(tangent)]
+    # Gradient differences need not be symmetric. Elimination reads only the upper triangle.
+    for i in range(n):
+        for j in range(i):
+            matrix[j][i] = (matrix[i][j] + matrix[j][i]) / 2
+    return _eliminate(matrix) and all(matrix[i][i] > 0 for i in range(n))
 
 
 def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool:
-    """Rule out negative Lagrangian curvature on the tangent space at the point we return."""
+    """Require positive Lagrangian curvature on the tangent space before reversing a refusal."""
     x = result.primal
     free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < x[v.col] < v.upper]
     if not free or problem.is_linear:
@@ -206,7 +229,7 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
         h[r, c] = h[c, r] = system.hessian(np.asarray(x), [w for _, w in terms])
         h = h[np.ix_(free, free)]
         smallest = np.linalg.eigvalsh(tangent @ h @ tangent.T)[0]
-        return bool(smallest >= -eps * np.linalg.norm(h, ord=np.inf))
+        return bool(smallest > eps * np.linalg.norm(h, ord=np.inf))
     except np.linalg.LinAlgError:
         return False
 
