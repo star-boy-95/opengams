@@ -965,6 +965,8 @@ $endif
         root = Path(__file__).resolve().parents[1]
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(self.project)
+        (self.project / "opengams").mkdir()
+        (self.project / "opengams" / "__init__.py").write_text("raise ImportError('another installed version')")
         others = [entry for entry in sys.path if entry and Path(entry).resolve() != root]
         with mock.patch.object(sys, "path", ["", *others]), Workers(self.project, 1, print) as workers:
             workers.add("one", _return, "value")

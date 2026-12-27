@@ -164,7 +164,10 @@ class Workers:
         lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
         os.close(lock[0])
         # Entries relative to the current folder may have changed their meaning since this package was imported.
-        search_path = [*(os.path.abspath(str(entry)) for entry in sys.path), str(Path(__file__).parents[2])]
+        search_path = [os.path.abspath(str(entry)) for entry in sys.path]
+        # This package goes before any other opengams, so that a worker never runs another version.
+        others = (n for n, entry in enumerate(search_path) if os.path.isdir(os.path.join(entry, "opengams")))
+        search_path.insert(next(others, len(search_path)), str(Path(__file__).parents[2]))
         process = subprocess.Popen(
             [sys.executable, *subprocess._args_from_interpreter_flags(),  # type: ignore[attr-defined]
              "-c", _START, lock[1], *search_path],
