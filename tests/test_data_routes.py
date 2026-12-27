@@ -218,7 +218,7 @@ class RefuseTest(LoadCase):
             self.each_gives([("a",)], {("a",): 2.0}, merged, names, off=True, merge=True)
 
     def test_domains(self):
-        self.write("Set j / b, 'B', 'é', 'É' /; Parameter p(*) / b 1, 'é' 2, 'É' 3 /;", "p")
+        self.write("Set j / b, 'é', 'É' /; Parameter p(*) / b 1, 'é' 2, 'É' 3 /;", "p")
         declared = "Set s / B, 'É' /; Parameter p(s);"
         self.each_refuses("Domain violation.*'é'", declared, ["p"], check=True)
         self.each_gives([("b",), ("É",)], {("b",): 1.0, ("É",): 3.0}, declared, ["p"], skip=["load_ogdx"])

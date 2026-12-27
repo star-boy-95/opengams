@@ -286,7 +286,7 @@ class LateDomainTests(WorkDir):
             for mode in ("", "$onmulti", "$onmultir"):
                 with self.subTest(first=first, second=second, mode=mode):
                     runtime = GAMSRuntime(base_dir=str(self.dir))
-                    with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension"):
+                    with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension|'p' already got its data"):
                         runtime.run_source("\n".join(("Set i / u, v /, m(i,i) / u.v /;", first, mode, second)))
                     if "p('v')" in first:
                         self.assertEqual(runtime.ctx.params["p"].values, {("v",): 7.0})

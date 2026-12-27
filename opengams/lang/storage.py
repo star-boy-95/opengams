@@ -13,6 +13,9 @@ from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
 from opengams.lang.arith import sub
 
+FIELD_NAMES = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
+
+
 def subkey(positions: tuple[int, ...]) -> Callable[[Key], Key]:
     """Function that takes the labels at ``positions`` out of a key, always as a tuple."""
     if not positions:
@@ -453,6 +456,13 @@ class EqSymbol(_Levels):
 
     def __post_init__(self) -> None:
         self._make_fields(0.0, 0.0)
+        # Assigning the default leaves no sparse record but still overrides declaration data.
+        self.written = {attr: Field(0.0) for attr in FIELD_NAMES}
+        self.solved: set[Key] = set()
+        self.loaded: set[Key] = set()
+
+    def has_result(self, attr: str, key: Key) -> bool:
+        return key in self.loaded or (attr != "scale" and key in self.solved) or bool(self.written[attr][key])
 
     @property
     def type_letter(self) -> str:
