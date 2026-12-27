@@ -68,6 +68,14 @@ def _lock(descriptor: int) -> Optional[int]:
     return descriptor
 
 
+def _is_free(lock: Path) -> bool:
+    with suppress(FileNotFoundError):
+        if (descriptor := _lock(os.open(lock, os.O_RDWR))) is None:
+            return False
+        os.close(descriptor)
+    return True
+
+
 def _lock_run(run_dir: Path) -> Optional[Callable[[], Any]]:
     """Take a run. Returns what gives it up again, or None if another call has it."""
     if os.name != "nt":
@@ -187,8 +195,7 @@ def hold_run(run_dir: Path, jobs: int = 1, seconds: float = 30.0) -> Iterator[Ca
         deadline = time.monotonic() + seconds
         for name in left:
             while name.endswith(".lock"):
-                if (free := _lock(os.open(folder / name, os.O_RDWR))) is not None:
-                    os.close(free)
+                if _is_free(folder / name):
                     break
                 if time.monotonic() > deadline:
                     raise runner.RunnerError(
@@ -237,7 +244,7 @@ class Workers:
         self.folder = run_dir / FOLDER  # removed by the caller, who holds the run
         self._jobs = jobs
         self._on_event = on_event
-        self._waiting: deque[tuple[str, bytes]] = deque()
+        self._waiting: deque[tuple[str, Path, bytes]] = deque()
         self._busy: dict[str, subprocess.Popen[bytes]] = {}
         self._outcomes: dict[str, tuple[str, Any]] = {}
         self._messages: queue.SimpleQueue[tuple[str, str, Any]] = queue.SimpleQueue()
@@ -245,6 +252,7 @@ class Workers:
         self._interrupted = self._stopped = False
         self._ending = threading.RLock()  # no worker is reaped while `_stop` uses its number
         self._caller_handler: Any = None
+        self._endings: list[int] = []  # signals that end this process unless they are handled
 
     def __enter__(self) -> Workers:
         self.folder.mkdir(exist_ok=True)
@@ -259,6 +267,12 @@ class Workers:
         self._waiting.clear()  # at once: handling the interrupt can take a while
         self._caller_handler(number, frame)  # raises KeyboardInterrupt, unless the caller has set another one
 
+    def _end(self, number: int, frame: Any) -> None:
+        """End the workers and this process, but clean up first."""
+        self._interrupted = True
+        self._stop()
+        raise KeyboardInterrupt(signal.Signals(number).name)
+
     def _stop(self) -> None:
         self._stopped = True  # first, for a worker that is being started right now
         self._waiting.clear()
@@ -269,13 +283,17 @@ class Workers:
     def add(self, name: str, function: Callable[..., Any], *args: Any) -> None:
         scratch = Path(self._scratch.name) / str(len(self._waiting))
         level = logging.getLogger("opengams").getEffectiveLevel()
-        self._waiting.append((name, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
+        self._waiting.append((name, scratch, pickle.dumps((level, preprocessor.scratch_dir(), scratch, function, args))))
 
     def start(self) -> None:
-        # Python allows this only in the main thread. A caller that ignores Ctrl-C has no function here.
-        if threading.current_thread() is threading.main_thread() and callable(signal.getsignal(signal.SIGINT)):
-            self._caller_handler = signal.getsignal(signal.SIGINT)
-            signal.signal(signal.SIGINT, self._interrupt)
+        if threading.current_thread() is threading.main_thread():  # Python allows this only there
+            if callable(signal.getsignal(signal.SIGINT)):  # not if the caller ignores Ctrl-C
+                self._caller_handler = signal.getsignal(signal.SIGINT)
+                signal.signal(signal.SIGINT, self._interrupt)
+            for number in (signal.SIGTERM, getattr(signal, "SIGHUP", signal.SIGTERM)):
+                if signal.getsignal(number) == signal.SIG_DFL:
+                    self._endings.append(number)
+                    signal.signal(number, self._end)
         # Only these threads start and end workers, so Ctrl-C, which reaches the main thread, never loses one.
         for _ in range(min(self._jobs, len(self._waiting))):
             self._threads.append(threading.Thread(target=self._work, daemon=True))
@@ -295,24 +313,32 @@ class Workers:
             return value
         raise _restore(*value)
 
+    def finished(self) -> dict[str, Any]:
+        """What functions returned whose result nobody has asked for."""
+        return {name: value for name, (kind, value) in self._outcomes.items() if kind == "done"}
+
     def _work(self) -> None:
         while True:
             try:
-                name, task = self._waiting.popleft()
+                name, scratch, task = self._waiting.popleft()
             except IndexError:
                 return
+            # Never the name of an earlier one, which a program in the background can still hold.
+            lock = self.folder / f"{scratch.parent.name}-{scratch.name}.lock"
             try:
-                kind, value = self._run(name, task)
+                kind, value = self._run(name, lock, task)
             except Exception as exc:  # the worker could not be started
                 kind, value = "failed", _pack(exc)
+            finally:
+                # The programs that a worker left in the background can still need the copy; they hold its lock.
+                if _is_free(lock):
+                    shutil.rmtree(scratch, ignore_errors=True)
             if kind == "failed":
                 self._waiting.clear()
             self._messages.put((name, kind, value))
 
-    def _run(self, name: str, task: bytes) -> tuple[str, Any]:
-        descriptor, lock = tempfile.mkstemp(suffix=".lock", dir=self.folder)
-        with os.fdopen(descriptor, "w") as stream:
-            stream.write(name)
+    def _run(self, name: str, lock: Path, task: bytes) -> tuple[str, Any]:
+        lock.write_text(name)
         # Entries relative to the current folder may have changed their meaning since this package was imported.
         search_path = [os.path.abspath(str(entry)) for entry in sys.path]
         # This package goes before any other opengams, so that a worker never runs another version.
@@ -320,7 +346,7 @@ class Workers:
         search_path.insert(next(others, len(search_path)), str(Path(__file__).parents[2]))
         process = subprocess.Popen(
             [sys.executable, *subprocess._args_from_interpreter_flags(),  # type: ignore[attr-defined]
-             "-c", _START, lock, *search_path],
+             "-c", _START, str(lock), *search_path],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, **_OWN_GROUP,
             env={**os.environ, **dict.fromkeys(runner._SINGLE_THREAD_ENV_VARS, "1")},
         )
@@ -378,7 +404,7 @@ class Workers:
             self._waiting.clear()
             self._on_event = lambda event: None
             if self._busy and not self._stopped:
-                logger.warning("Waiting for %s to finish. Press Ctrl-C to stop now.", ", ".join(sorted(self._busy)))
+                logger.warning("Waiting for %s to finish; the results are kept. Press Ctrl-C to stop now.", ", ".join(sorted(self._busy)))
             while any(thread.is_alive() for thread in self._threads) or not self._messages.empty():
                 self._handle_message()
         except BaseException:
@@ -390,6 +416,8 @@ class Workers:
         finally:
             if self._caller_handler and signal.getsignal(signal.SIGINT) == self._interrupt:
                 signal.signal(signal.SIGINT, self._caller_handler)
+            for number in self._endings:
+                signal.signal(number, signal.SIG_DFL)
             self._scratch.cleanup()
 
 

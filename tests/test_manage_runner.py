@@ -27,9 +27,11 @@ from typing import Any, Iterator
 from unittest import mock
 
 from opengams._version import __version__
+from opengams.cli import main
 from opengams.errors import EvaluationError, OpenGAMSError, SourceOrigin
 from opengams.gdx.binary import GdxFile
 from opengams.ir import OptimizationProblem, SolveResult
+from opengams.lang import external
 from opengams.manage.provenance import (
     PROVENANCE_FILENAME,
     load_provenance,
@@ -57,7 +59,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
-from opengams.manage.workers import FOLDER, Workers, _programs, copy_scratch, hold_run
+from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, copy_scratch, hold_run
 from opengams.solvers.registry import solve_problem
 
 
@@ -671,6 +673,11 @@ def _make_folder(folder: Path, on_event: Any) -> None:
         time.sleep(0.01)
 
 
+def _leave_a_program(folder: Path, on_event: Any) -> None:
+    code = "import os, sys, time\nfor _ in range(6000):\n    os.path.exists(sys.argv[1]) and sys.exit()\n    time.sleep(0.01)"
+    subprocess.Popen([sys.executable, "-c", code, str(folder.parent / "end")], pass_fds=external.KEPT_OPEN)
+
+
 def _end_after_the_result(how: str, on_event: Any) -> str:
     atexit.register(os._exit, 3) if how == "exit" else atexit.register(os.kill, os.getpid(), 9)
     return "result"
@@ -1132,7 +1139,7 @@ $endif
         self._ctrl_c(run)
         assert run.stderr is not None
         message = next(line for line in run.stderr if line.startswith("Waiting for"))
-        self.assertIn("scenario:one, scenario:two to finish", message)
+        self.assertIn("scenario:one, scenario:two to finish; the results are kept", message)
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
         self.assertIn("stopped\n", run.stderr)
@@ -1166,8 +1173,8 @@ $endif
 """)
         run_one = Workers._run
 
-        def run_and_signal(workers: Workers, name: str, task: bytes) -> tuple[str, Any]:
-            outcome = run_one(workers, name, task)
+        def run_and_signal(workers: Workers, name: str, *rest: Any) -> tuple[str, Any]:
+            outcome = run_one(workers, name, *rest)
             if name == "scenario:numtest":
                 (self.project / "dead").touch()  # the first scenario still runs when the second one dies
             return outcome
@@ -1491,7 +1498,7 @@ $endif
             self.assertEqual((report["num_perturbations"], report["epsilon"], report["threshold"]), (1, 0.05, 0.2))
             self.assertIsNotNone(result.sam_sensitivity)
             finished = json.loads((run_dir / STATE_FILENAME).read_text())
-            self.assertNotIn("unfinished_sensitivity", finished)
+            self.assertNotIn("unfinished", finished)
             self.assertIsNone(run_project(self.project, resume_dir=run_dir, jobs=jobs, **options).sam_sensitivity)
 
             def alone() -> None:
@@ -1502,7 +1509,7 @@ $endif
             for _ in range(2):
                 with mock.patch.object(runner, "_atomic_write_json", stop_at_report), self.assertRaises(KeyboardInterrupt):
                     alone()
-                self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "running")
+                self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")
             alone()
             self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text()), before)
 
@@ -1510,22 +1517,107 @@ $endif
         full = OSError(errno.ENOSPC, "No space left on device")
         with mock.patch.object(Path, "touch", side_effect=full), self.assertRaisesRegex(OSError, "No space left"):
             run_project(self.project, scenarios=("one",), **self.options)
-        opened = []
-        fdopen = os.fdopen
+        with mock.patch("os.listdir", side_effect=OSError(errno.EMFILE, "Too many open files")):
+            with self.assertRaisesRegex(OSError, "Too many open files"):
+                run_project(self.project, scenarios=("one",), **self.options)
+        self.assertEqual(list((self.project / "runs").iterdir()), [])
 
-        def no_space(descriptor: int, *args: Any, **options: Any) -> Any:
-            opened.append(fdopen(descriptor, *args, **options))
-            stream = mock.MagicMock(wraps=opened[0])
-            stream.__enter__.return_value.write.side_effect = full
-            stream.__exit__.side_effect = lambda *_: opened[0].close()
-            return stream
+    def test_interrupted_write_leaves_no_file(self) -> None:
+        from opengams.manage import runner
 
-        with self._workers() as workers, mock.patch("opengams.manage.workers.os.fdopen", no_space):
+        with mock.patch("json.dump", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            runner._atomic_write_json(self.project / "new" / "state.json", {})
+        self.assertEqual(list((self.project / "new").iterdir()), [])
+
+    def test_ctrl_c_keeps_the_scenarios_that_were_running(self) -> None:
+        run, _ = self._start_blocked_run()
+        self._ctrl_c(run)
+        assert run.stderr is not None
+        next(line for line in run.stderr if line.startswith("Waiting for"))
+        (self.project / "go").touch()
+        run.communicate(timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        run_dir, = (self.project / "runs").iterdir()
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        statuses = [state["steps"][f"scenario:{name}"]["status"] for name in ("one", "two", "three")]
+        self.assertEqual((state["status"], statuses), ("interrupted", ["completed", "completed", "pending"]))
+        provenance = json.loads((run_dir / PROVENANCE_FILENAME).read_text())
+        self.assertEqual(provenance["steps"]["scenario:two"]["status"], "completed")
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **dict(self.options, to_year=2015))
+        self.assertEqual([resumed.steps[f"scenario:{name}"].resumed_from_checkpoint for name in ("one", "two", "three")],
+                         [True, True, False])
+        self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
+
+    @unittest.skipIf(os.name == "nt", "Windows ends a process without asking it")
+    def test_a_run_that_is_told_to_end_cleans_up(self) -> None:
+        for number in (signal.SIGTERM, signal.SIGHUP):
+            with self.subTest(number):
+                run, pids = self._start_blocked_run()
+                os.kill(run.pid, number)
+                run.communicate(timeout=60)
+                self.assertNotEqual(run.returncode, 0)
+                self._wait_until(lambda: not any(map(self._alive, pids)))
+                self.assertEqual(list((self.project / "temporary").glob("opengams-*")), [])
+                run_dir, = (self.project / "runs").iterdir()
+                state = json.loads((run_dir / STATE_FILENAME).read_text())
+                self.assertEqual((state["status"], state["error"]), ("interrupted", number.name))
+                self.assertFalse((run_dir / FOLDER).exists())
+                shutil.rmtree(self.project / "runs")
+                shutil.rmtree(self.project / "temporary")
+                for path in self.project.glob("*.pids"):
+                    path.unlink()
+
+    @unittest.skipIf(os.name == "nt", "Windows has no SIGHUP")
+    def test_signals_that_the_caller_handles_stay_with_the_caller(self) -> None:
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as nohup does
+        with self._workers() as workers:
             workers.add("one", print)
             workers.start()
-            with self.assertRaisesRegex(OSError, "No space left"):
-                workers.result("one")
-        self.assertTrue(opened[0].closed)
+            self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+            self.assertNotEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+        self.assertEqual(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        self.assertEqual(signal.getsignal(signal.SIGTERM), signal.SIG_DFL)
+
+    def test_copies_of_the_scratch_folder_go_with_their_worker(self) -> None:
+        with self._workers() as workers:
+            for name in ("first", "second", "third"):
+                workers.add(name, _leave_a_program if name == "second" else _make_folder, self.project / name)
+            (self.project / "go").touch()
+            workers.start()
+            for name in ("first", "second", "third"):
+                workers.result(name)
+            for thread in workers._threads:
+                thread.join()
+            left = [path.name for path in Path(workers._scratch.name).iterdir()]
+            (self.project / "end").touch()
+            self._wait_until(lambda: all(map(_is_free, workers.folder.glob("*.lock"))))
+        # Windows ends such a program with its worker unless the worker lets it go, and it holds no lock there.
+        self.assertEqual(left, [] if os.name == "nt" else ["1"])
+
+    def test_what_a_run_was_asked_for_is_finished_by_a_plain_resume(self) -> None:
+        from opengams.manage import runner
+
+        reference = self.project / "reference"
+        reference.mkdir()
+        options = dict(self.options, to_year=2015)
+        for error, status in ((KeyboardInterrupt, "interrupted"), (MemoryError, "failed")):
+            with mock.patch.object(runner, "_invoke_reports", side_effect=error), self.assertRaises(error):
+                run_project(self.project, scenarios=(), reference_dir=reference, **options)
+            run_dir = max((self.project / "runs").iterdir(), key=lambda path: path.stat().st_ctime_ns)
+            state = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertEqual((state["status"], state["error"]), (status, error.__name__))
+            with mock.patch.object(runner, "_invoke_reports", wraps=runner._invoke_reports) as reports:
+                run_project(self.project, resume_dir=run_dir, **options)
+                run_project(self.project, resume_dir=run_dir, **options)  # it is complete now
+            self.assertEqual([call.kwargs["reference_dir"] for call in reports.call_args_list], [reference.resolve(), None])
+            state = json.loads((run_dir / STATE_FILENAME).read_text())
+            self.assertEqual((state["status"], state.keys() & {"error", "unfinished"}), ("completed", set()))
+
+    def test_cli_reports_a_lack_of_memory_in_one_line(self) -> None:
+        with mock.patch("opengams.manage.runner.run_project", side_effect=MemoryError):
+            with contextlib.redirect_stderr(io.StringIO()) as output:
+                self.assertEqual(main(["manage", "run", str(self.project)]), 2)
+        self.assertEqual(output.getvalue(), "OpenGAMS Error: not enough memory\n")
 
     def test_unreadable_lock_folder_is_not_taken_for_empty(self) -> None:
         (self.project / FOLDER).mkdir()
@@ -1686,7 +1778,7 @@ $endif
                 self.assertRaises(KeyboardInterrupt),
             ):
                 run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
-            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "running")  # not completed any more
+            self.assertEqual(json.loads((run_dir / STATE_FILENAME).read_text())["status"], "interrupted")  # not completed any more
             resumed = run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
             self.assertTrue(all(step.resumed_from_checkpoint for step in resumed.steps.values()))
             repeated.append(files(run_dir))
@@ -1752,7 +1844,11 @@ $endif
             run_project(self.project, scenarios=("numtest", "extra"), jobs=2,
                         progress_callback=interrupt, **self.options)
         (run_dir,) = (self.project / "runs").iterdir()
-        self._assert_parallel_resume(run_dir, "interrupted")
+        state = json.loads((run_dir / STATE_FILENAME).read_text())
+        self.assertEqual((state["status"], state["steps"]["scenario:numtest"]["status"]), ("interrupted", "completed"))
+        resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **self.options)
+        self.assertEqual((resumed.status, list(resumed.scenario_gdxs)), ("completed", ["numtest", "extra"]))
+        self.assertTrue(resumed.steps["scenario:numtest"].resumed_from_checkpoint)
 
     def _assert_parallel_resume(self, run_dir: Path, status: str) -> None:
         state = json.loads((run_dir / STATE_FILENAME).read_text())

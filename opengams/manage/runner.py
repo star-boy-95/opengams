@@ -310,10 +310,18 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
             json.dump(payload, handle, indent=2, sort_keys=True)
             handle.write("\n")
         os.replace(tmp_path, target)
-    except Exception:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _record_end(state: dict[str, Any], save_state: Callable[[], None], kind: Any, exc: Any, trace: Any) -> None:
+    """Exit function for an ``ExitStack``: a run that was stopped is not running any more."""
+    if kind and state.get("status") == "running":
+        state["status"] = "interrupted" if issubclass(kind, KeyboardInterrupt) else "failed"
+        state["error"] = str(exc) or kind.__name__
+        with suppress(Exception):  # the reason why it stopped is more important
+            save_state()
 
 
 @contextmanager
@@ -547,19 +555,28 @@ def _copy_clean_workspace(src_dir: Path, dst_dir: Path) -> None:
 def _check_scenario_names(runs_dir: Path, names: Sequence[str]) -> None:
     """Refuse names that this disk or system cannot use, before there is a run folder."""
     runs_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix=".opengams-names-", dir=runs_dir) as probe:
+    probe = Path(tempfile.mkdtemp(prefix=".opengams-names-", dir=runs_dir))
+    try:
         for name in names:
             usable = False
+            folder, file = probe / name, probe / f"scenario_{name}.gdx"
             try:
-                (Path(probe) / "folders" / name).mkdir(parents=True, exist_ok=True)
-                (Path(probe) / f"scenario_{name}.gdx").touch()
-                made = os.listdir(Path(probe) / "folders")  # Windows drops a final dot
-                usable = name.lower() in map(str.lower, made)
+                folder.mkdir()
+                usable = name.lower() in map(str.lower, os.listdir(probe))  # Windows drops a final dot
+                folder.rmdir()
+                file.touch()
             except OSError as exc:
                 if exc.errno in (errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EMFILE, errno.ENFILE):
                     raise  # not because of the name
+                usable = False
+            finally:  # one by one: to remove a whole folder, it has to be opened
+                for remove in (folder.rmdir, file.unlink):
+                    with suppress(OSError):
+                        remove()
             if not usable:
                 raise RunnerError(f"Scenario name {name!r} cannot be a file name here. Choose a shorter or simpler one.")
+    finally:
+        probe.rmdir()
 
 
 def _detect_step_entry_file(workdir: Path, step_kind: str) -> Optional[str]:
@@ -1613,12 +1630,11 @@ _Function = TypeVar("_Function", bound=Callable[..., Any])
 
 
 def _holds_run(function: _Function) -> _Function:
-    """Every public call holds the run it works on, from its call of ``_hold`` until it returns."""
+    """Every public call holds the run it works on, until it returns: it enters ``hold_run`` in ``_stack``."""
     @wraps(function)
     def call(*args: Any, **options: Any) -> Any:
         with ExitStack() as stack:
-            options.setdefault("_hold", lambda *run: stack.enter_context(hold_run(*run)))
-            return function(*args, **options)
+            return function(*args, _stack=stack, **options)
 
     return call  # type: ignore[return-value]
 
@@ -1642,7 +1658,8 @@ def run_sam_sensitivity(
     progress_callback: Optional[Callable[[ProgressEvent], Any]] = None,
     run_id: str = "",
     jobs: int = 1,
-    _hold: Any = None,
+    _stack: Any = None,
+    _check_folder: Any = None,
 ) -> SamSensitivityReport:
     """Probe flat-valley SAM sensitivity with deterministic near-optimal perturbations.
 
@@ -1655,7 +1672,7 @@ def run_sam_sensitivity(
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
     rdir.mkdir(parents=True, exist_ok=True)
-    check_folder = _hold(rdir, jobs)
+    check_folder = _check_folder or _stack.enter_context(hold_run(rdir, jobs))
     proj_info = _resolve_project_info(project_dir)
     state: Any = None
     with suppress(OSError, ValueError):
@@ -1671,7 +1688,9 @@ def run_sam_sensitivity(
         save(SENSITIVITY_FILENAME, report.to_dict())
         if finished:
             state.pop("status_before_sensitivity", None)
-            save(STATE_FILENAME, {**state, "status": "completed"})
+            state.pop("error", None)
+            state["status"] = "completed"
+            save(STATE_FILENAME, state)
 
     base_gdx_path = Path(baseline_gdx).resolve()
     if not base_gdx_path.is_file():
@@ -1718,7 +1737,9 @@ def run_sam_sensitivity(
     )
 
     if finished:  # not while its draws change
-        save(STATE_FILENAME, {**state, "status": "running", "status_before_sensitivity": "completed"})
+        state.update(status="running", status_before_sensitivity="completed")
+        save(STATE_FILENAME, state)
+        _stack.push(partial(_record_end, state, partial(save, STATE_FILENAME, state)))
 
     sens_root = rdir / "sensitivity"
     sens_root.mkdir(parents=True, exist_ok=True)
@@ -1953,7 +1974,7 @@ def run_project(
     sensitivity_threshold: float = DEFAULT_SENSITIVITY_THRESHOLD,
     sensitivity_perturbations: int = DEFAULT_SENSITIVITY_PERTURBATIONS,
     sensitivity_epsilon: float = DEFAULT_SENSITIVITY_EPSILON,
-    _hold: Any = None,
+    _stack: Any = None,
 ) -> RunResult:
     """Execute a MANAGE project end-to-end inside a fresh immutable run folder (or resume one)."""
     _validate_jobs(jobs)
@@ -1981,7 +2002,7 @@ def run_project(
         state_path = cand_resume / STATE_FILENAME
         if not cand_resume.is_dir() or not state_path.is_file() or state_path.is_symlink():
             raise RunnerError(f"Cannot resume: missing run directory or {STATE_FILENAME} in {resume_dir}")
-        check_folder = _hold(cand_resume, jobs)
+        check_folder = _stack.enter_context(hold_run(cand_resume, jobs))
         try:
             loaded_state = json.loads(state_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -2025,12 +2046,11 @@ def run_project(
         eff_sam_raw: Optional[Union[Path, str]] = orig_sam_path
 
         resume_state.pop("status_before_sensitivity", None)
-        unfinished = resume_state.get("unfinished_sensitivity")
-        if not sam_sensitivity and isinstance(unfinished, dict):
+        unfinished = resume_state.get("unfinished") or {}
+        reference_dir = reference_dir or unfinished.get("reference_dir")
+        if not sam_sensitivity and unfinished.get("sam_sensitivity"):
             sam_sensitivity = True
-            sensitivity_threshold = unfinished["threshold"]
-            sensitivity_perturbations = unfinished["num_perturbations"]
-            sensitivity_epsilon = unfinished["epsilon"]
+            sensitivity_threshold, sensitivity_perturbations, sensitivity_epsilon = unfinished["sam_sensitivity"]
     else:
         eff_country = country if country is not None else project.country
         eff_to_year = to_year if to_year is not None else project.end_year
@@ -2093,15 +2113,17 @@ def run_project(
         check_folder()
         _atomic_write_json(run_dir / STATE_FILENAME, state)
 
-    sensitivity_to_do = {} if not sam_sensitivity else {"unfinished_sensitivity": {  # until the run is complete
-        "threshold": sensitivity_threshold, "num_perturbations": sensitivity_perturbations, "epsilon": sensitivity_epsilon,
-    }}
+    # What was asked for besides the steps, for a resume of a run that did not get there
+    unfinished = {
+        "sam_sensitivity": [sensitivity_threshold, sensitivity_perturbations, sensitivity_epsilon] if sam_sensitivity else None,
+        "reference_dir": str(resolved_ref) if resolved_ref else None,
+    }
 
     # 7. Allocate fresh immutable run folder OR verify existing workspace for --resume
     run_started_perf = time.perf_counter()
     if resolved_resume_dir is not None and resume_state is not None:
         run_dir = resolved_resume_dir
-        state = {**resume_state, **sensitivity_to_do}
+        state = {**resume_state, "unfinished": unfinished}
         run_id = str(state.get("run_id") or run_dir.name)
         created_at = str(state.get("created_at") or _utc_now_iso())
         prior_manifest = state.get("manifest_sha256")
@@ -2137,7 +2159,7 @@ def run_project(
         _check_scenario_names(project.runs_dir, safe_scenarios)
         run_id, run_dir = _create_immutable_run_dir(project.runs_dir, safe_country)
         try:
-            check_folder = _hold(run_dir, jobs)
+            check_folder = _stack.enter_context(hold_run(run_dir, jobs))
         except BaseException:
             with suppress(OSError):
                 run_dir.rmdir()
@@ -2161,10 +2183,11 @@ def run_project(
             "manifest_sha256": live_manifest_sha256,
             "workspace_manifest_sha256": ws_hash,
             "steps": {name: {"step": name, "status": "pending"} for name, _, _ in step_plan},
-            **sensitivity_to_do,
+            "unfinished": unfinished,
         }
         save_state()
 
+    _stack.push(partial(_record_end, state, save_state))
     logs_dir = run_dir / "logs"
     outputs_dir = run_dir / "outputs"
     logs_dir.mkdir(parents=True, exist_ok=True)
@@ -2292,8 +2315,45 @@ def run_project(
         parallel_pct = min(100.0, (total_steps - len(parallel_scenarios)) * span + sum(contributions.values()))
         _emit_progress(progress_callback, replace(event, pct=parallel_pct))
 
+    def current_provenance(sensitivity: Optional[SamSensitivityReport] = None) -> dict[str, Any]:
+        return build_provenance(
+            run_id=run_id,
+            project_dir=proj_path,
+            pinned_commit=project.pinned_commit,
+            manifest_sha256=live_manifest_sha256,
+            input_hashes=input_hashes,
+            settings=resolved_settings,
+            steps={k: v.to_dict() for k, v in step_results.items()},
+            created_at=created_at,
+            applied_patches=project.applied_patches,
+            source_mode=project.source_mode,
+            ipopt_info=ipopt_info,
+            sam_sensitivity=sensitivity.to_dict() if sensitivity else None,
+        )
+
+    def record_completed(step_name: str, result: StepResult, completed_event: Optional[ProgressEvent]) -> None:
+        step_results[step_name] = result
+        state_steps[step_name] = {**result.to_dict(), "completed_at": _utc_now_iso()}
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
+        state["updated_at"] = _utc_now_iso()
+        save_state()
+        if completed_event is not None:
+            parallel_progress(completed_event)
+
+    def keep_finished(kind: Any, exc: Any, trace: Any) -> None:
+        """After Ctrl-C, ``Workers`` has waited for the running scenarios: a resume need not repeat them."""
+        if workers is None or not kind or not issubclass(kind, KeyboardInterrupt):
+            return
+        finished = workers.finished()
+        for step_name in (name for _, name, _ in parallel_scenarios if name in finished):
+            result, completed_event = finished[step_name]
+            _publish_worker_files(result, run_dir)
+            record_completed(step_name, result, completed_event)
+            write_provenance(run_dir, current_provenance())
+
     workers: Optional[Workers] = None
     with ExitStack() as stack:
+        stack.push(keep_finished)
         for idx, (step_name, step_kind, scenario_name) in enumerate(step_plan, start=1):
             prior = completed_checkpoint(step_name)
             if prior is not None:
@@ -2394,21 +2454,11 @@ def run_project(
                         **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
                         progress_callback=progress_callback,
                     )
-                step_results[step_name] = sres
                 if step_kind == "baseline" and out_gdx is not None:
                     baseline_gdx = out_gdx
                 elif step_kind == "scenario" and scenario_name and out_gdx is not None:
                     scenario_gdxs[scenario_name] = out_gdx
-
-                state_steps[step_name] = {
-                    **sres.to_dict(),
-                    "completed_at": _utc_now_iso(),
-                }
-                state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
-                state["updated_at"] = _utc_now_iso()
-                save_state()
-                if completed_event is not None:
-                    parallel_progress(completed_event)
+                record_completed(step_name, sres, completed_event)
             except BaseException as exc:
                 is_interrupt = isinstance(exc, KeyboardInterrupt)
                 final_status = "interrupted" if is_interrupt else "failed"
@@ -2436,20 +2486,7 @@ def run_project(
                 save_state()
 
                 # Persist partial provenance even on failure / interruption (preserving solve records!)
-                partial_prov = build_provenance(
-                    run_id=run_id,
-                    project_dir=proj_path,
-                    pinned_commit=project.pinned_commit,
-                    manifest_sha256=live_manifest_sha256,
-                    input_hashes=input_hashes,
-                    settings=resolved_settings,
-                    steps={k: v.to_dict() for k, v in step_results.items()},
-                    created_at=created_at,
-                    applied_patches=project.applied_patches,
-                    source_mode=project.source_mode,
-                    ipopt_info=ipopt_info,
-                )
-                write_provenance(run_dir, partial_prov)
+                write_provenance(run_dir, current_provenance())
                 _emit_progress(
                     progress_callback,
                     ProgressEvent(
@@ -2501,24 +2538,11 @@ def run_project(
                 progress_callback=progress_callback,
                 run_id=run_id,
                 jobs=jobs,
-                _hold=lambda *_: check_folder,  # held already
+                _check_folder=check_folder,  # held already
             )
 
     # 7. Write full provenance.json
-    provenance = build_provenance(
-        run_id=run_id,
-        project_dir=proj_path,
-        pinned_commit=project.pinned_commit,
-        manifest_sha256=live_manifest_sha256,
-        input_hashes=input_hashes,
-        settings=resolved_settings,
-        steps={k: v.to_dict() for k, v in step_results.items()},
-        created_at=created_at,
-        applied_patches=project.applied_patches,
-        source_mode=project.source_mode,
-        ipopt_info=ipopt_info,
-        sam_sensitivity=sensitivity_report.to_dict() if sensitivity_report else None,
-    )
+    provenance = current_provenance(sensitivity_report)
     provenance_path = write_provenance(run_dir, provenance)
 
     # 8. Invoke automated checks and reports with explicit target_years
@@ -2570,7 +2594,7 @@ def run_project(
 
     state["status"] = final_status
     state.pop("error", None)  # of an earlier attempt
-    state.pop("unfinished_sensitivity", None)
+    state.pop("unfinished", None)
     state["completed_at"] = _utc_now_iso()
     state["updated_at"] = _utc_now_iso()
     state["baseline_gdx"] = str(baseline_gdx) if baseline_gdx else None
