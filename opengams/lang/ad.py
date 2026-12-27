@@ -1169,6 +1169,5 @@ def format_affine_equation(
     if len(items) > max_terms:
         parts.append(f" + ... ({len(items) - max_terms} more terms)")
     lhs_str = "".join(parts) if parts else "0"
-    rhs_clean = 0.0 if abs(rhs) < 1e-15 else rhs
-    rhs_str = repr(rhs_clean) if full_precision else f"{rhs_clean:g}"
+    rhs_str = repr(rhs) if full_precision else f"{0.0 if abs(rhs) < 1e-15 else rhs:g}"
     return f"{lhs_str} {sense} {rhs_str}"

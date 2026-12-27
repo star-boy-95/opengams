@@ -209,6 +209,8 @@ class PreprocessedSource:
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
     # Unique elements the source introduces, in order: lower case -> spelling
     labels: Callable[[], dict[str, str]] = dict
+    first_labels: Callable[[Iterable[tuple[tuple[int, int], str]]], dict[str, str]] = dict  # see SymbolScanner
+    names: Callable[[], dict[str, str]] = dict  # the same for declared symbols
 
     @property
     def pending(self) -> list[CompileAction]:
@@ -321,7 +323,8 @@ class Preprocessor:
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self._scanner = SymbolScanner()
-        self._unscanned: list[tuple[str, tuple[Any, bool, bool]]] = []  # code and states of $onMulti, $onDelim, $onEps
+        # Line number, code and states of $onMulti, $onDelim, $onEps
+        self._unscanned: list[tuple[int, str, tuple[Any, bool, bool]]] = []
         self.modes: dict[str, Any] = {}
         self.eolcom: Optional[str] = None  # active marker
         self.eolcom_marker = "!!"
@@ -350,6 +353,8 @@ class Preprocessor:
             self._close_gdx("gdxin")
         self.frames.pop()
         self.result.labels = lambda: self.symbols.labels
+        self.result.first_labels = lambda literals: self.symbols.first_labels(literals)
+        self.result.names = lambda: self.symbols.spelled
         self.result.text = "\n".join(self.out)
         self.result.eolcom = self.eolcom
         return self.result
@@ -404,13 +409,13 @@ class Preprocessor:
         self.result.source_map.origins.append(self._origin())
         if text and is_gams:
             get = self.modes.get
-            self._unscanned.append((text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
+            self._unscanned.append((len(self.out), text, (get("multi", False), bool(get("delim")), bool(get("eps")))))
 
     @property
     def symbols(self) -> SymbolScanner:
         """What the code emitted so far declares; scanned only when something asks."""
-        for text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
-            self._scanner.feed(text)
+        for number, text, (self._scanner.multi, self._scanner.delim, self._scanner.eps) in self._unscanned:
+            self._scanner.feed(text, number=number)
         self._unscanned.clear()
         return self._scanner
 
@@ -514,7 +519,8 @@ class Preprocessor:
                     end[1].lower() == "pause", outputs,
                 )
                 # What the symbol scanner should see: outputs count as assigned
-                self._unscanned.append(("".join(f"; {item.target} = 0" for item in outputs) + ";", (False, False, False)))
+                assigned = "".join(f"; {item.target} = 0" for item in outputs) + ";"
+                self._unscanned.append((len(self.out), assigned, (False, False, False)))
                 self._emit(text, is_gams=False)
                 return
             self._emit(text if verbatim else self._substitute(text), is_gams=False)
