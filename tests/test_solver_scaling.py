@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 import unittest
 
 from unittest.mock import patch
@@ -342,6 +343,63 @@ class IPOPTUnitTests(unittest.TestCase):
             with self.subTest(source=source):
                 _, result = solve(source, solver)
                 self.assertEqual(result.model_status, status, result.message)
+
+    def test_square_models_with_a_dummy_objective(self):
+        # As MANAGE solves its model again after CNS failed. Every feasible point is optimal, so rounding elsewhere is irrelevant
+        model = ("Variables x, y, dummy; Equations e1, e2, o; e1.. x*x/3 - 2*x*(1/3) =e= 1e5; e2.. y =e= (0.1 + 0.2)*x*y - 0.3*x*y + 5; "
+                 "o.. dummy =e= %s; x.l = 500; y.l = 5; Model m /all/; Solve m using dnlp maximizing dummy;")
+        _, result = solve(model % "0")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        context, result = solve("Variables x, p, dummy; Equations e, o; e.. sqr(x) =e= 4; o.. 2*dummy =e= 6*p; p.fx = 3; x.l = 1; "
+                                "Model m /all/; Solve m using nlp minimizing dummy;")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, 9)
+        self.assertAlmostEqual(level(context, result, "x"), 2)
+        self.check_marginals(context, result)
+        # IPOPT does not see the objective, and what it reports when a limit ends the solve is complete
+        for rows, limit, status, value in (
+            ("e.. sqr(x) + sqr(y) =l= 4; o.. 1e-6*dummy =e= 0; x.l = 1;", 10, ModelStatus.LOCALLY_OPTIMAL, 0),
+            ("e.. sqr(x) =e= 4; o.. dummy =e= 7; x.l = 1; dummy.l = 7;", 1, None, 7),
+            ("e.. sqr(x) =e= -1; o.. dummy =e= 7; x.l = 1;", 10, ModelStatus.LOCALLY_INFEASIBLE, 7),
+        ):
+            with self.subTest(rows=rows):
+                _, result = solve(f"Variables x, y, dummy; Equations e, o; {rows} option iterlim = {limit}; "
+                                  "Model m /all/; Solve m using dnlp maximizing dummy;")
+                if status:
+                    self.assertEqual(result.model_status, status, result.message)
+                self.assertAlmostEqual(result.objective_value, value, places=5)
+                self.assertLessEqual(result.iterations, limit)
+        _, result = solve(model % "-sqr(y - 5)")
+        self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+        # Floats lose the 1, and with it a variable, the objective or a violation that a bound does not let x repair
+        for rows in (
+            "e.. x + (1e16 + 1 - 1e16)*y =e= 2; o.. dummy =e= 0; y.lo = 1; y.up = 3;",
+            "e.. sqr(x) =l= 1; o.. dummy =e= (1e16 + 1 - 1e16)*x;",
+            "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - x); o.. dummy =e= 0;",
+            "e.. x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - sqr(x)); o.. dummy =e= 0;",
+            "e.. y =e= 1; o.. dummy =e= (1e16 + 1 - 1e16)*dummy + 1e-8*(1 - dummy); dummy.up = 0.5;",
+            # Another variable is so large, or so steep, that it hides the difference from a tolerance
+            "e.. y + x =e= (1e16 + 1 - 1e16)*x + 1e-8*(1 - x) + 1e9; o.. dummy =e= 0; y.fx = 1e9;",
+            "e.. y + 1e-6*x =e= (1e16 + 1 - 1e16)*1e-6*x + 1e-10*(1 - x); o.. dummy =e= 0; y.fx = 0; x.up = 0.5;",
+            "e.. x + (1e16 + 1 - 1e16)*5e-10*x =e= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
+            "e.. x + (1e16 + 1 - 1e16)*5e-10*x =l= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
+        ):
+            with self.subTest(rows=rows):
+                _, result = solve(f"Variables x, y, dummy; Equations e, o; {rows} Model m /all/; Solve m using nlp maximizing dummy;")
+                self.assertFalse(result.is_optimal, result.message)
+
+    def test_the_time_limit_starts_after_the_equations_are_compiled(self):
+        from opengams.solvers import nlsystem  # needs numpy
+
+        compile_ = nlsystem.CompiledNLSystem.__init__
+
+        def slow(self, problem):
+            time.sleep(0.3)
+            compile_(self, problem)
+
+        with patch.object(nlsystem.CompiledNLSystem, "__init__", slow):
+            _, result = solve("Variable x; Equation e; e.. sqr(x) =e= 4; x.l = 1; option reslim = 0.2; Model m /all/; Solve m using cns;", "ipopt")
+        self.assertEqual(result.model_status, ModelStatus.SOLVED, result.message)
 
     def test_results_without_a_point(self):
         empty = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.ERROR_UNKNOWN)
