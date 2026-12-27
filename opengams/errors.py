@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple, Optional
+import sys
+import threading
+from contextlib import contextmanager
+from typing import Callable, Iterator, NamedTuple, Optional
 
 
 class SourceOrigin(NamedTuple):
@@ -35,7 +38,7 @@ class SourceError(OpenGAMSError):
         loc = ""
         if self.line:
             where = f"{self.file}, " if self.file else ""
-            col = f", col {self.col}" if self._has_col else ""
+            col = f", col {self.col}" if self._has_col and self.col else ""
             loc = f" ({where}line {self.line}{col})"
         chain = "".join(
             f"\n    included from {name or '<source>'}, line {line}"
@@ -75,8 +78,25 @@ class EvaluationError(SourceError):
         super().__init__(message, line)
 
 
-class ModelError(OpenGAMSError):
+class ModelError(SourceError):
     """Raised when a model definition is malformed or incompatible with problem type."""
+
+    _has_col = False
+
+
+@contextmanager
+def nesting(line: Callable[[], int]) -> Iterator[None]:
+    """Room for deeply nested expressions; what is nested deeper still is an error of the program, at ``line()``."""
+    limit = sys.getrecursionlimit()
+    if threading.current_thread() is threading.main_thread():  # other threads may have a small stack
+        # Since Python 3.11 a call does not use the stack of the C program, which must not overflow
+        sys.setrecursionlimit(max(limit, 10_000 if sys.version_info >= (3, 11) else 3_000))
+    try:
+        yield
+    except RecursionError as exc:
+        raise ParseError("This statement is nested too deeply. Split it into several statements", line()) from exc
+    finally:
+        sys.setrecursionlimit(limit)
 
 
 class SolverError(OpenGAMSError):

@@ -34,8 +34,10 @@ _PREFIXES = {
     "binary": "var", "integer": "var", "sos1": "var", "sos2": "var", "semicont": "var", "semiint": "var",
 }
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
+_OPEN_BRACKET = re.compile(r"\[[^\]\n]*\Z|\{[^}\n]*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
 _NOTHING = "\0"  # stands for the elements of an empty set
+_EMPTY = "'\0'"
 
 Records = dict[Key, Any]
 
@@ -268,21 +270,24 @@ class SymbolScanner:
             content = self.content(match[1]) if self.kinds.get(self.resolve(match[1])) == "set" else None
             unknown = unknown or content is None
             quoted = (".".join("'" + label.replace("'", "''") + "'" for label in key) for key in content or ())
-            return f"({','.join(quoted) or _NOTHING})"
+            return f"({','.join(quoted) or _EMPTY})"
 
         raw = _SET_REFERENCE.sub(elements, raw)
         if unknown:
             return None
         dim = len(self.domains.get(self._name or "", ()))
-        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines))
+        switches = DataSwitches(frozenset(self._delim_lines), frozenset(self._eps_lines), multi=True, undf=True)
         try:
-            if self._kind == "set":
+            if self._kind == "set" and not self._table:
                 raw = _undelimited(raw, dim, switches, "set", 0)
                 records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False)}
             else:
                 parse = _parse_table_body if self._table else _parse_param_data
-                values, eps = parse(raw, dim, 0, fold=False, switches=switches)
-                records = {key: EPS if key in eps else value for key, value in values.items()}
+                values, eps, _ = parse(raw, dim, 0, fold=False, switches=switches)
+                if self._kind == "set":
+                    records = {key: "" for key, value in values.items() if value or key in eps}
+                else:
+                    records = {key: EPS if key in eps else value for key, value in values.items()}
         except ParseError:
             return None
         return {key: value for key, value in records.items() if _NOTHING not in key}
@@ -344,8 +349,13 @@ class SymbolScanner:
         if token == ";":
             self._state = "start"
         elif low in _KINDS or low in _PREFIXES:
+            is_set = self._kind == "set" and low == "table"  # "Set Table s(i,j)"
             self._begin(low)
+            if is_set:
+                self._kind = "set"
         elif _IDENT.match(token):
+            if self._table and self.kinds.get(low) == "set":  # "Set s(i,j); Table s(i,j)"
+                self._kind = "set"
             self._name = low
             self._name_multi = self.multi  # the runtime also reads the switch at the name
             self._after_name = True
@@ -411,7 +421,7 @@ class SymbolScanner:
             self._in_name(token, low)
 
     def _in_data(self, token: str, low: str) -> None:
-        if token != "/":
+        if token != "/" or self._kind != "set" and _OPEN_BRACKET.search(self._raw):  # "[1/3]" is a number
             self._raw += token
             self._raw_line += token == "\n"
             return

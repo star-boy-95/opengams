@@ -22,6 +22,7 @@ import os
 import re
 import shutil
 import tempfile
+from bisect import bisect_right
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
@@ -139,15 +140,18 @@ class ModeLog:
 
     def __init__(self) -> None:
         self.events: list[tuple[int, str, Union[bool, str]]] = []
+        self._read = 0  # events that _by_name knows
+        self._by_name: dict[str, tuple[list[int], list[Union[bool, str]]]] = {}
 
     def at(self, name: str, line: int) -> Union[bool, str]:
-        value: Union[bool, str] = name in _DEFAULT_ON
-        for event_line, event_name, event_value in self.events:
-            if event_line > line:
-                break
-            if event_name == name:
-                value = event_value
-        return value
+        for event_line, event_name, value in self.events[self._read:]:
+            lines, values = self._by_name.setdefault(event_name, ([], []))
+            lines.append(event_line)
+            values.append(value)
+        self._read = len(self.events)
+        lines, values = self._by_name.get(name, ([], []))
+        n = bisect_right(lines, line)
+        return values[n - 1] if n else name in _DEFAULT_ON
 
 
 @dataclass
@@ -358,7 +362,7 @@ class Preprocessor:
     def _run_frame(self) -> None:
         frame = self.frame
         if any("\0" in line for line in frame.lines):
-            self._fail("Source contains NUL characters", 1)
+            self._fail("Source contains NUL characters: a file in UTF-16, perhaps? Save it as UTF-8", 1)
         while frame.pos < len(frame.lines):
             text = self._next_line()
             if frame.skip_next:

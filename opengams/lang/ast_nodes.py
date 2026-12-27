@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence
 
 if TYPE_CHECKING:
     from opengams.gdx.exchange import LoadItem
@@ -201,6 +201,7 @@ class ParamDeclItem(Node):
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     has_data: bool = False
     implicit_domains: list[int] = field(default_factory=list)
+    lines: Sequence[int] = ()  # where each value of data stands
 
 
 @dataclass
@@ -216,6 +217,7 @@ class TableDecl(Statement):
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     implicit_domains: list[int] = field(default_factory=list)
+    lines: Sequence[int] = ()  # where each value of data stands
 
 
 @dataclass

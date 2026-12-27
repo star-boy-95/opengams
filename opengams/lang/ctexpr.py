@@ -8,7 +8,7 @@ from typing import Callable, Optional
 
 NAN = math.nan
 
-_NUMBER = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_NUMBER = re.compile(r"(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
 _IDENT = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)?")
 _RELATIONS = ("==", "<>", "!=", "<=", ">=", "=", "<", ">")
 _WORD_RELATIONS = {"eq": "=", "ne": "<>", "lt": "<", "le": "<=", "gt": ">", "ge": ">="}
@@ -142,19 +142,11 @@ class CTExpr:
     # -- grammar, loosest binding first ---------------------------------
 
     def _logical(self) -> float:
-        left = self._or()
-        while op := self._operator((), ("imp", "eqv")):
-            right = self._or()
-            a, b = left != 0.0, right != 0.0
-            left = float((not a or b) if op == "imp" else a == b)
-        return left
-
-    def _or(self) -> float:
         left = self._and()
-        while op := self._operator((), ("or", "xor")):
+        while op := self._operator((), ("or", "xor", "imp", "eqv")):  # they bind equally, from left to right
             right = self._and()
             a, b = left != 0.0, right != 0.0
-            left = float((a or b) if op == "or" else a != b)
+            left = float({"or": a or b, "xor": a != b, "imp": not a or b, "eqv": a == b}[op])
         return left
 
     def _and(self) -> float:

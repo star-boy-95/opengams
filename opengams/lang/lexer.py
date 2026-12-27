@@ -39,6 +39,7 @@ OPENING = {")": "(", "]": "[", "}": "{"}
 # Runs matched at once: character-by-character scanning dominated the parse of long programs
 _BLANKS = re.compile(r"[ \t\r]+")
 _WORD = re.compile(r"\w+")
+DIGITS = frozenset("0123456789")
 
 
 def tokenize(pre: PreprocessedSource) -> list[Token]:
@@ -112,7 +113,7 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             continue
 
         # Number (digits or leading '.' followed by digit)
-        if ch.isdigit() or (ch == "." and i + 1 < n and src[i + 1].isdigit()):
+        if ch in DIGITS or (ch == "." and i + 1 < n and src[i + 1] in DIGITS):
             start_col = col
             start_off = i
             start_i = i
@@ -121,7 +122,7 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
             col += 1
             while i < n:
                 c = src[i]
-                if c.isdigit():
+                if c in DIGITS:
                     i += 1
                     col += 1
                 elif c == "." and not has_dot and not (i + 1 < n and src[i + 1] == "."):
@@ -135,8 +136,8 @@ def tokenize(pre: PreprocessedSource) -> list[Token]:
                 exp_i = i + 1
                 if exp_i < n and src[exp_i] in ("+", "-"):
                     exp_i += 1
-                if exp_i < n and src[exp_i].isdigit():
-                    while exp_i < n and src[exp_i].isdigit():
+                if exp_i < n and src[exp_i] in DIGITS:
+                    while exp_i < n and src[exp_i] in DIGITS:
                         exp_i += 1
                     col += exp_i - i
                     i = exp_i

@@ -13,7 +13,7 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Union
 
-from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
+from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, ParseError, SourceError, nesting
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.connect import run_block
 from opengams.gdx.exchange import (
@@ -337,6 +337,10 @@ class NormalAbort(Exception):
     """Clean early termination triggered by ``abort.noError``."""
 
 
+def _is_elseif(body: list[ast.Statement]) -> bool:
+    return len(body) == 1 and isinstance(body[0], ast.IfStmt)
+
+
 DECLARATIONS: dict[type[ast.Statement], str] = {
     ast.SetDecl: "set", ast.AliasDecl: "alias", ast.ScalarDecl: "parameter", ast.ParamDecl: "parameter",
     ast.TableDecl: "parameter", ast.VarDecl: "variable", ast.EqDecl: "equation", ast.EqDef: "equation",
@@ -444,8 +448,9 @@ class GAMSRuntime:
 
     def _exec_top(self, stmt: ast.Statement, program: ast.Program) -> None:
         try:
-            self._exec_stmt(stmt, env={})
-        except (EvaluationError, NotSupportedError) as exc:
+            with nesting(lambda: stmt.line):
+                self._exec_stmt(stmt, env={})
+        except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
                 raise
             raise exc.locate(program.source_map.origin(exc.line or stmt.line))
@@ -483,8 +488,9 @@ class GAMSRuntime:
         elif isinstance(stmt, ast.LoopStmt):
             self._exec_loop(stmt, env)
         elif isinstance(stmt, ast.IfStmt):
-            branch = stmt.then_body if self._eval_cond(stmt.cond, env) else stmt.else_body
-            for s in branch:
+            while not (met := self._eval_cond(stmt.cond, env)) and _is_elseif(stmt.else_body):
+                stmt = stmt.else_body[0]
+            for s in stmt.then_body if met else stmt.else_body:
                 self._exec_stmt(s, env)
         elif isinstance(stmt, ast.WhileStmt):
             self._exec_while(stmt, env)
@@ -1133,18 +1139,18 @@ class GAMSRuntime:
             if item.has_data:
                 self._check_data_order(item.name, item.line)
                 records = [
-                    (key, entry.description)
-                    for entry in item.elements for key in self._expand_key(entry.key, item.line)
+                    (key, entry.description, entry.line)
+                    for entry in item.elements for key in self._expand_key(entry.key, entry.line)
                 ]
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and sym.domain:
-                    self._populate_implicit_domains(sym.domain, implicit, [k for k, _ in records], item.line)
+                    self._populate_implicit_domains(sym.domain, implicit, [k for k, _, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
-                    self._check_replaceable(sym, {key for key, _ in records}, item.line)
+                    self._check_replaceable(sym, {key for key, _, _ in records}, item.line)
                     sym.clear()
-                for key, text in records:
+                for key, text, line in records:
                     if sym.domain:
-                        self._validate_key(item.name, sym.domain, key, item.line)
+                        self._validate_key(item.name, sym.domain, key, line)
                     for label in key:
                         self._labels.setdefault(label, label)
                     sym.add(key, text)
@@ -1307,7 +1313,7 @@ class GAMSRuntime:
         # Multi-dimensional parameter override key
         if "'" in raw_str or '"' in raw_str:
             try:
-                tuples = _split_label_tuple(raw_str, line)
+                tuples = _split_label_tuple(raw_str, line, strict=False)
                 if len(tuples) == 1 and len(tuples[0]) == expected_dim:
                     return tuples[0]
             except Exception:
@@ -1425,18 +1431,14 @@ class GAMSRuntime:
             if item.implicit_domains:
                 sym.implicit_domains = list(item.implicit_domains)
             if item.has_data:
-                expanded_rows = [
-                    (k, v, raw in item.eps_keys)
-                    for raw, v in item.data.items()
-                    for k in self._expand_key(raw, item.line)
-                ]
+                expanded_rows = self._expanded_rows(item)
                 implicit = item.implicit_domains or sym.implicit_domains
                 if implicit and item.domain:
                     self._populate_implicit_domains(
-                        item.domain, implicit, [k for k, _, _ in expanded_rows], item.line
+                        item.domain, implicit, [k for k, _, _, _ in expanded_rows], item.line
                     )
-                for k, v, is_eps_val in expanded_rows:
-                    self._validate_key(item.name, item.domain, k, item.line, is_scalar=sym.is_scalar)
+                for k, v, is_eps_val, line in expanded_rows:
+                    self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
             self._apply_loads(item.name)
@@ -1463,6 +1465,22 @@ class GAMSRuntime:
             if sym.has_initial_data or overridden:
                 sym.has_initial_data = True
                 self.ctx.initial_params[item.name] = sym.clone()
+
+    def _expanded_rows(self, item: ast.ParamDeclItem | ast.TableDecl) -> list[tuple[Key, float, bool, int]]:
+        """(key, value, whether it is EPS, line) of the data, with references to sets replaced by their elements."""
+        rows = [
+            (key, value, raw in item.eps_keys, line)
+            for (raw, value), line in zip(item.data.items(), item.lines)
+            for key in self._expand_key(raw, line)
+        ]
+        if len(rows) != len(item.data) and not self._mode("multi", item.line):
+            seen: set[Key] = set()
+            for key, _, _, line in rows:
+                if key in seen:
+                    raise EvaluationError(
+                        f"Label {'.'.join(key)!r} appears more than once in the data of {item.name!r}", line)
+                seen.add(key)
+        return rows
 
     def _with_domain(self, item: Any, data: Mapping[Key, float]) -> Any:
         """A data statement without domain uses the declared one, or else the universe."""
@@ -1499,18 +1517,14 @@ class GAMSRuntime:
         sym = self._redeclared(stmt, True) or sym
         if stmt.implicit_domains:
             sym.implicit_domains = list(stmt.implicit_domains)
-        expanded_rows = [
-            (k, v, raw in stmt.eps_keys)
-            for raw, v in stmt.data.items()
-            for k in self._expand_key(raw, stmt.line)
-        ]
+        expanded_rows = self._expanded_rows(stmt)
         implicit = stmt.implicit_domains or sym.implicit_domains
         if implicit and stmt.domain:
             self._populate_implicit_domains(
-                stmt.domain, implicit, [k for k, _, _ in expanded_rows], stmt.line
+                stmt.domain, implicit, [k for k, _, _, _ in expanded_rows], stmt.line
             )
-        for k, v, is_eps_val in expanded_rows:
-            self._validate_key(stmt.name, stmt.domain, k, stmt.line)
+        for k, v, is_eps_val, line in expanded_rows:
+            self._validate_key(stmt.name, stmt.domain, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
         self._apply_loads(stmt.name)
