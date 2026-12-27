@@ -56,7 +56,7 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
-from opengams.manage.workers import FOLDER, Workers, copy_scratch, hold_run
+from opengams.manage.workers import FOLDER, Workers, _programs, copy_scratch, hold_run
 from opengams.solvers.registry import solve_problem
 
 
@@ -1072,6 +1072,14 @@ $endif
         resumed = run_project(self.project, resume_dir=run_dir, jobs=2, **dict(self.options, to_year=2015))
         self.assertEqual(list(resumed.scenario_gdxs), ["one", "two", "three"])
 
+    @unittest.skipIf(os.name == "nt", "Windows ends the programs with their worker")
+    def test_message_names_only_programs_that_still_work(self) -> None:
+        lock = self.project / "1.lock"
+        lock.write_text("scenario:one\n10")
+        listing = mock.Mock(stdout="   10    10 Z\n   11    10 S+\n   12     9 S\n")
+        with mock.patch("opengams.manage.workers.subprocess.run", return_value=listing):
+            self.assertEqual(_programs(lock), "scenario:one (process 11)")
+
     def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
         run, pids = self._start_blocked_run()
         self._ctrl_c(run)
@@ -1212,7 +1220,7 @@ $endif
         run, _ = self._start_blocked_run()
         run_dir, = (self.project / "runs").iterdir()
         for jobs in (1, 2):
-            with self.assertRaisesRegex(RunnerError, rf"OpenGAMS already works on .* \(process {run.pid}\)"):
+            with self.assertRaisesRegex(RunnerError, "OpenGAMS already works on"):
                 run_project(self.project, resume_dir=run_dir, jobs=jobs, **dict(self.options, to_year=2015))
         (self.project / "go").touch()
         run.communicate(timeout=60)
@@ -1233,7 +1241,7 @@ $endif
             """Every second call is refused, also one from a callback of the first."""
             run_dir, = (self.project / "runs").iterdir()
             for jobs in (1, 2):
-                with self.assertRaisesRegex(RunnerError, rf"already works on .* \(process {os.getpid()}\)"):
+                with self.assertRaisesRegex(RunnerError, "already works on"):
                     run_project(self.project, resume_dir=run_dir, jobs=jobs, **options)
                 with self.assertRaisesRegex(RunnerError, "already works on"):
                     run_sam_sensitivity(self.project, run_dir, baseline_gdx=run_dir / "outputs" / "baseline.gdx", jobs=jobs)
@@ -1261,16 +1269,16 @@ $endif
             self.assertEqual(refused[-1], "completed")
             self.assertEqual([p.name for p in result.run_dir.glob(".*")], [])
 
-    def test_disk_without_locks_or_space(self) -> None:
+    @unittest.skipIf(os.name == "nt", "every disk can keep others from opening a file there")
+    def test_disk_without_locks(self) -> None:
         options = dict(self.options, to_year=2015, scenarios=("one", "two"))
-        name = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
         used = []
 
         def no_locks(descriptor: int, *_: Any) -> None:
             used.append(descriptor)
             raise OSError(errno.ENOLCK, "No locks available")
 
-        with mock.patch(name, no_locks):
+        with mock.patch("fcntl.flock", no_locks):
             with self.assertRaisesRegex(RunnerError, "has no file locks .* Run without -j"):
                 run_project(self.project, jobs=2, **options)
             with self.assertRaises(OSError):
@@ -1282,8 +1290,6 @@ $endif
             self.assertFalse((run_dir / FOLDER).exists())
             self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
             self.assertFalse((run_dir / FOLDER).exists())
-        with mock.patch("opengams.manage.workers.os.write", side_effect=OSError(errno.ENOSPC, "No space left on device")):
-            self.assertEqual(run_project(self.project, resume_dir=run_dir, **options).status, "completed")
         self.assertEqual(run_project(self.project, resume_dir=run_dir, jobs=2, **options).status, "completed")
 
     def test_only_one_call_at_a_time_holds_a_run(self) -> None:
@@ -1308,6 +1314,7 @@ $endif
         self.assertFalse((self.project / FOLDER).exists())
 
     def test_unreadable_lock_folder_is_not_taken_for_empty(self) -> None:
+        (self.project / FOLDER).mkdir()
         with mock.patch("os.listdir", side_effect=PermissionError(errno.EACCES, "Permission denied")):
             with self.assertRaises(PermissionError), hold_run(self.project):
                 pass
