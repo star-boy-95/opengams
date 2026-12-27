@@ -148,36 +148,30 @@ x = Variable(c, "x", type="positive", domain=[i])
 z = Variable(c, "z", type="free")
 
 obj = Equation(c, "obj")
-obj.define(z == Sum(p[k] * x[k] for k in i))
+obj.define(lambda: z == Sum(max(p[k], 4) * x[k] for k in i))
 
 cap = Equation(c, "cap")
-cap.define(Sum(x[k] for k in i) <= 10.0)
+cap.define(lambda: Sum(x[k] for k in i) <= 10.0)
 
 m = Model(c, "demo", problem="LP", sense="MAX", objective=z)
 res = m.solve(solver="auto")
 print(res.model_status.name, res.objective_value)
-print(m.to_gams())  # Export directly to .gms syntax
+p["b"] = 2  # The price falls below the guaranteed price of 4
+print(m.solve().objective_value)  # 40
+print(m.to_gams())
 ```
 
 ### Changing prices and sets between solves
 
-In the example above, `p["a"] = 7` followed by `m.solve()` raises the maximum from 50 to 70. The equation uses the current price wherever you pass `p[k]` directly to a model expression, as in `p[k] * x[k]`, `x[k] <= p[k]` or `opengams.sqrt(p[k])`. You can use the same price in several equations. `m.build_ir()` and `m.to_gams()` also use current data. `m.last_problem` describes the last solve.
+**Use a function when the data may change.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation and loops over the current markets. `last_problem` describes the last solve.
 
-**Put Python calculations and loops that need to run again inside a function.** For example, suppose a market can close and each price has a floor of 3.
+For one equation per market, write `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. The function receives one argument per index. An empty set gives no rows. To make independent copies of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because a function can still refer to the original model.
 
-```python
-obj.define(lambda: z == Sum(max(p[k], 3) * x[k] for k in i))
-cap.define(lambda: Sum(x[k] for k in i) <= 10)
-p["a"] = 7
-i.records.remove("b")
-assert m.solve().objective_value == 70
-```
+**A fixed equation keeps its numbers.** With `obj.define(z == Sum(p[k] * x[k] for k in i))`, changing a price or the markets can make the equation out of date. OpenGAMS stops and names the equation and the changed data. Define it again or switch to the function form. This check covers the whole parameter, so a change to another price also counts. Use `float(p[k])` to save a historical price on purpose.
 
-For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. At each build the function receives the current labels, one argument per index. An empty set gives no rows. A fixed indexed definition or a fixed `Sum` that iterated a set reports an error if that set changes. Python loops that already produced a list or number cannot be detected.
+Read data inside the function. Python can lose the connection to the parameter in `float`, `math.sqrt`, NumPy arrays, comparisons, or `min` and `max` when they select a plain number. A fixed equation cannot detect those changes. Equations saved with 0.4.1 have no data tracking, so rebuild them before running new scenarios. Keep reporting separate from `Sum`, which records the sets iterated during the calculation.
 
-Read the data **inside** the function. Python evaluates `float(p[k])`, `2 * p[k]`, `math.sqrt(p[k])` and NumPy calculations immediately. Outside a function, their results stay fixed. Python also chooses a branch of `if` or an argument of `max` immediately. For example, `max(p[k], 3)` may select the price reference or the number 3. Only the selected reference can change. Use `lambda` to repeat the choice. When copying a model, remember that Python functions still refer to the original objects they captured. For pickling, use a picklable callable such as a top-level function with `functools.partial` instead of a lambda.
-
-Bounds and starting levels are numbers. If you set `x.up["a"] = p["a"]`, repeat the assignment when the price changes. `x.set_upper("A", 4)`, `x.up["a"]` and `x.up[("A",)]` use the same entry. The last assignment wins for `.lo`, `.up`, `.l` and `.m`. As in GAMS, labels outside the current solve can retain earlier levels. Report results for the current set.
+Bounds and starting levels are numbers. Repeat `x.up["a"] = p["a"]` when the price changes. If you assign a dictionary with `x.up = cap`, assign it again after changing `cap`. The last assignment wins for `.lo`, `.up`, `.l` and `.m`, whether you use `"A"` or `("a",)`. Keys are lowercase tuples. For JSON, export `x.records` or use `json.dumps({k[0]: v for k, v in x.up.items()})` for one index.
 
 ### MCP, MINLP, and RMINLP in Python
 

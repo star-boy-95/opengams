@@ -111,23 +111,23 @@ x = Variable(m, "x", type="positive", domain=[i, j])
 z = Variable(m, "z", type="free")
 
 cost = Equation(m, "cost")
-cost.define(z == Sum(c[ii, jj] * x[ii, jj] for ii in i for jj in j))
+cost.define(lambda: z == Sum(max(c[ii, jj], 0.12) * x[ii, jj] for ii in i for jj in j))
 
 supply = Equation(m, "supply", [i])
-for ii in i:
-    supply[ii] = Sum(x[ii, jj] for jj in j) <= a[ii]
+supply.define(lambda ii: Sum(x[ii, jj] for jj in j) <= a[ii])
 
 demand = Equation(m, "demand", [j])
-for jj in j:
-    demand[jj] = Sum(x[ii, jj] for ii in i) >= b[jj]
+demand.define(lambda jj: Sum(x[ii, jj] for ii in i) >= b[jj])
 
 transport = Model(m, "transport", problem="LP", sense="MIN", objective=z)
 res = transport.solve()
 print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
-print(transport.to_gams())  # Export directly to .gms syntax
+c["seattle", "chicago"] = 0.10  # The price falls below the floor of 0.12
+print(f"New cost: {transport.solve().objective_value:.4f}")
+print(transport.to_gams())
 ```
 
-Change a price with `c["seattle", "chicago"] = 0.18` and call `transport.solve()` again. For changing sets, Python calculations or conditions, [define the equation with a function](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) so Python repeats them at each solve.
+With `define(lambda: ...)`, each solve repeats the price calculation. A fixed equation keeps the original numbers and reports an error if its tracked data change. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
 
 ### Web Studio & Turnkey MANAGE-WB Runner
 

@@ -1,10 +1,14 @@
 """Changing data and reusing a Python model."""
 
 import copy
+import gc
+import json
 import math
 import pickle
 import unittest
 import warnings
+import weakref
+from collections import OrderedDict
 
 from opengams import Container, Equation, Model, Parameter, Set, Sum, Variable, exp, log, run_gams, sqr, sqrt
 from opengams.errors import EvaluationError, ModelError
@@ -22,13 +26,36 @@ class ScenarioTest(unittest.TestCase):
         self.f = Equation(self.c, "f")
         self.model = Model(self.c, "demo", objective=self.z)
 
-    def test_shared_value_and_exports(self):
-        value = self.p["A"]
-        self.e.define(self.x == value)
-        self.f.define(self.z == value * self.x)
+    def test_scenario_formulas(self):
+        for formula, expected in (
+            (lambda p: p, 70), (lambda p: 2 * p, 140), (lambda p: p * 2, 140),
+            (lambda p: p + 1, 80), (lambda p: p / 2, 35), (lambda p: -(-p), 70),
+            (lambda p: p * p, 490), (lambda p: p ** 2, 490),
+        ):
+            self.p["a"] = 3
+            price = formula(self.p["a"])
+            self.e.define(self.x == price)
+            self.f.define(self.z == self.x * 10)
+            self.assertAlmostEqual(self.model.solve().objective_value, formula(3) * 10)
+            self.p["a"] = 7
+            self.assertEqual(price, formula(3))
+            for build in self.model.build_ir, self.model.solve, self.model.to_gams:
+                with self.assertRaisesRegex(ModelError, "Equation 'e'.*parameter 'p'.*define.*lambda"):
+                    build()
+            self.e.define(lambda: self.x == formula(self.p["a"]))
+            self.assertAlmostEqual(self.model.solve().objective_value, expected)
+
+    def test_shared_formula_and_export_snapshots(self):
+        cost = (1 + self.p["b"]) * self.p["a"]
+        self.e.define(self.x == cost)
+        self.f.define(self.z == cost * self.x)
         self.assertEqual(self.model.solve().objective_value, 16)
         old = self.model.last_problem
         self.p["a"] = 9
+        self.e.define(lambda: self.x == self.p["a"])
+        with self.assertRaisesRegex(ModelError, "Equation 'f'"):
+            self.model.solve()
+        self.f.define(lambda: self.z == self.x * self.p["a"])
         self.assertEqual(run_gams(self.model.to_gams()).solves[0].result.objective_value, 81)
         self.assertEqual(self.model.solve().objective_value, 81)
         new = self.model.last_problem
@@ -38,44 +65,137 @@ class ScenarioTest(unittest.TestCase):
         self.assertEqual(old.equations[0].exact().value_at([0, 0]), -4)
         self.assertEqual(new.equations[0].exact().value_at([0, 0]), -9)
 
-    def test_zero_coefficients_scalar_and_nonlinear_operations(self):
+    def test_all_numeric_operators_and_unchanged_data(self):
+        p = self.p
+        for formula in (
+            lambda v: 1 + v, lambda v: 2 / v, lambda v: 2 ** v, lambda v: 1 - v,
+            lambda v: v % 3, lambda v: 10 % v, lambda v: v // 2, lambda v: 30 // v,
+            lambda v: abs(-v), lambda v: round(v / 3), lambda v: round(v / 3, 2),
+            lambda v: 2.0 * round(v), lambda v: sum([1.0, round(v)]),
+            lambda v: exp(log(v)), lambda v: sqrt(sqr(v)),
+        ):
+            p["a"] = 4
+            self.e.define(self.z == formula(p["a"]))
+            p["A"] = 4
+            self.model.build_ir()
+            p["b"] += 1
+            with self.assertRaises(ModelError):
+                self.model.build_ir()
         scale = Parameter(self.c, "scale", records=2)
-        self.e.define(self.x == scale)
-        amount = self.p["b"] * self.x
-        self.f.define(self.z == -(1 - amount / scale) + sqrt(self.p["a"]) + sqr(scale) + exp(log(scale)))
-        self.assertEqual(self.model.solve().objective_value, 7)
+        self.e.define(self.z == scale)
         scale[()] = 3
-        self.p["b"] = 5
-        self.p.records["a",] = 9
-        self.assertAlmostEqual(self.model.solve().objective_value, 19)
-        self.f.define(self.z == self.x ** self.p["b"])
-        self.p["b"] = 1
-        self.assertEqual(self.model.solve().objective_value, 3)
-        scale[()] = 0
-        self.f.define(self.z == amount / self.p["b"])
-        self.p["b"] = 0
-        with self.assertRaisesRegex(EvaluationError, "Division by zero"):
+        with self.assertRaisesRegex(ModelError, "scale"):
             self.model.solve()
 
-    def test_python_calculations_and_choices(self):
+    def test_history_and_explicit_snapshot(self):
         p = self.p
-        self.e.define(lambda: self.x == math.sqrt(p["a"]))
-        self.f.define(lambda: self.z == self.x + max(p["a"], 3) if p["a"] > 0 else self.z == 10)
-        for value, expected in [(4, 6), (1, 4), (0, 10), (9, 12)]:
-            p["a"] = value
-            self.assertEqual(self.model.solve().objective_value, expected)
-        # Python has already computed the number and chosen the branch.
-        self.e.define(self.x == math.sqrt(p["a"]))
-        self.f.define(self.z == self.x + 1 if p["a"] > 3 else self.z == 0)
-        p["a"] = 1
-        self.assertEqual(self.model.solve().objective_value, 4)
+        history = [p["a"]]
+        p["a"] = 9
+        history.append(p["a"])
+        self.assertEqual(history, [4, 9])
+        for total in sum(history), Sum(history):
+            self.e.define(self.z == total)
+            with self.assertRaisesRegex(ModelError, "float"):
+                self.model.solve()
+        self.e.define(self.z == sum(map(float, history)))
+        self.assertEqual(self.model.solve().objective_value, 13)
 
-    def test_python_selects_an_operand_once(self):
+    def test_reports_keep_no_operands_or_container(self):
+        c = Container()
+        p = Parameter(c, "p", records=4)
+        ref = weakref.ref(c)
+        total = 0
+        for _ in range(10000):
+            total += p[()]
+        self.assertEqual(total, 40000)
+        self.assertEqual(len(total._deps), 1)
+        del p, c
+        gc.collect()
+        self.assertIsNone(ref())
+
+    def test_deleted_record_and_removed_or_replaced_parameter(self):
+        self.e.define(self.z == 2 * self.p["a"] + 1)
+        del self.p.records["a",]
+        with self.assertRaises(ModelError):
+            self.model.solve()
+        self.e.define(self.z == self.p["a"])
+        del self.c.parameters["p"]
+        with self.assertRaises(ModelError):
+            self.model.solve()
+        Parameter(self.c, "p", [self.i], {"a": 8})
+        with self.assertRaises(ModelError):
+            self.model.to_gams()
+
+    def test_choices_and_conditions(self):
         p = self.p
-        self.e.define(self.x == max(p["a"], 3))  # selects the reference
-        self.f.define(self.z == self.x + max(p["b"], 3))  # selects the number 3
-        p["a"], p["b"] = 9, 10
-        self.assertEqual(self.model.solve().objective_value, 12)
+        self.e.define(self.x == max(p["a"], 3))
+        self.f.define(self.z == self.x + Sum(p[k] for k in self.i if p[k] > 3))
+        p["a"], p["b"] = 1, 8
+        with self.assertRaisesRegex(ModelError, "Equation 'e'"):
+            self.model.solve()
+        self.e.define(lambda: self.x == max(p["a"], 3))
+        with self.assertRaisesRegex(ModelError, "Equation 'f'"):
+            self.model.solve()
+        self.f.define(lambda: self.z == self.x + Sum(p[k] for k in self.i if p[k] > 3))
+        self.assertEqual(self.model.solve().objective_value, 11)
+        self.e.define(lambda: self.x == math.sqrt(p["a"]))
+        self.f.define(lambda: self.z == self.x if p["a"] > 3 else self.z == 0)
+        self.assertEqual(self.model.solve().objective_value, 0)
+        p["a"] = 9
+        self.assertEqual(self.model.solve().objective_value, 3)
+
+    def test_foreign_columns_and_function_copies(self):
+        x = Variable(self.c, "amount", domain=[self.i])
+        x.fix("a", 2)
+        x.fix("b", 9)
+        self.e.define(lambda: self.z == x["a"])
+        for save in copy.deepcopy, pickle.dumps:
+            with self.assertRaisesRegex(ModelError, "function that builds"):
+                save(self.model)
+        self.assertEqual(self.model.solve().objective_value, 2)
+        other = Container()
+        foreign = Variable(other, "amount")
+        self.e.define(lambda: self.z == foreign)
+        with self.assertRaisesRegex(ModelError, "another container"):
+            self.model.solve()
+
+    def test_fixed_set_loops(self):
+        i, p = self.i, self.p
+        it = iter(i)
+        next(it)
+        self.e.define(self.z == Sum(p[k] for k in it))
+        i.records.append("c")
+        with self.assertRaisesRegex(ModelError, "set 'i'"):
+            self.model.solve()
+        i.records = ["a", "b"]
+        self.e.define(self.z == Sum(p[k] for k in i))
+        i.records[:] = ["A", "B"]
+        self.assertEqual(self.model.solve().objective_value, 4)
+        self.e.define(self.z == p["a"])
+        it = iter(i)
+        i.records = []
+        self.assertEqual(list(it), ["A", "B"])
+        with self.assertRaisesRegex(ModelError, "'i'"):
+            self.model.solve()
+
+    def test_partial_row_edit_and_intentional_single_row(self):
+        rows = Equation(self.c, "row", [self.i])
+        rows["a"] = self.z >= 4
+        self.i.records.append("c")
+        self.assertEqual(self.model.solve().objective_value, 4)
+        for k in self.i:
+            rows[k] = self.z >= self.p[k]
+        self.i.records.append("d")
+        self.p["d"] = 10
+        rows["b"] = self.z >= self.p["b"]
+        with self.assertRaisesRegex(ModelError, "row.*lambda k1:"):
+            self.model.solve()
+        rows.define(lambda k: self.z >= self.p[k])
+        self.assertEqual(self.model.solve().objective_value, 10)
+
+    def test_check_arity_before_membership(self):
+        with self.assertRaisesRegex(EvaluationError, "expects 1 index"):
+            self.p["z", "a"]
 
     def test_numeric_reads_reports_and_bounds(self):
         p, x = self.p, self.x
@@ -101,6 +221,8 @@ class ScenarioTest(unittest.TestCase):
             import numpy as np
         except ImportError:
             self.skipTest("NumPy is optional")
+        self.x.up[np.int64(1)] = 4
+        self.assertEqual(self.x.up[np.int64(1)], 4)
         np.testing.assert_equal(np.sqrt([self.p[k] for k in self.i]), [2, 0])
         np.testing.assert_equal(self.p["a"] * np.array([1, 2]), [4, 8])
 
@@ -108,8 +230,10 @@ class ScenarioTest(unittest.TestCase):
         self.e.define(self.z == Sum(self.p[k] * self.x for k in self.i))
         self.x.fix((), 2)
         for model in copy.deepcopy(self.model), pickle.loads(pickle.dumps(self.model)):
+            self.assertEqual(model.solve().objective_value, 8)
             model.container.parameters["p"]["a"] = 9
-            self.assertEqual(model.solve().objective_value, 18)
+            with self.assertRaises(ModelError):
+                model.solve()
         self.assertEqual(self.model.solve().objective_value, 8)
 
     def test_current_set_and_data_match_gams(self):
@@ -178,8 +302,13 @@ class ScenarioTest(unittest.TestCase):
 
     def test_long_sum(self):
         self.e.define(self.z == Sum(self.p["a"] for _ in range(1500)))
+        self.assertEqual(self.model.build_ir().equations[0].rhs, 6000)
+        self.e.define(self.z == sum(self.p["a"] * self.x for _ in range(5000)))
+        row = self.model.build_ir().equations[0]
+        self.assertEqual(sorted(row.linear_coeffs.values()), [-20000, 1])
         self.p["a"] = 9
-        self.assertEqual(self.model.build_ir().equations[0].rhs, 13500)
+        with self.assertRaises(ModelError):
+            self.model.solve()
 
 
 class AttributeTest(unittest.TestCase):
@@ -213,6 +342,31 @@ class AttributeTest(unittest.TestCase):
         self.assertEqual(m.solve().objective_value, 6)
         self.assertEqual(len(x.records), 1)
 
+    def test_external_dict_and_setdefault(self):
+        c = Container()
+        i = Set(c, "i", ["a"])
+        x = Variable(c, "x", domain=[i])
+        z = Variable(c, "z")
+        e = Equation(c, "e")
+        m = Model(c, "demo", objective=z)
+        cap = {"a": 4}
+        x.up = cap
+        e.define(z == -x["a"])
+        self.assertEqual(m.solve().objective_value, -4)
+        cap["a"] = 8
+        with self.assertRaisesRegex(ModelError, "x.up"):
+            m.solve()
+        x.up = cap
+        self.assertEqual(m.solve().objective_value, -8)
+        x.l = {"a": "2"}
+        self.assertEqual(x.records[0]["level"], 2.0)
+        self.assertEqual(json.loads(json.dumps(x.records))[0]["upper"], 8)
+        p = Parameter(c, "p", [i], {"a": 4})
+        x.up.clear()
+        e.define(z == x.up.setdefault("a", p["a"]))
+        p["a"] = 9
+        self.assertEqual(m.solve().objective_value, 4)
+
     def test_update_copy_union_and_assignment(self):
         x = Variable(Container(), "x")
         x.up = {"NY": 1}
@@ -225,6 +379,8 @@ class AttributeTest(unittest.TestCase):
             self.assertFalse(d)
         self.assertEqual((x.up | {"NY": 5, ("ny",): 6})["NY"], 6)
         self.assertEqual(({("ny",): 3, "NY": 2} | x.up)["NY"], 4)
+        self.assertEqual(OrderedDict(NY=3) | x.up, {("ny",): 4})
+        self.assertIn("NY", x.up.keys())
         x.up |= {"Ny": 8}
         self.assertEqual(x.up, {("ny",): 8})
         x.lo = {None: 2, (): 4, ("NY", "LA"): 3}
