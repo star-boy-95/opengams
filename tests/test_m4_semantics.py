@@ -179,7 +179,7 @@ class SpecialValueTables(Case):
     def places(self, value):
         for place, (setup, ref) in self.PLACES.items():
             head = (f"$onUndf\nSet i /a,b/; Alias (i,k); Parameter p(i) /a 1/, q(i) /a 2/, c(i) /a 2, b {value}/, r(i);\n"
-                    f"Scalar z; Variable x(i), w(i); x.l('a') = 2; x.m('a') = 2; w.l(i) = 2; w.l('b') = {value};\n")
+                    f"Scalar z; r(i) = 0; Variable x(i), w(i); x.l('a') = 2; x.m('a') = 2; w.l(i) = 2; w.l('b') = {value};\n")
             if place in ("lower", "upper"):
                 setup += " x.fx('a') = 2;"
             yield place, head + setup.format(value) + "\n", ref
@@ -234,7 +234,8 @@ class SpecialValueTables(Case):
 
     # p and t have no record for b, whose label is no number either; none has no record at all
     SPARSE = ("Set i /1,b/, all /1,2,3/, u(all) /3,1/; Alias (i,k); Parameter p(i) /1 1/, q(i) /b 1/, t(i) /1 1/, r(i);\n"
-              "Parameter none(i), c(i) /1 2, b inf/, w(all); Scalar z, n /0.5/; Variable x(i), o; Equation e;\n")
+              "Parameter none(i), c(i) /1 2, b inf/, w(all); Scalar z, n /0.5/; Variable x(i), o; Equation e;\n"
+              "none(i) = 0; w(all) = 0; x.l(i) = 0; z = 0;\n")
     SOLVE = " Model m /e/; solve m using nlp minimizing o;"
 
     def test_zero_factor_does_not_hide_a_failing_lag_or_label(self):
@@ -291,10 +292,10 @@ class SpecialValueTables(Case):
             ("loop(i$(p(i)$({0})), z = 5;);", "loop(i$(({0})$p(i)), z = 5;);"),
             ("loop(i$(d(i)$({0})), z = 5;);", "loop(d(i)$({0}), z = 5;);"),
             ("z = 5; e.. o =e= sum(i, (x(i)$p(i))$({0}));" + solve, "z = 5; e.. o =e= sum(i, (x(i)$({0}))$p(i));" + solve),
-            ("z = 5; e.. o =e= 1; g(i)$(({0}) and p(i)).. x(i) =e= 1;" + solve,
-             "z = 5; e.. o =e= 1; g(i)$(p(i) and ({0})).. x(i) =e= 1;" + solve),
+            ("z = 5; e.. o =e= 1; Equation g(i); g(i)$(({0}) and p(i)).. x(i) =e= 1;" + solve,
+             "z = 5; e.. o =e= 1; Equation g(i); g(i)$(p(i) and ({0})).. x(i) =e= 1;" + solve),
         ]
-        head = self.SPARSE + "Set d(i) /1/; Equation g(i);\n"
+        head = self.SPARSE + "Set d(i) /1/;\n"
         for condition, message in failing.items():
             for first, second in cases:
                 with self.subTest(first.format(condition)), self.assertRaisesRegex(EvaluationError, message):
@@ -306,7 +307,7 @@ class SpecialValueTables(Case):
 
     def test_loop_guard_after_its_set_has_grown(self):
         """From then on the loop visits every later tuple, and d still guards the condition after it."""
-        head = "Set i /1*4/, d(i) /1/; Parameter t(i) /1 1, 2 1, 4 1/; Scalar z;\n"
+        head = "Set i /1*4/, d(i) /1/; Parameter t(i) /1 1, 2 1, 4 1/; Scalar z / 0 /;\n"
         for condition in ("d(i) and 1/t(i)", "(1/t(i))$d(i)"):
             with self.subTest(condition):
                 ctx = run(head + f"loop(i$({condition}), z = z + 1; d('2') = yes; d('4') = yes;);")
@@ -430,7 +431,7 @@ class Eps(Case):
 
     def test_dollar_and_conditions(self):
         ctx = run(self.HEAD + """
-Scalar a, b, c, d, n, m, w, k / eps /, l, g;  Set s(i), t(i);  Parameter q(i);
+Scalar a, b, c, d, n, m, w / 0 /, k / eps /, l / 0 /, g;  Set s(i), t(i);  Parameter q(i);
 a = 1$e;  b = 1$(e*e);  c = 1$(e + 0);  d = 1$p('i1');
 s(i)$p(i) = yes;  t(i) = p(i);
 n = sum(i$p(i), 1);  m = sum(s, 1);  q(i)$p(i) = 5;
@@ -492,7 +493,7 @@ rows = m.numequ;
         ctx = run("""
 Set order / a1, a2, a3 /, i / a3, a1, a2 /, k / k1 /, ik(i,k) / a3.k1, a1.k1, a2.k1 /;
 Parameter p(i) / a1 1e16, a2 -1e16, a3 1 /, q(i,k);  q(i,k) = p(i);
-Scalar s, sc, sq, sm, sl;
+Scalar s, sc, sq, sm, sl / 0 /;
 s = sum(i, p(i));  sc = sum(i$p(i), p(i));  sq = sum((i,k), q(i,k));  sm = sum(ik, q(ik));
 loop(i, sl = sl + p(i));
 """)
@@ -509,7 +510,7 @@ class Singletons(Case):
 
     def test_uncontrolled_use(self):
         ctx = run(self.HEAD + """
-Scalar z1, z2, s, l, c;  Variable x(i);  Parameter r(i);
+Scalar z1, z2, s, l / 0 /, c;  Variable x(i);  Parameter r(i);
 z1 = n(k);  z2 = n(k) + 100*n(h);  r(k) = 7;  x.fx(k) = 4;  x.l(h) = n(k) + n(h);
 s = sum(k, n(k));  loop(k, l = l + n(k));  c = card(k);
 """)
@@ -520,7 +521,7 @@ s = sum(k, n(k));  loop(k, l = l + n(k));  c = card(k);
 
     def test_empty_and_assignment_clears(self):
         ctx = run(self.HEAD + """
-Scalar z, c, c2, s;  Singleton Set e(i);
+Scalar z, c, c2, s;  Singleton Set e(i);  e(i) = no;
 z = 9;  z = n(e);  c = card(e);  s = 1 + sum(e, n(e));
 k('c') = yes;  c2 = card(k);
 h(i)$(n(i) > 100) = yes;
@@ -700,7 +701,7 @@ class Functions(Case):
         self.assertGreater(value(ctx, "h"), 0.0)
 
     def test_aggregates_over_empty_domains(self):
-        ctx = run("Set i / a, b /, e(i);  Parameter p(i) / a 3, b -2 /;  Scalar lo, hi, pr, su, lo0, hi0, pr0;\n"
+        ctx = run("Set i / a, b /, e(i);  Parameter p(i) / a 3, b -2 /;  Scalar lo, hi, pr, su, lo0, hi0, pr0;  e(i) = no;\n"
                   "lo = smin(i, p(i));  hi = smax(i, p(i));  pr = prod(i, p(i));\n"
                   "su = sum(e, p(e));  lo0 = smin(e, p(e));  hi0 = smax(e, p(e));  pr0 = prod(e, p(e));")
         self.expect(ctx, lo=-2.0, hi=3.0, pr=-6.0, su=0.0, lo0="INF", hi0="-INF", pr0=1.0)
@@ -911,7 +912,7 @@ class Security(Case):
             run(f"file f / 'ok.txt' /;\nput f;\nput_utility 'inc' / '{secret}';", base_dir=self.base)
 
     def test_nothing_written_without_file_io_or_in_check_mode(self):
-        source = "file f / 'x.txt' /;\nput f;\nput 'x';\nputclose;\nScalar s;\ndisplay s;"
+        source = "file f / 'x.txt' /;\nput f;\nput 'x';\nputclose;\nScalar s / 0 /;\ndisplay s;"
         with self.assertRaises(OpenGAMSError):
             run(source, base_dir=self.base, allow_file_io=False, allow_exec=True)
         run(source, base_dir=self.base, check_only=True)
@@ -949,7 +950,7 @@ class Security(Case):
 class ControlFlow(Case):
     def test_repeat_break_continue_nested(self):
         ctx = run("""
-Set i / i1*i5 /, j / j1*j3 /;  Scalar n, r, a, w, k;
+Set i / i1*i5 /, j / j1*j3 /;  Scalar n / 0 /, r / 0 /, a / 0 /, w, k / 0 /;
 repeat( n = n + 1;  until n >= 3 );
 repeat( r = r + 1;  continue$(r = 2);  break$(r = 5);  until 0 );
 loop(i,
@@ -968,12 +969,12 @@ while(1,  k = k + 1;  for(w = 1 to 10, if(w = 2, break));  break$(k = 3););
                 run(source)
 
     def test_loop_condition_is_evaluated_every_iteration(self):
-        ctx = run("Set i / i1*i5 /;  Scalar go / 1 /, n;\nloop(i$go,  n = n + 1;  go$(n = 2) = 0;);")
+        ctx = run("Set i / i1*i5 /;  Scalar go / 1 /, n / 0 /;\nloop(i$go,  n = n + 1;  go$(n = 2) = 0;);")
         self.expect(ctx, n=2.0)
 
     def test_loop_condition_changed_by_the_body(self):
-        head = ("Set i /a,b,c,e/, d(i) /a/; Alias (i,k), (d,dd); Singleton Set s(i) /a/; Set none(i), m(i,k) /a.a/;\n"
-                "Parameter p(i) /a 1/; Scalar z, n;\nexecute_unload 'd.gdx', i;\n")
+        head = ("Set i /a,b,c,e/, d(i) /a/; Alias (i,k), (d,dd); Singleton Set s(i) /a/; Set none(i), m(i,k) /a.a/; none(i) = no;\n"
+                "Parameter p(i) /a 1/; Scalar z / 0 /, n / 0 /;\nexecute_unload 'd.gdx', i;\n")
         cases = {
             "loop(i$d(i), z = z + 1; d(i+1) = yes;);": 4,
             "loop(i$dd(i), z = z + 1; d(i+1) = yes;);": 4,  # through an alias
@@ -1005,25 +1006,25 @@ while(1,  k = k + 1;  for(w = 1 to 10, if(w = 2, break));  break$(k = 3););
                 self.assertEqual(run(head + text, base_dir=directory).params["z"].get(()), count)
 
     def test_loop_condition_changed_by_embedded_code(self):
-        ctx = run("Set i /a,b,c/, d(i) /a/; Scalar z;\nloop(i$d(i), z = z + 1;\nembeddedCode Python:\n"
+        ctx = run("Set i /a,b,c/, d(i) /a/; Scalar z / 0 /;\nloop(i$d(i), z = z + 1;\nembeddedCode Python:\n"
                   "gams.set('d', ['a', 'b', 'c'])\nendEmbeddedCode d\n);", allow_exec=True)
         self.expect(ctx, z=3.0)
 
     def test_loop_on_solvestat(self):
         ctx = run("""
-Set i / i1*i5 /;  Variables z, x;  Equations o;  x.lo = 1;  o.. z =e= x;  Model m / all /;  Scalar n;
+Set i / i1*i5 /;  Variables z, x;  Equations o;  x.lo = 1;  o.. z =e= x;  Model m / all /;  Scalar n / 0 /;
 m.solvestat = 0;
 loop(i$(m.solvestat <> 1),  Solve m using lp min z;  n = n + 1;);
 """)
         self.expect(ctx, n=1.0)
 
     def test_loop_order_follows_labels(self):
-        ctx = run("Set all / a, b, c /, i / c, a, b /;  Parameter seen(all);  Alias (all, u);  Scalar n;\n"
+        ctx = run("Set all / a, b, c /, i / c, a, b /;  Parameter seen(all);  Alias (all, u);  Scalar n / 0 /;\n"
                   "loop(i,  n = n + 1;  seen(u)$sameas(u,i) = n;);")
         self.assertEqual([ctx.params["seen"].values[(k,)] for k in "abc"], [1.0, 2.0, 3.0])
 
     def test_ord_and_lag_on_unordered_data_refused(self):
-        head = "Set all / a, b, c /, i / c, a, b /;  Parameter p(i), q(i);  Scalar s;\n"
+        head = "Set all / a, b, c /, i / c, a, b /;  Parameter p(i), q(i);  Scalar s / 0 /;  q(i) = 0;\n"
         for tail in ("p(i) = ord(i);", "p(i) = q(i-1);", "p(i) = q(i++1);", "loop(i, s = s + ord(i));"):
             with self.subTest(tail=tail), self.assertRaisesRegex(EvaluationError, "not ordered"):
                 run(head + tail)

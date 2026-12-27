@@ -1288,7 +1288,7 @@ loop(blocks,
   pauseEmbeddedCode
 );
 """)
-        self.assertEqual(self.values(ctx, "out"), {})  # not listed after the code, so not stored
+        self.assertEqual(len(self.values(ctx, "out")), 8)  # stored without being listed: $onECImplicitLoad is the default
         import openpyxl
 
         book = openpyxl.load_workbook(self.dir / "out.xlsx")

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from opengams.errors import LexError
 from scripts import profile_run as profiler
 
 
@@ -42,7 +43,7 @@ class ProfileHookTests(unittest.TestCase):
             for frames in range(limit):
                 try:
                     below(frames, run)
-                except RecursionError:
+                except (RecursionError, LexError):  # the preprocessor reports it as "too deeply nested"
                     return frames
 
         plain = room(lambda: profiler.run_gams(source))
