@@ -2,6 +2,7 @@
 
 import base64
 import glob
+import json
 import math
 import os
 import random
@@ -11,6 +12,7 @@ import time
 import unittest
 from unittest import mock
 
+from opengams import run_gams
 from opengams.errors import OpenGAMSError
 from opengams.gdx import binary
 from opengams.gdx.binary import GdxFile, is_gdx, write_gdx
@@ -112,6 +114,21 @@ class Temp(unittest.TestCase):
 
 
 class RoundTripTest(Temp):
+    def test_ogdx_load_truncates_set_keys_to_declared_dimension(self):
+        path = os.path.join(self.dir, "sets.json")
+        with open(path, "w", encoding="utf-8") as file:
+            json.dump({"sets": {"i": {"domain": ["*"], "elements": [["a"], ["a", "b"]]}}}, file)
+
+        ctx = run_gams("Set i; execute_load 'sets.json', i;", base_dir=self.dir)
+
+        self.assertEqual(list(ctx.sets["i"].elements), [("a",)])
+
+    def test_runtime_unload_uses_variable_default_lower_bound(self):
+        run_gams("Binary Variable x; x.l = 1; execute_unload 't.gdx', x;", base_dir=self.dir)
+
+        with GdxFile(self.path) as file:
+            self.assertEqual(file.load("x").records[()][2], 0.0)
+
     def test_multidimensional_record_bytes(self):
         records = {
             ("b", "a"): (2.0, -1.0, 0.5, 7.25, -7.25),

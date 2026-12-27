@@ -55,7 +55,10 @@ def store(
     folded = {label: label.lower() for label in dict.fromkeys(chain.from_iterable(records))}
     for label, low in folded.items():
         labels.setdefault(low, label)
-    if any(label != low for label, low in folded.items()):
+    if symbol.dim and (
+        any(label != low for label, low in folded.items())
+        or any(len(key) != symbol.dim for key in records)
+    ):
         keys = zip(*[map(folded.__getitem__, map(itemgetter(n), records)) for n in range(symbol.dim)])
     else:
         keys = iter(records)

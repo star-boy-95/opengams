@@ -113,6 +113,30 @@ class WorkDir(unittest.TestCase):
 
 
 class HandoffTests(WorkDir):
+    def test_copied_runtime_records_each_scenario_in_its_own_context(self):
+        for check_only in (False, True):
+            with self.subTest(check_only=check_only):
+                baseline = GAMSRuntime(check_only=check_only)
+                baseline.run_source("""
+                    Scalar target;
+                    Variable x; Equation balance;
+                    balance.. x =e= target;
+                    Model scenario /balance/;
+                """)
+                first, second = copy.deepcopy(baseline), copy.deepcopy(baseline)
+                for runtime, target in ((first, 1), (second, 2)):
+                    runtime.run_source(f"target = {target}; solve scenario using lp minimizing x;")
+
+                self.assertEqual(
+                    [len(runtime.ctx.solves) for runtime in (baseline, first, second)],
+                    [0, 1, 1],
+                )
+                for runtime, target in ((first, 1), (second, 2)):
+                    record, = runtime.ctx.solves
+                    self.assertIs(record.result, runtime.ctx.models["scenario"].last_result)
+                    if not check_only:
+                        self.assertAlmostEqual(record.result.primal[0], target)
+
     """What a simulation needs from the baseline's GDX file; no solver involved."""
 
     def test_everything_survives_and_past_years_can_be_released(self):
