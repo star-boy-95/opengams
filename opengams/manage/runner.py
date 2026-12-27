@@ -1728,9 +1728,11 @@ def run_sam_sensitivity(
                     ),
                 )
 
-        if parallel:  # the files of an earlier run stay until all new ones are ready
-            for k in range(count):
+        if parallel:  # the files of an earlier run stay until all new ones are ready, and if a new draw failed
+            for k, record in enumerate(pert_records):
                 if (sens_root / f"pert_{k}").exists():
+                    if not record["solved"]:
+                        continue
                     (sens_root / f"pert_{k}").replace(workers.folder / f"old_{k}")
                 (workers.folder / f"pert_{k}").replace(sens_root / f"pert_{k}")
 

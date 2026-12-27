@@ -652,6 +652,10 @@ def _return(value: str, on_event: Any) -> str:
     return value
 
 
+def _make_folder(folder: Path, on_event: Any) -> None:
+    folder.mkdir()
+
+
 class TestParallelManage(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -713,8 +717,9 @@ $endif
 
         self._append_run_code("""
 $iftheni %task%==Baseline
-$call echo 7 > %gams.scrdir%probe.txt; ln -s %gams.scrdir%probe.txt %gams.scrdir%link.txt; ln -s missing %gams.scrdir%dangling
+$call echo 7 > %gams.scrdir%probe.txt; ln -s %gams.scrdir%probe.txt %gams.scrdir%link.txt; ln -s missing %gams.scrdir%dangling; ln -s probe.txt %gams.scrdir%relative.txt
 $else
+$if not exist "%gams.scrdir%relative.txt" $abort relative link was lost
 $if exist "%gams.scrdir%scenario.txt" $abort scenario scratch was shared
 $call cp %gams.scrdir%link.txt %gams.scrdir%scenario.txt; echo %shk_file% > %gams.scrdir%link.txt
 $endif
@@ -1032,6 +1037,22 @@ $endif
         self.assertFalse((run_dir / FOLDER).exists())
 
     @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_first_ctrl_c_empties_the_queue_at_once(self) -> None:
+        from opengams.manage.workers import Workers
+
+        self.addCleanup(signal.signal, signal.SIGINT, signal.signal(signal.SIGINT, signal.default_int_handler))
+        folders = [self.project / "first", self.project / "second"]
+        with Workers(self.project, 1, print) as workers:
+            for folder in folders:
+                workers.add(folder.name, _make_folder, folder)
+            workers.start()
+            self._wait_until(lambda: len(workers._waiting) == 1)
+            with self.assertRaises(KeyboardInterrupt):
+                signal.raise_signal(signal.SIGINT)
+            for thread in workers._threads:  # the interrupt is still being handled here
+                thread.join()
+        self.assertEqual([folder.exists() for folder in folders], [True, False])
+
     def test_worker_that_starts_during_an_interrupt_is_ended(self) -> None:
         from opengams.manage.workers import Workers
 
@@ -1066,6 +1087,8 @@ $endif
         self.assertEqual(list(resumed.scenario_gdxs), ["one", "two"])
 
     def test_sensitivity_of_a_finished_run_can_be_repeated(self) -> None:
+        from opengams.lang.preprocessor import use_scratch_dir
+
         self._append_run_code("""
 $iftheni %task%==Baseline
 $if exist "../state.json" execute_unload '%gams.scrdir%probe.gdx', shock_val;
@@ -1100,6 +1123,10 @@ $endif
         after = draws()
         self.assertEqual(after.keys(), before.keys())
         self.assertNotEqual(after, before)
+        with tempfile.TemporaryDirectory() as empty, use_scratch_dir(empty):  # as in a new process: the draws fail
+            failed = run_project(self.project, resume_dir=run_dir, jobs=2, **options)
+        self.assertEqual(failed.sam_sensitivity.status, "failed")
+        self.assertEqual(draws(), after)
 
     def test_names_that_differ_only_in_case_run_one_after_the_other(self) -> None:
         from opengams.manage.workers import Workers

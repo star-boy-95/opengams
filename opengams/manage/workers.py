@@ -115,6 +115,7 @@ class Workers:
         if self._interrupted:
             self._stop()
         self._interrupted = True
+        self._waiting.clear()  # at once: handling the interrupt can take a while
         raise KeyboardInterrupt
 
     def _stop(self) -> None:
@@ -314,7 +315,9 @@ def _main(lock_path: str) -> None:
     logging.getLogger("opengams").setLevel(level)
     try:
         # Links are followed, so that no scenario can write into the files of another one.
-        shutil.copytree(parent_scratch, scratch, ignore_dangling_symlinks=True)
+        # ignore_dangling_symlinks would look for relative targets in the current folder.
+        shutil.copytree(parent_scratch, scratch, ignore=lambda folder, names: {
+            name for name in names if not os.path.exists(os.path.join(folder, name))})
         with preprocessor.use_scratch_dir(str(scratch)):
             value = function(*args, on_event=lambda event: send("event", event))
     except Exception as exc:
