@@ -143,7 +143,7 @@ class TestSmoothFunctions(unittest.TestCase):
         for name in ("ncpvupow", "ncpvusin"):
             self.assertEqual(smooth_min(name, big, big, 1.0), (big, 0.5))
             self.assertEqual(smooth_min(name, big, -big, big)[0], -big)
-            self.assertEqual(param(f"{name}(1e308, 1e308, 1)"), big)
+            self.assertEqual(param(f"{name}(1e299*1e9, 1e299*1e9, 1)"), big)
 
     def test_export_round_trip(self):
         node = NLSmoothMin("ncpvusin", NLUnaryOp("sigmoid", NLVar(0)), NLVar(1), 0.25)
@@ -602,7 +602,7 @@ class TestIPOPTCertification(unittest.TestCase):
         self.assertLess(session._dual_bound(run, np.maximum(1.0, np.abs(run.x))), 1e-11)
 
     def test_convex_bound_at_the_limits_of_floats(self):
-        for body, z, x in (("5e307*sqr(x)", 0.125, 5e-155), ("1e308*sqr(x)", 0.25, 5e-155), ("sqr(1.2e-162*x)", 0.2304, 4e161)):
+        for body, z, x in (("5e297*1e10*sqr(x)", 0.125, 5e-155), ("1e298*1e10*sqr(x)", 0.25, 5e-155), ("sqr(1.2e-162*x)", 0.2304, 4e161)):
             with self.subTest(body=body):
                 source = f"Variables z,x; Equation e; e.. z =e= {body}; Model m /all/; Solve m using NLP min z;"
                 session, start = self.session(source, lambda *_: ([z, x], [-1.]))

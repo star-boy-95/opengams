@@ -45,7 +45,7 @@ from opengams.lang.arith import (
     ACRONYM, ARITHMETIC, COMPARISONS, FUNCTIONS, INF, add, function, is_true, mapval, mul, neg
 )
 from opengams.lang.precise import loses_constants, precise_interval
-from opengams.lang.storage import Field, ParamSymbol, SetSymbol, VarSymbol, subkey
+from opengams.lang.storage import FIELD_NAMES, EqSymbol, Field, ParamSymbol, SetSymbol, VarSymbol, subkey
 
 if TYPE_CHECKING:
     from opengams.lang.runtime import GAMSRuntime
@@ -59,7 +59,7 @@ Records = Union[ParamSymbol, Field, SetSymbol]
 
 
 class Implied(tuple[str, Key]):
-    """IndexEnv entry of a filter: ts(t) lets ts stand for t, but ts can still be controlled anew."""
+    """IndexEnv entry of a filter: ts(t) lets ts stand for t, but ts can still be controlled anew, as in sum(ts, ...)."""
 
 
 LOGICAL_OPS = frozenset({"and", "or", "xor", "imp", "eqv"})
@@ -79,7 +79,6 @@ SYMBOLIC_ARGS = {
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
-FIELD_NAMES = {"l": "level", "m": "marginal", "lo": "lower", "up": "upper", "scale": "scale"}
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
 MAX_DIRECT_CHAIN = 4  # longer operator chains are evaluated in a loop, so recursion stays bounded
 
@@ -441,7 +440,7 @@ class Evaluator:
     def num(self, expr: ast.Expr, sc: Scope) -> Number:
         if isinstance(expr, ast.NumberLit):
             value = EPS if expr.is_eps else expr.value
-            if value != value and math.isnan(value) and not self.rt.undf_allowed(value, expr.line):
+            if value != value and not expr.converted and not self.rt.undf_allowed(value, expr.line):
                 raise EvaluationError("UNDF needs $onUndf", expr.line)
             return lambda f: value
         if isinstance(expr, ast.SymbolRef):
@@ -997,7 +996,10 @@ class Evaluator:
             for arg in ref.indices
         ):
             return None
-        return Atom(symbol, self.key(ref.indices, sc).parts)
+        plan = self.key(ref.indices, sc)
+        if symbol.domain:
+            self.check(ref.name, symbol.domain, plan, ref.line)
+        return Atom(symbol, plan.parts)
 
     def _control(self, items: Sequence[ast.IndexArg], sc: Scope, line: int, strict: bool = True,
                  ) -> tuple[list[tuple[str, Bind]], list[ast.SymbolRef]]:
@@ -1018,7 +1020,9 @@ class Evaluator:
                     continue
                 name = expr.name
                 known = any(name == other for other, _ in free)
-                if sc.controls(name) and (known or not arg.local):  # not: a singleton used without control
+                # On the left of an assignment, ts stands for the element that the loop over ts(t) is at
+                controlled = sc.controls(name) or not strict and name in sc.env
+                if controlled and (known or not arg.local):  # not: a singleton used without control
                     if top and strict:
                         raise EvaluationError(
                             f"Duplicate controlling index {name!r}"
@@ -1226,15 +1230,18 @@ class Evaluator:
         blanket = self._blanket(stmt.expr, symbol, conds, domain, plan)
         targets = [symbol.lower, symbol.upper, symbol.level] if attr == "fx" else [
             getattr(symbol, FIELD_NAMES[attr or ""])]
+        written = symbol.written.get(attr) if isinstance(symbol, EqSymbol) else None
 
         def store(f: Frame) -> None:
             if blanket is not None:
                 keys = blanket[1]()
                 for values in targets:
                     values.cover(blanket[0], keys)
+                if written is not None:
+                    written.cover(1, keys)
                 return
             records = staged(f)
-            if attr != "fx":
+            if attr != "fx" and written is None:
                 values = targets[0]
                 default = values.default
                 # Finite, non-default records need neither deletion nor special-value tracking.
@@ -1249,6 +1256,8 @@ class Evaluator:
                     raise EvaluationError(f"NaN is not allowed for {name}.{attr}", line)
                 if attr == "fx" and v - v != 0.0:
                     raise EvaluationError(f"Variable bound {name}.fx must be finite, got {v}", line)
+            if written is not None:
+                written.update((key, 1) for key, _ in records)
             for values in targets:
                 default = values.default
                 for key, v in records:

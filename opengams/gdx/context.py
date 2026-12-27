@@ -90,8 +90,21 @@ def store(
             target.clear()
         target.load(list(records.values()), keys)
     else:
-        if isinstance(target, EqSymbol) and (replace or not target.loaded_type):
-            target.loaded_type = symbol.subtype
+        partial = ()
+        if isinstance(target, EqSymbol):
+            if replace or not target.loaded_type:
+                target.loaded_type = symbol.subtype
+            if point:
+                partial = (target.written["l"], target.written["m"])
+            elif exact and symbol.absent:
+                # Older OGDX files leave some fields of the previous load in place.
+                written = tuple(target.written.values())
+                partial = tuple(field for n, field in enumerate(written) if n not in symbol.absent)
+                if replace:
+                    for n in symbol.absent:
+                        written[n].update((key, 1) for key in target.loaded)
+            if replace:
+                target.loaded.clear()
         fields = tuple({} if exact and n in symbol.absent else values for n, values in enumerate(target.fields()))
         if replace:
             for values in fields:
@@ -103,6 +116,12 @@ def store(
         elif exact:
             defaults = (None, None, low, up, 1.0)
         for key, record in data:
+            if isinstance(target, EqSymbol):
+                if partial:
+                    for field in partial:
+                        field[key] = 1
+                else:
+                    target.loaded.add(key)
             for values, value, default in zip(fields, record, (None,) * 4 + (1.0,) if exact and record[2] == record[3] else defaults):
                 if value != default or (is_eps(value) and not default):
                     values[key] = value

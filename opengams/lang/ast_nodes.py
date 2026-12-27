@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence
 
 if TYPE_CHECKING:
     from opengams.gdx.exchange import LoadItem
@@ -41,6 +41,7 @@ class Expr(Node):
 class NumberLit(Expr):
     value: float = 0.0
     is_eps: bool = False
+    converted: bool = False  # $offDigit: a number out of range is UNDF, also under $offUNDF
 
 
 @dataclass
@@ -133,6 +134,7 @@ class Statement(Node):
 class SetEntry(Node):
     key: tuple[str, ...] = field(default_factory=tuple)
     description: str = ""
+    remove: bool = False  # a cell with "no" or 0 in a table, which takes the element away under $onMulti
 
 
 @dataclass
@@ -201,6 +203,7 @@ class ParamDeclItem(Node):
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     has_data: bool = False
     implicit_domains: list[int] = field(default_factory=list)
+    lines: Sequence[int] = ()  # where each value of data stands
 
 
 @dataclass
@@ -216,6 +219,8 @@ class TableDecl(Statement):
     data: dict[tuple[str, ...], float] = field(default_factory=dict)
     eps_keys: set[tuple[str, ...]] = field(default_factory=set)
     implicit_domains: list[int] = field(default_factory=list)
+    lines: Sequence[int] = ()  # where each value of data stands
+    has_data: bool = True  # false: only declared
 
 
 @dataclass
@@ -223,13 +228,13 @@ class VarDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
-    initial_attrs: list[tuple[tuple[str, ...], str, float]] = field(default_factory=list)
+    initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # key, attribute, value, line
     implicit_domains: list[int] = field(default_factory=list)
 
 
 @dataclass
 class VarDecl(Statement):
-    var_type: str = "free"  # 'free', 'positive', 'negative', 'binary', 'integer'
+    var_type: str = ""  # 'free', 'positive', 'negative', 'binary', 'integer', or '' if the statement names no type
     items: list[VarDeclItem] = field(default_factory=list)
 
 
@@ -238,6 +243,7 @@ class EqDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # as of variables
     implicit_domains: list[int] = field(default_factory=list)
 
 

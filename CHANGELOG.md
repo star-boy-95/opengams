@@ -7,8 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Programs that are refused now
+
+OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
+
+- **Indices of another set or in another order** (`Domain violation for 'f': it is declared over 'i', but 'j' is used here`, GAMS errors 171 and 148): labels that did not fit counted as 0. This is checked in the whole text, also in parts that are never executed. A subset, an alias, `*` and `$onUni` work as before.
+- **Data that were never given** (`Parameter 'a' is declared, but has no values at this point`, errors 141 and 66) counted as 0. Often the declaration lost its data to a comma in the text without quotes: `Scalar price of steel, in dollars / 5 /`. As in GAMS, an assignment counts from its place in the text on, even if it is not executed, and `$onImplicitAssign` turns the check off. `Table t(i,j);` only declares `t`; with a header line it has data, all 0.
+- **An equation of the model without definition** (error 71) was left out with a line in the log, also with `/ all /`. Define it or write `all - name`.
+- **The definition of an equation that was not declared** (error 140), mostly a misspelled name: the equation that was meant had no definition and was left out.
+- **A table value that stands under no column label** went to the nearest column. A row with one value for every column is still read, because published models that ran with GAMS have such rows.
+- **A label twice in one data list, set or table (also a column that comes back after `+`), and a second data statement without `$onMulti`**: the last value won.
+- **`eps`, `inf`, `na`, `no`, `undf` and `yes` as names**: `Scalar eps / 0.5 /` was accepted, but `eps` in a formula stayed the special value.
+- **Invalid numbers and empty lists.** GAMS refuses `1_000`, digits of other scripts, explicit `undf` in data without `$onUNDF`, and empty lists after `$offEmpty`. With `$onDigit`, a magnitude of at least 1e300 or a nonzero magnitude up to 1e-285 is an error. A magnitude above 1e-285 and at most 1e-275 triggers warning 595. The number keeps its value.
+- **Text after the quoted text of a set element** (`/ a "first, b "second" /`): the element `b` was lost.
+- **Lags of several terms** (`i+1+1`; write `i+(1+1)`), `ord` and lags on a set that the program assigns (error 198; `$offOrder` allows it), a loop that changes its own set, declarations and equation definitions inside `if`, `loop`, `for`, `while` and `repeat`, a `for` over a name that was never declared, arithmetic with acronyms, `solve` without `using`, `abort.noError(condition)` without `$`, names that do not start with a letter, names and labels of more than 63 characters, more than 20 dimensions, declarations without a name, and unquoted labels with characters other than letters, digits, `+`, `-` and `_` (`R&D` needs quotes).
+
+The following changes can affect results without a diagnostic.
+
+- `or`, `xor`, `imp` and `eqv` now have the same precedence and are evaluated from left to right, as in GAMS (`1 or 1 xor 1` is 0, not 1). Look for conditions that mix them without parentheses.
+- In `loop(p(pp), ... )` an assignment to `p` now changes the element that the loop is at. It changed all elements of `p`, so that after `loop(p(pp), ... solve ...; res(p) = z.l)` every element had the result of the last solve. Look for loops over a set in parentheses after another set.
+- With the default [`digit=off`](https://www.gams.com/latest/docs/UG_GamsCall.html#GAMSAOdigit), numbers of magnitude 1e300 or larger become `UNDF`. Nonzero magnitudes up to 1e-285 become `EPS`.
+- In `$eval`, `$set.eval` and `$ifE`, exponentiation now takes precedence over a minus sign after multiplication or division. For example, `$eval x 3*-3**2` gave 27 in 0.4.1 and now gives -27. A leading minus sign already worked correctly (`$eval x -3**2` gives -9).
+- `$onEps`, `$onUNDF` and `$onMulti` inside a data list, or in a file included there, count from their line on. The state at the start of the list counted for `$onUNDF` and `$onMulti`, and that at the label for `$onEps`.
+- Embedded Python code loads every symbol that it sets, as GAMS does (`$onECImplicitLoad`). Symbols that were not listed after `$offEmbeddedCode` or `endEmbeddedCode` were lost.
+- `Variable b / up 1000 /` after `Integer Variable b` keeps the type. It made `b` free, with the lower bound -INF.
+- In `$eval`, UNDF stays UNDF in `max`, `min`, `sign`, `ifthen` and conditions (`max(0,undf)` gave 0), `ceil`, `floor` and `trunc` keep INF, and `power(x,n)` is UNDF if `n` is not a whole number. A condition of `$ifE` without a defined value is an error.
+
 ### Added
 
+- `Set Table s(i,j)`, and a `Table` for a set declared before; under `$onMulti`, a cell with `no` or 0 removes the element. Its labels still populate implicit domains such as `i<` and `j<`.
+- Initial values of equations (`Equation e(i) / a.l 3 /`), which were taken for text; `Variable Table`, `Equation Table`, a `Table` for a variable or equation declared before, and `.scale` in all of them. Sets can be used in these data (`#i.up 5`), and with `x(i<)` they also count for `$eval card(i)`.
+- `$offEmbeddedCode i<p.dim1`, which fills a set with the labels of a symbol that the code sets; `$offECImplicitLoad` and `option ECImplicitLoad`.
+- `uniform` and `sameas` in `$eval`; ranges of letters (`a*e`); a declaration or `display` that ends a table without `;`.
+- Constants in data: `Scalar a / [pi/2] /`, also in tables and for variables. They have the operators and precedence of formulas, now with `->` and `<=>`, which `$eval` and `$ifE` also know, and the functions of `$eval`, now with `logit`, but without random numbers. Brackets may be nested, numbers follow the same rules as outside brackets, and after `$onUNDF` an operation without a finite result gives what GAMS gives.
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 - `opengams manage run --jobs 2` (or `-j 2`) runs independent scenarios and sensitivity draws at the same time, each in its own process with its own copy of the baseline scratch files. The default stays one after the other. See the [guide](docs/MANAGE_GUIDE.md#run-scenarios-at-the-same-time--j). Refs #91.
@@ -19,7 +50,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-**Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b` and the last pass of some `for` loops (see Added and Fixed).
+**Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b`, the last pass of some `for` loops (see Added and Fixed) and the changes in the section above.
 
 - **`display` follows the layout of the GAMS User's Guide**:
   - `option decimals`, `option a:d` and `option a:d:r:c` count from their place in the program on. The last `option decimals` used to apply to all displays, and `a:d:r:c` had no effect.
@@ -59,7 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `opengams studio` and `opengams manage ui` print their address at once when the output goes to a file.
 - New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
 - **`for` loops** count exactly with the start, the end and the step: numbers of up to 16 digits as the decimal numbers that were written, longer ones as they are stored: `for(k = 0 to 100 by 0.01, ...)` reaches exactly 100, `1 to 1+1/131072 by 1/131072` its end, steps smaller than 1e-12 count, and there is no pass beyond the end. The counter is start + n * step, without the rounding errors of repeated additions. Bounds that are themselves computed, such as `0.1 + 0.7`, count with their rounding error (0.7999999999999999).
-- `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`. Names that OpenGAMS itself reads as a keyword or function (`nonpositive`, `log`) get a `_` as well, and variables with labels that the preprocessor would change (`%system.date%`) become scalar ones; sets with such labels are written without elements.
+- `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`. Names stay within 63 characters even with a suffix such as `_2`. Names that OpenGAMS itself reads as a keyword or function (`nonpositive`, `log`) get a `_` as well, and variables with labels that the preprocessor would change (`%system.date%`) become scalar ones; sets with such labels are written without elements.
 - `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
 - **`option a(i,j:k)`** matched `k` anew for every `i`. It now matches the pairs `i.j`, from left to right, as documented: `i2.j1.k4` instead of `i2.j1.k1`.
 - **Damaged data files** give one error that names the file, and where possible the symbol and record, instead of a traceback, exhausted memory or wrong data: GDX, OGDX JSON, Excel workbooks and CSV. All other messages about a data file name it, too. Fixes #121.
@@ -74,9 +105,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
 - Very long lines and many text blocks in Connect instructions are read in linear time.
 - A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
+- Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
+- Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
+- `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
+- Data statements load faster: 100,000 records of a parameter take 2.3 instead of 11 seconds, because the preprocessor copied the text before every word.
 
 ### Fixed
 
+- IPOPT now tries a stricter line search for constant-objective models when the usual attempt fails and `iterlim` is at least 1,000. For annual DNLP retries with limits of 200–999, MANAGE keeps the full iteration budget and can try up to 50 additional iterations within the original time limit. Fixes #119.
 - **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
 
 ## [0.4.1] - 2026-12-27
