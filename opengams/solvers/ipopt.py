@@ -1014,6 +1014,13 @@ def recheck_minimum(
     return confirmed and best is run, session.found_descent and moved
 
 
+def strict_retry_options(problem: OptimizationProblem) -> dict[str, object]:
+    # Discourage steps away from bounds that worsen the equations, except during restoration.
+    own = problem.options.get("ipopt_options")
+    strict = {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8, **(own if isinstance(own, Mapping) else {})}
+    return {"iterlim": 50, "ipopt_options": strict}
+
+
 class IPOPTSolver(SolverBackend):
     name = "ipopt"
     description = "IPOPT interior-point solver with exact sparse derivatives (optional: pip install opengams[ipopt])"
@@ -1039,7 +1046,24 @@ class IPOPTSolver(SolverBackend):
         """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
         started = time.perf_counter()
         equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
-        result = self._solve_in_units(equations).result
+        limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+        retry = limit >= 1000  # Leave room to restart the usual search.
+        first = replace(equations, options={**equations.options, "iterlim": 50}) if retry else equations
+        result = self._solve_in_units(first).result
+        if retry and not result.is_optimal:
+            attempts = [strict_retry_options(problem)]
+            if result.iterations >= 50:
+                attempts.append({})  # The first attempt was cut short. Give it the rest if needed.
+            for changes in attempts:
+                left = remaining(equations, started, result.iterations)
+                if left is None:
+                    break
+                other = self._solve_in_units(replace(left, options={**left.options, **changes})).result
+                other.iterations += result.iterations
+                result = other
+                if result.is_optimal:
+                    break
+            result.solve_time = time.perf_counter() - started
         if result.primal:
             result.objective_value = result.primal[problem.objective_col]
         if result.is_optimal:

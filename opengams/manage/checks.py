@@ -936,6 +936,12 @@ def check_run_results(
         superseded = superseded_solves(records)
         for index, rec in enumerate(records):
             mname = str(rec.get("model_name") or rec.get("model") or "model")
+            if rec.get("ipopt_retry"):
+                caveats.append(CaveatItem(
+                    code="ipopt_retry", severity="info", title="Annual solve retry",
+                    scope=f"{mname} ({_infer_year_from_record(rec)}), step {rec.get('step')}",
+                    message=str(rec["ipopt_retry"]),
+                ))
             if index in superseded:
                 status = _format_status_label(
                     _parse_model_status(rec.get("model_status", rec.get("modelstat"))),
