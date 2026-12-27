@@ -1249,7 +1249,7 @@ class IndexedLevels(unittest.TestCase):
 
     def test_partial_index_tracks_insertions_and_deletions(self):
         ctx = run_gams("""
-            Sets i /a,b/, t /one,two/; Alias(i,j);
+            Sets i /a,b,i1*i10/, t /one,two/; Alias(i,j);
             Variable x(i,j); Parameter found(t,i);
             x.l('b','a') = eps;
             loop(t,
@@ -1257,7 +1257,19 @@ class IndexedLevels(unittest.TestCase):
                 x.l('b','a') = 0; x.l('a','b') = -2;
             );
         """)
+        self.assertIn((0,), ctx.vars["x"].level.active.keys.maps)
         self.assertEqual(ctx.params["found"].values, {("one", "b"): 1, ("two", "a"): 1})
+
+    def test_bulk_special_values_with_and_without_level_index(self):
+        from opengams.lang.storage import Field
+
+        for indexed in (False, True):
+            for value in (math.inf, -math.inf, math.nan, -0.0):
+                field = Field(0.0)
+                if indexed:
+                    _ = field.active
+                field.update({("a",): value})
+                self.assertEqual(field.special, not math.isfinite(value))
 
     def test_dynamic_domain_violation_is_still_checked(self):
         with self.assertRaisesRegex(EvaluationError, "Domain violation for 'x'"):

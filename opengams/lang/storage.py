@@ -343,10 +343,12 @@ class Field(dict[Key, float]):
         return self[key]
 
     def update(self, *args: Any, **kwargs: float) -> None:
+        records = dict(*args, **kwargs)
         if self._active is None:
-            super().update(*args, **kwargs)
+            super().update(records)
+            self.special = self.special or not all(map(math.isfinite, records.values()))
             return
-        for key, value in dict(*args, **kwargs).items():
+        for key, value in records.items():
             self[key] = value
 
     def __ior__(self, other: Any) -> Field:
