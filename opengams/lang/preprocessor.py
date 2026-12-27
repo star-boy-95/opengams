@@ -23,6 +23,7 @@ import re
 import shutil
 import tempfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator, Mapping, NoReturn, Optional, Union
 
@@ -251,9 +252,25 @@ class _Frame:
     labels: Optional[list[tuple[int, str, list[int]]]] = None  # see Preprocessor._labels
 
 
-@functools.lru_cache(maxsize=None)
+_scratch_override: ContextVar[Optional[str]] = ContextVar("_scratch_override", default=None)
+
+
+@contextmanager
+def use_scratch_dir(path: str) -> Iterator[None]:
+    token = _scratch_override.set(path)
+    try:
+        yield
+    finally:
+        _scratch_override.reset(token)
+
+
 def scratch_dir() -> str:
-    """One scratch directory per process, like the GAMS process directory."""
+    """Use the process scratch directory unless the current run supplies one."""
+    return _scratch_override.get() or _process_scratch_dir()
+
+
+@functools.lru_cache(maxsize=None)
+def _process_scratch_dir() -> str:
     path = tempfile.mkdtemp(prefix="opengams-")
     atexit.register(shutil.rmtree, path, ignore_errors=True)
     return path
