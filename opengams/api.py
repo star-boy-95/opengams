@@ -9,8 +9,12 @@ from __future__ import annotations
 
 import functools
 import math
+import operator
+from collections.abc import MutableMapping
+from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import Any, Iterable, Mapping, Optional, Sequence, Union
+from itertools import product
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError
 from opengams.ir import (
@@ -30,8 +34,10 @@ from opengams.lang.ad import (
     AffineExpr,
     NLAbsent,
     NLBinOp,
+    NLConst,
     NLNode,
     NLUnaryOp,
+    NLVar,
     SymExpr,
     _to_nl,
     additive_constant,
@@ -75,6 +81,16 @@ def _default_var_bounds(var_type: VarType) -> tuple[float, float]:
 # ---------------------------------------------------------------------------
 
 
+class _ParameterValue(float):
+    """A number in Python, a reference when passed to PyExpr.wrap."""
+
+    source: tuple[Parameter, tuple[str, ...]]
+
+    def __reduce__(self):
+        # A saved number must not pull in the model and its solver state.
+        return float, (float(self),)
+
+
 class PyExpr:
     """Operator-overloaded symbolic expression for OpenGAMSPy."""
 
@@ -83,61 +99,120 @@ class PyExpr:
         self.gams_text = gams_text
         self.exact = exact or _to_nl(inner)  # all operations as written, where ``inner`` folds constants
 
+    _source: Optional[tuple[Parameter, tuple[str, ...]]] = None
+    _operation: Optional[Callable] = None
+    _args: Sequence[PyExpr] = ()
+    _sets: Optional[dict[Set, list]] = None
+
     @staticmethod
     def wrap(val: Any) -> PyExpr:
         if isinstance(val, PyExpr):
             return val
+        if isinstance(val, Parameter) and not val.domain:
+            val = val[()]
+        if isinstance(val, _ParameterValue):
+            param, key = val.source
+            value = param.records.get(key, 0.0)
+            expr = PyExpr(sym_const(value), param.name if not key else _fmt_gams_float(value), NLConst(value))
+            expr._source = val.source
+            return expr
         if isinstance(val, (int, float)):
             return PyExpr(sym_const(float(val)), _fmt_gams_float(float(val)))
         if isinstance(val, Variable) and not val.domain:
             return val[()]
-        if isinstance(val, Parameter) and not val.domain:
-            v = val.records.get((), 0.0)
-            return PyExpr(sym_const(v), val.name)
         raise TypeError(f"Unsupported operand type in OpenGAMSPy expression: {type(val).__name__}")
 
+    def _track(self, operation: Callable, args: Sequence[PyExpr]) -> PyExpr:
+        for arg in args:
+            if arg._source or arg._operation or arg._sets:
+                self._operation = operation
+                self._args = args
+                break
+        return self
+
+    def _current(self) -> PyExpr:
+        """Check the referenced cells, then rebuild changed expressions without mutating earlier solves."""
+        if not (self._source or self._operation or self._sets):
+            return self
+        changed = False
+        seen = set()
+        stack = [self]
+        while stack:
+            expr = stack.pop()
+            if expr._sets:
+                _check_sets(expr._sets)
+            if expr._source:
+                param, key = expr._source
+                if param.domain:
+                    _validate_domain_key(param.name, param.domain, key)
+                if param.records.get(key, 0.0) != expr.inner.const:
+                    changed = True
+            elif expr._operation and id(expr) not in seen:
+                seen.add(id(expr))
+                stack.extend(expr._args)
+        return self._rebuild() if changed else self
+
+    def _rebuild(self) -> PyExpr:
+        # Keep long addition chains off the call stack. Sum retains its linear-time implementation.
+        values = {}
+        stack = [self]
+        while stack:
+            expr = stack[-1]
+            if expr._source:
+                param, key = expr._source
+                value = PyExpr.wrap(param[key])
+            elif expr._operation:
+                missing = [a for a in expr._args if id(a) not in values]
+                if missing:
+                    stack.extend(missing)
+                    continue
+                args = [values[id(a)] for a in expr._args]
+                value = Sum(args) if expr._operation is Sum else expr._operation(*args)
+            else:
+                value = expr
+            values[id(expr)] = value
+            stack.pop()
+        return values[id(self)]
+
     def __neg__(self) -> PyExpr:
-        return PyExpr(sym_neg(self.inner), f"-({self.gams_text})", NLUnaryOp("-", self.exact))
+        result = PyExpr(sym_neg(self.inner), f"-({self.gams_text})", NLUnaryOp("-", self.exact))
+        return result._track(operator.neg, (self,))
 
     def __pos__(self) -> PyExpr:
         return self
 
-    def __add__(self, other: Any) -> PyExpr:
+    def _binary(self, other: Any, op: str, fold: Callable, operation: Callable) -> PyExpr:
         o = PyExpr.wrap(other)
-        return PyExpr(
-            sym_add(self.inner, o.inner), f"({self.gams_text} + {o.gams_text})", NLBinOp("+", self.exact, o.exact))
+        result = PyExpr(
+            fold(self.inner, o.inner), f"({self.gams_text} {op} {o.gams_text})", NLBinOp(op, self.exact, o.exact))
+        return result._track(operation, (self, o))
+
+    def __add__(self, other: Any) -> PyExpr:
+        return self._binary(other, "+", sym_add, operator.add)
 
     def __radd__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__add__(self)
 
     def __sub__(self, other: Any) -> PyExpr:
-        o = PyExpr.wrap(other)
-        return PyExpr(
-            sym_sub(self.inner, o.inner), f"({self.gams_text} - {o.gams_text})", NLBinOp("-", self.exact, o.exact))
+        return self._binary(other, "-", sym_sub, operator.sub)
 
     def __rsub__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__sub__(self)
 
     def __mul__(self, other: Any) -> PyExpr:
-        o = PyExpr.wrap(other)
-        return PyExpr(
-            sym_mul(self.inner, o.inner), f"({self.gams_text} * {o.gams_text})", NLBinOp("*", self.exact, o.exact))
+        return self._binary(other, "*", sym_mul, operator.mul)
 
     def __rmul__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__mul__(self)
 
     def __truediv__(self, other: Any) -> PyExpr:
-        o = PyExpr.wrap(other)
-        return PyExpr(
-            sym_div(self.inner, o.inner), f"({self.gams_text} / {o.gams_text})", NLBinOp("/", self.exact, o.exact))
+        return self._binary(other, "/", sym_div, operator.truediv)
 
     def __rtruediv__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__truediv__(self)
 
     def __pow__(self, other: Any) -> PyExpr:
-        o = PyExpr.wrap(other)
-        return PyExpr(
-            sym_pow(self.inner, o.inner), f"({self.gams_text} ** {o.gams_text})", NLBinOp("**", self.exact, o.exact))
+        return self._binary(other, "**", sym_pow, operator.pow)
 
     def __rpow__(self, other: Any) -> PyExpr:
         return PyExpr.wrap(other).__pow__(self)
@@ -164,11 +239,40 @@ class ConstraintSpec:
         )
 
 
+# A Python generator cannot be restarted. Record only the sets actually iterated
+# while consuming this Sum, including an empty one, without watching ordinary reads.
+_sum_sets: ContextVar[Optional[dict]] = ContextVar("sum_sets", default=None)
+
+
+def _check_sets(sets: dict[Set, list]) -> None:
+    for s, labels in sets.items():
+        if labels != s.records:
+            raise ModelError(
+                f"Set {s.name!r} changed after a fixed equation was defined. "
+                "Use .define(lambda: ...) to repeat the loop at each solve."
+            )
+
+
 def Sum(iterable: Iterable[Any]) -> PyExpr:
     """Sum an iterable of OpenGAMSPy expressions (e.g. `Sum(c[i,j]*x[i,j] for i in I for j in J)`)."""
-    terms = [PyExpr.wrap(item) for item in iterable]
-    if len(terms) < 2:
-        return terms[0] if terms else PyExpr(sym_const(0.0), "0")
+    sets = {}
+    token = _sum_sets.set(sets)
+    try:
+        terms = [PyExpr.wrap(item) for item in iterable]
+    finally:
+        _sum_sets.reset(token)
+    total = _sum_terms(terms)
+    if sets:
+        total._sets = sets
+    return total
+
+
+def _sum_terms(terms: list[PyExpr]) -> PyExpr:
+    if not terms:
+        return PyExpr(sym_const(0.0), "0")
+    if len(terms) == 1:
+        term = terms[0]
+        return PyExpr(term.inner, term.gams_text, term.exact)._track(Sum, terms)
     # As the chain t0 + t1 + ... gives it, without copying the partial sums
     total = terms[0].inner
     if isinstance(total, AffineExpr):
@@ -186,27 +290,27 @@ def Sum(iterable: Iterable[Any]) -> PyExpr:
         else:
             total = sym_add(total.prune() if isinstance(total, AffineExpr) else total, inner)
     text = "(" * (len(terms) - 1) + terms[0].gams_text + "".join(f" + {t.gams_text})" for t in terms[1:])
-    return PyExpr(total.prune() if isinstance(total, AffineExpr) else total, text, exact)
+    return PyExpr(total.prune() if isinstance(total, AffineExpr) else total, text, exact)._track(Sum, terms)
 
 
 def exp(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("exp", p.inner), f"exp({p.gams_text})", NLUnaryOp("exp", p.exact))
+    return PyExpr(sym_unary_func("exp", p.inner), f"exp({p.gams_text})", NLUnaryOp("exp", p.exact))._track(exp, (p,))
 
 
 def log(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("log", p.inner), f"log({p.gams_text})", NLUnaryOp("log", p.exact))
+    return PyExpr(sym_unary_func("log", p.inner), f"log({p.gams_text})", NLUnaryOp("log", p.exact))._track(log, (p,))
 
 
 def sqrt(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("sqrt", p.inner), f"sqrt({p.gams_text})", NLUnaryOp("sqrt", p.exact))
+    return PyExpr(sym_unary_func("sqrt", p.inner), f"sqrt({p.gams_text})", NLUnaryOp("sqrt", p.exact))._track(sqrt, (p,))
 
 
 def sqr(e: Any) -> PyExpr:
     p = PyExpr.wrap(e)
-    return PyExpr(sym_unary_func("sqr", p.inner), f"sqr({p.gams_text})", NLUnaryOp("sqr", p.exact))
+    return PyExpr(sym_unary_func("sqr", p.inner), f"sqr({p.gams_text})", NLUnaryOp("sqr", p.exact))._track(sqr, (p,))
 
 
 # ---------------------------------------------------------------------------
@@ -218,6 +322,10 @@ def _norm_key(key: Any) -> tuple[str, ...]:
     if key is None or key == ():
         return ()
     if isinstance(key, tuple):
+        if len(key) == 1:
+            return (str(key[0]).lower(),)
+        if len(key) == 2:
+            return (str(key[0]).lower(), str(key[1]).lower())
         return tuple(str(k).lower() for k in key)
     return (str(key).lower(),)
 
@@ -250,24 +358,24 @@ def _validate_domain_key(symbol_name: str, domain: list[Set], key: tuple[str, ..
         if key != ():
             raise EvaluationError(f"Scalar symbol {symbol_name!r} cannot be indexed with {key!r}")
         return
-    expected_dim = sum(_set_dim(d) for d in domain)
-    if len(key) != expected_dim:
-        raise EvaluationError(
-            f"Symbol {symbol_name!r} expects {expected_dim} index(es), got {len(key)}: {key!r}"
-        )
     offset = 0
     for d in domain:
         dim = _set_dim(d)
         sub_key = key[offset : offset + dim]
         offset += dim
-        if d.records:
-            members = {r if isinstance(r, tuple) else (r,) for r in d.records}
-            if sub_key not in members:
-                display_key = sub_key if dim > 1 else sub_key[0]
-                raise EvaluationError(
-                    f"Index {display_key!r} is not a member of domain set {d.name!r} "
-                    f"for symbol {symbol_name!r}"
-                )
+        if len(sub_key) != dim:
+            break
+        if d._snapshot() and sub_key not in d._members:
+            display_key = sub_key if dim > 1 else sub_key[0]
+            raise EvaluationError(
+                f"Index {display_key!r} is not a member of domain set {d.name!r} "
+                f"for symbol {symbol_name!r}"
+            )
+    if offset != len(key):
+        expected_dim = sum(_set_dim(d) for d in domain)
+        raise EvaluationError(
+            f"Symbol {symbol_name!r} expects {expected_dim} index(es), got {len(key)}: {key!r}"
+        )
 
 
 class Container:
@@ -332,10 +440,22 @@ class Set:
             tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
             for r in (records or [])
         ]
+        self._labels = []
+        self._members = set()
         container.sets[self.name] = self
 
+    def _snapshot(self) -> list:
+        # records is public and can be edited in place. Share a snapshot across rows.
+        if self._labels != self.records:
+            self._labels = self.records[:]
+            self._members = {_norm_key(r) for r in self.records}
+        return self._labels
+
     def __iter__(self):
-        return iter(self.records)
+        sets = _sum_sets.get()
+        if sets is not None and self not in sets:
+            sets[self] = self._snapshot()
+        yield from self.records
 
     def __len__(self) -> int:
         return len(self.records)
@@ -371,7 +491,9 @@ class Parameter:
     def __getitem__(self, key: Any) -> float:
         nk = _norm_key(key)
         _validate_domain_key(self.name, self.domain, nk)
-        return self.records.get(nk, 0.0)
+        value = _ParameterValue(self.records.get(nk, 0.0))
+        value.source = (self, nk)
+        return value
 
     def __setitem__(self, key: Any, value: float) -> None:
         nk = _norm_key(key)
@@ -425,7 +547,64 @@ class Parameter:
         return other ** self._as_scalar_expr()
 
 
-class Variable:
+class _AttributeMap(dict):
+    """Store one entry per GAMS key, including on bulk updates and unions."""
+
+    def __init__(self, *args, **kwargs):
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def __getitem__(self, key):
+        return dict.__getitem__(self, _norm_key(key))
+
+    def __setitem__(self, key, value):
+        dict.__setitem__(self, _norm_key(key), float(value) if isinstance(value, _ParameterValue) else value)
+
+    def __delitem__(self, key):
+        dict.__delitem__(self, _norm_key(key))
+
+    def __contains__(self, key):
+        return dict.__contains__(self, _norm_key(key))
+
+    # Unlike dict's C implementations these go through our normalized operations,
+    # including repeated keys in an iterable of pairs.
+    get = MutableMapping.get
+    setdefault = MutableMapping.setdefault
+    update = MutableMapping.update
+
+    def pop(self, key, *default):
+        return dict.pop(self, _norm_key(key), *default)
+
+    def copy(self):
+        return _AttributeMap(self)
+
+    def __ior__(self, other):
+        self.update(other)
+        return self
+
+    def __or__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        result = self.copy()
+        result |= other
+        return result
+
+    def __ror__(self, other):
+        if not isinstance(other, dict):
+            return NotImplemented
+        result = _AttributeMap(other)
+        result |= self
+        return result
+
+
+class _Attributes:
+    def __setattr__(self, name, value):
+        if name in ("lo", "up", "l", "m") and not isinstance(value, _AttributeMap):
+            value = _AttributeMap(value)
+        object.__setattr__(self, name, value)
+
+
+class Variable(_Attributes):
     def __init__(
         self,
         container: Container,
@@ -439,41 +618,25 @@ class Variable:
         self.var_type = VarType(type.lower())
         self.domain = list(domain or [])
         self.description = description
-        self.lo: dict[tuple[str, ...], float] = {}
-        self.up: dict[tuple[str, ...], float] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self.lo = _AttributeMap()
+        self.up = _AttributeMap()
+        self.l = _AttributeMap()
+        self.m = _AttributeMap()
         container.variables[self.name] = self
 
-    @staticmethod
-    def _lookup_attr(mapping: dict[Any, float], key: tuple[str, ...]) -> Optional[float]:
-        if key in mapping:
-            return float(mapping[key])
-        if len(key) == 1 and key[0] in mapping:
-            return float(mapping[key[0]])
-        for mk, mv in mapping.items():
-            if _norm_key(mk) == key:
-                return float(mv)
-        return None
-
     def _initial_level(self, key: tuple[str, ...]) -> float:
-        val = self._lookup_attr(self.l, key)
-        return val if val is not None else 0.0
+        return float(dict.get(self.l, key, 0.0))
 
     def _effective_bounds(self, key: tuple[str, ...]) -> tuple[float, float]:
         dlo, dup = _default_var_bounds(self.var_type)
-        lo = self._lookup_attr(self.lo, key)
-        up = self._lookup_attr(self.up, key)
-        lo_val = dlo if lo is None else lo
-        up_val = dup if up is None else up
-        return (lo_val, up_val)
+        return float(dict.get(self.lo, key, dlo)), float(dict.get(self.up, key, dup))
 
     def __getitem__(self, key: Any) -> PyExpr:
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
         col = self.container._alloc_var_col(self, k)
         idx_str = f"({','.join(k)})" if k else ""
-        return PyExpr(sym_var(col), f"{self.name}{idx_str}")
+        return PyExpr(sym_var(col), f"{self.name}{idx_str}", NLVar(col))
 
     def set_lower(self, key: Any, value: float) -> None:
         k = _norm_key(key)
@@ -508,22 +671,14 @@ class Variable:
     @property
     def records(self) -> list[dict[str, Any]]:
         out = []
-        keys = sorted(
-            {_norm_key(k) for k in self.l}
-            | {_norm_key(k) for k in self.m}
-            | {_norm_key(k) for k in self.lo}
-            | {_norm_key(k) for k in self.up}
-        )
-        for k in keys:
+        for k in sorted(self.l.keys() | self.m.keys() | self.lo.keys() | self.up.keys()):
             lo, up = self._effective_bounds(k)
-            lvl = self._lookup_attr(self.l, k)
-            mrg = self._lookup_attr(self.m, k)
             out.append({
                 "key": k,
                 "lower": lo,
-                "level": lvl if lvl is not None else 0.0,
+                "level": self.l.get(k, 0.0),
                 "upper": up,
-                "marginal": mrg if mrg is not None else 0.0,
+                "marginal": self.m.get(k, 0.0),
             })
         return out
 
@@ -574,7 +729,7 @@ class Variable:
         return self[()] == other
 
 
-class Equation:
+class Equation(_Attributes):
     def __init__(
         self,
         container: Container,
@@ -587,8 +742,10 @@ class Equation:
         self.domain = list(domain or [])
         self.description = description
         self.instances: dict[tuple[str, ...], ConstraintSpec] = {}
-        self.l: dict[tuple[str, ...], float] = {}
-        self.m: dict[tuple[str, ...], float] = {}
+        self._definition: Optional[Callable[..., ConstraintSpec]] = None
+        self._sets: dict[Set, list] = {}
+        self.l = _AttributeMap()
+        self.m = _AttributeMap()
         container.equations[self.name] = self
 
     def __setitem__(self, key: Any, spec: ConstraintSpec) -> None:
@@ -596,11 +753,37 @@ class Equation:
             raise ModelError("Equation assignment expects a comparison (==, <=, >=)")
         k = _norm_key(key)
         _validate_domain_key(self.name, self.domain, k)
+        if self._definition is not None and self.domain:
+            raise ModelError("Cannot assign individual rows to an equation defined over its domain")
+        self._definition = None
+        if self.domain:
+            self._sets = {s: s._snapshot() for s in self.domain}
         self.instances[k] = spec
 
-    def define(self, spec: ConstraintSpec) -> None:
-        """Define a scalar (unindexed) equation."""
-        self[()] = spec
+    def define(self, spec: Union[ConstraintSpec, Callable[..., ConstraintSpec]]) -> None:
+        """Define a scalar comparison, or a function called for each current domain key at every build."""
+        if callable(spec):
+            self.instances.clear()
+            self._sets.clear()
+            self._definition = spec
+        else:
+            self[()] = spec
+
+    def _rows(self):
+        if self._definition is not None:
+            for labels in product(*self.domain):
+                key = tuple(k for label in labels for k in _norm_key(label))
+                _validate_domain_key(self.name, self.domain, key)
+                spec = self._definition(*key)
+                if not isinstance(spec, ConstraintSpec):
+                    raise ModelError(f"Definition of {self.name!r} must return a comparison (==, <=, >=)")
+                yield key, spec
+        else:
+            _check_sets(self._sets)
+            for key, spec in self.instances.items():
+                if self.domain:
+                    _validate_domain_key(self.name, self.domain, key)
+                yield key, spec
 
 
 class Model:
@@ -657,7 +840,10 @@ class Model:
         raw_eqs: list[tuple[Equation, tuple[str, ...], ConstraintSpec, SymExpr]] = []
         referenced_cols: set[int] = set() if no_objective else {obj_col}
         for eq in eq_objs:
-            for key, spec in eq.instances.items():
+            for key, spec in eq._rows():
+                lhs, rhs = spec.lhs._current(), spec.rhs._current()
+                if lhs is not spec.lhs or rhs is not spec.rhs:
+                    spec = ConstraintSpec(lhs, spec.sense, rhs)
                 diff = sym_sub(spec.lhs.inner, spec.rhs.inner)
                 if isinstance(diff, AffineExpr):
                     diff.prune()
@@ -677,6 +863,8 @@ class Model:
         for new_col, old_col in enumerate(sorted_old_cols):
             orig_vir = self.container._col_to_var[old_col]
             vsym = self.container.variables[orig_vir.symbol]
+            if vsym.domain:
+                _validate_domain_key(vsym.name, vsym.domain, orig_vir.indices)
             lo, up = vsym._effective_bounds(orig_vir.indices)
             init = vsym._initial_level(orig_vir.indices)
             orig_vir.lower = lo

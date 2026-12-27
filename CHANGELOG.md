@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
 
+### Changed
+
+- Python API [scenario solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) use current parameter references. Indexed reads are float subclasses. Use `define(lambda: ...)` to repeat Python calculations or loops. Changing a set used by a fixed indexed equation or iterated inside a fixed `Sum` raises an error. Bounds, levels and marginals use one lowercase tuple per key (#115).
+
 ## [0.4.1] - 2026-12-27
 
 ### Added

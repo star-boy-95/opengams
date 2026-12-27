@@ -159,7 +159,25 @@ print(res.model_status.name, res.objective_value)
 print(m.to_gams())  # Export directly to .gms syntax
 ```
 
-An equation holds the numbers that its data had when it was defined. After changing a parameter or set, define the equations that use it again: `p["a"] = 7.0` alone does not change `obj`, and nothing tells you so. Bounds and levels (`x.up`, `x.lo`, `x.l`) are read at each solve.
+### Changing prices and sets between solves
+
+In the example above, `p["a"] = 7` followed by `m.solve()` raises the maximum from 50 to 70. The equation uses the current price wherever you pass `p[k]` directly to a model expression, as in `p[k] * x[k]`, `x[k] <= p[k]` or `opengams.sqrt(p[k])`. You can use the same price in several equations. `m.build_ir()` and `m.to_gams()` also use current data. `m.last_problem` describes the last solve.
+
+**Put Python calculations and loops that need to run again inside a function.** For example, suppose a market can close and each price has a floor of 3.
+
+```python
+obj.define(lambda: z == Sum(max(p[k], 3) * x[k] for k in i))
+cap.define(lambda: Sum(x[k] for k in i) <= 10)
+p["a"] = 7
+i.records.remove("b")
+assert m.solve().objective_value == 70
+```
+
+For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. At each build the function receives the current labels, one argument per index. An empty set gives no rows. A fixed indexed definition or a fixed `Sum` that iterated a set reports an error if that set changes. Python loops that already produced a list or number cannot be detected.
+
+Read the data **inside** the function. Python evaluates `float(p[k])`, `2 * p[k]`, `math.sqrt(p[k])` and NumPy calculations immediately. Outside a function, their results stay fixed. Python also chooses a branch of `if` or an argument of `max` immediately. For example, `max(p[k], 3)` may select the price reference or the number 3. Only the selected reference can change. Use `lambda` to repeat the choice. When copying a model, remember that Python functions still refer to the original objects they captured. For pickling, use a picklable callable such as a top-level function with `functools.partial` instead of a lambda.
+
+Bounds and starting levels are numbers. If you set `x.up["a"] = p["a"]`, repeat the assignment when the price changes. `x.set_upper("A", 4)`, `x.up["a"]` and `x.up[("A",)]` use the same entry. The last assignment wins for `.lo`, `.up`, `.l` and `.m`. As in GAMS, labels outside the current solve can retain earlier levels. Report results for the current set.
 
 ### MCP, MINLP, and RMINLP in Python
 

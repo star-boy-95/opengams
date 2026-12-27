@@ -127,6 +127,8 @@ print(f"Status: {res.model_status.name}, Objective: {res.objective_value:.4f}")
 print(transport.to_gams())  # Export directly to .gms syntax
 ```
 
+Change a price with `c["seattle", "chicago"] = 0.18` and call `transport.solve()` again. For changing sets, Python calculations or conditions, [define the equation with a function](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) so Python repeats them at each solve.
+
 ### Web Studio & Turnkey MANAGE-WB Runner
 
 ```bash
