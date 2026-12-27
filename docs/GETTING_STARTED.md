@@ -1,335 +1,368 @@
 # Getting Started with OpenGAMS
 
-This guide walks through installing **OpenGAMS (`v0.4.1`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
+This page explains how to install OpenGAMS, run `.gms` models, exchange data and choose a solver. If you only want to try it, follow the [README](../README.md) first.
 
-For exact compatibility notes on every directive, option, and model status code, see [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md).
+What OpenGAMS supports, and where it differs from GAMS, is listed in the [feature list](FEATURE_SUPPORT.md).
 
 ---
 
 ## 1. Installation
 
-OpenGAMS requires **Python 3.10+** and has **zero mandatory dependencies**.
+Install OpenGAMS in a virtual environment, as shown in the [README](../README.md#install).
 
-```bash
-# Core engine (pure Python: language, runtime, built-in solvers, binary GDX v7, Studio)
-# To install from source instead, run `pip install .` in a checkout
-pip install opengams
-```
+`pip install opengams` installs OpenGAMS alone. It needs Python 3.10 or newer and no other package. Everything else is an optional *extra*:
 
-Install optional extras when you want faster external solvers, Excel support, or packaging/lint tools:
-
-| Extra | Installs | Best For |
+| Command | Adds | For |
 | --- | --- | --- |
-| `opengams[solvers]` | `scipy>=1.11`, `highspy>=1.7` | Fast LP, RMIP, and MIP models |
-| `opengams[scip]` | `pyscipopt>=5.0` | Global LP, MIP, QCP, NLP, MIQCP, and MINLP models |
-| `opengams[clarabel]` | `clarabel>=0.9`, `scipy>=1.11` | Interior-point LP, RMIP, and convex QCP (including SOC quadratic constraints) |
-| `opengams[ipopt]` | `opengams-ipopt>=0.4.1` (`cyipopt>=1.4` where no wheel exists), `numpy>=1.24` | Large NLP, QCP, DNLP, CNS, MCP, and MINLP relaxations |
-| `opengams[excel]` | `openpyxl>=3.1` | Built-in `gdxxrw` and Excel agents in GAMS Connect |
-| `opengams[manage]` | `solvers` + `ipopt` + `excel` | MANAGE-WB workflow stack |
-| `opengams[all]` | `solvers` + `scip` + `clarabel` + `ipopt` + `excel` | All optional solver and Excel extras |
-| `opengams[dev]` | `build>=1.2`, `twine>=5.0`, `ruff>=0.6` | Packaging checks and linting |
+| `pip install "opengams[ipopt]"` | IPOPT, `numpy` | Nonlinear models: `NLP`, `QCP`, `CNS`, `MCP`, CGE models |
+| `pip install "opengams[solvers]"` | HiGHS, SciPy | Large linear models: `LP`, `MIP` |
+| `pip install "opengams[excel]"` | `openpyxl` | Excel files: `gdxxrw` and GAMS Connect |
+| `pip install "opengams[manage]"` | The three above | [MANAGE-WB](MANAGE_GUIDE.md) |
+| `pip install "opengams[scip]"` | SCIP | Another solver for linear, integer and nonlinear models |
+| `pip install "opengams[clarabel]"` | Clarabel, SciPy | Another solver for `LP` and convex `QCP` |
+| `pip install "opengams[all]"` | All of the above | |
 
-`opengams-ipopt` bundles the IPOPT library and ships wheels for macOS arm64 (14+), Linux x86_64/aarch64 (glibc 2.28+), and Windows x86_64. Other platforms, such as Intel macOS, get `cyipopt` instead, which requires a system IPOPT library (e.g., `coinor-libipopt-dev >= 3.12`). On older macOS arm64, older glibc, or musl Linux, `pip` finds no `opengams-ipopt` wheel: install `cyipopt>=1.4` and `numpy` directly instead of the extra.
+Two more solvers are used if their programs are installed on your computer and found on the `PATH`: GLPK (`glpsol`) for linear and integer models, and Bonmin (`bonmin`) for `MINLP` and `MIQCP`.
+
+**Where IPOPT installs without extra work:** Windows (64-bit Intel/AMD), macOS 14 or newer on Apple processors, and Linux with glibc 2.28 or newer (64-bit Intel/AMD and ARM). On a Mac with an Intel processor, `pip` installs `cyipopt` instead, which needs the IPOPT library of the system. On older macOS on Apple processors, on older Linux systems and on Alpine Linux the extra cannot be installed: install the IPOPT library (3.12 or newer), then `pip install opengams "cyipopt>=1.4" numpy`.
+
+**From source:** you need [git](https://git-scm.com/). In a virtual environment:
 
 ```bash
-pip install "opengams[solvers]"
-pip install "opengams[ipopt]"
-pip install "opengams[excel]"
-pip install "opengams[manage]"
+git clone https://github.com/star-boy-95/opengams
+cd opengams
+pip install -e ".[ipopt]"
 ```
 
-OpenGAMS also auto-detects these optional system executables when present on `PATH`:
-- **`glpsol`** (GLPK) — enables `--solver glpk` for LP/RMIP/MIP
-- **`bonmin`** (COIN-OR Bonmin) — enables `--solver bonmin` for MINLP/MIQCP
+**Python 3.10:** use OpenGAMS 0.4.2 or newer. With older versions, HiGHS cannot solve anything there until you also run `pip install typing_extensions`.
 
-Verify what is available in your environment:
+Check the result:
 
 ```bash
+opengams --version
 opengams solvers
+opengams doctor
 ```
+
+`opengams doctor` tests the installation. `[WARN]` marks optional parts that are missing, and `Fix:` says how to install them.
 
 ---
 
-## 2. Running `.gms` Models
+## 2. Run a model
 
-### Built-in Model Library
-
-OpenGAMS ships with 7 example models: `trnsport`, `diet`, `production`, `knapsack`, `facility`, `portfolio`, and `cobb_douglas`.
+The examples use `trnsport`, one of the seven models in OpenGAMS. The others are `diet`, `production`, `knapsack`, `facility`, `portfolio` and `cobb_douglas`. Use the name of your own file in the same way.
 
 ```bash
 opengams library list
-opengams library show trnsport
-opengams library run trnsport
-opengams library run knapsack --solver bnb
+opengams library show trnsport > trnsport.gms
+
+# Print the listing on the screen
+opengams run trnsport.gms
+
+# Write the listing and the results to files, and print nothing
+opengams run trnsport.gms --quiet --lst trnsport.lst --ogdx trnsport.gdx
+
+# Check the model without solving it
+opengams check trnsport.gms
+
+# Choose a solver
+opengams run trnsport.gms --solver simplex
+
+# Export a linear or integer model for another program
+opengams export trnsport.gms --format lp --output trnsport.lp
 ```
 
-### Running Your Own File
+An LP or MPS file uses the names of your model, such as `x(seattle,topeka)`. Characters that the format does not allow are replaced, and a table at the top of the file gives the original names.
+
+To stop a run, press Ctrl+C.
+
+### Read the output of `display`
+
+Save this as `prices.gms`:
+
+```gams
+Sets r / Seattle, Topeka /, t / t1, t2, t10 /;
+Parameters
+   demand(r)   'demand in cases'  / Seattle 325, Topeka 275 /
+   price(r,t)  'price in dollars'
+   rate        'daily interest'   / 0.00013 /;
+price(r,t) = ord(r) + ord(t)/7;
+price('Topeka','t2') = 0;
+display demand, price, rate;
+option decimals = 1;
+display price;
+```
 
 ```bash
-# Print a classic GAMS-style .lst listing to stdout
-opengams run model.gms
-
-# Write the listing and OGDX JSON results to files (--ogdx results.gdx writes binary GDX)
-opengams run model.gms --lst model.lst --ogdx model.ogdx.json
-
-# Print structured JSON results instead of the listing
-opengams run model.gms --json
-
-# Suppress the .lst listing on stdout for scripting (still writes --lst and --ogdx)
-opengams run model.gms --quiet --lst model.lst --ogdx model.ogdx.json
-
-# Check syntax and instantiation without invoking a solver
-opengams check model.gms
+opengams run prices.gms
 ```
 
-If a run fails and `--lst` is set, the error message is written to the listing file.
+```text
+----      8 PARAMETER demand  demand in cases
+
+Seattle 325.000,    Topeka  275.000
+
+----      8 PARAMETER price  price in dollars
+
+                 t1          t2         t10
+
+Seattle       1.143       1.286       1.429
+Topeka        2.143                   2.429
+
+----      8 PARAMETER rate                 =  1.300000E-4  daily interest
+
+----     10 PARAMETER price  price in dollars
+
+                 t1          t2         t10
+
+Seattle         1.1         1.3         1.4
+Topeka          2.1                     2.4
+```
+
+The layout is that of the GAMS User's Guide:
+
+- `8` is the line of the `display` statement.
+- Labels are in the order in which they first occur in the program (`t1`, `t2`, `t10`) and are spelled as there.
+- An empty place is a zero. If all values are zero, you see `( ALL       0.000 )`.
+- A number that is too small or too large for the table has an exponent: `1.300000E-4` is 0.00013. Only an exact zero is shown as `0.000`.
+- `option decimals` and `option price:2` apply to the `display` statements after them.
+- Data with three or more dimensions is shown as several tables.
+
+Lines can be very long. `--gams-arg pageWidth=80` breaks wide tables into parts that fit on the screen.
+
+In the versions up to 0.4.1, labels were in alphabetical order and small numbers were shown as `0.000`. If a program of yours reads this output or the JSON output, check it: the [changelog](../CHANGELOG.md) lists the changes.
+
+### Change data for one run
+
+`--param` replaces the value of a scalar, or of one element of a one-dimensional parameter. It can be repeated:
+
+```bash
+opengams run trnsport.gms --param f=120 --param a.seattle=400
+```
+
+`--gams-arg` passes an option of the GAMS command line. For `gams model.gms --scenario=base`, where the model uses `%scenario%`, write:
+
+```bash
+opengams run trnsport.gms --gams-arg=--scenario=base
+```
+
+`--gams-arg curdir=data` makes the folder `data` the working folder, from which other files are read. `--gams-arg forLim=1000` stops the program if a `for`, `while` or `repeat` loop makes more than 1,000 passes. Without it there is no limit, as in GAMS: stop an endless loop with Ctrl+C.
 
 ---
 
-## 3. CLI Flags Reference
+## 3. Commands and options
 
-Every subcommand can also be run with `python3 -m opengams ...`.
+`opengams <command> --help` lists all options of a command. `python -m opengams` does the same as `opengams`.
 
-Top-level flag: `-V` / `--version` prints `opengams <version>` and exits `0`.
-
-| Subcommand | Purpose | Key Flags |
+| Command | What it does | Main options |
 | --- | --- | --- |
-| `run <file>` | Compile, execute, and solve a `.gms` file | `--solver <name>`, `--lst <path>`, `--ogdx <path>`, `--json`, `-q`/`--quiet`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
-| `check <file>` | Parse and instantiate without solving | `--allow-exec`, `--gams-arg name=value` |
-| `export <file>` | Export to CPLEX LP, MPS, or OGDX JSON | `--format {lp,mps,json}`, `-o/--output <path>`, `--solver <name>`, `--param k=v`, `--allow-exec`, `--gams-arg name=value` |
-| `solvers` | List built-in and detected external solvers | `--json` |
-| `doctor` | Check environment readiness, IPOPT/Excel, and run smoke solves | `--manage`, `--dir <path>`, `--no-smoke`, `--json` |
-| `manage {setup,run,sam-template,sam-check,ui}` | Turnkey MANAGE-WB project workflow, checks/reports, custom SAM tools, and safe local runner UI (see [MANAGE_GUIDE.md](MANAGE_GUIDE.md)) | `--country`, `--to`, `--scenarios`, `--sam`, `--resume`, `--trust-model`, `--sam-sensitivity`, `--json` |
-| `library {list,show,run} [name]` | Browse or run built-in examples | `--solver <name>` (for `run`) |
-| `studio` | Launch the local Web IDE & MIRO runner | `--host`, `--port`, `--no-open`, `--allow-remote`, `--allowed-host` |
+| `run <file>` | Solves a model | `--solver`, `--lst`, `--ogdx`, `--json`, `-q`/`--quiet`, `--param`, `--gams-arg`, `--allow-exec` |
+| `check <file>` | Reads a model and builds its equations without solving | `--gams-arg`, `--allow-exec` |
+| `export <file>` | Writes the last `Solve` as an LP or MPS file, or all data as JSON | `--format lp`, `mps` or `json`, `-o`/`--output`, `--solver`, `--param`, `--gams-arg`, `--allow-exec` |
+| `library list`, `show <name>`, `run <name>` | Example models | `--solver` |
+| `solvers` | Lists the solvers | `--json` |
+| `doctor` | Tests the installation | `--manage`, `--dir`, `--no-smoke`, `--json` |
+| `studio` | Opens Studio in the browser | `--port`, `--no-open`, `--host`, `--allow-remote`, `--allowed-host` |
+| `manage ...` | Runs MANAGE-WB | See the [MANAGE guide](MANAGE_GUIDE.md) |
 
-### Common Flag Details
+- `--ogdx results.gdx` writes a GDX file. With any other file name it writes OGDX, a text format (JSON) of OpenGAMS.
+- `--json` prints the results as JSON instead of the listing, also together with `--quiet`.
+- `--solver` stops with an error if the solver is not installed. Names of other GAMS solvers, such as `cplex`, are replaced: see [below](#models-that-name-another-solver).
+- `--allow-exec` lets the model start programs and run embedded Python and GAMS Connect. Use it only for models you trust. Studio never allows it. See the [security policy](../SECURITY.md).
 
-- **`-q` / `--quiet`** (with `run`): Suppresses the `.lst` listing printed to stdout while still writing `--lst` and `--ogdx` files and reporting errors on stderr. If `--json` is also passed, structured JSON is still emitted on stdout.
-- **`--solver <name>`**: Override solver selection with `auto` (default) or any registered backend: `simplex`, `bnb`, `auglag`, `minlp`, `mcp`, `highs`, `scipy`, `scip`, `clarabel`, `glpk`, `ipopt`, `bonmin`.
-- **A solver that is not installed**: a solver you name must be installed, so `--solver clarabel` or `glpk` without it is an error. The exception is names that existing `.gms` files use for GAMS solvers, `scip` among them: for LP, MIP and MINLP models OpenGAMS solves with another solver and prints a notice (see section 7).
-- **`--allow-exec`**: Explicitly permits `$call`, `execute`, `put_utility 'exec'/'shell'`, and embedded Python/Connect blocks. Off by default and permanently disabled in Studio. Only enable for sources you trust (see [SECURITY.md](../SECURITY.md)).
-- **`--gams-arg name=value`**: Pass GAMS compile-time options or double-dash parameters (repeatable):
-  ```bash
-  opengams run model.gms --gams-arg curdir=data --gams-arg optdir=opt --gams-arg=--scenario=base
-  ```
-  Note: `--gams-arg curdir=...` sets the working directory used to resolve relative paths.
-- **`--param name=value` / `--param name.idx=value`**: Override scalar or 1-D indexed parameter values for sensitivity runs (repeatable):
-  ```bash
-  opengams library show trnsport > trnsport.gms
-  opengams run trnsport.gms --param f=120 --param a.seattle=400
-  ```
-- **`--format {lp,mps,json}`** (with `export`): Exports the last `Solve` statement to CPLEX `.lp` or `.mps` (linear/MIP models; linear `CNS` export is rejected), or exports the full context as OGDX JSON.
+### Exit codes
 
----
-
-### Exit Codes
+For scripts:
 
 | Code | Meaning |
 | --- | --- |
-| `0` | The command completed. As in GAMS, an infeasible or unbounded solve also exits `0`: read the model status in the listing or `--json` output. |
-| `1` | The model file was not found (`run`, `check`, `export`); `export` to LP/MPS of a file without `Solve`; `library show`/`run` without a name; `doctor` found the environment not ready; `manage sam-check` rejected the workbook; `manage run` did not complete or its checks failed; the reader of the result closed the pipe (`opengams run big.gms \| head`). On Windows, and for output printed line by line with `PYTHONUNBUFFERED` set, a closed pipe can give `2` instead. |
-| `2` | Any other error, such as a compile or execution error, a missing solver, a port in use, or wrong command-line arguments. |
+| `0` | The command finished. As in GAMS, this is also the case for an infeasible or unbounded model: read the model status. |
+| `1` | The model file was not found; there is nothing to export; the name of a library model is missing; `doctor` found a problem; `manage sam-check` rejected the workbook; `manage run` or its checks failed; or the program that reads the output stopped early, as in `opengams run big.gms \| head` (sometimes `2`). |
+| `2` | Any other error: in the model, a missing solver, a port in use, or wrong options. |
+| `130` | You stopped the command with Ctrl+C. |
 
 ---
 
-## 4. Python API (`OpenGAMSPy`)
+## 4. Python
 
-### Solving a Model in Python
-
-```python
-from opengams import Container, Set, Parameter, Variable, Equation, Model, Sum
-
-c = Container()
-i = Set(c, "i", records=["a", "b"])
-p = Parameter(c, "p", [i], records={"a": 3.0, "b": 5.0})
-
-x = Variable(c, "x", type="positive", domain=[i])
-z = Variable(c, "z", type="free")
-
-obj = Equation(c, "obj")
-obj.define(lambda: z == Sum(max(p[k], 4) * x[k] for k in i))
-
-cap = Equation(c, "cap")
-cap.define(lambda: Sum(x[k] for k in i) <= 10.0)
-
-m = Model(c, "demo", problem="LP", sense="MAX", objective=z)
-res = m.solve(solver="auto")
-print(res.model_status.name, res.objective_value)
-p["b"] = 2  # The price falls below the guaranteed price of 4
-print(m.solve().objective_value)  # 40
-x.up["b"] = 2
-x.up["a"] = 6
-print(m.solve().objective_value)  # 32 from selling eight units
-x.up["a"] = 8
-print(m.solve().objective_value)  # 40 from selling ten units
-print(m.to_gams())
-```
-
-### Changing prices and sets between solves
-
-**Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets.
-
-For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows. To switch back to assigning individual rows, create a new equation. When reporting total sales, use `sum(x.l[(k,)] for k in i)` because `x.l` can still contain levels for markets that have left the set.
-
-**A fixed equation keeps the original numbers without warning.** If `p["a"]` is 4 when you write `obj.define(z == p["a"])`, setting `p["a"] = 9` and solving again still gives 4. Write `obj.define(lambda: z == p["a"])` and the next solve gives 9. The same rule applies to a level `x.l["a"]`, marginal `x.m["a"]` or bound `x.up["a"]` read in an equation. A number calculated outside the function stays fixed too.
-
-OpenGAMS reads bounds and starting levels at each solve. In the dictionaries it creates for `.lo`, `.up`, `.l`, `.m` and parameter records, `"A"` and `("a",)` refer to one entry. The last assignment wins. Keys are lowercase tuples. For JSON, export `x.records`.
-
-**A dictionary you assign stays yours.** After `x.up = capacity`, edits to `capacity` affect the next solve. After `x.l = results`, OpenGAMS writes levels into `results`. Use one spelling per label in your dictionary. Lowercase tuple keys such as `("a",)` work for both parameter records and results.
-
-Keep the calculations in a definition free of changes to model data. For an independent copy of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because the functions can still refer to the original model.
-
-### MCP, MINLP, and RMINLP in Python
-
-```python
-from opengams import Container, Variable, Equation, Model
-
-c = Container()
-
-# Mixed Complementarity Problem (MCP): no objective, pair equations with variables
-x = Variable(c, "x", type="positive")
-eq = Equation(c, "eq")
-eq.define(x - 2 >= 0)
-comp = Model(c, "comp", problem="MCP", matches={eq: x})
-print(comp.solve().model_status.name, x.l[()])
-
-# Relaxed MINLP / MIQCP
-n = Variable(c, "n", type="integer")
-z = Variable(c, "z", type="free")
-obj = Equation(c, "obj")
-obj.define(z == (n - 1.5) * (n - 1.5))
-relaxed = Model(c, "rel", problem="RMINLP", sense="MIN", objective=z)
-print(relaxed.solve().objective_value, n.l[()])
-```
-
-For `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP`, and `CNS`, pass the corresponding `problem=` string to `Model(...)`.
-
-### Running `.gms` Source from Python
+### Run a `.gms` model from Python
 
 ```python
 from opengams import run_gams
 from opengams.models import get_library_model_source
 
-ctx = run_gams(
-    get_library_model_source("trnsport"),  # or open("model.gms", encoding="utf-8").read()
-    solver="auto",
-    base_dir=".",
-    param_overrides={"f": 120.0},
-    allow_exec=False,
-    gams_args={"--n": "5"},
-)
-print(ctx.solves[-1].result.objective_value)
+source = get_library_model_source("trnsport")
+# For your own file: source = open("model.gms", encoding="utf-8").read()
+
+ctx = run_gams(source, param_overrides={"f": 120.0})
+print(round(ctx.solves[-1].result.objective_value, 4))
+print(ctx.vars["x"].level[("seattle", "chicago")])
 ```
+
+```text
+204.9
+300.0
+```
+
+Other arguments: `solver="ipopt"`, `base_dir="folder"` (where the model finds its files), `gams_args={"--scenario": "base"}` and `allow_exec=True`.
+
+### Write a model in Python
+
+The [README](../README.md#write-a-model-in-python) has a short example and [Tutorial 2](tutorials/02_opengamspy.md) a complete one. `print(model.to_gams())` shows the model as GAMS code.
+
+### Changing prices and sets between solves
+
+Often you solve a model, change a price, and solve it again. Then write `lambda:` before the equation. OpenGAMS calculates such an equation again at every solve, with the current data:
+
+```python
+from opengams import Container, Set, Parameter, Variable, Equation, Model, Sum
+
+m = Container()
+i = Set(m, "i", records=["wheat", "maize"])
+price = Parameter(m, "price", [i], records={"wheat": 3, "maize": 5})
+limit = Parameter(m, "limit", [i], records={"wheat": 8, "maize": 6})
+x = Variable(m, "x", type="positive", domain=[i])
+z = Variable(m, "z", type="free")
+
+income = Equation(m, "income")
+income.define(lambda: z == Sum(max(price[k], 4) * x[k] for k in i))
+market = Equation(m, "market", [i])
+market.define(lambda k: x[k] <= limit[k])
+land = Equation(m, "land")
+land.define(Sum(x[k] for k in i) <= 10)
+
+farm = Model(m, "farm", problem="LP", sense="MAX", objective=z)
+print(round(farm.solve().objective_value, 4))
+price["maize"] = 2
+print(round(farm.solve().objective_value, 4))
+limit["maize"] = 1
+print(round(farm.solve().objective_value, 4))
+```
+
+```text
+46.0
+40.0
+36.0
+```
+
+The farmer gets at least the guaranteed price of 4. The second solve uses it for maize, whose market price has fallen to 2. `market` has one equation for each crop: `lambda k:` stands for "for each `k`".
+
+- **Without `lambda`, an equation keeps its first numbers, and there is no warning.** This also applies to a number that you calculate before the equation, and to a level, marginal or bound (`x.l["wheat"]`) that you read in it.
+- **Bounds and starting values** (`x.lo`, `x.up`, `x.l`) are read at each solve in any case.
+- **Sets** can change, too. An empty set gives no equations. `x.l` can still hold old levels of labels that have left the set, so add up only the current ones: `sum(x.l[(k,)] for k in i)`.
+- To return to setting single equations (`market["wheat"] = ...`), create a new `Equation`.
+
+For programmers:
+
+- The function runs at each `solve()`, `build_ir()` and `to_gams()`. It must not change model data.
+- OpenGAMS stores bounds, levels, marginals and parameter records under tuples of lowercase labels, such as `("wheat",)`; you can also write `x.l["Wheat"]`. For JSON, use `x.records`.
+- A dictionary that you assign stays yours: after `x.up = capacity`, later changes of `capacity` count, and after `x.l = results` OpenGAMS writes the levels into `results`. Spell each label in one way only in it.
+- Models with such functions cannot be copied with `deepcopy` or saved with `pickle`. Build the model in a function of your own and call it again.
+
+### Complementarity models
+
+A complementarity model (`MCP`) has no objective. Give the pairs of equations and variables instead:
+
+```python
+from opengams import Container, Variable, Equation, Model
+
+c = Container()
+x = Variable(c, "x", type="positive")
+eq = Equation(c, "eq")
+eq.define(x - 2 >= 0)
+
+market = Model(c, "market", problem="MCP", matches={eq: x})
+print(market.solve().model_status.name, round(x.l[()], 6))
+```
+
+```text
+OPTIMAL 2.0
+```
+
+For integer and nonlinear models, set `problem=` to the GAMS model type and the `type=` of a variable to `"integer"` or `"binary"`.
 
 ---
 
-## 5. OpenGAMS Studio & MIRO Web IDE
+## 5. Studio
 
 ```bash
-opengams studio                  # opens http://127.0.0.1:8765
+opengams studio
 opengams studio --port 9000 --no-open
 ```
 
-Studio provides an editor for `.gms` models, built-in library browser, `.lst` listing viewer, primal/dual solution tables, charts, and a scenario runner.
+The first command opens `http://127.0.0.1:8765` in your browser. The second uses another port and does not open the browser.
 
-By default, Studio only accepts loopback connections (`127.0.0.1`, `localhost`, `::1`), enforces per-session CSRF tokens, blocks filesystem I/O (`allow_file_io=False`), and disables `--allow-exec`. Binding to a non-loopback address requires explicit opt-in:
+- **Editor:** choose a library model on the left, or paste your own. Studio cannot open or save files.
+- **Solve** runs the model. *Solution* shows variables and equations, *Listing* the GAMS listing and *Display* the output of `display`.
+- **MIRO Scenarios** solves the model again with other parameter values and compares the objective values.
 
-```bash
-opengams studio --host 0.0.0.0 --allow-remote --allowed-host myhost.example
-```
+Studio stops a program when its loops have made 1,000,000 passes in all.
 
----
-
-## 6. Working with GDX, Excel, and GAMS Connect
-
-### Binary GDX v7 and OGDX JSON
-
-- **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
-- **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
-- **Implicit sets**: `p(s<)`, in the declaration or in the list, fills `s` with the labels of `p`. If one `execute_load` or `$loadr` has several such symbols, or `s` itself, `s` takes the labels of all of them; `$load` needs `$onMulti` for that. (GAMS fills sets this way only at compile time.)
-- **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
-- **Acronyms & special values**: Which values come back when data is written and read again:
-
-| Way | `NA` | `UNDF` | `EPS` | `+INF`, `-INF` | Acronyms |
-| --- | --- | --- | --- | --- | --- |
-| GDX (`execute_unload`, `$unload`) and OGDX JSON | yes | yes | yes | yes | yes, by name; `$unload` of one is an error |
-| Connect: `GDXWriter`, `GDXReader` | yes | yes | yes | yes | error |
-| Connect: CSV and Excel, with `valueSubstitutions` | yes | yes | yes | yes | error |
-| Connect: `CSVReader` without `valueSubstitutions` | left out, with a warning | error | error | error | error |
-| Connect: `PandasExcelReader` without `valueSubstitutions` | error | error | error | error | error |
-| `gdxxrw` | yes | yes | yes | yes | error |
-| Embedded Python: `gams.get`, `gams.set` | yes | yes | 0, unless `gams.epsAsZero = False` | yes | yes |
-| `gams.transfer` | yes | yes | 0, unless `eps_to_zero=False` | yes | error |
-| Python API: `param_overrides`, `save_ogdx`, `load_ogdx` | yes | yes | yes | yes | yes |
-
-  The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e300 and `EPS` as 5e-324, as GAMS does, so `gams.set` reads these two numbers as `UNDF` and `EPS`.
-
-  `CSVReader` counts `NA` as a blank cell. `NA: NA` therefore has no effect; `.nan`, which stands for blank cells, keeps such records (and turns cells that are really blank into `NA`, too):
-
-  ```yaml
-  - CSVReader:
-      file: p.csv
-      name: p
-      indexColumns: 1
-      valueColumns: 2
-      valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
-  ```
-- **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
-- **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
-
-### Built-in `gdxxrw` (requires `opengams[excel]` + `--allow-exec`)
-
-`$call gdxxrw ...` and `execute 'gdxxrw ...'` run in-process on `openpyxl`:
-- Handles label trimming, blank/zero dropping for parameters, `rdim`/`cdim` defaults, and downward/rightward cell clearing on write.
-- Evaluates common Excel formulas that lack cached values (`+ - * / &`, comparisons, 1D/2D cross-sheet references, `IF`, `AND`, `OR`, `NOT`, `SUM`, `AVERAGE`, `MIN`, `MAX`, `SUMIF`, `SUMIFS`, `INDEX`, `MATCH`, `VLOOKUP`, `HLOOKUP`, `ABS`, `ROUND`, `SUBSTITUTE`, `ADDRESS`, `COLUMN`). Unsupported formulas, circular references, and approximate lookups fail safe with a warning rather than guessing.
-
-### GAMS Connect (requires `--allow-exec`)
-
-Supports `$onEmbeddedCode Connect:`, `embeddedCode Connect:`, and `ConnectDatabase` in embedded Python with agents for:
-- **I/O**: `CSVReader`, `CSVWriter`, `GDXReader`, `GDXWriter`, `GAMSReader`, `GAMSWriter`, `PandasExcelReader`, `PandasExcelWriter`, `ExcelWriter`, `RawExcelReader`, `RawExcelWriter` (extension)
-- **Transforms**: `Projection` (with extension `asParameter`), `Filter`, `LabelManipulator` (with extensions `prefix`, `suffix`), `PythonCode`
-
-Blocks are transactional: all symbols are stored or none. Full agent option lists live in [GAMS Connect](FEATURE_SUPPORT.md#gams-connect).
+For safety, only your own computer can reach Studio, and models in it cannot read files or start programs. The [security policy](../SECURITY.md#opengams-studio-security-model) has the details, also about access from other computers.
 
 ---
 
-## 7. Choosing Solvers
+## 6. GDX, Excel and GAMS Connect
 
-| Problem Type | Default Auto Selection | Built-in | Optional External |
-| --- | --- | --- | --- |
-| `LP`, `RMIP` | `highs` → `scipy` → `scip` → `clarabel` → `simplex` (uses `simplex` directly for small extreme-scale models) | `simplex` | `highs`, `scipy`, `scip`, `clarabel`, `glpk` |
-| `MIP` | `highs` → `scipy` → `scip` → `bnb` (uses `bnb` directly for small extreme-scale models) | `bnb` | `highs`, `scipy`, `scip`, `glpk` |
-| `QCP` | `ipopt`; if not installed, `auglag` for ≤ 500 vars & eqs, else `scip` → `clarabel` → `auglag` | `auglag` | `ipopt`, `scip`, `clarabel` (convex QCP) |
-| `NLP`, `DNLP`, `RMINLP`, `RMIQCP` | `ipopt`; if not installed, `auglag` for ≤ 500 vars & eqs, else `scip` → `auglag` (`scip` excludes `DNLP`) | `auglag` | `ipopt`, `scip` |
-| `CNS` | `ipopt` if installed, then `mcp` if that fails on ≤ 500 eqs; else `mcp` (errors above 500 without IPOPT) | `mcp` | `ipopt` |
-| `MCP` | `ipopt` alone for > 500 eqs; else `mcp` falling back to `ipopt` | `mcp` | `ipopt` |
-| `MINLP`, `MIQCP` | Linear models solve as `MIP`; otherwise `minlp` (relaxations use `ipopt` if installed, else `auglag`) | `minlp` | `scip`, `bonmin` (executable on `PATH`) |
+- **GDX:** `$gdxin`, `$load`, `execute_load`, `execute_unload` and their variants read and write GDX files of version 7. You need no GAMS library. See [Tutorial 3](tutorials/03_gdx_ogdx_connect.md).
+- **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.1 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
+- **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
+- **A damaged data file** stops the program with an error that names the file.
+- **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. For others it prints a warning and reads the cell as empty or as an Excel error.
+- **GAMS Connect:** `embeddedCode Connect:` works with `--allow-exec`.
 
-On a nonlinear model of up to 500 variables and equations, IPOPT first gets at most 3000 iterations (its own default). If it confirms no solution, `auglag` gets what is left of `iterlim` and `reslim`. Its result is used only if it proves the model unbounded, or is optimal and IPOPT's descent check finds no better point next to it. If IPOPT stops at a flat point, where the curvature does not show whether it is a minimum (a model that starts at `x = y = 0` often does), in a model of at most 50 variables or without having moved from the start, or if the model uses a function whose slope or curvature jumps (`abs`, `min`, `max`, `signpower`), `auglag` gets up to 5 seconds to find a better one, and IPOPT continues from there.
-
-**Units.** IPOPT's tolerances are absolute, so OpenGAMS changes units where that matters and reports results in yours: an objective whose gradient per relative change of a variable is below 0.01 is solved again scaled up (marginal utilities of 1e-8 are normal with income in currency units), and after "Search direction becomes too small", variables above 100 are solved again counted in units of their size. A minimum found that way must pass the descent check in your units, by a convexity bound or two restarts that converge. A model whose values differ by many orders of magnitude can still be refused: state it in other units (`.scale` has no effect). A square model with a dummy objective may still solve as `CNS`. The built-in `auglag` also judges stationarity per relative change of a variable. It does not converge on many models in large units and then reports `7 Intermediate Nonoptimal`; install IPOPT for those.
-
-### Verification Semantics to Know
-
-- **`LP`/`RMIP` (all solvers) and `bnb` (`MIP`)**: `OPTIMAL`, `INFEASIBLE`, and `UNBOUNDED` are certified in exact rational arithmetic. Unproven results become `7 Intermediate Nonoptimal`.
-- **External `MIP` (`highs`, `scipy`, `scip`, `glpk`)**: External MIP solvers do not export proof trees, so results are checked against bounds, LP relaxations, and (for small models) a bounded `bnb` check. See [LP and MIP results](FEATURE_SUPPORT.md#lp-and-mip-results) for the exact trust rules.
-- **`MINLP`/`MIQCP`**: `minlp` only reports `1 Optimal` or `10 Integer Infeasible` with a rational box-relaxation proof; otherwise feasible solutions report `8 Integer Solution` with their gap. `bonmin` and `scip` nonlinear/MINLP solutions are verified for feasibility without claiming unproven global optimality (`8 Integer Solution` for `MINLP`/`MIQCP`, `2 Locally Optimal` for continuous `QCP`/`NLP`/`RMINLP`/`RMIQCP`, and `5 Locally Infeasible` for unverified infeasibility).
-- **`MCP`/`CNS`**: Solutions are checked on the unscaled equations as written using outward-rounded interval arithmetic (up to 128 digits).
-
-For commercial solver names in existing `.gms` files:
-- `cplex`, `gurobi`, `xpress`, `mosek`, `cbc`, etc. fall back to the default linear solver with a logged notice.
-- `conopt*`, `knitro`, `minos`, `snopt` fall back to `ipopt` with a logged notice (and error if `ipopt` is not installed).
-- `path`, `miles`, `nlpec` fall back to the MCP solver chain with a logged notice.
-- `dicopt`, `sbb`, `baron`, `scip` (when `pyscipopt` is not installed), `shot`, etc. fall back to `minlp` with a logged notice.
+The exact limits are in the [feature list](FEATURE_SUPPORT.md#6-data-exchange-excel-embedded-python--interfaces).
 
 ---
 
-## 8. Next Steps: Worked Tutorials
+## 7. Choosing a solver
 
-Ready to build complete, multi-step models? See the [Worked Tutorials Index](tutorials/README.md) for four zero-dependency end-to-end guides:
+Usually you need not choose. OpenGAMS takes the first solver in this table that is installed and fits the model:
 
-1. [Scenario-Driven Multi-Period `.gms` Workflows (LP, MIP, NLP)](tutorials/01_gms_scenarios.md)
-2. [Algebraic Modeling in Python (`OpenGAMSPy`)](tutorials/02_opengamspy.md)
-3. [Binary GDX v7, OGDX JSON/CSV, and GAMS Connect ETL](tutorials/03_gdx_ogdx_connect.md)
-4. [Economic MCP Equilibrium Models](tutorials/04_mcp_equilibrium.md)
+| Model type | Automatic choice | Also possible |
+| --- | --- | --- |
+| `LP`, `RMIP` | `highs`, `scipy`, `scip`, `clarabel`, `simplex` | `glpk` |
+| `MIP` | `highs`, `scipy`, `scip`, `bnb` | `glpk` |
+| `NLP`, `DNLP`, `QCP`, `RMINLP`, `RMIQCP` | `ipopt`. Without it: `auglag` up to 500 variables and equations; above that `scip` (not for `DNLP`), then `clarabel` (only `QCP`), then `auglag` | |
+| `CNS` | `ipopt`, then `mcp`. Without IPOPT: `mcp`, up to 500 equations | |
+| `MCP` | `mcp`, then `ipopt`. Above 500 equations: `ipopt` | |
+| `MINLP`, `MIQCP` | `minlp`; linear models are solved as `MIP` | `scip`, `bonmin` |
+
+`simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models.
+
+### If a nonlinear model does not solve
+
+- **Give starting values** (`x.l = ...`) near the solution, and bounds that keep `log(x)` or `1/x` away from zero.
+- **Use suitable units.** If values differ by many orders of magnitude, state the large ones in thousands or millions. `.scale` has no effect. The built-in `auglag` often stops with `7 Intermediate Nonoptimal` on models in large units; IPOPT handles more of them, because OpenGAMS rescales the model when IPOPT fails.
+- **Raise the limits** (`option iterlim`, `option reslim`) if the solver status is 2 or 3.
+
+How IPOPT and `auglag` work together, and how OpenGAMS checks an optimum, is described in the [feature list](FEATURE_SUPPORT.md#how-the-automatic-choice-solves-nonlinear-models).
+
+### What the model status means
+
+OpenGAMS checks a solution before it reports a status. Some statuses are therefore more careful than those of GAMS:
+
+| Status | Meaning |
+| --- | --- |
+| `1 Optimal` | Proven for `LP`, and for `MIP` solved with `bnb`. With another `MIP` solver it is checked, but [not always proven](FEATURE_SUPPORT.md#lp-and-mip-results). For `MCP`: the conditions hold. |
+| `2 Locally Optimal` | No better point was found nearby. |
+| `16 Solved` | The solution of a `CNS` model: the equations hold. |
+| `7 Intermediate Nonoptimal` | A point was found, but its optimality could not be confirmed. |
+| `8 Integer Solution` | An integer solution, perhaps not the best one. The message gives the remaining gap. |
+
+### Models that name another solver
+
+Existing models often contain a line such as `option nlp = conopt4;`. OpenGAMS then uses one of its own solvers and prints a notice:
+
+| In the model | OpenGAMS uses |
+| --- | --- |
+| `cplex`, `gurobi`, `xpress`, `mosek`, `cbc` and similar | The automatic choice for `LP` and `MIP` |
+| `conopt`, `knitro`, `minos`, `snopt` | `ipopt`; an error if it is not installed |
+| `path`, `miles`, `nlpec` | The automatic choice for `MCP` |
+| `dicopt`, `sbb`, `baron`, `shot` and similar | `minlp` |
+
+---
+
+## 8. Next steps
+
+The [tutorials](tutorials/README.md) develop four complete examples: scenarios in GAMS, models in Python, data exchange, and equilibrium models.

@@ -1,24 +1,21 @@
-# Tutorial 1: Scenario-Driven Multi-Period `.gms` Workflows (LP, MIP, NLP)
+# Tutorial 1: Scenarios in GAMS (LP, MIP, NLP)
 
-This tutorial takes the classic static transportation model ([`opengams/models/trnsport.gms`](../../opengams/models/trnsport.gms)) and develops it into a complete multi-period, scenario-driven `.gms` planning workflow across **LP**, **MIP**, and **NLP** models — using only OpenGAMS's zero-dependency core engine.
+This tutorial extends the transport model of the GAMS documentation ([`trnsport.gms`](../../opengams/models/trnsport.gms)) to several periods and scenarios. You will:
 
-You will learn how to:
-1. Extend a static LP into a multi-period supply-chain model with inventory balance and dynamic subsets (`route(i,j)`).
-2. Parameterize runs with compile-time `$set` / `$eval` directives, `--gams-arg`, and `--param` overrides.
-3. Sweep scenarios inside a GAMS `Loop`, record model/solver statuses, and export a CSV summary with `File` / `Put`.
-4. Extend the workflow to a **MIP** (plant opening decisions + LP relaxation gap) and an **NLP** (convex congestion-priced shipping).
-5. Inspect `.lst` listings and status codes from Python and the CLI.
+1. add inventories and a set of allowed routes that changes with the scenario,
+2. solve four scenarios in a `Loop` and write the results to a CSV file,
+3. change data from the command line and from Python,
+4. add integer decisions (**MIP**) and rising costs (**NLP**).
 
 ---
 
-## 1. Multi-Period Transportation LP with Dynamic Subsets & Scenario Loop
+## 1. Several periods and scenarios (LP)
 
-Instead of shipping in a single period, suppose our plants (`seattle`, `san-diego`) produce and hold inventory over a multi-period horizon (`t1*t3`) to meet time-varying market demand (`new-york`, `chicago`, `topeka`).
+Two plants produce over three periods (`t1*t3`) and can hold inventories. Demand in three markets changes over time. The model also uses:
 
-We also add three real-world GAMS workflow features:
-- **Compile-time parameters (`$if not set`, `$eval`)**: control the default freight rate (`--freight`) and maximum eligible shipping distance (`--max_dist`) at compile time.
-- **Dynamic subset (`route(i,j)`)**: restrict eligible lanes inside the scenario loop (for example, simulating a long-haul corridor closure in a disruption scenario).
-- **`File` / `Put` CSV export (`pc = 5`)**: write a clean `scenario_summary.csv` table alongside `Display` summaries in the `.lst` listing.
+- **`$if not set`**: default values for the freight rate (`--freight`) and the longest allowed distance (`--max_dist`), which you can change on the command line.
+- **A dynamic set `route(i,j)`**: the routes allowed in a scenario.
+- **`File` and `put`** with `pc = 5`: writes the CSV file `scenario_summary.csv`.
 
 Save the following model as `scenario_model.gms` (the commands below use that name):
 
@@ -137,25 +134,40 @@ putclose report ;
 Display rep ;
 ```
 
-### What Happens in `corridor_cut`?
+Run it:
 
-Notice the `corridor_cut` scenario sets `dist_lim('corridor_cut') = 2.4`. Because both `seattle -> new-york` and `san-diego -> new-york` have distance `2.5 > 2.4`, `route(i,'new-york')` becomes empty while `dem('new-york',t) > 0`! OpenGAMS's exact rational verifier catches this cleanly and reports **`modelStat = 4` (Infeasible)** for that scenario while the first three scenarios solve to proven **`modelStat = 1` (Optimal)** — without crashing the rest of the loop.
+```bash
+opengams run scenario_model.gms
+```
+
+At the end of the listing, `Display` shows the results of all scenarios:
+
+```text
+               modelstat   solvestat        cost     shipped
+
+base               1.000       1.000     425.520    2490.000
+fuel_shock         1.000       1.000     574.452    2490.000
+high_demand        1.000       1.000     476.853    2788.800
+corridor_cut       4.000       1.000
+```
+
+**Why is `corridor_cut` infeasible (`modelstat` 4)?** It allows only distances up to 2.4, but New York is 2.5 away from both plants. No route is left to meet its demand. The loop continues after an infeasible solve, as in GAMS, so always check `modelstat`.
 
 ---
 
-## 2. Running Overrides (`--param` / `--gams-arg`) and Inspecting `.lst`
+## 2. Change data from outside the model
 
-From the CLI, you can override either the runtime scalar `f` or compile-time double-dash parameters:
+`--param` replaces the value of the scalar `f`. `--gams-arg` sets the values that the model reads with `%freight%` and `%max_dist%`:
 
 ```bash
-# Override runtime scalar f (freight rate) and write a .lst file quietly
+# Change the scalar f and write the listing to a file
 opengams run scenario_model.gms --param f=110 --quiet --lst scenario.lst
 
-# Override compile-time --freight and --max_dist flags
+# Change %freight% and %max_dist%
 opengams run scenario_model.gms --gams-arg=--freight=105 --gams-arg=--max_dist=2.6
 ```
 
-In Python, pass `param_overrides` and `gams_args` to `run_gams`, then generate the `.lst` report with `generate_listing(ctx)` and inspect each solve's `SolveStatus` and `ModelStatus`:
+From Python, use `param_overrides` and `gams_args`. This example runs a smaller model twice, checks the statuses, makes the listing with `generate_listing` and reads the CSV file:
 
 ```python
 import csv
@@ -248,9 +260,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
 ---
 
-## 3. MIP Extension: Capacitated Hub Opening & Integrality Gap
+## 3. Integer decisions (MIP)
 
-Next, extend the supply-chain model into a **Mixed-Integer Program (MIP)** where candidate hubs (`north`, `south`, `east`, `west`) incur annual fixed opening costs (`fixcost(w)`). Solving first as a relaxed MIP (`using rmip`) and then as an integer program (`using mip`) lets you measure the exact integrality gap in one `.gms` run.
+Which of four warehouses should open, if each has a fixed cost? The model is solved twice: with `rmip`, where a warehouse can be partly open, and with `mip`, where it is open or closed. The difference between the two costs is the *integrality gap*.
 
 ```gams
 $title Capacitated Hub Opening with RMIP vs MIP Gap Check
@@ -306,17 +318,17 @@ rel_gap_pct = 100 * abs_gap / mip_cost ;
 Display rmip_cost, mip_cost, abs_gap, rel_gap_pct, open.l, ship.l ;
 ```
 
-With zero external solvers installed, OpenGAMS solves `rmip` with built-in exact-verified `simplex` and `mip` with built-in exact-verified branch-and-bound (`bnb`), certifying `mip_stat = 1` (Optimal) with `mip_cost = 1445` against the relaxed LP bound `rmip_cost`.
+The best plan opens `north` and `east` and costs `mip_cost = 1445`. The relaxed model gives `rmip_cost = 1326.806`, so the gap is about 8%.
 
 ---
 
-## 4. NLP Extension: Convex Congestion-Priced Dispatch
+## 4. Rising costs (NLP)
 
-When lanes experience congestion, unit transport cost rises with shipment volume:
+If a route is congested, the cost per unit rises with the quantity shipped:
 
 $$\text{cost}(i,j) = c_{ij} x_{ij} + \gamma_{ij} x_{ij}^2$$
 
-OpenGAMS differentiates nonlinear equations automatically (`opengams/lang/ad.py`) and solves smooth NLPs with its built-in PHR Augmented Lagrangian + Projected L-BFGS solver (`auglag`) when IPOPT is not installed.
+OpenGAMS solves this nonlinear model with IPOPT, or with its own solver `auglag` if IPOPT is not installed.
 
 ```gams
 $title Congestion-Priced Transportation Dispatch (NLP)
@@ -364,10 +376,8 @@ total_shipped = sum((i,j), x.l(i,j)) ;
 Display nlp_cost, nlp_mstat, nlp_sstat, total_shipped, x.l ;
 ```
 
-Notice how adding the strictly convex congestion penalty `quad_pen * sqr(x(i,j))` spreads shipments smoothly across both plants for `new-york` instead of concentrating everything on a single corner point — and increases total cost above the linear baseline (`153.675`).
+Without congestion, two of the six routes are not used and the cost is `153.675`. With congestion, both plants ship to all three markets and the cost rises to `186.825`.
 
 ---
 
-## Next Tutorial
-
-Continue to [Tutorial 2: Algebraic Modeling in Python (`OpenGAMSPy`)](02_opengamspy.md) to build LP, MIP, and NLP models directly in Python, inspect duals, run sweeps, and export to `.gms`, `.lp`, and `.mps`.
+Next: [Tutorial 2, models in Python](02_opengamspy.md)
