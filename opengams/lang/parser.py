@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import itertools
 import json
+import logging
 import math
 import re
 from array import array
@@ -227,6 +228,7 @@ class GAMSParser:
 
     def parse_program(self) -> ast.Program:
         stmts: list[ast.Statement] = []
+        attribute_data: dict[str, list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]]] = {}
         while True:
             self.skip_newlines()
             tok = self.peek()
@@ -235,8 +237,14 @@ class GAMSParser:
             if tok.kind == "PUNCT" and tok.value == ";":
                 self.advance()
                 continue
-            stmts.append(self.parse_statement())
+            stmt = self.parse_statement()
+            if isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
+                for item in stmt.items:
+                    if item.initial_attrs:
+                        attribute_data.setdefault(item.name, []).append((len(stmts), item))
+            stmts.append(stmt)
         return ast.Program(
+            attribute_data=attribute_data,
             line=1,
             title=self.pre.title,
             statements=stmts,
@@ -2161,11 +2169,15 @@ def _in_range(value: float, text: str, line: int, digit: bool) -> float:
         return UNDF
     if not text.lower().partition("e")[0].strip("+-.0 \t\r\n"):
         return 0.0
+    if size > 1e-285:
+        if digit:
+            logging.getLogger(__name__).warning("Line %d: very small exponent in %r (GAMS warning 595)", line, text)
+        return value
     if digit:
         raise ParseError(
-            f"Invalid numeric literal {text!r}: too close to 0 (GAMS errors 594 and 595). Write 0 or EPS, or $offDigit to "
-            "accept it", line)
-    return value if size > 1e-285 else EPS
+            f"Invalid numeric literal {text!r}: too close to 0 (GAMS error 594). Write 0 or EPS, or $offDigit to "
+            "read it as EPS", line)
+    return EPS
 
 
 def _parse_gams_number(

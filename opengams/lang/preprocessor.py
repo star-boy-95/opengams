@@ -58,7 +58,7 @@ MODES = frozenset(
     "symlist symxref troll uellist uelxref undf uni upper verbatim warning".split()
 )
 _DEFAULT_ON = frozenset(
-    "digit ecimplicitload empty filtered idcprotect include listing local log macro order "
+    "ecimplicitload empty filtered idcprotect include listing local log macro order "
     "strictsingleton suffixalgebravars symlist".split()
 )
 _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
@@ -190,7 +190,7 @@ class DataSwitches(NamedTuple):
     eps: Container[int] = NO_ROW  # zeros are EPS
     multi: Container[int] = NO_ROW  # $onMulti[R]: a later value replaces an earlier one
     undf: Container[int] = NO_ROW  # UNDF may be entered
-    digit: Container[int] = EVERY_ROW  # numbers out of range are errors
+    digit: Container[int] = NO_ROW  # UG_GamsCall: digit defaults to off
 
     @classmethod
     def of(cls, modes: ModeLog, first_line: int, raw: str) -> DataSwitches:
@@ -381,6 +381,8 @@ class Preprocessor:
         self.frames: list[_Frame] = []
         self.out: list[str] = []
         self.result = PreprocessedSource("", "", None, self.out, env=self.env, global_vars=self.global_vars)
+        if self.gams_args.get("digit", "").lower() == "on":
+            self._switch("digit", True)
         self._scanner = SymbolScanner(self.result.modes)
         self._unscanned: list[tuple[str, int]] = []  # code and its line in the output
         self.virtual_files: dict[str, str] = {}

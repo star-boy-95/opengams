@@ -462,6 +462,7 @@ class GAMSRuntime:
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._loads: dict[str, list[CompileLoad]] = {}  # of symbols that are not declared yet
         self._loaded: dict[str, list[CompileLoad]] = {}
+        self._initialized: set[int] = set()
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
@@ -522,36 +523,22 @@ class GAMSRuntime:
         )
         return self.ctx
 
-    def _execution_order(self, statements: list[ast.Statement]) -> Iterable[ast.Statement]:
-        """Run attribute initializers before assignments and solves, in declaration order."""
-        first = dict.fromkeys((*self.ctx.vars, *self.ctx.eqs), -1)
-        start, end, action = len(statements), -1, -1
-        for n, stmt in enumerate(statements):
-            if type(stmt) not in DECLARATIONS:
-                action = n
-            elif isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
-                for item in stmt.items:
-                    declared = first.setdefault(item.name, n)
-                    if item.initial_attrs and declared < action:
-                        start, end = min(start, declared + 1), n
-        if end < 0:
-            return statements
-        # Keep domain data in order. A definition replaced between solves must stay between them.
-        early, later = [], []
-        defined = {name for name, eq in self.ctx.eqs.items() if eq.definition}
-        defined.update(name for name, model in self.ctx.models.items() if model.defined)
-        for n, stmt in enumerate(statements[:end + 1]):
-            names = []
-            if isinstance(stmt, ast.EqDef):
-                names.append(stmt.name)
-            elif isinstance(stmt, ast.ModelDecl):
-                names.extend(item.name for item in stmt.items if item.has_data)
-            if n >= start and (type(stmt) not in DECLARATIONS or not defined.isdisjoint(names)):
-                later.append(stmt)
+    def _initialize_attributes(self, pending: list[tuple[int, ast.VarDeclItem | ast.EqDeclItem]], at: int) -> None:
+        """Only attribute data take effect early. Keep every statement at its original position."""
+        deferred = set()
+        for pos, item in sorted(pending, key=lambda pair: pair[0]):
+            if pos < at or item.name in deferred:
+                continue
+            variable = isinstance(item, ast.VarDeclItem)
+            symbol = (self.ctx.vars if variable else self.ctx.eqs)[item.name]
+            try:
+                with self._all_or_nothing(item):
+                    self._store_attributes(symbol, "variable" if variable else "equation", item, early=True)
+            except EvaluationError:
+                # A domain or a #set reference may only be available at the declaration.
+                deferred.add(item.name)
             else:
-                early.append(stmt)
-            defined.update(names)
-        return itertools.chain(early, later, statements[end + 1:])
+                self._initialized.add(id(item))
 
     def _check_execerror(self, line: int = 0) -> None:
         """Errors that were only counted must not go unnoticed: GAMS neither solves nor ends well with them."""
@@ -564,9 +551,18 @@ class GAMSRuntime:
         self.system.execerror += 1
 
     def _execute(self, program: ast.Program) -> None:
+        self._initialized.clear()
+        data = dict(program.attribute_data)
+        pending = [pair for name in (*self.ctx.vars, *self.ctx.eqs) for pair in data.pop(name, ())]
         try:
             with nesting(lambda: stmt.line):
-                for stmt in self._execution_order(program.statements):
+                for n, stmt in enumerate(program.statements):
+                    if data and isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
+                        for item in stmt.items:
+                            pending.extend(data.pop(item.name, ()))
+                    if pending and type(stmt) not in DECLARATIONS:
+                        self._initialize_attributes(pending, n)
+                        pending.clear()
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
@@ -1779,21 +1775,30 @@ class GAMSRuntime:
             symbol.implicit_domains = list(item.implicit_domains)
         return symbol
 
-    def _store_attributes(self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem) -> None:
+    def _store_attributes(
+        self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem, *, early: bool = False,
+    ) -> None:
         """Store the data of a variable or equation, then what was loaded into it."""
+        initialized = id(item) in self._initialized
+        if initialized and not symbol.implicit_domains:
+            return
         data = [(key, attr, value, line) for raw, attr, value, line in item.initial_attrs for key in self._expand_key(raw, line)]
         if data:
-            if symbol.implicit_domains and symbol.domain:
+            # Implicit sets still get their labels at the declaration.
+            if not early and symbol.implicit_domains and symbol.domain:
                 self._populate_implicit_domains(
                     symbol.domain, symbol.implicit_domains, [key for key, _, _, _ in data], item.line)
             self.ev.infer_domain(symbol, len(data[0][0]))
             symbol.always_scalar = not symbol.domain
         for key, attr, value, line in data:
-            self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
+            if not early or not symbol.implicit_domains:
+                self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
             if math.isnan(value):
                 raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
+        if initialized:
+            return
         if data and self._mode("multi", item.line) == "r":
             symbol.clear()
         for key, attr, value, line in data:

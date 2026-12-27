@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Programs that are refused now
 
-OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the eight changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
+OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
 
 - **Indices of another set or in another order** (`Domain violation for 'f': it is declared over 'i', but 'j' is used here`, GAMS errors 171 and 148): labels that did not fit counted as 0. This is checked in the whole text, also in parts that are never executed. A subset, an alias, `*` and `$onUni` work as before.
 - **Data that were never given** (`Parameter 'a' is declared, but has no values at this point`, errors 141 and 66) counted as 0. Often the declaration lost its data to a comma in the text without quotes: `Scalar price of steel, in dollars / 5 /`. As in GAMS, an assignment counts from its place in the text on, even if it is not executed, and `$onImplicitAssign` turns the check off. `Table t(i,j);` only declares `t`; with a header line it has data, all 0.
@@ -18,14 +18,15 @@ OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with 
 - **A table value that stands under no column label** went to the nearest column. A row with one value for every column is still read, because published models that ran with GAMS have such rows.
 - **A label twice in one data list, set or table (also a column that comes back after `+`), and a second data statement without `$onMulti`**: the last value won.
 - **`eps`, `inf`, `na`, `no`, `undf` and `yes` as names**: `Scalar eps / 0.5 /` was accepted, but `eps` in a formula stayed the special value.
-- **Numbers that Python reads and GAMS does not**: `1_000`, digits of other scripts, 1e300 and more, and numbers other than 0 up to 1e-275 (`$offDigit` accepts them: as `UNDF`, and as `EPS` up to 1e-285); `undf` in data without `$onUNDF`; empty lists after `$offEmpty`.
+- **Invalid numbers and empty lists.** GAMS refuses `1_000`, digits of other scripts, explicit `undf` in data without `$onUNDF`, and empty lists after `$offEmpty`. With `$onDigit`, a magnitude of at least 1e300 or a nonzero magnitude up to 1e-285 is an error. A magnitude above 1e-285 and at most 1e-275 triggers warning 595. The number keeps its value.
 - **Text after the quoted text of a set element** (`/ a "first, b "second" /`): the element `b` was lost.
 - **Lags of several terms** (`i+1+1`; write `i+(1+1)`), `ord` and lags on a set that the program assigns (error 198; `$offOrder` allows it), a loop that changes its own set, declarations and equation definitions inside `if`, `loop`, `for`, `while` and `repeat`, a `for` over a name that was never declared, arithmetic with acronyms, `solve` without `using`, `abort.noError(condition)` without `$`, names that do not start with a letter, names and labels of more than 63 characters, more than 20 dimensions, declarations without a name, and unquoted labels with characters other than letters, digits, `+`, `-` and `_` (`R&D` needs quotes).
 
-Eight changes give other results without a message:
+The following changes can affect results without a diagnostic.
 
 - `or`, `xor`, `imp` and `eqv` now have the same precedence and are evaluated from left to right, as in GAMS (`1 or 1 xor 1` is 0, not 1). Look for conditions that mix them without parentheses.
 - In `loop(p(pp), ... )` an assignment to `p` now changes the element that the loop is at. It changed all elements of `p`, so that after `loop(p(pp), ... solve ...; res(p) = z.l)` every element had the result of the last solve. Look for loops over a set in parentheses after another set.
+- With the default [`digit=off`](https://www.gams.com/latest/docs/UG_GamsCall.html#GAMSAOdigit), numbers of magnitude 1e300 or larger become `UNDF`. Nonzero magnitudes up to 1e-285 become `EPS`.
 - In `$eval`, `$set.eval` and `$ifE`, exponentiation now takes precedence over a minus sign after multiplication or division. For example, `$eval x 3*-3**2` gave 27 in 0.4.1 and now gives -27. A leading minus sign already worked correctly (`$eval x -3**2` gives -9).
 - `$onEps`, `$onUNDF` and `$onMulti` inside a data list, or in a file included there, count from their line on. The state at the start of the list counted for `$onUNDF` and `$onMulti`, and that at the label for `$onEps`.
 - Embedded Python code loads every symbol that it sets, as GAMS does (`$onECImplicitLoad`). Symbols that were not listed after `$offEmbeddedCode` or `endEmbeddedCode` were lost.

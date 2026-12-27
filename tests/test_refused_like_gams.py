@@ -423,7 +423,7 @@ class NameAndNumberTests(Case):
             self.assertEqual(self.value(f"Scalar {name} / 3 /, r; r = {name} + 1;"), 4)
 
     def test_numbers(self):
-        self.all_refused(("Scalar a / 1_000 /;", "Scalar a / 1e300 /;", "Scalar a; a = 1e300;", "Scalar a / \u0661\u0662 /;"))
+        self.all_refused(("Scalar a / 1_000 /;", "Scalar a / \u0661\u0662 /;"))
         self.assertEqual(self.value("Scalar r / 1.e299 /;"), 1e299)
 
     def test_utf_16(self):
@@ -433,11 +433,26 @@ class NameAndNumberTests(Case):
         self.refused("Scalar a / undf /;", "$onUNDF")
         self.assertEqual(self.value("$onUNDF\nScalar a / undf /, r; r = mapVal(a);"), 4)
 
+    def test_default_digit_mode(self):  # UG_GamsCall, digit
+        for decl in ("Scalar a /1e300/;", "Scalar a; a = 1e300;", "Scalar a /[1e300]/;"):
+            with self.subTest(decl):
+                self.assertEqual(self.value(decl + " Scalar r; r = mapVal(a);"), 4)
+        self.assertEqual(self.value("Scalar a /1e-285/, r; r = mapVal(a);"), 8)
+        with self.assertLogs("opengams.lang.parser", level="WARNING") as log:
+            self.assertAlmostEqual(self.value("$onDigit\nScalar a /1e-275/, r; r = a * 1e275;"), 1)
+        self.assertIn("595", log.output[0])
+
+    def test_digit_call_option_and_switches(self):
+        with self.assertRaisesRegex(OpenGAMSError, "error 106"):
+            self.run_source("Scalar a /1e300/;", gams_args={"digit": "on"})
+        source = "$offDigit\nScalar a /1e300/;\n$onDigit\nScalar r; r = mapVal(a);"
+        self.assertEqual(self.run_source(source, gams_args={"digit": "on"}).params["r"].get(()), 4)
+
     def test_numbers_out_of_range(self):  # UG_DollarControlOptions, "$offDigit", with its numbers
-        for number, error in (("222e299", "error 106"), ("1.0e-275", "594 and 595"), ("1.0e-285", "594 and 595")):
+        for number, error in (("222e299", "error 106"), ("1.0e-285", "error 594")):
             for source in ("Scalar a /\n{} /;", "Parameter p(*) / x\n{} /;", "Table t(*,*)\n   x\na  {};", "Scalar a; a =\n{};"):
                 with self.subTest(source, number=number):
-                    self.refused(source.format(number), error, "$offDigit")
+                    self.refused("$onDigit\n" + source.format(number), error, "$offDigit")
         for number, kind in (("222e299", 4), ("-222e299", 4), ("1.0e-275", 0), ("1.0e-285", 8), ("0.0e-300", 0)):
             for source in ("Scalar a / {} /;", "Scalar a; a = {};", "Parameter p(*) / x {} /; Scalar a; a = p('x');"):
                 with self.subTest(source, number=number):
@@ -446,8 +461,8 @@ class NameAndNumberTests(Case):
 
     def test_numbers_in_brackets(self):
         """They follow the rules for numbers outside."""
-        self.refused("Scalar a / [1e400] /;", "too large", "$offDigit", line=1)
-        self.refused("Scalar a /\n [1 + 1e-290] /;", "too close to 0", line=2)
+        self.refused("$onDigit\nScalar a / [1e400] /;", "too large", "$offDigit", line=2)
+        self.refused("$onDigit\nScalar a /\n [1 + 1e-290] /;", "too close to 0", line=3)
         found = self.run_source("$offDigit\nScalars a / [1e400 + 1] /, b / [-1e-290] /, c / [1e-280] /, d / [1 + 1e-290] /, r;\n$onUNDF\n"
                                 "r = 1$(mapval(a) = mapval(undf)) + 2$(mapval(b) = mapval(eps));").params
         self.assertEqual([found[n].get(()) for n in "cdr"], [1e-280, 1, 3])
@@ -639,6 +654,54 @@ class AttributeDataTests(Case):
                   "Variable x / l 4 /; Equation e / m 3 /;")
         ctx = self.run_source(source)
         self.assertEqual((ctx.params["r"].get(()), ctx.vars["x"].level[()]), (7, 5))
+
+    def test_attribute_data_do_not_move_other_declarations(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            for data in ("Variable x /l 0/;", "Equation e /m 2/;"):
+                for decl, value in (("Scalar d /{}/;", "d"), ("Parameter d(*) /a {}/;", "d('a')"),
+                                    ("Set d /i1*i{}/;", "card(d)")):
+                    if value == "card(d)" and mode != "$onMultiR":
+                        continue
+                    with self.subTest(mode=mode, data=data, decl=decl):
+                        source = (f"{decl.format(1)} Variable x; Equation e; e.. x =e= {value}; Model m /e/;\n"
+                                  f"solve m using lp min x;\n{mode}\n{decl.format(2)}\n{data}\n"
+                                  f"{decl.format(1)}\nsolve m using lp min x;")
+                        self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 1])
+
+    def test_late_attributes_do_not_bypass_parameter_order_check(self):
+        for mode in ("$onMulti", "$onMultiR"):
+            for extra in ("", "Variable x /l 1/;", "Equation e /m 1/;"):
+                with self.subTest(mode=mode, extra=extra):
+                    source = f"Variable x; Equation e; Parameter p; p = 5;\n{mode}\nParameter p /2/; {extra}"
+                    self.refused(source, "follows an assignment", line=3)
+
+    def test_late_attributes_do_not_move_implicit_set_data(self):
+        source = ("Set i; Variable x(i<) /a.l 1/; Scalar r; r = card(i); x.l('a') = 5;\n"
+                  "$onMulti\nVariable x(i) /a.l 2, b.l 3/; r = 100*r + 10*card(i) + sum(i,x.l(i));")
+        self.assertEqual(self.value(source), 128)
+
+    def test_late_attributes_keep_data_order(self):
+        source = ("Scalar r; r = 0; Variable x /lo 3, up 7/; x.l = x.lo;\n"
+                  "$onMulti\nVariable x /lo 4/;\n$onMultiR\nVariable x /lo 6, up 9/;\n"
+                  "$onMulti\nVariable x /up 8/;\n$offMulti\nr = x.l + x.up;")
+        self.assertEqual(self.value(source), 14)
+
+    def test_loop_and_include_keep_their_order(self):
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "more.inc").write_text("Scalar d /2/;\nVariable x /lo 3, l 2/;\n", encoding="utf-8")
+            source = ("Set i /a,b/; Scalar d /1/; Variable x; Parameter r(i);\n"
+                      "loop(i, x.l = d + x.lo; r(i) = x.l;);\n$onMulti\n$include more.inc\n"
+                      "Scalar d /1/; Scalar t; t = x.l;")
+            ctx = GAMSRuntime(base_dir=folder).run_source(source)
+            self.assertEqual(ctx.params["r"].values, {("a",): 4, ("b",): 4})
+            self.assertEqual(ctx.params["t"].get(()), 4)
+
+    def test_nested_models_keep_replacements_in_order(self):
+        for models in ("Model m /b/; Model k /m/;", "Models m /b/, n /b/; Model k /n/;"):
+            with self.subTest(models):
+                source = ("Variable z; Equations a,b; a.. z =e= 1; b.. z =e= 3; Model m /a/; z.l = 1;\n"
+                          f"$onMultiR\n{models}\nVariable z /lo 0/; solve k using lp min z;")
+                self.assertEqual(self.run_source(source).solves[0].result.objective_value, 3)
 
     def test_data_do_not_move_an_equation_replacement(self):
         source = ("Variable z; Equation e; e.. z =e= 1; Model m /all/; solve m using lp min z;\n"

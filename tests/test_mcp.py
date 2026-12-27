@@ -443,7 +443,7 @@ class SolutionTests(unittest.TestCase):
                                   solver="mcp").solves[0].result
                 self.assertEqual(result.model_status, ModelStatus.OPTIMAL, result.message)
                 self.assertAlmostEqual(result.primal[0], x, places=6)
-        for source in (  # must not crash; GAMS refuses the number 1e-313 as such (UG_DollarControlOptions, "$offDigit")
+        for source in (  # must not crash; a literal 1e-313 would become EPS under the default $offDigit
             "Variable x; Equation e; e.. 1e-160*1e-153*x =n= 1; Model m / e.x /; Solve m using MCP;",
             "Variables x, y; x.lo = 0; x.up = 1e-160*1e-155; Equations e, f; e.. 1e10*x =n= 1; f.. sqr(y) + 1 =n= 0;"
             "Model m / e.x, f.y /; Solve m using MCP;",

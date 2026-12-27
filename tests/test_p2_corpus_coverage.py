@@ -1164,12 +1164,12 @@ class CertificationTests(Case):
                       "sum(i, p(i)*1e9)/1e299", "prod(i$(ord(i) < 3), p(i))/1e299", "sqr(1e200)/1e299", "sqr(1e200)", "big*1e10", "poly(1e200,0,0,1)", "1e400"):
             for kind in ("lp min x", "mip min x", "nlp min x", "cns", "mcp"):
                 with self.subTest(bound, kind=kind):
-                    self.rejects("[Oo]verflow|too large", f"{head}Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; "
+                    self.rejects("Non-finite" if bound == "1e400" else "[Oo]verflow", f"{head}Variable x; Equations e, f; e.. x =e= 1000; f.. x =l= {bound}; "
                                                           f"Model m /all/; Solve m using {kind};")
         self.rejects("Overflow|Non-finite", "Variable x; Equation e; e.. x*1e299*1e10 =g= 1; Model m /all/; Solve m using lp min x;")
         for statement in ("r = 1e299*1e10;", "r = 1e299*1e9; r = r + r;", "r = 1e300;", "r = 1e400;", "Parameter q / 1e400 /;", "Parameter q / infinity /;"):
             with self.subTest(statement):
-                self.rejects("[Oo]verflow|too large|Invalid numeric literal", f"Scalar r; {statement}")
+                self.rejects("[Oo]verflow|too large|Invalid numeric literal", f"$onDigit\nScalar r; {statement}")
         self.rejects("overflow", "$eval big 1e308*10\nScalar r / %big% /;", LexError)
 
     def test_a_genuine_infinity_still_does(self):
@@ -1301,7 +1301,7 @@ class CertificationTests(Case):
                 value = self.values(f"$eval big {text}\nScalar r / %big% /;", "r")[""]
                 self.assertTrue(value == expected or abs(value / expected - 1.0) < 1e-13, value)
         # https://www.gams.com/latest/docs/UG_GAMSPrograms.html, "Numbers"
-        self.rejects("smaller than 1e300", "$eval big exp(700)\nScalar r / %big% /;")
+        self.rejects("smaller than 1e300", "$onDigit\n$eval big exp(700)\nScalar r / %big% /;")
 
     # -- 5 to 7: derivatives and intervals ------------------------------------------
 
