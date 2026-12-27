@@ -356,6 +356,19 @@ class IPOPTUnitTests(unittest.TestCase):
         self.assertAlmostEqual(result.objective_value, 9)
         self.assertAlmostEqual(level(context, result, "x"), 2)
         self.check_marginals(context, result)
+        # IPOPT does not see the objective, and what it reports when a limit ends the solve is complete
+        for rows, limit, status, value in (
+            ("e.. sqr(x) + sqr(y) =l= 4; o.. 1e-6*dummy =e= 0; x.l = 1;", 10, ModelStatus.LOCALLY_OPTIMAL, 0),
+            ("e.. sqr(x) =e= 4; o.. dummy =e= 7; x.l = 1; dummy.l = 7;", 1, None, 7),
+            ("e.. sqr(x) =e= -1; o.. dummy =e= 7; x.l = 1;", 10, ModelStatus.LOCALLY_INFEASIBLE, 7),
+        ):
+            with self.subTest(rows=rows):
+                _, result = solve(f"Variables x, y, dummy; Equations e, o; {rows} option iterlim = {limit}; "
+                                  "Model m /all/; Solve m using dnlp maximizing dummy;")
+                if status:
+                    self.assertEqual(result.model_status, status, result.message)
+                self.assertAlmostEqual(result.objective_value, value, places=5)
+                self.assertLessEqual(result.iterations, limit)
         _, result = solve(model % "-sqr(y - 5)")
         self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
         # Floats lose the 1, and with it a variable, the objective or a violation that a bound does not let x repair

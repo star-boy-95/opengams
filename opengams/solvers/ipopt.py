@@ -1027,10 +1027,12 @@ class IPOPTSolver(SolverBackend):
     def _solve_equations(self, problem: OptimizationProblem, row: EquationIR) -> SolveResult:
         """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
         started = time.perf_counter()
-        result = self._solve_in_units(replace(problem, problem_type=ProblemType.CNS)).result
+        equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
+        result = self._solve_in_units(equations).result
+        if result.primal:
+            result.objective_value = result.primal[problem.objective_col]
         if result.is_optimal:
             result.model_status = ModelStatus.LOCALLY_OPTIMAL
-            result.objective_value = result.primal[problem.objective_col]
             result.duals = [0.0] * problem.num_eqs
             result.duals[row.row] = dual = 1.0 / row.linear_coeffs[problem.objective_col]
             result.reduced_costs = [0.0 if v.col == problem.objective_col else -dual * row.linear_coeffs.get(v.col, 0.0)
@@ -1040,9 +1042,9 @@ class IPOPTSolver(SolverBackend):
         if left is None:
             return result
         second = without_large_offsets(left, self._solve_in_scale)
-        second.iterations += result.iterations
-        second.solve_time = time.perf_counter() - started
-        return second
+        second.iterations = result.iterations = result.iterations + second.iterations
+        second.solve_time = result.solve_time = time.perf_counter() - started
+        return result if result.model_status == ModelStatus.LOCALLY_INFEASIBLE and not second.is_optimal else second
 
     def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
         """Solve again with a tiny objective scaled up: what IPOPT reported for it as it was proves nothing.
@@ -1134,8 +1136,8 @@ class IPOPTSolver(SolverBackend):
         # Compiling the equations is model generation, which reslim does not limit in GAMS either
         deadline = session.deadline = time.perf_counter() + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
         run = session.solve(np.array([v.initial for v in problem.variables]))
-        # "Acceptable" can still be polished to full convergence. Never certify that status itself.
-        if not is_cns and run.status == _ACCEPTABLE and session.iterations < session.iterlim and time.perf_counter() < deadline:
+        # "Acceptable", or only feasible in a square model, can still be polished to full convergence. Never certify those.
+        if not is_cns and run.status in (_ACCEPTABLE, _SQUARE_FEASIBLE) and session.iterations < session.iterlim and time.perf_counter() < deadline:
             polished = session.solve(run.x.copy(), local=True)
             if polished.status == _SOLVED:
                 run = polished
