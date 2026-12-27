@@ -10,10 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
-
-### Changed
-
-- Python API [scenario solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) that silently reused old data now raise an error when a tracked price or set differs. Use `define(lambda: ...)` to read current data. Parameter reads are float subclasses. OpenGAMS stores bounds, levels and marginals under lowercase tuple keys and rejects conflicting spellings in assigned dictionaries (#115).
+- Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current prices and sets at every solve. Fixed equations still keep their original numbers. Bounds, levels, marginals and parameter records copy assigned dictionaries and use one lowercase tuple per key. Numeric set labels retain their type during iteration (#115).
 
 ## [0.4.1] - 2026-12-27
 

@@ -127,7 +127,7 @@ print(f"New cost: {transport.solve().objective_value:.4f}")
 print(transport.to_gams())
 ```
 
-Each solve repeats the calculation inside the function, so the second solve uses the price floor of 0.12. A fixed equation keeps its original numbers and reports changes to the prices and sets it can track. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
+Each solve repeats the calculation inside the function, so the second solve uses the price floor of 0.12. A fixed equation keeps its original numbers without warning. See [changing prices and sets between solves](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves).
 
 ### Web Studio & Turnkey MANAGE-WB Runner
 

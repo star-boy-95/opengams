@@ -163,15 +163,13 @@ print(m.to_gams())
 
 ### Changing prices and sets between solves
 
-**Use a function when the data may change.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation and loops over the current markets. `last_problem` describes the last solve.
+**Read changing data inside the function.** The first solve sells ten units at 5. The second uses the guaranteed price of 4. Each call to `solve()`, `build_ir()` or `to_gams()` repeats the calculation. This includes Python conditions, `max`, math functions and loops over sets. For one equation per market, use `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. An empty set gives no rows.
 
-For one equation per market, write `limit = Equation(c, "limit", [i])` and `limit.define(lambda k: x[k] <= p[k])`. The function receives one argument per index. An empty set gives no rows. To make independent copies of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because a function can still refer to the original model.
+**A fixed equation keeps the original numbers without warning.** If `p["a"]` is 4 when you write `obj.define(z == p["a"])`, setting `p["a"] = 9` and solving again still gives 4. Write `obj.define(lambda: z == p["a"])` and the next solve gives 9. The same rule applies to a level `x.l["a"]`, marginal `x.m["a"]` or bound `x.up["a"]` read in an equation. A number calculated outside the function stays fixed too.
 
-**A fixed equation keeps its numbers.** With `obj.define(z == Sum(p[k] * x[k] for k in i))`, OpenGAMS checks the prices used and the list of markets after all equations have been built. If they differ, it stops and names the equation and the changed data. Define the affected rows again or switch to the function form. You can change an unused price or restore a price before solving. Use `float(p[k])` to save a historical price on purpose. Keep the functions free of changes to model data.
+OpenGAMS reads bounds and starting levels at each solve. In `.lo`, `.up`, `.l`, `.m` and parameter records, `"A"` and `("a",)` refer to one entry. The last assignment wins. Assigning a dictionary copies it. After `x.up = cap`, change `x.up["a"]` directly or assign `cap` again. Keys are lowercase tuples. For JSON, export `x.records`.
 
-**Read data inside the function.** Python can discard the source of a number before OpenGAMS sees it. This happens with `float`, `math`, NumPy, `statistics`, `round`, `divmod`, copies of numbers and direct reads of `p.records` or `i.records`. Comparisons, `max` and `min` discard alternatives even between two parameters. An empty Python loop or `sum` leaves nothing to check. OpenGAMS `Sum` records sets it iterates, even empty ones. Use functions for these calculations and rebuild equations saved in 0.4.1 before changing data.
-
-Bounds and starting levels are numbers. Repeat `x.up["a"] = p["a"]` when the price changes. In the dictionaries OpenGAMS creates for `.lo`, `.up`, `.l` and `.m`, `"A"` and `("a",)` refer to the same entry. Keys are lowercase tuples. For JSON, export `x.records`. If you assign your own dictionary or list, for example `x.up = cap`, later edits to it take effect. Use one spelling per key in your dictionary. Conflicting values for the same key raise an error.
+Keep the calculations in a definition free of changes to model data. For an independent copy of a model with functions, put the model construction in a function and call it again. Deep copying and pickling such models raise an error because the functions can still refer to the original model.
 
 ### MCP, MINLP, and RMINLP in Python
 
