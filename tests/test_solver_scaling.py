@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from opengams import run_gams
 from opengams.ir import ModelStatus, SolveResult, SolveStatus
-from opengams.solvers import ipopt
+from opengams.solvers import ipopt, registry
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.nlp import AugmentedLagrangianNLPSolver
@@ -187,6 +187,52 @@ class IPOPTUnitTests(unittest.TestCase):
                     _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}({objective}); Model m /all/; Solve m using nlp {sense} z;")
                     self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                     self.assertAlmostEqual(abs(result.objective_value), -best, delta=1e-7)
+
+    def test_a_start_at_a_kink(self):
+        # The curvature at x = y = 0 is that of one side
+        for kind in ("nlp", "dnlp"):
+            for sign, sense in (("", "min"), ("-", "max")):
+                with self.subTest(kind=kind, sense=sense):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {sign}(sqr(x) + sqr(y) - max(0, 4*x*y)); x.lo = -1; y.lo = -1; "
+                                      f"x.up = 1; y.up = 1; Model m /all/; Solve m using {kind} {sense} z;")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertAlmostEqual(abs(result.objective_value), 2, places=6)
+        # No solver confirms this one, but a feasible point is reported
+        _, result = solve("Variables x, y, z; Equation e; e.. z =e= abs(x) + sqr(y); option iterlim = 3200; Model m /all/; Solve m using dnlp min z;")
+        self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
+        self.assertAlmostEqual(result.objective_value, 0)
+
+    def test_a_better_point_found_as_the_limit_runs_out(self):
+        for limit in (15, 25, 26, 40):
+            with self.subTest(iterlim=limit):
+                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= sqr(y - power(x, 3)) + power(x, 6)*(sqr(x) - 0.5); option iterlim = {limit}; "
+                                  "Model m /all/; Solve m using nlp min z;")
+                self.assertLessEqual(result.iterations, limit)
+                self.assertLess(result.objective_value, -1e-4)
+                if limit < 20:
+                    self.assertEqual(result.solve_status, SolveStatus.ITERATION_INTERRUPT)
+                    self.assertFalse(result.is_optimal)
+
+    def test_verdicts_after_a_better_point(self):
+        """The first point is a flat one at 0, auglag finds -5, and IPOPT continues from there."""
+        def result(solver, status, value, **more):
+            return SolveResult(solver, SolveStatus.NORMAL_COMPLETION, status, value, [value, value], [0.0, 0.0], [value, value], [1.0, 1.0], **more)
+
+        optimal, open_, unbounded = ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.UNBOUNDED
+        for second, third, descent, status, value in (
+            (open_, (unbounded, -9.0), False, unbounded, -9.0),
+            (open_, (optimal, 0.0), False, optimal, 0.0),  # back at the first point
+            (open_, (ModelStatus.ERROR_UNKNOWN, 3.0), False, open_, -5.0),
+            (optimal, (ModelStatus.ERROR_UNKNOWN, 3.0), False, optimal, -5.0),
+            (optimal, (optimal, 3.0), True, open_, -5.0),  # auglag stopped at a saddle
+        ):
+            answers = iter([result("ipopt", optimal, 0.0, degenerate=True), result("auglag", second, -5.0), result("ipopt", *third)])
+            with self.subTest(second=second, third=third, descent=descent), \
+                    patch.object(registry.SolverRegistry, "_solve", lambda *_: next(answers)), \
+                    patch.object(registry, "recheck_minimum", lambda *_: (False, descent)):
+                # The slack of the row, whose multiplier is not zero, is no violation
+                _, got = solve("Variables x, z; Equations e, f; e.. z =e= x; f.. x =l= 10; x.lo = -10; Model m /all/; Solve m using nlp min z;")
+                self.assertEqual((got.model_status, got.objective_value), (status, value))
 
     def test_tiny_objectives_without_a_minimum(self):
         for objective, start in (("power(x - 3, 3)", 3), ("-sqr(x - 2)", 2), ("sqr(w) - sqr(x)", 0), ("x - sin(x)", 0)):

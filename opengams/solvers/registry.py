@@ -7,10 +7,11 @@ import time
 from dataclasses import replace
 from typing import Optional
 
-from opengams.errors import SolverError
+from opengams.errors import EvaluationError, SolverError
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
+    EqSense,
     ModelStatus,
     ObjSense,
     OptimizationProblem,
@@ -76,15 +77,46 @@ _UNSETTLED = (
 )
 
 
+def _has_kinks(problem: OptimizationProblem) -> bool:
+    """Whether curvature can say nothing about a point, as where the arguments of max() are equal."""
+    seen: set[int] = set()
+    stack = [eq.nl_node for eq in problem.equations if eq.nl_node is not None]
+    while stack:
+        node = stack.pop()
+        if getattr(node, "op", "") in ("abs", "min", "max"):
+            return True
+        for child in node.children():
+            if id(child) not in seen:
+                seen.add(id(child))
+                stack.append(child)
+    return False
+
+
+def _started_at(problem: OptimizationProblem, x: list[float], reslim: Optional[float] = None) -> OptimizationProblem:
+    options = problem.options if reslim is None else {**problem.options, "reslim": reslim}
+    return replace(problem, variables=[replace(v, initial=x[v.col]) for v in problem.variables], options=options)
+
+
 def _is_better(problem: OptimizationProblem, result: SolveResult, than: SolveResult) -> bool:
-    """Whether the point is feasible and its objective better by more than 1e-6 and what the violations within tolerance are worth."""
+    """Whether the point is feasible and its objective better by more than 1e-6 and what the violations within
+    tolerance are worth."""
     if result.objective_value is None or than.objective_value is None:
         return False
     if not verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0]:
         return False
+    x, worth = result.primal, 0.0
+    for v, cost in zip(problem.variables, result.reduced_costs):
+        worth += abs(cost) * max(v.lower - x[v.col], x[v.col] - v.upper, 0.0) if cost else 0.0
+    for eq in problem.equations if result.duals else ():
+        if result.duals[eq.row] and eq.sense != EqSense.FREE:
+            try:
+                residual = eq.eval_residual(x)[0]
+            except (EvaluationError, ArithmeticError, ValueError):  # such as a derivative that is infinite
+                continue
+            amount = abs(residual) if eq.sense == EqSense.EQ else residual if eq.sense == EqSense.LE else -residual
+            worth += abs(result.duals[eq.row]) * max(amount, 0.0)
     gain = than.objective_value - result.objective_value
-    slack = sum(abs(result.duals[eq.row] * eq.eval_residual(result.primal)[0]) for eq in problem.equations if result.duals[eq.row])
-    return (gain if problem.sense == ObjSense.MIN else -gain) > 1e-6 + slack
+    return (gain if problem.sense == ObjSense.MIN else -gain) > 1e-6 + worth
 
 
 class SolverRegistry:
@@ -287,25 +319,39 @@ class SolverRegistry:
                 third.model_status in _DEFINITE or result.solve_status == SolveStatus.ITERATION_INTERRUPT
             ):
                 result = third
-        elif second_chance and result.solver_name == "ipopt" and result.degenerate:
-            # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
+            if (
+                second and second.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL != result.model_status
+                and (result.model_status in _UNSETTLED or result.model_status == ModelStatus.NO_SOLUTION)
+            ):  # a feasible point is worth more than none
+                second.iterations = result.iterations
+                second.message = f"{result.message}; auglag: {second.message}"
+                result = second
+        elif second_chance and result.solver_name == "ipopt" and result.is_optimal and (
+            result.degenerate or _has_kinks(problem)
+        ) and (
+            problem.num_vars <= 50  # where auglag takes no time
+            or all(abs(result.primal[v.col] - v.initial) <= 1e-2 * max(1.0, abs(v.initial))
+                   for v in problem.variables if v.col != problem.objective_col)
+        ):
+            # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away. It
+            # starts from what IPOPT found, which it settles quickly if that is a minimum.
             seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - started + 5.0)  # type: ignore[arg-type]
-            second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
+            second = again("auglag", _started_at(problem, result.primal, seconds))
             if second and second.model_status == ModelStatus.UNBOUNDED:  # it proves this
                 second.message = f"ipopt found only a flat point; using 'auglag' instead; {second.message}"
                 result = second
             elif second and _is_better(problem, second, result):
-                start = [replace(v, initial=second.primal[v.col]) for v in problem.variables]
-                third = again("ipopt", replace(problem, variables=start))
-                if not (third and third.is_optimal and _is_better(problem, third, result)):
-                    if not second.is_optimal:
-                        third = None
-                    elif not recheck_minimum(problem, result, second, started)[1]:
-                        third = second
-                if third:
-                    third.iterations = result.iterations
+                third = again("ipopt", _started_at(problem, second.primal))
+                if third and (third.model_status == ModelStatus.UNBOUNDED or third.is_optimal and _is_better(problem, third, result)):
                     third.message = f"started from a better point that 'auglag' found; {third.message}"
                     result = third
+                elif second.is_optimal or not (third and third.is_optimal):  # else back at the first point or one as good
+                    if second.is_optimal and recheck_minimum(problem, result, second, started)[1]:
+                        second.solve_status, second.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+                    # Even without a confirmed optimum, the better point refutes the first one
+                    second.iterations = result.iterations
+                    second.message = f"'auglag' found a better point than ipopt; {second.message}"
+                    result = second
         if (
             problem.problem_type == ProblemType.CNS and result.solver_name == "ipopt" and not result.is_optimal
             and (not solver_name or solver_name.lower() == "auto") and problem.num_eqs <= LARGE_MCP
