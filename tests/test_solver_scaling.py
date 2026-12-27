@@ -200,16 +200,21 @@ class IPOPTUnitTests(unittest.TestCase):
         for objective, sense, limits, best in (  # IPOPT ends at the kink from another start
             ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", "min", "x.lo = 0; x.up = 2; y.lo = 0; y.up = 2;", -1 / 15),
             ("max(0, 6*x*y - 6*sqr(y)) - sqr(x) - 2*sqr(y)", "max", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1; x.l = 1; y.l = 0.1;", 1 / 8),
+            ("sqr(x) + sqr(y) - 2*signpower(x + y, 2) + power(x, 4) + power(y, 4)", "min", "", -4.5),  # only the curvature jumps
         ):
             with self.subTest(objective=objective):
                 _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; {limits} Model m /all/; Solve m using dnlp {sense} z;")
                 self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                 self.assertAlmostEqual(result.objective_value, best, places=6)
-        for limit in range(3, 20):  # with no iteration left for auglag the point is not confirmed
-            with self.subTest(iterlim=limit):
-                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= sqr(x) + sqr(y) - max(0, 4*x*y); x.lo = -1; y.lo = -1; "
-                                  f"x.up = 1; y.up = 1; option iterlim = {limit}; Model m /all/; Solve m using dnlp min z;")
-                self.assertFalse(result.is_optimal and result.objective_value > -1.9, result.message)
+        for objective, low, up, best in (
+            ("sqr(x) + sqr(y) - max(0, 4*x*y)", -1, 1, -2),
+            ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", 0, 2, -1 / 15),
+        ):
+            for limit in range(3, 40):  # with too few iterations left for auglag the point is not confirmed
+                with self.subTest(objective=objective, iterlim=limit):
+                    _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; x.lo = {low}; y.lo = {low}; "
+                                      f"x.up = {up}; y.up = {up}; option iterlim = {limit}; Model m /all/; Solve m using dnlp min z;")
+                    self.assertFalse(result.is_optimal and result.objective_value > best + 1e-6, result.message)
         # No solver confirms this one, but a feasible point is reported
         _, result = solve("Variables x, y, z; Equation e; e.. z =e= abs(x) + sqr(y); option iterlim = 3200; Model m /all/; Solve m using dnlp min z;")
         self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)

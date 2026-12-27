@@ -77,13 +77,17 @@ _UNSETTLED = (
 )
 
 
+# Functions whose slope or curvature jumps somewhere
+_KINKED = {"abs", "min", "max", "signpower", "sllog10", "slrec", "ncpvupow", "ncpvusin"}
+
+
 def _has_kinks(problem: OptimizationProblem) -> bool:
     """Whether curvature can say nothing about a point, as where the arguments of max() are equal."""
     seen: set[int] = set()
     stack = [eq.nl_node for eq in problem.equations if eq.nl_node is not None]
     while stack:
         node = stack.pop()
-        if getattr(node, "op", "") in ("abs", "min", "max"):
+        if getattr(node, "op", "") in _KINKED:
             return True
         for child in node.children():
             if id(child) not in seen:
@@ -330,8 +334,14 @@ class SolverRegistry:
         ):
             # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
             seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - started + 5.0)  # type: ignore[arg-type]
+            alone = result.iterations
             second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
-            if second is None:
+            if second is None or (
+                # Cut short by the limits of the user, it is an opinion only if it had as many iterations as IPOPT
+                second.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT)
+                and remaining(problem, started, result.iterations) is None
+                and result.iterations < 2 * alone and not _is_better(problem, second, result)
+            ):
                 out_of_time = result.iterations < int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
                 result.solve_status = SolveStatus.RESOURCE_INTERRUPT if out_of_time else SolveStatus.ITERATION_INTERRUPT
                 result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
