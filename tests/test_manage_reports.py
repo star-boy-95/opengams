@@ -732,6 +732,23 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
             with self.assertRaises(OpenGAMSError):
                 validate_sam_workbook(path, balance_tol=tol)
 
+    def test_rounding_in_a_large_sam_is_accepted(self) -> None:
+        import openpyxl
+
+        path = self._create_syn_sam()
+        wb = openpyxl.load_workbook(path)
+        ws = wb["SAM"]
+        for r in range(2, ws.max_row + 1):
+            for c in range(2, ws.max_column + 1):
+                if isinstance(ws.cell(r, c).value, (int, float)):
+                    ws.cell(r, c).value *= 1e9
+        for change, valid in ((0.001, True), (1000.0, False)):
+            cell = next(cell for row in ws.iter_rows(min_row=2, min_col=2) for cell in row if isinstance(cell.value, (int, float)) and cell.value)
+            cell.value += change
+            wb.save(path)
+            self.assertEqual(validate_sam_workbook(path).valid, valid)
+        wb.close()
+
     def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
         import openpyxl
 

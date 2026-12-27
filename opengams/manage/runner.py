@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import difflib
+import fnmatch
 import importlib
 import json
 import math
@@ -68,7 +69,7 @@ from opengams.manage.trust import (
 )
 from opengams.manage.setup import sha256_file, shock_files
 from opengams.manage.workers import Workers, hold_run
-from opengams.manage.xml_settings import STEP_GLOBALS
+from opengams.manage.xml_settings import STEP_GLOBALS, _CANONICAL_TASK_NAMES
 from opengams.solvers.registry import (
     DEFAULT_REGISTRY,
     IPOPT_STANDS_IN_FOR,
@@ -683,8 +684,108 @@ def _model_references_global(model_dir: Path, global_name: str) -> bool:
     return False
 
 
+_INCLUDE_RE = re.compile(r"""\$(?:bat|sys|lib)?include\s+(?:"([^"]+)"|'([^']+)'|(\S+))""")
+_WRITE_RE = re.compile(r"""\$(?:set|eval|drop)(?:global|local)?\s+["']?([^\s"']+)(.*)""")
+_BUILT_NAME_RE = re.compile(r"^\$(?:if|else).*\bset(?:global|local)?\s+[\w.]*%|(?<![\w.])%%\w+%%")
+
+
+def _use_of_option(model_dir: Path, steps: Sequence[tuple[str, str]], name: str) -> str:
+    """What the steps ``(file, task)`` do with a value for ``%name%``: ``used``, ``overwritten``, ``unused`` or ``unclear``.
+
+    Reads the model line by line, as GAMS does, from the settings of the run on. Of the conditions it knows those on the
+    task and on whether ``name`` is set; what stands under another one may or may not happen.
+    """
+    files = {
+        path.relative_to(model_dir).as_posix().lower(): path for path in model_dir.rglob("*")
+        if path.suffix.lower() in (".gms", ".inc") and path.is_file() and not is_system_file(path) and path.name.lower() != "fromguitorun.gms"
+    }
+    low = name.lower()
+    read_re = re.compile(rf"%{re.escape(low)}%|^\$(?:if|else).*\bset(?:global|local)?\s+{re.escape(low)}(?![\w.])")
+    known_re = re.compile(rf"""(not\s+)?(?:(set)(?:global|local)?\s+{re.escape(low)}|"%task%"\s*==\s*"([^"]*)")""")
+
+    def file_pattern(text: str) -> str:
+        return re.sub(r"%[\w.]+%", "*", text.replace("%system.dirsep%", "/").replace("\\", "/")).removeprefix("./")
+
+    def one_step(entry: str, task: str) -> str:
+        found: set[str] = set()
+        seen: dict[str, bool] = {}
+        waiting = "fromguitorun" in files[entry].read_text(encoding="utf-8", errors="ignore").lower()
+
+        def holds(condition: str) -> Optional[bool]:
+            known = known_re.fullmatch(condition.strip())
+            return None if known is None else (bool(known[2]) or known[3] == task.lower()) != bool(known[1])
+
+        def read(file: str, certain: bool) -> bool:
+            """Go through a file. True as soon as the model has surely replaced the value."""
+            nonlocal waiting
+            if file in seen and seen[file] >= certain:
+                return False
+            seen[file] = certain
+            blocks: list[tuple[Optional[bool], Optional[bool]]] = []  # of each $ifthen: this branch, and any branch so far
+            in_text = False
+            for raw in files[file].read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip().lower().replace("$$", "$")
+                if re.match(r"\$(on|off)text\b", line):
+                    in_text = line.startswith("$on")
+                if in_text or raw.startswith("*"):
+                    continue
+                if waiting:
+                    waiting = "fromguitorun" not in line
+                    continue
+                if line.startswith("$endif"):
+                    del blocks[-1:]
+                    continue
+                branch = re.match(r"\$(ifthen|else)(\w*)(?:\.\S+)?(.*)", line)
+                now: Optional[bool] = True
+                if branch:
+                    now = holds(branch[3]) if branch[1] == "ifthen" or branch[2].startswith("if") else True
+                    before = blocks.pop()[1] if branch[1] == "else" and blocks else False
+                    if before is not False and now is not False:
+                        now = False if before else None
+                    any_so_far = True if before or now else None if before is None or now is None else False
+                elif line.startswith("$if"):
+                    condition = re.match(r"\$if[ie]?\s+(.*?)(?=\s\$|$)", line)
+                    now = holds(condition[1]) if condition else None
+                outer = [block[0] for block in blocks]
+                if branch:
+                    blocks.append((now, any_so_far))
+                if False in outer:
+                    continue
+                sure = certain and None not in outer and now is True
+                write = _WRITE_RE.search(line)
+                rest = line[:write.start()] + write[2] if write else line
+                if read_re.search(rest):
+                    found.add("read")
+                if _BUILT_NAME_RE.search(rest):
+                    found.add("maybe")
+                if now is False:
+                    continue
+                if write and fnmatch.fnmatchcase(low, file_pattern(write[1])):
+                    if sure and write[1] == low:
+                        return True
+                    found.add("maybe")
+                include = _INCLUDE_RE.search(line)
+                wanted = [next(filter(None, include.groups()))] if include else re.findall(r"[\w./%\\-]+\.(?:gms|inc)\b", line)
+                for glob in map(file_pattern, wanted):
+                    exact = sure and include is not None and "*" not in glob
+                    for match in fnmatch.filter(files, glob) or fnmatch.filter(files, f"*/{glob}"):
+                        if read(match, exact):
+                            return True
+            return False
+
+        replaced = read(entry, True)
+        if replaced:
+            return "used" if "read" in found else "overwritten"
+        return "unclear" if "maybe" in found else "used" if "read" in found else "unused"
+
+    answers = {one_step(file.lower(), task) for file, task in steps}
+    if "used" in answers:
+        return "unclear" if "unclear" in answers else "used"
+    return next((answer for answer in ("overwritten", "unclear") if answer in answers), "unused")
+
+
 def check_sam_for_model(
-    sam_path: Union[Path, str], model_dir: Optional[Union[Path, str]] = None, *, balance_tol: float = 1e-4,
+    sam_path: Union[Path, str], model_dir: Optional[Union[Path, str]] = None, *, balance_tol: Optional[float] = None,
 ) -> SamValidationReport:
     """Check a SAM workbook, and that the model (default: MANAGE-WB) can read a workbook of this form."""
     report = validate_sam_workbook(sam_path, balance_tol=balance_tol)
@@ -750,6 +851,7 @@ class _RunInputs:
     bridge_stem: Optional[str]
     reference: Optional[Path]
     sam_text: str
+    notes: tuple[str, ...] = ()
 
 
 def _pick(name: str, known: Sequence[str], what: str, where: str) -> str:
@@ -773,8 +875,8 @@ def _check_solver_name(name: str, setting: str) -> None:
         raise RunnerError(f"{setting} in manage.toml: {exc}") from exc
 
 
-def _check_project_settings(project: _ResolvedProject) -> None:
-    """Refuse settings of manage.toml that no step would use."""
+def _check_project_settings(project: _ResolvedProject) -> tuple[str, ...]:
+    """Refuse settings of manage.toml that no step would use. Returns what cannot be decided, to tell the user."""
     _check_solver_name(project.solver, "solver")
     _check_solver_name(project.qcp_solver, "qcp_solver")
     if project.optdir != "opt" and not (project.model_dir / project.optdir).is_dir():
@@ -782,14 +884,34 @@ def _check_project_settings(project: _ResolvedProject) -> None:
     settings = getattr(project.project_config, "settings", None)
     if not getattr(settings, "output_gdx", True):
         raise RunnerError("output_gdx in manage.toml is false, but a run takes its results from the GDX files. Set it to true.")
+    notes = []
+    steps = [
+        (entry, _CANONICAL_TASK_NAMES[kind]) for kind in ("data", "baseline", "scenario")
+        if (entry := _detect_step_entry_file(project.model_dir, kind)) is not None
+    ]
     for name in getattr(settings, "extra_globals", {}):
         if name.lower() in STEP_GLOBALS:
             raise RunnerError(
                 f"[globals] in manage.toml sets {name}, which each step sets from the country, years, scenario and SAM "
                 "of the run. Remove it there and make this choice in the usual place."
             )
-        if not _model_references_global(project.model_dir, name):
+        use = _use_of_option(project.model_dir, steps, name)
+        if use == "unused":
             raise RunnerError(f"[globals] in manage.toml sets {name}, but the model has no option of this name. Check the spelling.")
+        if use == "overwritten":
+            raise RunnerError(f"[globals] in manage.toml sets {name}, but the model itself sets {name}, so your value would not count. Remove it there.")
+        if use == "unclear":
+            notes.append(f"[globals] in manage.toml sets {name}. It cannot be told from the model whether this value always counts; check it in the results.")
+    return tuple(notes)
+
+
+def _check_country_of(workbook: Path, country: str) -> None:
+    named = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", workbook.stem, re.IGNORECASE)
+    if named and named[1].lower() != country.lower():
+        raise RunnerError(
+            f"The name of the SAM workbook {workbook.name} says {named[1]}, but the country of the run is {country}. "
+            f"Choose the country {named[1]}, or rename the workbook if it holds the data of {country}."
+        )
 
 
 def _check_inputs(
@@ -804,7 +926,7 @@ def _check_inputs(
     has_data_step: bool = True,
 ) -> _RunInputs:
     """Check every choice for a run before anything is written, so that none is found wrong late or silently not used."""
-    _check_project_settings(project)
+    notes = _check_project_settings(project)
     model = project.model_dir
     country = _validate_safe_identifier(country, "country")
     to_year = int(to_year)
@@ -839,12 +961,7 @@ def _check_inputs(
         if sam is not None:
             if project.sam_file and settings.bridge_file:
                 raise RunnerError("manage.toml names both sam_file and bridge_file. A run reads only one SAM: remove one of them.")
-            named = re.search(r"BaseBridge_([A-Za-z0-9-]+?)(?:_|$)", sam.stem, re.IGNORECASE)
-            if named and named[1].lower() != country.lower():
-                raise RunnerError(
-                    f"The name of the SAM workbook {sam.name} says {named[1]}, but the country of the run is {country}. "
-                    f"Choose the country {named[1]}, or rename the workbook if it holds the data of {country}."
-                )
+            _check_country_of(sam, country)
         elif has_data_step:
             built = replace(settings, bridge_file=None).resolved_bridge_file(country)
             chosen = settings.resolved_bridge_file(country)
@@ -853,6 +970,7 @@ def _check_inputs(
                 file = folder / f"{chosen}.xlsx"
                 if not file.is_file():
                     raise RunnerError(f"bridge_file in manage.toml: there is no workbook {file}. To use a SAM of your own, give its path with --sam.")
+                _check_country_of(file, country)
                 base_year, base_from = _validate_and_classify_sam(file, model)[2], file.name
                 sam_text = f"the workbook {file.name} in the folder model/reg/{country} (bridge_file in manage.toml)"
             elif (folder / f"{built}.xlsx").is_file():
@@ -898,7 +1016,7 @@ def _check_inputs(
             raise RunnerError(f"Reference directory not found: {reference_dir}")
         if not any((reference / name).is_file() for name in ("macro.csv", "sector_output_xp.csv")):
             raise RunnerError(f"The reference folder {reference} has neither macro.csv nor sector_output_xp.csv, so there is nothing to compare with.")
-    return _RunInputs(country, to_year, scenarios, sam, sam_name, sam_mode, bridge_stem, reference, sam_text)
+    return _RunInputs(country, to_year, scenarios, sam, sam_name, sam_mode, bridge_stem, reference, sam_text, notes)
 
 
 @lru_cache(maxsize=4)
@@ -932,8 +1050,8 @@ def check_run_inputs(
 ) -> dict[str, Any]:
     """Check the choices for a new run as :func:`run_project` does, without running or writing anything.
 
-    Returns the ``country``, ``to_year`` and ``scenarios`` that the run would use, and ``sam``, which says what SAM it
-    would read. Raises :class:`RunnerError` if a choice cannot be used.
+    Returns the ``country``, ``to_year`` and ``scenarios`` that the run would use, ``sam``, which says what SAM it
+    would read, and ``notes`` on what could not be decided. Raises :class:`RunnerError` if a choice cannot be used.
     """
     project = _resolve_project_info(project_dir)
     inputs = _check_inputs(
@@ -941,7 +1059,7 @@ def check_run_inputs(
         reference_dir=reference_dir, sam_sensitivity=sam_sensitivity,
         has_data_step=_detect_step_entry_file(project.model_dir, "data") is not None,
     )
-    return {"country": inputs.country, "to_year": inputs.to_year, "scenarios": inputs.scenarios, "sam": inputs.sam_text}
+    return {"country": inputs.country, "to_year": inputs.to_year, "scenarios": inputs.scenarios, "sam": inputs.sam_text, "notes": inputs.notes}
 
 
 def _new_run_choices(
@@ -1017,12 +1135,7 @@ def _write_step_gui_file(
         return Path(gui_path), entry, merged_args
 
     # Clean standalone sanitized fallback matching MANAGE-WB conventions
-    task_map = {
-        "data": "Prepare GTAP SAM",
-        "baseline": "Baseline",
-        "scenario": "Simulation",
-    }
-    task_name = task_map.get(step_kind, step_kind)
+    task_name = _CANONICAL_TASK_NAMES.get(step_kind, step_kind)
     out_name = "bau" if step_kind == "baseline" else (safe_scenario or step_kind)
     globals_map: dict[str, str] = {
         "JAVA": "on",
@@ -1489,6 +1602,64 @@ def _execute_step(
         ),
     )
     return result, ctx, canonical_gdx
+
+
+def _sam_checksum(run_dir: Path, state: Mapping[str, Any], country: str, name: str) -> Optional[str]:
+    """The checksum of the SAM with which a run started, or None if it was stopped before it made its copies."""
+    if state.get("sam_sha256"):
+        return str(state["sam_sha256"])
+    # 0.4.1 did not note it, but the copy in the workspace is under the checksum of the workspace
+    copies = (run_dir / "workspace" / "reg" / country / name, run_dir / "workspace" / "inputs" / name)
+    return next((sha256_file(copy) for copy in copies if copy.is_file()), None)
+
+
+def _changed_settings(project: _ResolvedProject, run_dir: Path, state: Mapping[str, Any], country: str, to_year: int) -> list[str]:
+    """What is different in manage.toml since the run started. Raises RunnerError if that cannot be found out."""
+    if project.project_config is None:
+        return []
+    own = ("country", "end_year", "scenarios", "sam_file")  # these are kept with the run itself
+
+    def differences(then: Mapping[str, Any], now: Mapping[str, Any]) -> list[str]:
+        return [
+            f"{name} was {then.get(name, 'not set')!r}, is {now.get(name, 'not set')!r}"
+            for name in sorted(then.keys() | now.keys()) if then.get(name) != now.get(name) and name not in own
+        ]
+
+    if state.get("project_settings"):
+        return differences(state["project_settings"], project.project_config.settings.to_dict())
+
+    # A run of OpenGAMS 0.4.1: it left the checksum of manage.toml, and the options that it gave to the last step
+    if not any(isinstance(step, Mapping) and step.get("status") == "completed" for step in state.get("steps", {}).values()):
+        return []
+    record: Any = {}
+    with suppress(OSError, ValueError):
+        record = json.loads((run_dir / "provenance.json").read_text(encoding="utf-8"))
+    toml = project.project_dir / "manage.toml"
+    with suppress(KeyError, TypeError):
+        if record["inputs"]["manage.toml"]["sha256"] == sha256_file(toml):
+            return []
+
+    def options(file: Path) -> dict[str, str]:
+        return dict(re.findall(r"(?m)^\$setglobal (\S+) ?(.*)$", file.read_text(encoding="utf-8")))
+
+    generated = run_dir / "workspace" / "fromGuiToRun.gms"
+    step = re.search(r"(?m)^\* Step: (data|baseline|scenario)\b", generated.read_text(encoding="utf-8")) if generated.is_file() else None
+    if step is None:
+        raise RunnerError(
+            f"Cannot resume run {run_dir.name}: OpenGAMS 0.4.1 started it and did not record its settings, and it cannot be shown "
+            f"that {toml} is still the same. Start a new run."
+        )
+    then = options(generated)
+    sam = Path(str(state["sam_path"])) if state.get("sam_path") else None
+    bridge = state.get("sam_mode") == "manage_bridge"
+    with tempfile.TemporaryDirectory(prefix="opengams-resume-") as work:
+        now = options(_write_step_gui_file(
+            Path(work), project, step_kind=step[1], country=country, to_year=to_year, scenario=then.get("shk_file") if step[1] == "scenario" else None,
+            sam_file=f"inputs/{sam.name}" if sam and not bridge else None, bridge_file=sam.stem if sam and bridge else None,
+        )[0])
+    settings = record.get("settings") if isinstance(record, dict) else None
+    known = {name: settings[name] for name in ("solver", "optdir", "sam_tol") if name in settings} if isinstance(settings, dict) else {}
+    return differences(then, now) + differences(known, {name: getattr(project, name) for name in known})
 
 
 def reads_bridge_workbook(project_dir: Union[Path, str]) -> bool:
@@ -2288,12 +2459,7 @@ def run_project(
                     f"requested sam_path={sam_path!r} conflicts with original run sam_path={orig_sam_path!r}."
                 )
 
-        now = project.project_config.settings.to_dict() if project.project_config is not None else {}
-        then = resume_state.get("project_settings") or {}
-        changed = [
-            f"{name} was {then[name]!r}, is {now[name]!r}" for name in sorted(then.keys() & now.keys())
-            if then[name] != now[name] and name not in ("country", "end_year", "scenarios", "sam_file")
-        ]
+        changed = _changed_settings(project, cand_resume, resume_state, orig_country, orig_to_year)
         if changed:
             raise RunnerError(
                 f"Cannot resume run {resume_state.get('run_id', cand_resume.name)}: manage.toml changed since the run started "
@@ -2305,8 +2471,10 @@ def run_project(
             original = Path(str(orig_sam_path))
             copy = cand_resume / "inputs" / original.name
             choices["sam"] = copy if copy.is_file() else original.resolve()
-            if sam_path is not None and copy.is_file() and original.is_file() and sha256_file(copy) != sha256_file(original):
-                raise RunnerError(f"Cannot resume run {cand_resume.name}: {original} changed since the run started. Start a new run instead.")
+            started_with = _sam_checksum(cand_resume, resume_state, orig_country, original.name)
+            for file in (choices["sam"], original) if sam_path is not None else (choices["sam"],):
+                if started_with and file.is_file() and sha256_file(file) != started_with:
+                    raise RunnerError(f"Cannot resume run {cand_resume.name}: {file} changed since the run started. Start a new run instead.")
         sam_sensitivity = sam_sensitivity or bool(resume_state.get("sam_sensitivity"))
         if reference_dir is None:
             reference_dir = resume_state.get("reference_dir")
@@ -2375,6 +2543,10 @@ def run_project(
                     "Stored execution consent has been revoked; inspect the workspace or start a fresh run."
                 )
             state["manifest_sha256"], state["workspace_manifest_sha256"] = live_manifest_sha256, live_ws_hash
+            if resolved_sam is not None and not state.get("sam_sha256"):  # a run of 0.4.1, just checked
+                state["sam_sha256"] = sha256_file(resolved_sam)
+            if not state.get("project_settings") and project.project_config is not None:
+                state["project_settings"] = project.project_config.settings.to_dict()
             _atomic_write_json(run_dir / STATE_FILENAME, state)
             for path in list(workspace_dir.rglob("*")):
                 if path.is_file() and is_system_file(path):
@@ -2404,6 +2576,7 @@ def run_project(
             "scenarios": list(safe_scenarios),
             "sam_path": str(resolved_sam) if resolved_sam else None,
             "sam_mode": sam_mode,
+            "sam_sha256": sha256_file(resolved_sam) if resolved_sam else None,
             "sam_sensitivity": bool(sam_sensitivity),
             "reference_dir": str(resolved_ref) if resolved_ref else None,
             "project_settings": project.project_config.settings.to_dict() if project.project_config is not None else None,
@@ -2427,6 +2600,8 @@ def run_project(
         snap_sam = run_inputs_dir / safe_sam_filename
         if not snap_sam.exists():
             shutil.copy2(resolved_sam, snap_sam)
+        if sha256_file(snap_sam) != state.get("sam_sha256", sha256_file(snap_sam)):
+            raise RunnerError(f"{resolved_sam} changed while the run started. Start a new run.")
         resolved_sam = snap_sam
         if sam_mode == "manage_bridge" and bridge_stem is not None:
             ws_reg = workspace_dir / "reg" / safe_country
@@ -2485,6 +2660,7 @@ def run_project(
         "sam_single_thread": True,
         "sam_sensitivity": bool(sam_sensitivity),
         "resumed": resume_dir is not None,
+        "notes": list(inputs.notes),
     }
 
     total_steps = len(step_plan)
@@ -2506,7 +2682,7 @@ def run_project(
             message=(
                 f"{'Resuming' if resume_dir else 'Starting'} run {run_id} "
                 f"(country={safe_country}, to_year={safe_to_year}, scenarios={list(safe_scenarios)}). "
-                f"SAM: {inputs.sam_text}"
+                f"SAM: {inputs.sam_text}" + "".join(f"\nNote: {note}" for note in inputs.notes)
             ),
             status="running",
             elapsed_seconds=0.0,
@@ -2515,12 +2691,13 @@ def run_project(
 
     def note_sam_read() -> None:
         """Record the file from which the baseline takes its SAM, as it is now."""
-        file = snap if (snap := run_dir / "inputs" / (safe_sam_filename or "")).is_file() else None
-        if sam_mode is None and project.project_config is not None and _model_references_global(project.model_dir, "bridgeFile"):
-            stem = project.project_config.settings.resolved_bridge_file(safe_country)
+        file = run_dir / "inputs" / (safe_sam_filename or "")
+        if project.project_config is not None and sam_mode != "model_samFile" and _model_references_global(project.model_dir, "bridgeFile"):
+            stem = bridge_stem or project.project_config.settings.resolved_bridge_file(safe_country)
             file = workspace_dir / "reg" / safe_country / f"{stem}.xlsx"
-        if file is not None and file.is_file():
+        if file.is_file():
             resolved_settings["sam_read"].update(file=file.relative_to(run_dir).as_posix(), sha256=sha256_file(file))
+        state["sam_read"] = resolved_settings["sam_read"]
 
     state_steps: dict[str, Any] = state.setdefault("steps", {})
 
@@ -2560,7 +2737,10 @@ def run_project(
             prior = completed_checkpoint(step_name)
             if prior is not None:
                 if step_kind == "baseline":
-                    note_sam_read()
+                    if state.get("sam_read"):
+                        resolved_settings["sam_read"] = state["sam_read"]
+                    else:
+                        note_sam_read()
                 prior_gdx_raw = prior.get("output_gdx")
                 prior_gdx = Path(prior_gdx_raw) if prior_gdx_raw else None
                 restored = StepResult.from_dict(prior)

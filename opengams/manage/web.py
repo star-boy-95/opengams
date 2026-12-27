@@ -60,7 +60,7 @@ _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 _ALLOWED_RUN_PAYLOAD_KEYS = frozenset(
-    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity", "project_sam_file"}
+    {"country", "to_year", "scenarios", "sam_path", "sam_sensitivity", "shown_sam"}
 )
 _ALLOWED_DOWNLOAD_FILES = frozenset(
     {
@@ -1156,11 +1156,6 @@ class ManageWebApp:
                     {"ok": False, "error": f"Custom SAM file not found: {sam_path_val}"},
                 ), {}
             rel_sam = resolved_sam.relative_to(self.project_dir).as_posix()
-        elif payload.get("project_sam_file", project["sam_file"]) != project["sam_file"]:
-            return (
-                409,
-                {"ok": False, "error": "The sam_file in manage.toml has changed since this page was loaded. Reload the page."},
-            ), {}
 
         sam_sensitivity = payload.get("sam_sensitivity", False)
         if not isinstance(sam_sensitivity, bool):
@@ -1174,6 +1169,26 @@ class ManageWebApp:
             "sam_rel_path": rel_sam,
             "sam_sensitivity": sam_sensitivity,
         }
+
+    def check_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """What a run with these choices would use, or why it cannot start. Runs and writes nothing."""
+        err_resp, params = self._validate_run_payload(payload)
+        return err_resp or self._check_choices(params)
+
+    def _check_choices(self, params: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self._run_project_fn is not None:
+            sam = params["sam_rel_path"] or "the data that come with the model (no SAM of your own)"
+            return 200, {"ok": True, "country": params["country"], "sam": sam, "notes": []}
+        from opengams.manage.runner import check_run_inputs
+
+        try:
+            checked = check_run_inputs(
+                self.project_dir, country=params["country"], to_year=params["to_year"], scenarios=params["scenarios"],
+                sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
+            )
+        except OpenGAMSError as exc:
+            return 400, {"ok": False, "error": str(exc)}
+        return 200, {"ok": True, **checked}
 
     def start_run(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         err_resp, params = self._validate_run_payload(payload)
@@ -1205,10 +1220,9 @@ class ManageWebApp:
             }
 
         runner_fn = self._run_project_fn
-        sam_text = params["sam_rel_path"]
         if runner_fn is None:
             try:
-                from opengams.manage.runner import check_run_inputs, run_project
+                from opengams.manage.runner import run_project
 
                 runner_fn = run_project
             except ImportError:
@@ -1216,14 +1230,15 @@ class ManageWebApp:
                     "ok": False,
                     "error": "MANAGE runner module (opengams.manage.runner) is not installed.",
                 }
-            try:
-                checked = check_run_inputs(
-                    self.project_dir, country=params["country"], to_year=params["to_year"], scenarios=params["scenarios"],
-                    sam_path=params["sam_path"], sam_sensitivity=params["sam_sensitivity"],
-                )
-            except OpenGAMSError as exc:
-                return 400, {"ok": False, "error": str(exc)}
-            sam_text = checked["sam"]
+        status, checked = self._check_choices(params)
+        if not checked["ok"]:
+            return status, checked
+        sam_text = checked["sam"]
+        if payload.get("shown_sam") not in (None, sam_text):
+            return 409, {
+                "ok": False,
+                "error": f"The data for this run have changed since the page showed them. The run would now use {sam_text}. Click Run again to use them.",
+            }
 
         with self._lock:
             if self._active_run_id is not None:
@@ -2277,6 +2292,11 @@ class ManageRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/sam/validate":
             status, data = app.validate_sam(payload)
+            self._send_json(status, data)
+            return
+
+        if path == "/api/run/check":
+            status, data = app.check_run(payload)
             self._send_json(status, data)
             return
 

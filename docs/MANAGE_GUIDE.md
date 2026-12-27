@@ -145,7 +145,7 @@ Then check it:
 opengams manage sam-check ./my-manage-project/inputs/my_country_sam.xlsx
 ```
 
-The check finds accounts that do not balance, text instead of numbers, account names that are misspelled or missing from the lists in the sheets `sets` and `maps`, and missing sheets. It does not check the signs in the SAM, whether the other sheets fit your country, or whether the model can be solved with these data; it says so in its answer.
+The check finds accounts that do not balance, text instead of numbers, numbers outside the tables that the model would not read, account names that are misspelled or missing from the lists in the sheets `sets` and `maps`, and missing sheets. It does not check the signs in the SAM, whether the other sheets fit your country, or whether the model can be solved with these data; it says so in its answer.
 
 Run with it:
 

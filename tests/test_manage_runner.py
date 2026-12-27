@@ -42,6 +42,7 @@ from opengams.manage.runner import (
     RunnerError,
     run_project,
     run_sam_sensitivity,
+    _use_of_option,
 )
 from opengams.manage.trust import (
     TRUST_FILENAME,
@@ -547,6 +548,33 @@ class TestPreflightAndSafety(unittest.TestCase):
 # ---------------------------------------------------------------------------
 # 3. Immutable runs, optdir, progress callbacks, auxiliary sub-models & reports
 # ---------------------------------------------------------------------------
+
+    def test_what_the_model_does_with_an_option_of_the_settings(self) -> None:
+        settings = '$include "fromGuiToRun.gms"\n'
+        by_task = '$ifthen.t "%task%"=="baseline"\n{}\n$else.t\n{}\n$endif.t\n'
+        for wanted, model, included in (
+            ("used", settings + "$if set bonus x = 1;", ""),
+            ("used", settings + "$ifthen setglobal bonus\nx = 1;\n$endif", ""),
+            ("used", settings + "$if not set bonus $setglobal bonus 1\nx = %bonus%;", ""),
+            ("used", settings + "$ifthen not set bonus\n$setglobal bonus 1\n$endif\nx = %bonus%;", ""),
+            ("used", "$setglobal bonus 1\n" + settings + "x = %bonus%;", ""),
+            ("used", settings + "$setglobal bonus 2*%bonus%\nx = %bonus%;", ""),
+            ("used", settings + by_task.format("x = %bonus%;", "$setglobal bonus 0"), ""),
+            ("overwritten", settings + "$setglobal bonus 1\nx = %bonus%;", ""),
+            ("overwritten", settings + "$include 'inc%system.dirsep%opt.inc'\nx = %bonus%;", "  $$setGlobal BONUS 1\n"),
+            ("overwritten", settings + by_task.format("$setglobal bonus 1", "$setglobal bonus 2") + "x = %bonus%;", ""),
+            ("unclear", settings + '$if "%other%"=="b" $setglobal bonus 2\nx = %bonus%;', ""),
+            ("unclear", settings + "$include 'inc/%file%.inc'\nx = %bonus%;", "$setglobal bonus 1\n"),
+            ("unclear", settings + "$if set %name% y = 1;", ""),
+            ("unclear", settings + "$setglobal %name% 1", ""),
+            ("unused", settings + "set bonus(i);\n* %bonus%\n$ontext\n%bonus%\n$offtext\nx = %curdir%%system.dirsep%;", ""),
+        ):
+            with self.subTest(wanted=wanted, model=model), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / "inc").mkdir()
+                (Path(tmp) / "run.gms").write_text(model, encoding="utf-8")
+                (Path(tmp) / "inc" / "opt.inc").write_text(included, encoding="utf-8")
+                steps = [("run.gms", "Baseline"), ("run.gms", "Simulation")]
+                self.assertEqual(_use_of_option(Path(tmp), steps, "bonus"), wanted)
 
 
 class TestImmutableRunsAndProgress(unittest.TestCase):
@@ -1082,6 +1110,19 @@ $endif
         with mock.patch("opengams.manage.workers.subprocess.run", return_value=listing):
             self.assertEqual(_programs(lock), "scenario:one (process 11)")
 
+    def _lines_before(self, stream: Any, last: str) -> list[str]:
+        lines = []
+        for line in stream:
+            if line == last:
+                return lines
+            lines.append(line)
+        self.fail("The program ended too early:\n" + "".join(lines))
+
+    def test_reading_the_output_ends_with_the_program(self) -> None:
+        self.assertEqual(self._lines_before(io.StringIO("a\nstopped\n"), "stopped\n"), ["a\n"])
+        with self.assertRaisesRegex(AssertionError, "ended too early:\nTraceback"):
+            self._lines_before(io.StringIO("Traceback\n"), "stopped\n")
+
     def test_first_ctrl_c_waits_and_second_ends_the_workers(self) -> None:
         run, pids = self._start_blocked_run()
         self._ctrl_c(run)
@@ -1090,7 +1131,7 @@ $endif
         self.assertIn("scenario:one, scenario:two to finish", message)
         self.assertTrue(all(map(self._alive, pids)))
         self._ctrl_c(run)
-        rest = list(iter(run.stderr.readline, "stopped\n"))
+        rest = self._lines_before(run.stderr, "stopped\n")
         self.assertFalse(any(map(self._alive, pids)))
         run.communicate(timeout=30)
         self.assertEqual(run.returncode, 130)

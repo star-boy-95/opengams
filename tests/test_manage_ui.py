@@ -1237,7 +1237,9 @@ _PAGE_SCRIPT = """
     el("samFileInput").files = files.files;
     el("samFileInput").dispatchEvent(new Event("change", { bubbles: true }));
   };
-  await until(() => el("countrySelect").options.length > 1 && el("runDataText").textContent && !el("runBtn").disabled);
+  const told = () => until(() => /^This run (will|cannot)/.test(el("runDataText").textContent));
+  await until(() => el("countrySelect").options.length > 1 && !el("runBtn").disabled);
+  await told();
   seen.start = [shown("customSamPanel"), shown("customCountryCodeWrap"), el("runDataText").textContent];
   change("countrySelect", "__CUSTOM__", "change");
   choose("bad_syn.xlsx");
@@ -1250,6 +1252,7 @@ _PAGE_SCRIPT = """
   el("runBtn").click();
   await until(() => el("formErrorBanner").textContent.includes("year"));
   change("toYearInput", "2030", "input");
+  await told();
   seen.good = [shown("customSamPanel"), shown("customCountryCodeWrap"), el("runDataText").textContent];
   el("runBtn").click();
   await until(() => el("liveSamText").textContent);
@@ -1306,11 +1309,11 @@ class TestManagePageInBrowser(unittest.TestCase):
         self.assertIsNotNone(found, page[-2000:])
         seen = json.loads(html.unescape(found[1]))
         self.assertEqual(seen["start"][:2], [False, False])
-        self.assertIn("no SAM workbook of your own", seen["start"][2])
+        self.assertIn("no SAM of your own", seen["start"][2])
         self.assertIn("no run was started", seen["bad"][0])
         self.assertIn("bad_syn.xlsx cannot be used", seen["bad"][1])
         self.assertEqual(seen["good"][:2], [True, True])
-        self.assertIn("country SYN, your workbook mine.xlsx", seen["good"][2])
+        self.assertRegex(seen["good"][2], r"country SYN, \S*mine\S*\.xlsx")
         self.assertEqual(len(used), 1)
         self.assertIn("mine", Path(used[0]["sam_path"]).name)
         self.assertEqual((used[0]["country"], used[0]["to_year"]), ("SYN", 2030))

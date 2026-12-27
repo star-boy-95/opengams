@@ -14,6 +14,8 @@
     selectedRunId: null,
     checkedSam: null, // {path, name} of the workbook on the page once its check has passed
     samCheckId: 0,
+    runDataId: 0,
+    shownSam: null,
     pollTimer: null,
     pendingRunAfterConsent: false,
     lastFocusedBeforeModal: null,
@@ -153,7 +155,6 @@
     } else {
       select.value = project.country || countries[0];
     }
-    syncCustomSamVisibility();
 
     // Target year default
     const yearInput = el("toYearInput");
@@ -183,6 +184,7 @@
       nodes.push(label);
     });
     boxWrap.replaceChildren(...nodes);
+    syncCustomSamVisibility();
   }
 
   function renderTrust(trust) {
@@ -254,18 +256,51 @@
     renderRunData();
   }
 
-  // Says which data the run will use: always the same as collectRunPayload sends.
-  function renderRunData() {
-    const custom = isCustomCountry();
-    const country = custom ? el("customCountryInput").value.trim() : el("countrySelect").value;
-    const projectSam = state.project && state.project.sam_file;
-    let sam = "the data of " + (country || "this country") + " that come with the model; no SAM workbook of your own";
-    if (custom && chosenSamName()) {
-      sam = "your workbook " + chosenSamName();
-    } else if (projectSam) {
-      sam = "the workbook " + projectSam + " (sam_file in manage.toml)";
+  // What is missing in the form, or "".
+  function missingChoice() {
+    if (isCustomCountry() && !el("customCountryInput").value.trim()) {
+      return "Type the code of the country, for example KEN.";
     }
-    el("runDataText").textContent = "This run will use: country " + (country || "(not given yet)") + ", " + sam + ".";
+    if (!Number.isInteger(Number(el("toYearInput").value)) || !el("toYearInput").value) {
+      return "The target year has to be a whole number, for example 2030.";
+    }
+    return document.querySelector('#scenarioCheckboxes input[type="checkbox"]:checked') ? "" : "Select at least one scenario to run.";
+  }
+
+  // Says which data the run will use. The answer comes from the check that also starts the run.
+  async function renderRunData() {
+    const text = el("runDataText");
+    state.runDataId += 1;
+    const checkId = state.runDataId;
+    state.shownSam = null;
+    if (isCustomCountry() && chosenSamName() && !state.checkedSam) {
+      text.textContent = "Your workbook " + chosenSamName() + " is not checked yet. This happens before the run starts.";
+      return;
+    }
+    if (missingChoice()) {
+      text.textContent = missingChoice();
+      return;
+    }
+    text.textContent = "Looking up the data for this run…";
+    await new Promise((resolve) => setTimeout(resolve, 250)); // more typing may follow
+    if (checkId !== state.runDataId) {
+      return;
+    }
+    let data;
+    try {
+      ({ data } = await apiPost("/api/run/check", collectRunPayload()));
+    } catch (e) {
+      data = { ok: false, error: e.message };
+    }
+    if (checkId !== state.runDataId) {
+      return;
+    }
+    if (data.ok) {
+      state.shownSam = data.sam;
+      text.textContent = ["This run will use: country " + data.country + ", " + data.sam + ".", ...data.notes].join(" ");
+    } else {
+      text.textContent = "This run cannot start. " + data.error;
+    }
   }
 
   // A changed choice needs a new check; the last one of file and path counts.
@@ -449,8 +484,6 @@
     };
     if (samPath) {
       payload.sam_path = samPath;
-    } else {
-      payload.project_sam_file = (state.project && state.project.sam_file) || null;
     }
     return payload;
   }
@@ -462,12 +495,8 @@
       showFormError("The SAM workbook cannot be used, so no run was started. See the messages below its name.");
       return;
     }
-    if (custom && !el("customCountryInput").value.trim()) {
-      showFormError("Type the code of the country, for example KEN.");
-      return;
-    }
-    if (!Number.isInteger(Number(el("toYearInput").value)) || !el("toYearInput").value) {
-      showFormError("The target year has to be a whole number, for example 2030.");
+    if (missingChoice()) {
+      showFormError(missingChoice());
       return;
     }
     if (!state.preflight || !state.preflight.ready) {
@@ -479,11 +508,14 @@
       return;
     }
 
-    const payload = collectRunPayload();
-    if (!payload.scenarios.length) {
-      showFormError("Select at least one scenario to run.");
+    if (!state.shownSam) {
+      await renderRunData();
+    }
+    if (!state.shownSam) {
+      showFormError(el("runDataText").textContent);
       return;
     }
+    const payload = { ...collectRunPayload(), shown_sam: state.shownSam };
 
     try {
       const { status, data } = await apiPost("/api/run", payload);
@@ -501,6 +533,7 @@
       }
       if (!data.ok) {
         showFormError(data.error || "Could not start run.");
+        renderRunData();
         return;
       }
       state.activeRunId = data.run_id;
@@ -781,9 +814,11 @@
   async function init() {
     readSessionToken();
 
-    el("runForm").addEventListener("input", () => showFormError("")); // the message was about the old choice
+    el("runForm").addEventListener("input", () => {
+      showFormError(""); // the message was about the old choice
+      renderRunData();
+    });
     el("countrySelect").addEventListener("change", syncCustomSamVisibility);
-    el("customCountryInput").addEventListener("input", renderRunData);
     el("samFileInput").addEventListener("change", () => samChoiceChanged("samFileInput", "samPathInput"));
     el("samPathInput").addEventListener("input", () => samChoiceChanged("samPathInput", "samFileInput"));
     el("recheckReadinessBtn").addEventListener("click", refreshPreflight);
