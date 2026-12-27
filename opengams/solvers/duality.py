@@ -614,13 +614,19 @@ class _Claim:
         # Count extra work only if it changes the answer.
         result = self.result = replace(original)
         rounded = self.rounded(result.primal)
-        fake = not self.fits(rounded) or any(
-            abs(x - rounded[j]) > 1e-6 for j, x in enumerate(result.primal) if j not in self.integers)
         value = result.primal[goal]
         rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
-        shift = rows[0].rhs / rows[0].linear_coeffs[goal] if len(rows) == 1 and rows[0].sense == EqSense.EQ else 0.0
+        shift = 0.0
+        if len(rows) == 1 and rows[0].sense == EqSense.EQ:
+            line = rows[0].linear_coeffs
+            shift = rows[0].rhs / line[goal]
+            # The rounded integers have their own cost: -6 where the solver has -6.000001.
+            cost = (rows[0].rhs - math.fsum(c * rounded[j] for j, c in line.items() if j != goal)) / line[goal]
+            rounded[goal] = min(max(cost, self.low[goal]), self.high[goal])
         floor = 1e-9 * max(1.0, abs(value - shift))
         tolerance = max(self.optca, self.optcr * abs(value), floor)
+        fake = not self.fits(rounded) or abs(value - rounded[goal]) > max(tolerance, 1e-6) or any(
+            abs(x - rounded[j]) > 1e-6 for j, x in enumerate(result.primal) if j not in self.integers and j != goal)
         best = None
         interrupted = None
         if fake:
