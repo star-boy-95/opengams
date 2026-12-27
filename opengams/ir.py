@@ -260,6 +260,7 @@ class SolveResult:
     best_bound: Optional[float] = None  # on the objective value, from a search over discrete variables
     message: str = ""
     degenerate: bool = False  # a local optimum with directions of no clear curvature, along which descent was only sampled
+    rejected: bool = False  # a descent check ruled this point out, even if another check is inconclusive
 
     @property
     def is_optimal(self) -> bool:
@@ -436,6 +437,7 @@ def _validate_mcp(problem: OptimizationProblem) -> None:
 
 # How far an equation may be off that no variable can repair, and in an MCP any equation
 STRICT_TOLERANCE = 1e-6
+SMALL_NLP = 500  # upper limit for additional small-model solves and checks
 
 
 def _is_constant(eq: EquationIR, variables: Sequence[VariableIR]) -> bool:
@@ -1011,6 +1013,10 @@ def _failures(
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         raise ValueError("not a point")
     if problem.problem_type == ProblemType.CNS:
+        # The extra coefficient check can require exact elimination. Never do it on a large system.
+        if max(problem.num_vars, problem.num_eqs) > SMALL_NLP:
+            yield from _square_failures(problem, x, last_digit)
+            return
         failures = _square_failures(problem, x, last_digit)
         first = next(failures, None)
         if first is not None:

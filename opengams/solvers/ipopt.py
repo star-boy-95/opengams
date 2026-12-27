@@ -12,7 +12,6 @@ from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
-from fractions import Fraction
 from typing import Any, Iterator, Optional
 
 from opengams.errors import EvaluationError, OpenGAMSError, SolverError
@@ -35,7 +34,7 @@ from opengams.ir import (
     without_large_offsets,
     zero_tolerance,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar, remap_columns
 from opengams.solvers._ipopt_capi import (
     IpoptCProblem,
     IpoptLibraryError,
@@ -44,7 +43,7 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.base import SolverBackend, remaining
 from opengams.solvers.mcp import mcp_result, start_point
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _in_units, _nearby_slopes
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
 
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
@@ -74,7 +73,6 @@ _SMALL = 500
 
 # Iteration cap of a local solve
 _LOCAL_ITERS = 200
-IPOPT_FIRST_ITERS = 3000
 
 _DENSE = 2000
 
@@ -224,8 +222,6 @@ class _Attempt:
 
     result: SolveResult
     tiny_steps: bool = False  # the main run itself stopped on them, so no point was judged
-    rejected: bool = False  # the descent check turned a point down, which must not get a second chance
-    exact_minimum: bool = False
 
 
 # Nested retries and solver fallbacks all exclude equation compilation from reslim.
@@ -257,7 +253,6 @@ class _Session:
         self.iterlim = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
         self.iterations = 0
         self.found_descent = False  # from a point that the descent check was asked to confirm
-        self.exact_minimum = False
         self.weak = False  # the point judged last has directions of no clear curvature
         started = time.perf_counter()
         try:
@@ -388,17 +383,16 @@ class _Session:
     def _leaks(self, run: _Run) -> bool:
         return run.leak > max(_OBJ_TOL, math.ulp(self.system.objective(run.x)))
 
-    def _objective_leak(self, run: _Run, trial: Any = None) -> float:
-        """Price bound and row violations at the candidate multipliers, including equalities on trial steps."""
+    def _objective_leak(self, run: _Run) -> float:
+        """First-order estimate of the objective gained by exceeding bounds and inequality rows."""
         import numpy as np
 
-        x = run.x if trial is None else trial
-        g = self.system.constraints(x)
+        g = self.system.constraints(run.x)
         return float(
-            np.dot(run.info["mult_x_L"], np.maximum(self.lb - x, 0.0))
-            + np.dot(run.info["mult_x_U"], np.maximum(x - self.ub, 0.0))
+            np.dot(run.info["mult_x_L"], np.maximum(self.lb - run.x, 0.0))
+            + np.dot(run.info["mult_x_U"], np.maximum(run.x - self.ub, 0.0))
             + np.dot(
-                np.abs(run.info["mult_g"]) * ((self.cl != self.cu) if trial is None else 1),
+                np.abs(run.info["mult_g"]) * (self.cl != self.cu),
                 np.maximum(np.maximum(self.cl - g, g - self.cu), 0.0),
             )
         )
@@ -425,16 +419,6 @@ class _Session:
         if (np.any(lam[np.isinf(self.cu)] > 0) or np.any(lam[np.isinf(self.cl)] < 0)
                 or np.any(lo < 0) or np.any(up < 0)):
             return math.inf
-        # An explicit objective fixes its own equality multiplier. Even one
-        # ulp of error there can be amplified by a large cost coefficient.
-        jac = t.raw_jacobian(x)
-        gradient = t.gradient(x)
-        slots = np.flatnonzero(t.jac_cols == t.obj_col)
-        if len(slots) == 1 and jac[slots[0]]:
-            i = t.jac_rows[slots[0]]
-            if self.cl[i] == self.cu[i] and not (lo[t.obj_col] or up[t.obj_col]):
-                lam = lam.copy()
-                lam[i] = -gradient[t.obj_col] / jac[slots[0]]
         curvature = t.convex_curvature(x, lam)
         if curvature is None:
             return math.inf
@@ -442,22 +426,10 @@ class _Session:
         for mult, bound in ((lo, self.lb), (up, self.ub)):
             used = mult != 0
             gap += np.dot(mult[used], np.abs(x[used] - bound[used]))
-        residual = gradient - lo + up
-        terms = lam[t.jac_rows] * jac
-        np.add.at(residual, t.jac_cols, terms)
-        # Opposing multipliers on dependent constraints can swallow the entire objective gradient.
-        count = np.bincount(t.jac_cols, minlength=t.n)
-        magnitude = np.bincount(t.jac_cols, weights=np.abs(terms), minlength=t.n)
+        residual = t.gradient(x) - lo + up
+        np.add.at(residual, t.jac_cols, lam[t.jac_rows] * t.raw_jacobian(x))
         reach = np.minimum(1e3 * scale, np.maximum(x - self.lb, self.ub - x))
-        rounding = np.where(count > 1, count * np.finfo(float).eps * magnitude, 0.0)
-        # Resolve ambiguous sums exactly when the rounding bound alone would force a restart.
-        if t.n <= _SMALL and np.any(rounding * reach > _OBJ_TOL / t.n):
-            for j in np.flatnonzero(rounding * reach > _OBJ_TOL / t.n):
-                total = Fraction(gradient[j]) - Fraction(lo[j]) + Fraction(up[j])
-                for k in np.flatnonzero(t.jac_cols == j):
-                    total += Fraction(lam[t.jac_rows[k]]) * Fraction(jac[k])
-                residual[j], rounding[j] = float(total), 0.0
-        slope = np.maximum(np.abs(residual), rounding)
+        slope = np.abs(residual)
         # r*d + c*d**2/2 is never below -r**2/(2*c), however far d goes
         with np.errstate(all="ignore"):
             floor = np.where(curvature >= np.finfo(float).tiny, 0.5 * slope * (slope / curvature), math.inf)
@@ -745,7 +717,7 @@ class _Session:
                             if best is None and previous < start:
                                 valley = power
                             break
-                        if value < previous and start - value > _OBJ_TOL + self._objective_leak(run, point):
+                        if value < previous and start - value > _OBJ_TOL:
                             if verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]:
                                 best = point
                         previous = min(previous, value)
@@ -757,7 +729,7 @@ class _Session:
                     # Down, then up: the bottom may lie between the last three samples
                     for k in range(1, 16) if valley is not None else ():
                         point = at(valley - k / 8)
-                        if (point is not None and start - t.objective(point) > _OBJ_TOL + self._objective_leak(run, point)
+                        if (point is not None and start - t.objective(point) > _OBJ_TOL
                                 and verify_primal_feasibility(self.problem, point.tolist(), feas_tol=1e-6)[0]):
                             best = point
                             break
@@ -787,9 +759,7 @@ class _Session:
                 return run, False, f"constraint violations within tolerance change the objective by {run.leak:.1e}"
             scale = np.maximum(1.0, np.abs(run.x))
             self.weak = False
-            bound = self._dual_bound(run, scale)
-            if bound <= _OBJ_TOL:
-                self.exact_minimum = bound == 0
+            if self._dual_bound(run, scale) <= _OBJ_TOL:
                 return run, True, ""
             if self.iterations >= self.iterlim or time.perf_counter() >= self.deadline:
                 return run, False, "limit reached before checking for descent"
@@ -815,8 +785,6 @@ class _Session:
                 starts[-1] = probe.face_start
             if descent is not None:
                 starts.insert(0, descent)
-                # A Newton step from a downhill sample can diverge or turn back to the saddle.
-                starts.extend(np.clip(run.x + step * (descent - run.x), self.lb, self.ub) for step in (0.5, 2.0))
             converged = len(starts) == 2
             solved = False
             for start in starts:
@@ -963,8 +931,8 @@ _TINY_OBJECTIVE = 1e-2
 def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[tuple[OptimizationProblem, int, float]]:
     """The model with a tiny objective counted in smaller units, the row that defines it and the factor. Else None.
 
-    The size is the largest objective gradient per relative change of a variable, at x and near x. A steep start
-    can overstate the size by orders of magnitude. A constant or dummy objective has no size at all.
+    The size is the largest objective gradient per relative change of a variable, at the start, at x and near x. A
+    least squares objective is small at x only, a constant or dummy one has no size at all; both stay as they are.
     """
     col = problem.objective_col
     unbounded = [replace(v, lower=-math.inf, upper=math.inf) if v.col == col else v for v in problem.variables]
@@ -973,20 +941,15 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
         return None
     eq = problem.equations[row]
     free = [j for j in range(problem.num_vars) if j != col and problem.variables[j].lower < problem.variables[j].upper]
-    try:
-        grad = eq.all_slopes(x)
-    except (EvaluationError, OverflowError, ValueError):
-        grad = {}
-    size = max((abs(grad.get(j, 0.0) / coef) * max(1.0, abs(x[j])) for j in free), default=0.0)
-    if size >= _TINY_OBJECTIVE:
-        return None
-    if rest is not None:
-        # At a stationary point preserve the scale under permutations of the variables.
-        # Unequal steps are still needed along a flat diagonal such as (x-y)**2.
-        nearby = _nearby_slopes(eq, x, problem, 0.01, uneven=bool(size))
-        if not size and not any(nearby.get(j) for j in free):
-            nearby = _nearby_slopes(eq, x, problem, 0.01)
-        size = max(size, max((abs(nearby.get(j, 0.0) / coef) * max(1.0, abs(x[j])) for j in free), default=0.0))
+    size = 0.0
+    # A step away shows the size where the gradient vanishes, as at a minimum that the start already is
+    nearby = [min(max(value + 0.01 * max(1.0, abs(value)), v.lower), v.upper) for value, v in zip(x, problem.variables)]
+    for point in ([v.initial for v in problem.variables], x, nearby):
+        try:
+            grad = eq.all_slopes(point)
+        except (EvaluationError, OverflowError, ValueError):
+            continue
+        size = max(size, max((abs(grad.get(j, 0.0) / coef) * max(1.0, abs(point[j])) for j in free), default=0.0))
     if not 1e-100 < size < _TINY_OBJECTIVE:
         return None
     factor = 1.0 / size
@@ -1021,6 +984,27 @@ def _variable_sizes(problem: OptimizationProblem, x: list[float]) -> dict[int, f
     if any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
         return {}  # a row without its expression cannot be rewritten
     return {col: size for col, size in sizes.items() if 100.0 < size < math.inf}
+
+
+def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, float]) -> OptimizationProblem:
+    """The same model with x[col] = sizes[col] * u[col], starting at x. Rows, and so their marginals, are unchanged."""
+    written = {col: NLBinOp("*", NLConst(size), NLVar(col)) for col, size in sizes.items()}
+    rows: list[EquationIR] = []
+    for eq in problem.equations:
+        if eq.nl_node is not None:
+            used = eq.nl_node.referenced_vars()
+            if used & sizes.keys():
+                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
+                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
+        elif eq.linear_coeffs.keys() & sizes.keys():
+            eq = replace(eq, linear_coeffs={col: c * sizes.get(col, 1.0) for col, c in eq.linear_coeffs.items()}, exact=None)
+        rows.append(eq)
+    variables = [
+        replace(v, lower=v.lower / sizes.get(v.col, 1.0), upper=v.upper / sizes.get(v.col, 1.0),
+                initial=x[v.col] / sizes.get(v.col, 1.0))
+        for v in problem.variables
+    ]
+    return replace(problem, variables=variables, equations=rows)
 
 
 def recheck_minimum(
@@ -1071,7 +1055,7 @@ class IPOPTSolver(SolverBackend):
                 return self._solve_in_units(problem).result
             row = constant_objective(problem)
             if row is None:
-                return _center_objective(problem, lambda p: without_large_offsets(p, self._solve_in_scale))
+                return without_large_offsets(problem, self._solve_in_scale)
             return self._solve_equations(problem, row)
 
     def _solve_equations(self, problem: OptimizationProblem, row: EquationIR) -> SolveResult:
@@ -1096,7 +1080,7 @@ class IPOPTSolver(SolverBackend):
         second.solve_time = result.solve_time = time.perf_counter() - timer.started
         return result if result.model_status == ModelStatus.LOCALLY_INFEASIBLE and not second.is_optimal else second
 
-    def _solve_in_scale(self, problem: OptimizationProblem, scale: float = 1.0) -> SolveResult:
+    def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
         """Solve again with a tiny objective scaled up: what IPOPT reported for it as it was proves nothing.
 
         Not after an infeasible or unbounded verdict, nor after the descent check rejected a point.
@@ -1105,7 +1089,7 @@ class IPOPTSolver(SolverBackend):
         attempt = self._solve_in_units(problem)
         first = attempt.result
         definite = first.model_status in (ModelStatus.UNBOUNDED, ModelStatus.LOCALLY_INFEASIBLE)
-        if definite or attempt.rejected or attempt.exact_minimum or not first.primal:
+        if definite or first.rejected or not first.primal:
             return first
         scaled = _scaled_objective(problem, first.primal)
         if scaled is None:
@@ -1117,11 +1101,8 @@ class IPOPTSolver(SolverBackend):
             first.solve_status = (SolveStatus.ITERATION_INTERRUPT
                                   if first.iterations >= int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
                                   else SolveStatus.RESOURCE_INTERRUPT)
-        elif scale * factor > 1e100:
-            why = "required objective scale exceeds the supported range"
         else:
-            # A steep marginal utility may still fall by orders of magnitude on the next solve.
-            result = self._solve_in_scale(left, scale * factor)
+            result = self._solve_in_units(left).result
             result.iterations = first.iterations = first.iterations + result.iterations
             result.solve_time = first.solve_time = time.perf_counter() - timer.started
             why = result.message
@@ -1151,7 +1132,7 @@ class IPOPTSolver(SolverBackend):
         second = self._solve(left)
         result = second.result
         first.iterations += result.iterations
-        attempt.rejected = second.rejected
+        first.rejected = result.rejected
         if result.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT):
             first.solve_status = result.solve_status
             first.message += f"; retry in other units: {result.message}"
@@ -1170,7 +1151,7 @@ class IPOPTSolver(SolverBackend):
                 result.solve_time = time.perf_counter() - timer.started
                 result.message += "; variables counted in units of their size"
                 return _Attempt(result)
-            attempt.rejected = True
+            first.rejected = True
         first.solve_time = time.perf_counter() - timer.started
         return attempt
 
@@ -1254,7 +1235,8 @@ class IPOPTSolver(SolverBackend):
         result.solve_time = time.perf_counter() - t0
         if tiny_steps:
             result.message += "; the values differ by many orders of magnitude: state the model in other units"
-        return _Attempt(result, tiny_steps, session.found_descent and not certified, certified and session.exact_minimum)
+        result.rejected = session.found_descent and not certified
+        return _Attempt(result, tiny_steps)
 
     def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:
         """Minimize the complementarity gap, then solve the equations that remain with the variables at a bound fixed.
@@ -1313,7 +1295,7 @@ class IPOPTSolver(SolverBackend):
         seconds, iterations = session.deadline - time.perf_counter(), session.iterlim - session.iterations
         if session.problem.num_vars > _SMALL or seconds <= 0.0 or iterations <= 0:
             return False
-        options = {**session.problem.options, "reslim": seconds, "iterlim": min(iterations, IPOPT_FIRST_ITERS)}
+        options = {**session.problem.options, "reslim": min(seconds, 5.0), "iterlim": iterations}
         result = AugmentedLagrangianNLPSolver().solve(replace(session.problem, options=options))
         session.iterations += result.iterations
         return result.model_status == ModelStatus.UNBOUNDED

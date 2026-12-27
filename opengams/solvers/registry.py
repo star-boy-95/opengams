@@ -15,6 +15,7 @@ from opengams.ir import (
     EqSense,
     EquationIR,
     STRICT_TOLERANCE,
+    SMALL_NLP,
     ModelStatus,
     ObjSense,
     OptimizationProblem,
@@ -35,12 +36,14 @@ from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
 from opengams.solvers.duality import is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
-from opengams.solvers.ipopt import IPOPT_FIRST_ITERS, IPOPTSolver, SolveTimer, _restore_objective, _scaled_objective, recheck_minimum
+from opengams.solvers.ipopt import (
+    IPOPTSolver, SolveTimer, _in_units, _restore_objective, _scaled_objective, _variable_sizes, recheck_minimum,
+)
 from opengams.solvers.mcp import SemismoothMCPSolver
 from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import (
-    AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _in_units, _least_residual, _nearby_slopes, _without_constant,
+    AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _least_residual, _nearby_slopes, _without_constant,
 )
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
@@ -78,7 +81,7 @@ _DEFINITE = (
     ModelStatus.OPTIMAL, ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTEGER_SOLUTION, ModelStatus.SOLVED,
     ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTEGER_INFEASIBLE, ModelStatus.UNBOUNDED,
 )
-SMALL_NLP = 500  # the built-in NLP solver is impractical beyond this many rows or columns
+IPOPT_FIRST_ITERS = 3000
 
 _UNSETTLED = (
     ModelStatus.INTERMEDIATE_NONOPTIMAL, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.ERROR_UNKNOWN,
@@ -137,7 +140,7 @@ def _demand(eq: EquationIR, fixed: dict[int, float]) -> float:
 
 
 def _balance_units(problem: OptimizationProblem, x: list[float],
-                   duals: Optional[list[float]] = None) -> tuple[dict[int, float], list[float]]:
+                   duals: Optional[list[float]] = None) -> dict[int, float]:
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     demands = [_demand(eq, fixed) for eq in problem.equations]
     sizes: dict[int, float] = {}
@@ -171,80 +174,202 @@ def _balance_units(problem: OptimizationProblem, x: list[float],
             for j, g in slopes.items():
                 if g:
                     size = demand / abs(g)
-                    if size and max(size, abs(x[j])) < math.sqrt(STRICT_TOLERANCE):
+                    if size and abs(x[j]) < math.sqrt(STRICT_TOLERANCE):
                         sizes[j] = max(sizes.get(j, 0.0), size)
         if len(sizes) == before:
             break
         pending = linked
-    return sizes, demands
+    return sizes
+
+
+def _objective(problem: OptimizationProblem, x: list[float]) -> float:
+    """Evaluate the defining expression without the reported level or additive offsets."""
+    row, coef, rest = _find_eliminable_obj_eq(problem)
+    if row is None:
+        return x[problem.objective_col]
+    if rest is not None:
+        return -_without_constant(rest).value_at(x) / coef
+    return -math.fsum(a * x[j] for j, a in problem.equations[row].linear_coeffs.items()
+                      if j != problem.objective_col) / coef
+
+
+def _improves(problem: OptimizationProblem, x: list[float], trial: list[float]) -> bool:
+    base = _objective(problem, x)
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+    return sign * (base - _objective(problem, trial)) > 1e-9 * max(1.0, abs(base))
 
 
 def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf,
-                        retry_units: Optional[dict[int, float]] = None, restart: Optional[list[float]] = None) -> str:
-    """Require a priced violation or feasible descent. A suspect scale only suggests a retry."""
-    if result.solve_status != SolveStatus.NORMAL_COMPLETION or result.iterations > int(problem.options.get("iterlim", 100000)):
-        return "solve limit exceeded"
-    if result.solver_name == "presolve" or constant_objective(problem) is not None:
-        return ""
+                        restart: Optional[list[float]] = None) -> str:
+    """Only a priced violation or a feasible improvement can invalidate an incumbent."""
     x = result.primal
     sign = 1 if problem.sense == ObjSense.MIN else -1
-    multipliers = result.duals
-    # Dependent equalities can leave multipliers too large to represent their sum.
-    if (max(problem.num_vars, problem.num_eqs) <= SMALL_NLP and any(math.ulp(d) > 1e-6 for d in result.duals)
-            and all(eq.sense == EqSense.EQ for eq in problem.equations)):
-        row, coef, _ = _find_eliminable_obj_eq(problem)
-        if row is not None:
-            rhs = [-g for g in result.reduced_costs]
-            rhs[problem.objective_col] += 1
-            for j, slope in problem.equations[row].all_slopes(x).items():
-                rhs[j] -= slope / coef
-            scale = max(map(abs, rhs)) or 1.0
-            rows = [(eq.all_slopes(x), math.inf) for eq in problem.equations if eq.row != row]
-            error, duals = _least_residual([g / scale for g in rhs], rows)
-            if max(map(abs, error)) <= 1e-4 and len(duals) == len(rows):
-                multipliers = [d * scale for d in duals]
-                multipliers.insert(row, 1.0 / coef)
-    relaxation = 0.0
-    objective_scale = 0.0
-    units, demands = _balance_units(problem, x, multipliers)
-    terms: dict[int, list[float]] = {j: [] for j in units}
+    relaxation = objective_scale = 0.0
     slack = False
-    for eq, dual in zip(problem.equations, multipliers):
-        if eq.sense == EqSense.FREE or not (dual or units):
+    for eq, dual in zip(problem.equations, result.duals):
+        if not dual or eq.sense == EqSense.FREE:
             continue
-        demand = demands[eq.row]
         slopes = eq.all_slopes(x)
-        for j in terms.keys() & slopes.keys():
-            terms[j].append(dual * slopes[j])
-        if problem.objective_col not in slopes:
-            residual, grad = accurate_residual(eq, x)
-            error = abs(residual) if eq.sense == EqSense.EQ else max(0.0, residual if eq.sense == EqSense.LE else -residual)
-            if error and (0 < demand < math.sqrt(STRICT_TOLERANCE) or units.keys() & grad.keys()):
-                scale = max(demand, sum(abs(a * x[j]) for j, a in grad.items() if problem.variables[j].lower < problem.variables[j].upper))
-                if abs(dual) * error > max(1e-9, 1e-4 * abs(dual) * scale):
-                    return f"material balance error on {eq.full_name}"
-                if error > 1e-6 * scale and retry_units is not None:
-                    retry_units.update(units)
-            relaxation += abs(dual) * error
-            slack |= eq.sense != EqSense.EQ and sign * dual * residual > 1e-4 * max(1.0, abs(dual))
-        else:
+        if problem.objective_col in slopes:
             objective_scale += sum(abs(dual * g * x[j]) for j, g in slopes.items() if j != problem.objective_col)
-    if relaxation > 1e-4 * (objective_scale if units else max(1.0, objective_scale)):
+            continue
+        residual, _ = accurate_residual(eq, x)
+        error = abs(residual) if eq.sense == EqSense.EQ else max(0.0, residual if eq.sense == EqSense.LE else -residual)
+        relaxation += abs(dual) * error
+        slack |= eq.sense != EqSense.EQ and sign * dual * residual > 1e-4 * max(1.0, abs(dual))
+    if relaxation > max(1e-9, 1e-4 * objective_scale):
         return "balance errors materially change the objective"
-    if retry_units is not None:
-        for j, column in terms.items():
-            v = problem.variables[j]
-            gradient = -sign * math.fsum(column)
-            room = x[j] - v.lower if gradient > 0 else v.upper - x[j]
-            if room > 1e-6 * units[j] and abs(gradient) > 1e-6 * sum(map(abs, column)):
-                retry_units.update(units)
-                break
-    if problem.num_vars <= 16 and (point := _nearby_descent(problem, x, sign, deadline)):
+    point = _nearby_descent(problem, x, sign, deadline)
+    if point is not None and _improves(problem, x, point):
         if restart is not None:
             restart.extend(point)
         return "feasible descent with a slack row" if slack else "feasible descent near the reported solution"
-    result.duals = multipliers
     return ""
+
+
+def _stationary(problem: OptimizationProblem, result: SolveResult) -> bool:
+    """Fit row and bound prices for a new candidate, then check in the original units."""
+    row, coef, _ = _find_eliminable_obj_eq(problem)
+    if row is None:
+        return False
+    x = result.primal
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    scales = [0.0] * len(x)
+    active = []
+    grads = []
+    nearby: dict[int, float] = {}
+    step = math.ulp(1.0) ** (1 / 3)
+    for eq in problem.equations:
+        residual, _ = accurate_residual(eq, x)
+        grad = eq.all_slopes(x)
+        grads.append(grad)
+        if eq.sense == EqSense.FREE:
+            continue
+        error = abs(residual) if eq.sense == EqSense.EQ else residual if eq.sense == EqSense.LE else -residual
+        terms = max(abs(eq.rhs - eq.level_shift), max((abs(a * x[j]) for j, a in grad.items()), default=0.0))
+        if not math.isfinite(residual) or error > 1e-6 * terms:
+            return False
+        if eq.row == row:
+            # A distant slope can mask an appreciable displacement in a flat direction.
+            nearby = _nearby_slopes(eq, x, problem, step)
+            for j, a in grad.items():
+                scales[j] = max(abs(a), abs(nearby.get(j, a))) / abs(coef)
+        elif abs(residual) <= STRICT_TOLERANCE * terms:
+            active.append((eq, -1 if eq.sense == EqSense.GE else 1))
+    # An independent coordinate can be stationary within the primal tolerance.
+    # Do not grant this allowance to multipliers balancing multiple columns.
+    constrained = {j for eq, _ in active for j in grads[eq.row]}
+    for j in free:
+        if j not in constrained and j in nearby:
+            change = abs(nearby[j] - grads[row].get(j, 0.0)) / abs(coef)
+            scales[j] = max(scales[j], change * STRICT_TOLERANCE / (step * 1e-4))
+    # Variables absent from the objective inherit the price of their balance.
+    for eq, _ in active:
+        grad = grads[eq.row]
+        price = max((scales[j] / abs(a) for j, a in grad.items() if a), default=0.0)
+        for j, a in grad.items():
+            if not grads[row].get(j):
+                scales[j] = max(scales[j], price * abs(a))
+    gradient = [-sign * grads[row].get(j, 0.0) / coef for j in range(len(x))]
+    norm = max(1.0, max(map(abs, gradient)))
+    weights = {j: max(1 / scales[j], 10 / norm) if scales[j] else 10 / norm for j in free}
+    fit = [({j: direction * a * weights[j] for j, a in grads[eq.row].items() if j in weights},
+            math.inf if eq.sense == EqSense.EQ else 0.0) for eq, direction in active]
+    for j in free:
+        v = problem.variables[j]
+        if x[j] <= v.lower:
+            fit.append(({j: -1.0}, 0.0))
+        elif x[j] >= v.upper:
+            fit.append(({j: 1.0}, 0.0))
+    factors: list[float] = []
+    residuals = _least_residual([a * weights.get(j, 0.0) for j, a in enumerate(gradient)], fit, factors)
+    if len(factors) != len(fit) or not all(abs(g) <= 1e-4 for g in residuals):
+        return False
+    duals = [0.0] * len(grads)
+    duals[row] = 1 / coef
+    for (eq, direction), factor in zip(active, factors):
+        duals[eq.row] = sign * direction * factor
+    result.duals = duals
+    result.reduced_costs = [math.fsum([float(j == problem.objective_col)] +
+                                      [-d * g[j] for d, g in zip(duals, grads) if j in g]) for j in range(len(x))]
+    return True
+
+
+def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float, deadline: float) -> int:
+    """Finish a scalar solve or a two-variable allocation on its linear balance.
+
+    A tiny projected gradient alone says little about distance to a flat minimum.
+    Bracket the first zero in the downhill direction, stopping at a bound.
+    """
+    free = [v.col for v in problem.variables if v.lower < v.upper and v.col != problem.objective_col]
+    rows = [e for e in problem.equations if e.row != row and e.sense != EqSense.FREE]
+    if len(free) not in (1, 2) or any(not e.is_linear for e in rows):
+        return 0
+    i = free[0]
+    direction = {i: 1.0}
+    if len(free) == 2:
+        # Use a binding balance in preference to a one-variable cap.
+        balances = [e for e in rows if all(e.linear_coeffs.get(j) for j in free)]
+        if not balances:
+            return 0
+        eq = min(balances, key=lambda e: e.sense != EqSense.EQ)
+        a = eq.linear_coeffs
+        j = free[1]
+        direction[j] = -a[i] / a[j]
+        x[j] -= eq.eval_residual(x)[0] / a[j]
+    lo, hi = -math.inf, math.inf
+    for j, d in direction.items():
+        v = problem.variables[j]
+        low, high = (v.lower - x[j]) / d, (v.upper - x[j]) / d
+        lo, hi = max(lo, min(low, high)), min(hi, max(low, high))
+    for eq in rows:
+        change = sum(eq.linear_coeffs.get(j, 0.0) * d for j, d in direction.items())
+        if not change:
+            continue
+        limit = -eq.eval_residual(x)[0] / change
+        if eq.sense == EqSense.EQ or (eq.sense == EqSense.LE) == (change > 0):
+            hi = min(hi, limit)
+        if eq.sense == EqSense.EQ or (eq.sense == EqSense.GE) == (change > 0):
+            lo = max(lo, limit)
+    if lo > hi:
+        return 0
+    start = list(x)
+    sign = -1 if problem.sense == ObjSense.MIN else 1
+
+    def slope(step: float) -> float:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError
+        for j, d in direction.items():
+            x[j] = start[j] + step * d
+        grad = problem.equations[row].all_slopes(x)
+        return sign * math.fsum(grad.get(j, 0.0) * d for j, d in direction.items()) / coef
+
+    t = min(max(0.0, lo), hi)
+    g = slope(t)
+    end = lo if g > 0 else hi
+    if not g or t == end:
+        return 0
+    distance = 1e-6 * (abs(x[i]) or 1.0)
+    step = math.copysign(distance, end - t)
+    bracketed = False
+    for iteration in range(1, int(problem.options["iterlim"]) + 1):
+        trial = (t + end) / 2 if bracketed else min(max(t + step, lo), hi)
+        if bracketed and (trial in (t, end) or abs(t - end) <= math.ulp(x[i])):
+            break
+        h = slope(trial)
+        if not h or trial == end and (h > 0) == (g > 0):
+            break
+        if (h > 0) != (g > 0):
+            end, bracketed = trial, True
+        else:
+            t = trial
+            step *= 2
+    else:
+        if not bracketed:
+            x[:] = start
+        return int(problem.options["iterlim"])
+    return iteration
 
 
 def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, deadline: float) -> Optional[list[float]]:
@@ -279,7 +404,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
         if time.perf_counter() >= deadline:
             raise TimeoutError
         if pivot is not None:
-            direction[pivot] = -sum(coeff.get(j, 0.0) * d for j, d in direction.items()) / coeff[pivot]
+            direction[pivot] = -(equal[0].eval_residual(x)[0] + sum(coeff.get(j, 0.0) * d for j, d in direction.items())) / coeff[pivot]
         trial = list(x)
         for j, d in direction.items():
             trial[j] += d
@@ -342,7 +467,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
             if gain is None:
                 return False
         end = 1.0 / math.ulp(1.0)
-        while gain <= tolerance and end - scale > 1e-4 * scale:
+        while end - scale > 1e-4 * scale:
             # Doubling can jump over a valley at the end of a rounded plateau.
             step = min(2 * scale, (scale + end) / 2)
             larger = improvement({j: step * d for j, d in direction.items()}, follow=True)
@@ -350,7 +475,7 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
                 end = step
             else:
                 scale, gain = step, larger
-        return gain > tolerance
+        return witness is not None
 
     for j in free:
         v = problem.variables[j]
@@ -358,6 +483,11 @@ def _nearby_descent(problem: OptimizationProblem, x: list[float], sign: int, dea
         step = max(math.ulp(1.0), 1e-4 * abs(x[j])) if x[j] and grad.get(j) else 1e-4
         step = min(step, (v.upper - v.lower) / 2)
         for d in (step, -step):
+            for eq in rows:
+                if eq.is_linear and eq.sense != EqSense.EQ:
+                    change = eq.linear_coeffs.get(j, 0.0) * d
+                    if change and 0 < (limit := -eq.eval_residual(x)[0] / change) < 1:
+                        d *= limit / 2
             if descends({j: d}):
                 return witness
     # A solver can stop just short of a flat saddle it started at. Follow
@@ -621,9 +751,9 @@ class SolverRegistry:
             )
         ):
             # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
+            seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - timer.started + 5.0)  # type: ignore[arg-type]
             alone = result.iterations
-            limit = min(int(problem.options.get("iterlim", 100000)), alone + IPOPT_FIRST_ITERS)  # type: ignore[call-overload]
-            second = again("auglag", replace(problem, options={**problem.options, "iterlim": limit}))
+            second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
             if second is None or (
                 # Cut short by the limits of the user, it is an opinion only if it had as many iterations as IPOPT
                 second.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT)
@@ -647,6 +777,7 @@ class SolverRegistry:
                     # Otherwise IPOPT is back at the first point or at one as good
                     if second.is_optimal and recheck_minimum(problem, result, second, timer)[1]:
                         second.solve_status, second.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+                        second.rejected = True
                         second.message = "the objective still falls from there"
                     # Even without a confirmed optimum, the better point refutes the first one
                     second.iterations = result.iterations
@@ -676,7 +807,114 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
+        # Only a few directions can be searched cheaply. Larger models keep the ordinary solver verdict.
+        if (not undecided and problem.num_vars <= 16 and problem.num_eqs <= SMALL_NLP
+                and problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
+                and result.solver_name in ("ipopt", "auglag") and result.primal and constant_objective(problem) is None
+                and (result.is_optimal or result.model_status in _UNSETTLED)):
+            result = self._refine(problem, result, timer)
+            result.solve_time = time.perf_counter() - timer.started
         return result
+
+    def _refine(self, problem: OptimizationProblem, first: SolveResult, timer: SolveTimer) -> SolveResult:
+        """Keep an accepted point intact unless an independent check contradicts it."""
+        if (first.solve_status not in (SolveStatus.NORMAL_COMPLETION, SolveStatus.TERMINATED_BY_SOLVER)
+                or timer.remaining(problem, first.iterations) is None):
+            return first
+        failure = ""
+        used = first.iterations
+        restart: list[float] = []
+        try:
+            failure = _optimality_failure(problem, first, timer.deadline(problem), restart) if first.is_optimal else ""
+            sizes = _balance_units(problem, first.primal, first.duals)
+            if time.perf_counter() >= timer.deadline(problem) or first.is_optimal and not failure and not sizes:
+                return first
+            backend = self._solvers[first.solver_name]
+            if not first.is_optimal:
+                restart = _nearby_descent(problem, first.primal, 1 if problem.sense == ObjSense.MIN else -1,
+                                          timer.deadline(problem)) or []
+            row, coef, _ = _find_eliminable_obj_eq(problem)
+            if row is None:
+                return first
+            # Try a line or price correction before spending the budget on a second solve.
+            for again in (False, True):
+                if again:
+                    start = restart or ([v.initial for v in problem.variables] if sizes else first.primal)
+                    if not sizes and not problem.is_linear:
+                        sizes = _variable_sizes(problem, start)
+                    model = _in_units(problem, start, sizes)
+                    scaled = _scaled_objective(model, [v.initial for v in model.variables])
+                    left = timer.remaining(scaled[0] if scaled else model, used)
+                    if left is None:
+                        break
+                    if first.solver_name == "auglag" and model.is_linear and is_small(model):
+                        retry = SimplexLPSolver().solve(replace(left, problem_type=ProblemType.LP))
+                        retry.solver_name = first.solver_name
+                    else:
+                        retry = _center_objective(left, backend.solve)
+                    if (retry.solve_status == SolveStatus.RESOURCE_INTERRUPT or time.perf_counter() >= timer.deadline(problem)
+                            or retry.iterations > int(left.options["iterlim"])):
+                        return first
+                    used += retry.iterations
+                    if retry.primal:
+                        if scaled:
+                            _restore_objective(model, retry, scaled[1], scaled[2])
+                        for j, size in sizes.items():
+                            retry.primal[j] *= size
+                    attempt = retry
+                else:
+                    attempt = first if first.is_optimal else _at_kink(problem) or first
+                if (not attempt.primal or attempt.solve_status == SolveStatus.ITERATION_INTERRUPT
+                        or not (attempt.is_optimal or attempt.model_status == ModelStatus.INTERMEDIATE_NONOPTIMAL)):
+                    continue
+                x = list(restart if attempt is first and restart else attempt.primal)
+                # Restore simple bounds before balances so corrections do not undo a tight bound.
+                pinned = {v.col for v in problem.variables if v.lower == v.upper}
+                for eq in sorted(problem.equations, key=lambda e: len(e.linear_coeffs)):
+                    if eq.row == row or not eq.is_linear or eq.sense == EqSense.FREE:
+                        continue
+                    residual = eq.eval_residual(x)[0]
+                    if eq.sense != EqSense.EQ and (residual if eq.sense == EqSense.LE else -residual) < 0:
+                        continue
+                    for j, a in sorted(eq.linear_coeffs.items(), key=lambda item: -abs(item[1])):
+                        v = problem.variables[j]
+                        if j not in pinned and a and v.lower <= x[j] - residual / a <= v.upper:
+                            x[j] -= residual / a
+                            pinned.add(j)
+                            break
+                budget = timer.remaining(problem, used)
+                if budget is None:
+                    break
+                used += _on_line(budget, x, row, coef, timer.deadline(problem))
+                x[problem.objective_col] = 0.0
+                x[problem.objective_col] = -problem.equations[row].eval_residual(x)[0] / coef
+                if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
+                    continue
+                candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
+                if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
+                        and _stationary(problem, candidate) and not misjudged_rows(problem, x, local=True)
+                        and not _optimality_failure(problem, candidate, timer.deadline(problem))):
+                    continue
+                if first.is_optimal and (restart or not failure) and not _improves(problem, first.primal, x):
+                    # A checked solution can supply a missing price at the incumbent.
+                    priced = replace(first, duals=candidate.duals)
+                    if not _optimality_failure(problem, priced, timer.deadline(problem)).startswith("balance"):
+                        continue
+                if time.perf_counter() >= timer.deadline(problem):
+                    return first
+                candidate.model_status = ModelStatus.LOCALLY_OPTIMAL
+                candidate.solve_status = SolveStatus.NORMAL_COMPLETION
+                candidate.message = "Locally optimal after refinement in original units"
+                candidate.equation_levels = [eq.eval_residual(x)[0] + eq.rhs for eq in problem.equations]
+                return candidate
+        except TimeoutError:
+            return first
+        except (EvaluationError, ArithmeticError, ValueError, SolverError):
+            pass
+        if failure and time.perf_counter() < timer.deadline(problem):
+            return replace(first, solve_status=SolveStatus.TERMINATED_BY_SOLVER,
+                           model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL, message=f"{first.message}; {failure}")
+        return first
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
         requested = self._solvers.get((solver_name or "").lower())
@@ -740,12 +978,7 @@ class SolverRegistry:
                 )
         else:
             backend = self.select_default(problem)
-        nonlinear = problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
-        timer = SolveTimer()
-        initial = _at_kink(problem) if nonlinear and problem.num_vars <= 50 and backend.name in ("ipopt", "auglag") else None
-        if initial is not None:
-            result = initial
-        elif is_auto and backend.name == "scip" and problem.problem_type in (
+        if is_auto and backend.name == "scip" and problem.problem_type in (
             ProblemType.QCP, ProblemType.NLP, ProblemType.RMIQCP, ProblemType.RMINLP
         ):
             try:
@@ -799,8 +1032,6 @@ class SolverRegistry:
         if can_fallback and is_unproven(result) and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP):
             settled = self.solve(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
             return settled if settled.model_status in _DEFINITE else result
-        sizes: dict[int, float] = {}
-        restart: list[float] = []
         if (
             result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
         ) and problem.problem_type not in backend.certifies:
@@ -824,58 +1055,6 @@ class SolverRegistry:
                     f"{prefix}Post-solve feasibility gate failed "
                     f"(max violation={max_viol:.3e}): {feas_msg}"
                 )
-            elif nonlinear and backend.name in ("ipopt", "auglag"):
-                try:
-                    failure = _optimality_failure(problem, result, timer.deadline(problem), sizes,
-                                                  restart if backend.name == "ipopt" else None)
-                except TimeoutError:
-                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-                    result.solve_status = SolveStatus.RESOURCE_INTERRUPT
-                    result.message += "; time limit reached during the final check"
-                    return result
-                except (ArithmeticError, EvaluationError, ValueError):
-                    failure = ""
-                if failure:
-                    result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-                    result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
-                    result.message += f"; {failure}"
-        if (nonlinear and backend.name in ("ipopt", "auglag") and result.primal and (sizes or result.model_status in _UNSETTLED)
-                and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
-                and constant_objective(problem) is None and not any(eq.nl_node is None and eq.nl_eval for eq in problem.equations)):
-            try:
-                if not sizes:
-                    sizes, _ = _balance_units(problem, result.primal)
-                left = None
-                if sizes or restart:
-                    model = _in_units(problem, restart or [v.initial for v in problem.variables], sizes)
-                    # Counting tiny quantities in local units can make the cost tiny too.
-                    scaled = _scaled_objective(model, [v.initial for v in model.variables]) if sizes else None
-                    left = timer.remaining(scaled[0] if scaled else model, result.iterations)
-                if left is not None:
-                    retry = backend.solve(left)
-                    result.iterations += retry.iterations
-                    if not result.is_optimal and retry.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
-                        result.solve_status = retry.solve_status
-                        result.message += f"; retry in other units: {retry.message}"
-                    if retry.is_optimal:
-                        if scaled:
-                            _restore_objective(model, retry, scaled[1], scaled[2])
-                        for j, size in sizes.items():
-                            v = problem.variables[j]
-                            retry.primal[j] = min(v.upper, max(v.lower, retry.primal[j] * size))
-                            retry.reduced_costs[j] /= size
-                        retry.iterations = result.iterations
-                        if (verify_primal_feasibility(problem, retry.primal, feas_tol=1e-6)[0]
-                                and not _optimality_failure(problem, retry, timer.deadline(problem))):
-                            result = retry
-            except (ArithmeticError, EvaluationError, TimeoutError, ValueError):
-                pass
-        if (nonlinear and backend.name in ("ipopt", "auglag") and time.perf_counter() >= timer.deadline(problem)
-                and constant_objective(problem) is None and (result.is_optimal or result.model_status in _UNSETTLED)):
-            if result.is_optimal:
-                result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-            result.solve_status = SolveStatus.RESOURCE_INTERRUPT
-            result.message += "; time limit reached checking the solution"
         return result
 
 

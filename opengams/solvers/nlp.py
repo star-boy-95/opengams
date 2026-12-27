@@ -7,8 +7,8 @@ Zero third-party dependencies.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from fractions import Fraction
+from dataclasses import replace
 import math
 import time
 from typing import Callable, Optional
@@ -23,11 +23,10 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
-    constant_objective,
     verify_primal_feasibility,
     without_large_offsets,
 )
-from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl, remap_columns
+from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar, extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
 
 
@@ -38,19 +37,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
     is_builtin = True
 
     def solve(self, problem: OptimizationProblem) -> SolveResult:
-        if (problem.num_eqs > 1 and problem.is_linear and all(eq.nl_eval is None and eq.nl_node is None for eq in problem.equations)
-                and constant_objective(problem) is None):
-            from opengams.solvers.duality import is_small
-            from opengams.solvers.simplex import SimplexLPSolver
-
-            if is_small(problem):
-                result = without_large_offsets(replace(problem, problem_type=ProblemType.LP), SimplexLPSolver().solve)
-                result.solver_name = self.name
-                result.message = f"Linear model passed to simplex. {result.message}"
-                if result.model_status == ModelStatus.OPTIMAL:
-                    result.model_status = ModelStatus.LOCALLY_OPTIMAL
-                return result
-        return _center_objective(problem, lambda p: without_large_offsets(p, self._solve))
+        return without_large_offsets(problem, self._solve)
 
     def _solve(self, problem: OptimizationProblem) -> SolveResult:
         t0 = time.perf_counter()
@@ -709,15 +696,6 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 and pgrad_norm < 1e-7
                 and lbfgs_status == "converged"
             ):
-                if is_unconstrained and obj_rest_node is not None and sum(free_mask) > 1 and pgrad_norm:
-                    # Absolute convergence can leave a small objective far from stationary.
-                    nearby = _nearby_slopes(problem.equations[obj_eq_idx], x, problem, 0.1)
-                    if inner_iters and any(
-                        abs(g * obj_eq_coef) > 1e-4 * abs(nearby.get(j, 0.0))
-                        and (x[j] - lo[j] if g > 0 else up[j] - x[j]) > min(1e-5, 0.25 * (up[j] - lo[j]))
-                        for j, g in enumerate(cur_obj_grad) if lo[j] < x[j] < up[j]
-                    ):
-                        continue
                 converged = True
                 break
 
@@ -754,116 +732,6 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 solve_time=time.perf_counter() - t0,
                 message="Nonlinear function evaluation error during solve",
             )
-
-        # A bound written as a row can have a large price even at a tiny violation.
-        if converged:
-            for (eq, sign), multiplier in zip(ineq_constraints, lam_in):
-                if eq.is_linear and len(eq.linear_coeffs) == 1:
-                    j, a = next(iter(eq.linear_coeffs.items()))
-                    gap = sign * (a * x[j] - eq.rhs)
-                    if a and 0 < abs(gap) <= 1e-6 * abs(a) and lo[j] <= eq.rhs / a <= up[j]:
-                        if gap < 0 and not multiplier:
-                            continue
-                        trial = list(x)
-                        trial[j] = eq.rhs / a
-                        if not _try_eval_all(trial) or max(compute_violations(trial)) > 1e-6:
-                            continue
-                        # Crossing a kink can invalidate the multipliers at the new point.
-                        value, gradient = eval_objective_raw(trial)
-                        if gap < 0 and value >= cur_obj_min:
-                            continue
-                        if all(abs(g-h) <= 1e-7 * max(1.0, abs(h)) for g, h in zip(gradient, cur_obj_grad)):
-                            x, cur_obj_min, cur_obj_grad = trial, value, gradient
-
-        # A small derivative need not mean a small error in the last free direction.
-        free = [j for j, moving in enumerate(free_mask) if moving]
-        if converged and len(free) > 1 and not eq_constraints and ineq_constraints:
-            interior = [j for j in free if lo[j] < x[j] < up[j]]
-            # At a corner a zero slope can hide descent into the feasible interval.
-            free = interior or [j for j in free if not cur_obj_grad[j]]
-        line = {free[0]: 1.0} if len(free) == 1 and not eq_constraints else {}
-        if len(free) == 2 and eq_constraints and all(row.is_linear for row in eq_constraints):
-            i, j = free
-            coeff = eq_constraints[0].linear_coeffs
-            if coeff.get(i) and coeff.get(j):
-                line = {i: 1.0, j: -coeff[i] / coeff[j]}
-                if any(sum(eq.linear_coeffs.get(k, 0.0) * d for k, d in line.items()) for eq in eq_constraints):
-                    line = {}
-        if converged and obj_rest_node is not None and line and all(eq.is_linear for eq, _ in ineq_constraints):
-            def along(grad: dict[int, float]) -> float:
-                return sum(grad.get(k, 0.0) * d for k, d in line.items())
-
-            try:
-                # Move onto the equality for a measurable gain only. Smaller shifts can spoil stationarity.
-                if len(eq_constraints) == 1 and not ineq_constraints:
-                    row = eq_constraints[0]
-                    pivot = max(line, key=lambda k: abs(row.linear_coeffs[k]))
-                    trial = list(x)
-                    trial[pivot] -= row.eval_residual(x)[0] / row.linear_coeffs[pivot]
-                    if (lo[pivot] <= trial[pivot] <= up[pivot] and trial[pivot] != x[pivot]
-                            and abs(row.eval_residual(trial)[0]) < abs(row.eval_residual(x)[0]) and _try_eval_all(trial)
-                            and cur_obj_min - eval_objective_raw(trial)[0] > 1e-9 * max(1.0, abs(cur_obj_min))):
-                        x = trial
-                value, grad = obj_rest_node.eval_and_grad(x, flat=0.0)
-                g = -sense_sign * along(grad) / obj_eq_coef
-                j = free[0]
-                if g or (len(line) == 1 and x[j] in (lo[j], up[j]) and total_inner_iters < iterlim):
-                    direction = -math.copysign(1.0, g) if g else (1.0 if x[j] == lo[j] else -1.0)
-                    start = list(x)
-                    end = min(((up[k] if direction * d > 0 else lo[k]) - x[k]) / (direction * d)
-                              for k, d in line.items())
-                    for eq, sign in ineq_constraints:
-                        slope = direction * along(eq.linear_coeffs)
-                        if slope * sign > 0.0:
-                            end = min(end, -eq.eval_residual(x)[0] / slope)
-                    # Walk downhill from here. A distant endpoint can have a better
-                    # value and zero derivative even when it is a local maximum.
-                    a = 0.0
-                    scale = min(max(1.0, abs(x[k])) / abs(d) for k, d in line.items())
-                    resolution = math.sqrt(math.ulp(1.0)) * scale
-                    step = resolution
-                    # Keep the initial walk, but resolve a small coordinate in its own units.
-                    if x[j]:
-                        resolution = min(resolution, math.sqrt(math.ulp(1.0)) * abs(x[j]))
-                    trial = list(x)
-                    b = None
-                    # A stationary point already bracketed to working precision
-                    # needs no search, even if its computed slope is nonzero.
-                    if g and end > resolution:
-                        for k, d in line.items():
-                            trial[k] = start[k] + direction * resolution * d
-                        _, nearby = obj_rest_node.eval_and_grad(trial, flat=0.0)
-                        if direction * (-sense_sign * along(nearby) / obj_eq_coef) >= 0:
-                            end = 0.0
-                    while a < end:
-                        if total_inner_iters >= iterlim or time.perf_counter() >= deadline:
-                            hit_iterlim = total_inner_iters >= iterlim
-                            break
-                        if b is None:
-                            t = min(a + step, end)
-                            step *= 2
-                        else:
-                            t = 0.5 * (a + b)
-                        if t == a or t == b:
-                            break
-                        total_inner_iters += 1
-                        for k, d in line.items():
-                            trial[k] = min(up[k], max(lo[k], start[k] + direction * t * d))
-                        f, dg = obj_rest_node.eval_and_grad(trial, flat=0.0)
-                        slope = -sense_sign * along(dg) / obj_eq_coef
-                        change = -sense_sign * (f - value) / obj_eq_coef
-                        if change > 0 or direction * slope > 0:
-                            b = t
-                        else:
-                            a = t
-                            if change < 0 and (abs(slope) < abs(g) or a == end):
-                                x, value, g = list(trial), f, slope
-                            if not slope or (not math.isfinite(end) and step > scale):
-                                break
-                        if b is not None and abs(a - b) <= resolution:
-                            break
-            except (EvaluationError, ArithmeticError, ValueError):
-                pass
 
         # Recover eliminated objective variable value using symbolic rest (never dummy probing)
         if obj_eq_idx is not None:
@@ -939,47 +807,23 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             lam_unscaled = (obj_scale / ineq_scales[idx]) * lam_in[idx]
             duals[eq.row] = -sense_sign * sgn * lam_unscaled
 
-        # With income in currency units every gradient is tiny and passes the test above at any point. So stationarity
-        # must also hold per relative change of a variable, against the largest term that has to cancel. The gradient a
-        # step away gives the size where it vanishes, as in least squares.
-        size = [max(1.0, abs(v)) for v in x]
-        largest = [1.0 if j == obj_col else 0.0 for j in range(n)]
-        balance = list(largest)
-        original_duals = duals.copy()
-        for eq in problem.equations:
-            slopes = eq.all_slopes(x)
-            eq_grads[eq.row] = slopes
-            for j, g in slopes.items():
-                balance[j] -= duals[eq.row] * g
-            if obj_eq_idx is None or eq.row == obj_eq_idx:
-                for grad in (slopes, _nearby_slopes(eq, x, problem, 0.1)):
-                    for j, g in grad.items():
-                        largest[j] = max(largest[j], abs(duals[eq.row] * g) * size[j])
-        # Compare slopes in each column's own units. For variables absent from the
-        # objective, use the multiplier that would balance the other terms of their row.
-        rows = {eq.row: [j for j in eq_grads[eq.row] if lo[j] < up[j]] for eq in problem.equations}
-        active = []
-        for eq in problem.equations:
-            if eq.row == obj_eq_idx or eq.sense == EqSense.FREE:
-                continue
-            grad = eq_grads[eq.row]
-            cols = [j for j in rows[eq.row] if grad[j]]
-            if eq.sense != EqSense.EQ and not duals[eq.row]:
-                norm = max((abs(grad[j]) for j in cols), default=0.0)
-                if abs(eq.eval_residual(x)[0]) > 1e-6 * min(1.0, norm):
-                    continue
-            active.append((eq, cols, 1.0 if eq.sense == EqSense.LE else -1.0))
-        spreading = True
-        while spreading:
-            spreading = False
-            for eq, cols, _ in active:
-                if any(not largest[j] for j in cols):
-                    grad = eq_grads[eq.row]
-                    weight = max(largest[j] / size[j] / abs(grad[j]) for j in cols)
-                    for j in cols:
-                        if not largest[j] and weight:
-                            largest[j] = weight * abs(grad[j]) * size[j]
-                            spreading |= bool(largest[j])
+        # Compute unscaled variable reduced costs from original Lagrangian gradient:
+        # rc[j] = d(obj)/d(x_j) - sum_i duals[i] * d(eq_i)/d(x_j)
+        raw_reduced_costs = [0.0] * n
+        reduced_costs = [0.0] * n
+        for j in range(n):
+            rc = 1.0 if j == obj_col else 0.0
+            for eq in problem.equations:
+                g_j = eq_grads[eq.row].get(j, 0.0)
+                if g_j != 0.0:
+                    rc -= duals[eq.row] * g_j
+            raw_reduced_costs[j] = rc
+            reduced_costs[j] = 0.0 if abs(rc) < 1e-8 else rc
+
+        # Mandatory independent primal feasibility gate (tight 1e-6 with normalized residual checks)
+        is_feas, max_feas_viol, feas_msg = verify_primal_feasibility(
+            problem, x, feas_tol=1e-6, check_integrality=False
+        )
 
         # Final KKT stationarity residual on UNSCALED original Lagrangian gradient projected onto [lo, up].
         # Scale tolerance by objective gradient norm (NEVER by abs(obj_val), which masks large-offset non-optima!).
@@ -990,74 +834,11 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         except (EvaluationError, OverflowError, ValueError):
             obj_grad_norm = 0.0
 
-        # Fit to the tighter of the absolute and relative stationarity tests.
-        weights = [max(size[j] / scale, 10.0 / max(1.0, obj_grad_norm)) if scale else 0.0
-                   for j, scale in enumerate(largest)]
-        # Each correction has to leave the multiplier with the right sign, including
-        # on a binding row whose multiplier the last outer iteration left at zero.
-        fit = [
-            ({j: sign * eq_grads[eq.row][j] * weights[j] for j in cols if weights[j]},
-             math.inf if eq.sense == EqSense.EQ else abs(duals[eq.row]))
-            for eq, cols, sign in active
-        ]
-        for j in range(n):
-            balance[j] = sense_sign * balance[j] * weights[j] if lo[j] < up[j] else 0.0
-            if lo[j] == up[j]:
-                continue
-            if x[j] <= lo[j] + min(1e-5, 0.25 * (up[j] - lo[j])):
-                if active:
-                    fit.append(({j: -1.0}, 0.0))
-            elif x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
-                if active:
-                    fit.append(({j: 1.0}, 0.0))
-        _, corrections = _least_residual(balance, fit)
-        for (eq, _, sign), correction in zip(active, corrections):
-            delta = sign * sense_sign * correction
-            duals[eq.row] += delta
-            if duals[eq.row] and not eq.is_linear:
-                # Only the fitted multiplier can set the scale of a curved constraint.
-                for j, g in _nearby_slopes(eq, x, problem, 0.1).items():
-                    term = abs(duals[eq.row] * g) * size[j]
-                    largest[j] = max(largest[j], term)
-
-        # Judge the fitted multipliers in both original and relative units.
-        def costs(multipliers: list[float]) -> list[float]:
-            terms = [[float(j == obj_col)] for j in range(n)]
-            for lam, grad in zip(multipliers, eq_grads):
-                for j, slope in grad.items():
-                    terms[j].append(-lam * slope)
-            return [math.fsum(column) for column in terms]
-
-        raw_reduced_costs = costs(duals)
-        if corrections:
-            # A large bound marginal can spill roundoff into an otherwise
-            # balanced column. Compare the projected costs in original units.
-            previous = costs(original_duals)
-            for j, (old, new) in enumerate(zip(previous, raw_reduced_costs)):
-                if x[j] == (lo[j] if sense_sign * new > 0 else up[j]):
-                    continue
-                if x[j] == (lo[j] if sense_sign * old > 0 else up[j]):
-                    old = 0.0
-                if abs(new) > max(abs(old), 1e-4 * max(1.0, abs(final_obj_grad[j]))):
-                    duals, raw_reduced_costs = original_duals, previous
-                    break
-        relative = 0.0
-        # Mandatory independent primal feasibility gate (tight 1e-6 with normalized residual checks)
-        is_feas, max_feas_viol, feas_msg = verify_primal_feasibility(
-            problem, x, feas_tol=1e-6, check_integrality=False
-        )
-
         kkt_inf = 0.0
         sublinear_unbounded = False
         has_feasible_large_descent = False
         cur_min_obj = sense_sign * obj_val
         base_vraw, base_vscl = compute_violations(x)
-
-        def relaxation_cost(point: list[float]) -> float:
-            # Charge the trial for relaxing a binding row, even inside feasibility tolerance.
-            return sum(max(0.0, sense_sign * duals[eq.row] * (eq.eval_residual(x)[0] - eq.eval_residual(point)[0]))
-                       for eq, _, _ in active if duals[eq.row])
-
         ray_checks_done = 0
         large_checks_done = 0
 
@@ -1080,8 +861,6 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 viol_j = abs(grad_l)
             else:
                 viol_j = 0.0
-            if largest[j]:
-                relative = max(relative, viol_j * size[j] / largest[j])
             if viol_j > kkt_inf:
                 kkt_inf = viol_j
 
@@ -1093,7 +872,6 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                 and not hit_reslim
                 and not hit_iterlim
                 and grad_l != 0.0
-                and not any(eq.is_linear and eq.linear_coeffs.get(j) for eq in eq_constraints)
                 and time.perf_counter() < deadline
             ):
                 d_sign = -1.0 if grad_l > 0.0 else 1.0
@@ -1183,10 +961,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                                         and (g_big_vec[j] * d_sign) < 0.0
                                         and abs(0.5 * (g_cur_j + g_big_vec[j]) * big_delta) > 1e-5
                                     )
-                                    if (val_big_ok or grad_big_ok) and max(
-                                        cur_min_obj - po_big if val_big_ok else 0.0,
-                                        abs(0.5 * (g_cur_j + g_big_vec[j]) * big_delta) if grad_big_ok else 0.0,
-                                    ) > imp_tol + relaxation_cost(xp_big):
+                                    if val_big_ok or grad_big_ok:
                                         has_feasible_large_descent = True
                                 break
                         except (EvaluationError, OverflowError, ValueError):
@@ -1205,13 +980,75 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
                     if _verify_divergent_ray(x, coord_ray, cur_min_obj):
                         sublinear_unbounded = True
 
-        comp_viol = max((abs(duals[eq.row] * eq.eval_residual(x)[0]) for eq, _ in ineq_constraints), default=0.0)
+        # Complementary slackness check on inequality constraints: |lam_k * g_k(x)| must be small!
+        comp_viol = 0.0
+        for idx, (eq, sgn) in enumerate(ineq_constraints):
+            try:
+                r_raw, _ = eq.eval_residual(x)
+            except (EvaluationError, OverflowError, ValueError):
+                r_raw = 0.0
+            g_raw = sgn * r_raw  # <= 0 when feasible
+            slack = max(0.0, -g_raw)
+            lam_u = abs((obj_scale / ineq_scales[idx]) * lam_in[idx])
+            cv = lam_u * slack
+            if cv > comp_viol:
+                comp_viol = cv
+
         kkt_tol = 1e-5 * max(1.0, obj_grad_norm)
         comp_tol = 1e-4 * max(1.0, obj_grad_norm)
+        # With income in currency units every gradient is tiny and passes the test above at any point. So stationarity
+        # must also hold per relative change of a variable, against the largest term that has to cancel. The gradient a
+        # step away gives the size where it vanishes, as in least squares.
+        size = [max(1.0, abs(v)) for v in x]
+        largest = [1.0 if j == obj_col else 0.0 for j in range(n)]
+        balance = list(largest)
+        for eq in problem.equations:
+            for step in (0.0, 0.1, -0.1, 0.01, -0.01, 1e-3, -1e-3):  # a step may leave the function's domain
+                try:
+                    slopes = eq.all_slopes([min(max(v + step * s, a), b) for v, s, a, b in zip(x, size, lo, up)])
+                except (EvaluationError, OverflowError, ValueError):
+                    continue
+                for j, g in slopes.items():
+                    largest[j] = max(largest[j], abs(duals[eq.row] * g) * size[j])
+                    if step == 0.0:
+                        balance[j] -= duals[eq.row] * g
+                if step != 0.0:
+                    break
+        # Terms compare only among variables that constraints connect: a steep term of another variable, or of a fixed
+        # one, says nothing about these. The objective's row connects all variables, so it does not count, nor does a
+        # row without a multiplier.
+        rows = {eq.row: [j for j in eq_grads[eq.row] if lo[j] < up[j]] for eq in problem.equations}
+        links = [
+            rows[eq.row] for eq in problem.equations
+            if len(rows[eq.row]) > 1 and obj_col not in rows[eq.row] and (eq.sense == EqSense.EQ or duals[eq.row])
+        ]
+        spreading = True
+        while spreading:
+            spreading = False
+            for cols in links:
+                top = max(largest[j] for j in cols)
+                if any(largest[j] < top for j in cols):
+                    spreading = True
+                    for j in cols:
+                        largest[j] = top
+        for j in range(n):
+            viol = sense_sign * balance[j]
+            if x[j] <= lo[j] + min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = min(viol, 0.0)
+            if x[j] >= up[j] - min(1e-5, 0.25 * (up[j] - lo[j])):
+                viol = max(viol, 0.0)
+            balance[j] = viol * size[j] / largest[j] if lo[j] < up[j] and largest[j] else 0.0
+        # The multipliers found are only good to 1e-5, which may be much for these terms, so ask for the best ones. That
+        # of an inequality must keep its sign.
+        balance = _least_residual(balance, [
+            ({j: eq_grads[eq.row][j] * size[j] / largest[j] for j in rows[eq.row] if largest[j]},
+             math.inf if eq.sense == EqSense.EQ else abs(duals[eq.row]))
+            for eq in problem.equations if eq.row != obj_eq_idx and (eq.sense == EqSense.EQ or duals[eq.row])
+        ])
         kkt_ok = (
             (kkt_inf <= kkt_tol) and (comp_viol <= comp_tol) and (not has_feasible_large_descent)
-            and relative <= 1e-4
-            and all(abs(duals[eq.row] * eq.eval_residual(x)[0]) <= min(comp_tol, 1e-4 * max((largest[j] for j in rows[eq.row]), default=0.0))
+            and max(map(abs, balance)) <= 1e-4
+            and all(abs(duals[eq.row] * eq.eval_residual(x)[0]) <= 1e-4 * max((largest[j] for j in rows[eq.row]), default=0.0)
                     for eq, _ in ineq_constraints)
         )
         inner_converged = (
@@ -1225,7 +1062,7 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             sstat = SolveStatus.NORMAL_COMPLETION
             mstat = ModelStatus.UNBOUNDED
             msg = "Model appears unbounded along a verified feasible ray"
-        elif hit_reslim or time.perf_counter() >= deadline:
+        elif hit_reslim:
             sstat = SolveStatus.RESOURCE_INTERRUPT
             mstat = ModelStatus.INTERMEDIATE_NONOPTIMAL if is_feas else ModelStatus.INTERMEDIATE_INFEASIBLE
             msg = f"Time limit reached ({'feasible' if is_feas else 'infeasible'}, kkt={kkt_inf:.2e})"
@@ -1246,43 +1083,19 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
             mstat = ModelStatus.LOCALLY_INFEASIBLE
             msg = f"NLP did not reach feasibility ({feas_msg or f'max violation={max_feas_viol:.2e}'})"
 
-        if corrections and mstat != ModelStatus.LOCALLY_OPTIMAL:
-            duals = original_duals
-            raw_reduced_costs = costs(duals)
         return SolveResult(
             solver_name=self.name,
             solve_status=sstat,
             model_status=mstat,
             objective_value=obj_val,
             primal=x,
-            reduced_costs=raw_reduced_costs,
+            reduced_costs=reduced_costs,
             equation_levels=eq_levels,
             duals=duals,
             iterations=total_inner_iters,
             solve_time=elapsed,
             message=msg,
         )
-
-
-def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, float]) -> OptimizationProblem:
-    """The same model with x[col] = sizes[col] * u[col], starting at x. Rows, and so their marginals, are unchanged."""
-    written = {col: NLBinOp("*", NLConst(size), NLVar(col)) for col, size in sizes.items()}
-    rows: list[EquationIR] = []
-    for eq in problem.equations:
-        if eq.nl_node is not None:
-            used = eq.nl_node.referenced_vars()
-            if used & sizes.keys():
-                node = remap_columns(eq.nl_node, {col: col for col in used}, written)
-                eq = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None)
-        elif eq.linear_coeffs.keys() & sizes.keys():
-            eq = replace(eq, linear_coeffs={col: c * sizes.get(col, 1.0) for col, c in eq.linear_coeffs.items()}, exact=None)
-        rows.append(eq)
-    variables = [
-        replace(v, lower=v.lower / sizes.get(v.col, 1.0), upper=v.upper / sizes.get(v.col, 1.0),
-                initial=x[v.col] / sizes.get(v.col, 1.0))
-        for v in problem.variables
-    ]
-    return replace(problem, variables=variables, equations=rows)
 
 
 def _center_objective(problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]) -> SolveResult:
@@ -1340,7 +1153,8 @@ def _nearby_slopes(eq: EquationIR, x: list[float], problem: OptimizationProblem,
     return {}
 
 
-def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], float]]) -> tuple[list[float], list[float]]:
+def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], float]],
+                    corrections: Optional[list[float]] = None) -> list[float]:
     """The residual less the best combination of the rows, by conjugate gradients.
 
     Each row has a limit for its factor. If the best combination exceeds one, the residual is returned as it is.
@@ -1366,9 +1180,12 @@ def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], fl
         slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
         last, square = square, sum(s * s for s in slopes)
         direction = [s + square / last * d for s, d in zip(slopes, direction)]
-    if all(math.isfinite(f) and f <= limit * top for f, (_, limit), top in zip(factors, rows, tops)):
-        return r, [f / top for f, top in zip(factors, tops)]
-    return residual, []
+    if corrections is not None:
+        if not all(math.isfinite(f) and f <= limit * top for f, (_, limit), top in zip(factors, rows, tops)):
+            return residual
+        corrections.extend(f / top for f, top in zip(factors, tops))
+        return r
+    return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
 
 
 def _estimate_constraint_scale(
@@ -1681,7 +1498,6 @@ def _projected_lbfgs(
         return x, 0, float("inf"), "eval_error"
 
     f0 = f
-    recent: list[list[float]] = []
     s_hist: list[list[float]] = []
     y_hist: list[list[float]] = []
     rho_hist: list[float] = []
@@ -1910,11 +1726,6 @@ def _projected_lbfgs(
                 ) and x[j] * g[j] < -1.0:
                     return x, iters, pnorm, "unbounded"
 
-        if eff_tol < tol and pnorm <= tol:
-            if x in recent:
-                return x, iters, pnorm, "converged"
-            recent.append(x)
-            del recent[:-memory]
         if pnorm <= eff_tol:
             return x, iters, pnorm, "converged"
         if step_norm <= 1e-12:
