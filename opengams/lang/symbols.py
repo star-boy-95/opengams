@@ -8,6 +8,7 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
+import sys
 from contextlib import contextmanager
 from itertools import chain
 from typing import Any, Iterable, Iterator, Mapping, Optional, Union
@@ -49,7 +50,8 @@ class SymbolScanner:
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
         self.quoted: set[str] = set()  # quoted text in statements, which may be labels
-        self.references: dict[str, int] = {}  # quoted text within parentheses -> number of labels before its first occurrence
+        self.place: tuple[int, float] = (0, 0)  # line and column of the token being scanned
+        self.entries: list[tuple[tuple[int, float], int]] = []  # where labels came in -> number of labels then
         self.multi: Union[bool, str] = False  # state of $onMulti, or "r", for the line being fed
         self.delim = self.eps = False  # states of $onDelim, $onEps for the line being fed
         self._delim_lines: set[int] = set()  # lines of _raw under these switches
@@ -111,13 +113,14 @@ class SymbolScanner:
     def all_or_nothing(self, names: Iterable[str]) -> Iterator[None]:
         """If the block fails, forget what it stored into ``names``."""
         names = [self.resolve(name) for name in names]
-        defined, labels = set(self.defined), dict(self.labels)
+        defined, labels, entries = set(self.defined), dict(self.labels), len(self.entries)
         domains, types = dict(self.domains), dict(self.loaded_types)
         data = {name: None if self.data[name] is None else dict(self.data[name]) for name in names if name in self.data}
         try:
             yield
         except Exception:
             self.defined, self.labels, self.domains, self.loaded_types = defined, labels, domains, types
+            del self.entries[entries:]
             for name in names:
                 self.data.pop(name, None)
             self.data.update(data)
@@ -148,6 +151,7 @@ class SymbolScanner:
                 old.pop(key, None)
             elif value != "" or key not in old:  # an element without text keeps the old text
                 old[key] = value
+        self.entries.append((self.place, len(spelling)))
         self.data[name] = old
 
     def content(self, name: str) -> Optional[Records]:
@@ -165,17 +169,18 @@ class SymbolScanner:
             return True
         return None if self._unsure or label.lower() in self.quoted else False
 
-    def labels_with(self, literals: Mapping[str, str]) -> dict[str, str]:
-        """The labels of the data and of references such as p('a'), in the order and spelling of their first occurrence."""
-        order = {text: n for n, text in enumerate(self.references)}
-        waiting = sorted(literals.items(), key=lambda item: order.get(item[1], len(order)), reverse=True)
+    def first_labels(self, literals: Iterable[tuple[tuple[int, int], str]]) -> dict[str, str]:
+        """The labels of the data and the quoted indices of the program, in the order and spelling of their first occurrence."""
+        waiting = sorted(literals, reverse=True)
+        labels, done = list(self.labels.values()), 0
         out: dict[str, str] = {}
-        for n, (low, label) in enumerate(self.labels.items()):
-            while waiting and self.references.get(waiting[-1][1], len(self.labels)) <= n:
-                out.setdefault(*waiting.pop())
-            out.setdefault(low, label)
-        while waiting:
-            out.setdefault(*waiting.pop())
+        for place, count in [*self.entries, ((sys.maxsize, 0), len(labels))]:
+            while waiting and waiting[-1][0] < place:
+                label = waiting.pop()[1]
+                out.setdefault(label.lower(), label)
+            for label in labels[done:count]:
+                out.setdefault(label.lower(), label)
+            done = max(done, count)
         return out
 
     def scalar(self, name: str) -> Optional[float]:
@@ -304,7 +309,7 @@ class SymbolScanner:
 
     # -- scanning -------------------------------------------------------
 
-    def feed(self, line: str, partial: bool = False) -> None:
+    def feed(self, line: str, partial: bool = False, number: int = 0) -> None:
         end = 0
         self._line_start = True
         if self._state in ("data", "table"):
@@ -314,6 +319,7 @@ class SymbolScanner:
             if self._state in ("data", "table"):
                 self._raw += line[end:match.start()]
             end = match.end()
+            self.place = number, end
             self._scan(token)
             self._line_start = False
 
@@ -462,8 +468,6 @@ class SymbolScanner:
         firsts = self._firsts
         if token[0] in "'\"":
             self.quoted.add(low[1:-1])
-            if len(firsts) > 1:
-                self.references.setdefault(token[1:-1].rstrip(), len(self.labels))
         if token in "([{":
             firsts.append(None)
         elif token in ")]}":

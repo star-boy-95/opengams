@@ -322,6 +322,26 @@ x.fx('2') = 2; p.up(i) = 5; p.l('1') = 5; p.l('2') = 7; b.fx('3') = 1; x.up('3')
             with self.subTest(name):
                 self.assertEqual(shown(f"{program}display {name};").split("\n", 2)[2], expected)
 
+    def test_fixed_values(self) -> None:
+        """UG_Variables, .fx: a variable that is not fixed has none."""
+        text = shown("Set i / 1*2 /; Variable x(i), y; display x.fx, y.fx; x.fx('2') = 0; y.fx = 3; display x.fx, y.fx;")
+        empty = "\n\n" + " " * 54 + "( EMPTY )"
+        self.assertEqual(text.split("\n\n\n"), [
+            f"----      1 VARIABLE x.fx{empty}", f"----      1 VARIABLE y.fx{empty}", "----      1 VARIABLE x.fx\n\n2 0.000",
+            "----      1 VARIABLE y.fx                  =        3.000"])
+
+    def test_a_long_acronym_in_a_table(self) -> None:
+        text = shown("""Acronym InteriorPointMethod, Simplex; Set i / a, bb /, j / x, y /;
+Parameter p(i,j); p('a',j) = InteriorPointMethod; p('bb','y') = Simplex; p('bb','x') = 1; Scalar s; s = InteriorPointMethod;
+display p, s;""")
+        self.assertIn(block("""
+                     x                   y
+
+a  interiorpointmethod interiorpointmethod
+bb               1.000             simplex
+"""), text)
+        self.assertIn("= interiorpointmethod", text)
+
     def test_nothing_to_show(self) -> None:
         """Also UG_DynamicSets."""
         text = shown("""Set i / a /, e(i); e(i) = no; Parameter p(i); p(i) = 0; Variable x(i); x.up(i) = inf;
@@ -387,6 +407,9 @@ two(i,k) / i1.k1 /, few(n,k,k) / n9.k1.k1 /; Parameter a(k) / k1 1 /, m(i,k) / i
         for refused in ("ijk > sub", "pk > sub", "two > k", "b > sub", "few > a", "a > s", "s > a", "few > two", "two > two"):
             with self.subTest(refused), self.assertRaisesRegex(OpenGAMSError, "lists permutations"):
                 run_gams(declared.format(f"option {refused};"))
+        for shape in ("n,*,*", "n,*,i", "n,i,*", "*,i,i"):  # a position over * takes any label
+            ctx = run_gams(f"Set i / i1, i2 /, n / n1*n9 /, all({shape}); option all > i;")
+            self.assertEqual(len(ctx.sets["all"].elements), 4)
         ctx = run_gams(declared.format("option few > sub, b > a;"))
         self.assertEqual(ctx.sets["few"].elements, [("n1", "k1", "k1")])
         self.assertEqual(ctx.params["b"].values, {("n1", "k1"): 1})
@@ -443,21 +466,35 @@ execute_unload 'all.gdx'; file f / 'out.txt' /; put f; loop((city,t), put city.t
             "Parameter P(*) / A 1, B 0, C 3 /; Set i / a, b, c /; display i;": ["A,    B,    C"],
             "Parameter P(*); Set i / A, zed /; P('ZED') = 2; P('new') = 1; Set j / Last, New /; display j;": ["new ,    Last"],
             "display 'Total'; Set i / a, total /; Parameter P(i); P('Total') = 1; display i;": ["a    ,    total"],
+            "Parameter P(*); P('It''s') = 2; P('b') = 1; Set i / b, \"it's\" /; display i;": ["It's,    b"],
+            "Parameter P(*); Set i / A /; P('B') = 1; Set j / b, c /; P('C') = 1; display j;": ["B,    c"],
         }.items():
             with self.subTest(program):
                 text = shown(program)
                 for line in expected:
                     self.assertIn(f"\n\n{line}", text)
         program = "Parameter P(*); P('ZeD') = 2; Set i / A, zed /; Parameter q(i); q(i) = 1; "
-        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "ZeD A\n")
+        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "A ZeD\n")  # see below
         self.assertEqual(list(context_to_dict(run_gams(program))["parameters"]["q"]["values"]), ["ZeD", "A"])
         self.assertEqual(context_to_dict(run_gams(program))["labels"], ["ZeD", "A"])
+        self.assertEqual(context_to_dict(run_gams(program))["sets"]["i"]["elements"], ["ZeD", "A"])
         with tempfile.TemporaryDirectory() as folder:
             run_gams(program + "execute_unload 'a.gdx', i, q;", base_dir=folder)
             with GdxFile(Path(folder, "a.gdx")) as gdx:
-                self.assertEqual(list(gdx.load_all()["i"].records), [("ZeD",), ("A",)])
-        with self.assertRaisesRegex(OpenGAMSError, "not ordered"):
-            run_gams(program + "q(i) = ord(i);")
+                self.assertEqual(list(gdx.load_all()["i"].records), [("A",), ("ZeD",)])
+
+    def test_no_reference_takes_the_order_of_a_set(self) -> None:
+        """UG_OrderedSets: texts are no labels. For references GAMS would refuse ord(i); sets keep the order of their data."""
+        for before in ("loop(j, display 'Total';);", "if((1), abort$0 'Total';);", "P('Total') = 3;",
+                       "File f; if((card(j) = 0), put f 'Total' /;);", "Scalar s ('Total') / 1 /;", "x.fx('total') = 1;"):
+            with self.subTest(before):
+                ctx = run_gams(f"""Parameter P(*); Variable x(*); Set j / 1 /; {before} Set i / a, total, b /;
+Parameter q(i), lag(i); P('Total') = 1;
+q(i) = ord(i); lag(i) = q(i-1); display i;""")
+                self.assertEqual(ctx.params["q"].values, {("a",): 1, ("total",): 2, ("b",): 3})
+                self.assertEqual(ctx.params["lag"].values, {("total",): 1, ("b",): 2})
+                if "('Total') =" not in before and "x.fx" not in before:
+                    self.assertIn("\na    ,    total,    b", generate_listing(ctx))
 
     def test_keys_that_look_the_same(self) -> None:
         """Labels may contain the dots and commas that join them (UG_SetDefinition, "Elements")."""
@@ -624,6 +661,22 @@ Model m / all /; solve m using mip min z;"""
             self.assertAlmostEqual(run_gams(text).solves[0].result.objective_value, best, msg=text)
             self.assertAlmostEqual(best, 4 if pair[1] == "A" else 3)  # the API ignores the case of labels, too
 
+    def test_gms_file_with_names_that_gams_does_not_allow(self) -> None:
+        c = Container()
+        i = Set(c, "my set", records=["a", "b"], description="two\nlines")
+        part, loop_ = Set(c, "my-set", records=["b"], domain=[i]), Set(c, "loop", records=["a"])
+        x, z = Variable(c, "x", "positive", [i]), Variable(c, "my model")
+        low, total = Equation(c, "a low one", [i]), Equation(c, "total")
+        for n, label in enumerate(i):
+            low[label] = x[label] >= n + 1
+        total[()] = z == Sum(x[label] for label in i)
+        for name in ("my model", "solve", "2nd model\nof two", "my set"):
+            text = Model(c, name, [low, total], "lp", "min", z).to_gams()
+            ctx = run_gams(text)
+            self.assertAlmostEqual(ctx.solves[0].result.objective_value, 3)
+            self.assertEqual({len(ctx.sets[s].elements) for s in ("my_set", "loop_")}, {2, 1}, text)
+            self.assertIn("* my_set = my set\n", text)
+
     def test_gms_file_is_complete(self) -> None:
         """A line may have 80,000 characters (UG_GAMSPrograms)."""
         c = Container()
@@ -663,6 +716,7 @@ class RefusedTest(unittest.TestCase):
             ("-3.8 to -0.1 by 1.4", 3, -1.0), ("3.4 downto 0.3 by 1.4", 3, 0.6), ("0 to 100 by 0.01", 10001, 100.0),
             ("0 to 2e-13 by 1e-13", 3, 2e-13), ("1e16 to 1e16 by 0.5", 1, 1e16), ("1e16 downto 1e16 by 0.5", 1, 1e16),
             ("0 to 1 by 0.1", 11, 1.0), ("1 downto 0 by 0.1", 11, 0.0), ("0 to 0.99999 by 0.1", 10, 0.9), ("2 to 1", 0, None),
+            ("-1e308 to 1e308 by 1e308", 3, 1e308), ("1e308 downto -1e308 by 1e308", 3, -1e308),
         ):
             with self.subTest(bounds):
                 params = run_gams(f"Scalar n /0/, k, last; option forLim = 20000; for(k = {bounds}, n = n + 1; last = k);").params
@@ -694,14 +748,18 @@ class RefusedTest(unittest.TestCase):
                 run.wait()
 
     def test_studio_stops_an_endless_loop(self) -> None:
-        """Nobody can press Ctrl-C there, so option forLim cannot raise the limit."""
-        for option in ("", "option forLim = 1000000000;"):
-            source = f"Scalar n /0/; {option} while(1, n = n + 1);"
-            _, answer = handle_run_request({"source": source})
-            self.assertIn("(100000), see option forlim", json.dumps(answer).lower())
-            for kind in ("lp", "json"):
-                _, answer = handle_export_request({"source": source, "format": kind})
-                self.assertIn("(100000), see option forlim", json.dumps(answer).lower())
+        """Nobody can press Ctrl-C there: all loops together have a limit, which option forLim cannot raise."""
+        with mock.patch("opengams.studio.server.MAX_LOOP_PASSES", 1000):
+            for loops in ("while(1, n = n + 1);", "option forLim = 1000000000; repeat(n = n + 1; until 0);",
+                          "loop((i,j), n = n + 1);", "for(k = 1 to 100, for(l = 1 to 100, n = n + 1));",
+                          "loop(i, while(n < 2000, n = n + 1));"):
+                source = f"Set i / 1*100 /; alias(i,j); Scalar n /0/, k, l; {loops}"
+                answers = [handle_run_request({"source": source})]
+                answers += [handle_export_request({"source": source, "format": kind}) for kind in ("lp", "json")]
+                for _, answer in answers:
+                    self.assertIn("exceed the limit of 1,000 passes", json.dumps(answer))
+                self.assertGreater(run_gams(source.replace("while(1,", "while(n < 5000,").replace("until 0", "until n > 5000"))
+                                   .params["n"].get(()), 1999)
         _, answer = handle_run_request({"source": "Scalar n /0/; option forLim = 9; while(1, n = n + 1);"})
         self.assertIn("(9)", json.dumps(answer))
 

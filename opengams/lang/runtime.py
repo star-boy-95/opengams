@@ -12,7 +12,7 @@ import sys
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import EvaluationError, ModelError, NotSupportedError, OpenGAMSError, SourceError
 from opengams.gdx.binary import write_gdx
@@ -293,19 +293,34 @@ class ExecutionContext:
     solves: list[SolveRecord] = field(default_factory=list)
     log: list[str] = field(default_factory=list)  # output of put_utility, execute and embedded code
     acronyms: list[str] = field(default_factory=list)
-    labels: dict[str, str] = field(default_factory=dict)  # in entry order: lower case -> spelling
+    # Lower case -> spelling: the elements of the data, in the order in which sets are visited, and all quoted labels
+    # of the program as well, in the order of their first occurrence, which is the order of the output
+    labels: dict[str, str] = field(default_factory=dict)
+    first_labels: dict[str, str] = field(default_factory=dict)
     names: dict[str, str] = field(default_factory=dict)  # of declared symbols: lower case -> spelling
     page_width: int = 32767  # of the listing
 
     def spell(self, key: Key) -> Key:
         """The labels of a key as GAMS shows them: in the spelling of their first occurrence."""
-        labels = self.labels
-        return tuple([labels.get(label, label) for label in key])
+        labels, others = self.labels, self.first_labels
+        return tuple([labels.get(label) or others.get(label, label) for label in key])
 
-    def ranking(self) -> Callable[[Sequence[str]], list[int]]:
-        """Sorts keys by the entry order of their labels, the first index varying slowest."""
-        ranks = {label: n for n, label in enumerate(self.labels)}
-        return lambda key: [ranks.get(label, len(ranks)) for label in key]
+    def spell_all(self, keys: Collection[Key]) -> list[Key]:
+        """The same for many keys of one symbol: an index position at a time, which is faster."""
+        names = self.first_labels | self.labels
+        if all(low == label for low, label in names.items()):
+            return list(keys)
+        columns = ([key[n] for key in keys] for n in range(len(next(iter(keys), ()))))
+        return list(zip(*[map(names.get, column, column) for column in columns])) or [()] * len(keys)
+
+    def in_order(self, keys: Collection[Key]) -> list[Key]:
+        """Keys of one symbol by the entry order of their labels, the first index varying slowest."""
+        ranks = {label: n for n, label in enumerate(self.first_labels | self.labels)}
+        keys, unknown = list(keys), len(ranks)
+        places = [0] * len(keys)  # one number for each key
+        for n in range(len(keys[0]) if keys else 0):
+            places = [place * (unknown + 1) + ranks.get(key[n], unknown) for place, key in zip(places, keys)]
+        return [keys[n] for n in sorted(range(len(keys)), key=places.__getitem__)]
 
     def full_name(self, item: Union[VariableIR, EquationIR]) -> str:
         """x(i,j) of a single variable or equation, as spelled in the program."""
@@ -404,7 +419,7 @@ class GAMSRuntime:
         self.allow_file_io = allow_file_io
         self.allow_exec = allow_exec
         self.gams_args = gams_args
-        self.max_passes = max_passes  # of a loop statement, whatever forLim says
+        self.max_passes, self._passes = max_passes, 0  # of all loop statements together, whatever forLim says
         self.filename = filename
         self._modes: Optional[ModeLog] = None
         self._had_skipped_solve = False
@@ -443,6 +458,9 @@ class GAMSRuntime:
         self._env = dict(program.env)
         self._source_labels = program.labels
         self.ctx.labels, self.ctx.names = self._labels, program.names()
+        for low, label in program.first_labels().items():  # after those of a program that ran before
+            self.ctx.first_labels.setdefault(low, label)
+        self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         for load in program.loads:
             self._loads.setdefault(load.name, []).append(load)
@@ -654,7 +672,7 @@ class GAMSRuntime:
     @property
     def _loop_limit(self) -> float:
         """Passes that a while, repeat or for statement may make; no limit by default."""
-        return min(self.max_passes, self.ctx.options.get("forlim", self._call_option(math.inf, 0, math.inf, "forlim")))
+        return self.ctx.options.get("forlim", self._call_option(math.inf, 0, math.inf, "forlim"))
 
     def _exec_while(self, stmt: ast.WhileStmt, env: IndexEnv) -> None:
         max_iters = self._loop_limit
@@ -671,6 +689,10 @@ class GAMSRuntime:
 
     def _run_body(self, body: list[ast.Statement], env: IndexEnv) -> bool:
         """Run one iteration; false after ``break``."""
+        self._passes += 1
+        if self._passes > self.max_passes:
+            raise EvaluationError(
+                f"the loops of the program exceed the limit of {self.max_passes:,.0f} passes", body[0].line if body else 0)
         try:
             for s in body:
                 self._exec_stmt(s, env)
@@ -721,13 +743,16 @@ class GAMSRuntime:
             step_val = -step_val
         # Steps to the end value. They are counted once, because neighbours of 1e16 are more than a step of 0.5 apart;
         # the tolerance is the rounding error of the three numbers, so that 0 to 100 by 0.01 reaches 100.
-        steps = (end_val - start_val) / step_val
+        span = end_val - start_val
+        steps = span / step_val if math.isfinite(span) else end_val / step_val - start_val / step_val
         size = (abs(start_val) + abs(end_val)) / abs(step_val)
         steps += min(4 * sys.float_info.epsilon * (size + 1), 1e-6)
         max_iters = self._loop_limit
         iters = 0
         while iters <= steps:
             cur = start_val + iters * step_val
+            if not math.isfinite(cur):  # only on the way
+                cur = 2 * (start_val / 2 + iters * (step_val / 2))
             iters += 1
             if iters > max_iters:
                 raise EvaluationError(
@@ -968,16 +993,19 @@ class GAMSRuntime:
         if isinstance(given, SetSymbol):
             if len(wanted) == 1:
                 wanted = [self._root_set_name(given.name)]
-            wanted = wanted * 2 if places[: len(wanted)] == places[len(wanted):] else []
+            wanted *= 2
         if type(out) is not type(given) or not wanted or len(places) != len(wanted) or any(
             place not in ("*", root) and root != "*" for place, root in zip(places, wanted)
+        ) or isinstance(given, SetSymbol) and any(
+            "*" not in pair and pair[0] != pair[1] for pair in zip(places, places[len(wanted) // 2:])
         ):
             raise EvaluationError(
                 f"option {out.name} > {given.name} lists permutations: {out.name!r} needs an index to count them, and then "
                 f"the indices of {given.name!r}, twice for a set. A projection is written with <, <= or >=", line)
         keys = sorted(given.elements if isinstance(given, SetSymbol) else given.values, key=self.rank)
         new: list[tuple[Key, Key]] = []
-        for number, order in zip(self.ctx.members(domain[0]), itertools.permutations(keys)):
+        numbers = self.universe().elements if domain[0] == "*" else self.ctx.members(domain[0])
+        for number, order in zip(numbers, itertools.permutations(keys)):
             for key, other in zip(keys, order):
                 new.append((number + key + (other if isinstance(out, SetSymbol) else ()), other))
                 self._validate_key(out.name, out.domain, new[-1][0], line)
@@ -2548,8 +2576,8 @@ class GAMSRuntime:
                 table = self._attribute_table(symbol, attr, line)
                 if attr in DERIVED_ATTRS and symbol.domain and not default:
                     table = {k: value for k, value in table.items() if value}
-            if not symbol.domain:
-                return DisplayRecord(line, label, table.get((), 0.0), 0, kind, text)
+            if not symbol.domain and table:
+                return DisplayRecord(line, label, table[()], 0, kind, text)
             return DisplayRecord(
                 line, label, dict(table), self._domain_expanded_dim(symbol.domain, line), kind, text, default)
 

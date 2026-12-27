@@ -122,7 +122,7 @@ class GAMSParser:
         self.files: set[str] = set()
         self.functions: dict[str, str] = {}  # declared name -> library.function
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
-        self.literals: dict[str, str] = {}  # quoted labels in references: lower case -> spelling
+        self.literals: list[tuple[tuple[int, int], str]] = []  # line and column of quoted labels in references
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
         for index, token in enumerate(tokens):
@@ -233,7 +233,8 @@ class GAMSParser:
             modes=self.pre.modes,
             loads=self.pre.loads,
             env=self.pre.env,
-            labels=lambda: self.pre.labels(self.literals),
+            labels=self.pre.labels,
+            first_labels=lambda: self.pre.first_labels(self.literals),
             names=self.pre.names,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
@@ -545,7 +546,7 @@ class GAMSParser:
 
         ``in_list``: of declarations, where what cannot be meant as an assignment is a name with its text.
         """
-        start = self.pos
+        start, literals = self.pos, len(self.literals)
         self.pos = start if at is None else at
         try:
             self.skip_newlines()
@@ -562,6 +563,7 @@ class GAMSParser:
         except SourceError:
             complete = False
         self.pos = start
+        del self.literals[literals:]
         if complete:
             raise ParseError(f"missing ';' before {first.value!r}", first.line, first.col)
 
@@ -1944,7 +1946,7 @@ class GAMSParser:
         # Quoted literal label like 'seattle' or "new-york"
         if tok.kind == "STRING":
             self.advance()
-            self.literals.setdefault(tok.value.rstrip().lower(), tok.value.rstrip())
+            self.literals.append(((tok.line, tok.col), tok.value.rstrip()))
             return ast.IndexArg(
                 line=tok.line,
                 expr=ast.StringLit(line=tok.line, value=tok.value.rstrip().lower()),

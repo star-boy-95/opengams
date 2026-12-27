@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from itertools import chain, groupby
-from typing import Any, Callable, Mapping, Sequence, TypeVar
+from typing import Any, Mapping, Optional, Sequence, TypeVar
 
 from opengams._version import __version__
 from opengams.gdx.model import is_eps, is_na
@@ -78,8 +78,10 @@ def _cell(val: float, acronyms: Sequence[str]) -> str:
 
 def _in_order(ctx: ExecutionContext, items: Sequence[_Single]) -> list[_Single]:
     """Single variables or equations by symbol, each in the order of its labels."""
-    rank, blocks = ctx.ranking(), {name: n for n, name in enumerate(dict.fromkeys(i.symbol for i in items))}
-    return sorted(items, key=lambda item: (blocks[item.symbol], rank(item.indices)))
+    blocks: dict[str, dict[Any, _Single]] = {}
+    for item in items:
+        blocks.setdefault(item.symbol, {})[item.indices] = item
+    return [block[key] for block in blocks.values() for key in ctx.in_order(block)]
 
 
 def _label(ctx: ExecutionContext, rec: DisplayRecord) -> str:
@@ -95,7 +97,9 @@ def _format_eq_expr(eq: Any, var_names: list[str]) -> str:
     return expr_txt
 
 
-def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
+def generate_listing(
+    ctx: ExecutionContext, max_eq_preview: int = 50, displays: Optional[list[list[str]]] = None
+) -> str:
     """Render a classic GAMS-style .lst listing report."""
     lines: list[str] = []
 
@@ -110,7 +114,7 @@ def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
         lines.extend(_format_solve_record(sr, ctx, idx, max_eq_preview))
 
     if ctx.displays:
-        lines += ["E x e c u t i o n", "", "", *chain.from_iterable(_format_displays(ctx)), ""]
+        lines += ["E x e c u t i o n", "", "", *chain.from_iterable(displays or _format_displays(ctx)), ""]
 
     return "\n".join(lines)
 
@@ -228,7 +232,7 @@ def _format_displays(ctx: ExecutionContext) -> list[list[str]]:
             now, shown = "text", rec.data
         elif isinstance(rec.data, (int, float)):
             number = _number(float(rec.data), rec.decimals, ctx.acronyms)
-            now, shown = "scalar", f"{f'{rec.kind} {_label(ctx, rec)} '.lstrip():<31}={number:>13}{text}"
+            now, shown = "scalar", f"{f'{rec.kind} {_label(ctx, rec)} '.lstrip():<31}= {number:>12}{text}"
         else:
             now, shown = "data", f"{rec.kind} {_label(ctx, rec)}{text}"
         if rec.follows and now != "data" and before in ("text", "scalar"):
@@ -246,7 +250,7 @@ def _format_displays(ctx: ExecutionContext) -> list[list[str]]:
 
 def _format_data(ctx: ExecutionContext, rec: DisplayRecord) -> list[str]:
     """The elements of a set, or the values other than the default one, as a list or as tables."""
-    default, rank = rec.default, ctx.ranking()
+    default = rec.default
     if isinstance(rec.data, list):
         cells = {key: "YES" for key in rec.data}
         nothing = "( EMPTY )"
@@ -255,10 +259,10 @@ def _format_data(ctx: ExecutionContext, rec: DisplayRecord) -> list[str]:
             key: _number(float(val), rec.decimals, ctx.acronyms)
             for key, val in rec.data.items() if val != default or is_eps(val)
         }
-        nothing = f"( ALL{_number(default or 0.0, 3):>12} )"
+        nothing = "( EMPTY )" if default is None else f"( ALL{_number(default, 3):>12} )"
     if not cells:
         return [" " * 54 + nothing]
-    keys = sorted(cells, key=rank)
+    keys = ctx.in_order(cells)
     dim = len(keys[0])
     rows, columns = rec.layout or ((0, 0) if dim == 1 else (min(dim - 1, 2), 1))
     if not rows:
@@ -270,7 +274,7 @@ def _format_data(ctx: ExecutionContext, rec: DisplayRecord) -> list[str]:
             lines += [""] * bool(lines) + [
                 "  ".join(f"INDEX {n} = {label}" for n, label in enumerate(ctx.spell(page), start=1)), ""]
         if columns:
-            lines += _format_table(ctx, list(group), cells, split, split + rows, rec.width, rank)
+            lines += _format_table(ctx, list(group), cells, split, split + rows, rec.width)
         else:  # no index left for the headings: a value per line
             shorter = {key[split:]: cells[key] for key in group}
             lines += _format_list(ctx, list(shorter), shorter, 1, isinstance(rec.data, list))
@@ -279,7 +283,7 @@ def _format_data(ctx: ExecutionContext, rec: DisplayRecord) -> list[str]:
 
 def _aligned(ctx: ExecutionContext, keys: Sequence[Sequence[str]]) -> list[str]:
     """The labels of each key joined by dots, every index position in a width of its own."""
-    spelled = [ctx.spell(tuple(key)) for key in keys]
+    spelled = ctx.spell_all(keys)
     widths = [max(map(len, labels)) for labels in zip(*spelled)]
     return [".".join(label.ljust(width) for label, width in zip(key, widths)) for key in spelled]
 
@@ -299,30 +303,33 @@ def _format_list(
 
 def _format_table(
     ctx: ExecutionContext, keys: Sequence[Sequence[str]], cells: Mapping[Any, str], first: int, last: int, width: int,
-    rank: Callable[[Sequence[str]], list[int]],
 ) -> list[str]:
     """A table with the index positions from ``first`` up to ``last`` in the rows and the others in the headings."""
-    rows = {row: n for n, row in enumerate(dict.fromkeys(key[first:last] for key in keys))}
-    columns = sorted({key[last:] for key in keys}, key=rank)
+    in_rows, in_columns = [key[first:last] for key in keys], [key[last:] for key in keys]
+    rows = {row: n for n, row in enumerate(dict.fromkeys(in_rows))}
+    columns = ctx.in_order(set(in_columns))
+    pitch = max(width + 2, max(map(len, map(cells.__getitem__, keys))) + 1)  # a long acronym makes the columns wider
     names = _aligned(ctx, list(rows))
     margin = len(names[0])
-    headings = [ctx.spell(column) for column in columns]
+    headings = ctx.spell_all(columns)
     if all(len(".".join(heading)) <= width for heading in headings):
         headings = [(".".join(heading),) for heading in headings]
     cut = [[label if len(label) <= width else label[:width - 1] + "~" for label in heading] for heading in headings]
-    step = max((ctx.page_width - margin) // (width + 2), 1)
-    blocks: list[dict[int, str]] = [{} for _ in range(0, len(columns), step)]  # the lines of each row
+    step = max((ctx.page_width - margin) // pitch, 1)
+    blocks: list[dict[int, list[str]]] = [{} for _ in range(0, len(columns), step)]  # the cells of each row
     places = {column: divmod(n, step) for n, column in enumerate(columns)}
-    for key in keys:
-        (block, place), row = places[key[last:]], rows[key[first:last]]
-        line = blocks[block].get(row, names[row])
-        blocks[block][row] = f"{line:<{margin + place * (width + 2)}}{cells[key]:>{width + 2}}"
+    blank = " " * pitch
+    for key, in_row, in_column in zip(keys, in_rows, in_columns):
+        (block, place), row = places[in_column], rows[in_row]
+        line = blocks[block].setdefault(row, [names[row]])
+        line += [blank] * (place + 1 - len(line))
+        line.append(cells[key].rjust(pitch))
     lines: list[str] = []
     for at, block_lines in enumerate(blocks):  # what does not fit on the page goes below, marked by a plus
         for n in range(len(cut[0])):
             head = "   +".ljust(margin) if at and not n else " " * margin
-            lines.append((head + "".join(f"{labels[n]:>{width + 2}}" for labels in cut[at * step:(at + 1) * step])).rstrip())
-        lines += ["", *block_lines.values(), ""]
+            lines.append((head + "".join(f"{labels[n]:>{pitch}}" for labels in cut[at * step:(at + 1) * step])).rstrip())
+        lines += ["", *map("".join, block_lines.values()), ""]
     return lines[:-1]
 
 
@@ -339,20 +346,24 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
             return ctx.acronyms[acronym_number(v) - 1]
         return 0.0 if v == 0.0 else v
 
-    rank = ctx.ranking()
-
     def _name(name: str) -> str:
         return ctx.names.get(name, name)
 
     def _joined(keys: Sequence[Any]) -> list[str]:
         """Labels joined by dots, quoted where keys such as a.b, c and a, b.c would look the same."""
-        spelled = [ctx.spell(key) for key in keys]
+        spelled = ctx.spell_all(keys)
         return distinct(spelled, ".".join, lambda key: ".".join(map(quoted_label, key)))
+
+    in_order: dict[tuple[Any, ...], tuple[list[Any], list[Any], list[str]]] = {}
 
     def _by_label(values: Mapping[Any, Any]) -> dict[str, Any]:
         """Values in the order and spelling of the listing."""
-        keys = sorted(values, key=rank)
-        return {name: _safe_float(values[k]) for name, k in zip(_joined(keys), keys)}
+        given = list(values)
+        known = in_order.get((len(given), *given[:1]))
+        if known is None or known[0] != given:  # often the initial data, the data and a display have the same keys
+            keys = ctx.in_order(given)
+            known = in_order[(len(given), *given[:1])] = given, keys, _joined(keys)
+        return {name: _safe_float(values[k]) for name, k in zip(known[2], known[1])}
 
     def _serialize_params(pmap: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -387,7 +398,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         _name(name): {
             "description": s.description,
             "domain": [_name(d) for d in s.domain],
-            "elements": _joined(s.elements),
+            "elements": _joined(ctx.in_order(s.elements)),
         }
         for name, s in ctx.sets.items()
     }
@@ -464,11 +475,12 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
         })
 
     displays_out = []
-    for d, shown in zip(ctx.displays, _format_displays(ctx)):
+    texts = _format_displays(ctx)
+    for d, shown in zip(ctx.displays, texts):
         if isinstance(d.data, dict):
             data_val: Any = _by_label(d.data)
         elif isinstance(d.data, list):
-            data_val = _joined(sorted(d.data, key=rank))
+            data_val = _joined(ctx.in_order(d.data))
         elif isinstance(d.data, float):
             data_val = _safe_float(d.data)
         else:
@@ -477,11 +489,11 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
 
     return {
         "title": ctx.title,
-        "labels": list(ctx.labels.values()),  # in entry order
+        "labels": list((ctx.first_labels | ctx.labels).values()),  # in entry order
         "sets": sets_out,
         "parameters": params_out,
         "initial_parameters": initial_params_out,
         "solves": solves_out,
         "displays": displays_out,
-        "listing": generate_listing(ctx),
+        "listing": generate_listing(ctx, displays=texts),
     }

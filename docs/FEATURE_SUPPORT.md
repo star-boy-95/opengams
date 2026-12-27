@@ -138,7 +138,7 @@ An attribute `m.x` counts before the option `x`; assigning `NA` returns to the o
 | `lp`, `mip`, `rmip`, `nlp`, `dnlp`, `qcp`, `cns`, `mcp`, `minlp`, `miqcp`, `rminlp`, `rmiqcp`, `solver` | option | Choose the solver; `default` returns to the automatic choice. `emp`, `mpec` and `rmpec` are accepted, but those model types are not supported |
 | `seed`, `execSeed` | option | Start the random numbers. `execSeed` can be assigned and read, too |
 | `strictSingleton`, `clear`, `kill`, `a < b`, `a <= b`, `a > b`, `a >= b`, `a(i:j)` | option | As in GAMS (projection, aggregation, permutation, and set index matching) |
-| `forLim` | option | Limit of `while`, `for` and `repeat`, also as `--gams-arg forLim=n`; none unless set, at most 100,000 in Studio. A loop that exceeds it ends the program (GAMS counts an error and goes on). As in GAMS, `resLim` does not stop loops; Ctrl-C does |
+| `forLim` | option | Limit of `while`, `for` and `repeat`, also as `--gams-arg forLim=n`; none unless set. In Studio all loops of a program together may make 1,000,000 passes. A loop that exceeds it ends the program (GAMS counts an error and goes on). As in GAMS, `resLim` does not stop loops; Ctrl-C does |
 | `decimals`, `dispWidth`, `name:d`, `name:d:r:c` | option | Layout of the `display` statements that follow. `--gams-arg pageWidth=n` (72 to 32767) limits the lines |
 | `checkErrorLevel` | option | `execute` with a return code other than 0 is an error |
 | `integer1`–`integer5`, `real1`–`real5` | both | Stored |

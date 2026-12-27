@@ -45,7 +45,7 @@ def _parse_num(val: Any) -> Optional[float]:
 
 def _in_order(ctx: ExecutionContext, keys: Iterable[tuple[str, ...]]) -> list[tuple[str, ...]]:
     """Keys in the entry order of their labels, as in the listing."""
-    return sorted(sorted(keys), key=ctx.ranking())
+    return ctx.in_order(sorted(keys))
 
 
 def _var_record_keys(ctx: ExecutionContext, sym: VarSymbol) -> list[tuple[str, ...]]:
@@ -98,12 +98,13 @@ def context_to_ogdx_dict(
     for name, sym in ctx.params.items():
         if want is not None and name not in want:
             continue
+        ordered = ctx.in_order(sym.values)
         entries = [
             {
-                "key": list(ctx.spell(k)),
+                "key": list(k),
                 "value": 0.0 if (eps_to_zero and is_eps(v)) else (_clean_num(v) if v else "EPS"),
             }
-            for k, v in ((k, sym.values[k]) for k in sorted(sym.values, key=ctx.ranking()))
+            for k, v in zip(ctx.spell_all(ordered), map(sym.values.__getitem__, ordered))
         ]
         payload["parameters"][ctx.names.get(name, name)] = {
             "domain": flat(sym.domain),
@@ -491,8 +492,9 @@ def export_symbol_csv(ctx: ExecutionContext, symbol_name: str) -> str:
         p = ctx.params[name]
         headers = list(p.domain) + ["value"]
         writer.writerow(headers)
-        for k, v in ((k, p.values[k]) for k in sorted(p.values, key=ctx.ranking())):
-            writer.writerow(list(ctx.spell(k)) + [v or "EPS"])
+        keys = ctx.in_order(p.values)
+        for k, shown in zip(keys, ctx.spell_all(keys)):
+            writer.writerow([*shown, p.values[k] or "EPS"])
         return buf.getvalue()
 
     if name in ctx.vars:

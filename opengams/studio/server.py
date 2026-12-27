@@ -30,7 +30,7 @@ from opengams.solvers.registry import DEFAULT_REGISTRY
 STATIC_DIR = Path(__file__).parent / "static"
 SESSION_TOKEN_PLACEHOLDER = "__OPENGAMS_SESSION_TOKEN__"
 MAX_REQUEST_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB
-MAX_LOOP_PASSES = 100_000  # nobody can press Ctrl-C on the page, so endless loops end by themselves
+MAX_LOOP_PASSES = 1_000_000  # in all; nobody can press Ctrl-C on the page, so endless loops end by themselves
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 

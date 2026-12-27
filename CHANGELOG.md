@@ -22,7 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`display` follows the layout of the GAMS User's Guide**:
   - `option decimals`, `option a:d` and `option a:d:r:c` count from their place in the program on. The last `option decimals` used to apply to all displays, and `a:d:r:c` had no effect.
   - A number that would show as zero or needs more than 11 characters is shown with an exponent: `1.300000E-4`, not `0.000`. Only an exact zero shows as `0.000`.
-  - Rows and columns are in the entry order of the labels (`t1, t2, t10`, not `t1, t10, t2`), and labels and symbols are spelled as where they first occur (`Seattle`, not `seattle`).
+  - Rows and columns are in the entry order of the labels (`t1, t2, t10`, not `t1, t10, t2`), and labels and symbols are spelled as where they first occur (`Seattle`, not `seattle`). A label that first occurs in a reference such as `p('t2') = 1;` counts from there; loops and `ord` still follow the data of the sets.
   - One-dimensional data is a list (`a 1.000,    b 2.000`); data with three or more dimensions is shown as tables, with `INDEX 1 = a` above from four dimensions on.
   - Headings are cut to `dispWidth` (10 to 31) with a `~`. `--gams-arg pageWidth=80` limits the lines; without it they can be 32767 characters long, as in GAMS.
   - Elements with the default value are left out; data without any other value shows `( EMPTY )` or `( ALL       0.000 )`.
@@ -30,12 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **JSON output, Studio, OGDX JSON and CSV** use the same order and spelling: `"Need"` instead of `"need"` for a parameter declared as `Need`. OGDX files load as before. Labels in the keys of the JSON output are still joined by dots; only where two keys would be the same, they have quotes: `'a'.'b.c'` and `'a.b'.'c'`, of which one used to be lost. The same holds for names such as `X('a','b,c')`.
 - **`execute_unload`** writes the names of symbols as declared, and `.tl` and GDX files keep the spelling of labels that only occur in references (`p('Zed') = 1;`). Reading ignores case; order and values are the same.
 - **LP and MPS files have the names of the model**, such as `x(seattle,topeka)` instead of `v3`. Blanks and other characters that the format does not allow become `_`, and names that could be read as a keyword or a number (`bounds`, `free`, `rhs`, `e3`) are still written as `v3` or `r3`; a table in the comments at the top gives the real ones. `Model.to_gams()` writes `x('seattle','topeka')`; equations, which GAMS cannot define for a single label, are called `supply_seattle`, with a table as well.
-- **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio the limit of 100,000 remains, and `option forLim` can only lower it.
+- **Loops have no limit of 100,000 passes any more**, as in GAMS: an endless loop runs until Ctrl-C, or up to `option forLim` or the new `--gams-arg forLim=n`. In Studio all loops of a program together, `loop` included, may make 1,000,000 passes, whatever `option forLim` says; the limit used to be 100,000 for each `while`, `repeat` and `for`.
 
 ### Fixed
 
 - **`for` loops** compute the number of passes once from the start, the end and the step: `for(k = 0 to 100 by 0.01, ...)` reaches 100, and steps smaller than 1e-12 count. The counter is start + n * step, without the rounding errors of repeated additions.
-- `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, and made one variable of the labels `'a'` and `'a '`.
+- `Model.to_gams()` left out the terms after the 10,000th of an equation, wrote right-hand sides below 1e-15 as 0, made one variable of the labels `'a'` and `'a '`, and wrote names of models and sets that GAMS cannot read, such as `my model`.
 - `$offOrder` had no effect: `ord`, lags and leads on unordered sets were refused.
 - **`option a(i,j:k)`** matched `k` anew for every `i`. It now matches the pairs `i.j`, from left to right, as documented: `i2.j1.k4` instead of `i2.j1.k1`.
 

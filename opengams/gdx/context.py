@@ -131,7 +131,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         return GdxSymbol(name, "alias", 1, alias_of=ctx.resolve_set_name(name))
 
     def spell(key: Key) -> Key:
-        return tuple([labels.get(label, label) for label in key])
+        return tuple([labels.get(label) or ctx.first_labels.get(label, label) for label in key])
 
     if name in ctx.sets:
         elements = ctx.sets[name]
