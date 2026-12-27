@@ -465,7 +465,7 @@ class PutTests(unittest.TestCase):
         for source, message in (
             ("f.pw = 8; put \"Let's try this.\";", "overflow"),
             ("f.nd = 30;", "Invalid value"),
-            ("f.nr = 4;", "Invalid value"),
+            ("f.nr = 5;", "Invalid value"),
             ("f.ws = 3;", "cannot be set"),
             ("f.pw = 5; put @9 'a';", "page width"),
             ("put a:(-1);", "Invalid put field width"),

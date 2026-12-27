@@ -385,7 +385,7 @@ class OrderTest(LoadCase):
                 self.assertEqual(json.load(again)["sets"]["k"]["elements"], [["a"], ["b"], ["c"]])
 
     def test_load_ogdx_keeps_zeros_and_fixed_values_in_their_place(self):
-        self.write("Binary Variable x(*); x.fx('a') = 0; x.fx('b') = 1;", "x")
+        self.write("Set i / a, b /; Binary Variable x(*); x.fx('a') = 0; x.fx('b') = 1;", "x")
         ctx = ExecutionContext()
         load_ogdx(ctx, self.path("data.json"))
         x = ctx.vars["x"]

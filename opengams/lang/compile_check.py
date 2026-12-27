@@ -429,10 +429,8 @@ class Checker:
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
             if kind == "project":
-                if value[0] != ">=":  # "<" and "<=" project onto the left side, ">" stores permutations there
-                    self._assigned(name, stmt.line)
-                if value[0] in (">", ">="):  # OpenGAMS also reads ">" as a projection onto the right side
-                    self._assigned(value[1], stmt.line)
+                # "<" and "<=" project onto the left side, ">" stores permutations there
+                self._assigned(value[1] if value[0] == ">=" else name, stmt.line)
             elif kind == "match" or name in ("clear", "kill") and isinstance(value, str):
                 target = name if kind == "match" else value.lower().partition(".")[0]
                 if target in self.symbols or target in self.aliases:

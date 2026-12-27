@@ -138,6 +138,13 @@ class NoDataTests(Case):
                 self.assertEqual(self.value(source), 0)
         self.refused("Scalar a, r; r = a; a = 1;", "error 141")
 
+    def test_option_that_stores_permutations(self):
+        """UG_OptionStatement: "option all > a" gives values to the left side only, "option a >= b" to the right side."""
+        head = "Set n / 1*2 /, i / a, b /; Parameter q(n,i), p(i), r;\n"
+        self.refused(head + "option q > p;\nr = sum(i, p(i));", "'p'", "error 141", line=3)
+        self.assertEqual(self.value(head + "p(i) = ord(i); option q > p; r = q('2','a');"), 2)
+        self.assertEqual(self.value(head + "q('1',i) = 3; option q >= p; r = sum(i, p(i));"), 6)
+
     def test_implicit_assignment_around_the_solve(self):  # UG_DollarControlOptions, "$onImplicitAssign"
         source = "Scalar a, r; Variable z; Equation e; e.. z =e= a + 2; Model m / e /;\n"
         self.assertEqual(self.value(source + "$onImplicitAssign\nSolve m using lp min z;\n$offImplicitAssign\nr = z.l;"), 2)
