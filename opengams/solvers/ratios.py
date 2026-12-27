@@ -35,6 +35,13 @@ class _Constraint:
         )
 
 
+class _WrongSign(_Unproven):
+    """The candidate active set includes inequalities whose multipliers have the wrong signs."""
+
+    def __init__(self, rows: list[_Constraint]) -> None:
+        self.rows = rows
+
+
 def _normalize(problem: OptimizationProblem) -> tuple[_Model, list[_Constraint], dict[int, Q]]:
     """Replace each variable u of the common denominator D with u/D. Its new denominator is 1.
 
@@ -261,6 +268,9 @@ def _stationary_point(
     _positive(h, -1, gap, len(active), deadline)
     if any(x[i] <= radius for i in weights):
         raise _Unproven
+    wrong = [row for row, v in zip(active, dual) if row.sign * v < -radius]
+    if wrong:
+        raise _WrongSign(wrong)
     if any(row.sign and row.sign * v <= radius for row, v in zip(active, dual)):
         raise _Unproven
     for row in rows:
@@ -282,7 +292,8 @@ def prove(problem: OptimizationProblem, result: SolveResult, deadline: float) ->
         or not all(map(math.isfinite, result.primal))
     ):
         return None
-    steps = min(6, int(problem.options.get("iterlim", 100000)) // 20)
+    limit = int(problem.options.get("iterlim", 100000)) // 20
+    steps = min(6, limit)
     if steps < 1 or deadline - time.perf_counter() < 0.5:
         return None
     model, rows, weights = _normalize(problem)
@@ -310,7 +321,19 @@ def prove(problem: OptimizationProblem, result: SolveResult, deadline: float) ->
             active.append(row)
     if len(active) > n or time.perf_counter() >= deadline:
         raise _Unproven
-    dual = _stationary_point(model, weights, rows, active, cols, x, result, steps, deadline)
+    start, before = x.copy(), result.iterations
+    try:
+        dual = _stationary_point(model, weights, rows, active, cols, x, result, steps, deadline)
+    except _WrongSign as invalid:
+        # A small coefficient can make a slack look small far from a bound.
+        # Try once without those inequalities. They must now hold strictly
+        # throughout the new enclosure, just like every other inactive row.
+        steps = min(6, limit - (result.iterations - before))
+        if steps < 1:
+            raise
+        active = [row for row in active if row not in invalid.rows]
+        x = start
+        dual = _stationary_point(model, weights, rows, active, cols, x, result, steps, deadline)
     # Choose the original scale if possible. Both ends of the interval
     # coincide when a pair of opposite bounds is active.
     scale = min(

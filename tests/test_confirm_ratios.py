@@ -21,7 +21,7 @@ def fit(objective="sqr(x-1) + sqr(y-0.25)", extra="", ratio="(u*x-v*x)/(u+v)"):
 
 
 def point(problem, x=1, y=0.25, u=2.5, v=1.5):
-    values = {"x": x, "y": y, "u": u, "v": v, "z": 0}
+    values = {"x": x, "y": y, "u": u, "v": v, "z": 0, "w": 0}
     return SolveResult(
         "ipopt",
         SolveStatus.TERMINATED_BY_SOLVER,
@@ -51,6 +51,36 @@ class RatioTests(unittest.TestCase):
         # The two rows have identical derivatives but inconsistent constants.
         problem = fit(extra="Equation singular; singular.. y - 0.25*x =e= (u*x-v*x)/(u+v)-0.25*x+1e-4;")
         self.assertIsNone(confirm.confirm_result(problem, point(problem), 0.1))
+
+    def test_a_small_slope_is_not_a_stationary_point(self):
+        # A local step cap would miss a large gain on w. The root enclosure
+        # instead needs a nonsingular system and a root within its radius.
+        for bounds in ("", "w.lo=-1e12; w.up=1e12;"):
+            problem = fit("sqr(x-1) + sqr(y-0.25) + 1e-8*w", bounds)
+            self.assertIsNone(confirm.confirm_result(problem, point(problem), 0.1))
+        for coefficient in ("1e-12", "1e-16"):
+            problem = fit(f"sqr(x-1) + sqr(y-0.25) + {coefficient}*sqr(w-1e8)")
+            result = confirm.confirm_result(problem, point(problem), 0.1)
+            # At machine precision the estimated gap can be too large for
+            # the integer check. A refusal is safe, a local step is not.
+            if result is None:
+                self.assertEqual(coefficient, "1e-16")
+                continue
+            self.assertEqual(result.primal[next(v.col for v in problem.variables if v.symbol == "w")], 1e8)
+            self.assertEqual(result.objective_value, 0)
+
+    def test_a_small_row_can_suggest_an_inactive_inequality(self):
+        problem = fit(extra="Equation small; small.. 1e-4*y =g= 2.4e-5;")
+        # A first attempt at y = 0.24 has a negative multiplier. The second
+        # attempt must certify strict slack and charge both sets of iterations.
+        result = confirm.confirm_result(problem, point(problem, x=1.001), 0.1)
+        self.assertIsNotNone(result)
+        self.assertAlmostEqual(result.primal[next(v.col for v in problem.variables if v.symbol == "y")], 0.25)
+        self.assertGreater(result.iterations, 18)
+        limited = replace(problem, options={"iterlim": 20})
+        refused = point(limited, x=1.001)
+        self.assertIsNone(confirm.confirm_result(limited, refused, 0.1))
+        self.assertEqual(refused.iterations, 18)
 
     def test_saddles_and_singular_or_undefined_rows(self):
         for objective in ("sqr(x)+sqr(y)", "sqr(x)+sqr(y-1)", "sqr(x)+sqr(y-1e-9)"):
@@ -101,7 +131,7 @@ class RatioTests(unittest.TestCase):
 
     def test_no_proof_past_a_limit_or_after_an_error(self):
         problem = fit()
-        for options in ({"reslim": 0.1}, {"iterlim": 0}):
+        for options in ({"reslim": 0.1}, {"iterlim": 0}, {"ipopt_options": {"max_iter": 0}}):
             self.assertIsNone(confirm.confirm_result(replace(problem, options=options), point(problem), 0.1))
         with mock.patch.object(ratios, "_positive", side_effect=RuntimeError):
             refused = point(problem, x=1.001)
