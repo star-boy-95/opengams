@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - CNS solution checks now skip Decimal arithmetic when interval bounds prove feasibility at the existing tolerances. Refs #90.
 - [Phase profiling](docs/PROFILING.md) for GAMS files, library models and MANAGE, plus a public three-year CNS benchmark with a paired CI timing check. Refs #88.
+- Python API [function definitions](docs/GETTING_STARTED.md#changing-prices-and-sets-between-solves) read current data at every solve. OpenGAMS-created dictionaries for bounds, levels, marginals and parameter records now use one lowercase tuple per key (#115).
 
 ### Fixed
 
