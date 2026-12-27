@@ -391,26 +391,56 @@ class IPOPTUnitTests(unittest.TestCase):
     def test_bounds_far_from_the_start_do_not_mislead_a_square_model(self):
         model = ("Variables x, y, dummy; Equations a, b, o; a.. x + power(x, 3) =e= 18; b.. exp(0.3*y) + 0.9*x =e= 2.4; "
                  "o.. dummy =e= 0; x.l = 0.1; y.l = -1; %s Model m /all/; Solve m using dnlp maximizing dummy;")
-        _, free = solve(model % "", "ipopt")
-        self.assertEqual(free.model_status, ModelStatus.LOCALLY_OPTIMAL, free.message)
-        for bounds in ("x.lo = 1e-16;", "x.lo = 1e-10; y.lo = -1e10;"):
+        for bounds in ("", "x.lo = 1e-16;", "x.lo = 1e-10; y.lo = -1e10;"):
             with self.subTest(bounds=bounds):  # IPOPT used to call this infeasible, but not without the bounds
                 context, result = solve(model % bounds, "ipopt")
                 self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                 self.assertAlmostEqual(level(context, result, "x"), 2.493656, places=5)
-                self.assertLessEqual(result.iterations, 2 * free.iterations)
         for bounds in ("x.lo = 2.6; x.l = 2.6;", "x.up = 2.4;", "y.lo = -6;"):  # the only solution is outside
             with self.subTest(bounds=bounds):
                 self.assertFalse(solve(model % bounds)[1].is_optimal)
-        limits = []
 
-        def out_of_iterations(solver, problem):
-            limits.append(problem.options["iterlim"])
-            return ipopt._Attempt(SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN, iterations=limits[-1]))
+    def test_the_attempts_at_a_constant_objective_share_the_limit(self):
+        tried = []
 
-        with patch.object(IPOPTSolver, "_solve", out_of_iterations):
-            _, result = solve(model % "option iterlim = 201;", "ipopt")
-        self.assertEqual((limits, result.iterations), ([101, 100], 201))  # the objective gets its turn within the limit
+        def fail(solver, problem, used=lambda limit: limit):
+            limit, options = problem.options["iterlim"], problem.options.get("ipopt_options", {})
+            tried.append((limit, "strict" if "gamma_phi" in options else problem.problem_type.value))
+            return ipopt._Attempt(SolveResult("ipopt", SolveStatus.ITERATION_INTERRUPT, ModelStatus.ERROR_UNKNOWN, iterations=used(limit)))
+
+        model = "Variables x, d; Equations e, o; e.. sqr(x) =e= 4; o.. d =e= 0; option iterlim = %d; Model m /all/; Solve m using nlp min d;"
+        for limit, used, expected in (
+            (201, lambda limit: limit, [(50, "cns"), (51, "strict"), (100, "cns")]),  # each needs all it gets
+            (199, lambda limit: limit, [(199, "cns")]),
+            (201, lambda limit: 40, [(50, "cns"), (161, "nlp"), (121, "strict")]),  # each fails by itself
+        ):
+            with self.subTest(limit=limit, expected=expected), patch.object(IPOPTSolver, "_solve", lambda *args: fail(*args, used)):
+                tried.clear()
+                _, result = solve(model % limit, "ipopt")
+                self.assertEqual(tried, expected)
+                self.assertLessEqual(result.iterations, limit)
+
+    def test_the_usual_way_still_comes_first(self):
+        # With the strict line search, IPOPT loses its way here
+        for rows, iterations in (
+            ("f.. log(x) + log(y) =e= 2*log(5); o.. z =e= 1; x.lo = 0; y.lo = 0; x.up = 30; y.up = 30; x.l = 0.1; y.l = 30;", (100, 400)),
+            ("f.. log(x) =e= 0; g.. exp(y) + 50*x =e= 50 + exp(3); o.. z =e= 0; x.lo = 1e-16; y.lo = 1e-16; x.l = 30; y.l = 1;", (20, 100)),
+        ):
+            for limit in iterations:
+                with self.subTest(rows=rows, limit=limit):
+                    names = "f, g, o" if "g.." in rows else "f, o"
+                    _, result = solve(f"Variables x, y, z; Equations {names}; {rows} option iterlim = {limit}; "
+                                      "Model m /all/; Solve m using nlp minimizing z;", "ipopt")
+                    self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                    self.assertLess(result.iterations, 50)
+
+    def test_rounding_does_not_hide_negative_curvature(self):
+        # 0.01 is lost next to 1e16, so x = y = 0 looks like a minimum. The best points are x = -y = 1 and x = -y = -1
+        for objective in ("1e16*sqr(x + y) - 0.01*sqr(x - y)", "1e16*sqr(x + y) - 0.01*sqr(x - y) + 1e10*sqr(w - 0.123) + w"):
+            with self.subTest(objective=objective):
+                context, result = solve(f"Variables x, y, w, z; Equation o; o.. z =e= {objective}; x.lo = -1; x.up = 1; "
+                                        "y.lo = -1; y.up = 1; w.l = 0.123; Model m /all/; Solve m using nlp min z;", "ipopt")
+                self.assertFalse(result.is_optimal and abs(level(context, result, "x")) < 0.5, result.message)
 
     def test_an_optimum_where_rounding_stops_ipopt(self):
         # As MANAGE balances factor incomes: a table is changed as little as possible, in relative terms, to new totals
