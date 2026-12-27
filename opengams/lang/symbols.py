@@ -14,7 +14,9 @@ from itertools import chain
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.model import EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, first_key, fold_label, is_eps
+from opengams.gdx.model import (
+    EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, equation_bounds, first_key, fold_label, is_eps,
+)
 
 if TYPE_CHECKING:
     from opengams.lang.preprocessor import ModeLog
@@ -67,6 +69,8 @@ class SymbolScanner:
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
         self.data: dict[str, Optional[Records]] = {}
+        # $unload needs the declaration defaults even after a replacing load.
+        self._equation_data: dict[str, dict[Key, dict[str, float]]] = {}
         self.spelled: dict[str, str] = {}  # declared names as spelled
         self.texts: dict[str, str] = {}
         self.types: dict[str, str] = {}  # declared variable types, types of equation definitions
@@ -169,8 +173,21 @@ class SymbolScanner:
         self.data[name] = old
 
     def content(self, name: str) -> Optional[Records]:
-        """Compile-time records of a set or parameter, or None when they cannot be known here."""
-        return self.data.get(self.resolve(name), {})
+        """Compile-time records, or None when they cannot be known here."""
+        name = self.resolve(name)
+        loaded = self.data.get(name, {})
+        if loaded is None or name not in self._equation_data:
+            return loaded
+        records = dict(loaded)
+        lo, up = equation_bounds(self.types.get(name) or self.loaded_types.get(name, "e"))
+        for key, attrs in self._equation_data[name].items():
+            # Like Field.is_base, omit default values but keep EPS.
+            values = {a: v for a, v in attrs.items() if v != (1.0 if a == "scale" else 0.0) or is_eps(v)}
+            if key not in loaded and not values:
+                continue
+            level, marginal, lower, upper, scale = loaded.get(key, (values.get("l", 0.0), values.get("m", 0.0), lo, up, 1.0))
+            records[key] = (level, marginal, values.get("lo", lower), values.get("up", upper), values.get("scale", scale))
+        return records
 
     def card(self, name: str) -> Optional[int]:
         """Number of compile-time elements of a set, or None when it cannot be known here."""
@@ -208,7 +225,7 @@ class SymbolScanner:
         name = self.resolve(name)
         if domain := self.domains.get(name):
             return domain_dimension(domain, self._size_and_domain)
-        if content := self.data.get(name):
+        if content := self.data.get(name) or self._equation_data.get(name):
             return len(next(iter(content)))
         return 0 if name in self.scalars else None
 
@@ -235,7 +252,7 @@ class SymbolScanner:
         out.subtype = "singleton" if low in self.singletons else (
             self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, ""))
         if records:
-            content = self.data.get(low, {})
+            content = self.content(low)
             if content is None:
                 raise OpenGAMSError(f"The content of {name!r} is not known at compile time")
             out.records = dict(content)
@@ -248,6 +265,8 @@ class SymbolScanner:
 
     def _add_data(self, name: str, raw: str) -> None:
         kind = self.kinds.get(name)
+        if kind != self._kind:  # The runtime diagnoses conflicting declarations.
+            return
         records = self._parse_data(raw) if kind in ("set", "par", "var", "equ") else {}
         if records is None:
             self._unsure = True
@@ -260,6 +279,14 @@ class SymbolScanner:
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par"):
             self.store(name, records, replace)
+        elif kind == "equ" and records is not None:
+            self.defined.add(name)
+            defaults = self._equation_data.setdefault(name, {})
+            if replace and records:
+                defaults.clear()
+            for key, attrs in records.items():
+                spelled = tuple(self.labels[fold_label(label)] for label in key)
+                defaults.setdefault(spelled, {}).update(attrs)
         else:
             self.store(name, None)
 
@@ -289,7 +316,9 @@ class SymbolScanner:
 
     def _parse_data(self, raw: str) -> Optional[Records]:
         from opengams.errors import ParseError
-        from opengams.lang.parser import _parse_param_data, _parse_set_data, _parse_table_body, _parse_var_data, _undelimited
+        from opengams.lang.parser import (
+            _parse_param_data, _parse_set_data, _parse_table_body, _parse_var_data, _table_attributes, _undelimited,
+        )
         from opengams.lang.preprocessor import EVERY_ROW, DataSwitches
 
         if "%" in raw:  # unresolved %variables%
@@ -315,14 +344,23 @@ class SymbolScanner:
             if self._kind == "set" and not self._table:
                 raw = _undelimited(raw, dim, switches, "set", 0)
                 records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False, switches=switches)}
-            elif levels and not self._table:
-                records = {key: "" for key, _, _, _ in _parse_var_data(raw, 0, switches, fold=False)}
+            elif levels:
+                kind = "equation" if self._kind == "equ" else "variable"
+                if self._table:
+                    cells = _parse_table_body(raw, dim + 1 if dim else dim, 0, fold=False, switches=switches)
+                    attrs = _table_attributes(*cells, kind)
+                else:
+                    attrs = _parse_var_data(raw, 0, switches, kind, fold=False)
+                if self._kind == "equ":
+                    records = {}
+                    for key, attr, value, _ in attrs:
+                        records.setdefault(key, {})[attr] = value
+                else:
+                    records = {key: "" for key, _, _, _ in attrs}
             else:
                 parse = _parse_table_body if self._table else _parse_param_data
-                values, eps, _ = parse(raw, dim + 1 if levels and dim else dim, 0, fold=False, switches=switches)
-                if levels:
-                    records = {key[:-1]: "" for key in values}
-                elif self._kind == "set":
+                values, eps, _ = parse(raw, dim, 0, fold=False, switches=switches)
+                if self._kind == "set":
                     records = {key: "" if value or key in eps else 0.0 for key, value in values.items()}  # 0 removes
                 else:
                     records = {key: EPS if key in eps else value for key, value in values.items()}

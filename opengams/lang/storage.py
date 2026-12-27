@@ -453,12 +453,13 @@ class EqSymbol(_Levels):
 
     def __post_init__(self) -> None:
         self._make_fields(0.0, 0.0)
-        # Equation data must respect earlier assignments and solves, even writes of zero.
+        # An explicit zero also takes precedence over equation declaration data.
         self.written = {"l": Field(0.0), "m": Field(0.0)}
         self.solved: set[Key] = set()
+        self.loaded: set[Key] = set()
 
     def has_result(self, attr: str, key: Key) -> bool:
-        return attr in self.written and (key in self.solved or bool(self.written[attr][key]))
+        return attr in self.written and (key in self.loaded or key in self.solved or bool(self.written[attr][key]))
 
     @property
     def type_letter(self) -> str:

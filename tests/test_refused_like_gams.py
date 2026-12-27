@@ -15,7 +15,7 @@ import unittest.mock
 from pathlib import Path
 
 from opengams.errors import OpenGAMSError
-from opengams.gdx.binary import write_gdx
+from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.model import EPS, GdxSymbol, is_eps
 from opengams.lang.runtime import GAMSRuntime
 
@@ -656,6 +656,52 @@ class AttributeDataTests(Case):
             runtime.run_source("Set i /a,b/, skip(i) /b/; Equation e(i); e.l(i)$(not skip(i)) = 0; e.m(i) = 4;")
         e = runtime.run_source("$onMultiR\nEquation e(i) /a.l 2,b.l 3,a.m 5,b.m 6/;").eqs["e"]
         self.assertEqual([(e.level[k,], e.marginal[k,]) for k in "ab"], [(0, 4), (3, 4)])
+
+    def test_equation_data_fill_only_unloaded_records(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for indexed in (False, True):
+                head, domain, key, index = ("Set i /a,b/; ", "(i)", "a.", "('a')") if indexed else ("", "", "", "")
+                head += f"Equation e{domain};\n"
+                GAMSRuntime(base_dir=folder).run_source(
+                    f"{head} Variable x; e{domain}.. x =e= 8; e.l{index} = 8; execute_unload 'level.gdx', e;")
+                data = f"Equation e{domain} /{key}l 3, {key}m 4" + (", b.l 5, b.m 6" if indexed else "") + "/;\n"
+                for directive, first in itertools.product(("$load", "$loadM", "$loadR", "$loadDC"), (True, False)):
+                    with self.subTest(indexed=indexed, directive=directive, load_first=first):
+                        load = f"$gdxin level.gdx\n{directive} e\n$gdxin\n"
+                        source = (head + "$onMulti\n" + (load + data if first else data + load)
+                                  + "$gdxout out.gdx\n$unload e\n$gdxout\n"
+                                  + f"Variables x, y; Equation price; e{domain}.. x =e= 8; Scalar r; r = e.l{index}; "
+                                  "price.. y =e= r; Model report /price/; solve report using lp minimizing y;")
+                        ctx = GAMSRuntime(base_dir=folder).run_source(source)
+                        self.assertEqual((ctx.params["r"].get(()), ctx.solves[0].result.objective_value), (8, 8))
+                        expected = {("a",): (8, 0), ("b",): (5, 6)} if indexed else {(): (8, 0)}
+                        e = ctx.eqs["e"]
+                        self.assertEqual({k: (e.level[k], e.marginal[k]) for k in expected}, expected)
+                        with GdxFile(Path(folder, "out.gdx")) as gdx:
+                            self.assertEqual({k: v[:2] for k, v in gdx.load("e").records.items()}, expected)
+
+    def test_replacing_load_leaves_other_equation_table_rows(self):
+        with tempfile.TemporaryDirectory() as folder:
+            write_gdx(Path(folder, "level.gdx"), [
+                GdxSymbol("e", "equ", 1, domain=["i"], subtype="e", records={("A",): (0, 8, 0, 0, 1)})])
+            GAMSRuntime(base_dir=folder).run_source(
+                "Set i /a,b,c/; Equation Table e(i)\n    l   m   scale\na   3   4\nb   5   eps\nc   0   0   1\n;\n"
+                "$gdxin level.gdx\n$loadR e\n$gdxin\n$gdxout out.gdx\n$unload e\n$gdxout\n"
+                "execute_unload 'runtime.gdx', e;")
+            for file in ("out.gdx", "runtime.gdx"):
+                with GdxFile(Path(folder, file)) as gdx:
+                    records = gdx.load("e").records
+                    self.assertEqual(records, {("a",): (0, 8, 0, 0, 1), ("b",): (5, EPS, 0, 0, 1)})
+                    self.assertTrue(is_eps(records["b",][1]))
+
+    def test_equation_data_after_execution_load(self):
+        with tempfile.TemporaryDirectory() as folder:
+            GAMSRuntime(base_dir=folder).run_source("Equation e; e.m = 8; execute_unload 'level.gdx', e;")
+            for load in ("execute_load", "execute_loadpoint"):
+                with self.subTest(load=load):
+                    ctx = GAMSRuntime(base_dir=folder).run_source(
+                        f"Equation e; {load} 'level.gdx', e;\n$onMultiR\nEquation e /l 3, m 4/;")
+                    self.assertEqual((ctx.eqs["e"].level[()], ctx.eqs["e"].marginal[()]), (0, 8))
 
     def test_compile_load_is_consumed_once(self):
         for indexed in (False, True):

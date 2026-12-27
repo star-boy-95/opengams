@@ -1723,10 +1723,13 @@ class GAMSRuntime:
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
                 symbol.set_type(VarType(stmt.var_type))
             self._store_attributes(symbol, "variable", item)
+            self._apply_loads(item.name)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:  # a declared one keeps its definition, attributes and type
             symbol = self._declare_levels(self.ctx.eqs, item, lambda: EqSymbol(item.name, item.domain, item.description))
+            # A replacing load still leaves unmentioned rows for the declaration to fill.
+            self._apply_loads(item.name)
             self._store_attributes(symbol, "equation", item)
 
     def _declare_levels(self, table: dict[str, Any], item: ast.VarDeclItem | ast.EqDeclItem, make: Callable[[], Any]) -> Any:
@@ -1748,7 +1751,7 @@ class GAMSRuntime:
     def _store_attributes(
         self, symbol: VarSymbol | EqSymbol, kind: str, item: ast.VarDeclItem | ast.EqDeclItem,
     ) -> None:
-        """Store the data of a variable or equation, then what was loaded into it."""
+        """Store the data of a variable or equation."""
         data = [(key, attr, value, line) for raw, attr, value, line in item.initial_attrs for key in self._expand_key(raw, line)]
         if data:
             if symbol.implicit_domains and symbol.domain:
@@ -1766,7 +1769,7 @@ class GAMSRuntime:
             for name, field in FIELD_OPTIONS.items():
                 values = getattr(symbol, field)
                 for key in list(values):
-                    if name in ("lo", "up") and key in symbol.solved:
+                    if key in symbol.loaded or name in ("lo", "up") and key in symbol.solved:
                         continue
                     if not symbol.has_result(name, key):
                         values.reset(key)
@@ -1779,7 +1782,6 @@ class GAMSRuntime:
                     values.reset(key)
                 else:
                     values[key] = value
-        self._apply_loads(item.name)
 
     def _exec_eq_def(self, stmt: ast.EqDef) -> None:
         eq = self.ctx.eqs.get(stmt.name)
