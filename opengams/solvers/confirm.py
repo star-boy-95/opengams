@@ -465,6 +465,53 @@ def _prove(model: _Model, primal: list[float], seconds: float) -> Union[_Proof, 
     return None if gap > tolerance else _Proof(x, tolerance - gap, multipliers, costs)
 
 
+def _rows_apart(model: _Model) -> bool:
+    """Whether each row follows from the others up to rounding, or is far from doing so.
+
+    Rows in between, such as x + y and x + (1 + 1e-13)*y, can hold at the targets to rounding and have their point far away.
+    """
+    import numpy as np
+
+    if not model.rows:
+        return True
+    if len(model.rows) * len(model.variables) > 10**7:  # too large to decompose in one step
+        return False
+    matrix = np.zeros((len(model.rows), len(model.variables)))
+    for i, row in enumerate(model.rows.values()):
+        for col, slope in row.slopes.items():
+            matrix[i, col] = float(slope)
+    largest = np.abs(matrix).max(axis=1, keepdims=True)
+    values = np.linalg.svd(matrix / np.where(largest, largest, 1.0), compute_uv=False)
+    return not ((values > 10 * np.finfo(float).eps * values.max()) & (values < 1e-8 * values.max())).any()
+
+
+def _at_targets(model: _Model, points: tuple[list[float], ...], deadline: float) -> Optional[_Proof]:
+    """The targets of a sum of squares as the solution, if a solver came next to them and they keep every row.
+
+    No point has a smaller sum of squares, and there all multipliers are 0. This is for rows without an exact feasible
+    point, such as rows that depend on each other but for rounding. The targets may miss those by rounding, but not by more.
+    """
+    if model.slopes.keys() - model.squares.keys():  # a linear term can lead below the targets
+        return None
+    targets = {col: -model.slopes.get(col, _ZERO) / (2 * square) for col, square in model.squares.items()}
+    for point in points:
+        if len(point) != len(model.variables) or not all(map(math.isfinite, point)):
+            continue
+        x = model.bounded(point)
+        if any(abs(x[col] - target) > abs(target) / 10**6 for col, target in targets.items()):
+            continue
+        best = [Fraction(float(targets[col])) if col in targets else value for col, value in enumerate(x)]
+        if not all(v.lower <= value <= v.upper for v, value in zip(model.variables, best)) or any(
+            row.violation(best) > min(_ONE, row.value(best)[1]) / 10**13 for row in model.rows.values()
+        ) or not _rows_apart(model):
+            continue
+        try:
+            _feasible(model, x, deadline)  # rows with an exact point must hold there, as the proof above demands
+        except _Unproven:
+            return _Proof(best, model.tolerance(best), {}, {})
+    return None
+
+
 def _rounded(model: _Model, proof: _Proof) -> list[float]:
     """Return only the proven witness, checking the objective again after rounding."""
     x = list(map(float, proof.x))
@@ -560,10 +607,15 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
             continue
         iterations = min(limit // 20, 100, limit - result.iterations)
         if iterations < 1 or left < needed or solves == len(starts):
-            return None
+            break
         found, used = _solve_sharply(problem, *starts[solves], iterations, deadline)
         primal, repairs, solves = found, 3, solves + 1
         result.iterations += used
+    targets = not isinstance(proof, _Proof)  # only for what has no proof with multipliers
+    if targets:
+        proof = _at_targets(model, (result.primal, primal), deadline)
+        if proof is None:
+            return None
     x = _rounded(model, proof)
     duals, costs = [0.0] * problem.num_eqs, [0.0] * problem.num_vars
     duals[model.home] = float(1 / model.factor)
@@ -576,6 +628,7 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         result, solve_status=SolveStatus.NORMAL_COMPLETION, model_status=ModelStatus.LOCALLY_OPTIMAL,
         objective_value=x[model.col], primal=x, duals=duals, reduced_costs=costs, iterations=result.iterations,
         equation_levels=[eq.eval_residual(x)[0] + eq.rhs for eq in problem.equations], degenerate=False,
-        message=f"{result.message}; then {'solved more sharply and ' if solves else ''}proven optimal by recomputed marginals")
+        message=f"{result.message}; then " + ("proven optimal: the targets of the sum of squares keep every equation" if targets else
+                 f"{'solved more sharply and ' if solves else ''}proven optimal by recomputed marginals"))
 
     return answer if time.perf_counter() < deadline and all(map(math.isfinite, answer.equation_levels + duals + costs)) else None

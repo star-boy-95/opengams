@@ -42,6 +42,29 @@ def table(seed: int = 2) -> str:
         Model sam /all/; sam.holdfixed = 1; Solve sam using QCP min z;"""
 
 
+def shares(objective: str = "1", totals: str = "", rows: str = "") -> str:
+    """Cells that keep the totals of their rows and columns, each as a share of its total, as factor supply by income and cost.
+
+    The coefficients w/r and w/c are rounded, so one row follows from the others only but for rounding.
+    """
+    return f"""Set i /1*3/, j /1*3/; Parameters w(j) /1 3, 2 7, 3 11/, t(i,j), r(i), c(j);
+        t(i,j) = (ord(i) + 2*ord(j))/7; r(i) = sum(j, w(j)*t(i,j)); c(j) = sum(i, w(j)*t(i,j)); {totals}
+        Positive Variable x(i,j); Variable z; Equations obj, row(i), col(j);
+        obj.. 9*z =e= {objective}*sum((i,j), sqr((x(i,j) - t(i,j))/t(i,j)));
+        row(i).. sum(j, w(j)*x(i,j))/r(i) =e= 1; col(j).. sum(i, w(j)*x(i,j))/c(j) =e= 1; {rows}
+        Model m /all/; Solve m using NLP min z;"""
+
+
+def near(problem: OptimizationProblem, off: float) -> SolveResult:
+    """A refused result whose cells are off the targets of shares() by this much."""
+    x = [0.0] * problem.num_vars
+    for v in problem.variables:
+        if v.symbol.lower() == "x":
+            i, j = (int(label.strip("' ")) for label in v.full_name[2:-1].split(","))
+            x[v.col] = (i + 2 * j) / 7 * (1 + off * (-1) ** (i + j))
+    return SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL, primal=x)
+
+
 def instantiate(source: str) -> OptimizationProblem:
     """The model of the last solve statement."""
     return GAMSRuntime(check_only=True).run_source(source).solves[-1].problem
@@ -110,6 +133,68 @@ class ProofTests(unittest.TestCase):
     def test_multipliers_of_dependent_rows_are_found(self):
         self.check("Equations e, a, b, c; e.. z =e= sqr(x) + sqr(y); a.. x + y =e= 2; b.. 3*x + 3*y =e= 6; c.. x + y =g= 2;",
                    {"x": 1, "y": 1, "z": 2}, True)
+
+    def at(self, source: str, off: float = 1e-8) -> object:
+        """The proof with no iterations left, so without a sharper solve."""
+        problem = instantiate(source)
+        problem = replace(problem, options={**problem.options, "iterlim": 0})
+        return confirm.confirm_result(problem, near(problem, off), 0.0)
+
+    def test_the_targets_are_taken_where_rows_depend_on_each_other_but_for_rounding(self):
+        """An exact point needs pivots on what rounding leaves, which lead far away. The targets need no multipliers."""
+        problem = instantiate(shares())
+        for off in (0.0, 1e-8, 1e-7):
+            result = self.at(shares(), off)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL)
+            self.assertLess(abs(result.objective_value), 1e-30)
+            for v in problem.variables:
+                if v.symbol.lower() == "x":
+                    self.assertAlmostEqual(result.primal[v.col], near(problem, 0.0).primal[v.col], delta=1e-15)
+            self.assertEqual(set(result.reduced_costs), {0.0})
+            self.assertEqual([result.duals[eq.row] for eq in problem.equations if eq.symbol.lower() != "obj"], [0.0] * 6)
+        self.assertIsNone(confirm._prove(confirm._Model(problem), near(problem, 0.0).primal, 30.0))  # else this shows nothing
+
+    def test_rows_with_an_exact_point_are_not_read_as_dependent(self):
+        """The targets miss b by 9e-16 only, but the only point that keeps a and b exactly is another one."""
+        problem = instantiate("""Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x-1) + sqr(y); a.. x + y =e= 1;
+            b.. x + (1 + 2**(-50))*y =e= 1 + 2**(-50); Model m /all/; Solve m using NLP min z;""")
+        refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                              primal=[{"x": 1.0}.get(v.symbol, 0.0) for v in problem.variables])
+        result = confirm.confirm_result(replace(problem, options={**problem.options, "iterlim": 0}), refused, 0.0)
+        self.assertTrue(result is None or abs(result.objective_value - 2) < 1e-6)
+
+    def test_nearly_dependent_rows_are_not_read_as_dependent(self):
+        """The rows meet at x = 2, y = 3, or a little off by rounding. The targets miss them by 3e-14 only."""
+        problem = instantiate("""Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x - 2.3) + sqr(y - 2.7); a.. x + y =e= 5;
+            b.. x + (1 + 1e-13)*y =e= 5 + 3e-13; x.lo = 2; Model m /all/; Solve m using NLP min z;""")
+        refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                              primal=[{"x": 2.3, "y": 2.7}.get(v.symbol, 0.0) for v in problem.variables])
+        self.assertIsNone(confirm.confirm_result(replace(problem, options={**problem.options, "iterlim": 0}), refused, 0.0))
+        model = confirm._Model(problem)
+        with self.assertRaises(confirm._Unproven):  # else the exact point of the rows would be what refuses it
+            confirm._feasible(model, model.bounded(refused.primal), float("inf"))
+
+    def test_the_units_of_the_objective_do_not_decide(self):
+        for factor in ("1", "1e-10", "1e-6", "1e6"):
+            with self.subTest(factor=factor):
+                self.assertIsNotNone(self.at(shares(factor)))
+                self.assertIsNone(self.at(shares(factor), 0.01))
+                # A minimum above 0, at a point that is not that minimum
+                model = f"Equations e, c; e.. z =e= {factor}*(sqr(x - 3) + sqr(y - 2)); c.. x + y =e= 4;"
+                self.check(model, {"x": 3.03, "y": 0.97, "z": float(factor) * 1.07}, False)
+
+    def test_targets_that_do_not_keep_the_rows_are_no_proof(self):
+        for totals in ("r('1') = r('1')*(1 + 1e-6);", "c('2') = c('2')*(1 - 1e-12);"):
+            with self.subTest(totals=totals):
+                self.assertIsNone(self.at(shares(totals=totals)))
+        # A large term makes no room for a miss of 0.5
+        big = "Equation big; big.. 1e15*x('1','1') + x('1','2') =e= 1e15*t('1','1') + t('1','2') + 0.5;"
+        self.assertIsNone(self.at(shares(rows=big)))
+        # Nor are targets beyond a bound, or targets that a linear term can lead away from
+        self.assertIsNone(self.at(shares() + "x.up(i,j) = t(i,j); x.up('1','1') = t('1','1')*(1 - 1e-9); Solve m using NLP min z;"))
+        linear = shares().replace("t(i,j)));", "t(i,j))) + y;").replace("Variable z;", "Variables z, y; y.lo = -1;")
+        self.assertIsNone(self.at(linear))
 
     def test_wrong_points_are_refused(self):
         for model, values in (
