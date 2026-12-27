@@ -175,6 +175,69 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertTrue(registry._stationary(p, point))
         self.assertFalse(registry._stationary(p, point, math.inf))
 
+    def test_slack_caps_and_priced_bounds_cannot_mask_joint_descent(self):
+        for q, cost, supply, cap in (
+            (1000, "0.0003*(x+y)", "", "h..x+y=l=2000.064;"),
+            (1000000, "0.0003*(x+y+w)", "", ""),
+            (1000, "0.0003*(x+y)+1e5*w", "+w", ""),
+        ):
+            p = run_gams(f"Positive Variables x,y,w; Variable z; Equations o,b,h; o..z=e={cost}; "
+                         f"b..x+y-{2.5e-5/q}*sqr(x-y){supply}=g={2*q}; {cap} "
+                         f"x.l={1.800032*q};y.l={0.200032*q}; option iterlim=250; "
+                         "Model m/all/;Solve m using nlp min z;", check_only=True).solves[-1].problem
+            x = [v.initial for v in p.variables]
+            x[0] = registry._objective(p, x)
+            first = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.INTERMEDIATE_NONOPTIMAL, x[0], x)
+            self.assertTrue(registry._stationary(p, replace(first)))
+            self.assertFalse(registry._stationary(p, replace(first), math.inf))
+            # Even if the probe misses the direction, confirmation must catch it.
+            solvers = registry.SolverRegistry()
+            with (patch.object(registry, "_passes_joint_check", return_value=True),
+                  patch.object(solvers, "_confirm_refinement", wraps=solvers._confirm_refinement) as confirm):
+                r = solvers._refine(p, first, ipopt.SolveTimer())
+            confirm.assert_called_once()
+            if r.is_optimal:
+                self.assertAlmostEqual(r.objective_value, 0.0006*q, delta=1e-6*max(1, 0.0006*q))
+
+    def test_confirmation_needs_convergence_within_the_remaining_budget(self):
+        p = run_gams("Variables x,z; Equation o; o..z=e=1e14+sqr(x); x.l=3; option iterlim=10; "
+                     "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+        solvers = registry.SolverRegistry()
+        candidate = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                1e14+1, [1e14+1, 1], iterations=6)
+        other = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                            0, [0, 0], iterations=2)
+        for status in (SolveStatus.NORMAL_COMPLETION, SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT):
+            trial = replace(candidate)
+            with patch.object(AugmentedLagrangianNLPSolver, "solve",
+                              return_value=replace(other, primal=[0, 0], solve_status=status)) as check:
+                r = solvers._confirm_refinement(p, IPOPTSolver(), trial, ipopt.SolveTimer())
+            model = check.call_args.args[0]
+            self.assertEqual((model.variables[1].initial, model.options["iterlim"], trial.iterations), (1, 4, 8))
+            if status == SolveStatus.NORMAL_COMPLETION:
+                self.assertEqual((r.primal, r.iterations), ([1e14, 0], 8))
+            else:
+                self.assertIsNone(r)
+        with (patch.object(IPOPTSolver, "is_available", return_value=False),
+              patch.object(AugmentedLagrangianNLPSolver, "solve",
+                           side_effect=[replace(other, primal=[0, 0]) for _ in range(2)]) as check):
+            r = solvers._confirm_refinement(p, AugmentedLagrangianNLPSolver(), candidate, ipopt.SolveTimer())
+        models = [call.args[0] for call in check.call_args_list]
+        self.assertEqual([m.options["iterlim"] for m in models], [4, 2])
+        self.assertNotEqual(models[0].variables[1].initial, models[1].variables[1].initial)
+        self.assertEqual(r.iterations, 10)
+
+    def test_confirmation_cannot_save_money_by_missing_a_balance(self):
+        p = run_gams("Variables x,y,z; Equations o,b,c; o.. z=e=1e9*x+1e-2*sqr(y-1); "
+                     "b.. x+y=e=1; c.. y=l=1; Model m /all/; Solve m using nlp min z;",
+                     check_only=True).solves[-1].problem
+        point = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.INTERMEDIATE_NONOPTIMAL, 0, [0, 0, 1])
+        cheaper = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                              -100, [-100, -1e-7, 1])
+        solvers = registry.SolverRegistry()
+        with patch.object(AugmentedLagrangianNLPSolver, "solve", return_value=cheaper):
+            self.assertIsNone(solvers._confirm_refinement(p, IPOPTSolver(), point, ipopt.SolveTimer()))
+
     def test_retry_on_a_worse_component_keeps_the_refusal(self):
         _, r = solve("Positive Variables x,y; Variable z; Equations o,b; o..z=e=1000*(0.5*x+0.5*y); "
                      "b..x+y-0.001*sqr(x-y)=e=0.002; x.lo=1e-7; y.lo=1e-7; x.up=0.001; "
@@ -250,6 +313,10 @@ class BuiltinStoppingTests(unittest.TestCase):
             if chain and r.solve_status == SolveStatus.ITERATION_INTERRUPT:
                 self.assertEqual(r.iterations, 250)
                 self.assertFalse(r.is_optimal)
+                continue
+            if not HAS_IPOPT and q == 1e-4 and not r.is_optimal:
+                self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+                self.assertIn("discarded refinement", r.message)
                 continue
             self.assertTrue(r.is_optimal, r.message)
             self.assertAlmostEqual(r.objective_value / (cost*q), 5/3, places=5)
@@ -333,10 +400,15 @@ class BuiltinStoppingTests(unittest.TestCase):
                                    "o..z=e=1e9*(x+y+(sqr(x)+2*sqr(y))/1e-6); "
                                    f"b..{production}-{demand}=g=0; {pin} x.l=4e-7; y.l=6e-7; "
                                    "option iterlim=250; Model m/all/; Solve m using nlp min z;", "auglag")
+                if not HAS_IPOPT and "sqrt" in production and not r.is_optimal:
+                    self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+                    self.assertIn("discarded refinement", r.message)
+                    continue
                 self.assertTrue(r.is_optimal, r.message)
                 p = context.solves[-1].problem
                 self.assertLess(abs(p.equations[1].eval_residual(r.primal)[0]), 1e-10)
                 answers.append(r.objective_value)
+            self.assertTrue(answers)
             self.assertTrue(all(math.isclose(answers[0], cost, rel_tol=1e-5) for cost in answers))
 
     def test_fixed_demand_and_small_cost_marginal(self):
@@ -741,7 +813,8 @@ class IPOPTUnitTests(unittest.TestCase):
         for solver in (None, "ipopt"):
             context, r = solve("Variables x,y,z; Equations o,b,c; o.. z=e=1e9*x+1e-2*sqr(y-1); "
                                "b.. x+y=e=1; c.. y=l=1; Model m /all/; Solve m using nlp min z;", solver)
-            self.assertTrue(r.is_optimal, r.message)
+            # The confirming solver can appear to save hundreds by missing the balance by less than 1e-6.
+            self.assertIn(r.model_status, (ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL))
             self.assertAlmostEqual(level(context, r, "y"), 1)
             self.assertAlmostEqual(r.objective_value, 0, places=5)
 

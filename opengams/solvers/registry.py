@@ -45,7 +45,7 @@ from opengams.solvers.minlp import BranchAndBoundMINLPSolver
 from opengams.solvers.mip import BranchAndBoundMIPSolver
 from opengams.solvers.nlp import (
     AugmentedLagrangianNLPSolver, _center_objective, _find_eliminable_obj_eq, _least_residual, _least_squares,
-    _nearby_slopes, _without_constant,
+    _nearby_slopes, _nudge_interior, _without_constant,
 )
 from opengams.solvers.scip import SCIPSolver
 from opengams.solvers.simplex import SimplexLPSolver
@@ -255,11 +255,16 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadl
 def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, coef: float,
                         active: list[tuple[EquationIR, int]], direction: dict[int, float], deadline: float) -> bool:
     """Follow the projected gradient, restoring the active rows after each step."""
-    norm = max(map(abs, direction.values()))
-    if not math.isfinite(norm):
-        return False
-    if not norm:
+    if not any(direction.values()):
         return True
+    # A roundoff-sized outward component at a bound must not block all the other columns.
+    for j, d in direction.items():
+        v = problem.variables[j]
+        if (x[j] <= v.lower and d < 0) or (x[j] >= v.upper and d > 0):
+            direction[j] = 0.0
+    norm = max(map(abs, direction.values()))
+    if not norm or not math.isfinite(norm):
+        return False
     sign = 1 if problem.sense == ObjSense.MIN else -1
     direction = {j: d / norm for j, d in direction.items()}
     radius = max(abs(x[j]) for j in direction if direction[j]) or 1.0
@@ -267,6 +272,8 @@ def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, 
         if d:
             v = problem.variables[j]
             radius = min(radius, ((v.upper if d > 0 else v.lower) - x[j]) / d)
+    if radius <= 0 or all(x[j] + 0.5 * radius * d == x[j] for j, d in direction.items()):
+        return False
     # Restore the starting point too. A small violation can hide the entire gain along a flat balance.
     base = 0.0
     for length in (0.0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.1, 0.5):
@@ -291,7 +298,7 @@ def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, 
                 errors.append(-residual / scale)
                 for j in direction:
                     columns[j][i] = grad.get(j, 0.0) / scale
-            size = max(map(abs, errors))
+            size = max(map(abs, errors), default=0.0)
             if not size:
                 break
             _, step = _least_squares([e / size for e in errors], list(columns.values()))
@@ -367,12 +374,15 @@ def _stationary(problem: OptimizationProblem, result: SolveResult, deadline: Opt
     weights = {j: max(1 / scales[j], 10 / norm) if scales[j] else 10 / norm for j in free}
     fit = [({j: direction * a * weights[j] for j, a in grads[eq.row].items() if j in weights},
             math.inf if eq.sense == EqSense.EQ else 0.0) for eq, direction in active]
+    bounds = []
     for j in free:
         v = problem.variables[j]
         if x[j] <= v.lower:
             fit.append(({j: -1.0}, 0.0))
+            bounds.append(j)
         elif x[j] >= v.upper:
             fit.append(({j: 1.0}, 0.0))
+            bounds.append(j)
     factors: list[float] = []
     residuals = _least_residual([a * weights.get(j, 0.0) for j, a in enumerate(gradient)], fit, factors)
     if len(factors) != len(fit) or not all(abs(g) <= 1e-4 for g in residuals):
@@ -380,7 +390,12 @@ def _stationary(problem: OptimizationProblem, result: SolveResult, deadline: Opt
     if deadline is not None and active and len(free) > 1:
         # The fit was in scaled coordinates. Map its residual back to a tangent step in original units.
         direction = {j: -weights[j] * residuals[j] for j in free}
-        if not _passes_joint_check(problem, x, row, coef, active, direction, deadline):
+        for j, price in zip(bounds, factors[len(active):]):
+            if price:
+                del direction[j]  # A priced bound stays fixed even during Newton restoration.
+        # A zero-price inequality can separate. The trial still has to satisfy it one-sidedly.
+        binding = [pair for pair, price in zip(active, factors) if price or pair[0].sense == EqSense.EQ]
+        if not _passes_joint_check(problem, x, row, coef, binding, direction, deadline):
             return False
     duals = [0.0] * len(grads)
     duals[row] = 1 / coef
@@ -917,6 +932,63 @@ class SolverRegistry:
             result.solve_time = time.perf_counter() - timer.started
         return result
 
+    def _confirm_refinement(self, problem: OptimizationProblem, backend: SolverBackend, candidate: SolveResult,
+                            timer: SolveTimer) -> Optional[SolveResult]:
+        """Require an ordinary backend verdict before reversing a refusal. Never recurse into refinement."""
+        other = self._solvers.get("ipopt" if backend.name == "auglag" else "auglag")
+        starts = [candidate.primal]
+        sizes = _variable_sizes(problem, candidate.primal)
+        if (other is None or type(other) is type(backend) or not other.is_available()
+                or not other.supports(problem.problem_type)):
+            other = backend
+            vs = problem.variables
+            free = [v.lower < v.upper and v.col != problem.objective_col for v in vs]
+            if not any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
+                sizes.update(_balance_units(problem, candidate.primal, candidate.duals))
+                for j, value in enumerate(candidate.primal):
+                    if free[j] and 0 < abs(value) < 0.01:
+                        sizes.setdefault(j, abs(value))
+            units = _in_units(problem, candidate.primal, sizes).variables
+            moved = _nudge_interior([v.initial for v in units], [v.lower for v in units], [v.upper for v in units],
+                                    free, step=0.5)
+            origin = [min(v.upper, max(v.lower, v.initial)) for v in vs]
+            # Move halfway toward the interior and toward the model start to reduce domain errors.
+            starts = [[(a + b) / 2 for a, b in zip(candidate.primal, target)]
+                      for target in ([v * sizes.get(j, 1.0) for j, v in enumerate(moved)], origin)]
+            if not any(f and a != b for f, a, b in zip(free, *starts)):
+                return None
+        best = candidate
+        for start in starts:
+            left = timer.remaining(problem, candidate.iterations)
+            if left is None:
+                return None
+            model = _in_units(left, start, sizes)
+            scaled = _scaled_objective(model, [v.initial for v in model.variables]) if other is backend else None
+            result = _center_objective(scaled[0] if scaled else model, lambda p: self._solve(p, other.name))
+            candidate.iterations += result.iterations
+            if (not result.is_optimal or result.solve_status != SolveStatus.NORMAL_COMPLETION
+                    or result.iterations > int(left.options["iterlim"]) or not result.primal
+                    or time.perf_counter() >= timer.deadline(problem)):
+                return None
+            if scaled:
+                _restore_objective(model, result, scaled[1], scaled[2])
+            for j, size in sizes.items():
+                result.primal[j] *= size
+                if result.reduced_costs:
+                    result.reduced_costs[j] /= size
+            if (not verify_primal_feasibility(problem, result.primal, feas_tol=1e-6)[0]
+                    or misjudged_rows(problem, result.primal, local=result.model_status == ModelStatus.LOCALLY_OPTIMAL)):
+                return None
+            if other is backend and _improves(problem, result.primal, candidate.primal, STRICT_TOLERANCE):
+                return None  # A restart at a substantially worse objective does not corroborate the candidate.
+            if _improves(problem, best.primal, result.primal, STRICT_TOLERANCE):
+                row, _, _ = _find_eliminable_obj_eq(problem)
+                if row is None or not no_less_feasible(problem, best.primal, result.primal, row):
+                    return None
+                best = result
+        best.iterations = candidate.iterations
+        return best
+
     def _refine(self, problem: OptimizationProblem, first: SolveResult, timer: SolveTimer) -> SolveResult:
         """Keep an accepted point intact unless an independent check contradicts it."""
         if (first.solve_status not in (SolveStatus.NORMAL_COMPLETION, SolveStatus.TERMINATED_BY_SOLVER)
@@ -1050,8 +1122,16 @@ class SolverRegistry:
                     priced = replace(first, duals=candidate.duals)
                     if not _balance_error(problem, priced)[0]:
                         continue
-                if time.perf_counter() >= timer.deadline(problem):
+                checked = candidate
+                if not first.is_optimal:
+                    try:
+                        checked = self._confirm_refinement(problem, backend, candidate, timer)
+                    finally:
+                        used = candidate.iterations
+                if checked is None or time.perf_counter() >= timer.deadline(problem):
                     return incumbent()
+                if checked is not candidate:
+                    return checked
                 candidate.model_status = ModelStatus.LOCALLY_OPTIMAL
                 candidate.solve_status = SolveStatus.NORMAL_COMPLETION
                 candidate.message = "Locally optimal after refinement in original units"

@@ -43,7 +43,7 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.base import InterruptibleLock, SolverBackend, import_in_thread, interruptible, remaining
 from opengams.solvers.mcp import mcp_result, start_point
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _nearby_slopes
 
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
@@ -957,7 +957,10 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
         try:
             grad = eq.all_slopes(point)
         except (EvaluationError, OverflowError, ValueError):
-            continue
+            if point is not nearby or not 0 < size < _TINY_OBJECTIVE:
+                continue
+            # At a warm start, the only nonstationary sample can be outside the domain.
+            grad = _nearby_slopes(eq, x, problem, 0.01)
         size = max(size, max((abs(grad.get(j, 0.0) / coef) * max(1.0, abs(point[j])) for j in free), default=0.0))
     if not 1e-100 < size < _TINY_OBJECTIVE:
         return None
