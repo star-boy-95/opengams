@@ -378,7 +378,8 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
         )
     except KeyboardInterrupt:
         if not run_id:
-            raise
+            print("\nStopped before the run started.", file=sys.stderr)
+            return 130
         command = ["opengams", "manage", "run", args.project_dir, "--resume", os.path.join(args.project_dir, "runs", run_id)]
         words = _command_line(command)
         print(f"\nStopped. To go on with the steps that are left: {words}", file=sys.stderr)
@@ -430,7 +431,11 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
         if args.sectors is not None:
             raise OpenGAMSError("MANAGE-WB has its own list of sectors: leave out --sectors.")
         print("Making a workbook from the GTAP data of the model; this takes about half a minute ...", file=sys.stderr)
-        out_path, country = create_bridge_template(project, args.output, country=args.country, overwrite=args.force)
+        try:
+            out_path, country = create_bridge_template(project, args.output, country=args.country, overwrite=args.force)
+        except KeyboardInterrupt:
+            print("\nStopped. No workbook was made.", file=sys.stderr)
+            return 130
         print(f"Created SAM workbook: {out_path}")
         print(f"  It is complete and holds the GTAP data of {country}. Replace them by your own: the sheet SAM, and gdp in the")
         print("  sheet defPar; then labor, GDPComposition, Energy and the other sheets that belong to your country.")
@@ -689,9 +694,6 @@ def main(argv: Optional[list[str]] = None) -> int:
         return code
     except _OutputClosed:
         return code or 1
-    except KeyboardInterrupt:
-        print("\nStopped.", file=sys.stderr)
-        return 130
     except (OpenGAMSError, OSError, RecursionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {exc}", file=sys.stderr)
     with suppress(_OutputClosed, OSError):  # one error is enough

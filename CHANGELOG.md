@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `opengams manage sam-check` and the page said PASS for any workbook with a sheet `Layout`, and for the small form that MANAGE-WB cannot read. They now check the balance, the numbers, the account names and the needed sheets of a MANAGE-WB workbook, and say what they do not check.
 - `qcp_solver` in `manage.toml` was not used. It now chooses the solver of the data step.
 - The `manage ui` page listed a running run twice and showed "Custom Country Code" for every country. It now also says why a run failed.
-- Ctrl-C during `opengams manage run` ended with a Python traceback. It now prints the command that goes on with the run, and the exit code is 130. Other commands end with "Stopped."
+- Ctrl-C during `opengams manage run` ended with a Python traceback. It now prints the command that goes on with the run, and the exit code is 130.
 - `opengams manage setup --source-dir` recognizes the pinned MANAGE-WB files and records their commit instead of `local-source`.
 - `opengams studio` and `opengams manage ui` print their address at once when the output goes to a file.
 - New MANAGE-WB projects no longer show `Command returned 127: copy ...` on Linux and macOS. Nothing was missing in earlier results: the model tries the command of both systems, and the other one had copied the files. `Command returned 1: mkdir ./htlm` is harmless too: the model looks for a folder `html`, but makes `htlm`.
