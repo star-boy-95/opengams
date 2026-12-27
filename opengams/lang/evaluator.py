@@ -1235,6 +1235,16 @@ class Evaluator:
                     values.cover(blanket[0], keys)
                 return
             records = staged(f)
+            if attr != "fx":
+                values = targets[0]
+                default = values.default
+                # Finite, non-default records need neither deletion nor special-value tracking.
+                for _, v in records:
+                    if v == default or not math.isfinite(v):
+                        break
+                else:
+                    values.update(records)
+                    return
             for _, v in records:
                 if v != v:
                     raise EvaluationError(f"NaN is not allowed for {name}.{attr}", line)
@@ -1709,8 +1719,10 @@ class _Total:
         if self.in_order and (self.node is not None or isinstance(term, NLNode)):
             if type(term) is float and not term:
                 return
-            before = self.result()
-            self.const, self.coeffs = 0.0, {}
+            # After the first nonlinear term there is no affine part left to collect.
+            before: SymExpr = self.node if self.node is not None else self.result()
+            if self.node is None:
+                self.const, self.coeffs = 0.0, {}
             if type(before) is float and before and sign > 0.0:
                 rest = _without(term, -before)
                 if rest is not None:
@@ -1734,7 +1746,7 @@ class _Total:
 
     def result(self) -> SymExpr:
         coeffs = self.coeffs
-        if 0.0 in coeffs.values():
+        if coeffs and 0.0 in coeffs.values():
             coeffs = {col: c for col, c in coeffs.items() if c != 0.0}
         if self.node is None:
             return AffineExpr(self.const, coeffs) if coeffs else self.const

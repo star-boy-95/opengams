@@ -1245,6 +1245,31 @@ class TestIpoptDiscoveryAndDoctorIntegration(_BaseIpoptTestCase):
 
 @unittest.skipIf(np is None or not ipopt_backend_info()["available"], "No real IPOPT backend installed")
 class TestLiveIpopt(unittest.TestCase):
+    def test_cns_original_join_replans_after_parameter_density_changes(self) -> None:
+        for reverse, expected in (
+            (False, [ModelStatus.SOLVED, ModelStatus.ERROR_UNKNOWN]),
+            (True, [ModelStatus.ERROR_UNKNOWN, ModelStatus.SOLVED]),
+        ):
+            with self.subTest(reverse=reverse):
+                initial = ("p(i,j)=1; x.fx(i,j)=0; x.fx('i1','i2')=1e-8;" if reverse else
+                           "p('i3','i3')=1; x.fx(i,j)=1;")
+                changed = ("p(i,j)=0; p('i1','i1')=1; p('i1','i2')=1; p('i2','i1')=1;" if reverse else
+                           "p(i,j)=1;")
+                ctx = GAMSRuntime(forced_solver="ipopt").run_source(f"""
+                    Set i /i1*i{6 if reverse else 3}/; Alias(i,j);
+                    Parameter p(i,i); Variable x(i,i),y;
+                    {initial}
+                    x.fx('i1','i1')=1e160; x.fx('i2','i1')=-1e160;
+                    Equation e;
+                    e.. y + sum((i,j)$p(j,i),x(i,j)) =e= {0 if reverse else 7};
+                    Model m /e/; m.holdfixed=1;
+                    solve m using cns;
+                    {changed}
+                    solve m using cns;
+                """)
+                self.assertEqual([record.result.model_status for record in ctx.solves], expected)
+                self.assertEqual(ctx.solves[1].result.primal, [0.0])
+
     def test_live_ipopt_nlp_and_cns(self) -> None:
         ctx_nlp = GAMSRuntime(forced_solver="ipopt").run_source(
             """

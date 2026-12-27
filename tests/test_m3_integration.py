@@ -234,6 +234,20 @@ class RuntimeLoadTests(DataCase):
         self.assertEqual((ctx.params["big"].get(()), ctx.params["isna"].get(())), (math.inf, 1.0))
         self.assertEqual(ctx.vars["x"].upper, {("topeka",): 8.0})
 
+    def test_sparse_variable_export_preserves_field_order_and_defaults(self):
+        self.run_gams("""
+            Set i /alpha,beta,gamma/; Positive variable x(i);
+            x.l('gamma') = 7; x.m('beta') = 3; x.up('alpha') = 4; x.scale('alpha') = 2;
+            execute_unload 'out.gdx', i, x;
+        """)
+        with GdxFile(self.path("out.gdx")) as gdx:
+            records = gdx.load("x").records
+        self.assertEqual(records, {
+            ("alpha",): (0, 0, 0, 4, 2),
+            ("beta",): (0, 3, 0, math.inf, 1),
+            ("gamma",): (7, 0, 0, math.inf, 1),
+        })
+
     def test_filter_check_rename_and_projection(self):
         head = "Set r / Topeka /, t; Parameter q(r,*); Parameter lv(*);\n"
         ctx = self.run_gams(head + "execute_load 'data', q=d t<d.dim2, lv=x.l;")

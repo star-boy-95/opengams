@@ -45,12 +45,15 @@ sensitivity draws are not counted separately.
   `solve` covers the remaining synchronous solver callback and its backend.
   `verify` includes primal, complementarity, constant-row, rounding and LP
   confirmation checks and MANAGE's independent residual summaries.
+  CNS verification checks the original equations. When an outward interval
+  cannot establish feasibility, the verifier uses directed Decimal arithmetic.
   `confirm_minimum` measures IPOPT's local-minimum checks including restarts.
   Checks nested inside another phase accrue to the innermost hook.
 - `gdx_io` covers runtime GDX statements and binary open, load and write calls,
   including those nested in preprocessing or reporting. `other` includes CLI,
   project setup and checkpoint work outside these hooks. A MANAGE step includes
-  the second residual summary and output handling after its own logged timer stops.
+  output handling after its own logged timer stops. MANAGE records the
+  residual summary once per solve.
   The suite also includes work outside steps. Asynchronous grid workers overlap the
   caller, so only the calling thread's wall time is attributed.
 
@@ -114,7 +117,7 @@ including `gtapSamV6.gms` (data), `run.gms` (baseline), none, numtest and final 
 | other | 0.0002 | 0.0001 | 0.0135 | 0.9831 | 0.9294 | 0.9545 | 5.3593 |
 | Total | 0.0565 | 2.0981 | 7.2916 | 172.8529 | 129.5637 | 130.8145 | 443.0915 |
 
-### Where the baseline spends time
+### Where the historical baseline spent time
 
 The five largest exclusive costs in Ghana's baseline step were verification
 (79.92 s), solver work (45.43 s), equation generation (15.71 s), reporting
@@ -127,23 +130,14 @@ A separate local stack sampler during that run requested a sample every 20 ms.
 The counts below overlap and depend on scheduling and the GIL.
 
 - `residual_interval` appeared in 1,814 of 1,992 verification samples.
-  `_square_failures` checks every non-free CNS row against the original equation.
-  A fast path must still enclose rounding and cancellation error and retain
-  the exact fallback whenever it cannot establish the same verdict.
-  Of the same 1,992 samples, 244 included `compute_max_residual`, which
-  MANAGE calls both inside the solve hook and when building step summaries.
-- IPOPT spent 37.15 s on the expected auxiliary inventory failure alone
-  (100,000 iterations). Preserve that failure and the continuation behavior.
-  The two local-minimum checks together cost just 0.64 s. The 36 yearly
-  CNS solves do not request local-minimum certificates.
-- The two row-text formatters appeared in 34 of 444 generation samples.
-  Lazy text alone is unlikely to deliver the proposed 35% generation gain.
-  Measure domain filters and expression building separately. In addition,
-  682 verification samples included `generate` while reconstructing equations
-  as written. Generation improvements may benefit both phases.
-- GDX accounted for 4.43 s across the baseline and 2.87 s in the data step.
-  Earlier reporting figures included GDX. This profile separates it.
+  Of the 1,992 samples, 244 included `compute_max_residual`. At that revision MANAGE
+  calculated residuals both during the solve and when assembling the step.
+- IPOPT spent 37.15 s on the auxiliary inventory failure (100,000 iterations).
+  The two local-minimum checks together cost 0.64 s. The 36 yearly CNS solves
+  did not request local-minimum certificates.
+- Row-text formatting appeared in 34 of 444 generation samples. Reconstructing
+  original equations appeared in 682 verification samples.
+- GDX accounted for 4.43 s in the baseline and 2.87 s in the data step.
 
-Even removing the entire verification phase would leave about 93 s of baseline
-work. The 75 s goal needs improvements across several phases. Parallel scenarios
-can reduce suite time only after data and baseline work finish.
+These figures describe the historical revision above. They do not measure the
+current verifier or establish a speedup.
