@@ -2,6 +2,7 @@ import math
 import random
 import unittest
 from decimal import Decimal, localcontext
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from opengams import ir
@@ -62,7 +63,7 @@ class CNSEnclosureTests(unittest.TestCase):
         with self.assertRaisesRegex(EvaluationError, "is not a member of set 'j'"):
             rt.original_rows("e", columns, None)
 
-    def test_original_compilation_reuses_code_only(self):
+    def test_original_rows_use_current_solve_values(self):
         rt = GAMSRuntime()
         rt.run_source("Scalar p / 2 /; Variables x,y; Equation e; e.. p*x =e= y.l; y.l = 1;")
 
@@ -71,20 +72,57 @@ class CNSEnclosureTests(unittest.TestCase):
             self.assertEqual(precise_interval(row, [9.0, 5.0]), (expected, expected))
 
         check(9)
-        with patch.object(rt.ev, "sym", wraps=rt.ev.sym) as compile_part:
-            check(17, column=0)
-            rt.run_source("p = 3;")
-            check(14)
-            rt.run_source("y.l = 4;")
-            check(11)
-            rt.run_source("x.fx = 6;")
-            check(14)
-            compile_part.assert_not_called()
-            self.assertEqual(rt.original_rows("e", {}, None, set()), {})
-            rt.run_source("x.lo = -inf; x.up = inf;")
-            check(11)
+        check(17, column=0)
+        rt.run_source("p = 3;")
+        check(14)
+        rt.run_source("y.l = 4;")
+        check(11)
+        rt.run_source("x.fx = 6;")
+        check(14)
+        self.assertEqual(rt.original_rows("e", {}, None, set()), {})
+        rt.run_source("x.lo = -inf; x.up = inf;")
+        check(11)
         rt.run_source("$onMultiR\ne.. x =e= 7;")
         check(-2)
+
+    def test_original_rows_see_dimension_changed_by_gdx_load(self):
+        with TemporaryDirectory() as base_dir:
+            rt = GAMSRuntime(base_dir=base_dir)
+            rt.run_source("""
+                Set pairs(*,*) /a.b/, k;
+                execute_unload 'pairs.gdx', pairs;
+                Variable y; Equation e;
+                e.. y=e=sum(k,card(k.tl));
+            """)
+            columns = {("y", ()): 0}
+            row = rt.original_rows("e", columns, None)[()]
+            self.assertEqual(precise_interval(row, [0.0]), (0.0, 0.0))
+            rt.run_source("execute_load 'pairs.gdx', k=pairs;")
+            row = rt.original_rows("e", columns, None)[()]
+            self.assertEqual(precise_interval(row, [1.0]), (-2.0, -2.0))
+
+    def test_original_rows_see_title_from_new_source(self):
+        rt = GAMSRuntime()
+        rt.run_source("$title abc\nVariable x; Equation e; e.. x=e=card(system.title);")
+        columns = {("x", ()): 0}
+        row = rt.original_rows("e", columns, None)[()]
+        self.assertEqual(precise_interval(row, [3.0]), (0.0, 0.0))
+        rt.run_source("$title abcdef\n")
+        row = rt.original_rows("e", columns, None)[()]
+        self.assertEqual(precise_interval(row, [3.0]), (-3.0, -3.0))
+
+    def test_original_rows_recheck_domain_mode_from_new_source(self):
+        rt = GAMSRuntime()
+        rt.run_source("""$onUni
+            Set i /a/, j /b/; Parameter p(j);
+            Variable x; Equation e; e.. x=e=sum(i,p(i)+1);
+        """)
+        columns = {("x", ()): 0}
+        row = rt.original_rows("e", columns, None)[()]
+        self.assertEqual(precise_interval(row, [1.0]), (0.0, 0.0))
+        rt.run_source("")
+        with self.assertRaises(EvaluationError):
+            rt.original_rows("e", columns, None)
 
     def test_only_proven_nonzero_factors_skip_decimal(self):
         factor = NLBinOp("/", NLConst(1), NLConst(3))

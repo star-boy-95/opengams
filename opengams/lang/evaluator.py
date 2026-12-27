@@ -166,7 +166,6 @@ class Unit:
         self.frame: Frame = []
         self.outer: dict[str, Bind] = {}  # indices controlled by surrounding statements
         self.singles: dict[str, Bind] = {}  # singleton sets used without control
-        self.data_dependent = False
         self.run: Callable[[Frame], Any] = lambda f: None
 
     def slot(self, value: Any = None) -> int:
@@ -230,8 +229,7 @@ class Evaluator:
         unit = Unit()
         unit.run = make(Scope(unit, env, {}, in_equation))
         # self.epoch is read afterwards: compiling may supply the dimension of a symbol
-        if kind != "original" or not unit.data_dependent:
-            self._units[id(node), kind] = (node, self.epoch, shape, unit)
+        self._units[id(node), kind] = (node, self.epoch, shape, unit)
         return unit
 
     def number(self, expr: ast.Expr, env: IndexEnv) -> float:
@@ -282,7 +280,6 @@ class Evaluator:
             expr = arg.expr
             if arg.is_literal or isinstance(expr, ast.StringLit):
                 assert isinstance(expr, ast.StringLit)
-                sc.unit.data_dependent = True  # literal domain membership is validated during compilation
                 label = expr.value.lower()
                 plan.parts.append(KeyPart(sc.unit.slot(label), literal=label))
             elif not isinstance(expr, ast.SymbolRef):
@@ -726,7 +723,6 @@ class Evaluator:
                 raise EvaluationError(f"ord({name}): only 1-dimensional sets are supported", line)
             symbol, slot = bind.set, bind.slots[0]
             assert symbol is not None
-            sc.unit.data_dependent = True  # loading set data can change whether ord is legal
             if symbol.unordered:
                 raise EvaluationError(f"ord({name}): set {symbol.name!r} is not ordered", line)
             return lambda f: symbol.positions().get((f[slot],), -1) + 1.0
@@ -1057,7 +1053,7 @@ class Evaluator:
             atoms.append(Atom(symbol, plan.parts))
             if not sc.controls(ref.name):
                 sc.implied[ref.name] = implied[ref.name] = Bind(symbol, plan.slots)
-        out = Domain(free, atoms, self.rt.rank, implied, sc.unit)
+        out = Domain(free, atoms, self.rt.rank, implied)
         filters_only, safe = len(atoms), True
         params: list[Records] = []
         for cond in conds:
@@ -1417,13 +1413,8 @@ class Evaluator:
             symbol = self.ctx.vars[expr.name]
             build = self.record_key(expr, symbol, sc)
             columns = symbol.columns
-            if self._unfolded is not None:
-                def original(f: Frame) -> SymExpr:
-                    # The compiled unit outlives the column map of this solve.
-                    assert self._unfolded is not None
-                    return 0.0 if None in (key := build(f)) else self._unfolded(symbol, key)
-
-                return original
+            if (unfolded := self._unfolded) is not None:
+                return lambda f: 0.0 if None in (key := build(f)) else unfolded(symbol, key)
 
             def variable(f: Frame) -> SymExpr:
                 key = build(f)
@@ -1773,7 +1764,6 @@ class Domain:
     atoms: list[Atom]
     rank: Callable[[Key], Any]
     implied: dict[str, Bind]
-    unit: Unit
     filters: list[Atom] = field(default_factory=list)  # the atoms that are set filters, not conditions
     later: list[Atom] = field(default_factory=list)
     finite: list[Records] = field(default_factory=list)
@@ -1787,10 +1777,6 @@ class Domain:
         in ``finite`` holds a special value. With ``ordered`` the tuples come in the order
         of the Cartesian product.
         """
-        # Set sizes and record counts can change the traversal and thus Decimal cancellation.
-        if len(self.free) > 1 or self.atoms or self.later or drivers:
-            self.unit.data_dependent = True
-
         def join(atoms: Sequence[Atom], tests: list[Test]) -> Step:
             plan = _Plan(self.free, [*self.atoms, *atoms], self.rank)
             walk = plan.compile()

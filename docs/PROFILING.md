@@ -45,6 +45,9 @@ sensitivity draws are not counted separately.
   `solve` covers the remaining synchronous solver callback and its backend.
   `verify` includes primal, complementarity, constant-row, rounding and LP
   confirmation checks and MANAGE's independent residual summaries.
+  CNS verification compiles original equations from the current runtime state
+  for each solve and uses directed Decimal checks when outward intervals
+  cannot establish feasibility.
   `confirm_minimum` measures IPOPT's local-minimum checks including restarts.
   Checks nested inside another phase accrue to the innermost hook.
 - `gdx_io` covers runtime GDX statements and binary open, load and write calls,
