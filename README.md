@@ -16,7 +16,7 @@ An open-source, MIT-licensed, zero-dependency implementation of the **General Al
 
 ## Feature Overview
 
-| Capability | OpenGAMS `v0.4.1` |
+| Capability | OpenGAMS `v0.4.2` |
 | --- | --- |
 | **Model Types** | `LP`, `MIP`, `RMIP`, `NLP`, `DNLP`, `QCP`, `CNS`, `MCP`, `MINLP`, `MIQCP`, `RMINLP`, `RMIQCP` |
 | **Built-in Solvers (zero deps)** | Two-Phase Simplex (`simplex`), Branch-and-Bound MIP (`bnb`), PHR Augmented Lagrangian + Projected L-BFGS (`auglag`), Branch-and-Bound MINLP/MIQCP (`minlp`), Semismooth Newton MCP/CNS (`mcp`) |

@@ -1,6 +1,6 @@
 # OpenGAMS Architecture
 
-This document describes the architecture of **OpenGAMS (`v0.4.1`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
+This document describes the architecture of **OpenGAMS (`v0.4.2`)**: its compilation and execution pipeline, solver-independent IR, automatic differentiation engine, verification gates, data exchange layers, and security boundaries.
 
 ## High-Level Pipeline
 
@@ -34,7 +34,7 @@ flowchart TD
 opengams/
 ├── __init__.py          # Public API exports and run_gams() helper
 ├── __main__.py          # Module entrypoint for python3 -m opengams
-├── _version.py          # Single source of truth for __version__ ("0.4.1")
+├── _version.py          # Single source of truth for __version__ ("0.4.2")
 ├── api.py               # OpenGAMSPy: Container, Set, Parameter, Variable, Equation, Model, Sum
 ├── cli.py               # CLI entrypoint (run, check, export, solvers, doctor, manage, library, studio)
 ├── doctor.py            # Environment readiness diagnostics & zero-mutation preflight_check()
