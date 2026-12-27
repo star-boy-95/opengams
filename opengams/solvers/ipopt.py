@@ -1148,8 +1148,12 @@ class IPOPTSolver(SolverBackend):
             polished = session.solve(run.x.copy(), local=True)
             if polished.status == _SOLVED:
                 run = polished
-        tiny_steps = run.status == _TINY_STEP
         certified = run.status in ((_SOLVED, _ACCEPTABLE, _SQUARE_FEASIBLE) if is_cns else (_SOLVED,))
+        if run.status == _TINY_STEP and not is_cns:
+            # Rounding may keep IPOPT from its tolerance at an optimum: a proof by duality counts, but no sampling
+            run.leak = session._objective_leak(run)
+            certified = session._dual_bound(run, np.maximum(1.0, np.abs(run.x))) <= _OBJ_TOL
+        tiny_steps = run.status == _TINY_STEP and not certified
         doubt = ""
         if certified and not is_cns:
             run, certified, doubt = session.confirm_minimum(run)

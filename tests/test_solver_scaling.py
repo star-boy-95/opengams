@@ -412,6 +412,29 @@ class IPOPTUnitTests(unittest.TestCase):
             _, result = solve(model % "option iterlim = 201;", "ipopt")
         self.assertEqual((limits, result.iterations), ([101, 100], 201))  # the objective gets its turn within the limit
 
+    def test_an_optimum_where_rounding_stops_ipopt(self):
+        # As MANAGE balances factor incomes: a table is changed as little as possible, in relative terms, to new totals
+        model = """Set i /1*3/, j /1*3/; Parameter m(i,j); m(i,j) = 30**(-mod(3*ord(i) + 5*ord(j), 7));
+            Variables x(i,j), z; Equations o, rows(i), cols(j); x.lo(i,j) = 0; x.l(i,j) = %(start)s;
+            o.. z*0.9 =e= sum((i,j), sqr((x(i,j)%(unit)s - m(i,j))/m(i,j)));
+            rows(i).. 1.1 =e= sum(j, x(i,j)%(unit)s)/sum(j, m(i,j)); cols(j)$(ord(j) > 1).. 1.1 =e= sum(i, x(i,j)%(unit)s)/sum(i, m(i,j));
+            Model q /all/; Solve q using nlp minimizing z;"""
+        _, result = solve(model % {"start": "m(i,j)", "unit": ""}, "ipopt")
+        self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+        _, other = solve(model % {"start": "1", "unit": "*m(i,j)"}, "ipopt")  # the same in units of the old values
+        self.assertAlmostEqual(result.objective_value, other.objective_value, places=6)
+        def stopped(session, *args, real=ipopt._Session._run):
+            run = real(session, *args)
+            run.info["status"] = ipopt._TINY_STEP
+            return run
+
+        # The minimum of the first is proven. The second stays at a maximum, and nothing is proven there
+        with patch.object(ipopt._Session, "_run", stopped):
+            for objective, optimal in (("sqr(x - 2)", True), ("power(x, 4) - sqr(x)", False)):
+                with self.subTest(objective=objective):
+                    _, result = solve(f"Variables x, z; Equation e; e.. z =e= {objective}; Model m /all/; Solve m using nlp min z;", "ipopt")
+                    self.assertEqual(result.is_optimal, optimal, result.message)
+
     def test_the_time_limit_starts_after_the_equations_are_compiled(self):
         from opengams.solvers import nlsystem  # needs numpy
 

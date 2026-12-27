@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A square model solved with a constant objective, as MANAGE does when the first solve of a year fails, now converges about as fast and as often as with CNS. Before, IPOPT could lose its way when variables had bounds, even bounds far from the solution. Fixes #119.
+- When rounding stops IPOPT at an optimum ("Search direction becomes too small"), the solution counts if it is feasible and proven that no better one is near. This happened when MANAGE balanced a changed SAM.
 
 ## [0.4.1] - 2026-12-27
 
