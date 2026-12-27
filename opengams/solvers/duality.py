@@ -563,7 +563,8 @@ class _Claim:
                 exact = constant + sum(c * int(x[j]) for j, c in written.items())
                 violation = 0 if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -exact) else abs(exact)
             size = abs(eq.rhs) + sum(abs(c * x[j]) for j, c in line.items() if j not in self.integers)
-            if violation > min(1e-6, 1e-3 * size):  # material even if the whole demand is tiny
+            limit = 1e-6 if only_integers else 1e-6 * max(1.0, size)
+            if violation > min(limit, 1e-3 * size):  # material even if the whole demand is tiny
                 return False
         return True
 
@@ -657,7 +658,17 @@ class _Claim:
             floor = max(1e-6, 1e-9 * abs(value - rows[0].rhs / line[goal]), 4e-15 * terms / abs(line[goal]))
         rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
         tolerance = max(self.optca, self.optcr * abs(value), floor)
-        fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > 1e-6
+        # Relative to the terms of the objective and all fixed costs, also those in definitions: constants can offset them.
+        unit, size = min((abs(eq.linear_coeffs[goal]) for eq in rows), default=1.0), 0.0
+        for eq in self.used:
+            if eq.sense == EqSense.EQ and goal not in eq.linear_coeffs:
+                line = eq.linear_coeffs
+                defined = min((abs(c) for j, c in line.items() if c and j not in self.integers), default=1.0)
+                size += sum(abs(c * result.primal[j]) for j, c in line.items() if j in self.integers) / defined / unit
+        for eq in rows:
+            size = max(size, sum(abs(c * result.primal[j]) for j, c in eq.linear_coeffs.items() if j != goal) / abs(eq.linear_coeffs[goal]))
+        material = max(tolerance, self.optcr * size)
+        fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > material
         best = None
         interrupted = None
         if fake:
@@ -670,14 +681,7 @@ class _Claim:
                 if lp.is_optimal:
                     best = self.verified(lp, strict=False)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
-                # Relative to all fixed costs, also those in definitions of their own: constants can offset them.
-                unit, size = min((abs(eq.linear_coeffs[goal]) for eq in rows), default=1.0), 0.0
-                for eq in self.used:
-                    if eq.sense == EqSense.EQ:
-                        line = eq.linear_coeffs
-                        defined = unit if goal in line else unit * min((abs(c) for j, c in line.items() if c and j not in self.integers), default=1.0)
-                        size += sum(abs(c * result.primal[j]) for j, c in line.items() if j in self.integers) / defined
-                fake = (abs(best[goal] - value) > max(tolerance, self.optcr * size) if best else
+                fake = (abs(best[goal] - value) > material if best else
                         not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
