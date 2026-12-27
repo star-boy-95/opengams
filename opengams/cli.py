@@ -434,9 +434,9 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
         print(f"Created SAM workbook: {out_path}")
         print(f"  It is complete and holds the GTAP data of {country}. Replace them by your own: the sheet SAM, and gdp in the")
         print("  sheet defPar; then labor, GDPComposition, Energy and the other sheets that belong to your country.")
-        print(f"  Check after editing: opengams manage sam-check {out_path}")
-        choice = f" --country {args.country}" if args.country else ""
-        print(f"  Then run:            opengams manage run {project} --sam {out_path}{choice}")
+        choice = ["--country", args.country] if args.country else []
+        print(f"  Check after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
+        print(f"  Then run:            {_command_line(['opengams', 'manage', 'run', str(project), '--sam', str(out_path), *choice])}")
         return 0
 
     sectors = _parse_csv_items(args.sectors if args.sectors is not None else "agr,ind,srv", flag="--sectors")
@@ -447,7 +447,7 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
     if project is None:
         print(f"  {SMALL_FORM}")
     else:
-        print(f"  Validate after editing: opengams manage sam-check {out_path}")
+        print(f"  Validate after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
     return 0
 
 

@@ -12,15 +12,19 @@ Exercises the real modules together with zero core-pipeline mocks:
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import io
 import json
+import os
+import shlex
 import tempfile
 import threading
 import unittest
 import unittest.mock
 import urllib.request
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -43,7 +47,10 @@ from opengams.manage import (
     setup_project,
     validate_sam_workbook,
 )
+from opengams.errors import OpenGAMSError
+from opengams.gdx.exchange import open_data
 from opengams.manage.web import create_manage_server
+from opengams.manage.xml_settings import write_manage_toml
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -818,7 +825,7 @@ class TestManageAuditRegressions(unittest.TestCase):
                         trust_model=True,
                         skip_preflight=True,
                     )
-                self.assertIn("Refusing to ignore --sam", str(cm.exception))
+                self.assertIn("MANAGE-WB cannot read it", str(cm.exception))
                 # Zero run folders created on fail-fast rejection
                 self.assertEqual(list((proj_dir / "runs").iterdir()), [])
 
@@ -1209,63 +1216,285 @@ abort "deliberate runtime abort after solve";
             self.assertEqual(len(pv["steps"]["baseline"]["solves"]), 1)
             self.assertTrue(Path(st["steps"]["baseline"]["log_path"]).is_file())
 
-    def test_bridge_workbook_validation_and_sam_sensitivity_skip(self) -> None:
-        if not HAS_OPENPYXL:
-            self.skipTest("openpyxl not installed")
-        import openpyxl
 
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            bridge_xlsx = root / "BaseBridge_GHA_GTAP_9.xlsx"
-            wb = openpyxl.Workbook()
-            ws = wb.active
-            assert ws is not None
-            ws.title = "Layout"
-            ws["B4"] = "par=sam rng=SAM!A1"
-            wb.save(bridge_xlsx)
-            wb.close()
+# A model that takes its SAM from a bridge workbook as MANAGE-WB does, with a file for each scenario
+_BRIDGE_DATA_GMS = """$include fromGuiToRun.gms
+$call 'type "dat/filled.xlsx" > "reg/%regName%/BaseBridge_%regName%_GTAP_9.xlsx"'
+"""
+_BRIDGE_RUN_GMS = _SYNTHETIC_RUN_GMS.replace(
+    "Scalar erVal", """$ifi "%task%" == "Baseline" $call 'gdxxrw i="reg/%RegGtapName%/%bridgeFile%.xlsx" o="res/%RegGtapName%/bridge.gdx" index=Layout!B4 dSetText=Yes'
+Set p; Parameter defPar(p<);
+$gdxin res/%RegGtapName%/bridge.gdx
+$load defPar
+$gdxin
+baseOut('agr') = sum(p$sameas(p,'gdp'), defPar(p)) - 60;
+$include inc/shockFiles/%shk_file%.inc
+Scalar erVal""",
+).replace("$include fromGuiToRun.gms\n", "$include fromGuiToRun.gms\n$if set ownSwitch $log ownSwitch is %ownSwitch%\n", 1)
 
-            # validate_sam_workbook must recognize valid MANAGE-WB bridge workbooks
-            rep = validate_sam_workbook(bridge_xlsx)
-            self.assertTrue(rep.valid, rep.format_text())
-            self.assertEqual(rep.workbook_type, "manage_bridge")
-            self.assertEqual(rep.country_code, "GHA")
+_ACCOUNTS = ("a-agr", "c-agr", "f-lab", "h-hhd", "g-gov", "e-ent")
+_FLOWS = (("a-agr", "c-agr"), ("c-agr", "h-hhd"), ("f-lab", "a-agr"), ("h-hhd", "f-lab"))
+_LISTS = {
+    "is": _ACCOUNTS, "l": ("f-lab",), "BaseYear": ("2014",),
+    **dict.fromkeys("inv ginv adpinv stb row debt nrgFac e cap lnd natres cohorts".split(), ()),
+}
+_MAPS = {"mapis": [(a, a) for a in _ACCOUNTS], "maptax": [], "mapaagr": [("all", "a-agr")]}
+_TABLES = "mapkNestShr sigmacNest0 pnest subselas actPar comPar hohPar othpar labor0 GDPComp".split()
 
-            # Bridge workbook + --sam-sensitivity must skip GTAP sensitivity cleanly (never run GTAP!)
-            src_dir = root / "bridge_src"
-            proj_dir = root / "bridge_proj"
-            _write_synthetic_cge_source(src_dir)
-            run_gms = (src_dir / "run.gms").read_text(encoding="utf-8")
-            (src_dir / "run.gms").write_text(
-                "* Uses %bridgeFile%\n" + run_gms,
-                encoding="utf-8",
-            )
-            setup_project(
-                proj_dir,
-                source_dir=src_dir,
-                country="GHA",
-                start_year=2015,
-                end_year=2017,
-                scenarios=("none",),
-                solver="auto",
-                skip_preflight=True,
-            )
-            res = run_project(
-                proj_dir,
-                country="GHA",
-                to_year=2017,
-                scenarios=("none",),
-                sam_path=bridge_xlsx,
-                sam_sensitivity=True,
-                trust_model=True,
-                skip_preflight=True,
-            )
-            self.assertEqual(res.provenance["settings"]["sam_mode"], "manage_bridge")
-            self.assertNotIn("data", res.steps)
-            self.assertIsNotNone(res.sam_sensitivity)
-            assert res.sam_sensitivity is not None
-            self.assertEqual(res.sam_sensitivity.status, "skipped")
-            self.assertIn("bridge", res.sam_sensitivity.summary.lower())
+
+def _write_bridge_workbook(path: Path, change: Any = None, gdp: float = 100.0) -> Path:
+    """A small bridge workbook in the form that MANAGE-WB reads; ``change(sheets)`` can spoil it before it is saved."""
+    import openpyxl
+
+    wb = openpyxl.Workbook()
+    layout = wb.active
+    layout.title = "Layout"
+    layout.append([])
+    layout.append([])
+    layout.append([])
+    layout.append([None, None, None, None, "rdim", "cdim"])
+
+    def sheet(kind: str, name: str, rows: Any, rdim: int, cdim: int) -> None:
+        layout.append([None, kind, name, f"{name}!A1", rdim, cdim])
+        ws = wb.create_sheet(name)
+        for row in rows:
+            ws.append(row)
+
+    for name, members in _LISTS.items():
+        sheet("dset", name, [[m] for m in members], 1, 0)
+    for name, pairs in _MAPS.items():
+        sheet("set", name, pairs, 2, 0)
+    for name in _TABLES:
+        sheet("par", name, [], 1, 1)
+    sheet("par", "defPar", [["gdp", gdp]], 1, 0)
+    sheet("par", "SAM0", [
+        [None, *_ACCOUNTS], *([r, *(gdp if (r, c) in _FLOWS else None for c in _ACCOUNTS)] for r in _ACCOUNTS)
+    ], 1, 1)
+    if change is not None:
+        change(wb)
+    wb.save(path)
+    wb.close()
+    return path
+
+
+@unittest.skipUnless(HAS_OPENPYXL, "openpyxl not installed")
+class TestChoicesAreUsedOrRefused(unittest.TestCase):
+    """What the user chose is what a run uses; if that cannot be, no run starts."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.source = self.root / "src"
+        _write_synthetic_cge_source(self.source)
+        (self.source / "gtapSamV6.gms").write_text(_BRIDGE_DATA_GMS, encoding="utf-8")
+        (self.source / "run.gms").write_text(_BRIDGE_RUN_GMS, encoding="utf-8")
+        (self.source / "dat").mkdir()
+        _write_bridge_workbook(self.source / "dat" / "filled.xlsx")
+        _write_bridge_workbook(self.source / "dat" / "BridgeFile_GTAP_9_template.xlsx")
+        (self.source / "inc" / "shockFiles").mkdir(parents=True)
+        for name in ("none", "numtest", "carbonTax"):
+            (self.source / "inc" / "shockFiles" / f"{name}.inc").write_text("* a shock\n", encoding="utf-8")
+        self.project = self.root / "proj"
+        setup_project(
+            self.project, source_dir=self.source, country="GHA", start_year=2015, end_year=2016, scenarios=("none",),
+            solver="auto", skip_preflight=True,
+        )
+
+    def _run(self, **choices: Any) -> RunResult:
+        return run_project(self.project, trust_model=True, skip_preflight=True, **choices)
+
+    def _refused(self, text: str, **choices: Any) -> str:
+        """The message of a run that has to stop before it leaves anything in runs/."""
+        before = set((self.project / "runs").iterdir())
+        with self.assertRaises(OpenGAMSError) as caught:
+            self._run(**choices)
+        self.assertIn(text, str(caught.exception))
+        self.assertEqual(set((self.project / "runs").iterdir()), before)
+        return str(caught.exception)
+
+    def _settings(self, **changes: Any) -> None:
+        settings = load_project(self.project).settings
+        write_manage_toml(self.project / "manage.toml", replace(settings, **changes))
+
+    def test_run_states_the_sam_that_it_read(self) -> None:
+        own = _write_bridge_workbook(self.root / "mine.xlsx", gdp=200.0)
+        for sam, gdp in ((None, 100.0), (own, 200.0)):
+            with self.subTest(sam=sam):
+                result = self._run(sam_path=sam)
+                read = result.provenance["settings"]["sam_read"]
+                used = result.run_dir / read["file"]
+                self.assertEqual(read["sha256"], hashlib.sha256(used.read_bytes()).hexdigest())
+                self.assertEqual(used.read_bytes(), (sam or self.source / "dat" / "filled.xlsx").read_bytes())
+                self.assertIn("mine.xlsx" if sam else "no SAM of your own", read["text"])
+                for report in ("summary.md", "summary.html"):
+                    self.assertIn(read["text"], (result.run_dir / report).read_text(encoding="utf-8"))
+                with open_data(str(result.baseline_gdx)) as data:
+                    self.assertAlmostEqual(data.load("rgdpmp").records[("2015",)], gdp)
+
+    def test_page_run_reads_the_workbook_on_the_page(self) -> None:
+        inputs = self.project / "inputs"
+        _write_bridge_workbook(inputs / "mine.xlsx")
+        create_sam_template(inputs / "small.xlsx", country_code="GHA", sectors=("agr",))
+        app = ManageWebApp(self.project, preflight_fn=lambda **_kw: {"ok": True, "ready_for_manage": True, "checks": []})
+        info = app.get_project_info()
+        app.grant_trust({"confirmed": True, **{k: info[k] for k in ("pinned_commit", "manifest_sha256")}})
+        choices = {"country": "GHA", "to_year": 2015, "scenarios": ["none"]}
+
+        for wrong, text in (
+            ({"sam_path": "inputs/small.xlsx"}, "MANAGE-WB cannot read it"), ({"scenarios": ["carbontx"]}, "carbonTax"),
+            ({"to_year": 2014}, "2014"), ({"sam_path": "inputs/mine.xlsx", "sam_sensitivity": True}, "SAM sensitivity"),
+        ):
+            with self.subTest(wrong=wrong):
+                code, answer = app.start_run({**choices, **wrong})
+                self.assertEqual(code, 400)
+                self.assertIn(text, answer["error"])
+        code, answer = app.validate_sam({"sam_path": "inputs/small.xlsx"})
+        self.assertFalse(answer["validation"]["valid"])
+
+        code, started = app.start_run({**choices, "sam_path": "inputs/mine.xlsx"})
+        self.assertEqual(code, 202, started)
+        app._worker_threads[started["run_id"]].join(timeout=60)
+        code, status = app.get_run_status(started["run_id"])
+        self.assertEqual(status["run"]["status"], "completed", status["run"].get("error"))
+        self.assertEqual(status["run"]["sam"], "your own file mine.xlsx")
+        (run_dir,) = (self.project / "runs").iterdir()
+        code, summary = app.get_run_summary(run_dir.name)
+        self.assertEqual(summary["summary"]["sam"], "your own file mine.xlsx")
+
+    def test_scenario_names_are_checked_before_anything_runs(self) -> None:
+        message = self._refused("Did you mean 'numtest'?", scenarios=("none", "numtset"))
+        self.assertIn("Available: carbonTax, none, numtest", message)
+        self.assertEqual(self._run(scenarios=("NumTest",), to_year=2015).provenance["settings"]["scenarios"], ["numtest"])
+
+    def test_choices_that_the_model_would_not_use(self) -> None:
+        own = _write_bridge_workbook(self.root / "BaseBridge_KEN_GTAP_9.xlsx")
+        self._refused("Choose the country KEN", sam_path=own)
+        self._refused("SAM sensitivity", sam_path=own, country="KEN", sam_sensitivity=True)
+        self._refused("before the first simulated year", to_year=2014)
+        self._refused("nothing to compare with", reference_dir=self.root)
+        small = create_sam_template(self.root / "small.xlsx", country_code="GHA", sectors=("agr",))
+        self._refused("MANAGE-WB cannot read it", sam_path=small)
+        for changes, text in (
+            ({"start_year": 2016}, "start_year = 2015"),
+            ({"solver": "ipotp"}, "solver in manage.toml"),
+            ({"qcp_solver": "ipotp"}, "qcp_solver in manage.toml"),
+            ({"optdir": "options"}, "optdir in manage.toml"),
+            ({"bau_file": "other"}, "bau_file in manage.toml"),
+            ({"bridge_file": "BaseBridge_mine"}, "bridge_file in manage.toml"),
+            ({"extra_globals": {"ownSwich": "1"}}, "no option of this name"),
+            ({"extra_globals": {"lastSimYear": "2017"}}, "each step sets"),
+        ):
+            with self.subTest(changes=changes):
+                kept = (self.project / "manage.toml").read_bytes()
+                self._settings(**changes)
+                self._refused(text)
+                (self.project / "manage.toml").write_bytes(kept)
+        self._settings(extra_globals={"ownSwitch": "1"})
+        self._run(to_year=2015)
+        # The data step would write over a workbook in the model folder
+        folder = self.project / "model" / "reg" / "GHA"
+        folder.mkdir(parents=True)
+        _write_bridge_workbook(folder / "BaseBridge_GHA_GTAP_9.xlsx", gdp=300.0)
+        self._refused("give its path with --sam")
+
+    def test_resume_goes_on_with_the_same_inputs(self) -> None:
+        own = _write_bridge_workbook(self.root / "mine.xlsx", gdp=200.0)
+
+        def stop(event: Any) -> None:
+            if event.event == "step_started" and event.step == "scenario:none":
+                raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self._run(sam_path=own, to_year=2015, progress_callback=stop)
+        run_dir = next((self.project / "runs").iterdir())
+        kept = (self.project / "manage.toml").read_bytes()
+        self._settings(sam_tol=1e-5)
+        self._refused("manage.toml changed", resume_dir=run_dir)
+        (self.project / "manage.toml").write_bytes(kept)
+        _write_bridge_workbook(own, gdp=300.0)
+        self._refused("changed since the run started", resume_dir=run_dir, sam_path=own)
+        own.unlink()
+        result = self._run(resume_dir=run_dir)
+        with open_data(str(result.scenario_gdxs["none"])) as data:
+            self.assertAlmostEqual(data.load("rgdpmp").records[("2015",)], 200.0)
+
+    def test_ctrl_c_prints_a_line_that_resumes(self) -> None:
+        command = ["manage", "run", str(self.project), "--to", "2015", "--trust-model", "--skip-preflight"]
+        with unittest.mock.patch("opengams.manage.runner._execute_step", side_effect=KeyboardInterrupt):
+            rc, _, err = _run_cli(command)
+        self.assertEqual(rc, 130)
+        line = err.strip().splitlines()[-1]
+        self.assertTrue(line.startswith("Stopped. To go on with the steps that are left: opengams manage run "), line)
+        if os.name != "nt":
+            rc, out, err = _run_cli([*shlex.split(line.partition(": opengams ")[2]), "--skip-preflight"])
+            self.assertEqual(rc, 0, err)
+            self.assertIn("no SAM of your own", out)
+
+    def test_setup_does_not_ignore_choices_for_an_existing_project(self) -> None:
+        with self.assertRaises(OpenGAMSError) as caught:
+            setup_project(self.project, source_dir=self.source, end_year=2040, skip_preflight=True)
+        self.assertIn("manage.toml", str(caught.exception))
+        self.assertEqual(setup_project(self.project, source_dir=self.source, skip_preflight=True).end_year, 2016)
+
+    def test_template_of_a_project_can_be_run(self) -> None:
+        made = self.project / "inputs" / "my sam.xlsx"
+        rc, _, err = _run_cli(["manage", "sam-template", str(made)])
+        self.assertEqual(rc, 2)
+        self.assertIn("file name", err)
+        made = made.with_name("mine.xlsx")
+        rc, _, err = _run_cli(["manage", "sam-template", str(made)])  # runs the model, so it needs the same consent
+        self.assertEqual(rc, 2)
+        self.assertIn("consent", err.lower())
+        self._run(to_year=2015)
+        with unittest.mock.patch("opengams.manage.runner._run_preflight"):
+            rc, out, err = _run_cli(["manage", "sam-template", str(made)])
+        self.assertEqual(rc, 0, err)
+        self.assertIn(f"--sam {made}", out)
+        rc, out, _ = _run_cli(["manage", "sam-check", str(made)])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self._run(sam_path=made, to_year=2015).provenance["settings"]["sam_mode"], "manage_bridge")
+        with unittest.mock.patch("opengams.manage.runner._run_preflight"):
+            rc, _, err = _run_cli(["manage", "sam-template", str(made)])
+        self.assertEqual(rc, 2)
+        self.assertIn("--force", err)
+
+        # Outside a project it is the small form, which neither the template nor the check may pass off as usable
+        small = self.root / "small.xlsx"
+        rc, out, _ = _run_cli(["manage", "sam-template", str(small)])
+        self.assertEqual(rc, 0)
+        self.assertIn("MANAGE-WB cannot read it", out)
+        rc, out, _ = _run_cli(["manage", "sam-check", str(small)])
+        self.assertEqual(rc, 1)
+        self.assertIn("MANAGE-WB cannot read it", out)
+
+    def test_check_of_a_bridge_workbook(self) -> None:
+        good = validate_sam_workbook(_write_bridge_workbook(self.root / "BaseBridge_GHA_GTAP_9.xlsx"))
+        self.assertTrue(good.valid, good.format_text())
+        self.assertEqual((good.country_code, good.base_year, good.account_count), ("GHA", 2014, 4))
+        self.assertIn("Not checked:", good.format_text())
+
+        def cell(sheet: str, name: str, value: Any) -> Any:
+            return lambda wb: wb[sheet].__setitem__(name, value)
+
+        for code, text, change in (
+            ("imbalance", "'c-agr' does not balance", cell("SAM0", "C2", 101.0)),
+            ("unreadable_cell", "SAM0", cell("SAM0", "C2", "1oo")),
+            ("undeclared_account", "'c-arg'", cell("SAM0", "A3", "c-arg")),
+            ("unknown_account", "Did you mean 'c-agr'?", cell("mapis", "B2", "c-arg")),
+            ("unmapped_account", "'a-agr'", cell("mapaagr", "B1", "c-agr")),
+            ("unmapped_account", "'f-lab'", cell("l", "A1", None)),
+            ("missing_account", "'e-'", cell("is", "A6", "x-ent")),
+            ("missing_gdp", "gdp", cell("defPar", "A1", "gpd")),
+            ("base_year", "BaseYear", cell("BaseYear", "A2", "2015")),
+            ("missing_symbol", "'labor0'", lambda wb: wb.remove(wb["labor0"])),
+            ("empty_layout_sheet", "empty", lambda wb: wb["Layout"].delete_rows(1, 99)),
+        ):
+            with self.subTest(code=code, text=text):
+                report = validate_sam_workbook(_write_bridge_workbook(self.root / "bad.xlsx", change))
+                self.assertFalse(report.valid)
+                self.assertIn(code, [issue.code for issue in report.errors])
+                self.assertIn(text, report.format_text())
 
 
 if __name__ == "__main__":

@@ -645,6 +645,11 @@ class SetupProjectTests(unittest.TestCase):
         self.assertEqual(nested_ids, [])
         self.assertEqual(patched_nested, nested_filesys)
 
+        # The whole Windows command in quotes, as MANAGE-WB copies its shock files
+        quoted, _ = setup_mod._patch_gms_text('$call "copy inc/shockfiles/*.inc  %curDir%\\reg"\n', has_shock_files_cap=True)
+        self.assertIn('==UNIX\n$call cp inc/shockFiles/*.inc "%curDir%%system.dirsep%reg"\n$else\n$call "copy ', quoted)
+        self.assertEqual(setup_mod._patch_gms_text(quoted, has_shock_files_cap=True), (quoted, []))
+
         # Customize manage.toml and add artifacts to runs/ and inputs/
         custom_settings = ManageSettings(country="SYN", start_year=2020, end_year=2040, scenarios=("none",))
         write_manage_toml(project_dir / "manage.toml", custom_settings)
@@ -664,6 +669,17 @@ class SetupProjectTests(unittest.TestCase):
         self.assertEqual(second.end_year, 2040)
         self.assertEqual((project_dir / "runs" / "existing_run.txt").read_text(encoding="utf-8"), "keep")
         self.assertEqual((project_dir / "inputs" / "custom_sam.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_source_dir_with_the_pinned_files_records_the_pinned_commit(self):
+        source = self.root / "unpacked"
+        source.mkdir()
+        (source / "run.gms").write_text(MOCK_GMS_WINDOWS, encoding="utf-8")
+        with mock.patch.object(setup_mod, "PINNED_FILES_SHA256", compute_manifest_sha256(source)):
+            same = setup_project(self.root / "same", source_dir=source, preflight_fn=_ok_preflight)
+            (source / "run.gms").write_text(MOCK_GMS_CLEAN, encoding="utf-8")
+            other = setup_project(self.root / "other", source_dir=source, preflight_fn=_ok_preflight)
+        self.assertEqual((same.pinned_commit, same.pinned_commit_full), (PINNED_COMMIT, setup_mod.PINNED_COMMIT_FULL))
+        self.assertEqual(other.pinned_commit, "local-source")
 
     def test_full_tree_manifest_detects_inc_py_opt_modifications_and_rejects_symlinks(self):
         src_dir = self.root / "offline_src"
