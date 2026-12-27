@@ -1,5 +1,7 @@
 # Corpus Sweep
 
+This page is for developers. In short: OpenGAMS accepts about half of 304 public GAMS programs without changes; most of the others lack data files, need external commands, or are parts of larger programs.
+
 `scripts/corpus_sweep.py` runs OpenGAMS over public GAMS models of economics, energy, climate and operations research and ranks what stops them ([#20](https://github.com/star-boy-95/opengams/issues/20)). The ranking decided which features were added.
 
 ```bash
@@ -123,23 +125,6 @@ Most of what is left is not about the language: data that the repository does no
 | `maximize`, `minimum`, `us`; `display` without commas; `File log / '' /`; `$ifE set x`; a parameter called `pi`; `RMINLP` | 1 or 2 repositories each | Supported |
 
 Requested in [#20](https://github.com/star-boy-95/opengams/issues/20) and subsequently implemented: implicit sets `i<`, the matching operator `:`, `$onEnd`, `$onPut`, and `abort.noError` ([#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)), and `sllog10`, `slrec`, `sqlog10`, `sqrec` ([#44](https://github.com/star-boy-95/opengams/issues/44)).
-
-## `v0.4.0` Capability Summary
-
-Compared with the P2 checkpoint (`c9bd303`), `v0.3.0` and `v0.4.0` added:
-
-- **P3 (`v0.3.0`, [#21](https://github.com/star-boy-95/opengams/issues/21), [#40](https://github.com/star-boy-95/opengams/issues/40)):** `MINLP` and `MIQCP` solving (`minlp` branch-and-bound + optional `bonmin` adapter), `RMINLP`/`RMIQCP`, asynchronous `solveLink` 3/4/6/7, GAMS Connect ETL agents, rational LP/MIP duality certification, and exact constant-cancellation checks.
-- **Smooth math & special-function AD (`v0.4.0`, [#44](https://github.com/star-boy-95/opengams/issues/44), [#45](https://github.com/star-boy-95/opengams/issues/45)):** `sllog10`, `slrec`, `sqlog10`, `sqrec` and exact first/second derivatives in equations for `arctan2`, `gamma`, `loggamma`, and `binomial`.
-- **Preprocessor & language completeness (`v0.4.0`, [#48](https://github.com/star-boy-95/opengams/issues/48), [#49](https://github.com/star-boy-95/opengams/issues/49)):** `$onPut`/`$onEnd`, `abort.noError`, remaining `$on`/`$off` switches, implicit sets (`i<`), the matching operator (`:`), and option data operations (`a < b`, `a > b`, `a(i:j)`).
-- **Optional solver ecosystem (`v0.4.0`, [#50](https://github.com/star-boy-95/opengams/issues/50)):** `--compare-solvers` discovers all registered built-in (`simplex`, `bnb`, `auglag`, `mcp`, `minlp`) and optional backends (`highs`, `scipy`, `glpk`, `scip`, `clarabel`, `ipopt`, `bonmin`) directly from `DEFAULT_REGISTRY.list_solvers()`.
-- **In-process Excel formula evaluation (`v0.4.0`, [#51](https://github.com/star-boy-95/opengams/issues/51)):** expanded workbook formula coverage in `gdxxrw` without requiring Excel or LibreOffice.
-
-To capture a fresh corpus sweep or multi-solver comparison on the current revision (keeping all downloaded repositories strictly outside the git checkout):
-
-```bash
-python3 -I scripts/corpus_sweep.py --compare-solvers --cache-dir /tmp/opengams-corpus \
-    --json-out /tmp/corpus-compare.json --markdown-out /tmp/corpus-compare.md
-```
 
 ## Built-in Model Library Multi-Solver Baseline (`075aec9` / `v0.4.0` pre-release)
 

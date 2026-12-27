@@ -23,6 +23,8 @@ python3 -m unittest discover -s tests -v
 
 Tests requiring external MANAGE-WB fixtures (`OPENGAMS_MANAGE_KIT_DIR`, `OPENGAMS_MANAGE_WB_DIR`) skip cleanly when those environment variables are unset.
 
+The tests also run the documentation: `tests/test_doc_examples.py` checks links and commands on all pages and runs the examples of the README, Getting Started and Tutorial 1; `tests/test_tutorials.py` runs the code of all tutorials. In a page that is run, put output that the reader should see into a `text` block after the example.
+
 ## Branching & Pull Request Workflow
 
 1. Create a short-lived feature or fix branch from `main` (e.g., `feat/sos-variables`, `fix/simplex-pivoting`).

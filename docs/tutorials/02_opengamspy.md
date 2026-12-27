@@ -1,18 +1,17 @@
-# Tutorial 2: Algebraic Modeling in Python (`OpenGAMSPy`)
+# Tutorial 2: Models in Python
 
-`OpenGAMSPy` (`opengams.api`, re-exported from top-level `opengams`) lets you construct LP, MIP, NLP, QCP, MINLP, CNS, and MCP models directly in Python using `Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model`, and `Sum`, plus nonlinear functions `exp`, `log`, `sqrt`, and `sqr`.
+You can write a model in Python instead of GAMS, with `Container`, `Set`, `Parameter`, `Variable`, `Equation`, `Model` and `Sum`, and the functions `exp`, `log`, `sqrt` and `sqr`. This tutorial needs some knowledge of Python. You will:
 
-In this tutorial you will:
-1. Build a structured multi-node **LP** dispatch network using Python domain aliasing, then inspect primal levels, reduced costs, dual shadow prices, and complementary slackness.
-2. Build a **MIP** (generator unit commitment with minimum output) and an **NLP** (Cobb-Douglas utility maximization checked against the closed-form analytical solution).
-3. Run a programmatic **sensitivity sweep** in Python.
-4. Export your model to **`.gms`**, **CPLEX `.lp`**, and **`.mps`**, and verify exact round-trip execution of the exported `.gms` file.
+1. build an electricity model (**LP**) and read quantities and prices,
+2. build a model with on/off decisions (**MIP**) and a consumer model (**NLP**),
+3. solve a model for several carbon prices,
+4. export a model as `.gms`, `.lp` and `.mps` files.
 
 ---
 
-## 1. Structured LP, Domain Aliasing, and Primal/Dual Inspection
+## 1. An electricity model (LP)
 
-In GAMS `.gms` files, `Alias(n, n2)` lets you index a 2-D parameter or variable over the same set twice. In `OpenGAMSPy`, pass the same `Set` twice in `domain=[nodes, nodes]` and bind a Python alias variable (`dest = nodes`) for readable comprehensions. *(Note: when working directly with GDX Transfer containers in `opengams.gdx.transfer`, an explicit `Alias` class is also available.)*
+Three regions produce and use electricity and are connected by lines with limited capacity. In GAMS you would write `Alias(n, n2)` to use the set of regions twice. In Python, use the same `Set` twice in `domain=[nodes, nodes]`; `dest = nodes` only gives it a second name.
 
 ```python
 from opengams import (
@@ -143,15 +142,18 @@ for n in nodes:
 assert abs(res.objective_value - 8995.0) < 1e-6
 ```
 
-Look closely at the duals (`balance.m` and `flow.m`):
-- `balance.m[(n,)]` is the **Locational Marginal Price (LMP)** at node `n` — the marginal system cost of serving one additional MW of demand at that node.
-- When a transmission line hits its upper limit (`flow.l[(u, v)] == line_cap[u, v]`), its reduced cost `flow.m[(u, v)]` can become negative (`<= 0`), quantifying the marginal savings from expanding that line by 1 MW. When an upstream generator is simultaneously at capacity (as with `south -> central` at 35/35 MW here), expanding the line alone yields zero additional savings. The marginals are then degenerate: more than one set is valid, and which one you see depends on the solver (`flow.m` on that line is `0.00` with the built-in `simplex` and `-4.00` with HiGHS).
+The marginals (`.m`) have an economic meaning:
+
+- `balance.m` is the price of electricity in a region: the cost of one more MW of demand there.
+- `flow.m` of a line at its limit is zero or negative: what one more MW of capacity would save.
+
+In this model, several sets of marginals are correct, because the generators in the north and south are at their limits, too. Which one you see depends on the solver: `flow.m` of `south -> central` is `0.00` with `simplex` and `-4.00` with HiGHS.
 
 ---
 
-## 2. MIP (Unit Commitment) and NLP (Cobb-Douglas Utility) in `OpenGAMSPy`
+## 2. On/off decisions (MIP) and a consumer (NLP)
 
-`OpenGAMSPy` uses the same `Container`/`Model` workflow for integer (`problem="MIP"`) and nonlinear (`problem="NLP"`) problems.
+Set `problem="MIP"` or `problem="NLP"`. The first model decides which power plants run. The second maximizes a Cobb-Douglas utility and compares the result with the formula for the exact solution.
 
 ```python
 import math
@@ -245,9 +247,9 @@ print(f"\nNLP Cobb-Douglas utility: {res_nlp.objective_value:.6f} (analytical: {
 
 ---
 
-## 3. Running a Sensitivity Sweep in Python
+## 3. Several scenarios
 
-Wrapping model construction in a small factory function makes parametric sweeps effortless — and guarantees a clean `Container` for every scenario point.
+Put the model into a function and call it for each scenario. Each call then builds a new model with the new data. You can also change the data of one model and solve it again: see [Changing prices and sets](../GETTING_STARTED.md#changing-prices-and-sets-between-solves).
 
 ```python
 from opengams import Container, Equation, Model, ModelStatus, Parameter, Set, Sum, Variable
@@ -302,13 +304,13 @@ assert sweep[-1]["coal_mw"] == 20.0 and sweep[-1]["gas_mw"] == 100.0
 assert sweep[-1]["emissions"] < sweep[0]["emissions"]
 ```
 
-Notice the exact merit-order switch: at $\$27.27/\text{tCO}_2$, gas overtakes coal, dropping emissions from `114.0 t` to `59.0 t`.
+Above a carbon price of 27.27 $ per tonne, gas is cheaper than coal. Emissions fall from 114 to 59 tonnes.
 
 ---
 
-## 4. Exporting to `.gms`, CPLEX `.lp`, and `.mps`
+## 4. Export to `.gms`, `.lp` and `.mps`
 
-Any `OpenGAMSPy` model can export standalone `.gms` source via `model.to_gams()`, and any linear or MIP `OptimizationProblem` (`model.last_problem` or `model.build_ir()`) can export standard CPLEX `.lp` and `.mps` files via `opengams.solvers.external`:
+`model.to_gams()` returns the model as GAMS code. For linear and integer models, `export_cplex_lp` and `export_mps` return the text of an LP or MPS file for other solvers. The example also runs the exported GAMS code and compares the results.
 
 ```python
 import tempfile
@@ -359,6 +361,8 @@ print(f"Exported & verified .gms / .lp / .mps | Objective = {res.objective_value
 
 ---
 
-## Next Tutorial
+The exported files use the names of your model. Characters that a format does not allow are replaced, and a table in the comments of the LP or MPS file gives the original names.
 
-Continue to [Tutorial 3: Binary GDX v7, OGDX JSON/CSV, and GAMS Connect ETL](03_gdx_ogdx_connect.md) to exchange data cleanly across Python, binary GDX files, OGDX JSON/CSV, and in-process GAMS Connect pipelines.
+---
+
+Next: [Tutorial 3, data exchange](03_gdx_ogdx_connect.md)
