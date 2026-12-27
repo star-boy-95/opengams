@@ -17,7 +17,9 @@ python -m scripts.profile_run --manage ./project --trust-model --json-out suite.
 
 The file form runs `opengams run --quiet` with the remaining CLI options, including
 `--gams-arg` and `--lst`. Ordinary runs keep their CLI exit semantics, including
-models that handle an unsuccessful solve themselves. External commands stay disabled
+models that handle an unsuccessful solve themselves. One difference: the profiler
+raises Python's recursion limit by 100 frames to make up for its own, so an
+expression nested slightly too deeply for a normal run may still work here. External commands stay disabled
 unless you pass `--allow-exec`. Use `--trust-model` only for a
 [MANAGE project](MANAGE_GUIDE.md) you trust. Keep private projects and their
 outputs outside the repository. The profiling jobs in CI use only the library and synthetic model.

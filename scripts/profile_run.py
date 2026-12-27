@@ -118,7 +118,7 @@ class Profile:
         self.__init__()  # earlier reports keep their own numbers
         rt = runtime.GAMSRuntime
         with ExitStack() as stack:
-            # The wrappers add frames; deep programs that run normally must also run here.
+            # The wrappers add frames. Deep programs that run normally must also run here (a few deeper ones may, too).
             stack.callback(sys.setrecursionlimit, sys.getrecursionlimit())
             sys.setrecursionlimit(sys.getrecursionlimit() + 100)
 
