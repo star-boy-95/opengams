@@ -201,6 +201,7 @@ class IPOPTUnitTests(unittest.TestCase):
             ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", "min", "x.lo = 0; x.up = 2; y.lo = 0; y.up = 2;", -1 / 15),
             ("max(0, 6*x*y - 6*sqr(y)) - sqr(x) - 2*sqr(y)", "max", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1; x.l = 1; y.l = 0.1;", 1 / 8),
             ("sqr(x) + sqr(y) - 2*signpower(x + y, 2) + power(x, 4) + power(y, 4)", "min", "", -4.5),  # only the curvature jumps
+            ("2*sqr(x - y) + sqr(arctan2(-x*y, -1))", "min", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1;", 9*math.pi**2/16),
         ):
             with self.subTest(objective=objective):
                 _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; {limits} Model m /all/; Solve m using dnlp {sense} z;")

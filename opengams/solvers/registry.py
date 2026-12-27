@@ -77,8 +77,8 @@ _UNSETTLED = (
 )
 
 
-# Functions whose slope or curvature jumps somewhere
-_KINKED = {"abs", "min", "max", "signpower", "sllog10", "slrec", "ncpvupow", "ncpvusin"}
+# Functions that jump somewhere, or whose slope or curvature does
+_KINKED = {"abs", "min", "max", "arctan2", "signpower", "sllog10", "slrec", "ncpvupow", "ncpvusin"}
 
 
 def _has_kinks(problem: OptimizationProblem) -> bool:
@@ -345,7 +345,7 @@ class SolverRegistry:
                 out_of_time = result.iterations < int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
                 result.solve_status = SolveStatus.RESOURCE_INTERRUPT if out_of_time else SolveStatus.ITERATION_INTERRUPT
                 result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
-                result.message += "; limit reached before looking for a better point beyond this flat point or kink"
+                result.message += "; limit reached before the search for a better point beyond this flat point or kink was done"
             if second and second.model_status == ModelStatus.UNBOUNDED:  # it proves this
                 second.message = f"ipopt found only a stationary point; using 'auglag' instead; {second.message}"
                 result = second
