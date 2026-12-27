@@ -504,12 +504,15 @@ def misjudged_rows(
     What counts is a difference above the tolerance for a violation. ``rounding`` includes coefficients that are only
     rounded, such as 1/3, where terms of a nonlinear row may cancel. That matters for a verdict on all points, but not
     if the equations as written confirm a solution. ``local`` is for a verdict on the neighborhood of x only: there,
-    rounded numbers count within half the size of each variable. Lost ones still count for all points.
+    rounded numbers count within half the size of each variable. Lost ones still count for all points. With a constant
+    objective, as in a square model solved as an NLP, every feasible point is optimal: what confirms a CNS is enough.
     """
     solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
+    if local and solved and constant_objective(problem) is not None and _solves_square(problem, x):
+        return []
     rows = Counter(col for eq in problem.equations
                    for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
     results = {v.col for v in problem.variables if rows[v.col] == 1 and v.lower < v.upper
@@ -523,6 +526,41 @@ def misjudged_rows(
         elif _nonlinear_row_differs(eq, problem.variables, [start, x] if solved else [start], results, rounding, local and solved):
             found.append(eq.full_name)
     return found
+
+
+def constant_objective(problem: OptimizationProblem) -> Optional[EquationIR]:
+    """The linear equation, such as ``dummy =e= 0``, that as written leaves the objective variable only one value."""
+    fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
+    for eq in problem.equations:
+        if eq.sense == EqSense.EQ and eq.nl_node is None and problem.objective_col in eq.linear_coeffs:
+            row = exact_row(eq, fixed)
+            if row is not None and row[1].keys() == {problem.objective_col}:
+                low, high = row[1][problem.objective_col]
+                if low > 0.0 or high < 0.0:
+                    return eq
+    return None
+
+
+def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
+    """Whether x passes the check of a CNS, and rightly: its tolerances follow the slopes, which floats may have wrong.
+    So the rows also have to be as written at a point nearby."""
+    if complementarity_failures(replace(problem, problem_type=ProblemType.CNS), x) != []:
+        return False
+    nearby = []
+    for v in problem.variables:
+        value = x[v.col]
+        step = (0.05 + 0.05 * (0.618 * v.col % 1.0)) * max(1.0, abs(value))  # uneven, so that errors do not cancel
+        nearby.append(min(value + step, v.upper) if v.upper - value >= value - v.lower else max(value - step, v.lower))
+    for eq in problem.equations:
+        if eq.sense != EqSense.FREE:
+            try:
+                value, grad = eq.eval_residual(nearby)  # type: ignore[arg-type]
+                exact = exact_residual(eq, nearby)
+                if exact is None or abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby):  # more than rounding
+                    return False
+            except (OpenGAMSError, ArithmeticError, ValueError):
+                return False
+    return True
 
 
 def _nonlinear_row_differs(
