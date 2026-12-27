@@ -615,7 +615,7 @@ def _confirm(problem: OptimizationProblem, result: SolveResult, elapsed: float) 
         primal, repairs, solves = found, 3, solves + 1
         result.iterations += used
     targets = not isinstance(proof, _Proof)  # only for what has no proof with multipliers
-    if targets:
+    if not isinstance(proof, _Proof):
         proof = _at_targets(model, (primal, starts[1][0]), deadline)
         if proof is None:
             return None
