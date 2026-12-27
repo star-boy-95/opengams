@@ -64,6 +64,7 @@ from opengams.manage.trust import (
     TrustError,
     TrustPrompt,
     compute_manifest_sha256,
+    digest_files,
     ensure_trusted,
     is_system_file,
     raise_unreadable,
@@ -636,6 +637,10 @@ def _find_case_insensitive_file(workdir: Path, filename: str) -> Optional[str]:
 
 
 def _compute_workspace_manifest_sha256(run_dir: Path, *, system_files: bool = False) -> str:
+    return _workspace_manifests(run_dir, system_files=system_files)[-1]
+
+
+def _workspace_manifests(run_dir: Path, *, system_files: bool = False) -> tuple[str, ...]:
     """Hash all non-output regular files inside ``run_dir/workspace/`` for ``--resume`` integrity.
 
     Hashes ONLY ``run_dir/workspace/`` (not transient ``workspace_scenarios/`` copies, which
@@ -648,10 +653,9 @@ def _compute_workspace_manifest_sha256(run_dir: Path, *, system_files: bool = Fa
       - Generated listing/GDX/log artifacts (``*.lst``, ``*.gdx``, ``*.log``)
       - Files of macOS and Windows (``is_system_file``), which no scenario or resumed run gets to see
     All other files (including ``.txt``, ``.gms``, ``.inc``, ``.xml``, ``.py``, ``.opt``) are hashed
-    and any symlink inside ``workspace/`` is rejected.
+    and any symlink inside ``workspace/`` is rejected. With ``system_files`` the second digest is the one of OpenGAMS 0.4.1,
+    which counted them, from the same reading.
     """
-    import hashlib
-
     output_top_dirs = {"res", "sav", "scr", "htlm"}
     code_exts = {".gms", ".inc"}
     excluded_any_dirs = {".git", "__pycache__"}
@@ -661,7 +665,7 @@ def _compute_workspace_manifest_sha256(run_dir: Path, *, system_files: bool = Fa
     if ws_root.is_symlink():
         raise TrustError(f"Refusing to resume: symlinked workspace directory {ws_root}")
     if not ws_root.is_dir():
-        return hashlib.sha256(b"").hexdigest()
+        return digest_files([], system_files)[0]
 
     entries: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(ws_root, onerror=raise_unreadable, followlinks=False):
@@ -697,12 +701,7 @@ def _compute_workspace_manifest_sha256(run_dir: Path, *, system_files: bool = Fa
                 entries.append((rel_posix, fpath))
 
     entries.sort(key=lambda item: item[0])
-    h = hashlib.sha256()
-    for rel_posix, path in entries:
-        rel = rel_posix.encode("utf-8")
-        data = path.read_bytes()
-        h.update(f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n")
-    return h.hexdigest()
+    return digest_files(entries, system_files)[0]
 
 
 def _model_references_global(model_dir: Path, global_name: str) -> bool:
@@ -2560,17 +2559,15 @@ def run_project(
         fresh = not workspace_dir.is_dir() or state.get("workspace_manifest_sha256", "") is None
         if not fresh:
             expected_ws_hash = state.get("workspace_manifest_sha256")
-            live_ws_hash = _compute_workspace_manifest_sha256(run_dir)
-            # OpenGAMS 0.4.1 also counted the files of the system
-            recorded_by = (live_ws_hash, _compute_workspace_manifest_sha256(run_dir, system_files=True))
-            if not expected_ws_hash or str(expected_ws_hash) not in recorded_by:
+            live_ws_hashes = _workspace_manifests(run_dir, system_files=True)
+            if not expected_ws_hash or str(expected_ws_hash) not in live_ws_hashes:
                 revoke_trust(proj_path)
                 raise TrustError(
                     f"Cannot resume run {run_id}: workspace files inside {run_dir} were modified "
                     "after the checkpoint was recorded (or workspace hash is missing). "
                     "Stored execution consent has been revoked; inspect the workspace or start a fresh run."
                 )
-            state["workspace_manifest_sha256"] = live_ws_hash
+            state["workspace_manifest_sha256"] = live_ws_hashes[0]
             for path in list(workspace_dir.rglob("*")):
                 if path.is_file() and is_system_file(path):
                     path.chmod(0o600)  # Windows does not delete a file that is read-only

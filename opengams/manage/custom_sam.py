@@ -1292,7 +1292,8 @@ def validate_sam_workbook(
                             col_nonzero[c_low] = True
                             rows[r_low].append(num)
                             cols[c_low].append(num)
-                            decimals = max(decimals, -int(Decimal(repr(num)).as_tuple().exponent))
+                            if not num.is_integer():  # repr(12.0) shows a decimal, the table does not
+                                decimals = max(decimals, -int(Decimal(repr(num)).as_tuple().exponent))
                             if r_low != c_low:  # what an account pays to itself does not make it larger
                                 sizes[r_low] += abs(num)
                         total_transactions += abs(num)

@@ -224,17 +224,22 @@ def compute_manifest_sha256(
 def read_manifests(
     model_dir: Union[Path, str], *, extensions: Optional[Sequence[str]] = MANIFEST_EXTENSIONS, system_files: bool = False,
 ) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
-    """The digest of the model files, with ``system_files`` also the one of OpenGAMS 0.4.1, which counted them, and the
-    entry of each model file for the provenance. All come from one reading, so they are of the same state."""
+    """``digest_files`` of the files of a model."""
+    return digest_files(_iter_manifest_files(Path(model_dir), extensions=extensions, system_files=system_files), system_files)
+
+
+def digest_files(paths: Sequence[tuple[str, Path]], system_files: bool) -> tuple[tuple[str, ...], dict[str, dict[str, Any]]]:
+    """The digest of the files, with ``system_files`` also the one of OpenGAMS 0.4.1, which counted them, and the entry of
+    each file for the provenance. All come from one reading, so they are of the same state."""
     hashers = [hashlib.sha256() for _ in range(1 + system_files)]
     files: dict[str, dict[str, Any]] = {}
-    for rel_posix, path in _iter_manifest_files(Path(model_dir), extensions=extensions, system_files=system_files):
+    for rel_posix, path in paths:
         rel = rel_posix.encode("utf-8")
         data = path.read_bytes()
         framed = f"{len(rel)}:".encode("ascii") + rel + b"\0" + f"{len(data)}:".encode("ascii") + data + b"\n"
         of_system = system_files and is_system_file(path)
         if not of_system:
-            files[f"model/{rel_posix}"] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
+            files[rel_posix] = {"path": str(path), "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data)}
         for hasher in hashers[of_system:]:
             hasher.update(framed)
     return tuple(hasher.hexdigest() for hasher in hashers), files
@@ -384,11 +389,12 @@ def check_trust(
         resolved_model_dir = (proj / "model").resolve()
 
     if resolved_model_dir is not None and resolved_model_dir.is_dir():
-        live_hash = compute_manifest_sha256(resolved_model_dir)
+        digests = read_manifests(resolved_model_dir, system_files=True)[0]
         directives = scan_exec_directives(resolved_model_dir)
     else:
-        live_hash = str(manifest_sha256 or "").strip()
+        digests = (str(manifest_sha256 or "").strip(),)
         directives = []
+    live_hash = digests[0]
 
     expected_hash = str(manifest_sha256).strip() if manifest_sha256 else None
     stored = load_trust_record(proj)
@@ -426,10 +432,7 @@ def check_trust(
         )
 
     commit_matches = hmac.compare_digest(stored.pinned_commit, commit_clean)
-    hash_matches = hmac.compare_digest(stored.manifest_sha256, live_hash) or (
-        resolved_model_dir is not None and resolved_model_dir.is_dir()
-        and is_unchanged(resolved_model_dir, stored.manifest_sha256)
-    )
+    hash_matches = any(hmac.compare_digest(stored.manifest_sha256, digest) for digest in digests)
 
     if commit_matches and hash_matches:
         return TrustStatus(

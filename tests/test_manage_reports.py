@@ -790,18 +790,18 @@ class CustomSamTemplateAndValidatorTests(unittest.TestCase):
         for row in ws.iter_rows(min_row=2, min_col=2, max_row=ws.max_row, max_col=ws.max_column):
             for cell in row:
                 cell.value = None
-        ws["C2"], ws["B3"] = 61.235, 61.235  # billions
-        for received, paid, valid in ((0.013, 0.012, True), (0.014, 0.012, False)):
-            ws["E4"], ws["D5"] = received, paid
+        for largest, received, paid, valid in (
+            (61.235, 0.013, 0.012, True), (61.235, 0.014, 0.012, False),  # billions
+            (1_000_000, 13, 12, True), (1_000_000, 14, 12, False),
+            (100, 13, 12, False),  # rounded, too, but not small in this economy
+        ):
+            ws["C2"], ws["B3"], ws["E4"], ws["D5"] = largest, largest, received, paid
             source.save(path)
-            with self.subTest(received=received):
+            with self.subTest(largest=largest, received=received):
                 report = validate_sam_workbook(path)
                 self.assertEqual("imbalance" not in [i.code for i in report.errors], valid, report.format_text())
                 self.assertEqual("rounding" in [i.code for i in report.warnings], valid)
-        ws["C2"], ws["B3"], ws["E4"], ws["D5"] = 100, 100, 13, 12  # rounded, too, but not small in this economy
-        source.save(path)
         source.close()
-        self.assertIn("imbalance", [i.code for i in validate_sam_workbook(path).errors])
 
     def test_totals_too_large_for_floats_are_a_plain_error(self) -> None:
         import openpyxl

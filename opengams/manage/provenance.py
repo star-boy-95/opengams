@@ -142,7 +142,7 @@ def collect_input_hashes(
 ) -> dict[str, dict[str, Any]]:
     """Compute SHA-256 and byte sizes for project config, model files (unless ``model_files`` has them), and extra inputs."""
     proj = Path(project_dir).resolve()
-    entries: dict[str, dict[str, Any]] = dict(model_files or {})
+    entries: dict[str, dict[str, Any]] = {f"model/{name}": entry for name, entry in (model_files or {}).items()}
 
     def _record(label: str, file_path: Path) -> None:
         if not file_path.is_file():

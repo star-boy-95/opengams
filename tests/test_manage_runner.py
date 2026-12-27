@@ -872,28 +872,49 @@ $if not exist "._draft.inc" $abort the model did not see a file of the user
         with self.assertRaises(TrustError):
             run_project(self.project, resume_dir=finished, trust_callback=lambda prompt: False, **options)
 
-    def test_resume_judges_the_model_by_one_reading(self) -> None:
-        """A model that changes back while it is read is not accepted by one reading and recorded by another."""
-        from opengams.manage import trust
+    def test_what_is_accepted_and_what_is_recorded_come_from_one_reading(self) -> None:
+        """Files that change back while they are read are not accepted by one reading and recorded by another."""
+        from opengams.manage.runner import _compute_workspace_manifest_sha256
 
         run_dir = self._interrupt_in_baseline(**self.options)
-        model, state_file = self.project / "model", run_dir / STATE_FILENAME
+        model, state_file, read = self.project / "model", run_dir / STATE_FILENAME, Path.read_bytes
         self._leave_system_files(model)
-        recorded = json.loads(state_file.read_text())
-        recorded["manifest_sha256"] = compute_manifest_sha256(model, system_files=True)  # as 0.4.1 did
-        state_file.write_text(json.dumps(recorded))
-        good, files = (model / "sectors.inc").read_bytes(), trust._iter_manifest_files
-        (model / "sectors.inc").write_bytes(good + b"* changed\n")
+        self._leave_system_files(run_dir / "workspace")
+        old = compute_manifest_sha256(model, system_files=True)
+        state = json.loads(state_file.read_text())
+        state["manifest_sha256"] = old  # as 0.4.1 did
+        state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir, system_files=True)
+        state_file.write_text(json.dumps(state))
 
-        def then_change_back(*args: Any, **kwargs: Any) -> Any:
-            yield from files(*args, **kwargs)
-            (model / "sectors.inc").write_bytes(good)
+        def resume(trust_model: bool = True) -> Any:
+            return run_project(self.project, resume_dir=run_dir, **dict(self.options, trust_model=trust_model))
 
-        with mock.patch.object(trust, "_iter_manifest_files", then_change_back):
-            with self.assertRaisesRegex(RunnerError, "model manifest changed since the run started"):
-                run_project(self.project, resume_dir=run_dir, **self.options)
+        def consent() -> None:
+            record_trust(self.project, pinned_commit="4de012a", manifest_sha256=old)
+            ensure_trusted(self.project, pinned_commit="4de012a", model_dir=model, trust_callback=lambda prompt: False)
+
+        for folder, call, error in (
+            (model, consent, "consent declined"),
+            (model, resume, "model manifest changed since the run started"),
+            (run_dir / "workspace", resume, "workspace files inside .* were modified"),
+        ):
+            file = folder / "sectors.inc"
+            good = file.read_bytes()
+            file.write_bytes(good + b"* changed\n")
+
+            def then_change_back(path: Path) -> bytes:
+                data = read(path)
+                if path == file.resolve():
+                    file.write_bytes(good)
+                return data
+
+            with self.subTest(error), mock.patch.object(Path, "read_bytes", then_change_back):
+                with self.assertRaisesRegex(OpenGAMSError, error):
+                    call()
+            file.write_bytes(good)
+        record_trust(self.project, pinned_commit="4de012a", manifest_sha256=old)
         for _ in range(2):
-            self.assertEqual(run_project(self.project, resume_dir=run_dir, **self.options).status, "completed")
+            self.assertEqual(resume(trust_model=False).status, "completed")
             self.assertEqual(json.loads(state_file.read_text())["manifest_sha256"], compute_manifest_sha256(model))
 
     @unittest.skipIf(os.name == "nt", "creating links needs special rights on Windows")
