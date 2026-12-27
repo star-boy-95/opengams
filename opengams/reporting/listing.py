@@ -74,8 +74,8 @@ def _format_eq_expr(eq: Any, var_names: list[str]) -> str:
     return expr_txt
 
 
-def generate_listing(ctx: ExecutionContext, max_eq_preview: int = 50) -> str:
-    """Render a classic GAMS-style .lst listing report."""
+def generate_listing(ctx: ExecutionContext, max_eq_preview: int | None = None) -> str:
+    """Render a GAMS-style .lst report, previewing up to 50 rows unless limrow is zero or a limit is supplied."""
     decimals = int(ctx.options.get("decimals", 3))
     lines: list[str] = []
 
@@ -104,13 +104,13 @@ def _format_solve_record(
     ctx: ExecutionContext,
     solve_num: int,
     decimals: int,
-    max_eq_preview: int,
+    max_eq_preview: int | None,
 ) -> list[str]:
     prob = sr.problem
     res = sr.result
     lines: list[str] = []
-    if prob.options.get("limrow") == 0:
-        max_eq_preview = 0
+    if max_eq_preview is None:
+        max_eq_preview = 0 if prob.options.get("limrow") == 0 else 50
     var_names = [v.full_name for v in prob.variables] if max_eq_preview else []
 
     lines.append(f"---- Equation Listing   SOLVE #{solve_num} {prob.model_name.upper()} (line {sr.line})")

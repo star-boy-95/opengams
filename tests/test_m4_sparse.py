@@ -1279,6 +1279,7 @@ class IndexedLevels(unittest.TestCase):
             """)
 
     def test_lazy_generated_text_in_listing_studio_and_dataclass_copies(self):
+        import pickle
         from copy import deepcopy
         from dataclasses import replace
 
@@ -1305,18 +1306,47 @@ class IndexedLevels(unittest.TestCase):
             rows = ctx.solves[0].problem.equations
             self.assertEqual([row.indices for row in rows], [("a", "c"), ("b", "a"), ()])
             self.assertEqual((rows[0].description, rows[0].scale), ("guarded", 2))
-            copied = deepcopy(replace(rows[0], row=10))
-            self.assertEqual(replace(rows[-1], row=11).level_shift, 1.0)
-            self.assertEqual(copied.row, 10)
-            self.assertEqual(replace(copied, expr_text="override").expr_text, "override")
+            copied = deepcopy(rows[0])
+            restored = pickle.loads(pickle.dumps((rows[0], rows[-1])))
             self.assertNotIn("e(a,c)..", generate_listing(ctx))
+            self.assertNotIn("e(a,c)..", generate_listing(ctx, max_eq_preview=0))
             affine.assert_not_called()
             nonlinear.assert_not_called()
+            rows[0].linear_coeffs.clear()
+            self.assertIn("e(a,c)..  y(a,c) =e= 2", generate_listing(ctx, max_eq_preview=50))
+            self.assertEqual((affine.call_count, nonlinear.call_count), (2, 1))
+            self.assertEqual(replace(rows[-1], row=11).level_shift, 1.0)
+            copied = replace(copied, row=10)
+            self.assertEqual(copied.row, 10)
             self.assertEqual(copied.expr_text, "y(a,c) =e= 2")
+            self.assertEqual(replace(copied, expr_text="override").expr_text, "override")
             inspected = context_to_dict(ctx)["solves"][0]["equations"]
             self.assertEqual(inspected[0]["expr"], copied.expr_text)
             self.assertIn("z", inspected[-1]["expr"])
             self.assertEqual(nonlinear.call_count, 1)
+            self.assertEqual([eq.expr_text for eq in restored], [rows[0].expr_text, rows[-1].expr_text])
+
+    def test_lazy_equation_text_public_dataclass_field(self):
+        import pickle
+        from copy import copy, deepcopy
+        from dataclasses import asdict, replace
+
+        from opengams.ir import EqSense, EquationIR
+
+        coeffs = {col: 1.0 for col in range(15)}
+        names = [f"x{col}" for col in range(100)]
+        row = EquationIR(0, "e", (), EqSense.EQ, coeffs, 2.0)
+        row.defer_expr_text(names)
+        names[0] = "renamed"
+        clones = copy(row), deepcopy(row), pickle.loads(pickle.dumps(row))
+        coeffs[0] = 999.0
+        expected = " + ".join(f"x{col}" for col in range(12)) + " + ... (3 more terms) =e= 2"
+        for clone in (row, *clones):
+            self.assertEqual(clone.expr_text, expected)
+            self.assertEqual(asdict(clone)["expr_text"], expected)
+            self.assertIn(f"expr_text={expected!r}", repr(clone))
+            self.assertNotEqual(clone, replace(clone, expr_text="other"))
+            self.assertEqual(clone, replace(clone, expr_text=expected))
 
 
 class Speed(unittest.TestCase):

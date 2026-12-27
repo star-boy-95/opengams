@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from fractions import Fraction
 from functools import partial
+from itertools import islice
 from typing import Any, Callable, Container, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.lang import ad
@@ -134,36 +135,52 @@ class VariableIR:
         return f"v{self.col}"
 
 
-def _nl_preview_stats(root: ad.NLNode, max_nodes: int = 250) -> tuple[int, int]:
-    """Count distinct referenced vars and visited DAG nodes (capped at max_nodes) iteratively."""
-    ref_vars: set[int] = set()
+def _nl_preview_columns(root: ad.NLNode) -> Optional[set[int]]:
+    """Collect referenced columns within the nonlinear preview limits."""
+    columns: set[int] = set()
     seen: set[int] = set()
-    stack: list[ad.NLNode] = [root]
-    nodes = 0
+    stack = [root]
     while stack:
         node = stack.pop()
         nid = id(node)
         if nid in seen:
             continue
         seen.add(nid)
-        nodes += 1
-        if nodes > max_nodes:
-            return len(ref_vars), nodes
+        if len(seen) > 250:
+            return None
         if isinstance(node, NLVar):
-            ref_vars.add(node.col)
+            columns.add(node.col)
+            if len(columns) > 50:
+                return None
         else:
             stack.extend(node.children())
-    return len(ref_vars), nodes
+    return columns
 
 
-def _render_nonlinear(node: ad.NLNode, sense: str, var_names: list[str]) -> str:
-    n_vars, n_nodes = _nl_preview_stats(node)
-    if n_vars <= 50 and n_nodes <= 250:
-        return f"{node.to_gams_str(var_names)} {sense} 0"
-    return "<nonlinear expression>"
+def _render_nonlinear(node: ad.NLNode, sense: str, names: dict[int, str]) -> str:
+    return f"{node.to_gams_str(names)} {sense} 0"  # type: ignore[arg-type]
 
 
-@dataclass(init=False)
+def _render_linear(coeffs: dict[int, float], rhs: float, sense: str, names: dict[int, str], limit: int) -> str:
+    return ad.format_affine_equation(coeffs, rhs, sense, names, max_terms=limit)  # type: ignore[arg-type]
+
+
+class _EquationText:
+    """A dataclass field whose deferred value is resolved on first read."""
+
+    def __get__(self, row: Optional[EquationIR], owner: type[EquationIR]) -> str:
+        if row is None:
+            return ""
+        value = row.__dict__["expr_text"]
+        if callable(value):
+            value = row.__dict__["expr_text"] = value()
+        return value
+
+    def __set__(self, row: EquationIR, text: str) -> None:
+        row.__dict__["expr_text"] = text
+
+
+@dataclass
 class EquationIR:
     """Single scalar equation instance: lhs_expr (sense) rhs_const.
 
@@ -184,7 +201,7 @@ class EquationIR:
     # Callable taking vector x -> (residual_value, gradient_dict) for (lhs - rhs)
     nl_eval: Optional[Callable[[list[float]], tuple[float, dict[int, float]]]] = None
     description: str = ""
-    _expr_text: Union[str, Callable[[], str]] = field(default="", repr=False, compare=False)
+    expr_text: str = _EquationText()  # type: ignore[assignment]
     scale: float = 1.0
     pair_col: int = -1  # MCP: column of the variable this row is matched with; -1 if unmatched
     # Returns lhs - rhs as written, an NLNode in which no constants are folded, or None if that is unknown
@@ -192,38 +209,19 @@ class EquationIR:
     # GAMS states a nonlinear row with all constant terms on the right: its .l, .lo and .up are less by this
     level_shift: float = 0.0
 
-    def __init__(
-        self, row: int, symbol: str, indices: tuple[str, ...], sense: EqSense,
-        linear_coeffs: Optional[dict[int, float]] = None, rhs: float = 0.0, is_linear: bool = True,
-        nl_node: Any = None, nl_eval: Optional[Callable[[list[float]], tuple[float, dict[int, float]]]] = None,
-        description: str = "", expr_text: Optional[str] = None, scale: float = 1.0, pair_col: int = -1,
-        exact: Optional[Callable[[], Any]] = None, level_shift: float = 0.0, *,
-        _expr_text: Union[str, Callable[[], str]] = "",
-    ) -> None:
-        # replace() copies the backing field without requesting the rendered text.
-        self.row, self.symbol, self.indices, self.sense = row, symbol, indices, sense
-        self.linear_coeffs = {} if linear_coeffs is None else linear_coeffs
-        self.rhs, self.is_linear, self.nl_node, self.nl_eval = rhs, is_linear, nl_node, nl_eval
-        self.description, self.scale, self.pair_col, self.exact = description, scale, pair_col, exact
-        self.level_shift = level_shift
-        self._expr_text = _expr_text if expr_text is None else expr_text
-
-    @property
-    def expr_text(self) -> str:
-        text = self._expr_text
-        if callable(text):
-            text = self._expr_text = text()
-        return text
-
-    @expr_text.setter
-    def expr_text(self, text: str) -> None:
-        self._expr_text = text
-
     def defer_expr_text(self, var_names: list[str]) -> None:
         if self.is_linear:
-            self._expr_text = partial(ad.format_affine_equation, self.linear_coeffs, self.rhs, self.sense.value, var_names)
+            coeffs = self.linear_coeffs.copy()
+            limit = 12
+            names = {col: var_names[col] for col in islice(coeffs, limit)}
+            self.__dict__["expr_text"] = partial(_render_linear, coeffs, self.rhs, self.sense.value, names, limit)
         elif self.nl_node is not None:
-            self._expr_text = partial(_render_nonlinear, self.nl_node, self.sense.value, var_names)
+            columns = _nl_preview_columns(self.nl_node)
+            if columns is None:
+                self.expr_text = "<nonlinear expression>"
+            else:
+                names = {col: var_names[col] for col in columns}
+                self.__dict__["expr_text"] = partial(_render_nonlinear, self.nl_node, self.sense.value, names)
 
     @property
     def full_name(self) -> str:
