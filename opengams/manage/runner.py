@@ -44,6 +44,7 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     accurate_residual,
+    constant_objective,
     verify_primal_feasibility,
 )
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLVar
@@ -74,6 +75,8 @@ from opengams.manage.trust import (
 from opengams.manage.setup import sha256_file, shock_files
 from opengams.manage.workers import Workers, hold_run
 from opengams.manage.xml_settings import STEP_GLOBALS, loads_manage_toml, sanitize_gams_value
+from opengams.solvers.base import remaining
+from opengams.solvers.ipopt import strict_retry_options
 from opengams.solvers.registry import (
     DEFAULT_REGISTRY,
     IPOPT_STANDS_IN_FOR,
@@ -1453,8 +1456,26 @@ def _execute_step(
 
         # Keep BLAS/OpenMP single-threaded across all solves for reproducibility and to avoid
         # multi-thread sparse linear-algebra contention on small fronts.
+        retry_note = ""
         with _single_thread_blas_openmp():
+            started = time.perf_counter()
             res = _invoke()
+            previous = collected_solves[-1] if collected_solves else None
+            if (
+                not res.is_optimal and res.solver_name == "ipopt" and problem.problem_type == ProblemType.DNLP
+                and step_kind != "data" and year and previous and not previous["is_optimal"]
+                and previous["year"] == year and previous["model_name"] == problem.model_name
+                and 200 <= int(problem.options.get("iterlim", 100000)) < 1000  # type: ignore[call-overload]
+                and constant_objective(problem) is not None
+            ):
+                # Keep the full annual solve intact. Only the time budget carries over.
+                options = {**effective_problem.options, **strict_retry_options(effective_problem)}
+                extra = remaining(replace(effective_problem, options=options), started, 0)
+                if extra is not None:
+                    other = solve_problem(extra, solver_name="ipopt")
+                    retry_note = f"Additional IPOPT attempt used {other.iterations} iterations ({other.model_status.name})."
+                    res = replace(other if other.is_optimal else res, iterations=res.iterations + other.iterations,
+                                  solve_time=res.solve_time + other.solve_time)
 
         # Capture the original rows before the runtime closes them and changes parameter values.
         summary = summarize_solve_record(
@@ -1462,6 +1483,11 @@ def _execute_step(
             year=year,
             step=step_name,
         )
+        if retry_note:
+            summary["ipopt_retry"] = retry_note
+            line = f"[{step_name}] {problem.model_name} ({year}) {retry_note}"
+            collected_logs.append(line)
+            rt.ctx.log.append(line)
         collected_solves.append(summary)
         pending[id(problem), id(res)] = summary
         collected_logs.append(
