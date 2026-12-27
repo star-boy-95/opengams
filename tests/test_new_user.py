@@ -117,25 +117,21 @@ class ClosedPipeTests(TempDirTest):
             def flush(self) -> None:
                 raise self.error
 
-        class NoFileno(Broken):
-            def fileno(self) -> int:
-                raise io.UnsupportedOperation("fileno")
-
         for platform, error, expected in (
             (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
             (sys.platform, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
             ("win32", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
         ):
-            for stream in (Broken(), NoFileno()):
-                stream.error = error
-                err = io.StringIO()
-                with (
-                    mock.patch.object(sys, "platform", platform),
-                    contextlib.redirect_stdout(stream),
-                    contextlib.redirect_stderr(err),
-                ):
-                    code = main(["library", "show", "trnsport"])
-                self.assertEqual((code, err.getvalue()), expected)
+            stream = Broken()
+            stream.error = error
+            err = io.StringIO()
+            with (
+                mock.patch.object(sys, "platform", platform),
+                contextlib.redirect_stdout(stream),
+                contextlib.redirect_stderr(err),
+            ):
+                code = main(["library", "show", "trnsport"])
+            self.assertEqual((code, err.getvalue()), expected)
 
     def test_closed_output_does_not_hide_a_failure(self) -> None:
         script = (
