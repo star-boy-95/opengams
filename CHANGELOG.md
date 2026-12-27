@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
+- **Wrong optimum of a `MIP` reported as `1 Optimal`** with `highs`, the default solver, in all versions from 0.1.0: where the numbers in a row with integers were about a million times the coefficient of an integer or more, the presolver of HiGHS could cut off the best integers. `min 4*n + 6*k` with `n =g= 5`, `k =g= 4` and `n` between -1e7 and 1e7 gave 48 instead of 44. You may have got a wrong result if a `MIP`, or a linear model solved as `MINLP` or `MIQCP`, has **finite bounds or right-hand sides from about 500 000 on**, also large bounds that only stand for infinity. If integers have coefficients below 1, smaller numbers are enough: 5000 with a coefficient of 0.01. Other models are not affected. HiGHS now gets a tolerance above the rounding of such numbers, the integers it returns are rounded and the other variables solved for again, and small models are checked by `bnb`. Large models with numbers from about 1e9 on, which nothing in the model limits, may get `8 Integer Solution` instead of `1 Optimal`: give such variables closer bounds.
+- **`MIP` with `scipy`** (the default solver without `highspy`) accepted a binary of 1e-6 as 0 or 1: with `x =l= 1e6*y`, a facility could be open for a millionth of its cost, reported as `1 Optimal`. Such a point is now rounded, and refused if it is then infeasible or worse. The automatic choice then solves small models with `bnb`.
 
 ## [0.4.1] - 2026-12-27
 
