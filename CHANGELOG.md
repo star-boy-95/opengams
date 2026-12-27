@@ -14,8 +14,8 @@ This release corrects wrong results. Please update, above all if your models hav
 ### Fixed
 
 - **Wrong integer decisions reported as optimal in 0.4.1.** With very wide bounds, a solver could skip the cheapest choice. With a large capacity and small demand, it could meet demand while paying almost none of the fixed cost of opening a facility. This also affected linear models solved as MINLP or MIQCP.
-  OpenGAMS now checks the solution with integer decisions rounded. Where large numbers could affect those decisions, it also tries a second solve if HiGHS is available. If the checks disprove the first answer, you may get a corrected optimum, a feasible choice without proof of optimality (model status 8), or no solution found.
-  A wrong answer can still pass if both solves agree or the time or node limit leaves no room for a second solve. Use tight bounds and realistic capacities and rerun affected models.
+  OpenGAMS now checks the solution with integer decisions rounded. Where large numbers could affect those decisions, it also tries a second solve if HiGHS is available. OpenGAMS accepts a better solution only if it can verify it against the original model. If the checks disprove the first answer, you may get a corrected optimum, a feasible choice without proof of optimality (model status 8), or no solution found (model status 14).
+  A wrong answer can still pass if both solves agree, the second solution cannot be verified, or the time or node limit leaves no room for a second solve. Use tight bounds and realistic capacities and rerun affected models.
 - A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 
 ## [0.4.1] - 2026-12-27

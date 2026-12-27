@@ -402,7 +402,6 @@ class SolverRegistry:
         return result
 
     def _solve(self, problem: OptimizationProblem, solver_name: Optional[str]) -> SolveResult:
-        started = time.perf_counter()
         requested = self._solvers.get((solver_name or "").lower())
         if (
             solver_name
@@ -501,16 +500,6 @@ class SolverRegistry:
             and is_small(problem)
             and result.solve_status not in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT)
         )
-
-        def fallback(name: str) -> SolveResult:
-            if name != "bnb":
-                return self.solve(problem, name)
-            result.solve_time = time.perf_counter() - started
-            claim = _Claim(problem, result, self.solve)
-            other = claim.attempt(problem, lambda part: self.solve(part, name))
-            other.nodes, other.iterations = result.nodes, result.iterations
-            return other
-
         # In auto mode, fall back to built-in exact solver when an external backend returns an
         # ambiguous ERROR_UNKNOWN (e.g. HiGHS kUnboundedOrInfeasible MIP or dropped small coeff),
         # or when SciPy returns INFEASIBLE/UNBOUNDED (confirming upstream linprog edge cases).
@@ -524,10 +513,10 @@ class SolverRegistry:
             fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
-                return fallback(fallback_name)
+                return self.solve(problem, solver_name=fallback_name)
         # Where the tolerances of an external solver prove nothing, the built-in one may settle it in rational numbers
         if can_fallback and is_unproven(result) and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP):
-            settled = fallback("bnb" if problem.problem_type == ProblemType.MIP else "simplex")
+            settled = self.solve(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
             return settled if settled.model_status in _DEFINITE else result
         if (
             result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
@@ -544,7 +533,7 @@ class SolverRegistry:
                     fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
                     fb = self._solvers.get(fallback_name)
                     if fb and fb.supports(problem.problem_type):
-                        return fallback(fallback_name)
+                        return self.solve(problem, solver_name=fallback_name)
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.ERROR_UNKNOWN
                 prefix = f"{result.message}; " if result.message else ""
