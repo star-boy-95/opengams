@@ -340,6 +340,16 @@ class LoadConsistencyTests(DataCase):
         with self.assertRaisesRegex(EvaluationError, "'ä' is not a member"):
             self.run_gams("Set i / 'Ä' /; Parameter p(i); p('ä') = 1;")
 
+    def test_alias_in_the_list_is_written_as_a_set(self):
+        for fmt in self.FORMATS:
+            self.run_gams(f"Set i / a 'text', b /; Alias (i, k); execute_unload 'x.{fmt}', k;")
+            self.assertEqual(self.run_gams(f"Set k; execute_load 'x.{fmt}', k;").sets["k"].element_descs, {("a",): "text"}, fmt)
+        source = "Set i / a, b /; Alias (*, u); "
+        self.run_gams(source + "execute_unload 'x.gdx', u;")
+        self.assertEqual(self.run_gams("Set u; execute_load 'x.gdx', u;").sets["u"].elements, [("a",), ("b",)])
+        with self.assertRaisesRegex(OpenGAMSError, "'u' is an alias of the universe.*x.json"):
+            self.run_gams(source + "execute_unload 'x.json', u;")
+
     def test_messages_name_the_file(self):
         self.run_gams("Set i / a, b /; Parameter p(i) / b 1 /; execute_unload 'data.gdx';")
         for source in ("Parameter q; execute_load 'data.gdx', q;", "Parameter i; execute_load 'data.gdx', i;",

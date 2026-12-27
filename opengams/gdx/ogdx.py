@@ -114,9 +114,13 @@ def context_to_ogdx_dict(
         dim = ctx.dimension(domain)
         return domain if dim == len(domain) else ["*"] * dim
 
-    for name, sym in ctx.sets.items():
+    # an alias that is asked for is written as a set of its own, as to GDX files
+    aliases = {name: ctx.resolve_set(name) for name in ctx.aliases if want is not None and name in want}
+    for name, sym in {**ctx.sets, **aliases}.items():
         if want is not None and name not in want:
             continue
+        if sym is None:
+            raise OpenGAMSError(f"{name!r} is an alias of the universe, which only GDX files can hold")
         payload["sets"][name] = {
             "domain": flat(sym.domain),
             "description": sym.description,

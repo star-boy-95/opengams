@@ -208,7 +208,7 @@ def export_symbols(
         symbol = export_symbol(ctx, item.target, labels)
         if symbol is None:
             raise OpenGAMSError(f"Cannot unload undeclared symbol {item.target!r}")
-        if symbol.kind == "alias" and items:  # its set may not be in the file
+        if symbol.kind == "alias" and items and symbol.alias_of != "*":  # its set may not be in the file
             root = export_symbol(ctx, symbol.alias_of, labels)
             assert root is not None
             symbol = root
