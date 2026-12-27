@@ -2578,6 +2578,10 @@ class TestStoppedRun(unittest.TestCase):
                 message, solves = self.failure(self.project(source.format(target)))
                 self.assertEqual([s["year"] for s in solves], ["2016", "2015"])
                 self.assertIn("model data" + expected, message.replace("\n", " "))
+        uncollected = source.replace("got = handleCollect(h('2016'));", "").format("2015 -1, 2016 -2")
+        message, solves = self.failure(self.project(uncollected))
+        self.assertEqual([s["year"] for s in solves], ["2015"])
+        self.assertIn("model data. The solver found no solution.", message.replace("\n", " "))
 
     def test_limit_options(self) -> None:
         for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),

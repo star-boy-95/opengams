@@ -1402,7 +1402,8 @@ def _execute_step(
             return None
         solve = solve_summaries[i]
         name = solve["model_name"]
-        attempts = [s for s in collected_solves if s["model_name"] == name]
+        read_back = {id(s) for s in solve_summaries}  # in the order they ran, without results the model never collected
+        attempts = [s for s in collected_solves if s["model_name"] == name and id(s) in read_back]
         heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
         subject = "The solver"
         if _evaluate_record(attempts[-1])[0]:
