@@ -75,6 +75,12 @@ class OutputTests(TempDirTest):
                 code, err = run_cli(*argv, "--port", port, "--no-open")
                 self.assertEqual(code, 2)
                 self.assertIn(f"Port {port} is already in use", err)
+        denied = PermissionError(errno.EACCES, "forbidden")
+        with mock.patch("opengams.studio.server.create_studio_server", side_effect=denied):
+            self.assertIn("forbidden", run_cli("studio", "--port", port, "--no-open")[1])  # such as port 80 on Linux
+        denied.winerror = 10013
+        with mock.patch("opengams.studio.server.create_studio_server", side_effect=denied):
+            self.assertIn(f"Port {port} is already in use or reserved by Windows", run_cli("studio", "--port", port, "--no-open")[1])
 
 
 class ClosedPipeTests(TempDirTest):
@@ -120,7 +126,8 @@ class ClosedPipeTests(TempDirTest):
         for platform, error, expected in (
             (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
             (sys.platform, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
-            ("win32", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
+            ("win32", OSError(errno.EINVAL, "Invalid"), (1, "")),
+            ("linux", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
         ):
             stream = Broken()
             stream.error = error

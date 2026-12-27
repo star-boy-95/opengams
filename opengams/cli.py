@@ -36,17 +36,14 @@ class _OutputClosed(Exception):
 
 
 def _print_result(text: str, end: str = "\n") -> None:
-    """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's.
-
-    On Windows a closed pipe can also give EINVAL, which stays an error.
-    """
+    """Print to stdout and flush, so that a closed pipe is known to be ours and not, say, a solver's."""
     try:
         print(text, end=end, flush=True)
     except OSError as exc:
         # Drop what could not be written, or Python fails again when it flushes at exit
         with suppress(Exception), open(os.devnull, "wb") as devnull:  # stdout may have no file descriptor
             os.dup2(devnull.fileno(), sys.stdout.fileno())
-        if isinstance(exc, BrokenPipeError):
+        if isinstance(exc, BrokenPipeError) or sys.platform == "win32" and exc.errno == errno.EINVAL:  # Windows reports either
             raise _OutputClosed from exc
         raise
 
@@ -130,9 +127,10 @@ def _port_errors(port: int) -> Iterator[None]:
     try:
         yield
     except OSError as exc:
-        if exc.errno != errno.EADDRINUSE:
+        denied = getattr(exc, "winerror", None) == 10013  # Windows says so if another program holds the port for itself
+        if exc.errno != errno.EADDRINUSE and not denied:
             raise
-        raise OpenGAMSError(f"Port {port} is already in use; choose another with --port") from exc
+        raise OpenGAMSError(f"Port {port} is already in use{' or reserved by Windows' if denied else ''}; choose another with --port") from exc
 
 
 def _cmd_run(args: argparse.Namespace) -> int:
