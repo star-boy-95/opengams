@@ -340,12 +340,8 @@ class Set:
         self.name = name.lower()
         self.domain = list(domain or [])
         self.description = description
-        # Preserve numeric labels for Python calculations and dictionary lookups.
-        def label(value):
-            return value.lower() if isinstance(value, str) else value
-
-        self.records = [
-            tuple(map(label, r)) if isinstance(r, (tuple, list)) else label(r)
+        self.records: list[Union[str, tuple[str, ...]]] = [
+            tuple(str(x).lower() for x in r) if isinstance(r, (tuple, list)) else str(r).lower()
             for r in (records or [])
         ]
         container.sets[self.name] = self

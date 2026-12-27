@@ -72,9 +72,17 @@ class ScenarioTest(unittest.TestCase):
         i.records.clear()
         self.assertEqual(self.model.solve().objective_value, 0)
 
-    def test_numeric_labels(self):
+    def test_set_constructor_normalizes_labels_to_lowercase_strings(self):
+        markets = Set(self.c, "markets", [1, 2, "NY"])
+        prices = {"1": 5, "2": 7, "ny": 3}
+        self.assertEqual(list(markets), ["1", "2", "ny"])
+        self.e.define(lambda: self.z == Sum(prices[k] for k in markets))
+        self.assertEqual(self.model.solve().objective_value, 15)
+
+    def test_assigned_set_records_keep_numeric_labels(self):
         prices = {1: 5, 2: 7, "1": 50, "2": 70}
         self.i.records = [1, 2]
+        self.assertEqual(list(self.i), [1, 2])
         for reduce in sum, Sum:
             self.e.define(lambda: self.z == reduce(prices[k] for k in self.i))
             self.assertEqual(self.model.solve().objective_value, 12)
@@ -83,7 +91,6 @@ class ScenarioTest(unittest.TestCase):
         self.e.define(lambda: self.z == Sum(self.x[k] for k in self.i))
         self.assertEqual(self.model.solve().objective_value, 12)
         self.assertEqual(self.x.l, {("1",): 5, ("2",): 7})
-        self.assertEqual(sum(k - 2024 for k in Set(self.c, "years", [2025, 2026])), 3)
 
     def test_rows_and_sets_match_gams(self):
         i, p, x = self.i, self.p, self.x
