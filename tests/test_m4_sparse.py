@@ -1082,11 +1082,16 @@ class Regressions(unittest.TestCase):
             self.both(f"Set i /a,b/; Variable x(i); Parameter r(i); x.l(i) = {value}; x.l('a') = 0; r(i)$x.l(i) = 1;")
 
     def test_staged_field_assignment_keeps_order_and_special_values(self):
-        ctx = self.run_source("""
-            Set i /a,b,c/; Alias (i,j); Variable x(i);
-            x.l(i) = ord(i);
-            x.l(i) = sum(j, x.l(j)) - x.l(i);
-        """)
+        from opengams.lang.storage import Field
+
+        bulk = mock.Mock(wraps=Field.update)
+        with mock.patch.object(Field, "update", lambda field, records: bulk(field, records)):
+            ctx = self.run_source("""
+                Set i /a,b,c/; Alias (i,j); Variable x(i);
+                x.l(i) = ord(i);
+                x.l(i) = sum(j, x.l(j)) - x.l(i);
+            """)
+        bulk.assert_any_call(ctx.vars["x"].level, [(("a",), 5), (("b",), 4), (("c",), 3)])
         self.assertEqual(list(ctx.vars["x"].level.items()), [(("a",), 5), (("b",), 4), (("c",), 3)])
 
         ctx = self.run_source("""

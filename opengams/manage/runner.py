@@ -1121,7 +1121,11 @@ def _execute_step(
 
     def record_solve(rec: SolveRecord) -> None:
         # Async results can be collected out of order or left uncollected. Retain only summaries.
-        solve_summaries.append(pending.pop((id(rec.problem), id(rec.result))))
+        summary = pending.pop((id(rec.problem), id(rec.result)), None)
+        if summary is None:
+            summary = summarize_solve_record(rec, step=step_name)
+            collected_solves.append(summary)
+        solve_summaries.append(summary)
 
     forced_solver = project.solver if project.solver and project.solver.lower() != "auto" else None
     rt = GAMSRuntime(
