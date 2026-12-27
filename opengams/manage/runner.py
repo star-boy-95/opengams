@@ -330,6 +330,11 @@ def _atomic_write_json(target: Path, payload: Mapping[str, Any]) -> None:
         raise
 
 
+def _remove_if_empty(folder: Path) -> None:
+    with suppress(OSError):
+        folder.rmdir()
+
+
 def _record_end(state: dict[str, Any], save_state: Callable[[], None], kind: Any, exc: Any, trace: Any) -> None:
     """Exit function for an ``ExitStack``: a run that was stopped is not running any more."""
     if kind and state.get("status") == "running":
@@ -1300,7 +1305,8 @@ def _execute_step(
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
     last_check: Optional[Callable[[], None]] = None,
-) -> tuple[StepResult, ExecutionContext, Optional[Path]]:
+) -> tuple[StepResult, ProgressEvent, Optional[Path]]:
+    """Run one step. The caller announces its end with the returned event, after it has saved the result."""
     step_started = time.perf_counter()
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
     # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
@@ -1565,22 +1571,19 @@ def _execute_step(
         err.step_result = result  # type: ignore[attr-defined]
         raise err
 
-    _emit_progress(
-        progress_callback,
-        ProgressEvent(
-            event="step_completed",
-            run_id=run_id,
-            step=step_name,
-            step_index=step_index,
-            total_steps=total_steps,
-            total_years=expected_years,
-            pct=step_pct_base + step_pct_span,
-            message=f"Completed step {step_name} in {wall:.2f}s ({len(solve_summaries)} solve(s))",
-            status="completed",
-            elapsed_seconds=time.perf_counter() - run_started_perf,
-        ),
+    completed_event = ProgressEvent(
+        event="step_completed",
+        run_id=run_id,
+        step=step_name,
+        step_index=step_index,
+        total_steps=total_steps,
+        total_years=expected_years,
+        pct=step_pct_base + step_pct_span,
+        message=f"Completed step {step_name} in {wall:.2f}s ({len(solve_summaries)} solve(s))",
+        status="completed",
+        elapsed_seconds=time.perf_counter() - run_started_perf,
     )
-    return result, ctx, canonical_gdx
+    return result, completed_event, canonical_gdx
 
 
 def _options_not_used(project: _ResolvedProject, steps: Sequence[StepResult], *, finished: bool) -> list[str]:
@@ -1799,18 +1802,12 @@ def create_bridge_template(
 def _run_scenario_worker(
     source: Path, workdir: Path, artifacts: Path, step_args: dict[str, Any], *, on_event: Callable[[ProgressEvent], Any],
 ) -> tuple[StepResult, ProgressEvent]:
-    events: list[ProgressEvent] = []
-
-    def progress(event: ProgressEvent) -> None:
-        # The parent reports the end of a step after it has published the results.
-        (events.append if event.event == "step_completed" else on_event)(event)
-
     _copy_clean_workspace(source, workdir)
-    result, _, _ = _execute_step(
+    result, completed_event, _ = _execute_step(
         **step_args, workdir=workdir, logs_dir=artifacts / "logs",
-        outputs_dir=artifacts / "outputs", progress_callback=progress,
+        outputs_dir=artifacts / "outputs", progress_callback=on_event,
     )
-    return result, events[0]
+    return result, completed_event
 
 
 def _publish_worker_files(result: StepResult, run_dir: Path) -> None:
@@ -2163,7 +2160,9 @@ def run_sam_sensitivity(
     """
     _validate_jobs(jobs)
     rdir = Path(run_dir).resolve()
-    rdir.mkdir(parents=True, exist_ok=True)
+    for path in reversed([path for path in (rdir, *rdir.parents) if not path.exists()]):
+        path.mkdir(exist_ok=True)
+        _stack.callback(_remove_if_empty, path)  # after a call that wrote nothing
     check_folder = _check_folder or _stack.enter_context(hold_run(rdir, jobs))
     state = _read_state(rdir) if (rdir / STATE_FILENAME).exists() else None
     if _inputs is not None:
@@ -2262,6 +2261,7 @@ def run_sam_sensitivity(
             workers.start()
 
         for k, name in enumerate(names):
+            check_folder()
             record, pert_outputs = workers.result(name) if parallel else draw(k)
             pert_max_shift = 0.0
             for (sec, yr), nom_val in nominal_outputs.items():
@@ -2585,8 +2585,7 @@ def run_project(
         try:
             check_folder = _stack.enter_context(hold_run(run_dir, jobs))
         except BaseException:
-            with suppress(OSError):
-                run_dir.rmdir()
+            _remove_if_empty(run_dir)
             raise
         created_at = _utc_now_iso()
         workspace_dir = run_dir / "workspace"
@@ -2758,26 +2757,30 @@ def run_project(
             sam_sensitivity=sensitivity.to_dict() if sensitivity else None,
         )
 
-    def record_completed(step_name: str, result: StepResult, completed_event: Optional[ProgressEvent]) -> None:
+    def publish(result: StepResult) -> None:
+        check_folder()
+        _publish_worker_files(result, run_dir)
+
+    def record_completed(step_name: str, result: StepResult) -> None:
         step_results[step_name] = result
         note_options()
         state_steps[step_name] = {**result.to_dict(), "completed_at": _utc_now_iso()}
         state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
         state["updated_at"] = _utc_now_iso()
         save_state()
-        if completed_event is not None:
-            parallel_progress(completed_event)
 
     def keep_finished(kind: Any, exc: Any, trace: Any) -> None:
         """After Ctrl-C, ``Workers`` has waited for the running scenarios: a resume need not repeat them."""
-        if workers is None or not kind or not issubclass(kind, KeyboardInterrupt):
+        if not kind:
             return
-        finished = workers.finished()
+        finished = workers.finished() if workers and issubclass(kind, KeyboardInterrupt) else {}
         for step_name in (name for _, name, _ in parallel_scenarios if name in finished):
             result, completed_event = finished[step_name]
-            _publish_worker_files(result, run_dir)
-            record_completed(step_name, result, completed_event)
-            write_provenance(run_dir, current_provenance())
+            publish(result)
+            record_completed(step_name, result)
+            parallel_progress(completed_event)
+        check_folder()
+        write_provenance(run_dir, current_provenance())  # also of a run that did not get to its end
 
     workers: Optional[Workers] = None
     with ExitStack() as stack:
@@ -2851,7 +2854,6 @@ def run_project(
                     bridge_file=inputs.bridge_stem,
                     run_started_perf=run_started_perf,
                 )
-                completed_event = None
                 if parallel_step:
                     if workers is None:
                         # Scenario names share filesystem paths on case-insensitive hosts.
@@ -2870,12 +2872,12 @@ def run_project(
                         sres, completed_event = workers.result(step_name)
                     except BaseException as exc:
                         if isinstance(partial_result := getattr(exc, "step_result", None), StepResult):
-                            _publish_worker_files(partial_result, run_dir)
+                            publish(partial_result)
                         raise
-                    _publish_worker_files(sres, run_dir)
+                    publish(sres)
                     out_gdx = Path(sres.output_gdx) if sres.output_gdx else None
                 else:
-                    sres, _, out_gdx = _execute_step(
+                    sres, completed_event, out_gdx = _execute_step(
                         **step_args, workdir=step_workdir, logs_dir=logs_dir, outputs_dir=outputs_dir,
                         progress_callback=progress_callback, last_check=note_sam_read if step_kind == "baseline" else None,
                     )
@@ -2883,8 +2885,10 @@ def run_project(
                     baseline_gdx = out_gdx
                 elif step_kind == "scenario" and scenario_name and out_gdx is not None:
                     scenario_gdxs[scenario_name] = out_gdx
-                record_completed(step_name, sres, completed_event)
+                record_completed(step_name, sres)
             except BaseException as exc:
+                if state_steps[step_name]["status"] == "completed":  # nothing takes that back
+                    raise
                 is_interrupt = isinstance(exc, KeyboardInterrupt)
                 final_status = "interrupted" if is_interrupt else "failed"
                 run_error = str(exc) or exc.__class__.__name__
@@ -2909,9 +2913,6 @@ def run_project(
                     state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
                 state["updated_at"] = _utc_now_iso()
                 save_state()
-
-                # Persist partial provenance even on failure / interruption (preserving solve records!)
-                write_provenance(run_dir, current_provenance())
                 _emit_progress(
                     progress_callback,
                     ProgressEvent(
@@ -2927,6 +2928,10 @@ def run_project(
                     ),
                 )
                 raise
+            if parallel_step:
+                parallel_progress(completed_event)
+            else:
+                _emit_progress(progress_callback, completed_event)
 
     save_state()  # also if all steps were complete: the other files of the run change from here on
 
@@ -2948,6 +2953,7 @@ def run_project(
         )
 
     # 7. Write full provenance.json
+    check_folder()
     note_options(finished=True)
     provenance = current_provenance(sensitivity_report)
     provenance_path = write_provenance(run_dir, provenance)
@@ -2973,6 +2979,7 @@ def run_project(
         if project.start_year <= safe_to_year
         else [str(safe_to_year)]
     )
+    check_folder()
     checks_obj, artifacts_obj = _invoke_reports(
         run_dir,
         baseline_gdx=baseline_gdx,

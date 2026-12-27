@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import shlex
+import signal
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from opengams._version import __version__
-from opengams.errors import OpenGAMSError, naming
+from opengams.errors import OpenGAMSError, Terminated, naming
 from opengams.gdx.context import unload
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, save_ogdx
@@ -378,6 +379,8 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
             jobs=args.jobs,
             skip_preflight=args.skip_preflight,
         )
+    except Terminated:
+        raise
     except KeyboardInterrupt:
         if not run_id:
             print("\nStopped before the run started.", file=sys.stderr)
@@ -435,6 +438,8 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
         print("Making a workbook from the GTAP data of the model; this takes about half a minute ...", file=sys.stderr)
         try:
             out_path, country = create_bridge_template(project, args.output, country=args.country, overwrite=args.force)
+        except Terminated:
+            raise
         except KeyboardInterrupt:
             print("\nStopped. No workbook was made.", file=sys.stderr)
             return 130
@@ -696,6 +701,9 @@ def main(argv: Optional[list[str]] = None) -> int:
         return code
     except _OutputClosed:
         return code or 1
+    except Terminated as exc:
+        print(f"OpenGAMS was ended by {exc}.", file=sys.stderr)
+        return 128 + signal.Signals[str(exc)]
     except (OpenGAMSError, OSError, RecursionError, MemoryError, json.JSONDecodeError, UnicodeDecodeError) as exc:
         print(f"OpenGAMS Error: {str(exc) or 'not enough memory'}", file=sys.stderr)
     with suppress(_OutputClosed, OSError):  # one error is enough
