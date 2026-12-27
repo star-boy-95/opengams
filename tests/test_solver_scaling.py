@@ -352,10 +352,16 @@ class IPOPTUnitTests(unittest.TestCase):
         self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
         _, result = solve(model % "-sqr(y - 5)")
         self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
-        # The equation as written has no 1 in floats, also at the solution
-        _, result = solve("Variables x, dummy; Equations e1, o; e1.. sqr(x) + 1e16 + 1 - 1e16 =e= 5; o.. dummy =e= 0; x.l = 1; "
-                          "Model m /all/; Solve m using nlp maximizing dummy;")
-        self.assertFalse(result.is_optimal, result.message)
+        # Floats lose the 1, and with it a variable, the objective or a violation that a bound does not let x repair
+        for rows in (
+            "e.. x + (1e16 + 1 - 1e16)*y =e= 2; o.. dummy =e= 0; y.lo = 1; y.up = 3;",
+            "e.. sqr(x) =l= 1; o.. dummy =e= (1e16 + 1 - 1e16)*x;",
+            "e.. x + (1e16 + 1 - 1e16)*5e-10*x =e= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
+            "e.. x + (1e16 + 1 - 1e16)*5e-10*x =l= 1e6; o.. dummy =e= 0; x.lo = 1e6;",
+        ):
+            with self.subTest(rows=rows):
+                _, result = solve(f"Variables x, y, dummy; Equations e, o; {rows} Model m /all/; Solve m using nlp maximizing dummy;")
+                self.assertFalse(result.is_optimal, result.message)
 
     def test_the_time_limit_starts_after_the_equations_are_compiled(self):
         from opengams.solvers import nlsystem  # needs numpy

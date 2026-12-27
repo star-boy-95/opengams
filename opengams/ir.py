@@ -505,14 +505,16 @@ def misjudged_rows(
     rounded, such as 1/3, where terms of a nonlinear row may cancel. That matters for a verdict on all points, but not
     if the equations as written confirm a solution. ``local`` is for a verdict on the neighborhood of x only: there,
     rounded numbers count within half the size of each variable. Lost ones still count for all points. With a constant
-    objective, a square model solved as an NLP, every feasible point is optimal, so only x itself counts.
+    objective, as in a square model solved as an NLP, every feasible point is optimal: what confirms a CNS is enough.
     """
     solved = len(x) == problem.num_vars
     start = [min(max(v.initial or 1.0, v.lower), v.upper) for v in problem.variables]
     fixed = {v.col: v.lower for v in problem.variables if v.lower == v.upper}
     found: list[str] = []
-    if local and solved and _has_constant_objective(problem, fixed):
-        return [eq.full_name for eq in problem.equations if eq.sense != EqSense.FREE and _slack_unless_different(eq, x) is None]
+    if local and solved and _has_constant_objective(problem, fixed) and complementarity_failures(
+        replace(problem, problem_type=ProblemType.CNS), x
+    ) == []:
+        return []
     rows = Counter(col for eq in problem.equations
                    for col in (eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs))
     results = {v.col for v in problem.variables if rows[v.col] == 1 and v.lower < v.upper
@@ -528,13 +530,16 @@ def misjudged_rows(
     return found
 
 
-def _has_constant_objective(problem: OptimizationProblem, fixed: Container[int]) -> bool:
-    """Whether one equation such as ``dummy =e= 0`` alone sets the objective variable."""
-    used = [(eq.sense, eq.nl_node.referenced_vars() if eq.nl_node is not None else eq.linear_coeffs.keys())
-            for eq in problem.equations if eq.nl_node is not None or eq.nl_eval is None]
-    rows = [(sense, cols) for sense, cols in used if problem.objective_col in cols]
-    return (len(used) == problem.num_eqs and len(rows) == 1 and rows[0][0] == EqSense.EQ
-            and all(col == problem.objective_col or col in fixed for col in rows[0][1]))
+def _has_constant_objective(problem: OptimizationProblem, fixed: Mapping[int, float]) -> bool:
+    """Whether a linear equation such as ``dummy =e= 0``, as written, leaves the objective variable one value."""
+    for eq in problem.equations:
+        if eq.sense == EqSense.EQ and eq.nl_node is None and problem.objective_col in eq.linear_coeffs:
+            row = exact_row(eq, fixed)
+            if row is not None and row[1].keys() == {problem.objective_col}:
+                low, high = row[1][problem.objective_col]
+                if low > 0.0 or high < 0.0:
+                    return True
+    return False
 
 
 def _nonlinear_row_differs(
