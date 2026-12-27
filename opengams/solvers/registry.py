@@ -92,11 +92,6 @@ def _has_kinks(problem: OptimizationProblem) -> bool:
     return False
 
 
-def _started_at(problem: OptimizationProblem, x: list[float], reslim: Optional[float] = None) -> OptimizationProblem:
-    options = problem.options if reslim is None else {**problem.options, "reslim": reslim}
-    return replace(problem, variables=[replace(v, initial=x[v.col]) for v in problem.variables], options=options)
-
-
 def _is_better(problem: OptimizationProblem, result: SolveResult, than: SolveResult) -> bool:
     """Whether the point is feasible and its objective better by more than 1e-6 and what the violations within
     tolerance are worth."""
@@ -327,27 +322,34 @@ class SolverRegistry:
                 second.message = f"{result.message}; auglag: {second.message}"
                 result = second
         elif second_chance and result.solver_name == "ipopt" and result.is_optimal and (
-            result.degenerate or _has_kinks(problem)
-        ) and (
-            problem.num_vars <= 50  # where auglag takes no time
-            or all(abs(result.primal[v.col] - v.initial) <= 1e-2 * max(1.0, abs(v.initial))
-                   for v in problem.variables if v.col != problem.objective_col)
+            _has_kinks(problem) or result.degenerate and (
+                problem.num_vars <= 50  # where auglag takes no time
+                or all(abs(result.primal[v.col] - v.initial) <= 1e-2 * max(1.0, abs(v.initial))
+                       for v in problem.variables if v.col != problem.objective_col)
+            )
         ):
-            # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away. It
-            # starts from what IPOPT found, which it settles quickly if that is a minimum.
+            # A model often starts at such a point, as with x = y = 0. IPOPT stays there, while auglag moves away
             seconds = min(float(problem.options.get("reslim", 60.0)), time.perf_counter() - started + 5.0)  # type: ignore[arg-type]
-            second = again("auglag", _started_at(problem, result.primal, seconds))
+            second = again("auglag", replace(problem, options={**problem.options, "reslim": seconds}))
+            if second is None:
+                out_of_time = result.iterations < int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+                result.solve_status = SolveStatus.RESOURCE_INTERRUPT if out_of_time else SolveStatus.ITERATION_INTERRUPT
+                result.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
+                result.message += "; limit reached before looking for a better point beyond this flat point or kink"
             if second and second.model_status == ModelStatus.UNBOUNDED:  # it proves this
-                second.message = f"ipopt found only a flat point; using 'auglag' instead; {second.message}"
+                second.message = f"ipopt found only a stationary point; using 'auglag' instead; {second.message}"
                 result = second
             elif second and _is_better(problem, second, result):
-                third = again("ipopt", _started_at(problem, second.primal))
+                start = [replace(v, initial=second.primal[v.col]) for v in problem.variables]
+                third = again("ipopt", replace(problem, variables=start))
                 if third and (third.model_status == ModelStatus.UNBOUNDED or third.is_optimal and _is_better(problem, third, result)):
                     third.message = f"started from a better point that 'auglag' found; {third.message}"
                     result = third
-                elif second.is_optimal or not (third and third.is_optimal):  # else back at the first point or one as good
+                elif second.is_optimal or not (third and third.is_optimal) or _is_better(problem, result, third):
+                    # Otherwise IPOPT is back at the first point or at one as good
                     if second.is_optimal and recheck_minimum(problem, result, second, started)[1]:
                         second.solve_status, second.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+                        second.message = "the objective still falls from there"
                     # Even without a confirmed optimum, the better point refutes the first one
                     second.iterations = result.iterations
                     second.message = f"'auglag' found a better point than ipopt; {second.message}"

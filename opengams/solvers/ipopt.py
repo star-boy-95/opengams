@@ -561,7 +561,7 @@ class _Session:
                     yield corrected(d - other)
         # Two flat directions can hide a narrow valley between their diagonals.
         # shortcut: small models only, as each direction costs many restorations; larger ones rely on the pairs above
-        if len(flat) <= 3 and t.n <= 100:
+        if len(flat) <= 3 and t.n <= 50:
             for i, d in enumerate(flat):
                 for other in flat[:i]:
                     for degrees in range(5, 180, 5):

@@ -197,6 +197,19 @@ class IPOPTUnitTests(unittest.TestCase):
                                       f"x.up = 1; y.up = 1; Model m /all/; Solve m using {kind} {sense} z;")
                     self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
                     self.assertAlmostEqual(abs(result.objective_value), 2, places=6)
+        for objective, sense, limits, best in (  # IPOPT ends at the kink from another start
+            ("min(sqr(x - 1) + 2*sqr(y - 1), sqr(x - 1 - 4*(y - 1)) - sqr(y - 1))", "min", "x.lo = 0; x.up = 2; y.lo = 0; y.up = 2;", -1 / 15),
+            ("max(0, 6*x*y - 6*sqr(y)) - sqr(x) - 2*sqr(y)", "max", "x.lo = -1; x.up = 1; y.lo = -1; y.up = 1; x.l = 1; y.l = 0.1;", 1 / 8),
+        ):
+            with self.subTest(objective=objective):
+                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= {objective}; {limits} Model m /all/; Solve m using dnlp {sense} z;")
+                self.assertEqual(result.model_status, ModelStatus.LOCALLY_OPTIMAL, result.message)
+                self.assertAlmostEqual(result.objective_value, best, places=6)
+        for limit in range(3, 20):  # with no iteration left for auglag the point is not confirmed
+            with self.subTest(iterlim=limit):
+                _, result = solve(f"Variables x, y, z; Equation e; e.. z =e= sqr(x) + sqr(y) - max(0, 4*x*y); x.lo = -1; y.lo = -1; "
+                                  f"x.up = 1; y.up = 1; option iterlim = {limit}; Model m /all/; Solve m using dnlp min z;")
+                self.assertFalse(result.is_optimal and result.objective_value > -1.9, result.message)
         # No solver confirms this one, but a feasible point is reported
         _, result = solve("Variables x, y, z; Equation e; e.. z =e= abs(x) + sqr(y); option iterlim = 3200; Model m /all/; Solve m using dnlp min z;")
         self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, result.message)
@@ -222,6 +235,7 @@ class IPOPTUnitTests(unittest.TestCase):
         for second, third, descent, status, value in (
             (open_, (unbounded, -9.0), False, unbounded, -9.0),
             (open_, (optimal, 0.0), False, optimal, 0.0),  # back at the first point
+            (open_, (optimal, 3.0), False, open_, -5.0),
             (open_, (ModelStatus.ERROR_UNKNOWN, 3.0), False, open_, -5.0),
             (optimal, (ModelStatus.ERROR_UNKNOWN, 3.0), False, optimal, -5.0),
             (optimal, (optimal, 3.0), True, open_, -5.0),  # auglag stopped at a saddle
