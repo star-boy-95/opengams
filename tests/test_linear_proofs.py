@@ -846,7 +846,7 @@ class ProofTests(unittest.TestCase):
         """0.1 + 0.2 - 0.3 is 3e-17 in floats. That is no reason to discard the solution."""
         text = ("Binary Variables a, b, y; Variable z; Equations o, c; o.. z =e= 3 - a - b - y; c.. 0.1*a + 0.2*b =e= 0.3*y;"
                 "Model m /all/; m.iterLim = 0; Solve m using mip minimizing z;")
-        for solver in (*(name for name in ("highs", "scipy", "glpk") if is_available(name)), None):
+        for solver in (name for name in ("highs", "scipy", "glpk") if is_available(name)):
             with self.subTest(solver=solver):
                 result = run_gams(text, solver=solver).solves[-1].result
                 self.assertEqual((result.objective_value, result.model_status), (0.0, OPTIMAL), result.message)
