@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-27
+
 ### Added
 
 - Equation and variable attributes `.slacklo`, `.slackup`, `.slack`, `.infeas` (and `.range` for both), the model attributes `domUsd`, `etAlg`, `numDepnd`, `numNLIns`, `numNLNZ`, `numVarProj`, `rObj`, `rng*`, `res*`, `sysIdent`, `sysVer`, and `i.local` in sums and loops.
@@ -285,7 +287,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.4.0...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.4.1...HEAD
+[0.4.1]: https://github.com/star-boy-95/opengams/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/star-boy-95/opengams/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/star-boy-95/opengams/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/star-boy-95/opengams/compare/v0.1.2...v0.2.0

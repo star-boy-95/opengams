@@ -1,6 +1,6 @@
 # Getting Started with OpenGAMS
 
-This guide walks through installing **OpenGAMS (`v0.4.0`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
+This guide walks through installing **OpenGAMS (`v0.4.1`)**, running `.gms` models from the CLI and Python API, launching Web Studio, exchanging data via GDX/Excel/Connect, and choosing the right solver.
 
 For exact compatibility notes on every directive, option, and model status code, see [FEATURE_SUPPORT.md](FEATURE_SUPPORT.md).
 
