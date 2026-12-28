@@ -80,7 +80,8 @@ jobs:
   test-ipopt:
     name: Test with IPOPT
     runs-on: ${{ github.event.repository.private == true && 'instabox-medium' || 'ubuntu-latest' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
+    # With HiGHS and SciPy, as opengams[manage] installs them: some checks need these solvers together.
     # The suite uses the system libipopt C API; the last step forces the cyipopt fallback. cyipopt needs IPOPT >= 3.12: Ubuntu 24.04 packages 3.11, Debian 13 packages 3.14
     container: python:3.13-trixie
     steps:
@@ -90,8 +91,8 @@ jobs:
       - name: Install IPOPT, cyipopt, and the package
         run: |
           apt-get update -qq && apt-get install -y -qq coinor-libipopt-dev pkg-config
-          pip install -e ".[excel]" "cyipopt>=1.4" "numpy>=1.24"
-      - name: Run test suite with IPOPT and Excel enabled
+          pip install -e ".[excel]" "cyipopt>=1.4" "numpy>=1.24" "scipy>=1.11" "highspy>=1.7"
+      - name: Run test suite with IPOPT, HiGHS, SciPy and Excel enabled
         run: python -m unittest discover -s tests -v
       - name: Solve a small NLP through the cyipopt fallback
         run: |

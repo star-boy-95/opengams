@@ -130,7 +130,7 @@ The layout is that of the GAMS User's Guide:
 
 Lines can be very long. `--gams-arg pageWidth=80` breaks wide tables into parts that fit on the screen.
 
-In the versions up to 0.4.1, labels were in alphabetical order and small numbers were shown as `0.000`. If a program of yours reads this output or the JSON output, check it: the [changelog](../CHANGELOG.md) lists the changes.
+In the versions up to 0.4.2, labels were in alphabetical order and small numbers were shown as `0.000`. If a program of yours reads this output or the JSON output, check it: the [changelog](../CHANGELOG.md) lists the changes.
 
 ### Change data for one run
 
@@ -305,7 +305,7 @@ For safety, only your own computer can reach Studio, and models in it cannot rea
 ## 6. GDX, Excel and GAMS Connect
 
 - **GDX:** `$gdxin`, `$load`, `execute_load`, `execute_unload` and their variants read and write GDX files of version 7. You need no GAMS library. See [Tutorial 3](tutorials/03_gdx_ogdx_connect.md).
-- **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.1 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
+- **OGDX:** a file name that ends in `.json` gives OGDX, a text format of OpenGAMS with the same content. Files from version 0.4.2 and older can still be read, but [hold less](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **Special values** such as `NA` and `EPS` are kept in GDX, OGDX and `gdxxrw`. With CSV files, GAMS Connect and Python, see the [table](FEATURE_SUPPORT.md#gdx-and-ogdx-files).
 - **A damaged data file** stops the program with an error that names the file.
 - **Excel:** `$call gdxxrw ...` and `execute 'gdxxrw ...'` work without the GAMS program, for `.xlsx` files. They need `opengams[excel]` and `--allow-exec`. If a workbook was saved without the results of its formulas, OpenGAMS computes common formulas itself. For others it prints a warning and reads the cell as empty or as an Excel error.
