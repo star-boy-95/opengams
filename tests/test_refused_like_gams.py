@@ -122,6 +122,13 @@ class NoDataTests(Case):
                 self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
                              "Domain violation", "'b'", "error 170", line=2)
 
+    def test_order_of_references_and_declarations(self):
+        self.refused("Scalar q,r;\nr=q;\nScalar q /5/;", "error 141", line=2)
+        self.refused("Variable x;\nx.l=3;\nSet i /a/; Variable x(i);", "changes its dimension", line=3)
+        self.refused("Set i /a/; Parameter p(i) /a 1/; Variable x; Equation e;\n"
+                     "e.. x=e=p('b'); Model m /all/; solve m using lp min x;\n$onMulti\nSet i /b/;",
+                     "error 170", line=2)
+
     def test_comma_in_the_text(self):
         self.refused("Scalar price of steel, in dollars / 5 /, b;\nb = price;", "'price'", "comma")
 

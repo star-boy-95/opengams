@@ -561,8 +561,7 @@ class DataFileTests(Case):
                        "execute_unload 'e.gdx', e; execute_unload 'e.json', e;")
 
     LOADS = ("Equation e;\n$gdxin e.gdx\n$load e\n$gdxin", "Equation e(i);\n$gdxin e.gdx\n$load e\n$gdxin",
-             "Equation e(i); execute_load 'e.gdx', e;", "Equation e(i); execute_load 'e.json', e;",
-             )
+             "Equation e(i); execute_load 'e.gdx', e;", "Equation e(i); execute_load 'e.json', e;")
 
     def test_records_and_type_survive(self):
         for load in self.LOADS:

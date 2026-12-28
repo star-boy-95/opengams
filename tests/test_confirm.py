@@ -223,7 +223,7 @@ class ProofTests(unittest.TestCase):
              "a.. x + w =e= 3.3; b.. x + (1 + 1e-14)*y =e= 5 + 3e-14;"),
         ):
             with self.subTest(name):
-                problem = instantiate(f"""{more} Variables z, x, y; Equations e, a, b; e.. z =e= sqr(x - 2.3) + sqr(y - 2.7) {objective};
+                problem = instantiate(f"""Variables z, x, y; {more} Equations e, a, b; e.. z =e= sqr(x - 2.3) + sqr(y - 2.7) {objective};
                     {rows} x.lo = 2.1; x.l = 2.3; y.l = 2.7; Model m /all/; option iterlim = 0; Solve m using NLP min z;""")
                 refused = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
                                       primal=[v.initial for v in problem.variables])

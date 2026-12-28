@@ -34,6 +34,7 @@ class Symbol:
     domain: Domain
     line: int = 0
     comma: bool = False  # the item after this one may be the rest of its text, with its data
+    assigned_dim: Optional[int] = None
 
 
 @dataclass
@@ -192,6 +193,8 @@ class Checker:
         if old is None or old.kind != kind:
             self.symbols[name] = Symbol(kind, found, item.line, more)
         elif domain:
+            if old.domain is None and old.assigned_dim is not None and found is not None and old.assigned_dim != len(found):
+                raise EvaluationError(f"Redeclaration of {name!r} changes its dimension (index arity mismatch)", item.line)
             old.domain = found
         if implicit := getattr(item, "implicit_domains", ()):
             before = self.over.get(name, ())
@@ -285,8 +288,10 @@ class Checker:
             raise EvaluationError(
                 f"Equation {stmt.name!r} is defined, but was never declared (GAMS error 140). Add it to an Equation "
                 f"statement, or correct the name{self._similar(stmt.name)}", stmt.line)
+        # The runtime checks the head against the declaration, including inferred domains.
         self._reference(ast.SymbolRef(line=stmt.line, name=stmt.name, indices=stmt.indices), bare=True)
         self._domain_expressions(stmt.indices)
+        self.labels.pop(self.position, None)
         for expr in (stmt.cond, stmt.lhs, stmt.rhs):
             self.expression(expr, in_equation=True)
         self.definitions[stmt.name] = stmt
@@ -378,6 +383,11 @@ class Checker:
     def _AssignStmt(self, stmt: ast.AssignStmt) -> None:
         target = stmt.target
         self._reference(target)
+        symbol = self.symbols.get(target.name)
+        if symbol and symbol.domain is None and symbol.assigned_dim is None and symbol.kind != "set":
+            indices = [self._restricted(arg) for arg in target.indices]
+            if all(parts is not None for parts in indices):
+                symbol.assigned_dim = sum(len(parts) for parts in indices if parts is not None)
         if target.indices:
             self._domain_expressions(target.indices)
             for index in self._index_names(target.indices):
@@ -678,7 +688,7 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
-        if not isinstance(self.program.statements[self.position], ast.EqDef) and len(ref.indices) == len(declared):
+        if len(ref.indices) == len(declared):
             for arg, domain in zip(ref.indices, declared):
                 root = self._root(domain)
                 if (isinstance(arg.expr, ast.StringLit) and root != UNIVERSE and root not in self.changed_sets
