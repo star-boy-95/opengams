@@ -859,6 +859,20 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
     return replace(problem, options={**problem.options, "iterlim": limit})
 
 
+def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
+    """A linear equation that no point within the bounds comes near to."""
+    for eq in problem.equations:
+        if eq.nl_node is not None or eq.nl_eval is not None or eq.sense == EqSense.FREE:
+            continue
+        terms = [(-eq.rhs, -eq.rhs)] + [
+            (c * v.lower, c * v.upper) for v, c in ((problem.variables[col], c) for col, c in eq.linear_coeffs.items())]
+        for sense, sign in ((EqSense.LE, 1.0), (EqSense.GE, -1.0)):
+            ends = [min(sign * a, sign * b) for a, b in terms]  # the least that is left on the wrong side
+            if eq.sense in (sense, EqSense.EQ) and sum(ends) > 1e-6 * max(1.0, *map(abs, ends)):
+                return eq.full_name
+    return None
+
+
 class SolverRegistry:
     def __init__(self) -> None:
         self._solvers: dict[str, SolverBackend] = {}
@@ -1022,6 +1036,9 @@ class SolverRegistry:
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
+        impossible = _impossible_row(problem) if problem.problem_type in (ProblemType.NLP, ProblemType.DNLP) else None
+        if impossible:  # IPOPT could go on up to iterlim, for nothing
+            problem = _refinement_limit(problem, "ipopt")
         # A small NLP has a second solver, so IPOPT gets its own default iteration limit before that one has a turn
         is_auto = not solver_name or solver_name.lower() == "auto"
         second_chance = (
@@ -1114,6 +1131,8 @@ class SolverRegistry:
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
             exact = again("mcp")
             result = exact if exact and exact.is_optimal else result
+        if impossible and "the model has no solution" not in result.message:
+            result.message += f"; the model has no solution: {impossible} cannot hold within the bounds of its variables"
         result.solve_time = time.perf_counter() - timer.started
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES

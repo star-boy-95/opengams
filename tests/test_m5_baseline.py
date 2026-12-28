@@ -21,12 +21,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from opengams import run_gams
 from opengams.gdx.exchange import open_data
 from opengams.ir import ModelStatus, SolveStatus, row_violations
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.registry import SolverRegistry
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 KIT = os.environ.get("OPENGAMS_MANAGE_KIT_DIR", "")
@@ -145,6 +147,23 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
         self.assertLessEqual(self.value(ctx, "scaled", "b"), 0.02 + 1e-6)
         for year in "123":
             self.assertEqual((self.value(ctx, "out", year), self.value(ctx, "stat", year)), (float(year), 1.0))
+
+    def test_model_without_a_solution_ends_at_the_default_limit_of_ipopt(self):
+        for bound, impossible in ((1, True), (4, False), ("inf", False)):
+            text = (f"Variable z; Positive Variables x,y; x.up={bound}; y.up=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y);"
+                    "e.. x + y =e= 3; Model m /all/; m.iterlim=90000; Solve m using nlp minimizing z;")
+            limits = []
+            solve = SolverRegistry._solve
+
+            def spy(registry, problem, name):
+                limits.append(problem.options["iterlim"])
+                return solve(registry, problem, name)
+
+            with self.subTest(bound), mock.patch.object(SolverRegistry, "_solve", spy):
+                result = run_gams(text, solver="ipopt" if IPOPTSolver().is_available() else "auglag").solves[-1].result
+                self.assertEqual(limits[0], 3000 if impossible else 90000)
+                self.assertEqual(result.is_optimal, not impossible)
+                self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
 
     def test_retry_loop_repeats_only_the_years_that_failed(self):
         # run.gms: loop(iter $ (solvestat or modelstat report a failure), solve ...) inside the loop over years

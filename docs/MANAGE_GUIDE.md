@@ -59,7 +59,7 @@ opengams manage run ./my-manage-project
 opengams manage run ./my-manage-project --to 2016
 ```
 
-**What you see.** Lines such as `[ 27.1%] [baseline] Solved cge_test (2016): SOLVED` show the progress. The run stays at `Solving m_ghginv` for a minute or more; this is normal. Messages about records `outside the domain left out` come from the data of other regions.
+**What you see.** Lines such as `[ 27.1%] [baseline] Solved cge_test (2016): SOLVED` show the progress. Messages about records `outside the domain left out` come from the data of other regions.
 
 Common options:
 
@@ -161,7 +161,7 @@ The last lines of a run name the SAM that was used and the folder with the resul
 | `summary.md`, `verification.json` | The overview as text, and the checks |
 | `provenance.json` | What you need to repeat the run: versions, settings, the SAM and the other input files with their checksums |
 
-**Always read the part "Do Not Use / Caveats" first.** For Ghana the status is `WARN`, not `PASS`, because the auxiliary model `m_ghginv` (greenhouse gas inventory) has no solution. It has none in GAMS either. Do not use its emission figures: the solver stops at a time or iteration limit, so they also change from run to run. The other results can be used if the checks below say `PASS`:
+**Always read the part "Do Not Use / Caveats" first.** For Ghana the status is `WARN`, not `PASS`, because the auxiliary model `m_ghginv` (greenhouse gas inventory) has no solution. It has none in GAMS either. Do not use its emission figures: they come from the point where the solver gave up. The other results can be used if the checks below say `PASS`:
 
 | Check | What it tests |
 |---|---|

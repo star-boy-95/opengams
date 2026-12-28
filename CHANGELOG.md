@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- A nonlinear model with a linear equation that cannot hold within the bounds of its variables has no solution. IPOPT now stops there after 3,000 iterations at most, and the message names the equation. MANAGE for Ghana saves about 50 seconds per run in its emissions model `m_ghginv`. The emission figures, which the report tells you not to use, change; all other results stay the same.
+
 ## [0.5.1] - 2026-12-28
 
 This version corrects wrong optima, mostly of small nonlinear models with very small or very large numbers, and of two kinds of integer models. **If you use such models, run them again.** Programs need no changes.
