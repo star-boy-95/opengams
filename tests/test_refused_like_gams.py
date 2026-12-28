@@ -122,13 +122,17 @@ class NoDataTests(Case):
                 self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
                              "Domain violation", "'b'", "error 170", line=2)
 
-    def test_model_entries_must_be_declared_before_the_list(self):
+    def test_model_matches_must_be_declared_before_the_list(self):
         for assignment in ("", "x.l=1;"):
-            for entry in ("e.x", "-e.x", "e", "all - e"):
+            for entry in ("e.x", "-e.x"):
                 self.refused(f"Variable x; {assignment}\nModel m /{entry}/;\nEquation e; e..x=e=7; solve m using mcp;",
                              "'e'", "not a declared equation", line=2)
             self.refused(f"Variable x; Equation e; e..x=g=1;\n{assignment}\nModel m /e.y/;\nVariable y;",
                          "'y'", "not a variable", line=3)
+
+    def test_plain_model_entries_keep_forward_declarations(self):
+        for entry in ("e", "all - e"):
+            self.run_source(f"Variable x; x.l=1; Model m /{entry}/; Equation e; e..x=e=7;")
 
     def test_forward_names_in_options_and_output(self):
         self.refused("Scalar r;\noption q:3;\nScalar q /1/;", "'q'", "error 140", line=2)

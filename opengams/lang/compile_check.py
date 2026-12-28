@@ -330,10 +330,8 @@ class Checker:
                     other = self.models[name]
                     names, model.known = other.equations, model.known and other.known
                     model.variables |= other.variables
-                elif symbol is not None and symbol.kind == "equation":
-                    names = [name]
                 else:
-                    raise EvaluationError(f"Model {item.name!r}: {name!r} is not a declared equation or model (GAMS error 140)", item.line)
+                    names = [name]
                 for equation in names:
                     if remove:
                         equations.pop(equation, None)
