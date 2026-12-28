@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Optional, Un
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import (
     ACRONYM, EPS, EQU_TYPES, GdxSymbol, Key, arranged, domain_dimension, equation_bounds, first_key, fold_label, in_order, is_eps,
+    ranking,
 )
 
 if TYPE_CHECKING:
@@ -90,6 +91,7 @@ class SymbolScanner:
         # The unique elements: lower case -> spelling, both of the first occurrence in the text. This is the entry order
         # of GAMS (User's Guide, "Ordered and Unordered Sets") for the whole program, also when it runs
         self.labels: dict[str, str] = {}
+        self._ranks: dict[str, int] = {}  # their places, see _places
         self._unsure = False  # some data could not be read, so labels may be missing
         self._name_multi: Union[bool, str] = False
         self._after_name = False
@@ -102,7 +104,8 @@ class SymbolScanner:
         self._raw: list[str] = []  # tokens of the data statement
         self._table_word: Optional[tuple[int, str]] = None  # a line of the table that may start a statement
         self._first_name = True  # no name follows the keyword so far
-        self._depth = 0
+        self._depth = 0  # of the parentheses in a text
+        self._domain_depth = 0
         self._firsts: list[Optional[str]] = [None]  # first identifier of the statement, per paren level
         self._indices = [False]  # whether the paren level holds the indices of a symbol
         self._before = ("", "")  # the two tokens before, in a statement
@@ -147,10 +150,16 @@ class SymbolScanner:
             yield
         except Exception:
             self.defined, self.labels, self.domains, self.loaded_types = defined, labels, domains, types
+            self._ranks = {}
             for name in names:
                 self.data.pop(name, None)
             self.data.update(data)
             raise
+
+    def _places(self) -> dict[str, int]:
+        if len(self._ranks) != len(self.labels):  # labels only join at the end
+            self._ranks = ranking(self.labels.values())
+        return self._ranks
 
     def is_defined(self, name: str) -> bool:
         return self.resolve(name) in self.defined
@@ -279,7 +288,7 @@ class SymbolScanner:
             content = self.content(low)
             if content is None:
                 raise OpenGAMSError(f"The content of {name!r} is not known at compile time")
-            out.records = dict(arranged(content, self.labels.values()))
+            out.records = dict(arranged(content, self._places()))
         return out
 
     def names(self) -> list[str]:
@@ -352,7 +361,7 @@ class SymbolScanner:
                 return match[0]
             content = self.content(match[1]) if self.kinds.get(self.resolve(match[1])) == "set" else None
             unknown = unknown or content is None
-            keys = in_order(content or {}, self.labels.values())
+            keys = in_order(content or {}, self._places())
             quoted = (".".join("'" + label.replace("'", "''") + "'" for label in key) for key in keys)
             nothing = ".".join([f"'{_NOTHING}'"] * (self.dimension(match[1]) or 1))
             return f"({','.join(quoted) or nothing})"
@@ -421,7 +430,7 @@ class SymbolScanner:
         """End a table before ``line`` or the one above, if a statement starts there; as in the parser."""
         if (above := self._table_word) and line.strip():
             self._table_word = None
-            if re.match(r"\s*[A-Za-z_]\w*[ \t]*\(", line):
+            if re.match(r"\s*[A-Za-z_]\w*[ \t]*[(\[{]", line):
                 del self._raw[above[0]:]
                 self._in_table(";", ";")
                 self._begin(above[1])
@@ -490,24 +499,24 @@ class SymbolScanner:
                 self.singletons.add(low)
             elif self._keyword in ("scalar", "scalars"):
                 self.scalars.add(low)
-            self._depth = 0
+            self._depth = self._domain_depth = 0
             self._text = []
             self._state = "text"
 
     def _in_text(self, token: str, low: str) -> None:
-        """After a declared name: optional (domain), optional text, optional / data /."""
-        if (self._after_name and token == "(" and self._name and self._name not in self.scalars
-                and set(self.domains.get(self._name, ())) <= {"*"}):
-            self.domains[self._name] = []
-            self.implicit_domains.pop(self._name, None)
-            self._in_domain = True
+        """After a declared name: optional (domain), which may have [ ] or { }, optional text, optional / data /."""
+        if self._after_name and token in ("(", "[", "{") and self._name and self._name not in self.scalars:
+            if set(self.domains.get(self._name, ())) <= {"*"}:
+                self.domains[self._name] = []
+                self.implicit_domains.pop(self._name, None)
+                self._in_domain = True
+            self._domain_depth = 1
+            self._after_name = False
+            return
         self._after_name = False
-        if token == "(":
-            self._depth += 1
-        elif token == ")":
-            self._depth -= 1
-            self._in_domain = self._in_domain and self._depth > 0
-        elif self._depth > 0:
+        if self._domain_depth:
+            self._domain_depth += (token in ("(", "[", "{")) - (token in (")", "]", "}"))
+            self._in_domain = self._in_domain and self._domain_depth > 0
             if self._in_domain and self._name:
                 if token == "<" and self.domains.get(self._name):
                     idx = len(self.domains[self._name]) - 1
@@ -526,7 +535,9 @@ class SymbolScanner:
                 self.defined.add(self._name)
         elif token == ",":
             self._state = "name"
-        else:
+        elif token in ("(", ")"):  # in a text they mean nothing
+            self._depth = max(self._depth + (1 if token == "(" else -1), 0)
+        elif self._depth == 0:
             self._text.append(token[1:-1] if token[0] in "'\"" else token)
             if self._name:
                 self.texts[self._name] = " ".join(self._text)
@@ -568,7 +579,7 @@ class SymbolScanner:
         if _IDENT.match(token):
             self._alias_names.append(low)
             self.spelled.setdefault(low, token)
-        elif token in ";\n)" and self._alias_names:
+        elif token in ";\n)]}" and self._alias_names:
             known = [self.resolve(n) for n in self._alias_names if self.resolve(n) in self.kinds]
             root = known[0] if known else self._alias_names[0]
             for name in self._alias_names:

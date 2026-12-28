@@ -12,7 +12,7 @@ from typing import Any, Iterable, Optional, Sequence
 from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import write_gdx
 from opengams.gdx.exchange import LoadItem
-from opengams.gdx.model import ACRONYM, GdxSymbol, Key, SymbolTable, arranged, equation_bounds, fold_label, is_eps
+from opengams.gdx.model import ACRONYM, GdxSymbol, Key, SymbolTable, arranged, equation_bounds, fold_label, is_eps, ranking
 from opengams.gdx.ogdx import adopted, read_ogdx, save_ogdx
 from opengams.ir import VarType
 from opengams.lang.runtime import EqSymbol, ExecutionContext, ParamSymbol, SetSymbol, VarSymbol
@@ -274,12 +274,15 @@ class ContextStore:
     def __init__(self, ctx: ExecutionContext, labels: dict[str, str]) -> None:
         self.ctx = ctx
         self.labels = labels
+        self._ranks: dict[str, int] = {}
 
     def names(self) -> list[str]:
         return symbol_names(self.ctx)
 
     def symbol(self, name: str, records: bool = True) -> Optional[GdxSymbol]:
         symbol = export_symbol(self.ctx, name, self.labels, records)
-        if symbol is not None:
-            symbol.records = arranged(symbol.records, self.labels.values())
+        if symbol is not None and len(symbol.records) > 1:
+            if len(self._ranks) != len(self.labels):  # labels only ever join at the end
+                self._ranks = ranking(self.labels.values())
+            symbol.records = arranged(symbol.records, self._ranks)
         return symbol

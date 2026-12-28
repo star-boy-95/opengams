@@ -651,6 +651,20 @@ class EntryOrderTest(unittest.TestCase):
                 self.assertEqual(",".join(ctx.labels.values()), labels)
                 self.assertEqual([*ctx.params["place"].values.values()], [n + 1 for n in range(len(ctx.labels))])
 
+    def test_brackets_and_texts(self) -> None:
+        """[ ] and { } mean ( ) after a name; in an explanatory text no bracket means anything."""
+        for text in ("Table p(*,*) t\n    b  z\na   2\n;", "Parameter r(*), p(*,*) / b.z 1, a.b 2 /;", "Set z / c, b, a /, p(z,z) 'x' / b.a 2 /;",
+                     "$onDelim\nParameter p(*,*) /\nb,a,2\n/;\n$offDelim", "Set k / b /; Alias (k,m),(k,n); Set o(k) / b /;",
+                     "Set k / b /; Table p(k,*)\n   z\nb  2\nParameter\nq(k) / b 3 /;"):
+            expected = [*run_gams(text + " Set t / a, 1*3 /;").labels]
+            for pair in "[]", "{}":
+                with self.subTest(text, pair=pair):
+                    other = text.translate(str.maketrans("()", pair))
+                    self.assertEqual([*run_gams(other + " Set t / a, 1*3 /;").labels], expected)
+        for text in ("range (b", "range [b", "range b)", "in (x, y", "in [x, y]", "in (x\n y)"):
+            with self.subTest(text):
+                self.assertEqual([*run_gams(f"Set i {text} / b /; Set t / a, b /;").labels], ["b", "a"])
+
     def test_labels_of_files(self) -> None:
         """Included text counts at its $include, loaded labels at the $load."""
         with tempfile.TemporaryDirectory() as folder:
@@ -695,6 +709,9 @@ execute_unload 'r.gdx';""", base_dir=folder, allow_exec=True)
             ctx = run_gams(head + "execute_load 'i.gdx', i, p;", base_dir=folder)
             self.assertEqual((ctx.sets["i"].elements, ctx.params["p"].values, [*ctx.labels]), ([("a",)], {("a",): 1}, ["a"]))
             self.assertIn("execute_load adds no labels to the program", "".join(ctx.log))
+            for text in ("", "$onUni\n"):
+                ctx = run_gams(f"Set i / a /, j;\n{text}execute_load 'i.gdx', j=*;", base_dir=folder)
+                self.assertEqual(ctx.sets["j"].elements, [("a",)])
             with self.assertRaisesRegex(OpenGAMSError, "'new'"):
                 run_gams(head + "execute_loaddc 'i.gdx', p;", base_dir=folder)
 

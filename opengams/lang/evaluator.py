@@ -76,6 +76,8 @@ SYMBOLIC_ARGS = {
     **dict.fromkeys(SMOOTH_UNARY_FUNCS, (1, 2)),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
+UNORDERED = ("is not ordered: its labels appear in another order earlier in the program. "
+             "Declare the set before that place, or write $offOrder to use the order of the labels")
 SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev", "uel"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
@@ -317,7 +319,7 @@ class Evaluator:
             lag = offset(f) if offset is not None else amount
             assert lag is not None
             if symbol.unordered and self.rt.needs_order(arg.line):
-                raise EvaluationError(f"Lag/lead on {name!r}: set {symbol.name!r} is not ordered", arg.line)
+                raise EvaluationError(f"Lag/lead on {name!r}: set {symbol.name!r} {UNORDERED}", arg.line)
             if not math.isfinite(lag) or abs(lag - round(lag)) > 1e-9:
                 raise EvaluationError(f"Lag/lead offset on {name!r} must be an integer, got {lag}", arg.line)
             f[target] = symbol.shifted(round(lag), circular).get(f[source]) if round(lag) else f[source]
@@ -606,7 +608,7 @@ class Evaluator:
             symbol = bind.set
             assert symbol is not None
         if attr == "ord" and symbol.unordered and self._dim(symbol) == 1 and self.rt.needs_order(line):
-            raise EvaluationError(f"{name}.ord: set {symbol.name!r} is not ordered (.pos needs no order)", line)
+            raise EvaluationError(f"{name}.ord: set {symbol.name!r} {UNORDERED}, or take .pos", line)
 
         def value(f: Frame) -> float:
             key = build(f)
@@ -727,7 +729,7 @@ class Evaluator:
             symbol, slot = bind.set, bind.slots[0]
             assert symbol is not None
             if symbol.unordered and self.rt.needs_order(line):
-                raise EvaluationError(f"ord({name}): set {symbol.name!r} is not ordered", line)
+                raise EvaluationError(f"ord({name}): set {symbol.name!r} {UNORDERED}", line)
             return lambda f: symbol.positions().get((f[slot],), -1) + 1.0
         if name in ctx.params:
             values = ctx.params[name].values

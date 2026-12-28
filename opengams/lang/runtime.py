@@ -23,7 +23,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, in_order, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, in_order, is_na, ranking
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -318,7 +318,7 @@ class ExecutionContext:
 
     def in_order(self, keys: Collection[Key]) -> list[Key]:
         """Keys of one symbol by the entry order of their labels, the first index varying slowest."""
-        return in_order(keys, self.labels)
+        return in_order(keys, ranking(self.labels))
 
     def file_labels(self, names: Iterable[str] = ()) -> dict[str, str]:
         """The labels that a GDX or OGDX file of these symbols needs, in entry order (UG_GamsCall, "gdxUels")."""
@@ -2176,12 +2176,13 @@ class GAMSRuntime:
             if filled:  # a set takes the labels of all items over it, as under $onMulti
                 domain = entries(item)
                 skip = {name.lower() for name, fills in domain if fills}
-                records = symbol.records if uni else self.in_domain(symbol, name, strict, sets, skip, new_labels)[0]
+                records = symbol.records if uni else self.in_domain(symbol, name, strict, sets, skip)[0]
                 symbol = fill(filled, symbol, records, domain, lambda name: self.ctx.dimension([name], sets))
                 name, kind, replace = filled, "set", replace and filled not in sets
 
             records, dropped = (
-                (symbol.records, 0) if uni else self.in_domain(symbol, name, strict, sets, new_labels=new_labels)
+                (symbol.records, 0) if uni and new_labels else
+                self.in_domain(symbol, name, strict, sets, new_labels=new_labels, uni=uni)
             )
             if dropped:
                 hint = "" if new_labels or "*" not in (self._get_symbol_domain(name) or "*") else (
@@ -2204,15 +2205,15 @@ class GAMSRuntime:
 
     def in_domain(
         self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, Optional[set[Key]]]],
-        skip: Collection[str] = (), new_labels: bool = True,
+        skip: Collection[str] = (), new_labels: bool = True, uni: bool = False,
     ) -> tuple[dict[Key, Any], int]:
         """Records inside the declared domain of ``name``, but for the sets ``skip``; ``sets`` holds sets about to change.
 
         Without ``new_labels``, the universe consists of the labels that the program has. UG_GDX, "execute_load": "only
-        labels known to the GAMS program will be loaded".
+        labels known to the GAMS program will be loaded". Under ``uni`` ($onUni), it is the domain of every symbol.
         """
         members: list[Optional[tuple[int, Optional[set[Key]]]]] = []
-        for domain in self._get_symbol_domain(name) or ["*"] * symbol.dim:
+        for domain in (not uni and self._get_symbol_domain(name)) or ["*"] * symbol.dim:
             elements = self.ctx.resolve_set(domain) if domain != "*" else None
             if elements is None:
                 members.append(None if new_labels else (1, self.universe().element_set))
