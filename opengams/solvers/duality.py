@@ -646,31 +646,37 @@ class _Claim:
             return self.result
         if not any(NEAR < abs(ends[j]) < INF for ends in (self.low, self.high) for j in self.integers):
             return self.result
-        # The equations that lead from the objective to the integers. An unrelated balance must not cost time.
+        known = {j for j, (lo, hi) in enumerate(zip(self.low, self.high)) if lo == hi} | self.integers
+        # Follow the definitions from the integers on: an equation gives the last variable in it that is not known yet.
+        missing = {n: {j for j, c in eq.linear_coeffs.items() if c} - known for n, eq in enumerate(self.used) if eq.sense == EqSense.EQ}
         users: dict[int, list[int]] = {}
-        for n, eq in enumerate(self.used):
-            if eq.sense == EqSense.EQ:
-                for j in eq.linear_coeffs.keys() - self.integers:
-                    users.setdefault(j, []).append(n)
-        linked, queue, found = {self.goal}, [self.goal], set()
+        for n, line in missing.items():
+            for j in line:
+                users.setdefault(j, []).append(n)
+        source: dict[int, int] = {}
+        ready = deque(n for n, line in missing.items() if len(line) == 1)
+        while ready and self.goal not in source:
+            n = ready.popleft()
+            for j in tuple(missing[n]):
+                source[j] = n
+                for other in users[j]:
+                    missing[other].discard(j)
+                    if len(missing[other]) == 1:
+                        ready.append(other)
+        if self.goal not in source:
+            return self.result
+        linked, queue = {self.goal}, [self.goal]
         while queue:
-            for n in users.get(queue.pop(), ()):
-                if n not in found:
-                    found.add(n)
-                    new = self.used[n].linear_coeffs.keys() - self.integers - linked
-                    linked |= new
-                    queue.extend(new)
-        if not any(abs(math.fsum([-eq.rhs, *(c * point[j] for j, c in eq.linear_coeffs.items())])) > 1e-9
-                   for eq in (self.used[n] for n in found)):
-            return self.result
-        rows = [({j: c for j, c in line.items() if j not in self.integers},
-                 -const - sum(c * int(point[j]) for j, c in line.items() if j in self.integers))
-                for const, line in (self.cuts[n][1] for n in sorted(found))]
-        now = time.perf_counter()
-        values = _solve_exactly(rows, now + min(BRIEF, (self.stop - now) / 10), first=False)
-        # A missing pivot leaves a free choice. Do not assign an arbitrary value to it.
-        if not values or linked - values.keys():
-            return self.result
+            for j in self.used[source[queue.pop()]].linear_coeffs.keys() & source.keys() - linked:
+                linked.add(j)
+                queue.append(j)
+        values: dict[int, Fraction] = {}
+        for j in source:  # in the order in which they became known
+            if j in linked:
+                const, line = written_row(self.used[source[j]])
+                if not line.get(j):
+                    return self.result
+                values[j] = -(const + sum(c * values.get(k, as_written(point[k])) for k, c in line.items() if k != j)) / line[j]
         cost = float(values[self.goal])
         if abs(cost - point[self.goal]) <= 1e-9 or any(
                 self.low[j] > -INF and v < as_written(self.low[j]) or self.high[j] < INF and v > as_written(self.high[j])
