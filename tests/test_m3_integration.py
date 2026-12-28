@@ -163,6 +163,12 @@ class CompileTimeLoadTests(DataCase):
         self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5.0})
         self.assertEqual(ctx.params["lev"].values, {("seattle",): 1.0})
 
+    def test_overrides_do_not_reset_existing_values_on_bare_redeclaration(self):
+        runtime = GAMSRuntime(base_dir=self.dir, param_overrides={"q": 9, "p": {"a": 8}})
+        runtime.run_source("Set i /a/; Scalar q; Parameter p(i); q=1; p(i)=2;")
+        ctx = runtime.run_source("Scalar q; Parameter p(i); Scalar r,s; r=q; s=p('a');")
+        self.assertEqual((ctx.params["r"].get(()), ctx.params["s"].get(())), (1, 2))
+
     def test_partial_overrides_follow_all_loads(self):
         self.run_gams("Set i /a,b/; Parameter p(i) /a 1,b 2/; execute_unload 'z',p;")
         source = ("Set i /a,b/; Parameter p(i) /a 10/;\n$onMulti\nParameter p(i) /a 99/;\n"

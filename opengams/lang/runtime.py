@@ -1491,11 +1491,13 @@ class GAMSRuntime:
     def _apply_overrides(self, program: ast.Program) -> None:
         """Apply scenario inputs once, over the complete compile-time records."""
         declared = {}
+        loaded = {load.name for load in program.loads}
         for stmt in program.statements:
-            if isinstance(stmt, ast.TableDecl):
-                declared[stmt.name] = stmt
-            elif isinstance(stmt, (ast.ParamDecl, ast.ScalarDecl)):
-                declared.update((item.name, item) for item in stmt.items)
+            if isinstance(stmt, (ast.TableDecl, ast.ParamDecl, ast.ScalarDecl)):
+                for item in (stmt,) if isinstance(stmt, ast.TableDecl) else stmt.items:
+                    # A bare redeclaration in a later run preserves the previous run's assignments.
+                    if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
+                        declared[item.name] = item
         for name, value in self.param_overrides.items():
             if name not in declared:
                 continue
