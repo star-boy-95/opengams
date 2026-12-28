@@ -13,6 +13,46 @@ from opengams.lang.runtime import GAMSRuntime
 
 
 class CNSEnclosureTests(unittest.TestCase):
+    def test_tree_interval_matches_iterative_evaluation(self):
+        a = NLBinOp("/", NLConst(1), NLConst(3))
+        shared = a
+        for _ in range(30):
+            shared = NLBinOp("+", shared, shared)
+        for node in (a, shared, NLBinOp("*", a, NLConst(1e40)), NLBinOp("-", NLVar(0), NLVar(0))):
+            for point in ([2.0], [(-1.0, 1.0)]):
+                with patch.object(_Rules, "tree", side_effect=RecursionError):
+                    expected = precise_interval(node, point)
+                self.assertEqual(precise_interval(node, point), expected)
+
+    def test_exact_rows_follow_changes_between_solves(self):
+        declarations = """
+            Set t /first,second/, i /a,b/, s(i) /a/, u(i) /a/;
+            Alias (u,j);
+            Scalar p /2/, flag /0/;
+            Variables x, f, bnd;
+            f.fx=3; bnd.up=4;
+            Equation e;
+            e.. x =e= p*f + bnd.up + sum(s, 5) + sum(j, 7) + (11$flag);
+            Model m /all/;
+            m.holdfixed=1;
+        """
+        solve = "solve m using cns;"
+        for change, delta in (
+            ("p=4;", 6), ("bnd.up=8;", 4), ("f.fx=5;", 4),
+            ("s('b')=yes;", 5), ("u('b')=yes;", 7), ("flag=1;", 11),
+        ):
+            for loop in (False, True):
+                with self.subTest(change=change, loop=loop):
+                    body = f"loop(t, if(ord(t)=2, {change}); {solve});" if loop else solve + change + solve
+                    records = GAMSRuntime().run_source(declarations + body).solves
+                    self.assertEqual(len(records), 2)
+                    for record, expected in zip(records, (22, 22 + delta)):
+                        self.assertEqual(record.result.model_status, ir.ModelStatus.SOLVED)
+                        row, = record.problem.equations
+                        self.assertIsNotNone(row.exact())
+                        self.assertEqual(ir.residual_interval(row, [0.0]), (-expected, -expected))
+                        self.assertAlmostEqual(record.result.primal[0], expected)
+
     def test_solve_records_follow_replaced_context_list(self):
         source = "Variable x; equation e; e.. x=e=2; model m /all/; solve m using cns;"
         for check_only in (False, True):

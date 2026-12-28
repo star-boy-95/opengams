@@ -68,7 +68,7 @@ def precise_interval(root: NLNode, x: Sequence[Union[float, Interval]]) -> Inter
 
     An entry of x may be an interval, and an ``NLAbsent`` is one: then all values of the variable are covered.
     """
-    found = _evaluate(_post_order(root), x)
+    found = _evaluate(root, x)
     return UNKNOWN if found is None else (_outward(found[0], -math.inf), _outward(found[1], math.inf))
 
 
@@ -143,11 +143,19 @@ def _post_order(root: NLNode) -> list[NLNode]:
     return order
 
 
-def _evaluate(order: list[NLNode], x: Sequence[Union[float, Interval]]) -> Optional[_Range]:
+def _evaluate(root: NLNode, x: Sequence[Union[float, Interval]]) -> Optional[_Range]:
     found: Optional[_Range] = None
+    order = None
     for digits in PRECISIONS:
         try:
-            found = _Rules(digits).run(order, x)
+            rules = _Rules(digits)
+            if order is None:
+                try:
+                    found = rules.tree(root, x)
+                except (_Undecided, ArithmeticError, ValueError, RecursionError):
+                    order = _post_order(root)
+            if order is not None:
+                found = rules.run(order, x)
         except (_Undecided, ArithmeticError, ValueError):
             continue
         if found[0] == found[1] or found[1] - found[0] <= _SHARP:
@@ -312,6 +320,7 @@ class _Rules:
     """The range of every operation over intervals, with so many digits."""
 
     def __init__(self, digits: int) -> None:
+        self.remaining = 256
         traps = [DivisionByZero, InvalidOperation, Overflow]
         self.down = Context(prec=digits, rounding=ROUND_FLOOR, traps=traps)
         self.up = Context(prec=digits, rounding=ROUND_CEILING, traps=traps)
@@ -587,6 +596,24 @@ class _Rules:
             return value
         raise _Undecided(type(node).__name__)
 
+    def tree(self, node: NLNode, x: Sequence[float | Interval]) -> _Range:
+        """Evaluate ordinary trees at a point without building an order and intermediate tables."""
+        self.remaining -= 1
+        if self.remaining < 0:  # limit recursion and repeated work on shared graphs
+            raise _Undecided
+        if type(node) is NLConst:
+            return (Decimal(node.value),) * 2
+        if type(node) is NLVar:
+            value = x[node.col]
+            if not isinstance(value, tuple):
+                return (Decimal(value),) * 2
+        if type(node) is NLBinOp:
+            right = self.tree(node.right, x)  # same visit order as _post_order
+            return self.binary(node.op, self.tree(node.left, x), right)
+        if type(node) is NLUnaryOp:
+            return self.function(node.op, [self.tree(node.arg, x)])
+        raise _Undecided
+
     def run(self, order: list[NLNode], x: Sequence[Union[float, Interval]]) -> _Range:
         values: dict[int, _Range] = {}
         forms: dict[int, _Form] = {}
@@ -661,6 +688,8 @@ class _Rules:
     def div(self, a: _Range, b: _Range) -> _Range:
         if b[0] <= 0 <= b[1]:
             raise _Undecided("division by an interval around 0")
+        if a[0] is a[1] and b[0] is b[1] and a[0].is_finite() and b[0].is_finite():
+            return self.down.divide(a[0], b[0]), self.up.divide(a[0], b[0])
         return (min(self.down.divide(p, q) for p in a for q in b), max(self.up.divide(p, q) for p in a for q in b))
 
     def binary(self, op: str, a: _Range, b: _Range) -> _Range:
