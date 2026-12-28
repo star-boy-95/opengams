@@ -1071,6 +1071,14 @@ class ImplicitSetTests(Case):
     def test_second_declaration(self):  # test library, implset1
         self.refused("Set i, p(i);\nSet p(i<) / a /;", "already declared over (i)", "Write p(i<)", line=2)
 
+    def test_literal_in_a_set_over_itself(self):  # domain01
+        head = "Set i(i) /i1/, j /j1/; Alias(i,ii); Parameter p(j);\n"
+        for name in ("i", "ii"):
+            self.refused(head + f"p(j)${name}('j1') = 1;", "Domain violation", "'j1'", line=2)
+        self.assertEqual(self.value(head + "Scalar r; r = i('i1');"), 1)
+        self.assertEqual(self.value(head + "$onUni\nScalar r; r = i('j1');"), 0)
+        self.assertEqual(self.value("Set i(*) /i1/; Scalar r; r = i('j1');"), 0)
+
     def test_set_over_itself(self):  # test library, domain01
         self.refused("Set i(i) / i1 /, j / j1 /; Parameter p(j);\np(j)$i(j) = 1;", "Domain violation", "error 171", line=2)
         self.assertEqual(self.value("Set i(i) / i1 /, k(i) / i1 /; Scalar r; r = sum(k, 1$i(k)) + sum(i, 1$i(i));"), 2)

@@ -428,7 +428,7 @@ class Evaluator:
         if len(plan.parts) > 1:
             self.infer_domain(symbol, len(plan.parts))
         if symbol.domain:
-            return self.check(ref.name, symbol.domain, plan, ref.line)
+            return self.check(ref.name, [symbol.name] if symbol.self_domain else symbol.domain, plan, ref.line)
         expected = self._dim(symbol)
         if len(plan.parts) != expected:
             raise EvaluationError(
@@ -997,7 +997,9 @@ class Evaluator:
         ):
             return None
         plan = self.key(ref.indices, sc)
-        if symbol.domain:
+        if isinstance(symbol, SetSymbol) and symbol.self_domain:
+            self._set_key(ref, symbol, plan)
+        elif symbol.domain:
             self.check(ref.name, symbol.domain, plan, ref.line)
         return Atom(symbol, plan.parts)
 

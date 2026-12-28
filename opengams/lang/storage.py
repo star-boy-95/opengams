@@ -118,6 +118,7 @@ class SetSymbol:
     singleton: bool = False
     unordered: bool = False  # the data came in another order than the labels, so GAMS defines no ord and lag
     implicit_domains: list[int] = field(default_factory=list)
+    self_domain: bool = False  # i(i) checks references against i, but its own data introduce labels
 
     def __post_init__(self) -> None:
         self.keys = Keys()

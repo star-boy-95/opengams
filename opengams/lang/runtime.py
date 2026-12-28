@@ -1314,6 +1314,7 @@ class GAMSRuntime:
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
             self._loads_before(item.line)
+            self_domain = item.domain == [item.name]
             if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
                 item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
             if item.implicit_domains:
@@ -1327,6 +1328,7 @@ class GAMSRuntime:
                     domain=item.domain,
                     description=item.description,
                     singleton=item.singleton,
+                    self_domain=self_domain,
                     implicit_domains=list(item.implicit_domains),
                 )
                 self.ctx.sets[item.name] = sym
