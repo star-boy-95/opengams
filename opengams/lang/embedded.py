@@ -485,8 +485,8 @@ def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -
         keys = tuple(map(map_keys, keys))
         if not all(isinstance(k, str) for k in keys):
             if kind == "set" and keys and not isinstance(keys[-1], str):
-                raise error(f"set labels and explanatory text must be strings, got {item!r}; convert numbers with mapKeys=str")
-            raise error(f"keys of {item!r} must be labels (str); convert numbers with mapKeys=str")
+                raise error(f"set labels and explanatory text must be strings, got {item!r}; integer label indexes are not supported")
+            raise error(f"keys of {item!r} must be labels (str); integer label indexes are not supported")
         if kind == "set":
             if len(rest) > 1 or (rest and not isinstance(rest[0], str)):
                 raise error(f"a set record takes at most an explanatory text, got {item!r}")

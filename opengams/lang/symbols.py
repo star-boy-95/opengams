@@ -91,6 +91,7 @@ class SymbolScanner:
         self.domains: dict[str, list[str]] = {}
         self.implicit_domains: dict[str, list[int]] = {}  # domain positions declared with '<'
         self.scalars: set[str] = set()
+        self.dimensions: dict[str, int] = {}  # survives clearing and sparse zero removal
         self.singletons: set[str] = set()
         self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
         self._unsure = False  # some data could not be read, so labels may be missing
@@ -176,6 +177,8 @@ class SymbolScanner:
         """Add records to a symbol's compile-time content, or replace it."""
         name = self.resolve(name)
         self.defined.add(name)
+        if records:
+            self.dimensions.setdefault(name, len(next(iter(records))))
         old = {} if replace else self.data.get(name, {})
         if records is None or old is None:
             self.data[name] = None
@@ -272,14 +275,11 @@ class SymbolScanner:
         name = self.resolve(name)
         if domain := self.domains.get(name):
             return domain_dimension(domain, self._size_and_domain)
-        if content := self.data.get(name) or self._equation_data.get(name):
-            return len(next(iter(content)))
-        return 0 if name in self.scalars else None
+        return 0 if name in self.scalars else self.dimensions.get(name)
 
     def _size_and_domain(self, name: str) -> tuple[int, list[str]]:
         name = self.resolve(name)
-        content = self.data.get(name)
-        return len(next(iter(content))) if content else 0, self.domains.get(name, [])
+        return self.dimensions.get(name, 0), self.domains.get(name, [])
 
     def symbol(self, name: str, records: bool = True) -> Optional[GdxSymbol]:
         """A set, parameter, variable or equation with its compile-time content; None if not declared."""
@@ -315,6 +315,8 @@ class SymbolScanner:
         if kind != self._kind:  # The runtime diagnoses conflicting declarations.
             return
         records = self._parse_data(raw) if kind in ("set", "par", "var", "equ") else {}
+        if records and kind in ("var", "equ"):
+            self.dimensions.setdefault(name, len(next(iter(records))))
         if records is None:
             self._unsure = True
         for label in dict.fromkeys(chain.from_iterable(records or ())):

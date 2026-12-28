@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from operator import itemgetter
 from typing import Any, Callable, Iterable, Optional
 
+from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, Key, is_eps
 from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
@@ -118,6 +119,7 @@ class SetSymbol:
     singleton: bool = False
     unordered: bool = False  # the data came in another order than the labels, so GAMS defines no ord and lag
     implicit_domains: list[int] = field(default_factory=list)
+    data_dimension: Optional[int] = None
     self_domain: bool = False  # i(i) checks references against i, but its own data introduce labels
 
     def __post_init__(self) -> None:
@@ -132,6 +134,8 @@ class SetSymbol:
         return self.unordered
 
     def add(self, key: Key, desc: str = "") -> None:
+        if self.data_dimension is None:
+            self.data_dimension = len(key)
         if key not in self.element_set:
             self.elements.append(key)
             self.element_set.add(key)
@@ -414,7 +418,23 @@ class VarSymbol(_Levels):
 
     def __post_init__(self) -> None:
         self._make_fields(*self.default_bounds())
+        self.discrete_scale = Field(1.0)  # OpenGAMS compatibility, never the priority in the fifth GDX field
         self.columns: dict[Key, int] = {}  # columns in the model being generated
+
+    def source_field(self, attr: str, line: int) -> Field:
+        """Resolve the source suffix before accessing the shared GDX field."""
+        discrete = self.var_type in (VarType.BINARY, VarType.INTEGER)
+        if attr == "prior":
+            if not discrete:
+                raise EvaluationError(f".prior requires a discrete variable, got {self.name!r}", line)
+            return self.scale
+        if attr == "scale" and discrete:
+            return self.discrete_scale
+        return getattr(self, FIELD_NAMES[attr])
+
+    def clear(self) -> None:
+        super().clear()
+        self.discrete_scale.clear()
 
     def default_bounds(self) -> tuple[float, float]:
         if self.var_type == VarType.POSITIVE:
@@ -428,6 +448,9 @@ class VarSymbol(_Levels):
         return (-INF, INF)
 
     def set_type(self, var_type: VarType) -> None:
+        if (self.var_type in (VarType.BINARY, VarType.INTEGER)) != (var_type in (VarType.BINARY, VarType.INTEGER)):
+            # An earlier .scale never becomes a priority when the type is supplied later.
+            self.scale, self.discrete_scale = self.discrete_scale, self.scale
         self.var_type = var_type
         low, up = self.default_bounds()
         self.lower.rebase(low)  # type: ignore[attr-defined]

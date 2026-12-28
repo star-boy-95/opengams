@@ -13,10 +13,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
 - Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
-- Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record.
+- Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record. For an undeclared dimension, `[('a','red')]` now means a two-label key. Write `[(('a',),'red')]` or declare `Set i(*)` to attach text to a single label. Clearing records preserves the dimension. Execution-time writes require labels already known to the program.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
 - `$clear` resets compile-time data, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
-- `.uel` gives the label’s position in the global list. Setting `.prior` to infinity relaxes the selected discrete variables. Solvers still choose the branching order.
+- `.uel` gives the label’s position in the global list. Quoted indices now take their place in source order for loops and exported files too. Setting `.prior` to infinity relaxes the selected discrete variables. Continuous variables reject `.prior`. Setting `.scale` never relaxes a discrete variable. Solvers still choose the branching order.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
 - Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero.
 - Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.

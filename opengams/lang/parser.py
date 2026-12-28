@@ -9,7 +9,7 @@ import logging
 import math
 import re
 from array import array
-from typing import Any, Iterable, Mapping, NoReturn, Optional, Sequence
+from typing import Any, Iterable, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError, nesting
 from opengams.gdx.exchange import LoadItem
@@ -2419,6 +2419,7 @@ def _consume_label_expr(
     - Cartesian tuple grouping: (a,b).(c,d) -> [('a','c'), ('a','d'), ('b','c'), ('b','d')]
     - Unquoted ranges: t1*t3 -> [('t1',), ('t2',), ('t3',)]
     """
+    start = pos
     n = len(text)
 
     def _parse_factor(idx: int) -> tuple[list[tuple[str, ...]], int]:
@@ -2551,7 +2552,7 @@ def _consume_label_expr(
                 tuples = [lhs + rhs for lhs, rhs in zip(tuples, next_factor)]
         else:
             break
-    if embedded and _has_match(tuples) and any("value:" in part for key in tuples for part in key):
+    if embedded and ":" in text[start:pos] and _has_match(tuples) and any("value:" in part for key in tuples for part in key):
         raise ParseError("Embedded values with dynamic matching are not supported", line)
     return tuples, pos
 
@@ -2627,10 +2628,25 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
 _TEXT_END = {q: re.compile(rf"{q}(?:[^{q}]|{q}{q})*{q}(?!{q})\s*(\S.*)", re.DOTALL) for q in "'\""}
 
 
+def _value_start(raw: str, pos: int, tuples: list[tuple[str, ...]], grouped: bool) -> int:
+    """A complete inner entry ends at a newline. A plain label can still await its value."""
+    while pos < len(raw) and raw[pos].isspace():
+        if grouped and raw[pos] == "\n" and any(part.startswith(_EMBEDDED) for key in tuples for part in key):
+            return pos
+        pos += 1
+    if pos < len(raw) and raw[pos] == "=":
+        pos += 1
+        while pos < len(raw) and raw[pos].isspace():
+            pos += 1
+        if pos == len(raw) or raw[pos] == ",":
+            raise ParseError("Missing number after '=' in data entry")
+    return pos
+
+
 def _tuple_values(
     tuples: list[tuple[str, ...]], token: str, line: int, switches: DataSwitches, row: int,
     acronyms: Mapping[str, float], kind: str,
-) -> Iterable[tuple[tuple[str, ...], float]]:
+) -> Iterator[tuple[tuple[str, ...], float]]:
     """Multiply inner factors and the optional outer value, in source order."""
     outer = _parse_gams_number(token, line, acronyms, switches, row) if token else None
     for key in tuples:
@@ -2638,8 +2654,8 @@ def _tuple_values(
         value = outer
         if factors:
             # VARDAT04 uses complete inner values alone even without the switch.
-            if kind == "parameter" and outer is not None and row not in switches.embedded:
-                raise ParseError("Use $onEmbedded to combine inner and outer parameter values", line)
+            if outer is not None and row not in switches.embedded:
+                raise ParseError(f"Use $onEmbedded to combine inner and outer {kind} values", line)
             key = tuple(part for part in key if not part.startswith(_EMBEDDED))
             value = 1.0
             for factor in factors:
@@ -2693,20 +2709,27 @@ def _parse_param_data(
             tuples = [left + right for left in tuples for right in more]
 
         # Skip whitespace and optional '='
-        while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
-            pos += 1
-        if pos < n and raw[pos] == "=":
-            pos += 1
-            while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
-                pos += 1
+        grouped = "(" in raw[counted:pos]
+        pos = _value_start(raw, pos, tuples, grouped)
 
         # Read numeric value token up to whitespace or comma
         val_token, pos = _value_token(raw, pos)
         value_line = line + raw.count("\n", counted, pos)
         sets = sets or _has_dynamic(tuples)
-        for tup, val in _tuple_values(tuples, val_token, value_line, switches, value_line - first_line, acronyms, "parameter"):
-            is_eps = _is_eps(val)
+        row = value_line - first_line
+        if grouped:
+            entries = _tuple_values(tuples, val_token, value_line, switches, row, acronyms, "parameter")
+        else:
+            if not val_token:
+                raise ParseError(f"Malformed parameter data entry: missing value after {_shown(tuples[0])!r}", line)
+            val = _parse_gams_number(val_token, value_line, acronyms, switches, row)
+            is_eps = val == 0.0 and (_is_eps(val) or row in switches.eps)
             val = val or 0.0
+        for tup in tuples:
+            if grouped:
+                tup, val = next(entries)
+                is_eps = _is_eps(val)
+                val = val or 0.0
             if len(tup) < dim and not any(label.startswith((SET_REFERENCE, MATCH_EXPR)) for label in tup):
                 raise ParseError(
                     f"Parameter data entry {_shown(tup)!r} has dimension {len(tup)}, expected {dim}",
@@ -2744,7 +2767,7 @@ def _data_attribute(key: tuple[str, ...], kind: str, line: int) -> str:
     attr = fold_label(key[-1])
     if attr not in ("l", "m", "lo", "up", "scale") and (attr != "fx" or kind == "equation"):
         if attr == "prior" and kind == "variable":
-            return "scale"  # .prior and .scale share the fifth field
+            return attr
         raise ParseError(
             f"Expected an attribute (l, m, lo, up{'' if kind == 'equation' else ', fx'} or scale) at the end of {_shown(key)!r}: "
             f"the data of a {kind} are the values of its attributes, for example up 5, or a.up 5 for the element a", line)
@@ -2782,12 +2805,8 @@ def _parse_var_data(
         counted = pos
         tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
 
-        while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
-            pos += 1
-        if pos < n and raw[pos] == "=":
-            pos += 1
-            while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
-                pos += 1
+        grouped = "(" in raw[counted:pos]
+        pos = _value_start(raw, pos, tuples, grouped)
 
         val_token, pos = _value_token(raw, pos)
         value_line = line + raw.count("\n", counted, pos)
@@ -2912,6 +2931,8 @@ def _parse_table_body(
                 dotted = prev.endswith((".", "*", ":")) or text.startswith(("*", ":")) or (
                     text.startswith(".") and not text[1:2].isdigit())
                 if dotted or prev.count("(") > prev.count(")"):
+                    if not dotted and not prev.endswith(("(", ",")) and not text.startswith((",", ")")):
+                        raise ParseError("Embedded values in table labels are not supported", line)
                     out[-1] = (prev + text, out[-1][1], end)
                     continue
             out.append((text, start, end))
@@ -2993,6 +3014,8 @@ def _parse_table_body(
         ):
             n_label += 1
         if len(toks) <= n_label:
+            if row_dim and n_label > 1 and toks[-2][0].endswith(".") and toks[-2][0].count(".") >= row_dim:
+                raise ParseError("Incomplete table row label before a value", line)
             if toks and toks[-1][0].endswith("."):
                 prefix = "".join(text for text, _, _ in toks)
             continue  # all cells blank

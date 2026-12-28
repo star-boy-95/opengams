@@ -80,6 +80,7 @@ def store(
         target.domain = ["*"] * symbol.dim
         target.domain_inferred = True
     if isinstance(target, SetSymbol):
+        target.data_dimension = symbol.dim
         if replace:
             target.clear()
         for key, text in data:
@@ -283,7 +284,7 @@ class ContextStore:
         ctx = self.ctx
         if name in ctx.sets:
             sym = ctx.sets[name]
-            if sym.domain or sym.elements:
+            if sym.domain or sym.data_dimension is not None or name in ctx.assigned:
                 return ctx.set_dimension(sym)
             for table in (ctx.sets, ctx.params, ctx.vars, ctx.eqs):
                 if any(name in map(ctx.resolve_set_name, other.domain) for other in table.values()):

@@ -186,7 +186,7 @@ class SetTests(Case):
             ("gams.set('nosuch', [])", "no symbol named"),
             ("gams.set('j', ['a'])", "has 1 keys, the symbol has dimension 2"),
             ("gams.set('p1', [('a', 'b', 1)])", "numeric value"),
-            ("gams.set('p1', [(1, 2)])", "mapKeys=str"),
+            ("gams.set('p1', [(1, 2)])", "integer label indexes"),
             ("gams.set('p1', [('a', '2')])", "numeric value"),
             ("gams.set('p1', [('a', 1), ('A', 2)])", "two different values"),
             ("gams.set('p1', [('a', float('nan')), ('A', 1e300)])", "two different values"),

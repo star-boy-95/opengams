@@ -483,27 +483,31 @@ execute_unload 'all.gdx'; file f / 'out.txt' /; put f; loop((city,t), put city.t
                 for line in expected:
                     self.assertIn(f"\n\n{line}", text)
         program = "Parameter P(*); P('ZeD') = 2; Set i / A, zed /; Parameter q(i); q(i) = 1; "
-        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "A ZeD\n")  # see below
+        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "ZeD A\n")
         self.assertEqual(list(context_to_dict(run_gams(program))["parameters"]["q"]["values"]), ["ZeD", "A"])
         self.assertEqual(context_to_dict(run_gams(program))["labels"], ["ZeD", "A"])
         self.assertEqual(context_to_dict(run_gams(program))["sets"]["i"]["elements"], ["ZeD", "A"])
         with tempfile.TemporaryDirectory() as folder:
             run_gams(program + "execute_unload 'a.gdx', i, q;", base_dir=folder)
             with GdxFile(Path(folder, "a.gdx")) as gdx:
-                self.assertEqual(list(gdx.load_all()["i"].records), [("A",), ("ZeD",)])
+                self.assertEqual(list(gdx.load_all()["i"].records), [("ZeD",), ("A",)])
 
-    def test_no_reference_takes_the_order_of_a_set(self) -> None:
-        """UG_OrderedSets: texts are no labels. For references GAMS would refuse ord(i); sets keep the order of their data."""
+    def test_references_but_not_texts_introduce_labels(self) -> None:
+        """UG_OrderedSets: earlier quoted indices can make a later set unordered."""
         for before in ("loop(j, display 'Total';);", "if((1), abort$0 'Total';);", "P('Total') = 3;",
                        "File f; if((card(j) = 0), put f 'Total' /;);", "Scalar s ('Total') / 1 /;", "x.fx('total') = 1;"):
             with self.subTest(before):
-                ctx = run_gams(f"""Parameter P(*); Variable x(*); Set j / 1 /; {before} Set i / a, total, b /;
+                source = f"""Parameter P(*); Variable x(*); Set j / 1 /; {before} Set i / a, total, b /;
 Parameter q(i), lag(i); P('Total') = 1;
-q(i) = ord(i); lag(i) = q(i-1); display i;""")
+q(i) = ord(i); lag(i) = q(i-1); display i;"""
+                if "('Total') =" in before or "x.fx" in before:
+                    with self.assertRaisesRegex(OpenGAMSError, "not ordered"):
+                        run_gams(source)
+                    continue
+                ctx = run_gams(source)
                 self.assertEqual(ctx.params["q"].values, {("a",): 1, ("total",): 2, ("b",): 3})
                 self.assertEqual(ctx.params["lag"].values, {("total",): 1, ("b",): 2})
-                if "('Total') =" not in before and "x.fx" not in before:
-                    self.assertIn("\na    ,    total,    b", generate_listing(ctx))
+                self.assertIn("\na    ,    total,    b", generate_listing(ctx))
 
     def test_keys_that_look_the_same(self) -> None:
         """Labels may contain the dots and commas that join them (UG_SetDefinition, "Elements")."""
@@ -573,7 +577,7 @@ Parameter p(i,j); p(i,j) = 1;"""))
                 self.assertEqual(orders[0], {("t1",): 1, ("t3",): 2, ("last",): 3, ("new",): 4})
 
     def test_gdx_and_ogdx_files_list_the_labels_in_the_same_order(self) -> None:
-        """The data first, then the other labels as the records bring them, wherever the program mentions a label before."""
+        """Quoted indices introduce B before A, independently of the order of the exported symbols."""
         for source in ("q('B') = 2; p('A') = 1; p('B') = 2;", "if(0, p('B') = 1;); p('A') = 1; p('B') = 2;",
                        "x.up('B') = 2; p('A') = 1; p('B') = 2; x.l('C') = 1;", "Set d /C/; q('B') = 3; p('A') = 1; p('B') = 2;"):
             for names in ("", ", q, p, x", ", p"):
@@ -586,8 +590,7 @@ Parameter p(i,j); p(i,j) = 1;"""))
                         run_gams(f"Set i; Parameter p(i), s; execute_load '{file}', i<p.dim1, p; s = sum(i, ord(i) * p(i));",
                                  base_dir=folder).params["s"].values[()] for file in ("a.gdx", "a.ogdx.json"))
                     self.assertEqual(gdx_sum, ogdx_sum)
-                    if names != ", q, p, x":  # q brings B before A
-                        self.assertEqual(gdx_sum, 5)
+                    self.assertEqual(gdx_sum, 4)
 
     def test_ogdx_and_csv(self) -> None:
         data = context_to_ogdx_dict(self.ctx)

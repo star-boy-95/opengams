@@ -185,6 +185,14 @@ class EquationTests(Case):
 
 
 class TableTests(Case):
+    def test_continuation_cannot_swallow_a_value(self):
+        self.refused("Table t(*,*,*)\n       x\na.\nb.     2;", "Incomplete table row")
+
+    def test_embedded_table_labels(self):
+        for table, heading in (("Table t(*,*)", "x"), ("Variable Table t(*)", "l")):
+            self.refused(f"$onEmbedded\n{table}\n             {heading}\n(a 2,b 3)    4;", "Embedded values")
+
+
     """UG_DataEntry, "Tables": a value overlaps its column heading, and labels are not repeated."""
 
     HEAD = "Set i / a, b /, j / x, y /;\nTable t(i,j)\n"
@@ -229,6 +237,19 @@ class TableTests(Case):
 
 
 class DataListTests(Case):
+    def test_unclear_replacements_and_factors(self):
+        self.refused("Set i /a/;\n$onMultiR\nSet i /a.b/;", "dimension")
+        self.refused("Variable x(*) / (a 1,b 2).l 3 /;", "$onEmbedded")
+
+    def test_complete_inner_values_end_at_newline(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b 3)\n c 7 /;\n"
+                              "$offEmbedded\nVariable x(*) / (a 2,b 3).l\n c.l 7 /;")
+        self.assertEqual(ctx.params["p"].values, {("a",): 2, ("b",): 3, ("c",): 7})
+        self.assertEqual(ctx.vars["x"].level, ctx.params["p"].values)
+        self.refused("Parameter p(*) /(a 2,b)\n c 7/;", "missing value")
+        self.refused("Parameter p(*) /(a 2,b 3) = /;", "Missing number")
+
+
     """UG_DataEntry, UG_SetDefinition and UG_DollarControlOptions ("$onMulti")."""
 
     def test_repeated_labels(self):
@@ -792,6 +813,7 @@ class AttributeDataTests(Case):
                               "Variable Table w(i)\n   l\nb  2;")
         self.assertEqual(ctx.vars["v"].level, {("c",): 3})
         self.assertEqual(ctx.vars["w"].level, {("b",): 2})
+        self.assertEqual(self.value("Variable x /lo 3/;\n$onMultiR\nVariable x /l 2/; Scalar r; r=x.lo;"), -float("inf"))
 
     def test_variable_data_precede_assignments(self):
         for mode in ("$onMulti", "$onMultiR"):
@@ -935,15 +957,34 @@ class AttributeDataTests(Case):
         self.refused(head + "Variable x(i);\nTable x(i,i)\n   a\na  1;", "'x' is declared as one", "attributes")
         self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
 
-    def test_priority_and_scale_share_storage(self):
-        self.assertEqual(self.value("Integer Variable b /prior 2/; Variable x; x.prior=3; Scalar r; r=b.prior+x.scale;"), 5)
+    def test_priority_requires_discrete_variable(self):
+        self.assertEqual(self.value("Integer Variable b /prior 2/; Scalar r; r=b.prior;"), 2)
+        self.all_refused(["Variable x /prior 3/;", "Variable x; x.prior=3;", "Variable x; display x.prior;",
+                          "Variable x; Scalar r; r=x.prior;"], ".prior", "discrete")
+        self.refused("Binary Variable x /prior 2,scale 5/;", ".prior", ".scale")
         self.refused("Equation e /prior 1/;", "attribute")
+
+    def test_scale_never_relaxes_a_binary(self):
+        source = ("Binary Variable x; Variable z; Equations a,b; a.. z=e=x; b.. x=l=.5; Model m /all/; "
+                  "x.scale=inf; Scalar r; r=x.prior; solve m using mip max z;")
+        ctx = self.run_source(source)
+        self.assertEqual(ctx.params["r"].get(()), 1)
+        self.assertEqual(ctx.solves[0].result.objective_value, 0)
 
     def test_infinite_priority_relaxes_just_one_column(self):
         source = ("Set i /a,b/; Binary Variable x(i); Variable z; Equation obj, cap(i); "
                   "obj.. z =e= sum(i,x(i)); cap(i).. x(i) =l= 0.5; Model m /all/; "
                   "x.prior('a') = inf; x.prior('b') = 2; Solve m using mip max z;")
         self.assertAlmostEqual(self.run_source(source).solves[0].result.objective_value, 0.5)
+
+    def test_uel_includes_quoted_indices(self):
+        ctx = self.run_source("Set d(*); d('early')=yes; Set j /x,y,z/; Alias(j,h); "
+                              "Parameter u(j),o(j); u(h)=h.uel; o(j)=j.ord; Scalar r; r=sum(d,d.uel);")
+        self.assertEqual(ctx.params["r"].get(()), 1)
+        self.assertEqual(list(ctx.params["u"].values.values()), [2, 3, 4])
+        self.assertEqual(list(ctx.params["o"].values.values()), [1, 2, 3])
+        self.assertEqual(list(ctx.file_labels()), ["early", "x", "y", "z"])
+        self.assertEqual(self.runtime.universe().members_1d(), list(ctx.file_labels()))
 
     def test_uel_is_global(self):
         self.assertEqual(self.values("Set j /x,y/, i /y,z/; Parameter r(i); r(i)=i.uel;"), {("y",): 2, ("z",): 3})

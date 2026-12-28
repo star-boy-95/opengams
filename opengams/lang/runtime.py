@@ -327,7 +327,7 @@ class ExecutionContext:
         return [keys[n] for n in sorted(range(len(keys)), key=places.__getitem__)]
 
     def file_labels(self, names: Iterable[str] = ()) -> dict[str, str]:
-        """The order of the labels in GDX and OGDX files: that of the data, then the others as the symbols to write bring them."""
+        """Source label order, followed by any additional labels from the symbols being exported."""
         out = dict(self.labels)
         for name in names or [*self.sets, *self.params, *self.vars, *self.eqs]:
             name = self.resolve_set_name(name)
@@ -378,12 +378,12 @@ class ExecutionContext:
                 return None
             if found.name in changed:
                 return changed[found.name][0], ()
-            return len(found.elements[0]) if found.elements else 0, found.domain
+            return found.data_dimension or 0, found.domain
 
         return domain_dimension(domain, find)
 
     def set_dimension(self, symbol: SetSymbol) -> int:
-        return len(symbol.elements[0]) if symbol.elements else self.dimension(symbol.domain) or 1
+        return symbol.data_dimension or self.dimension(symbol.domain) or 1
 
     def resolve_set_name(self, name: str) -> str:
         low = name.lower()
@@ -500,6 +500,7 @@ class GAMSRuntime:
         self.ctx.names = program.names()
         for low, label in program.first_labels().items():  # after those of a program that ran before
             self.ctx.first_labels.setdefault(low, label)
+            self.ctx.labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         self._loads.clear()
@@ -1175,6 +1176,8 @@ class GAMSRuntime:
             raise EvaluationError(f"Cannot {op} undeclared symbol {sym_name!r}", line)
         if not attr:
             levels.clear()
+        elif isinstance(levels, VarSymbol) and attr in ("scale", "prior"):
+            levels.source_field(attr, line).clear()
         elif attr in FIELD_NAMES:
             getattr(levels, FIELD_NAMES[attr]).clear()
         else:
@@ -1360,6 +1363,9 @@ class GAMSRuntime:
                 for key, entry in records:
                     if sym.domain:
                         self._validate_key(item.name, sym.domain, key, entry.line)
+                    elif sym.data_dimension is not None and len(key) != sym.data_dimension:
+                        raise EvaluationError(
+                            f"Set {sym.name!r} has dimension {sym.data_dimension}, got {len(key)}", entry.line)
                     if entry.remove:
                         sym.remove(key)
                         continue
@@ -1449,6 +1455,10 @@ class GAMSRuntime:
         if load.symbol.kind == "set" and load.replace:
             self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records})
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
+        if not load.clear and not load.symbol.dim:
+            target = self.ctx.params.get(name) or self.ctx.vars.get(name) or self.ctx.eqs.get(name)
+            if target is not None:
+                target.always_scalar = True
         if load.equation_defaults:
             eq = self.ctx.eqs[name]
             for labels, attrs in load.equation_defaults.items():
@@ -1845,6 +1855,8 @@ class GAMSRuntime:
                 raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
+        if {"scale", "prior"} <= {attr for _, attr, _, _ in item.initial_attrs}:
+            raise EvaluationError("Cannot specify .prior and .scale together in variable data", item.line)
         if item.initial_attrs and isinstance(symbol, VarSymbol) and self._mode("multi", item.line) == "r":
             symbol.clear()
         if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
@@ -1857,7 +1869,7 @@ class GAMSRuntime:
             for name in ("lo", "up", "l") if attr == "fx" else (attr,):
                 if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
                     continue
-                values = getattr(symbol, FIELD_NAMES[name])
+                values = symbol.source_field(name, line) if isinstance(symbol, VarSymbol) else getattr(symbol, FIELD_NAMES[name])
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
                 else:
@@ -2225,8 +2237,7 @@ class GAMSRuntime:
         domain = self._get_symbol_domain(name)
         if domain or name not in self.ctx.sets:
             return self.ctx.dimension(domain, sets)
-        elements = self.ctx.sets[name].elements
-        return len(elements[0]) if elements else None
+        return self.ctx.sets[name].data_dimension
 
     # ------------------------------------------------------------------
     # Files and external code
@@ -2465,6 +2476,10 @@ class GAMSRuntime:
 
             def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
                 _, symbol, merge, check = staged[int(item.source)]
+                for key in symbol.records:
+                    for label in key:
+                        if fold_label(label) not in self._labels:
+                            raise OpenGAMSError(f"gams.set('{symbol.name}'): unknown label {label!r} at execution time")
                 return symbol, check == "checked", merge == "replace"
 
             self.store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")
@@ -2620,8 +2635,9 @@ class GAMSRuntime:
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
             return {k: symbol.derived(attr, k) for k in keys}
-        if attr == "prior" and isinstance(symbol, VarSymbol):
-            attr = "scale"
+        if isinstance(symbol, VarSymbol) and attr in ("scale", "prior"):
+            values = symbol.source_field(attr, line)
+            return values if symbol.domain else {(): values[()]}
         if (attr or "l") not in FIELD_NAMES:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
         values = getattr(symbol, FIELD_NAMES[attr or "l"])
@@ -2640,7 +2656,7 @@ class GAMSRuntime:
             low, up = symbol.lower.base, symbol.upper.base
             if kind == "EQUATION":
                 low, up = equation_bounds(symbol.type_letter)
-            default = {"lo": low, "up": up, "scale": 1.0, "fx": None}.get(attr or "l", 0.0)
+            default = {"lo": low, "up": up, "scale": 1.0, "prior": 1.0, "fx": None}.get(attr or "l", 0.0)
             if attr in DERIVED_ATTRS:  # of a record without any assignment
                 default = symbol.derive(attr, 0.0, low, up)
             if attr == "fx" and name in ctx.vars:
