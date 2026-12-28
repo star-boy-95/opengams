@@ -192,6 +192,29 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
     return _eliminate(matrix) and all(matrix[i][i] > 0 for i in range(n))
 
 
+def _without_idle_rows(problem: OptimizationProblem, result: SolveResult) -> tuple[OptimizationProblem, SolveResult]:
+    """Leave out each inequality with slack that the point does not need to be stationary, the one with the most slack first.
+
+    Next to a binding row, one with a tiny slack can take a share of the price, and so of the curvature. No tolerance tells
+    them apart, but without the idle row the other one can take all of the price.
+    """
+    x = result.primal
+    slacks = []
+    for eq in problem.equations:
+        if eq.sense not in (EqSense.EQ, EqSense.FREE) and result.duals[eq.row]:
+            residual = abs(accurate_residual(eq, x)[0])
+            if residual:
+                slope = max((abs(a) for j, a in eq.all_slopes(x).items() if problem.variables[j].lower < problem.variables[j].upper),
+                            default=0.0)
+                slacks.append((residual / slope if slope else math.inf, eq.row))
+    for _, row in sorted(slacks, reverse=True):
+        left = replace(problem, equations=[replace(eq, sense=EqSense.FREE) if eq.row == row else eq for eq in problem.equations])
+        trial = replace(result)
+        if _stationary(left, trial):
+            problem, result = left, trial
+    return problem, result
+
+
 def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool:
     """Require positive Lagrangian curvature on the tangent space before reversing a refusal.
 
@@ -206,6 +229,7 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
         return False
     if len(result.duals) != problem.num_eqs:
         return False
+    problem, result = _without_idle_rows(problem, result)
     grads = {eq.row: eq.all_slopes(x) for eq in problem.equations if eq.sense != EqSense.FREE}
     values = [[result.duals[i] * grad[j] for i, grad in grads.items() if j in grad] for j in range(len(x))]
     # Below this, a price is within what a stationary point can miss

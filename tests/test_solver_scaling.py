@@ -257,6 +257,17 @@ class BuiltinStoppingTests(unittest.TestCase):
                      "Model m/all/; Solve m using nlp min z;")
         self.assertFalse(r.is_optimal and r.objective_value > 0.00029, r.message)
 
+    def test_an_idle_row_next_to_a_binding_one_gives_no_curvature(self):
+        # With v=s, w=s², t=s³, x=1+s⁶ and y=t/2 the objective falls by 0.2497*s⁶, within the slack of 9e-13 and 7e-6
+        for idle in ("c..x=g=0.9999999999991+1e-8*sqr(v); e..q=e=0;",
+                     "c..x=g=0.9999999999991+1e-8*sqr(v); e..x=g=0.9999999999992+1e-8*sqr(v)+0*q;",
+                     "c..1e-5*(q+x)=g=200000.00000999993+1e-10*sqr(v); e..q=e=2e10; q.l=2e10;"):
+            with self.subTest(idle=idle):
+                _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,e; "
+                             f"o..z=e=0.0003*x+sqr(y)-y*t; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {idle} "
+                             "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; Model m/all/; Solve m using nlp min z;")
+                self.assertFalse(r.is_optimal, r.message)
+
     def test_a_price_too_small_to_tell_gives_no_curvature(self):
         for relation in ("=g=", "=e="):
             p = run_gams(f"Variables x,v,z; Equations o,b; o..z=e=sqr(x-1); b..x{relation}1+sqr(v); "
