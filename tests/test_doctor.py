@@ -185,7 +185,8 @@ class TestDoctorDiagnostics(unittest.TestCase):
 
         with (
             mock.patch.object(ipopt_backend, "is_available", return_value=True),
-            mock.patch.object(ipopt_backend, "solve", side_effect=solve_inaccurate),
+            # Inject the final result. A solver retry can otherwise repair the bad residual.
+            mock.patch.object(DEFAULT_REGISTRY, "solve", lambda problem, solver_name: solve_inaccurate(problem)),
         ):
             bad_res = _check_smoke_ipopt()
             self.assertEqual(bad_res.status, "fail")
