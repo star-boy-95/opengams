@@ -76,7 +76,7 @@ SYMBOLIC_ARGS = {
     **dict.fromkeys(SMOOTH_UNARY_FUNCS, (1, 2)),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
-SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
+SET_ATTRS = {"uel", "val", "pos", "ord", "off", "len", "first", "last", "rev"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
@@ -572,6 +572,8 @@ class Evaluator:
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
+        if attr == "prior" and kind == "variable":
+            attr = "scale"
         if attr not in FIELD_NAMES and attr not in DERIVED_ATTRS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {kind} {name!r}", line)
         build = self.record_key(ref, symbol, sc)
@@ -611,6 +613,8 @@ class Evaluator:
                 return 0.0
             if len(key) != 1:
                 raise EvaluationError(f"{name}.{attr} requires a 1-dimensional set index", line)
+            if attr == "uel":
+                return self.rt.rank(key)[0] + 1.0
             if attr == "val":
                 return _label_value(key[0], name, line)
             if attr == "len":
@@ -1177,6 +1181,8 @@ class Evaluator:
             else:
                 raise EvaluationError(
                     f"Cannot assign directly to variable {name!r}; use {name}.l, .lo, .up, .fx, or .m", line)
+        if attr == "prior" and isinstance(symbol, VarSymbol):
+            attr = "scale"
         if not plain and attr not in FIELD_NAMES and (attr != "fx" or not isinstance(symbol, VarSymbol)):
             kind = "variable" if isinstance(symbol, VarSymbol) else "equation"
             raise EvaluationError(f"Unknown {kind} attribute '.{attr}' on {name!r}", line)

@@ -469,6 +469,27 @@ class MultiAndDotLTests(TreeCase):
         expected = {"i1": 1, "i2": 3, "i6": 3, "i7": 2, "i8": 2, "i9": 2}
         self.assertEqual(nonzero(ctx.params["x"]), {(k,): float(v) for k, v in expected.items()})
 
+    def test_clear_at_compile_time(self):
+        ctx = run_gams("Set i /a,b/; Scalar a /12/; a=5;\n$clear i a\n$eval n card(i)+a\nScalar n /%n%/;")
+        self.assertEqual(ctx.sets["i"].elements, [])
+        self.assertEqual([ctx.params[k].get(()) for k in ("a", "n")], [5, 0])
+
+    def test_clear_keeps_earlier_expansions_and_resets_attributes(self):
+        ctx = run_gams("Set i /a,b/, j /#i/; Variable x /l 3/; Equation e /m 7/;\n$clear i x e\n")
+        self.assertEqual(ctx.sets["j"].members_1d(), ["a", "b"])
+        self.assertEqual(ctx.vars["x"].level, {})
+        self.assertEqual(ctx.eqs["e"].marginal, {})
+
+    def test_clear_reduces_domain(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /#i 1/;\n$onMultiR\n$clear i\n")
+        self.assertEqual(ctx.params["p"].values, {})
+
+    def test_setddlist(self):
+        args = {"--One": "1", "--two": "2", "--three": "3"}
+        pp("$log %one%\n$setDDList.Cont two\n$setDDList THREE", gams_args=args)
+        with self.assertRaisesRegex(LexError, "--three"):
+            pp("$log %one%\n$setDDList two\n$log %three%", gams_args=args)
+
     def test_doc_onmultir_replaces(self):
         ctx = run_gams(DOC_MULTI.format(r="R"))
         self.assertEqual(nonzero(ctx.params["x"]), {})

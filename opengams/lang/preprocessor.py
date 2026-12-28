@@ -64,11 +64,11 @@ _DEFAULT_ON = frozenset(
 _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
 # Documented directives without support: named so that their indented form is reported, too.
 _UNSUPPORTED = frozenset(
-    "calltool clear clearerror clearerrors compress decompress dollar "
-    "encrypt escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
+    "calltool clearerror clearerrors compress decompress dollar "
+    "encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide "
     "kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand "
     "offnestcom onexpand onnestcom phantom prefixpath "
-    "protect purge save scratchfilename setcomps setddlist setnames "
+    "protect purge save scratchfilename setcomps setnames "
     "slice splitoption sysinclude terminate use205 use225 "
     "version xsave".split()
 )
@@ -208,7 +208,7 @@ class CompileLoad:
     symbol: GdxSymbol
     replace: bool
     line: int  # after which it stands
-    reduces_domain: bool = False
+    after_data: bool = False  # preserve earlier data expansions before replacing or clearing
 
 
 @dataclass
@@ -372,6 +372,8 @@ class Preprocessor:
         self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
         self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
 
+        self._dd_pending: set[str] = set()
+        self._dd_read: set[str] = set()
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self.random = random.Random(3141)  # as at run time; the generator differs from that of GAMS
@@ -714,7 +716,10 @@ class Preprocessor:
         """What ``name`` stands for here, noted in ``values_read``."""
         if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
             return self.frame.local[name]
-        return self._note(name, (self._scope_of(name) or self.global_vars).get(name))
+        scope = self._scope_of(name)
+        if scope is self.frames[0].scoped and name in self.double_dash:
+            self._dd_read.add(name)
+        return self._note(name, (scope or self.global_vars).get(name))
 
     def _note(self, name: str, value: Optional[str]) -> Optional[str]:
         if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
@@ -794,6 +799,20 @@ class Preprocessor:
     def _do_set(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
         self._set(self.frame.scoped, text, end)
+
+    def _do_setddlist(self, name: str, tag: str, text: str, end: int) -> None:
+        if tag != "cont":
+            self._no_tag(name, tag)
+        for word in text[end:].rstrip(" ;").split():
+            if not re.fullmatch(r"[A-Za-z_]\w*", word):
+                self._fail(f"Invalid $setDDList name {word!r}")
+            self._dd_pending.add(word.lower())
+        if not tag:
+            unused = self.double_dash.keys() - self._dd_read - self._dd_pending
+            if unused:
+                self._fail("$setDDList: double dash variables not referenced: " + ", ".join("--" + k for k in sorted(unused)))
+            self._dd_pending.clear()
+        self._emit("")
 
     def _do_setlocal(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
@@ -1480,6 +1499,45 @@ class Preprocessor:
     def _do_offput(self, name: str, tag: str, text: str, end: int) -> None:
         self._fail("$offput without matching $onput")
 
+    def _do_clear(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        names = text[end:].lower().rstrip(" ;").split()
+        if not names:
+            self._fail("$clear needs at least one symbol")
+        table = self.symbols
+        for target in names:
+            symbol = table.symbol(target, records=False)
+            if symbol is None or symbol.kind == "alias":
+                self._fail(f"$clear: {target!r} is not a declared set, parameter, variable or equation")
+            reduces = symbol.kind == "set" and any(target in map(table.resolve, domain) and table.content(other) != {}
+                                                   for other, domain in table.domains.items())
+            if reduces and self.modes.get("multi") != "r":
+                self._fail(f"$clear: {target!r} is a domain set with dependent data; use $onMultiR")
+            table.clear(target)
+            self.result.loads.append(CompileLoad(target, symbol, True, len(self.out), after_data=True))
+        self._emit("")
+
+    def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
+        """One $load with a temporary input file, preserving a surrounding $gdxIn."""
+        self._no_tag(name, tag)
+        self._require_file_io("$gdxLoad")
+        file, items = _take_word(text[end:])
+        if not file:
+            self._fail("$gdxLoad needs a file name")
+        previous, opened = self.gdx_in, self.gdx_open["gdxin"]
+        self.gdx_in, self.gdx_open["gdxin"] = None, True
+        try:
+            if not self.dry_run:
+                path = self._find_file(file, extension=".gdx")
+                if path is None:
+                    self._fail(f"$gdxLoad file not found: {file}")
+                with self._errors():
+                    self.gdx_in = open_data(path)
+            self._load("load", "", items, 0)
+        finally:
+            self._close_gdx("gdxin")
+            self.gdx_in, self.gdx_open["gdxin"] = previous, opened
+
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
         self._require_file_io(f"${name}")
@@ -1678,8 +1736,7 @@ class Preprocessor:
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
         reduces = (replace and symbol.kind == "set" and self.modes.get("multi") == "r"
-                   and any(name in map(table.resolve, domain) and table.content(other) != {}
-                           for other, domain in table.domains.items()))
+                   and table.content(name) != {})
         table.store(name, records, replace)
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide

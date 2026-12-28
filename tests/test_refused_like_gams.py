@@ -888,7 +888,19 @@ class AttributeDataTests(Case):
         self.refused(head + "Variable Table x(i)\n   l   red\na  1   2;", "attribute", "red", line=4)
         self.refused(head + "Variable x(i);\nTable x(i,i)\n   a\na  1;", "'x' is declared as one", "attributes")
         self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
-        self.refused("Integer Variable b / prior 2 /;", ".prior", line=1)
+
+    def test_priority_and_scale_share_storage(self):
+        self.assertEqual(self.value("Integer Variable b /prior 2/; Variable x; x.prior=3; Scalar r; r=b.prior+x.scale;"), 5)
+        self.refused("Equation e /prior 1/;", "attribute")
+
+    def test_infinite_priority_relaxes_just_one_column(self):
+        source = ("Set i /a,b/; Binary Variable x(i); Variable z; Equation obj, cap(i); "
+                  "obj.. z =e= sum(i,x(i)); cap(i).. x(i) =l= 0.5; Model m /all/; "
+                  "x.prior('a') = inf; x.prior('b') = 2; Solve m using mip max z;")
+        self.assertAlmostEqual(self.run_source(source).solves[0].result.objective_value, 0.5)
+
+    def test_uel_is_global(self):
+        self.assertEqual(self.values("Set j /x,y/, i /y,z/; Parameter r(i); r(i)=i.uel;"), {("y",): 2, ("z",): 3})
 
 
 class EmbeddedCodeTests(Case):

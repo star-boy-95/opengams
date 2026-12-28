@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
 - Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
+- `$clear` resets compile-time data, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
+- `.uel` gives the label’s position in the global list. Setting `.prior` to infinity relaxes the selected discrete variables. Solvers still choose the branching order.
 
 ## [0.6.0] - 2026-12-28
 

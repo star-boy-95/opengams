@@ -2743,8 +2743,8 @@ def _data_attribute(key: tuple[str, ...], kind: str, line: int) -> str:
     """The attribute at the end of a label in the data of a variable or equation, such as ``a.up``."""
     attr = fold_label(key[-1])
     if attr not in ("l", "m", "lo", "up", "scale") and (attr != "fx" or kind == "equation"):
-        if attr == "prior":
-            raise ParseError("The attribute .prior is not supported; without it, the solver chooses the order of branching", line)
+        if attr == "prior" and kind == "variable":
+            return "scale"  # .prior and .scale share the fifth field
         raise ParseError(
             f"Expected an attribute (l, m, lo, up{'' if kind == 'equation' else ', fx'} or scale) at the end of {_shown(key)!r}: "
             f"the data of a {kind} are the values of its attributes, for example up 5, or a.up 5 for the element a", line)

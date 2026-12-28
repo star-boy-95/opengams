@@ -491,8 +491,14 @@ class GAMSRuntime:
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         self._set_loads.clear()
+        ordered: set[str] = set()
+        self._after_data: list[CompileLoad] = []
         for load in program.loads:
-            if not load.reduces_domain:
+            if load.after_data:
+                ordered.add(load.name)
+            if load.name in ordered:
+                self._after_data.append(load)
+            else:
                 self._loads.setdefault(load.name, []).append(load)
             if load.symbol.kind == "set":
                 self._set_loads.setdefault(load.name, []).append(load)
@@ -539,15 +545,16 @@ class GAMSRuntime:
         try:
             with nesting(lambda: stmt.line):
                 # A replacement must see earlier data (including #set expansions) before pruning it.
-                replacements = iter(load for load in program.loads if load.reduces_domain)
+                replacements = iter(self._after_data)
                 pending = next(replacements, None)
                 for stmt in program.statements:
-                    while pending and pending.line < stmt.line:
-                        self._replace_domain_load(pending)
+                    while pending and (pending.line < stmt.line or (
+                            type(stmt) not in DECLARATIONS and self._kind_of(pending.name))):
+                        self._load_after_data(pending)
                         pending = next(replacements, None)
                     self._exec_stmt(stmt, env={})
                 while pending:
-                    self._replace_domain_load(pending)
+                    self._load_after_data(pending)
                     pending = next(replacements, None)
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
@@ -1401,13 +1408,22 @@ class GAMSRuntime:
             choices.append(found.elements)
         return [tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*choices)]
 
-    def _replace_domain_load(self, load: CompileLoad) -> None:
+    def _load_after_data(self, load: CompileLoad) -> None:
+        """Apply $clear or a replacement of an existing domain before execution starts."""
         from opengams.gdx.context import store
 
-        sym = self.ctx.sets[load.name]
-        self._reduce_domain(sym, {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
-        store(self.ctx, load.name, load.symbol, load.symbol.records, self._labels, True)
-        sym.arrange(self.rank)
+        name, symbol = load.name, load.symbol
+        if not self._kind_of(name):
+            raise EvaluationError(f"Cannot replace {name!r} inside its declaration", load.line)
+        if name in self.ctx.applied_overrides:
+            return
+        if symbol.kind == "set" and load.replace:
+            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in symbol.records}, load.line)
+        store(self.ctx, name, symbol, symbol.records, self._labels, load.replace)
+        if name in self.ctx.sets:
+            self.ctx.sets[name].arrange(self.rank)
+        elif name in self.ctx.initial_params:
+            self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
     def _apply_loads(self, name: str) -> None:
         """Give a symbol what $load and compile-time code loaded, right after its declaration.
@@ -1456,6 +1472,8 @@ class GAMSRuntime:
                         other.discard(gone)
                 elif isinstance(other, ParamSymbol):
                     other.update((key, 0.0) for key in gone)
+                    if other.name in ctx.initial_params:
+                        ctx.initial_params[other.name].update((key, 0.0) for key in gone)
                 else:
                     if isinstance(other, EqSymbol):
                         other.loaded.difference_update(gone)
@@ -2578,6 +2596,8 @@ class GAMSRuntime:
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
             return {k: symbol.derived(attr, k) for k in keys}
+        if attr == "prior" and isinstance(symbol, VarSymbol):
+            attr = "scale"
         if (attr or "l") not in FIELD_NAMES:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
         values = getattr(symbol, FIELD_NAMES[attr or "l"])
@@ -2702,18 +2722,27 @@ class GAMSRuntime:
                 init_val = lo
             if math.isfinite(up) and init_val > up:
                 init_val = up
+            # UG_Variables: the fifth field is a priority on discrete columns. +INF
+            # relaxes only that column, regardless of the model's priorOpt setting.
+            var_type, scale = vsym.var_type, vsym.scale[key]
+            if var_type in (VarType.BINARY, VarType.INTEGER):
+                if scale == INF:
+                    var_type = VarType.POSITIVE
+                elif not math.isfinite(scale):
+                    raise ModelError(f"Invalid .prior for {vsym.name!r}: {scale}")
+                scale = 1.0
             col = len(var_list)
             var_list.append(
                 VariableIR(
                     col=col,
                     symbol=vsym.name,
                     indices=key,
-                    var_type=vsym.var_type,
+                    var_type=var_type,
                     lower=lo,
                     upper=up,
                     initial=init_val,
                     description=vsym.description,
-                    scale=vsym.scale[key],
+                    scale=scale,
                 )
             )
             vsym.columns[key] = col

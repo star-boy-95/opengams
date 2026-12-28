@@ -164,6 +164,10 @@ class SymbolScanner:
         self._unsure = True
         self.store(name, None)
 
+    def clear(self, name: str) -> None:
+        self._equation_data.pop(name, None)
+        self.store(name, {}, replace=True)
+
     def store(self, name: str, records: Optional[Mapping[Key, Any]], replace: bool = False) -> None:
         """Add records to a symbol's compile-time content, or replace it."""
         name = self.resolve(name)

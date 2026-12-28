@@ -120,6 +120,11 @@ class CompileTimeLoadTests(DataCase):
                 self.pp(head + strict)
             self.assertEqual(ctx.exception.line, 3 + strict.count("\n"))
 
+    def test_gdxload_preserves_open_input(self):
+        write_gdx(self.path("other file.gdx"), [GdxSymbol("s", "par", records={(): 11.0})])
+        ctx = self.run_gams("Scalar a,b;\n$gdxIn data\n$gdxLoad 'other file.gdx' a=s\n$load b=s\n")
+        self.assertEqual([ctx.params[k].get(()) for k in "ab"], [11, 7])
+
     def test_multir_load_reduces_domain(self):
         ctx = self.run_gams("Set i /Seattle,Boston/; Parameter p(i) /#i 2/;\n$onMultiR\n$gdxin data\n$load i\n")
         self.assertEqual(ctx.params["p"].values, {("seattle",): 2})
