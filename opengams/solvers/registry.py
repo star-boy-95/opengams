@@ -31,7 +31,7 @@ from opengams.ir import (
     validate_problem,
     verify_primal_feasibility,
 )
-from opengams.lang.ad import extract_linear_var_from_nl
+from opengams.lang.ad import NLAbsent, extract_linear_var_from_nl
 from opengams.lang.precise import _post_order, precise_interval
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
@@ -862,7 +862,8 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
 
 def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
     """A linear equation that no point comes near to, even one as far outside the bounds as a solver may accept."""
-    ranges = [(v.lower - max(1e-5, 1e-8 * abs(v.lower)), v.upper + max(1e-5, 1e-8 * abs(v.upper))) for v in problem.variables]
+    ranges = [(v.lower, v.upper) if v.lower == v.upper else
+              (v.lower - max(1e-5, 1e-8 * abs(v.lower)), v.upper + max(1e-5, 1e-8 * abs(v.upper))) for v in problem.variables]
     for eq in problem.equations:
         if eq.nl_node is not None or eq.nl_eval is not None or eq.sense == EqSense.FREE:
             continue
@@ -877,7 +878,8 @@ def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
         written = eq.exact() if eq.exact is not None else None
         if written is None:
             return eq.full_name
-        if len(_post_order(written)) > 1000:
+        nodes = _post_order(written)
+        if len(nodes) > 1000 or any(isinstance(node, NLAbsent) for node in nodes):  # a variable was lost
             return None
         same = all(a == b or abs(a - b) <= 0.1 * tol for a, b in zip(precise_interval(written, ranges), (low, high)))
         return eq.full_name if same else None

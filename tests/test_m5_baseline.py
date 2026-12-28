@@ -154,9 +154,10 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
             ("x + y =e= 2", False), ("x + t =e= 3", False),
             ("1e6*x =e= -0.00005", False),  # holds just outside the bound of x, where solvers accept points
             ("x + 1e16 + 1 - 1e16 =e= 2", False),  # collecting the terms loses the 1
-            ("((1e22 + 1e6) - 1e22)*t + x =e= -1", False),  # and here t
+            ("((1e22 + 1e6) - 1e22)*w + x =e= -0.00005", False),  # and here w, which holds just below 0
+            ("x + f =e= 3", True),
         ):
-            text = (f"Variables z,t; Positive Variables x,y; x.up=1; y.up=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y)+sqr(t);"
+            text = (f"Variables z,t,f; Positive Variables x,y,w; x.up=1; y.up=1; f.fx=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y)+sqr(t);"
                     f"e.. {row}; Model m /all/; m.iterlim=90000; Solve m using nlp minimizing z;")
             limits = []
             solve = SolverRegistry._solve
