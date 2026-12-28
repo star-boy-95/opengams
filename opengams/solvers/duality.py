@@ -20,8 +20,10 @@ import heapq
 import math
 import time
 from abc import abstractmethod
+from collections import deque
 from dataclasses import replace
 from fractions import Fraction
+from functools import cached_property
 from typing import Callable, Container, Iterable, Iterator, Mapping, Optional, Sequence, Union
 
 from opengams.errors import SolverError
@@ -36,6 +38,7 @@ from opengams.ir import (
     SolveStatus,
     VariableIR,
     VarType,
+    verify_primal_feasibility,
 )
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.relaxation import Box, Form, Infeasible, Line, Row, form_of, tighten
@@ -291,7 +294,6 @@ class _Claim:
         self.low = [max(v.lower, low) for v, (low, _) in zip(problem.variables, unit)]
         self.high = [min(v.upper, high) for v, (_, high) in zip(problem.variables, unit)]
         self.used = [eq for eq in problem.equations if eq.sense != EqSense.FREE]
-        self.cuts: list[Cut] = [(eq.sense, written_row(eq)) for eq in self.used]
         self.optca = float(problem.options.get("optca", 1e-9))  # type: ignore[arg-type]
         self.optcr = float(problem.options.get("optcr", 1e-6))  # type: ignore[arg-type]
         self.is_strict = self.optca < 1e-9 or self.optcr < 1e-6  # smaller than the defaults
@@ -300,6 +302,10 @@ class _Claim:
         self.is_snapped = False  # whether it is an exact one, and not that of the solver
         self.bound: Optional[Fraction] = None  # on the objective of a MIP, to be minimized, from its LP relaxation
         self.left: Union[float, Fraction] = INF  # how much better than that point another one may be
+
+    @cached_property
+    def cuts(self) -> list[Cut]:
+        return [(eq.sense, written_row(eq)) for eq in self.used]
 
     def narrowed(self, below: Optional[float] = None) -> Box:
         """What single rows leave of the bounds, for points whose objective is not worse than ``below``."""
@@ -508,6 +514,223 @@ class _Claim:
         snapped = self.snapped(point)
         x = [Fraction(value) for value in point] if snapped is None else snapped
         return int(self.sign) * x[self.goal], x, snapped is not None
+
+    def attempt(self, part: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult], seconds: float = INF) -> SolveResult:
+        options = dict(part.options)
+        left = min(seconds, self.stop - time.perf_counter())
+        if part.problem_type == ProblemType.MIP:
+            nodes = int(options.get("nodlim", 10000)) - self.result.nodes  # type: ignore[call-overload]
+            if nodes <= 0:
+                return SolveResult("", SolveStatus.RESOURCE_INTERRUPT, ModelStatus.NO_SOLUTION)
+            options["nodlim"] = nodes
+        if left <= 0:
+            return SolveResult("", SolveStatus.RESOURCE_INTERRUPT, ModelStatus.NO_SOLUTION)
+        if "iterlim" in options:
+            remaining = int(options["iterlim"]) - self.result.iterations  # type: ignore[call-overload]
+            if remaining <= 0:
+                return SolveResult("", SolveStatus.ITERATION_INTERRUPT, ModelStatus.NO_SOLUTION)
+            options["iterlim"] = remaining
+        options["reslim"] = left
+        options["_deadline"] = time.perf_counter() + left
+        other = solve(replace(part, options=options))
+        self.result.nodes += other.nodes
+        self.result.iterations += other.iterations
+        return other
+
+    def rounded(self, point: Sequence[float]) -> list[float]:
+        x = [min(max(v, lo), hi) for v, lo, hi in zip(point, self.low, self.high)]
+        for col in self.integers:
+            x[col] = float(round(point[col]))
+        return x
+
+    def fits(self, x: Sequence[float], moves: Mapping[int, float]) -> bool:
+        """Whether the rows still hold after ``moves`` led to x. Only what is certain counts, not the noise of large terms:
+        what the moves changed, and the exact value of rows that have only integers."""
+        if any(not self.low[j] <= x[j] <= self.high[j] for j in moves if j in self.integers):
+            return False
+        for eq in self.used:
+            line = eq.linear_coeffs
+            shift = math.fsum(c * moves[j] for j, c in line.items() if j in moves)
+            only_integers = line.keys() <= self.integers
+            if not shift and not only_integers:
+                continue
+            error = math.fsum([-eq.rhs, *(c * x[j] for j, c in line.items())])
+            if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -error) or abs(error) <= 1e-15 * sum(abs(c * x[j]) for j, c in line.items()):
+                continue
+            violation: Union[float, Fraction] = min(abs(error), abs(shift))
+            if only_integers:
+                constant, written = written_row(eq)
+                exact = constant + sum(c * int(x[j]) for j, c in written.items())
+                violation = 0 if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -exact) else abs(exact)
+            size = abs(eq.rhs) + sum(abs(c * x[j]) for j, c in line.items() if j not in self.integers)
+            limit = 1e-6 if only_integers else 1e-6 * max(1.0, size)
+            if violation > min(limit, 1e-3 * size):  # material even if the whole demand is tiny
+                return False
+        return True
+
+    def repaired(self, x: Sequence[float]) -> Optional[list[Fraction]]:
+        """A point close to x that keeps all rows and bounds exactly, or None. The integers stay.
+
+        No tolerance would do instead: through a chain of definitions an error of 1e-10 can become any improvement.
+        """
+        values = [Fraction(int(v)) if j in self.integers else as_written(v) for j, v in enumerate(x)]
+        low = [as_written(v) if v > -INF else -INF for v in self.low]
+        high = [as_written(v) if v < INF else INF for v in self.high]
+        if any(not lo <= v <= hi for v, lo, hi in zip(values, low, high)):
+            return None
+        rows_of: dict[int, list[int]] = {}
+        for i, (_, (_, line)) in enumerate(self.cuts):
+            for j in line:
+                rows_of.setdefault(j, []).append(i)
+        queue, changed = deque(range(len(self.cuts))), set()
+        waiting = set(queue)
+        while queue:
+            if time.perf_counter() >= self.deadline:
+                return None
+            i = queue.popleft()
+            waiting.discard(i)
+            sense, (const, line) = self.cuts[i]
+            error = const + sum(c * values[j] for j, c in line.items())
+            if not error or sense != EqSense.EQ and _has_valid_sign(sense, -error):
+                continue
+            # The objective takes up errors, then what the fewest rows use. Each variable changes once, so this ends.
+            for j in sorted(line, key=lambda j: (j != self.goal, len(rows_of[j]))):
+                value = values[j] - error / line[j] if line[j] else values[j]
+                if line[j] and j not in self.integers and j not in changed and low[j] <= value <= high[j]:
+                    values[j] = value
+                    changed.add(j)
+                    again = [row for row in rows_of[j] if row not in waiting]
+                    queue.extend(again)
+                    waiting.update(again)
+                    break
+            else:
+                return None
+        return values
+
+    def verified(self, other: SolveResult, strict: bool) -> Optional[list[float]]:
+        if not other.has_feasible_solution or len(other.primal) != len(self.low) or not all(map(math.isfinite, other.primal)):
+            return None
+        x = self.rounded(other.primal)
+        if not strict:
+            return x if verify_primal_feasibility(self.problem, x, feas_tol=1e-6)[0] else None
+        if self.is_small:
+            exact = self.snapped(x)
+            return list(map(float, exact)) if exact else None
+        exact = self.repaired(x)
+        return list(map(float, exact)) if exact else None
+
+    def large_numbers(self) -> bool:
+        """A single large term can hide a step of an integer. A long row of ordinary terms need not."""
+        far = {j for ends in (self.low, self.high) for j, v in enumerate(ends) if NEAR < abs(v) < INF}
+        # A continuous variable can carry cancellation from an equality into an integer row.
+        for eq in self.used:
+            if eq.sense == EqSense.EQ and abs(eq.rhs) > NEAR * max(map(abs, eq.linear_coeffs.values()), default=0.0):
+                far.update(eq.linear_coeffs)
+        for eq in self.used:
+            line = eq.linear_coeffs
+            if self.integers.isdisjoint(line):
+                continue
+            sizes = [abs(c) for c in line.values() if c]
+            if not far.isdisjoint(line) or sizes and (max(sizes) > NEAR * min(sizes) or abs(eq.rhs) > NEAR * max(sizes)):
+                return True
+        return False
+
+    def recheck(self, highs: SolverBackend) -> SolveResult:
+        """Keep the original verdict unless rounding disproves feasibility or a better point disproves optimality."""
+        from opengams.solvers.mip import BranchAndBoundMIPSolver
+
+        original, goal = self.result, self.goal
+        self.stop = time.perf_counter() + float(self.problem.options.get("reslim", 60.0)) - original.solve_time  # type: ignore[arg-type]
+        if time.perf_counter() >= self.stop:
+            return original
+        # Count extra work only if it changes the answer.
+        result = self.result = replace(original)
+        value = result.primal[goal]
+        # Only an integer that is almost zero gives something for nothing. 0.9999999 for 1 is rounding, as in any solver.
+        moves = {j: -result.primal[j] for j in self.integers if result.primal[j] and round(result.primal[j]) == 0}
+        rows = [eq for eq in self.used if eq.linear_coeffs.get(goal)]
+        floor = max(1e-6, 1e-9 * abs(value))
+        if len(rows) == 1 and rows[0].sense == EqSense.EQ and goal not in self.integers:
+            line = rows[0].linear_coeffs
+            moves[goal] = -math.fsum(c * moves[j] for j, c in line.items() if j in moves) / line[goal]
+            # A constant does not hide a difference, but the rounding of the objective's own terms is none.
+            terms = abs(rows[0].rhs) + sum(abs(c * result.primal[j]) for j, c in line.items())
+            floor = max(1e-6, 1e-9 * abs(value - rows[0].rhs / line[goal]), 4e-15 * terms / abs(line[goal]))
+        rounded = [x + moves.get(j, 0.0) if j not in self.integers else float(round(x)) for j, x in enumerate(result.primal)]
+        tolerance = max(self.optca, self.optcr * abs(value), floor)
+        # Relative to the terms of the objective and all fixed costs, also those in definitions: constants can offset them.
+        unit, size = min((abs(eq.linear_coeffs[goal]) for eq in rows), default=1.0), 0.0
+        for eq in self.used:
+            if eq.sense == EqSense.EQ and goal not in eq.linear_coeffs:
+                line = eq.linear_coeffs
+                defined = min((abs(c) for j, c in line.items() if c and j not in self.integers), default=1.0)
+                size += sum(abs(c * result.primal[j]) for j, c in line.items() if j in self.integers) / defined / unit
+        for eq in rows:
+            size = max(size, sum(abs(c * result.primal[j]) for j, c in eq.linear_coeffs.items() if j != goal) / abs(eq.linear_coeffs[goal]))
+        material = max(tolerance, self.optcr * size)
+        fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > material
+        best = None
+        interrupted = None
+        if fake:
+            self.deadline = self.stop
+            fixed = self.relaxed({j: rounded[j] for j in self.integers})
+            try:
+                lp = self.attempt(fixed, self.solve)
+                if lp.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
+                    interrupted = lp.solve_status
+                if lp.is_optimal:
+                    best = self.verified(lp, strict=False)
+                # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
+                fake = (abs(best[goal] - value) > material if best else
+                        not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
+            except (ArithmeticError, SolverError, ValueError):
+                fake = False
+        if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:
+            until = min(self.stop, time.perf_counter() + max(BRIEF, 2 * result.solve_time))
+            self.deadline = until
+            try:
+                box = self.narrowed()
+                # A free objective lets the solver subtract a large constant before comparing costs.
+                variables = [v if v.col == goal else replace(v, lower=box.low[v.col], upper=box.high[v.col]) for v in self.problem.variables]
+                # After a constant shift even a small relative gap can hide the entire fixed charge.
+                options = {**self.problem.options, "_without_presolve": True, "optca": 0.0, "optcr": 0.0}
+                trial = replace(self.problem, variables=variables, options=options)
+                other = self.attempt(trial, highs.solve, until - time.perf_counter())
+                if other.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
+                    interrupted = other.solve_status
+                if len(other.primal) == len(self.low) and (fake or self.sign * (value - other.primal[goal]) > tolerance):
+                    point = self.verified(other, strict=True)
+                    if point and (not best or self.sign * (best[goal] - point[goal]) > 0):
+                        best = point
+            except (Infeasible, ArithmeticError, SolverError, ValueError):
+                pass  # the narrowed model proves nothing
+        if not fake and (not best or self.sign * (value - best[goal]) <= tolerance):
+            return original
+        proven = False
+        if self.is_small:
+            self.deadline = self.stop
+            strict = replace(self.problem, options={**self.problem.options, "optca": 0.0, "optcr": 0.0})
+            try:
+                proof = self.attempt(strict, BranchAndBoundMIPSolver().solve, BRIEF)
+                if proof.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
+                    interrupted = proof.solve_status
+                point = self.verified(proof, strict=not fake)
+                if point and (not best or proof.is_optimal or self.sign * (best[goal] - point[goal]) >= 0):
+                    best = point  # a proven optimum also counts against an LP solution that seems better within its tolerance
+                    proven = proof.is_optimal and point[goal] == proof.objective_value
+            except (ArithmeticError, SolverError, ValueError):
+                pass  # keep any point already verified
+        message = "Large numbers affected the integer solution. Use tighter bounds."
+        if time.perf_counter() >= self.stop:
+            interrupted = SolveStatus.RESOURCE_INTERRUPT
+        status = SolveStatus.NORMAL_COMPLETION if proven else interrupted or SolveStatus.NORMAL_COMPLETION
+        if not best:
+            return SolveResult(result.solver_name, interrupted or SolveStatus.TERMINATED_BY_SOLVER,
+                               ModelStatus.NO_SOLUTION, nodes=result.nodes, iterations=result.iterations, message=message)
+        levels = [math.fsum(c * best[j] for j, c in eq.linear_coeffs.items()) for eq in self.problem.equations]
+        return replace(result, solve_status=status, model_status=ModelStatus.OPTIMAL if proven else ModelStatus.INTEGER_SOLUTION,
+                       primal=best, objective_value=best[goal], equation_levels=levels, duals=[], reduced_costs=[], message=message,
+                       best_bound=best[goal] if proven else None, mip_gap=0.0 if proven else None)
 
     def is_unbounded(self) -> bool:
         """Whether there is a feasible point, and a direction from it that improves the objective without end."""

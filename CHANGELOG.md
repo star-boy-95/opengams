@@ -106,7 +106,6 @@ The following changes can affect results without a diagnostic.
 - `gams.set` with both `NA` and `UNDF` for one record is an error, as for any two values; the last one used to win.
 - `CSVReader` warns when it leaves out records because of a text such as `NA`. `CSVWriter` and the Excel writers refuse acronyms, which they wrote as the number 1e301.
 - Very long lines and many text blocks in Connect instructions are read in linear time.
-- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 - Errors in data lists and tables name the line of the entry, not that of the statement, and errors of a solve have a line at all.
 - Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
@@ -115,7 +114,19 @@ The following changes can affect results without a diagnostic.
 ### Fixed
 
 - IPOPT now tries a stricter line search for constant-objective models when the usual attempt fails and `iterlim` is at least 1,000. For annual DNLP retries with limits of 200–999, MANAGE keeps the full iteration budget and can try up to 50 additional iterations within the original time limit. Fixes #119.
+- **Windows:** output that is closed early (`opengams library list | more`, then `q`) ends quietly instead of with `[Errno 22]`, and a port that another program holds is reported as such. Fixes #136.
 - **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
+
+## [0.4.2] - 2026-12-27
+
+This release corrects wrong results. Please update, above all if your models have integer variables.
+
+### Fixed
+
+- **Wrong integer decisions reported as optimal in 0.4.1.** With very wide bounds, a solver could skip the cheapest choice. With a large capacity and small demand, it could meet demand while paying almost none of the fixed cost of opening a facility. This also affected linear models solved as MINLP or MIQCP.
+  OpenGAMS now checks the solution with integer decisions rounded. Where large numbers could affect those decisions, it also tries a second solve if HiGHS is available. OpenGAMS accepts a better solution only if it can verify it against the original model. If the checks disprove the first answer, you may get a corrected optimum, a feasible choice without proof of optimality (model status 8), or no solution found (model status 14).
+  A wrong answer can still pass if both solves agree, the second solution cannot be verified, or the time or node limit leaves no room for a second solve. Use tight bounds and realistic capacities and rerun affected models.
+- A fresh `opengams[solvers]`, `[manage]` or `[all]` on Python 3.10 could not solve LP and MIP models: HiGHS needs `typing_extensions` there without declaring it.
 
 ## [0.4.1] - 2026-12-27
 
@@ -145,6 +156,8 @@ The following changes can affect results without a diagnostic.
 - **Local optima of models with rounded constants**: with `1 - 0.3` or `1/3` in a nonlinear equation and variables without upper bounds, as in most CES and Cobb-Douglas models, a correct local optimum was reported as `7 Intermediate Nonoptimal` ("constants cancel or are rounded away"). A local verdict now asks whether the rounding matters near the solution. Constants that are lost completely still count everywhere, and global verdicts are checked as before.
 - **Wrong optima with tiny marginal utilities** (income in currency units, CRRA utility): `auglag` accepted any point, and IPOPT stopped far from the optimum, both as `2 Locally Optimal`. `auglag` now measures stationarity per relative change of each variable, against the terms of the variables that constraints connect to it, and IPOPT solves a tiny objective again scaled up. Without IPOPT, more such models are reported `7 Intermediate Nonoptimal`.
 - **Models in units of a million**: after "Search direction becomes too small", IPOPT solves again with the variables counted in units of their size (a minimum found so must also pass the descent check in the model's own units, by a convexity bound or two restarts that converge), and a CNS that IPOPT cannot solve goes to the built-in `mcp`.
+- **MANAGE-WB prepares the data of many more countries.** Until now the solver found the right numbers for Kenya, Vietnam, Ethiopia and many others when it balanced their tables, but could not confirm them, and the run stopped in the data step. If the usual checks of a model with linear equations and a sum of squares as the objective end without a verdict, OpenGAMS now tries to prove that the point is optimal, and accepts it only with that proof. All other results are the same as before. The demand calibration (`ehcal`) of the baseline gets such a proof too, that its solution is a local optimum. [How it works](docs/FEATURE_SUPPORT.md#ipopt-local-minima).
+- **Table balances whose rows follow from each other only but for rounding**, as in a MANAGE-WB balance of factor supply with rounded ratios as coefficients, were reported `7 Intermediate Nonoptimal` although their targets keep every equation to rounding. OpenGAMS can now return the targets. With this and the proofs above, 110 of the 140 regions of MANAGE-WB complete the baseline through 2016.
 - **MANAGE on slow or busy computers**: a run could abort with "Infeasible solution" after the 5 seconds for the first attempt of a year ran out. The time IPOPT's equations take to compile no longer counts for `reslim`, and the second attempt, an NLP with the objective `dummy =e= 0`, is no longer refused because of rounding away from the solution.
 - **Limits**: all attempts of a solve together stay within `iterlim` and `reslim`, and the iterations and time reported are their sum.
 - **IPOPT on objectives that grow forever**, such as `max log(x)`: the point at x = 1e15 where the slope vanishes is no longer reported as a local optimum.
@@ -398,7 +411,8 @@ Runs the World Bank's MANAGE-WB model without GAMS (milestones M1–M6 of the [r
   - CLI subcommands: `run`, `check`, `export`, `solvers`, `library`, and `studio`.
   - Zero-dependency local Studio & MIRO web IDE with per-session CSRF token (`X-OpenGAMS-Token`), `Host`/`Origin`/`Content-Type` validation, loopback-only default (`--allow-remote` + `--allowed-host`), disabled file I/O sandboxing, HTML attribute escaping, and interactive scenario comparison.
 
-[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/star-boy-95/opengams/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/star-boy-95/opengams/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/star-boy-95/opengams/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/star-boy-95/opengams/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/star-boy-95/opengams/compare/v0.2.0...v0.3.0

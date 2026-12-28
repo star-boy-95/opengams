@@ -640,6 +640,8 @@ class HiGHSSolver(LinearSolver):
             h.setOptionValue("primal_feasibility_tolerance", 1e-9)
             h.setOptionValue("dual_feasibility_tolerance", 1e-9)
             h.setOptionValue("mip_feasibility_tolerance", 1e-9)
+            if opts.get("_without_presolve"):
+                h.setOptionValue("presolve", "off")
             # HiGHS enforces small_matrix_value >= 1e-12 (values below 1e-12 are rejected and revert to 1e-9)
             h.setOptionValue("small_matrix_value", 1e-12)
             if "reslim" in opts and opts["reslim"] is not None:
@@ -708,6 +710,8 @@ class HiGHSSolver(LinearSolver):
 
             if dropped_coeff:
                 return None, None, None, True
+            if "_deadline" in opts:
+                h.setOptionValue("time_limit", max(0.0, float(opts["_deadline"]) - time.perf_counter()))
 
             def run() -> None:
                 h.run()
