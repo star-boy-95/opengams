@@ -10,6 +10,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - On Linux, IPOPT could end the whole program without a result when all slopes of a constraint vanish at the solution, as for `sqr(x)*(1-y) =e= 0` at `x = 0`. The new `opengams-ipopt` contains MUMPS 5.8, which does not do this.
+- Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
+- Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
+- Redeclaring a parameter without data in a later runtime call now keeps its assigned value instead of applying the same override again.
+- A later declaration can no longer hide an earlier undeclared name, missing parameter value or quoted label outside the domain.
+- Model matches now require both equations and variables to be declared first, even after an assignment.
+- Quoted labels now follow the expanded positions of multidimensional indices. After embedded code can change a set, its labels are checked at execution.
+- Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero. Explicit zero bounds are preserved, including those declared before the equation definition.
+- Without a symbol list, `execute_load` and `execute_loaddc` now leave data unchanged and log a reminder to list the symbols.
+- Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
+- A quoted label outside a self-declared set such as `Set i(i)` now gives a domain violation instead of a false membership test.
 
 ## [0.6.0] - 2026-12-28
 

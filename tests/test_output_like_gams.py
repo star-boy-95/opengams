@@ -583,7 +583,7 @@ Parameter p(i,j); p(i,j) = 1;"""))
                     with GdxFile(Path(folder, "a.gdx")) as gdx:
                         self.assertEqual(gdx.uels, json.loads(Path(folder, "a.ogdx.json").read_text(encoding="utf-8"))["labels"])
                     gdx_sum, ogdx_sum = (
-                        run_gams(f"Set i; Parameter p(i<), s; execute_load '{file}', p; s = sum(i, ord(i) * p(i));",
+                        run_gams(f"Set i; Parameter p(i), s; execute_load '{file}', i<p.dim1, p; s = sum(i, ord(i) * p(i));",
                                  base_dir=folder).params["s"].values[()] for file in ("a.gdx", "a.ogdx.json"))
                     self.assertEqual(gdx_sum, ogdx_sum)
                     if names != ", q, p, x":  # q brings B before A

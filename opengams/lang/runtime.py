@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -23,7 +24,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -50,7 +51,7 @@ from opengams.lang.ad import (
     format_affine_equation, sym_neg, sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
-from opengams.lang.compile_check import check_program
+from opengams.lang.compile_check import Checker, check_program
 from opengams.lang.evaluator import (
     DERIVED_ATTRS, LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
@@ -276,6 +277,7 @@ class ExecutionContext:
     aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical set name
     params: dict[str, ParamSymbol] = field(default_factory=dict)
     initial_params: dict[str, ParamSymbol] = field(default_factory=dict)
+    external_inputs: set[str] = field(default_factory=set)
     assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
     applied_overrides: set[str] = field(default_factory=set)
     unknown_param_overrides: list[str] = field(default_factory=list)
@@ -417,6 +419,7 @@ DECLARATIONS: dict[type[ast.Statement], str] = {
     ast.ModelDecl: "model", ast.FileDecl: "file", ast.AcronymDecl: "acronym",
 }
 
+
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
 
@@ -459,7 +462,7 @@ class GAMSRuntime:
         self._notices: set[str] = set()
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._loads: dict[str, list[CompileLoad]] = {}
-        self._set_loads: dict[str, list[CompileLoad]] = {}
+        self._pending: list[CompileLoad] = []
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
@@ -488,18 +491,21 @@ class GAMSRuntime:
             self.ctx.first_labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
-        self._set_loads.clear()
+        self._loads.clear()
+        # A single variable declaration and its loads can be checked atomically. With
+        # several declarations a load must follow exactly the data it replaces.
+        declarations = Counter(item.name for stmt in program.statements if isinstance(stmt, ast.VarDecl)
+                               for item in stmt.items) if program.loads else {}
         for load in program.loads:
-            self._loads.setdefault(load.name, []).append(load)
-            if load.symbol.kind == "set":
-                self._set_loads.setdefault(load.name, []).append(load)
+            if load.symbol.kind == "equ" or declarations.get(load.name) == 1:
+                self._loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
-        check_program(program, self.ctx, self.param_overrides, self.put.files)
+        checker = check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
-            self._execute(program)
+            self._execute(program, checker)
         except NormalAbort:
             pass
         except Exception:
@@ -532,10 +538,31 @@ class GAMSRuntime:
         self._print(f"*** {message}")
         self.system.execerror += 1
 
-    def _execute(self, program: ast.Program) -> None:
+    def _execute(self, program: ast.Program, checker: Checker) -> None:
         try:
             with nesting(lambda: stmt.line):
-                for stmt in program.statements:
+                # Compile declarations in order. Only replacements of model lists and
+                # equation definitions need to stay between the solves that use them.
+                self._pending = [load for load in reversed(program.loads) if load.name not in self._loads]
+                executable = []
+                for i, stmt in enumerate(program.statements):
+                    self._loads_before(stmt.line)
+                    checker.check_labels(i, self.ctx)
+                    if type(stmt) not in DECLARATIONS:
+                        executable.append(stmt)
+                    elif isinstance(stmt, ast.ModelDecl) and executable:
+                        # Keep model replacements between solves. Bind /all/ at its declaration.
+                        executable.append(replace(stmt, all_equations=list(self.ctx.eqs)))
+                    elif isinstance(stmt, ast.EqDef) and stmt.name in self.ctx.eqs and self.ctx.eqs[stmt.name].definition:
+                        executable.append(stmt)
+                    else:
+                        self._exec_stmt(stmt, env={})
+                while self._pending:
+                    self._store_load(self._pending.pop())
+                self.ctx.external_inputs.update(checker.external)
+                if self.param_overrides:
+                    self._apply_overrides(program)
+                for stmt in executable:
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
@@ -1254,10 +1281,7 @@ class GAMSRuntime:
             deduped = list(dict.fromkeys(raw_elems))
             if not deduped:
                 continue
-            self._check_data_order(ssym.name, line)
-            # Labels loaded below this declaration do not count as earlier data.
-            below = {key for load in self._set_loads.get(ssym.name, ()) if load.line > line for key in load.symbol.records}
-            if not multi and not ssym.element_set <= below:
+            if not multi and ssym.elements:
                 raise EvaluationError(
                     f"Implicit set {ssym.name!r} already has data (use $onMulti to merge or $onMultiR to replace)",
                     line,
@@ -1283,6 +1307,8 @@ class GAMSRuntime:
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
+            self_domain = item.domain == [item.name]
             if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
                 item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
             if item.implicit_domains:
@@ -1296,6 +1322,7 @@ class GAMSRuntime:
                     domain=item.domain,
                     description=item.description,
                     singleton=item.singleton,
+                    self_domain=self_domain,
                     implicit_domains=list(item.implicit_domains),
                 )
                 self.ctx.sets[item.name] = sym
@@ -1309,7 +1336,6 @@ class GAMSRuntime:
                 if item.description:
                     sym.description = item.description
             if item.has_data:
-                self._check_data_order(item.name, item.line)
                 records = [
                     (key, entry) for entry in item.elements for key in self._expand_key(entry.key, entry.line)
                 ]
@@ -1394,23 +1420,23 @@ class GAMSRuntime:
 
         GAMS loads while compiling, so every statement of the program sees the loaded records.
         """
-        if name not in self._loads:
-            return
+        for load in self._loads.pop(name, ()):
+            self._store_load(load)
+
+    def _loads_before(self, line: int) -> None:
+        # A directive can even stand between two items of the same declaration.
+        while self._pending and self._pending[-1].line < line:
+            self._store_load(self._pending.pop())
+
+    def _store_load(self, load: CompileLoad) -> None:
         from opengams.gdx.context import store
 
-        for load in self._loads.pop(name):
-            store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
+        name = load.name
+        store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if name in self.ctx.sets:
             self.ctx.sets[name].arrange(self.rank)
-
-    def _check_data_order(self, name: str, line: int) -> None:
-        """Data statements run in source order here, but before all other statements in GAMS."""
-        if name in self.ctx.assigned and self._mode("multi", line):
-            raise EvaluationError(
-                f"Data statement for {name!r} under $onMulti[R] follows an assignment: GAMS would apply "
-                "the data before the assignment, which is not supported",
-                line,
-            )
+        elif name in self.ctx.initial_params:
+            self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
     def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
         """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
@@ -1444,6 +1470,7 @@ class GAMSRuntime:
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             existing = self._redeclared(item, item.has_data)
             if existing is not None and item.value is None:
                 continue
@@ -1456,26 +1483,40 @@ class GAMSRuntime:
                 always_scalar=True,
             )
             val = item.value if item.value is not None else 0.0
-            is_eps_val = item.is_eps
-            overridden = False
-            if item.name in self.param_overrides:
-                ov = self.param_overrides[item.name]
-                if not isinstance(ov, (int, float)):
-                    raise EvaluationError(
-                        f"Override for scalar {item.name!r} must be numeric, got {type(ov).__name__}",
-                        item.line,
-                    )
-                val = float(ov)
-                is_eps_val = False
-                overridden = True
-                self.ctx.applied_overrides.add(item.name)
-                self._loads.pop(item.name, None)
-            sym.set((), val, is_eps=is_eps_val)
+            sym.set((), val, is_eps=item.is_eps)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name)
-            if sym.has_initial_data or overridden:
-                sym.has_initial_data = True
+            if sym.has_initial_data:
                 self.ctx.initial_params[item.name] = sym.clone()
+
+    def _apply_overrides(self, program: ast.Program) -> None:
+        """Apply scenario inputs once, over the complete compile-time records."""
+        declared = {}
+        loaded = {load.name for load in program.loads}
+        for stmt in program.statements:
+            if isinstance(stmt, (ast.TableDecl, ast.ParamDecl, ast.ScalarDecl)):
+                for item in (stmt,) if isinstance(stmt, ast.TableDecl) else stmt.items:
+                    # A bare redeclaration in a later run preserves the previous run's assignments.
+                    if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
+                        declared[item.name] = item
+        for name, value in self.param_overrides.items():
+            if name not in declared:
+                continue
+            item = declared[name]
+            sym = self.ctx.params[name]
+            if isinstance(value, dict) and not isinstance(item, ast.ScalarDeclItem):
+                records = []
+                for raw, number in value.items():
+                    key = self._parse_override_key(raw, sym.domain, item.line)
+                    self._validate_key(name, sym.domain, key, item.line, is_scalar=sym.is_scalar)
+                    records.append((key, float(number)))
+                sym.update(records)
+            elif isinstance(value, (int, float)) and not sym.domain:
+                sym.set((), float(value))
+            else:
+                raise EvaluationError(f"Incompatible override type for parameter {name!r}", item.line)
+            sym.has_initial_data = True
+            self.ctx.applied_overrides.add(name)
+            self.ctx.initial_params[name] = sym.clone()
 
     def _parse_override_key(self, raw_k: Any, domain: list[str], line: int) -> tuple[str, ...]:
         expected_dim = self._domain_expanded_dim(domain, line) if domain else 0
@@ -1575,8 +1616,6 @@ class GAMSRuntime:
                 self._supply_domain(existing, domain, item.line)
         if existing is None or (has_data and not multi):
             return None
-        if has_data:
-            self._check_data_order(item.name, item.line)
         if domain and not existing.domain:
             return None  # "Parameter p; Parameter p(i);" supplies the domain later
         if multi == "r" and has_data:
@@ -1588,6 +1627,7 @@ class GAMSRuntime:
 
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             item = self._with_domain(item, item.data)
             if item.implicit_domains:
                 self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
@@ -1620,29 +1660,7 @@ class GAMSRuntime:
                     self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name)
-            # Apply MIRO/CLI parameter overrides if provided
-            overridden = False
-            if item.name in self.param_overrides:
-                ov = self.param_overrides[item.name]
-                if isinstance(ov, dict):
-                    for raw_k, v in ov.items():
-                        kt = self._parse_override_key(raw_k, item.domain, item.line)
-                        self._validate_key(item.name, item.domain, kt, item.line, is_scalar=sym.is_scalar)
-                        sym.set(kt, float(v))
-                    overridden = True
-                    self.ctx.applied_overrides.add(item.name)
-                elif isinstance(ov, (int, float)) and not item.domain:
-                    sym.set((), float(ov))
-                    overridden = True
-                    self.ctx.applied_overrides.add(item.name)
-                else:
-                    raise EvaluationError(
-                        f"Incompatible override type for parameter {item.name!r}",
-                        item.line,
-                    )
-            if sym.has_initial_data or overridden:
-                sym.has_initial_data = True
+            if sym.has_initial_data:
                 self.ctx.initial_params[item.name] = sym.clone()
 
     def _expanded_rows(self, item: ast.ParamDeclItem | ast.TableDecl) -> list[tuple[Key, float, bool, int]]:
@@ -1702,23 +1720,11 @@ class GAMSRuntime:
             self._validate_key(stmt.name, stmt.domain, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
-        self._apply_loads(stmt.name)
-        if stmt.name in self.param_overrides:
-            ov = self.param_overrides[stmt.name]
-            if not isinstance(ov, dict):
-                raise EvaluationError(
-                    f"Override for table {stmt.name!r} must be a dict",
-                    stmt.line,
-                )
-            for raw_k, v in ov.items():
-                kt = self._parse_override_key(raw_k, stmt.domain, stmt.line)
-                self._validate_key(stmt.name, stmt.domain, kt, stmt.line)
-                sym.set(kt, float(v))
-            self.ctx.applied_overrides.add(stmt.name)
         self.ctx.initial_params[stmt.name] = sym.clone()
 
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             symbol = self._declare_levels(
                 self.ctx.vars, item, lambda: VarSymbol(item.name, item.domain, VarType(stmt.var_type or "free"), item.description))
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
@@ -1728,6 +1734,7 @@ class GAMSRuntime:
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:  # a declared one keeps its definition, attributes and type
+            self._loads_before(item.line)
             symbol = self._declare_levels(self.ctx.eqs, item, lambda: EqSymbol(item.name, item.domain, item.description))
             # A replacing load still leaves unmentioned rows for the declaration to fill.
             self._apply_loads(item.name)
@@ -1767,6 +1774,7 @@ class GAMSRuntime:
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
         if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
+            symbol.explicit_bounds.clear()
             for name, field in FIELD_NAMES.items():
                 values = getattr(symbol, field)
                 for key in list(values):
@@ -1777,6 +1785,11 @@ class GAMSRuntime:
                 if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
                     continue
                 values = getattr(symbol, FIELD_NAMES[name])
+                if isinstance(symbol, EqSymbol) and symbol.definition is None and name in ("lo", "up"):
+                    if values.is_base(value):
+                        symbol.explicit_bounds.add((name, key))
+                    else:
+                        symbol.explicit_bounds.discard((name, key))
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
                 else:
@@ -1804,6 +1817,22 @@ class GAMSRuntime:
             self._check_equation_head(stmt, eq.domain, stmt.line)
             eq.always_scalar = not eq.domain
         eq.definition = stmt
+        low, up = equation_bounds(eq.type_letter)
+        for name, key in eq.explicit_bounds:
+            getattr(eq, FIELD_NAMES[name]).setdefault(key, 0.0)
+        eq.explicit_bounds.clear()
+        for attr, values, base in (("lo", eq.lower, low), ("up", eq.upper, up)):
+            # An assignment of the old default left no sparse record. It still wins.
+            written = eq.written[attr]
+            if written.blanket:
+                values.blanket = True
+                for key in written:
+                    if not written[key] and key not in values:
+                        values[key] = base
+            elif values.base != base:
+                for key in written:
+                    values.setdefault(key, values.default)
+            values.rebase(base)
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
                 symbol = self.ctx.vars.get(ref.name) or self.ctx.params.get(ref.name)
@@ -1903,7 +1932,8 @@ class GAMSRuntime:
                     matches = self.ctx.models[name].pairs
                 if name == "all" and "all" not in self.ctx.eqs:
                     # The equations declared up to here, also those removed before, in the order of declaration
-                    equations = dict.fromkeys([*self.ctx.eqs, *equations])
+                    declared = self.ctx.eqs if stmt.all_equations is None else stmt.all_equations
+                    equations = dict.fromkeys([*declared, *equations])
                     excluded.clear()
                     continue
                 target, other = (excluded, equations) if remove else (equations, excluded)
@@ -1928,12 +1958,8 @@ class GAMSRuntime:
 
     def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
         """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
-        if equation not in self.ctx.eqs:
-            raise EvaluationError(f"{equation!r} is matched with a variable, but is not a declared equation", line)
         esym = self.ctx.eqs[equation]
         for name in variables:
-            if name not in self.ctx.vars:
-                raise EvaluationError(f"Equation {equation!r} is matched with {name!r}, which is not a variable", line)
             vsym = self.ctx.vars[name]
             known = all(s.domain or s.always_scalar for s in (esym, vsym))
             if known and self.ctx.dimension(esym.domain) != self.ctx.dimension(vsym.domain):
@@ -2008,17 +2034,15 @@ class GAMSRuntime:
         file = open_data(path)
         file.acronyms = self.ctx.acronyms
         try:
-            items, new = stmt.items, []
-            if point and not items:  # the variables and equations of the program; the others are left alone
+            items = stmt.items
+            if point and not items:
                 items = [LoadItem(s.name, s.name) for s in file.symbols.values()
                          if s.kind in ("var", "equ") and self._kind_of(s.name) == s.kind]
-                if not items:
-                    return
-            if not items:
-                known = [s for s in file.symbols.values() if s.kind != "alias"]
-                items, new = [LoadItem(s.name, s.name) for s in known], self.undeclared(known, stmt.line)
+            elif not items:
+                self._print(f"execute_{stmt.action}: nothing loaded. List the symbols to load.")
+                return
             self.store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
-                            f"execute_{stmt.action}", new, point, line=stmt.line)
+                           f"execute_{stmt.action}", point=point, line=stmt.line)
         finally:
             file.close()
 
@@ -2066,6 +2090,8 @@ class GAMSRuntime:
             return records, replace
 
         def entries(item: LoadItem) -> list[tuple[str, bool]]:
+            if not exact:  # GAMS execution-time loads never define implicit sets. Keep load_ogdx's API.
+                return []
             name = self.ctx.resolve_set_name(item.target)
             declared = next((table[name] for table in (self.ctx.sets, self.ctx.params, self.ctx.vars, self.ctx.eqs) if name in table), None)
             found = domain_entries(item, self._get_symbol_domain(name), getattr(declared, "implicit_domains", ()))
@@ -2549,7 +2575,7 @@ class GAMSRuntime:
             symbol.expand(ctx.members)
             low, up = symbol.lower.base, symbol.upper.base
             if kind == "EQUATION":
-                low, up = {"g": (0.0, INF), "l": (-INF, 0.0), "n": (-INF, INF)}.get(symbol.type_letter, (0.0, 0.0))
+                low, up = equation_bounds(symbol.type_letter)
             default = {"lo": low, "up": up, "scale": 1.0, "fx": None}.get(attr or "l", 0.0)
             if attr in DERIVED_ATTRS:  # of a record without any assignment
                 default = symbol.derive(attr, 0.0, low, up)
