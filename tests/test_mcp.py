@@ -618,6 +618,17 @@ class OffsetTests(unittest.TestCase):
                         elif not target and solver == "mcp":
                             self.fail(result.message)
 
+    def test_rounding_through_linked_equations_is_no_lost_coefficient(self):
+        for links in ("b.. y=e=t; c.. t=e=1e9/3;", "b.. y+t=e=2*1e9/3; c.. y-t=e=0;", "b.. 3*y=e=1e9; c.. t=e=y;"):
+            for rest, target in (("-1e-8*x", 0), ("+1e-8*(0-x)", 0), ("+1e-8*(1-x)", 1)):
+                source = (f"Variables x,y,t; Equations a,b,c; a.. y+x=e=(1e16+1-1e16)*x{rest}+1e9/3; {links} "
+                          "Model m/all/; Solve m using cns;")
+                problem = run_gams(source, check_only=True).solves[-1].problem
+                for x in (0.0, 1.0):
+                    with self.subTest(links=links, rest=rest, x=x):
+                        point = [x if v.symbol == "x" else 1e9 / 3 for v in problem.variables]
+                        self.assertEqual(complementarity_failures(problem, point) == [], x == target)
+
     def test_an_offset_in_a_fixed_variable(self):
         for body, y in (
             ("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"), ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"),

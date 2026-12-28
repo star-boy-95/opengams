@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
@@ -879,43 +880,45 @@ def without_large_offsets(
     return result
 
 
-def _lost_slope_error(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], allowed: float) -> float:
-    """Check a balance in units of the variable whose coefficient nearly disappeared as written."""
-    written = exact_row(eq, {})
-    if written is None:
-        return 0.0
-    slopes = written[1]
-    limit = allowed
-    for col, slope in eq.linear_coeffs.items():
-        size = max(map(abs, slopes.get(col, (0.0, 0.0))))
-        # A fixed variable may already be part of the written constant. Only a remaining slope can repair the row.
-        if 0.0 < size < abs(slope) * 0.5 and problem.variables[col].lower < problem.variables[col].upper:
-            limit = min(limit, max(1e-12, size * max(STRICT_TOLERANCE, 1e-9 * abs(x[col]))))
-    if limit == allowed:
-        return 0.0
-    residual = exact_residual(eq, x)
-    if residual is None:
-        return 0.0
-    # A shared y = 1e9/3 leaves the same rounding error in both rows. Remove only the part
-    # explained by the last digit of a level independently fixed by another equation.
-    remaining = set(slopes)
-    for other in problem.equations:
-        if other is eq or not other.is_linear or other.sense != EqSense.EQ or len(other.linear_coeffs) != 1:
-            continue
-        col = next(iter(other.linear_coeffs))
-        if col not in remaining:
-            continue
-        pin = exact_row(other, {})
-        if pin is None or pin[1].keys() != {col}:
-            continue
-        slope = middle(pin[1][col])
-        error = exact_residual(other, x)
-        weight = middle(slopes[col])
-        if slope and error is not None and weight is not None and abs(error / slope) <= math.ulp(x[col]):
-            residual -= weight * (error / slope)
-            remaining.remove(col)
-    gap = _violation(eq.sense, residual)
-    return gap if gap > limit else 0.0
+def _lost_slope_errors(problem: OptimizationProblem, suspects: Sequence[EquationIR], x: Sequence[float]) -> Iterator[tuple[float, str]]:
+    """Variables away from their exact value although their row holds, as rounding made most of their coefficient disappear.
+
+    A total of 1e9 hides 1e-8*(1 - x). Whether the rest of such a row is an error or the rounding of other variables, only the
+    exact solution of the linear equations around it tells. If they do not determine it, or not quickly, nothing is said.
+    """
+    from opengams.solvers.duality import BRIEF, _solve_exactly, as_written, written_row
+
+    free = {v.col for v in problem.variables if v.lower < v.upper}
+    lost = {j: eq for eq in suspects for j, slope in eq.linear_coeffs.items()
+            if j in free and 0 < abs(written_row(eq)[1].get(j, 0)) < abs(slope) / 2}
+    users: dict[int, list[EquationIR]] = {}
+    for eq in problem.equations if lost else ():
+        if eq.is_linear and eq.sense == EqSense.EQ:
+            for j in eq.linear_coeffs:
+                users.setdefault(j, []).append(eq)
+    deadline, exact = time.perf_counter() + BRIEF, {}
+    seen: set[int] = set()
+    for start in lost:
+        if start not in seen:
+            linked, queue, rows = {start}, [start], {}
+            while queue:
+                for eq in users.get(queue.pop(), ()):
+                    if eq.row not in rows:
+                        constant, line = written_row(eq)
+                        value = -constant - sum(c * as_written(problem.variables[j].lower) for j, c in line.items() if j not in free)
+                        rows[eq.row] = {j: c for j, c in line.items() if j in free}, value
+                        new = rows[eq.row][0].keys() - linked
+                        linked |= new
+                        queue.extend(new)
+            seen |= linked
+            values = _solve_exactly([*rows.values()], deadline, first=False)
+            if values and linked <= values.keys():
+                exact.update(values)
+    for j, eq in lost.items():
+        if j in exact:
+            gap = float(abs(as_written(x[j]) - exact[j])) / max(1.0, abs(x[j]))
+            if gap > STRICT_TOLERANCE:
+                yield gap, f"Rounding in {eq.full_name} hides that {problem.variables[j].full_name} should be {float(exact[j]):.6g}"
 
 
 def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
@@ -924,6 +927,7 @@ def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digi
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > STRICT_TOLERANCE:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    suspects = []
     for eq in problem.equations:
         if not is_defined(eq, x):
             yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
@@ -938,15 +942,14 @@ def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digi
         limits = (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed)
         low, high = residual_interval(eq, x, accept=limits)
         verdict = _settle((low, high), limits)
-        if verdict and eq.is_linear and eq.exact is not None and max(abs(low), abs(high)) > 1e-12:
-            gap = _lost_slope_error(problem, eq, x, allowed)
-            if gap:
-                yield gap, f"Equation {eq.full_name} is violated by {gap:.3e} after coefficient cancellation"
+        if verdict and eq.is_linear and eq.sense == EqSense.EQ and eq.exact is not None and max(abs(low), abs(high)) > 1e-12:
+            suspects.append(eq)
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
         elif not verdict:
             gap = low if eq.sense == EqSense.LE else -high if eq.sense == EqSense.GE else max(low, -high)
             yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
+    yield from _lost_slope_errors(problem, suspects, x)
 
 
 def holds(sense: EqSense, residual: Interval) -> Optional[bool]:
