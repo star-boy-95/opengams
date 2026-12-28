@@ -162,6 +162,15 @@ class CompileTimeLoadTests(DataCase):
         self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5.0})
         self.assertEqual(ctx.params["lev"].values, {("seattle",): 1.0})
 
+    def test_partial_overrides_follow_all_loads(self):
+        self.run_gams("Set i /a,b/; Parameter p(i) /a 1,b 2/; execute_unload 'z',p;")
+        source = ("Set i /a,b/; Parameter p(i) /a 10/;\n$onMulti\nParameter p(i) /a 99/;\n"
+                  "$gdxIn z.gdx\n$loadR p\n$gdxIn\n")
+        for override in ({}, {"b": 5}):
+            ctx = self.run_gams(source, param_overrides={"p": override})
+            self.assertEqual(ctx.params["p"].values, {("a",): 1, ("b",): override.get("b", 2)})
+            self.assertEqual(ctx.initial_params["p"].values, ctx.params["p"].values)
+
     def test_parameter_override_wins_over_load(self):
         ctx = self.run_gams("Scalar s;\n$gdxin data.gdx\n$load s\n", param_overrides={"s": 3})
         self.assertEqual(ctx.params["s"].get(()), 3)

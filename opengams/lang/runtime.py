@@ -496,7 +496,7 @@ class GAMSRuntime:
         declarations = Counter(item.name for stmt in program.statements if isinstance(stmt, ast.VarDecl)
                                for item in stmt.items) if program.loads else {}
         for load in program.loads:
-            if load.symbol.kind == "equ" or declarations.get(load.name) == 1 or load.name in self.param_overrides:
+            if load.symbol.kind == "equ" or declarations.get(load.name) == 1:
                 self._loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
             for msg in program.compile_log:
@@ -558,6 +558,8 @@ class GAMSRuntime:
                         self._exec_stmt(stmt, env={})
                 while self._pending:
                     self._store_load(self._pending.pop())
+                if self.param_overrides:
+                    self._apply_overrides(program)
                 for stmt in executable:
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
@@ -1479,26 +1481,38 @@ class GAMSRuntime:
                 always_scalar=True,
             )
             val = item.value if item.value is not None else 0.0
-            is_eps_val = item.is_eps
-            overridden = False
-            if item.name in self.param_overrides:
-                ov = self.param_overrides[item.name]
-                if not isinstance(ov, (int, float)):
-                    raise EvaluationError(
-                        f"Override for scalar {item.name!r} must be numeric, got {type(ov).__name__}",
-                        item.line,
-                    )
-                val = float(ov)
-                is_eps_val = False
-                overridden = True
-                self.ctx.applied_overrides.add(item.name)
-                self._loads.pop(item.name, None)
-            sym.set((), val, is_eps=is_eps_val)
+            sym.set((), val, is_eps=item.is_eps)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name)
-            if sym.has_initial_data or overridden:
-                sym.has_initial_data = True
+            if sym.has_initial_data:
                 self.ctx.initial_params[item.name] = sym.clone()
+
+    def _apply_overrides(self, program: ast.Program) -> None:
+        """Apply scenario inputs once, over the complete compile-time records."""
+        declared = {}
+        for stmt in program.statements:
+            if isinstance(stmt, ast.TableDecl):
+                declared[stmt.name] = stmt
+            elif isinstance(stmt, (ast.ParamDecl, ast.ScalarDecl)):
+                declared.update((item.name, item) for item in stmt.items)
+        for name, value in self.param_overrides.items():
+            if name not in declared:
+                continue
+            item = declared[name]
+            sym = self.ctx.params[name]
+            if isinstance(value, dict) and not isinstance(item, ast.ScalarDeclItem):
+                records = []
+                for raw, number in value.items():
+                    key = self._parse_override_key(raw, sym.domain, item.line)
+                    self._validate_key(name, sym.domain, key, item.line, is_scalar=sym.is_scalar)
+                    records.append((key, float(number)))
+                sym.update(records)
+            elif isinstance(value, (int, float)) and not sym.domain:
+                sym.set((), float(value))
+            else:
+                raise EvaluationError(f"Incompatible override type for parameter {name!r}", item.line)
+            sym.has_initial_data = True
+            self.ctx.applied_overrides.add(name)
+            self.ctx.initial_params[name] = sym.clone()
 
     def _parse_override_key(self, raw_k: Any, domain: list[str], line: int) -> tuple[str, ...]:
         expected_dim = self._domain_expanded_dim(domain, line) if domain else 0
@@ -1642,29 +1656,7 @@ class GAMSRuntime:
                     self._validate_key(item.name, item.domain, k, line, is_scalar=sym.is_scalar)
                     sym.set(k, v, is_eps=is_eps_val)
             self.ctx.params[item.name] = sym
-            self._apply_loads(item.name)
-            # Apply MIRO/CLI parameter overrides if provided
-            overridden = False
-            if item.name in self.param_overrides:
-                ov = self.param_overrides[item.name]
-                if isinstance(ov, dict):
-                    for raw_k, v in ov.items():
-                        kt = self._parse_override_key(raw_k, item.domain, item.line)
-                        self._validate_key(item.name, item.domain, kt, item.line, is_scalar=sym.is_scalar)
-                        sym.set(kt, float(v))
-                    overridden = True
-                    self.ctx.applied_overrides.add(item.name)
-                elif isinstance(ov, (int, float)) and not item.domain:
-                    sym.set((), float(ov))
-                    overridden = True
-                    self.ctx.applied_overrides.add(item.name)
-                else:
-                    raise EvaluationError(
-                        f"Incompatible override type for parameter {item.name!r}",
-                        item.line,
-                    )
-            if sym.has_initial_data or overridden:
-                sym.has_initial_data = True
+            if sym.has_initial_data:
                 self.ctx.initial_params[item.name] = sym.clone()
 
     def _expanded_rows(self, item: ast.ParamDeclItem | ast.TableDecl) -> list[tuple[Key, float, bool, int]]:
@@ -1724,19 +1716,6 @@ class GAMSRuntime:
             self._validate_key(stmt.name, stmt.domain, k, line)
             sym.set(k, v, is_eps=is_eps_val)
         self.ctx.params[stmt.name] = sym
-        self._apply_loads(stmt.name)
-        if stmt.name in self.param_overrides:
-            ov = self.param_overrides[stmt.name]
-            if not isinstance(ov, dict):
-                raise EvaluationError(
-                    f"Override for table {stmt.name!r} must be a dict",
-                    stmt.line,
-                )
-            for raw_k, v in ov.items():
-                kt = self._parse_override_key(raw_k, stmt.domain, stmt.line)
-                self._validate_key(stmt.name, stmt.domain, kt, stmt.line)
-                sym.set(kt, float(v))
-            self.ctx.applied_overrides.add(stmt.name)
         self.ctx.initial_params[stmt.name] = sym.clone()
 
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
