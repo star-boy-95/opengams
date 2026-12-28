@@ -233,6 +233,29 @@ class BuiltinStoppingTests(unittest.TestCase):
                              "Model m/all/; Solve m using nlp min z;")
                 self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
 
+    def test_rows_with_slack_do_not_hide_a_flat_direction(self):
+        # As above: both rows leave v a slack of 10, which is little next to q but not for v.
+        for slack in ("d..q-v=g=99999990; c..q+v=g=99999990;", "d..-v=g=-10; c..v=g=-10;"):
+            for cost in ("-y*t", "+sqr(t)"):
+                with self.subTest(slack=slack, cost=cost):
+                    _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,d; "
+                                 f"o..z=e=0.0003*x+sqr(y){cost}; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {slack} "
+                                 "q.fx=100000000; x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
+                                 "Model m/all/; Solve m using nlp min z;")
+                    self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+
+    def test_a_tight_row_or_bound_without_a_price_does_not_hide_a_descent(self):
+        # With y = x/2 the objective falls by x²/4. The row or the bound only says x >= 0, at a price of 0.
+        for limit, row in (("x.lo=0;", "b..x+y=g=-9;"), ("x.lo=-1;", "b..x=g=0;")):
+            with self.subTest(limit=limit):
+                p = run_gams("Variables x,y,z; Equations o,b; o..z=e=sqr(y)-x*y; "
+                             f"{row} {limit} x.up=1; Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+                point = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                                    0, [0.0] * 3, duals=[1, 0])
+                self.assertFalse(registry._passes_curvature(p, point))
+                with patch.dict("sys.modules", {"numpy": None}):
+                    self.assertFalse(registry._passes_curvature(p, point))
+
     def test_builtin_curvature_distinguishes_quadratic_and_flat_minima(self):
         for power in (2, 4):
             p = run_gams("Variables x,y,z; Equations o,b; o..z=e=0.0003*(1e-6*x+y); "

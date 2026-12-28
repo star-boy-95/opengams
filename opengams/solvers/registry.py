@@ -192,15 +192,26 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
 
 
 def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool:
-    """Require positive Lagrangian curvature on the tangent space before reversing a refusal."""
+    """Require positive Lagrangian curvature on the tangent space before reversing a refusal.
+
+    Only equalities and tight inequalities and bounds with a price restrict that space. At a zero price the point can move
+    away from an inequality at no cost, so the curvature has to be positive there too.
+    """
     x = result.primal
-    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < x[v.col] < v.upper]
-    if not free or problem.is_linear:
+    if problem.is_linear:
         return True
     if any(eq.nl_node is None and eq.nl_eval is not None for eq in problem.equations):
         return False
     if len(result.duals) != problem.num_eqs:
         return False
+    grads = {eq.row: eq.all_slopes(x) for eq in problem.equations if eq.sense != EqSense.FREE}
+    values = [[result.duals[i] * grad[j] for i, grad in grads.items() if j in grad] for j in range(len(x))]
+    # Below this, a price is within what a stationary point can miss
+    noise = [max(1e-9, 1e-4 * max(map(abs, terms), default=0.0)) for terms in values]
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper
+            and (v.lower < x[v.col] < v.upper or abs(math.fsum(values[v.col])) <= noise[v.col])]
+    if not free:
+        return True
     active = _active_rows(problem, x)
     row, _, _ = _find_eliminable_obj_eq(problem)
     sign = 1 if problem.sense == ObjSense.MIN else -1
@@ -209,7 +220,12 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     rows = []
     for eq, _ in terms:
         if eq.row in active and eq.row != row:
-            grad = eq.all_slopes(x)
+            grad = grads[eq.row]
+            if eq.sense != EqSense.EQ:
+                size = _row_scale(eq, x, grad)
+                if (abs(accurate_residual(eq, x)[0]) > max(STRICT_TOLERANCE * min(1.0, size), 4 * math.ulp(size))
+                        or all(abs(result.duals[eq.row] * grad.get(j, 0.0)) <= noise[j] for j in free)):
+                    continue
             scale = max(abs(grad.get(j, 0.0)) for j in free) or 1.0
             rows.append([grad.get(j, 0.0) / scale for j in free])
     try:
