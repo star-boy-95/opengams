@@ -478,6 +478,7 @@ class GAMSRuntime:
         return self.run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
+        self._python_globals = program.python_globals
         self.ctx.title = program.title
         self.ctx.source = program.source
         self._modes = program.modes
@@ -2413,6 +2414,7 @@ class GAMSRuntime:
                     store, os.path.abspath(self.base_dir), scratch_dir(),
                     log=self._print, find_file=self._find_file, default_merge="merge",
                 )
+                self._session.share_globals(self._python_globals)
             elif self._session is None:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
             session = self._session

@@ -255,6 +255,7 @@ class PreprocessedSource:
     global_vars: dict[str, str] = field(default_factory=dict)
     values_read: dict[str, list[str]] = field(default_factory=dict)  # of each %variable%, without repetitions in a row
     loads: list[CompileLoad] = field(default_factory=list)
+    python_globals: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
@@ -1815,6 +1816,7 @@ class Preprocessor:
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
                                      default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
+            session.share_globals(self.result.python_globals)
             changed = session.run(action.body, self.env, args=args.strip())
             staged = session.outputs(action.items, bool(self.modes.get("ecimplicitload", True)))
 

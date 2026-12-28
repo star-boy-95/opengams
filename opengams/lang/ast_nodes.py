@@ -427,6 +427,7 @@ class Program(Node):
     modes: Optional[ModeLog] = None
     # Results of the compile phase that execution starts from
     loads: list[CompileLoad] = field(default_factory=list)
+    python_globals: dict[str, Any] = field(default_factory=dict, repr=False, compare=False)
     env: dict[str, Optional[str]] = field(default_factory=dict)
     labels: Callable[[], dict[str, str]] = dict
     values_read: dict[str, list[str]] = field(default_factory=dict)

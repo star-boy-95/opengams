@@ -278,5 +278,25 @@ class ContextStore:
     def names(self) -> list[str]:
         return symbol_names(self.ctx)
 
+    def embedded_dimension(self, name: str) -> Optional[int]:
+        """An unused declaration without a domain can still take its dimension from gams.set."""
+        ctx = self.ctx
+        if name in ctx.sets:
+            sym = ctx.sets[name]
+            if sym.domain or sym.elements:
+                return ctx.set_dimension(sym)
+            for table in (ctx.sets, ctx.params, ctx.vars, ctx.eqs):
+                if any(name in map(ctx.resolve_set_name, other.domain) for other in table.values()):
+                    return 1
+            return None
+        item = ctx.params.get(name) or ctx.vars.get(name) or ctx.eqs.get(name)
+        if item is None:
+            return None
+        if item.domain or item.always_scalar or name in ctx.assigned:
+            return ctx.dimension(item.domain)
+        if name in ctx.params and ctx.params[name].has_initial_data:
+            return 0
+        return None
+
     def symbol(self, name: str, records: bool = True) -> Optional[GdxSymbol]:
         return export_symbol(self.ctx, name, self.labels, records)

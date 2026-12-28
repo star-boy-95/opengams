@@ -251,6 +251,14 @@ class SymbolScanner:
         content = self.data[name]
         return None if content is None or any(content) else content.get((), 0.0)
 
+    def embedded_dimension(self, name: str) -> Optional[int]:
+        """A set used as a domain already has a dimension, even before its first record."""
+        dim = self.dimension(name)
+        if dim is None and self.kinds.get(name) == "set" and any(
+                name in map(self.resolve, domain) for domain in self.domains.values()):
+            return 1
+        return dim
+
     def dimension(self, name: str) -> Optional[int]:
         """Number of index positions, or None for a symbol declared without domain or data."""
         name = self.resolve(name)

@@ -783,6 +783,34 @@ class ExecuteTests(DataCase):
 
 
 class EmbeddedCodeTests(DataCase):
+    def test_flat_pair_in_unknown_set_is_two_keys(self):
+        ctx = self.run_gams("Set pairs;\n$onEmbeddedCode Python:\ngams.set('pairs', [('a','b')])\n$offEmbeddedCode pairs",
+                            allow_exec=True)
+        self.assertEqual(ctx.sets["pairs"].elements, [("a", "b")])
+
+    def test_set_used_as_domain_keeps_text(self):
+        for start, end in (("$onEmbeddedCode", "$offEmbeddedCode"), ("embeddedCode", "endEmbeddedCode")):
+            ctx = self.run_gams(f"Set i; Parameter p(i);\n{start} Python:\ngams.set('i', [('a','first')])\n{end} i\n",
+                                allow_exec=True)
+            self.assertEqual(ctx.sets["i"].element_descs, {("a",): "first"})
+
+    def test_inferred_dimensions_and_projection(self):
+        ctx = self.run_gams("Parameter p; Set j, pairs;\n$onEmbeddedCode Python:\n"
+                            "gams.set('p', [('a','b',3), ('c','d',4)])\ngams.set('pairs', [(('a','b'),'pair')])\n"
+                            "$offEmbeddedCode j<p.dim2\n", allow_exec=True)
+        self.assertEqual(ctx.params["p"].values, {("a", "b"): 3, ("c", "d"): 4})
+        self.assertEqual(ctx.sets["j"].members_1d(), ["b", "d"])
+        self.assertEqual(ctx.sets["pairs"].element_descs, {("a", "b"): "pair"})
+        with self.assertRaises(OpenGAMSError):
+            self.run_gams("Scalar p;\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n$offEmbeddedCode p", allow_exec=True)
+
+    def test_python_globals_across_sections(self):
+        ctx = self.run_gams("Parameter p;\n$onEmbeddedCode Python:\nn = 5\n$offEmbeddedCode\n"
+                            "$onEmbeddedCode Python:\ndef save(): gams.set('p', [('a', n)])\n$offEmbeddedCode\n"
+                            "embeddedCode Python:\nn += 1\nendEmbeddedCode\n"
+                            "embeddedCode Python:\nsave()\nendEmbeddedCode p\n", allow_exec=True)
+        self.assertEqual(ctx.params["p"].values, {("a",): 6})
+
     def test_compile_time_reads_and_writes_symbols(self):
         ctx = self.run_gams(
             "Set i; Set tag(*), pair(*,i); Scalar big;\n$gdxin data.gdx\n$load i\n$gdxin\n"

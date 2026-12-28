@@ -29,7 +29,7 @@ from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx import connect, transfer
 from opengams.gdx.exchange import LoadItem, select
-from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps, is_na
+from opengams.gdx.model import MAX_DIM, EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
 SV_EPS = 4.94066e-324
@@ -417,6 +417,18 @@ class ECGamsDatabase:
         merge = _choice(MergeType, mergeType)
         check = _choice(DomainCheckType, domCheck)
         info = _follow(symbolName, self._session._meta)
+        key = info.name.lower()
+        dimension = getattr(self._session.store, "embedded_dimension", None)
+        if key not in self._session._written and dimension and dimension(key) is None:
+            if isinstance(data, _Symbol):
+                dim = data.dimension
+            else:
+                if not isinstance(data, (numbers.Real, str, bytes)) and hasattr(data, "__iter__"):
+                    data = list(data)
+                dim = _infer_dimension(info.kind, data)
+            if not (int(info.kind == "set") <= dim <= MAX_DIM):
+                raise OpenGAMSError(f"gams.set('{info.name}'): invalid inferred dimension {dim}")
+            info = replace(info, dim=dim, domain=["*"] * dim)
         if isinstance(data, _Symbol):
             if (data.dimension, data._info.kind) != (info.dim, info.kind):
                 raise OpenGAMSError(f"cannot copy '{data.name}' into '{info.name}': type or dimension differs")
@@ -430,6 +442,18 @@ class ECGamsDatabase:
             None if merge == MergeType.DEFAULT else merge,
             None if check == DomainCheckType.DEFAULT else check,
         )
+
+
+def _infer_dimension(kind: str, data: Any) -> int:
+    """UG_EmbeddedCode, gams.set: only the first record determines an unknown dimension."""
+    if not isinstance(data, list) or not data or not isinstance(data[0], tuple):
+        return int(kind == "set")
+    record = data[0]
+    if record and isinstance(record[0], tuple):
+        return len(record[0])
+    if record and isinstance(record[-1], tuple):
+        return len(record) - 1
+    return len(record) - {"set": 0, "par": 1, "var": 5, "equ": 5}[kind]
 
 
 def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -> dict[Key, Any]:
@@ -460,6 +484,8 @@ def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -
             raise error(f"record {item!r} has {len(keys)} keys, the symbol has dimension {dim}")
         keys = tuple(map(map_keys, keys))
         if not all(isinstance(k, str) for k in keys):
+            if kind == "set" and keys and not isinstance(keys[-1], str):
+                raise error(f"set labels and explanatory text must be strings, got {item!r}; convert numbers with mapKeys=str")
             raise error(f"keys of {item!r} must be labels (str); convert numbers with mapKeys=str")
         if kind == "set":
             if len(rest) > 1 or (rest and not isinstance(rest[0], str)):
@@ -642,6 +668,13 @@ class EmbeddedPython:
             **{item.__name__: item for item in api},
         }
 
+    def share_globals(self, namespace: dict[str, Any]) -> None:
+        """All Python sections of a job share globals, including those captured by functions."""
+        if not namespace:
+            namespace.update(self._namespace)
+        namespace["gams"] = self._gams
+        self._namespace = namespace
+
     def _meta(self, name: str) -> Optional[GdxSymbol]:
         return self._written.get(name.lower()) or self.store.symbol(name, records=False)
 
@@ -670,7 +703,9 @@ class EmbeddedPython:
     def accept(self, name: str, symbol: GdxSymbol) -> None:
         """Raise if a symbol cannot take the records of another."""
         info = _follow(name, self._meta)
-        if (symbol.kind, symbol.dim) != (info.kind, info.dim) and (info.domain or info.kind != symbol.kind):
+        dimension = getattr(self.store, "embedded_dimension", None)
+        unknown = dimension and name.lower() not in self._written and dimension(name.lower()) is None
+        if symbol.kind != info.kind or (symbol.dim != info.dim and info.domain and not unknown):
             raise OpenGAMSError(f"cannot write '{symbol.name}' into '{info.name}': type or dimension differs")
 
     def write(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:

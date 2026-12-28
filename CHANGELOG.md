@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Declaring `Set i(i)` after `Set i(*)` no longer reports a circular domain.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
 - Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
+- Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record.
 
 ## [0.6.0] - 2026-12-28
 

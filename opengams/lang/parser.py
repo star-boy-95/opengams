@@ -244,6 +244,7 @@ class GAMSParser:
             source_map=self.pre.source_map,
             modes=self.pre.modes,
             loads=self.pre.loads,
+            python_globals=self.pre.python_globals,
             env=self.pre.env,
             values_read=self.pre.values_read,
             labels=self.pre.labels,
