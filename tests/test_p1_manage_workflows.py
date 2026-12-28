@@ -519,7 +519,7 @@ m.write('zero.gdx', symbols=['i', 'p'])
     @unittest.skipUnless(has("pandas", "numpy"), "pandas not installed")
     def test_dataframes(self):
         ctx = self.gams("""
-Parameter p(*,*);
+Set known / a, b, 1, 2 /; Parameter p(*,*);
 embeddedCode Python:
   import numpy as np, pandas as pd
   from gams import transfer as gt
