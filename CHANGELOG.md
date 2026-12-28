@@ -5,15 +5,13 @@ All notable changes to **OpenGAMS** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## 0.5.1 / Unreleased
+## [Unreleased]
 
 ### Fixed
 
 - An IPOPT or `auglag` result of a small nonlinear model (nonconstant objective, at most 16 variables and 500 equations) gets a local check in the model's own units. An accepted point can be replaced or refused when the check finds a better feasible point or a balance error that matters. Wrong points can still be accepted, for example where the possible gain is below 1e-9.
 - Some of these models that were refused are now solved, after further solves have confirmed the point. If the objective is flat along a direction that no constraint with a marginal excludes, the refusal stays.
 - When `iterlim` or `reslim` stops IPOPT's check for descent or one of its own retries (in other units, or with a scaled objective), the solve status says which limit it was. A retry made by the local check above only reports its extra iterations.
-
-## [Unreleased]
 
 ## [0.5.0] - 2026-12-28
 
