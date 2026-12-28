@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from operator import itemgetter
 from typing import Any, Callable, Iterable, Optional
 
+from opengams.errors import EvaluationError
 from opengams.gdx.model import EPS, Key, is_eps
 from opengams.ir import INF, VarType
 from opengams.lang import ast_nodes as ast
@@ -358,6 +359,26 @@ class _Levels:
 
     def fields(self) -> tuple[Field, ...]:
         return self.level, self.marginal, self.lower, self.upper, self.scale  # type: ignore[attr-defined]
+
+    @property
+    def discrete(self) -> bool:
+        return getattr(self, "var_type", None) in (VarType.BINARY, VarType.INTEGER)
+
+    def attribute(self, attr: str, line: int) -> str:
+        """The field behind ``.attr``: as in GDX, ``.prior`` of a discrete variable is stored where ``.scale`` is."""
+        if attr != "prior":
+            return attr
+        if not self.discrete:
+            raise EvaluationError(f"{self.name}.prior: only binary and integer variables have a branching priority", line)
+        return "scale"
+
+    def check_scale(self, records: Iterable[tuple[Key, float]], line: int) -> None:
+        """Only ``.prior`` may set or remove +INF on a discrete variable, which relaxes it."""
+        for key, value in records:
+            if self.discrete and math.inf in (value, self.scale[key]):  # type: ignore[attr-defined]
+                raise EvaluationError(
+                    f"{self.name}.scale: a binary or integer variable has no scale factor, and .prior = inf, "
+                    "which shares its place, relaxes it. Use .prior", line)
 
     def clear(self) -> None:
         for values in self.fields():

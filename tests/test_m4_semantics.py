@@ -835,6 +835,53 @@ Model m / all /;
         self.assertRegex(log, "(?i)scaleopt")
 
 
+class BranchingPriority(Case):
+    """UG_Variables: ".prior" of a discrete variable, which shares its place with ".scale"; +inf relaxes it."""
+
+    CAP = ("Binary Variable x; Variable z; Equations o, c;\no.. z =e= x;  c.. x =l= .5;  Model m / all /;\n"
+           "{head}\nSolve m using mip max z;\nScalar r;  r = x.l;")
+
+    def test_infinity_relaxes(self):
+        for head, expected in (("x.prior = inf;", 0.5), ("x.prior = inf;  x.prior = 1;", 0.0),
+                               ("x.prior = inf;  option clear = x.prior;", 0.0), ("x.prior = 3;  m.priorOpt = 1;", 0.0),
+                               ("x.scale = 5;", 0.0), ("Binary Variable x / prior inf /;", 0.5)):
+            with self.subTest(head=head):
+                self.expect(run(self.CAP.format(head=head)), r=expected)
+
+    def test_values_by_element(self):
+        ctx = run("Set i / a, b /;  Integer Variable x(i) / b.prior 4 /;  Variable z;  Equation o;\n"
+                  "o.. z =e= sum(i, x(i));  x.up(i) = 1.5;  x.prior('a') = inf;  Model m / all /;\n"
+                  "Solve m using mip max z;\nScalar r, a, b, s;  r = z.l;  a = x.prior('a');  b = x.prior('b');\n"
+                  "s = x.scale('b');  display x.prior;")
+        self.expect(ctx, r=2.5, a="INF", b=4.0, s=4.0)
+        self.assertEqual(ctx.displays[-1].data, {("a",): math.inf, ("b",): 4.0})
+
+    def test_gdx_keeps_it_in_the_field_of_scale(self):
+        for name in ("p.gdx", "p.ogdx.json"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run(f"Binary Variable x;  x.prior = inf;  execute_unload '{name}', x;", base_dir=tmp)
+                ctx = run(f"Binary Variable x;  execute_load '{name}', x;  Scalar r, s;  r = x.prior;\n"
+                          f"execute_load '{name}', s = x.prior;", base_dir=tmp)
+                self.expect(ctx, r="INF", s="INF")
+
+    def test_only_discrete_variables_have_it(self):
+        for text in ("Variable x;  x.prior = 1;", "Positive Variable x;  Scalar r;  r = x.prior;",
+                     "Variable x;  display x.prior;", "Variable x / prior 1 /;", "Equation e;  e.prior = 1;",
+                     "Variable x;  option kill = x.prior;"):
+            with self.subTest(text=text), self.assertRaisesRegex(EvaluationError, "branching priority"):
+                run(text)
+
+    def test_data_cannot_give_both(self):
+        with self.assertRaisesRegex(EvaluationError, "no scale factor"):
+            run("Binary Variable x / prior 2, scale 5 /;")
+
+    def test_scale_does_not_relax(self):
+        for text in ("x.scale = inf;", "Binary Variable x / scale inf /;", "x.prior = inf;  x.scale = 2;",
+                     "x.prior = inf;  option clear = x.scale;", "$ondotscale\nx = inf;"):
+            with self.subTest(text=text), self.assertRaisesRegex(EvaluationError, "Use .prior"):
+                run("Binary Variable x;\n" + text)
+
+
 # ---------------------------------------------------------------------------
 # 9. Solver names
 # ---------------------------------------------------------------------------
