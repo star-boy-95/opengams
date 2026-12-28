@@ -273,6 +273,18 @@ class BuiltinStoppingTests(unittest.TestCase):
                              "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; Model m/all/; Solve m using nlp min z;")
                 self.assertNotIn("after refinement", r.message)  # auglag itself takes the point with two such rows
 
+    @unittest.skipUnless(HAS_IPOPT, "requires IPOPT")
+    def test_an_idle_row_next_to_a_binding_equation_gives_no_curvature(self):
+        # With v=s, w=s², t=s³, y=t/2 and x=u=1+s⁶/2 the objective falls by 0.2497*s⁶
+        for idle in ("c..x+u=g=1.9999999999995+1e-8*sqr(v); e..x=g=0;",
+                     "c..x+u=g=1.9999999999995+1e-8*sqr(v); e..x+u=g=1.9999999999995+1e-8*sqr(v);",
+                     "c..x+u=g=1.9999999999997+1e-8*sqr(v); e..x+u=g=1.9999999999992+1e-8*sqr(v);"):
+            with self.subTest(idle=idle):
+                _, r = solve("Positive Variables x,u; Variables z,y,t,v,w; Equations o,b,h,g,c,e; "
+                             "o..z=e=1e16+0.0003*(x+u)+sqr(x-u)+sqr(y)-y*t; b..x+u=e=2+sqr(t); h..t=e=v*w; g..w=e=sqr(v); "
+                             f"{idle} x.l=1; u.l=1; v.lo=-1; v.up=1; option nlp=ipopt; Model m/all/; Solve m using nlp min z;")
+                self.assertFalse(r.is_optimal, r.message)
+
     def test_the_curvature_check_ends_with_the_time_limit(self):
         p = run_gams("Set i /1*250/; Variables x,v,z; Equations o,b,c(i); o..z=e=x+sqr(v); b..x=g=1; c(i)..x=g=1-1e-13*ord(i)/250; "
                      "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
