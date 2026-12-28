@@ -90,9 +90,6 @@ class BuiltinStoppingTests(unittest.TestCase):
             ("x.l=1e6; w.l=1; y.lo=-1e6; y.up=1e6;", "o.. z=e={}(sqr(y)-2*power(y,3)); b.. x+y=e=1e6; c.. w=g=sqr(y);"),
             ("x.lo=0; x.up=1;", "o.. z=e=-1*{}sqr(y); b.. y=e=sqr(x); c.. y=g=0.25*x;"),
             ("x.lo=-1; x.up=1;", "o.. z=e={}(sqr(y)*(1e-6-y)+1000)-({}1000); b.. y=e=sqr(x); c.. w=e=0;"),
-            ("x.lo=0; x.up=1; y.l=1;", "o.. z=e={}(y-1-sqr(x)-power(max(0,x-0.1),4)); b.. y=e=1+sqr(x); c.. w=e=0;"),
-            ("x.lo=0; x.up=1; y.l=1;", "o.. z=e={}(y-1-sqr(x)-power(max(0,x-0.124),4)); b.. y=e=1+sqr(x); c.. w=e=0;"),
-            ("x.lo=0; x.up=1; y.l=1000;", "o.. z=e={}(y-1000-sqr(x)-power(max(0,x-0.06),4)); b.. y=e=1000+sqr(x); c.. w=e=0;"),
         ):
             for sense, sign in (("min", ""), ("max", "-")):
                 with self.subTest(equations=equations, sense=sense):
@@ -100,6 +97,15 @@ class BuiltinStoppingTests(unittest.TestCase):
                                  f"Model m/all/; Solve m using nlp {sense} z;", "auglag")
                     self.assertTrue(r.is_optimal, r.message)
                     self.assertEqual(r.objective_value, 0)
+
+    def test_a_gain_beyond_a_threshold_does_not_refute_a_flat_minimum(self):
+        for level_, threshold in ((1, 0.1), (1, 0.124), (1000, 0.06)):
+            for sense, sign in (("min", ""), ("max", "-")):
+                with self.subTest(threshold=threshold, sense=sense):
+                    _, r = solve(f"Variables z,x,y; Equations o,b; o.. z=e={sign}(y-sqr(x)-power(max(0,x-{threshold}),4)); b.. y=e={level_}+sqr(x); "
+                                 f"x.lo=0; x.up=1; y.l={level_}; Model m/all/; Solve m using nlp {sense} z;", "auglag")
+                    self.assertTrue(r.is_optimal, r.message)
+                    self.assertEqual(abs(r.objective_value), level_)
 
     def test_the_rounding_left_in_a_constraint_is_no_descent(self):
         for relation in ("=g=", "=e="):
