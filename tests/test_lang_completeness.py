@@ -910,6 +910,11 @@ execute_load '{gdx_path.name}', p(ab, c<);
 
 
 class MatchingOperatorTests(LangCompletenessCase):
+    def test_self_domain_after_universe(self):
+        ctx = self.run_gams("Set i(*), j(*) /a/; Parameter p(i); Set i(i) /b/;\n$onMulti\nSet j(j) /c/;")
+        self.assertEqual(ctx.sets["i"].members_1d(), ["b"])
+        self.assertEqual(ctx.sets["j"].members_1d(), ["a", "c"])
+
     def test_set_param_and_table_matching_operator(self) -> None:
         src = """
 Set s1 / (a, b):(1, 2) /;

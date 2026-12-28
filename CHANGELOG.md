@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
+- Declaring `Set i(i)` after `Set i(*)` no longer reports a circular domain.
 
 ## [0.6.0] - 2026-12-28
 
