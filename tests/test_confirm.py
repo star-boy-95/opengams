@@ -3,14 +3,18 @@
 from __future__ import annotations
 
 import importlib.util
+import math
 import random
+import threading
+import time
 import unittest
 from dataclasses import replace
 from unittest import mock
 
 from opengams.ir import ModelStatus, OptimizationProblem, SolveResult, SolveStatus, verify_primal_feasibility
 from opengams.lang.runtime import GAMSRuntime
-from opengams.solvers import confirm
+from opengams.solvers import confirm, ipopt
+from opengams.solvers.base import lock_deadline
 from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import solve_problem
 
@@ -162,6 +166,36 @@ class ProofTests(unittest.TestCase):
         result = confirm.confirm_result(problem, far, 0.0)
         self.assertEqual((result.model_status, result.iterations), (ModelStatus.LOCALLY_OPTIMAL, 100))
         self.assertLess(abs(result.objective_value), 1e-30)
+
+    def test_rounding_the_targets_counts_against_the_tolerance(self):
+        # In floats, 3*x misses 1e12 by 1/16384. At a weight of 100 that costs 3.7e-7, and at 1 too little to count.
+        source = "Variables x, z; Equation o; o.. z =e= {}*sqr(3*x - 1e12); Model m /all/; Solve m using NLP min z;"
+        self.assertIsNone(self.at(source.format(100)))
+        self.assertIsNotNone(self.at(source.format(1)))
+
+    def test_a_retry_waits_for_another_solve_only_within_the_time_limit(self):
+        problem = instantiate("Variables z,x; Equation e; e.. z =e= sqr(x-3); Model m /all/; solve m using nlp min z;")
+        busy, done = threading.Event(), threading.Event()
+
+        def other() -> None:
+            with ipopt._LOCK:
+                busy.set()
+                done.wait(30)
+
+        thread = threading.Thread(target=other)
+        thread.start()
+        try:
+            busy.wait(30)
+            started = time.perf_counter()
+            with self.assertRaises(TimeoutError):
+                confirm._solve_sharply(problem, [0.0, 1.0], True, 10, started + 0.3)
+            self.assertLess(time.perf_counter() - started, 5)
+        finally:
+            done.set()
+            thread.join()
+        self.assertEqual(lock_deadline.get(), math.inf)
+        with ipopt._LOCK:  # free again, with no limit
+            pass
 
     def test_rows_with_an_exact_point_are_not_read_as_dependent(self):
         """The targets miss b by 9e-16 only, but the only point that keeps a and b exactly is another one."""

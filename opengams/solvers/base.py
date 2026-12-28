@@ -166,8 +166,13 @@ def import_in_thread(name: str) -> Any:
     return module
 
 
+lock_deadline: contextvars.ContextVar[float] = contextvars.ContextVar("lock_deadline", default=float("inf"))
+
+
 class InterruptibleLock(_thread.RLock):  # type: ignore[misc]
     """A lock for solves. Ctrl-C ends the wait for it, also on Windows, and does not leave it locked.
+
+    The wait ends with a TimeoutError at ``lock_deadline``, in the time of ``time.perf_counter``.
 
     ``__exit__`` is that of RLock, in C: no interrupt can get in before it releases.
     """
@@ -175,8 +180,10 @@ class InterruptibleLock(_thread.RLock):  # type: ignore[misc]
     def __enter__(self) -> bool:  # type: ignore[override]
         nested = self._is_owned()  # type: ignore[attr-defined]
         try:
-            while not self.acquire(timeout=0.2):
-                pass
+            deadline = lock_deadline.get()
+            while not self.acquire(timeout=max(0.0, min(0.2, deadline - time.perf_counter()))):
+                if time.perf_counter() >= deadline:
+                    raise TimeoutError
         except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
             if self._is_owned() and not nested:  # type: ignore[attr-defined]
                 self.release()

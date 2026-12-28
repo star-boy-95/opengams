@@ -16,7 +16,7 @@ from typing import Any, Mapping, Optional, Union
 
 from opengams.ir import EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, SolveResult, SolveStatus
 from opengams.lang.ad import NLBinOp, NLConst, NLNode, NLUnaryOp, NLVar
-from opengams.solvers.base import import_in_thread, interruptible
+from opengams.solvers.base import import_in_thread, interruptible, lock_deadline
 
 _SECONDS, _SHARE = 30.0, 0.05  # a proof may take this share of the time the solve took, but always this long
 _SECONDS_PER_TERM = 2e-5  # that one takes on a slow machine
@@ -502,7 +502,8 @@ def _at_targets(model: _Model, points: tuple[list[float], ...], deadline: float)
     for point in points:
         if len(point) != len(model.variables) or not all(map(math.isfinite, point)):
             return None  # the solver ended with an error
-        x = [Fraction(float(targets.get(col, value))) for col, value in enumerate(model.bounded(point))]
+        best = [targets.get(col, value) for col, value in enumerate(model.bounded(point))]
+        x = [Fraction(float(value)) for value in best]
         sizes = {index: abs(row.constant) + sum(abs(c * x[col]) for col, c in row.slopes.items()) for index, row in model.rows.items()}
         if not all(v.lower <= value <= v.upper for v, value in zip(model.variables, x)) or any(
             row.violation(x) > min(Fraction(1, 10**13), 2 * _ROUNDING * sizes[index]) for index, row in model.rows.items()
@@ -513,7 +514,7 @@ def _at_targets(model: _Model, points: tuple[list[float], ...], deadline: float)
         except _Unproven:
             continue
         if all(abs(value - near) <= abs(near) / 10**6 for value, near in zip(exact, x)):
-            return _Proof(x, model.tolerance(x), {}, {})
+            return _Proof(best, model.tolerance(best), {}, {})  # what rounding the targets costs counts against the tolerance
     return None
 
 
@@ -551,11 +552,16 @@ def _solve_sharply(
         sharp.update(options)
     counted = replace(ipopt._in_units(problem, start, sizes), options={
         **problem.options, "iterlim": iterations, "ipopt_options": sharp})
-    with ipopt._lock():
-        if time.perf_counter() >= deadline:
-            raise _Unproven
-        session = ipopt._Session(counted, deadline)
-        run = session._run(np.array([v.initial for v in counted.variables]), 0.0, local)
+    waiting = lock_deadline.set(deadline)  # for another solve
+    try:
+        with ipopt._lock():
+            lock_deadline.set(math.inf)
+            if time.perf_counter() >= deadline:
+                raise _Unproven
+            session = ipopt._Session(counted, deadline)
+            run = session._run(np.array([v.initial for v in counted.variables]), 0.0, local)
+    finally:
+        lock_deadline.reset(waiting)
     return [float(value) * sizes.get(col, 1.0) for col, value in enumerate(run.x)], run.iterations
 
 
