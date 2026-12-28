@@ -709,18 +709,13 @@ $gdxin
         self.assertEqual(ctx_b.sets["i"].elements, [("p1",), ("p2",)])
         self.assertEqual(ctx_b.sets["j"].elements, [("m1",), ("m2",)])
 
-        # Form C: runtime execute_load with declared d(i<, j<) and inline execute_load d(i<, j<)
-        ctx_c = self.run_gams(
-            f"""
-Set i, j, i2, j2;
-Parameter d(i<, j<), d2(i2, j2);
-execute_load '{gdx_path.name}', d, d2(i2<, j2<)=d;
-"""
-        )
-        self.assertEqual(ctx_c.sets["i"].elements, [("p1",), ("p2",)])
-        self.assertEqual(ctx_c.sets["j"].elements, [("m1",), ("m2",)])
-        self.assertEqual(ctx_c.sets["i2"].elements, [("p1",), ("p2",)])
-        self.assertEqual(ctx_c.sets["j2"].elements, [("m1",), ("m2",)])
+        # At execution time a load can use existing members, but cannot create them.
+        for decl, item in (("d(i<,j<)", "d"), ("d(i,j)", "d(i<,j<)")):
+            with self.assertRaisesRegex(OpenGAMSError, "implicit set"):
+                self.run_gams(f"Set i,j; Parameter {decl}; execute_load 'imp.gdx', {item};")
+        ctx = self.run_gams("Set i /p1/, j /m1/; Parameter d(i<,j<); execute_load 'imp.gdx', d;")
+        self.assertEqual(ctx.params["d"].values, {("p1", "m1"): 2.5})
+        self.assertEqual(ctx.sets["i"].elements, [("p1",)])
 
     def test_implicit_set_error_cases(self) -> None:
         # Undeclared set
@@ -787,27 +782,12 @@ $gdxin
         self.assertEqual(ctx_ct_inline.sets["j"].elements, [("x",)])
         self.assertEqual(ctx_ct_inline.params["p"].values, {("a", "x"): 1.0})
 
-        # Runtime execute_load with declared p(i, j<) and inline p2(i, j2<)=p
-        ctx_rt = self.run_gams(
-            f"""
-Set i / a /, j, j2;
-Parameter p(i, j<), p2(i, j2);
-execute_load '{gdx_path.name}', p, p2(i, j2<)=p;
-"""
-        )
-        self.assertEqual(ctx_rt.sets["j"].elements, [("x",)])
-        self.assertEqual(ctx_rt.params["p"].values, {("a", "x"): 1.0})
-        self.assertEqual(ctx_rt.sets["j2"].elements, [("x",)])
-        self.assertEqual(ctx_rt.params["p2"].values, {("a", "x"): 1.0})
-
-        # Strict execute_loadDC rejects 'bad.y' without mutating j
+        # A strict run-time load checks the existing domain without changing it.
         rt = GAMSRuntime(base_dir=str(self.dir))
-        rt.run_source("Set i / a /, j; Parameter p(i, j<);")
+        rt.run_source("Set i / a /, j / x /; Parameter p(i, j<);")
         with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
-            rt.run_source(
-                f"Set i / a /, j; Parameter p(i, j<); execute_loadDC '{gdx_path.name}', p;"
-            )
-        self.assertEqual(rt.ctx.sets["j"].elements, [])
+            rt.run_source("execute_loadDC 'leak.gdx', p;")
+        self.assertEqual(rt.ctx.sets["j"].elements, [("x",)])
 
     def test_compile_time_implicit_set_after_multidim_domain(self) -> None:
         from opengams.lang.preprocessor import Preprocessor
@@ -861,19 +841,9 @@ $gdxin
             {("a1", "b1", "c1"): 10.0, ("a2", "b2", "c2"): 20.0},
         )
 
-        # Runtime execute_load 'f.gdx', p(ab, c<)
-        ctx_rt = self.run_gams(
-            f"""
-Set a / a1, a2 /, b / b1, b2 /, ab(a, b) / a1.b1, a2.b2 /, c;
-Parameter p(ab, c);
-execute_load '{gdx_path.name}', p(ab, c<);
-"""
-        )
-        self.assertEqual(ctx_rt.sets["c"].elements, [("c1",), ("c2",)])
-        self.assertEqual(
-            ctx_rt.params["p"].values,
-            {("a1", "b1", "c1"): 10.0, ("a2", "b2", "c2"): 20.0},
-        )
+        with self.assertRaisesRegex(OpenGAMSError, "implicit set"):
+            self.run_gams("Set a / a1, a2 /, b / b1, b2 /, ab(a, b) / a1.b1, a2.b2 /, c; "
+                          f"Parameter p(ab, c); execute_load '{gdx_path.name}', p(ab, c<);")
 
     def test_failed_deferred_data_rolls_back_implicit_set(self) -> None:
         cases = [
@@ -908,6 +878,10 @@ execute_load '{gdx_path.name}', p(ab, c<);
 
 
 class MatchingOperatorTests(LangCompletenessCase):
+    def test_self_domain_after_universe_checks_membership(self):
+        with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+            self.run_gams("Set i(*); Set i(i) /a/; Scalar r; r=i('zz');")
+
     def test_self_domain_after_universe(self):
         ctx = self.run_gams("Set i(*), j(*) /a/; Parameter p(i); Set i(i) /b/;\n$onMulti\nSet j(j) /c/;")
         self.assertEqual(ctx.sets["i"].members_1d(), ["b"])

@@ -277,6 +277,7 @@ class ModelDeclItem(Node):
 @dataclass
 class ModelDecl(Statement):
     items: list[ModelDeclItem] = field(default_factory=list)
+    all_equations: Optional[list[str]] = None  # declaration order when the model list is applied later
 
 
 @dataclass

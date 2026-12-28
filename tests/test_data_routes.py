@@ -277,7 +277,7 @@ class ConsistentTest(LoadCase):
     def test_several_symbols_that_fill_a_set(self):
         self.write("Parameter q(*) / c 3, a 4 /, p(*) / b 1 /; Set t(*) / c /;", "p, q, t")
         for file in ("data.gdx", "data.json"):
-            for load in (f"execute_load '{file}', t, p, q;", f"execute_loaddc '{file}', t, p, q;", f"\n$gdxin {file}\n$loadr t p q\n"):
+            for load in (f"\n$gdxin {file}\n$loadr t p q\n", f"\n$gdxin {file}\n$onMulti\n$load t p q\n"):
                 with self.subTest(load=load):
                     ctx = self.run_gams(f"Set s; Set t(s); Parameter p(s<), q(s<); {load} execute_unload 'out.json'; execute_loaddc 'out.json';")
                     self.assertEqual((sorted(ctx.sets["s"].elements), ctx.sets["t"].elements), ([("a",), ("b",), ("c",)], [("c",)]))
@@ -294,12 +294,12 @@ class ConsistentTest(LoadCase):
         self.write("Parameter p(*) / a 1 /, q(*) / b 2 /;", "p, q")
         head = "Singleton Set s; Parameter p(s<), q(s<);\n"
         for file in ("data.gdx", "data.json"):
-            for source, message in ((f"{head}execute_load '{file}', p, q;", "more than one element"),
+            for source, message in ((f"{head}execute_load '{file}', p, q;", "implicit set"),
                                     (f"{head}$gdxin {file}\n$loadr p q\n", "more than one element"),
-                                    (f"{head}option strictSingleton = 0; execute_loaddc '{file}', p, q;", "Domain violation loading 'q'")):
+                                    (f"{head}option strictSingleton = 0; execute_loaddc '{file}', p, q;", "implicit set")):
                 with self.subTest(source=source), self.assertRaisesRegex(OpenGAMSError, message):
                     self.run_gams(source)
-            for source in (f"{head}option strictSingleton = 0; execute_load '{file}', p, q;",
+            for source in (f"{head}option strictSingleton = 0; execute_load '{file}', s<p.dim1, p, q;",
                            f"$offStrictSingleton\n{head}$gdxin {file}\n$loadr p q\n"):
                 with self.subTest(source=source):
                     ctx = self.run_gams(source + "\nexecute_unload 'out.json'; execute_loaddc 'out.json';")
@@ -318,6 +318,10 @@ class ConsistentTest(LoadCase):
                 for load in ("execute_load", "execute_loaddc", "$load", "$loaddc", "$loadr", "$loadm"):
                     call = f"\n$gdxin {file}\n{load} {item}\n" if load[0] == "$" else f"{load} '{file}', {item};"
                     with self.subTest(declared=declared, file=file, load=load):
+                        if load.startswith("execute"):
+                            with self.assertRaisesRegex(OpenGAMSError, "implicit set"):
+                                self.run_gams(declared + call)
+                            continue
                         ctx = self.run_gams(declared + call)
                         self.assertEqual({name: "".join(label for label, in ctx.sets[name].elements) for name in filled}, filled)
                         for name in item.replace(" ", "").split("("):  # nothing is dropped from the symbols, either
@@ -327,7 +331,7 @@ class ConsistentTest(LoadCase):
     def test_sets_that_would_filter_each_other(self):
         self.write("Parameter p(*,*) / a.x 1 /, q(*,*) / b.x 1 /;", "p, q")
         for load in ("execute_load 'data.gdx', p, q;", "\n$gdxin data.gdx\n$loadr p q\n"):
-            with self.subTest(load=load), self.assertRaisesRegex(OpenGAMSError, "depend on each other"):
+            with self.subTest(load=load), self.assertRaisesRegex(OpenGAMSError, "implicit set" if load.startswith("execute") else "depend on each other"):
                 self.run_gams(f"Set i, j; Parameter p(i,j<), q(i<,j); {load}")
 
     def test_a_new_symbol_over_a_set_of_another_dimension(self):
@@ -443,7 +447,7 @@ class SingletonOrderTest(LoadCase):
             f"{before}{head}; Parameter q(ii<);\n$gdxin data.gdx\n$load q\n",
             f"{head}; {now} execute_load 'data.gdx', ii=x;",
             f"{head}; {now} execute_load 'data.json', ii=x;",
-            f"{head}; Parameter q(ii<); {now} execute_load 'data.gdx', q;",
+            f"{head}; Parameter q(ii<); {now} execute_load 'data.gdx', ii=x, q;",
         ):
             with self.subTest(source=source):
                 self.assertEqual(self.run_gams(source).sets["ii"].elements, [("1",)])

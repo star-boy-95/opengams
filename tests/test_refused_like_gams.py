@@ -618,6 +618,32 @@ class AttributeDataTests(Case):
                     self.assertTrue(is_eps(symbol.marginal["c",]))
         self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
 
+    def test_clear_equation_restores_type_bounds(self):
+        for sense, expected in (("l", (-float("inf"), 0)), ("g", (0, float("inf")))):
+            ctx = self.run_source(f"Variable x; Equation e /lo -2, up 7, m 3/; e.. x ={sense}= 1; "
+                                  "Scalar a,b; a=e.lo; b=e.up;\n$clear e\n")
+            self.assertEqual(tuple(ctx.params[n].get(()) for n in "ab"), expected)
+            self.assertEqual(ctx.eqs["e"].marginal, {})
+
+    def test_priority_relaxes_only_later_solves(self):
+        solve = "solve m using mip max z;"
+        source = ("Binary Variable x; Variable z; Equations obj, cap; obj.. z =e= x; cap.. x =l= .5; "
+                  f"Model m /all/; {solve} x.prior=inf; {solve} x.prior=2; {solve}")
+        self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [0, 0.5, 0])
+
+    def test_equation_bounds_before_solve(self):  # vardat01
+        inf = float("inf")
+        for sense, bounds in (("l", (-inf, 0)), ("g", (0, inf)), ("e", (0, 0)), ("n", (-inf, inf))):
+            with self.subTest(sense=sense), tempfile.TemporaryDirectory() as folder:
+                ctx = GAMSRuntime(base_dir=folder).run_source(
+                    f"Variable x; Equation w /l 5/; w.. x ={sense}= 10; Scalars a,b; a=w.lo; b=w.up; "
+                    "display w.lo,w.up; execute_unload 'w.gdx', w; w.lo = -2; w.up = 3;")
+                self.assertEqual(tuple(ctx.params[n].get(()) for n in "ab"), bounds)
+                self.assertEqual(tuple(d.data for d in ctx.displays), bounds)
+                with GdxFile(Path(folder, "w.gdx")) as gdx:
+                    self.assertEqual(gdx.load("w").records[()][2:4], bounds)
+                self.assertEqual(ctx.eqs["w"].bounds(()), (-2, 3))
+
     def test_data_of_an_equation_start_the_solve(self):
         source = "Variables x, z / fx 3 /; Equation e 'rule' / l 3, m -9, up 0 /; e.. x =g= z; Scalar r; r = e.l + e.m + z.lo + z.up;"
         self.assertEqual(self.value(source), 0)
@@ -760,12 +786,19 @@ class AttributeDataTests(Case):
                                          [8, expected, expected])
                         self.assertEqual(ctx.solves[-1].result.objective_value, expected)
 
-    def test_variable_data_follow_assignments(self):
+    def test_multir_replaces_variable_lists_and_tables(self):
+        ctx = self.run_source("Set i /a,b,c/; Variable v(i) /#i.l 3/; Variable Table w(i)\n"
+                              "   l\na  1\nb  2\nc  3;\n$onMultiR\nVariable v(i) /c.l 3/; "
+                              "Variable Table w(i)\n   l\nb  2;")
+        self.assertEqual(ctx.vars["v"].level, {("c",): 3})
+        self.assertEqual(ctx.vars["w"].level, {("b",): 2})
+
+    def test_variable_data_precede_assignments(self):
         for mode in ("$onMulti", "$onMultiR"):
             with self.subTest(mode=mode):
-                head = f"Variable x /lo 3/; x.l = 5;\n{mode}\n"
+                head = f"Positive Variable x /lo 3/; x.l = 5;\n{mode}\n"
                 self.assertEqual(self.value(head + "Variable x /lo 4/; Scalar r; r = x.l + x.lo;"), 9)
-                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"), 5)
+                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"), 8 if mode == "$onMulti" else 5)
 
     def test_late_data_do_not_change_an_earlier_solve(self):
         for mode in ("$onMulti", "$onMultiR"):
@@ -794,17 +827,17 @@ class AttributeDataTests(Case):
                                   f"{decl.format(1)}\nsolve m using lp min x;")
                         self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 1])
 
-    def test_late_attributes_do_not_bypass_parameter_order_check(self):
+    def test_late_attributes_and_parameter_data_precede_assignment(self):
         for mode in ("$onMulti", "$onMultiR"):
             for extra in ("", "Variable x /l 1/;", "Equation e /m 1/;"):
                 with self.subTest(mode=mode, extra=extra):
                     source = f"Variable x; Equation e; Parameter p; p = 5;\n{mode}\nParameter p /2/; {extra}"
-                    self.refused(source, "follows an assignment", line=3)
+                    self.assertEqual(self.value(source, "p"), 5)
 
-    def test_late_attributes_do_not_move_implicit_set_data(self):
+    def test_late_attributes_fill_implicit_sets_before_assignment(self):
         source = ("Set i; Variable x(i<) /a.l 1/; Scalar r; r = card(i); x.l('a') = 5;\n"
                   "$onMulti\nVariable x(i) /a.l 2, b.l 3/; r = 100*r + 10*card(i) + sum(i,x.l(i));")
-        self.assertEqual(self.value(source), 125)
+        self.assertEqual(self.value(source), 228)
 
     def test_late_type_sets_the_defaults_before_data(self):
         source = ("Variable x; Scalar q; q = 1; Integer Variable x /lo -inf/; "
@@ -812,10 +845,10 @@ class AttributeDataTests(Case):
         ctx = self.run_source(source)
         self.assertEqual(ctx.vars["x"].lower[()], float("-inf"))
         self.assertEqual(ctx.solves[0].result.objective_value, -5)
-        self.assertEqual(self.value("Variable x; Scalar r; r = 1; Integer Variable x; r = x.lo; Variable x /lo 3/;"), 0)
+        self.assertEqual(self.value("Variable x; Scalar r; r = 1; Integer Variable x; r = x.lo; Variable x /lo 3/;"), 3)
 
     def test_late_data_supply_the_domain(self):
-        self.assertEqual(self.value("Set i /a/; Variable x; Scalar r; r = x.l('a'); Variable x(i) /a.l 3/;"), 0)
+        self.assertEqual(self.value("Set i /a/; Variable x; Scalar r; r = x.l('a'); Variable x(i) /a.l 3/;"), 3)
         for kind in ("Variable", "Equation"):
             for split in (False, True):
                 with self.subTest(kind=kind, split=split):
@@ -840,13 +873,13 @@ class AttributeDataTests(Case):
         source = ("Set i /a/; Variable x(i); Scalar r; r = x.l('a');\n"
                   "$onMulti\nSet i /b/; Variable x(i) /b.l 3/; Variable x(i) /a.l 4/; "
                   "r = 100*r + sum(i,x.l(i));")
-        self.assertEqual(self.value(source), 7)
+        self.assertEqual(self.value(source), 407)
 
     def test_late_attributes_keep_data_order(self):
         source = ("Scalar r; r = 0; Variable x /lo 3, up 7/; x.l = x.lo;\n"
                   "$onMulti\nVariable x /lo 4/;\n$onMultiR\nVariable x /lo 6, up 9/;\n"
                   "$onMulti\nVariable x /up 8/;\n$offMulti\nr = x.l + x.up;")
-        self.assertEqual(self.value(source), 11)
+        self.assertEqual(self.value(source), 14)
 
     def test_loop_and_include_keep_their_order(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -855,8 +888,8 @@ class AttributeDataTests(Case):
                       "loop(i, x.l = d + x.lo; r(i) = x.l;);\n$onMulti\n$include more.inc\n"
                       "Scalar d /1/; Scalar t; t = x.l;")
             ctx = GAMSRuntime(base_dir=folder).run_source(source)
-            self.assertEqual(ctx.params["r"].values, {("a",): 1, ("b",): 1})
-            self.assertEqual(ctx.params["t"].get(()), 2)
+            self.assertEqual(ctx.params["r"].values, {("a",): 4, ("b",): 4})
+            self.assertEqual(ctx.params["t"].get(()), 4)
 
     def test_nested_models_keep_replacements_in_order(self):
         for models in ("Model m /b/; Model k /m/;", "Models m /b/, n /b/; Model k /n/;"):
@@ -864,6 +897,19 @@ class AttributeDataTests(Case):
                 source = ("Variable z; Equations a,b; a.. z =e= 1; b.. z =e= 3; Model m /a/; z.l = 1;\n"
                           f"$onMultiR\n{models}\nVariable z /lo 0/; solve k using lp min z;")
                 self.assertEqual(self.run_source(source).solves[0].result.objective_value, 3)
+
+    def test_data_do_not_move_a_model_replacement(self):
+        source = ("Variable z; Equation a; a.. z =e= 1; Model m /all/; solve m using lp min z;\n"
+                  "$onMultiR\nEquation b; b.. z =e= 3; Model m /all - a/; Equation c; c.. z =e= 5; "
+                  "Scalar r /2/; solve m using lp min z;")
+        self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [1, 3])
+
+    def test_variable_load_after_redeclaration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            GAMSRuntime(base_dir=folder).run_source("Variable x; x.l=7; execute_unload 'x.gdx',x;")
+            source = ("Variable x; Scalar a; a=x.l;\n$onMulti\nVariable x /l 2/;\n"
+                      "$gdxIn x.gdx\n$load x\n$gdxIn\n")
+            self.assertEqual(GAMSRuntime(base_dir=folder).run_source(source).params["a"].get(()), 7)
 
     def test_data_do_not_move_an_equation_replacement(self):
         source = ("Variable z; Equation e; e.. z =e= 1; Model m /all/; solve m using lp min z;\n"
@@ -923,13 +969,13 @@ class EmbeddedCodeTests(Case):
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
 
-    def test_unlisted_output_defines_its_domain(self):
+    def test_execution_time_output_cannot_define_its_domain(self):
         for outputs in ("", "q", "q p"):
             with self.subTest(outputs):
                 source = ("Set i; Parameter p(i<); Scalar q;\nEmbeddedCode Python:\n"
                           "gams.set('P', [('a', 3), ('b', 5)])\ngams.set('q', [1])\n"
                           f"endEmbeddedCode {outputs}\nScalar r; r = sum(i, p(i)) + card(i);")
-                self.assertEqual(self.value(source), 10)
+                self.refused(source, "implicit set 'i'" if "p" in outputs else "Set 'i'")
 
     def test_implicit_loading_switched_off(self):
         off = "$offECImplicitLoad", "option ECImplicitLoad = off;"
@@ -999,15 +1045,15 @@ class ImplicitSetTests(Case):
                         f"$onMulti\nSet j; Parameter b(j<) / m 5 /;\n$gdxIn z.gdx\n{load}\n$gdxIn\ndisplay j;")
                     self.assertEqual(found.params["b"].values, {("n",): 2, ("o",): EPS})
 
-    def test_load_applies_only_at_first_declaration(self):
+    def test_load_applies_in_data_statement_order(self):
         with tempfile.TemporaryDirectory() as folder:
             write_gdx(Path(folder, "z.gdx"), [GdxSymbol("p", "par", 1, domain=["*"], records={("a",): 2.0, ("b",): 0.0})])
             data, load = "Parameter p(*) / a 1, b 5 /;\n", "$gdxIn z.gdx\n$load p\n$gdxIn\n"
             declare = "Parameter p(*);\n"
             for source, expected in ((data + load, {("a",): 2}),
-                                     (declare + data + load, {("a",): 1, ("b",): 5}),
+                                     (declare + data + load, {("a",): 2}),
                                      (declare + load + data, {("a",): 1, ("b",): 5}),
-                                     (declare + data + load + "Parameter p(*) / b 7 /;", {("a",): 1, ("b",): 7})):
+                                     (declare + data + load + "Parameter p(*) / b 7 /;", {("a",): 2, ("b",): 7})):
                 with self.subTest(source):
                     found = GAMSRuntime(base_dir=folder).run_source("$onMulti\n" + source + "\ndisplay p;")
                     self.assertEqual(found.params["p"].values, expected)
@@ -1057,6 +1103,14 @@ class ImplicitSetTests(Case):
     def test_second_declaration(self):  # test library, implset1
         self.refused("Set i, p(i);\nSet p(i<) / a /;", "already declared over (i)", "Write p(i<)", line=2)
 
+    def test_literal_in_a_set_over_itself(self):  # domain01
+        head = "Set i(i) /i1/, j /j1/; Alias(i,ii); Parameter p(j);\n"
+        for name in ("i", "ii"):
+            self.refused(head + f"p(j)${name}('j1') = 1;", "Domain violation", "'j1'", line=2)
+        self.assertEqual(self.value(head + "Scalar r; r = i('i1');"), 1)
+        self.assertEqual(self.value(head + "$onUni\nScalar r; r = i('j1');"), 0)
+        self.assertEqual(self.value("Set i(*) /i1/; Scalar r; r = i('j1');"), 0)
+
     def test_set_over_itself(self):  # test library, domain01
         self.refused("Set i(i) / i1 /, j / j1 /; Parameter p(j);\np(j)$i(j) = 1;", "Domain violation", "error 171", line=2)
         self.assertEqual(self.value("Set i(i) / i1 /, k(i) / i1 /; Scalar r; r = sum(k, 1$i(k)) + sum(i, 1$i(i));"), 2)
@@ -1067,11 +1121,6 @@ class ImplicitSetTests(Case):
                        "Set i; Parameter p(i<);\nParameter p(i) / a 1, b 2 /;"):
             with self.subTest(source):
                 self.assertEqual(self.value(source + " Scalar r; r = card(i);"), 2)
-        for before, load in (("d(i<,j<)", "d"), ("d(i,j)", "d(i<,j<)")):  # an extension of OpenGAMS
-            with self.subTest(load):
-                self.assertEqual(self.value(
-                    "Set a / a1, a2 /, b / b1 /; Parameter q(a,b); q(a,b) = 1; execute_unload 'x', q=d;\n"
-                    f"Set i, j; Parameter {before}; execute_load 'x', {load};\nScalar r; r = 10*card(i) + sum((i,j), d(i,j));"), 22)
 
 
 if __name__ == "__main__":

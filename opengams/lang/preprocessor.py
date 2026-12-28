@@ -208,7 +208,8 @@ class CompileLoad:
     symbol: GdxSymbol
     replace: bool
     line: int  # after which it stands
-    after_data: bool = False  # preserve earlier data expansions before replacing or clearing
+    clear: bool = False
+    equation_defaults: Optional[dict[Key, dict[str, float]]] = None
 
 
 @dataclass
@@ -1514,7 +1515,7 @@ class Preprocessor:
             if reduces and self.modes.get("multi") != "r":
                 self._fail(f"$clear: {target!r} is a domain set with dependent data; use $onMultiR")
             table.clear(target)
-            self.result.loads.append(CompileLoad(target, symbol, True, len(self.out), after_data=True))
+            self.result.loads.append(CompileLoad(target, symbol, True, len(self.out), clear=True))
         self._emit("")
 
     def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
@@ -1735,15 +1736,14 @@ class Preprocessor:
             old = () if replace else table.content(name) or ()
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
-        reduces = (replace and symbol.kind == "set" and self.modes.get("multi") == "r"
-                   and table.content(name) != {})
         table.store(name, records, replace)
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
-        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out), reduces))
+        defaults = table.equation_defaults(name) if replace and symbol.kind == "equ" else None
+        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out), equation_defaults=defaults))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []

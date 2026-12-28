@@ -164,6 +164,10 @@ class SymbolScanner:
         self._unsure = True
         self.store(name, None)
 
+    def equation_defaults(self, name: str) -> dict[Key, dict[str, float]]:
+        """Declaration values behind a replacing equation load, as of this directive."""
+        return {key: attrs.copy() for key, attrs in self._equation_data.get(name, {}).items()}
+
     def clear(self, name: str) -> None:
         self._equation_data.pop(name, None)
         self.store(name, {}, replace=True)

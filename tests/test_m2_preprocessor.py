@@ -469,6 +469,27 @@ class MultiAndDotLTests(TreeCase):
         expected = {"i1": 1, "i2": 3, "i6": 3, "i7": 2, "i8": 2, "i9": 2}
         self.assertEqual(nonzero(ctx.params["x"]), {(k,): float(v) for k, v in expected.items()})
 
+    def test_reduced_domain_before_assignment(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /#i 1/; p(i)=p(i)+1;\n"
+                       "$onMultiR\nSet i /b,c/; Scalar r; r=sum(i,p(i));")
+        self.assertEqual(ctx.initial_params["p"].values, {("b",): 1})
+        self.assertEqual(ctx.params["p"].values, {("b",): 2, ("c",): 1})
+        self.assertEqual(ctx.params["r"].get(()), 3)
+
+    def test_clear_between_data_statements(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /a 3/; p(i)=p(i)+1;\n$clear p\n"
+                       "Parameter p(i) /b 4/; Scalar r; r=sum(i,p(i));")
+        self.assertEqual(ctx.initial_params["p"].values, {("b",): 4})
+        self.assertEqual(ctx.params["r"].get(()), 6)
+
+    def test_table_and_attributes_see_domain_in_source_order(self):
+        ctx = run_gams("Set i /a,b/; Table t(i,*)\n     k\na    3\nb    4;\n"
+                       "Variable x(i) /#i.l 7/; Equation e(i) /#i.m 8/; Scalar r; "
+                       "r=sum(i,t(i,'k')+x.l(i)+e.m(i));\n$onMultiR\nSet i /b,c/;")
+        self.assertEqual(ctx.params["r"].get(()), 19)
+        self.assertEqual(ctx.vars["x"].level, {("b",): 7})
+        self.assertEqual(ctx.eqs["e"].marginal, {("b",): 8})
+
     def test_clear_at_compile_time(self):
         ctx = run_gams("Set i /a,b/; Scalar a /12/; a=5;\n$clear i a\n$eval n card(i)+a\nScalar n /%n%/;")
         self.assertEqual(ctx.sets["i"].elements, [])
@@ -514,13 +535,20 @@ class MultiAndDotLTests(TreeCase):
                 elements = run_gams(sets.format(sw=switch)).sets["s"].elements
                 self.assertEqual([e[0] for e in elements], members)
 
-    def test_data_after_assignment_is_refused(self):
-        # GAMS runs data statements first, so its documented result is 21; never answer 20 silently
+    def test_data_before_assignment(self):
         for switch in ("$onMulti", "$onMultiR"):
             with self.subTest(switch=switch):
-                with self.assertRaisesRegex(EvaluationError, "follows an assignment") as ctx:
-                    run_gams(f"Scalar a /12/;\na=a+1;\n{switch}\nScalar a /20/;\ndisplay a;\n")
-                self.assertEqual(ctx.exception.line, 4)
+                ctx = run_gams(f"Scalar a /12/;\na=a+1;\n{switch}\nScalar a /20/;\ndisplay a;\n")
+                self.assertEqual(ctx.params["a"].get(()), 21)
+
+    def test_late_initialization_supplies_the_first_read(self):
+        ctx = run_gams("Scalar a, b; b = a;\n$onMulti\nScalar a /3/;")
+        self.assertEqual(ctx.params["b"].get(()), 3)
+
+    def test_lag_sees_the_complete_set(self):
+        ctx = run_gams("Set i /a,b,c/, k; k(i+1) = yes;\n$eval n card(i)\n$onMulti\nSet i /e,d/; Scalar before /%n%/;")
+        self.assertEqual(ctx.params["before"].get(()), 3)
+        self.assertEqual(ctx.sets["k"].elements, [("b",), ("c",), ("e",), ("d",)])
 
     def test_multir_shrinking_a_domain_set(self):
         ctx = run_gams("Set i /a,b,c/, j(i) /a,c/; Alias(i,k); Parameter p(j,k) /a.c 1,c.a 2,c.c 3/; "
@@ -1587,7 +1615,7 @@ class CompileTimeMatchesRuntime(TreeCase):
 
 
 class DataBeforeAssignments(TreeCase):
-    """GAMS applies all data statements first; an order that would matter here must be refused."""
+    """GAMS applies all data statements first."""
 
     SYMBOLS = {
         "scalar": ("Scalar a /1/;", "Scalar a;", "Scalar a /2/;", "a = {};"),
@@ -1597,17 +1625,13 @@ class DataBeforeAssignments(TreeCase):
                   "a('x','x') = {};"),
     }
 
-    def assert_refused(self, src):
-        with self.assertRaisesRegex(EvaluationError, "follows an assignment") as ctx:
-            run_gams(src)
-        self.assertGreater(ctx.exception.line, 1)
-
     def test_redeclaration_without_data_does_not_hide_an_assignment(self):
         for kind, (first, bare, data, assign) in self.SYMBOLS.items():
             for switch in ("$onmulti", "$onmultir"):
                 for value in (9, 1):  # 1 repeats the initial value
                     with self.subTest(kind=kind, switch=switch, value=value):
-                        self.assert_refused("\n".join([first, assign.format(value), bare, switch, bare, data]))
+                        ctx = run_gams("\n".join([first, assign.format(value), bare, switch, bare, data]))
+                        self.assertEqual(list(nonzero(ctx.params["a"]).values()), [value])
 
     def test_redeclaration_without_data_keeps_values(self):
         for kind, (first, bare, data, assign) in self.SYMBOLS.items():
@@ -1628,20 +1652,31 @@ class DataBeforeAssignments(TreeCase):
     def test_other_statements_that_change_a_symbol(self):
         for change in ("option clear=a;", "option kill=a;", "for(a = 1 to 1, b = 2);", "loop(i, a = 1);"):
             with self.subTest(change=change):
-                self.assert_refused(f"Set i /x/;\nScalar a /1/, b;\n{change}\n$onmulti\nScalar a /2/;")
+                ctx = run_gams(f"Set i /x/;\nScalar a /1/, b;\n{change}\n$onmulti\nScalar a /2/;")
+                self.assertEqual(ctx.initial_params["a"].get(()), 2)
+                self.assertEqual(ctx.params["b"].get(()) if change.startswith("for") else ctx.params["a"].get(()),
+                                 2 if change.startswith("for") else int(change.startswith("loop")))
 
     def test_sets(self):
         for switch in ("$onmulti", "$onmultir"):
             for change in ("i('b') = yes;", "i('a') = no;", "option clear=i;"):
                 with self.subTest(switch=switch, change=change):
-                    self.assert_refused(f"Set i(*) /a/;\n{change}\n{switch}\nSet i /a,c/;")
+                    ctx = run_gams(f"Set i(*) /a/;\n{change}\n{switch}\nSet i /a,c/;")
+                    expected = "abc" if "yes" in change else "c" if "no" in change else ""
+                    self.assertEqual(ctx.sets["i"].element_set, {(k,) for k in expected})
 
     def test_domain_supplied_after_a_change(self):
         for change in ("option clear=p;", "option kill=p;", "p = 0;"):
             for switch in ("$onmulti", "$onmultir"):
                 for data in ("Parameter p(i) /x 2/;", "Table p(i,i)\n   x\nx  2\n;"):
                     with self.subTest(change=change, switch=switch, data=data):
-                        self.assert_refused(f"Set i /x/;\nParameter p;\n{change}\n{switch}\n{data}")
+                        source = f"Set i /x/;\nParameter p;\n{change}\n{switch}\n{data}"
+                        if change == "p = 0;":
+                            with self.assertRaisesRegex(EvaluationError, "arity mismatch"):
+                                run_gams(source)
+                            continue
+                        ctx = run_gams(source)
+                        self.assertFalse(ctx.params["p"].values)
 
     def test_domain_supplied_with_data_and_no_change(self):
         for switch in ("$onmulti", "$onmultir"):
@@ -1669,8 +1704,9 @@ class DataBeforeAssignments(TreeCase):
                         self.assertEqual(params["a"].get(()), 5.0)
                     self.assertIn(("w",), run_gams(start + "Set r /w/;", base_dir=base).sets["r"].elements)
                     for data in ("Scalar a /2/;", "Set s /w/;"):
-                        with self.assertRaisesRegex(EvaluationError, "follows an assignment"):
-                            run_gams(start + data, base_dir=base)
+                        ctx = run_gams(start + data, base_dir=base)
+                        self.assertEqual(ctx.params["a"].get(()), 5)
+                        self.assertEqual(ctx.sets["s"].elements, [("u",)])
 
 
 MANAGE_WB = os.environ.get("OPENGAMS_MANAGE_WB_DIR")

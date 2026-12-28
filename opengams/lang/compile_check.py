@@ -67,12 +67,20 @@ class Checker:
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
                            for item in stmt.items if item.initial_attrs)
+        self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.SetDecl, ast.ParamDecl, ast.ScalarDecl))
+                           for item in stmt.items if item.has_data)
+        self.loaded.update(stmt.name for stmt in program.statements if isinstance(stmt, ast.TableDecl) and stmt.has_data)
         self.dynamic: set[str] = set()
+        # A file without a target list or a GAMSWriter might supply any symbol. That
+        # suffices for a read, but cannot prove a domain set is already in use.
+        self.populated = self.loaded | self.given
+        self.external: set[str] = set()
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
         self._needs: dict[int, dict[str, int]] = {}
         self.others: dict[str, str] = {name: "file" for name in files}  # names that are no symbols with records
+        self.clears = [(load.line, load.name) for load in reversed(program.loads) if load.clear]
         self.data_at: dict[str, int] = {}  # line of the statement that gave a symbol its data
         self._start_from(ctx)
 
@@ -167,6 +175,8 @@ class Checker:
 
     def _declare(self, kind: str, item: ast.Node, name: str, domain: Sequence[str], has_data: bool, more: bool = False) -> None:
         old, itself = self.symbols.get(name), False
+        if self._mode("externalinput", item.line):
+            self.external.add(name)
         if kind == "set" and old is None and name in domain:  # "Set s(s)" occurs
             domain = [UNIVERSE if d == name else d for d in domain]
             itself = len(domain) == 1
@@ -185,6 +195,8 @@ class Checker:
         if domain:
             self.over.setdefault(name, domain)
         if has_data and self._data(item):
+            while self.clears and self.clears[-1][0] < item.line:
+                self.data_at.pop(self.clears.pop()[1], None)
             if name in self.data_at and old is not None and old.kind == kind and not self._mode("multi", item.line):
                 raise EvaluationError(
                     f"{name!r} already got its data in an earlier statement, and a second one would replace them. Remove one of "
@@ -336,6 +348,7 @@ class Checker:
                         f"Equation {name!r} uses {found.kind} {used!r}, which has no {'elements' if found.kind == 'set' else 'values'} when model {stmt.model_name!r} is "
                         f"solved (GAMS error 66). {self._advice(used)}", stmt.line)
         self.given |= solved
+        self.populated |= solved
 
     def _data_of(self, definition: ast.EqDef) -> dict[str, int]:
         """The sets, parameters and variables of an equation, with the line of their first use."""
@@ -368,6 +381,7 @@ class Checker:
     def _assigned(self, name: str, line: int, loaded: bool = False) -> None:
         root = self._root(name)
         self.given.add(root)
+        self.populated.add(root)
         if self._set(root) is None:
             return
         if not loaded:  # what is loaded has the order of the file
@@ -447,27 +461,47 @@ class Checker:
         if not stmt.items:  # the file may hold any symbol, and a point file any variable or equation
             self.given.update(name for name, s in self.symbols.items()
                               if stmt.action != "loadpoint" or s.kind in ("variable", "equation"))
+        if stmt.action in ("load", "loaddc"):
+            for item in stmt.items:
+                name = item.target.lower()
+                if name in self.aliases:
+                    raise EvaluationError(
+                        f"Cannot load alias {name!r}. Load the set {self._root(name)!r} instead", stmt.line)
+                if name in self.external and self._mode("idcprotect", stmt.line):
+                    raise EvaluationError(
+                        f"Cannot load protected external input {name!r} at execution time (see $offIDCProtect)", stmt.line)
+                if self._set(name):
+                    for other, domain in self.over.items():
+                        if other != name and other in self.populated and any(self._root(d) == name for d in domain):
+                            raise EvaluationError(
+                                f"Cannot load set {name!r} at execution time. It is the domain of {other!r}, "
+                                "which already has data. Use $load at compile time", stmt.line)
         self._outputs(stmt.items, stmt.line)
 
-    def _outputs(self, items: Iterable[Any], line: int) -> None:
-        """Symbols that a load or embedded code fills, with the sets i of d(i<)."""
+    def _outputs(self, items: Sequence[Any], line: int) -> None:
+        """Only compile-time data can define domain sets implicitly."""
+        targets = {item.target.lower() for item in items}
         for item in items:
             name = item.target.lower()
+            inline = [d for d in getattr(item, "implicit", ()) if d]
+            for domain in inline or self.fills.get(name, ()):
+                if inline or domain not in targets and domain not in self.given:
+                    raise EvaluationError(
+                        f"Cannot define implicit set {domain!r} from {name!r} at execution time. "
+                        "Use $load at compile time or load the set explicitly", line)
             self._assigned(name, line, loaded=True)
-            self._gets_data(self._root(name))
-            self.given.update(self._root(filled) for filled in getattr(item, "implicit", ()) if filled)
 
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
             return
-        self._outputs(stmt.block.outputs, stmt.line)
-        # Implicit outputs may also supply the sets in their domains.
+        # Implicit outputs can supply the domain of a listed output.
         body = stmt.block.body.lower()
         for name in body.replace("'", " ").replace('"', " ").split():
             if (root := self._root(name)) in self.symbols:
-                self._gets_data(root)
+                self.given.add(root)
         if "gamswriter" in body:
             self.given.update(self.symbols)
+        self._outputs(stmt.block.outputs, stmt.line)
 
     # -- expressions ----------------------------------------------------
 

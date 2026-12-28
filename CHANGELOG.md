@@ -10,13 +10,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
-- Declaring `Set i(i)` after `Set i(*)` no longer reports a circular domain.
+- Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
 - Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
 - Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
 - `$clear` resets compile-time data, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
 - `.uel` gives the label’s position in the global list. Setting `.prior` to infinity relaxes the selected discrete variables. Solvers still choose the branching order.
+- Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
+- Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero.
+- Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
+- A self-declared set such as `Set i(i)` now rejects out-of-domain labels, including when it follows `Set i(*)`. This redeclaration no longer reports a circular domain.
 
 ## [0.6.0] - 2026-12-28
 
