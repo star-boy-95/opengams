@@ -309,6 +309,7 @@ With `F = lhs - rhs`, a row matched with a variable `x` in `[lo, up]` holds if `
 - **`$gdxin`, `$gdxout`, `$load*`, `$unload`, `execute_load`, `execute_loaddc`, `execute_unload`, `execute_loadpoint`**: Read and write binary **GDX version 7** in pure Python (no external GDX library needed). Files ending in `.json` use human-readable **OGDX JSON**.
 - Without a symbol list, `execute_load` and `execute_loaddc` load nothing and log a reminder. `execute_loadpoint` still loads matching variables and equations.
 - **Domain projection & renaming**: Supports `a=b`, `a<b.dim1`, `a<=b`, fields (`p=x.l`), and universe loads (`a=*`).
+- **`$loadR` and `$loadDCR` of a domain set** are an error without `$onMultiR` if another symbol would keep records over removed elements. With `$onMultiR` these records are removed. A singleton set is replaced as before.
 - **Implicit sets**: `p(s<)` fills `s` only at compile time. At execution time, load the set explicitly or use its existing elements. An explicit `execute_load` or `execute_loaddc` target cannot be an alias, a protected external input or the domain of a symbol with data.
 - **Labels**: As in GAMS, `A` and `a` are the same label, but `Ä` and `ä` are two different ones.
 

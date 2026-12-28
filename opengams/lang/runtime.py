@@ -1417,8 +1417,12 @@ class GAMSRuntime:
         name = load.name
         if not self._kind_of(name):
             raise EvaluationError(f"Cannot load {name!r} inside its declaration", load.line)
-        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton and self._mode("multi", load.line + 1) == "r":
-            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
+        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton:
+            new_keys = {tuple(map(fold_label, k)) for k in load.symbol.records}
+            if self._mode("multi", load.line + 1) == "r":
+                self._reduce_domain(self.ctx.sets[name], new_keys, load.line)
+            elif load.keeps is not None:
+                self._keep_domain(self.ctx.sets[name], new_keys, load.keeps, load.line)
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if load.symbol.kind == "equ" and load.replace:
             self.ctx.eqs[name].explicit_bounds.clear()
@@ -1438,6 +1442,30 @@ class GAMSRuntime:
         elif name in self.ctx.initial_params:
             self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
+    def _keep_domain(self, sym: SetSymbol, new_keys: set[Key], loaded: frozenset[str], line: int) -> None:
+        """Only $onMultiR redefines a domain set: without it, $loadR must not strand records of another symbol."""
+        ctx = self.ctx
+        gone = sym.element_set - new_keys
+        for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()) if gone else ():
+            if other is not sym and other.name not in loaded and removed_records(
+                    other.domain, self._record_keys(other), {sym.name: gone}, ctx.resolve_set_name,
+                    lambda d: ctx.dimension([d])):
+                raise EvaluationError(
+                    f"$loadR removes elements of set {sym.name!r}, the domain of {other.name!r}, which has records over "
+                    "them. Write $onMultiR to remove these records too, or $loadM to keep the elements", line)
+
+    @staticmethod
+    def _record_keys(symbol: SetSymbol | ParamSymbol | VarSymbol | EqSymbol) -> Iterable[Key]:
+        """The tuples that ``symbol`` holds records for."""
+        if isinstance(symbol, SetSymbol):
+            return symbol.elements
+        if isinstance(symbol, ParamSymbol):
+            return symbol.values
+        keys = itertools.chain.from_iterable(symbol.fields())
+        if isinstance(symbol, EqSymbol):
+            return itertools.chain(keys, symbol.loaded, (k for _, k in symbol.explicit_bounds))
+        return keys
+
     def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
         """$onMultiR removes records over deleted members, transitively through subsets."""
         ctx = self.ctx
@@ -1453,16 +1481,8 @@ class GAMSRuntime:
             for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
                 if not any(ctx.resolve_set_name(d) in removed for d in other.domain):
                     continue
-                keys: Iterable[Key]
-                if isinstance(other, SetSymbol):
-                    keys = other.elements
-                elif isinstance(other, ParamSymbol):
-                    keys = other.values
-                else:
-                    keys = itertools.chain.from_iterable(other.fields())
-                    if isinstance(other, EqSymbol):
-                        keys = itertools.chain(keys, other.loaded, (k for _, k in other.explicit_bounds))
-                gone = removed_records(other.domain, keys, removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
+                gone = removed_records(
+                    other.domain, self._record_keys(other), removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
                 if isinstance(other, SetSymbol):
                     if gone:
                         more[other.name] = gone

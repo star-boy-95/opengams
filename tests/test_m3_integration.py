@@ -151,13 +151,33 @@ class CompileTimeLoadTests(DataCase):
     def test_replacing_load_reduces_domains_only_under_multir(self):
         self.run_gams("Set i /b/; execute_unload 'only',i;")
         for load in ("$loadR", "$loadDCR"):
-            for mode, count in (("", 2), ("$onMulti", 2), ("$onMultiR", 1)):
-                with self.subTest(load=load, mode=mode):
-                    ctx = self.run_gams("Set i /a,b/; Parameter p(i) /a 3,b 5/; Set j(i) /a,b/;\n"
-                                        f"{mode}\n$gdxIn only\n{load} i\n$gdxIn\n$eval n card(j)\n"
-                                        "Scalar r,n /%n%/; r=card(p);")
-                    self.assertEqual(ctx.sets["i"].elements, [("b",)])
-                    self.assertEqual([ctx.params[k].get(()) for k in "rn"], [count, count])
+            with self.subTest(load=load):
+                ctx = self.run_gams("Set i /a,b/; Parameter p(i) /a 3,b 5/; Set j(i) /a,b/;\n"
+                                    f"$onMultiR\n$gdxIn only\n{load} i\n$gdxIn\n$eval n card(j)\n"
+                                    "Scalar r,n /%n%/; r=card(p);")
+                self.assertEqual(ctx.sets["i"].elements, [("b",)])
+                self.assertEqual([ctx.params[k].get(()) for k in "rn"], [1, 1])
+
+    def test_replacing_load_of_a_domain_set_cannot_strand_records(self):
+        self.run_gams("Set i /b,c/; execute_unload 'bc',i;")
+        for load in ("$loadR", "$loadDCR"):
+            for data in ("Parameter p(i) /a 3/;", "Set j(i) /a/;", "Positive Variable x(i) /a.up 3/;",
+                         "Equation e(i) /a.m 1/;", "Alias (i,h); Parameter p(h,h) /b.a 1/;"):
+                for mode in ("", "$onMulti"):
+                    with self.subTest(load=load, data=data, mode=mode), self.assertRaisesRegex(
+                            EvaluationError, "removes elements of set 'i'.*\\$onMultiR"):
+                        self.run_gams(f"Set i /a,b/; {data}\n{mode}\n$gdxIn bc\n{load} i\n")
+            # Nothing is lost: records stay inside, symbols have none or are loaded too, the set was empty
+            for head in ("Set i /a,b/; Parameter p(i) /b 5/;", "Set i /c/; Parameter p(i) /c 5/;",
+                         "Set i /a,b/; Parameter p(i), q(i); Variable x(i); Equation e(i);",
+                         "Set i /a,b/; Parameter p(i) /a 3/;\n$clear p", "Set i; Parameter p(i);",
+                         "Set i;\n$onUni\nParameter p(i) /a 3/;\n$offUni"):
+                with self.subTest(load=load, head=head):
+                    ctx = self.run_gams(f"{head}\n$gdxIn bc\n{load} i\n")
+                    self.assertEqual(set(ctx.sets["i"].elements), {("b",), ("c",)})
+        self.run_gams("Set i /b,c/; Parameter p(i) /b 7/; execute_unload 'ip',i,p;")
+        ctx = self.run_gams("Set i /a,b/; Parameter p(i) /a 3/;\n$gdxIn ip\n$loadR i p\n")
+        self.assertEqual(ctx.params["p"].values, {("b",): 7})
 
     def test_replacing_load_of_a_singleton_domain(self):
         self.run_gams("Set i /a,b/; Singleton Set s(i) /b/; execute_unload 'pick',s;")
