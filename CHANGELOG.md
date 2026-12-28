@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On small nonlinear models, `auglag` could stop at a flat saddle. It now tries moving along linked constraints and keeps a better solution only if it passes the local checks.
+
 ## [0.6.0] - 2026-12-28
 
 This version is about speed: the baseline of MANAGE for Ghana takes about 45% less time than with 0.5.1, and the whole suite about 40% less. Programs need no changes.

@@ -605,6 +605,94 @@ def _stationary(problem: OptimizationProblem, result: SolveResult, deadline: Opt
     return True
 
 
+def _checked_refinement(problem: OptimizationProblem, candidate: SolveResult, deadline: float,
+                        joint: bool) -> bool:
+    x = candidate.primal
+    return (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
+            and _stationary(problem, candidate, deadline if joint else None)
+            and not misjudged_rows(problem, x, local=True)
+            and not _optimality_failure(problem, candidate, deadline))
+
+
+def _flat_restart(problem: OptimizationProblem, first: SolveResult, timer: SolveTimer,
+                  backend: SolverBackend, row: int, coef: float) -> SolveResult:
+    """Probe a few free coordinates, following the active balances as they bend."""
+    now = time.perf_counter()
+    deadline = min(timer.deadline(problem), now + min(1.0, max(0.25, (now - timer.started) / 10)))
+    x = first.primal
+    active = _active_rows(problem, x)
+    rows = [eq for eq in problem.equations if eq.row in active and eq.row != row]
+    if not any(not eq.is_linear for eq in rows) or _passes_curvature(problem, first, deadline):
+        return first
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    # Keep one dependent column per balance. Repeated sweeps also handle chains in reverse order.
+    pivots = []
+    for eq in rows:
+        grad = eq.all_slopes(x)
+        pivot = max(free, key=lambda j: abs(grad.get(j, 0.0)), default=None)
+        if pivot is not None and grad.get(pivot):
+            pivots.append((eq, pivot))
+            free.remove(pivot)
+    if not free:
+        return first
+    used = first.iterations
+    obj = problem.objective_col
+    origin = x[:]
+    origin[obj] = 0.0
+    residual = exact_residual(problem.equations[row], origin)
+    if residual is None:
+        return first
+    base = -residual / coef
+    for j in free[:3]:
+        v = problem.variables[j]
+        for step in (1, -1):
+            trial = x[:]
+            trial[j] = min(v.upper, max(v.lower, x[j] + step * max(1.0, abs(x[j]))))
+            if trial[j] == x[j]:
+                continue
+            for retry in (False, True):
+                left = timer.remaining(problem, used)
+                if left is None or time.perf_counter() >= deadline:
+                    return first
+                if retry:
+                    start = [replace(var, initial=trial[var.col]) for var in problem.variables]
+                    seconds = deadline - time.perf_counter()
+                    if seconds <= 0:
+                        return first
+                    options = {**left.options, "reslim": seconds}
+                    other = backend.solve(replace(left, variables=start, options=options))
+                    used += other.iterations
+                    if not other.is_optimal or other.iterations > cast(int, left.options["iterlim"]):
+                        break
+                    trial = other.primal[:]
+                else:
+                    used += 1
+                for _ in range(4):
+                    if time.perf_counter() >= deadline:
+                        return first
+                    before = trial[:]
+                    for eq, k in pivots:
+                        slope = eq.all_slopes(trial).get(k)
+                        residual = exact_residual(eq, trial)
+                        if slope and residual is not None:
+                            trial[k] -= residual / slope
+                    if before == trial:
+                        break
+                trial[obj] = 0.0
+                if not _admissible_trial(problem, x, trial, row, coef):
+                    break
+                gain = (base - trial[obj]) * (1 if problem.sense == ObjSense.MIN else -1)
+                if not (gain > STRICT_TOLERANCE * max(1.0, abs(base))
+                        and _improves(problem, x, trial, STRICT_TOLERANCE)):
+                    break
+                candidate = replace(first, primal=trial, objective_value=trial[obj], iterations=used)
+                if _checked_refinement(problem, candidate, deadline, joint=False):
+                    candidate.equation_levels = [eq.eval_residual(trial)[0] + eq.rhs for eq in problem.equations]
+                    candidate.message = "Locally optimal after refinement along a flat direction"
+                    return candidate if time.perf_counter() < deadline else first
+    return first
+
+
 def _on_line(problem: OptimizationProblem, x: list[float], row: int, coef: float,
              deadline: float, count_trial: Callable[[], None]) -> None:
     """Finish a scalar solve or a two-variable allocation on its linear balance.
@@ -1327,7 +1415,16 @@ class SolverRegistry:
                 scale = max(1.0, abs(_objective(problem, first.primal)))
                 material = _balance_error(problem, first)[0] > STRICT_TOLERANCE * scale
             sizes = _balance_units(problem, first.primal, first.duals)
-            if time.perf_counter() >= timer.deadline(problem) or first.is_optimal and not failure and not sizes:
+            if time.perf_counter() >= timer.deadline(problem):
+                return first
+            if first.is_optimal and not failure and not sizes:
+                if first.solver_name == "auglag" and not problem.is_linear and problem.num_eqs <= 32:
+                    row, coef, _ = _find_eliminable_obj_eq(problem)
+                    if row is not None:
+                        try:
+                            return _flat_restart(problem, first, timer, self._solvers[first.solver_name], row, coef)
+                        except Exception:  # An optional probe must never cost an accepted solution.
+                            return first
                 return first
             backend = self._solvers[first.solver_name]
             if not first.is_optimal:
@@ -1418,10 +1515,7 @@ class SolverRegistry:
                             and _improves(problem, x, origin, STRICT_TOLERANCE)):
                         continue
                 candidate = replace(attempt, primal=x, objective_value=x[problem.objective_col], iterations=used, rejected=False)
-                if not (verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
-                        and _stationary(problem, candidate, None if first.is_optimal else timer.deadline(problem))
-                        and not misjudged_rows(problem, x, local=True)
-                        and not _optimality_failure(problem, candidate, timer.deadline(problem))):
+                if not _checked_refinement(problem, candidate, timer.deadline(problem), joint=not first.is_optimal):
                     continue
                 if any(r.rejected and not _improves(problem, r.primal, x) for r in (first, attempt)):
                     # Recheck apparent descent with the corrected point and its refitted prices.

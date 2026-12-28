@@ -118,6 +118,19 @@ class BuiltinStoppingTests(unittest.TestCase):
                          "Model m /all/; Solve m using nlp min z;", "auglag")
             self.assertEqual(r.is_optimal and r.objective_value == 0, sign == 1, r.message)
 
+    def test_auglag_follows_a_flat_direction_through_linked_balances(self):
+        source = """Variables z,x,v,w,t; Equations o,b,g,h;
+            o.. z =e= 0.003*x - sqr(t); b.. x =g= 1 + sqr(t); g.. w =e= sqr(v); h.. t =e= v*w;
+            x.lo = 0; x.l = 1; v.lo = -1; v.up = 1; Model m /all/; Solve m using nlp min z;"""
+        context, result = solve(source, "auglag")
+        self.assertTrue(result.is_optimal, result.message)
+        self.assertAlmostEqual(result.objective_value, -0.994)
+        self.assertAlmostEqual(abs(level(context, result, "v")), 1)
+        _, limited = solve("option iterlim = 4; " + source, "auglag")
+        self.assertTrue(limited.is_optimal, limited.message)
+        self.assertEqual(limited.objective_value, 0.003)
+        self.assertLessEqual(limited.iterations, 4)
+
     def test_descent_persists_in_flat_valleys(self):
         for expression in ("sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,10)+power(y,10)",
                            "sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,6)+0.1*power(y,6)",
