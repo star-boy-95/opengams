@@ -499,9 +499,9 @@ class MultiAndDotLTests(TreeCase):
                 ctx = run_gams(f"Scalar a /12/;\na=a+1;\n{switch}\nScalar a /20/;\ndisplay a;\n")
                 self.assertEqual(ctx.params["a"].get(()), 21)
 
-    def test_late_initialization_supplies_the_first_read(self):
-        ctx = run_gams("Scalar a, b; b = a;\n$onMulti\nScalar a /3/;")
-        self.assertEqual(ctx.params["b"].get(()), 3)
+    def test_late_initialization_cannot_supply_a_missing_value(self):
+        with self.assertRaisesRegex(EvaluationError, "error 141"):
+            run_gams("Scalar a, b; b = a;\n$onMulti\nScalar a /3/;")
 
     def test_lag_sees_the_complete_set(self):
         ctx = run_gams("Set i /a,b,c/, k; k(i+1) = yes;\n$eval n card(i)\n$onMulti\nSet i /e,d/; Scalar before /%n%/;")

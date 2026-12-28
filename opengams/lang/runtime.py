@@ -51,7 +51,7 @@ from opengams.lang.ad import (
     format_affine_equation, sym_neg, sym_sub,
 )
 from opengams.lang.arith import INF, SystemState, acronym_number, add as arith_add
-from opengams.lang.compile_check import check_program
+from opengams.lang.compile_check import Checker, check_program
 from opengams.lang.evaluator import (
     DERIVED_ATTRS, LOGICAL_OPS, VALUE_OPS, Evaluator, Frame, Implied, IndexEnv, Records, Scope, Unit, conjuncts,
     has_varying_lag, special, unwind_left
@@ -512,9 +512,9 @@ class GAMSRuntime:
             for msg in program.compile_log:
                 self._print(msg)
             return self.ctx
-        check_program(program, self.ctx, self.param_overrides, self.put.files)
+        checker = check_program(program, self.ctx, self.param_overrides, self.put.files)
         try:
-            self._execute(program)
+            self._execute(program, checker)
         except NormalAbort:
             pass
         except Exception:
@@ -547,7 +547,7 @@ class GAMSRuntime:
         self._print(f"*** {message}")
         self.system.execerror += 1
 
-    def _execute(self, program: ast.Program) -> None:
+    def _execute(self, program: ast.Program, checker: Checker) -> None:
         try:
             with nesting(lambda: stmt.line):
                 # Delay execution through the last data statement. Keep declarations in order
@@ -557,6 +557,8 @@ class GAMSRuntime:
                 executable = []
                 for i, stmt in enumerate(program.statements):
                     self._loads_before(stmt.line)
+                    if i <= end or self._pending:
+                        checker.check_labels(i, self.ctx)
                     if type(stmt) not in DECLARATIONS or (i > end and not self._pending):
                         executable.append(stmt)
                     elif isinstance(stmt, ast.ModelDecl) and executable:

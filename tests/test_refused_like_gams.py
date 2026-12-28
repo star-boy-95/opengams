@@ -109,6 +109,19 @@ class NoDataTests(Case):
         self.refused("Scalar a;\nScalar b;\nb = a + 1;", "'a'", "no values", "error 141", line=3)
         self.refused("Set i /1/; Parameter p(i), q(i);\nq(i) = p(i);", "'p'", "error 141", line=2)
 
+    def test_later_declaration_cannot_hide_a_forward_reference(self):
+        for statement in ("r = q;", "q = 1;", "display q;", "r = card(q);", "execute_load 'x', q;",
+                          "execute_unload 'x', q;", "option clear=q;", "if(0, r=q;);"):
+            for tail in ("Scalar q /5/;", "Scalar q; Scalar t /1/;"):
+                with self.subTest(statement=statement, tail=tail):
+                    self.refused(f"Scalar r;\n{statement}\n{tail}", "'q'", "error 140", line=2)
+
+    def test_late_set_data_cannot_validate_an_earlier_label(self):
+        for statement in ("p('b') = 9;", "r = p('b');", "loop(i, r = p('b'););"):
+            with self.subTest(statement=statement):
+                self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
+                             "Domain violation", "'b'", "error 170", line=2)
+
     def test_comma_in_the_text(self):
         self.refused("Scalar price of steel, in dollars / 5 /, b;\nb = price;", "'price'", "comma")
 
@@ -951,6 +964,9 @@ class EmbeddedCodeTests(Case):
             self.refused(source, "'p'", "not listed")
         for source in self.both(self.CODE, "s, p", off):
             self.assertEqual(self.value(source + "Scalar r; r = card(s) + card(p);"), 3)
+
+    def test_later_declaration_cannot_supply_an_output(self):
+        self.refused("EmbeddedCode Python:\ngams.set('q', [1])\nendEmbeddedCode q\nScalar q /2/;", "error 140")
 
     def test_listed_but_not_set(self):
         for source in self.both(self.CODE, "t"):
