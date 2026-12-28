@@ -109,6 +109,26 @@ class NoDataTests(Case):
         self.refused("Scalar a;\nScalar b;\nb = a + 1;", "'a'", "no values", "error 141", line=3)
         self.refused("Set i /1/; Parameter p(i), q(i);\nq(i) = p(i);", "'p'", "error 141", line=2)
 
+    def test_later_declaration_cannot_hide_a_forward_reference(self):
+        for statement in ("r = q;", "q = 1;", "display q;", "r = card(q);", "execute_load 'x', q;",
+                          "execute_unload 'x', q;", "option clear=q;", "if(0, r=q;);"):
+            for tail in ("Scalar q /5/;", "Scalar q; Scalar t /1/;"):
+                with self.subTest(statement=statement, tail=tail):
+                    self.refused(f"Scalar r;\n{statement}\n{tail}", "'q'", "error 140", line=2)
+
+    def test_late_set_data_cannot_validate_an_earlier_label(self):
+        for statement in ("p('b') = 9;", "r = p('b');", "loop(i, r = p('b'););"):
+            with self.subTest(statement=statement):
+                self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
+                             "Domain violation", "'b'", "error 170", line=2)
+
+    def test_order_of_references_and_declarations(self):
+        self.refused("Scalar q,r;\nr=q;\nScalar q /5/;", "error 141", line=2)
+        self.refused("Variable x;\nx.l=3;\nSet i /a/; Variable x(i);", "changes its dimension", line=3)
+        self.refused("Set i /a/; Parameter p(i) /a 1/; Variable x; Equation e;\n"
+                     "e.. x=e=p('b'); Model m /all/; solve m using lp min x;\n$onMulti\nSet i /b/;",
+                     "error 170", line=2)
+
     def test_comma_in_the_text(self):
         self.refused("Scalar price of steel, in dollars / 5 /, b;\nb = price;", "'price'", "comma")
 
@@ -639,6 +659,10 @@ class AttributeDataTests(Case):
                     self.assertTrue(is_eps(symbol.marginal["c",]))
         self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
 
+    def test_clear_before_equation_definition_discards_explicit_zero(self):
+        self.assertEqual(self.value("Variable x; Equation e /lo 0/;\n$clear e\ne.. x =l= 1; Scalar r; r=e.lo;"),
+                         -float("inf"))
+
     def test_clear_equation_restores_type_bounds(self):
         for sense, expected in (("l", (-float("inf"), 0)), ("g", (0, float("inf")))):
             ctx = self.run_source(f"Variable x; Equation e /lo -2, up 7, m 3/; e.. x ={sense}= 1; "
@@ -651,6 +675,26 @@ class AttributeDataTests(Case):
         source = ("Binary Variable x; Variable z; Equations obj, cap; obj.. z =e= x; cap.. x =l= .5; "
                   f"Model m /all/; {solve} x.prior=inf; {solve} x.prior=2; {solve}")
         self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [0, 0.5, 0])
+
+    def test_late_types_do_not_depend_on_trailing_data(self):
+        for tail in ("", "Scalar t /1/;"):
+            ctx = self.run_source("Variable x; Equation w; Scalars a,b,c; a=w.lo; b=w.up; c=x.lo; "
+                                  "w.. x =l= 10; Positive Variable x; " + tail)
+            self.assertEqual([ctx.params[n].get(()) for n in "abc"], [float("-inf"), 0, 0])
+
+    def test_explicit_zero_bound_in_declaration(self):
+        ctx = self.run_source("Set i /a,b/; Variable x(i); Equation w(i) /a.lo 0/, g /up 0/, n /lo 0, up 0/; "
+                              "w(i).. x(i) =l= 10; g.. x('a') =g= 1; n.. x('b') =n= 2;")
+        self.assertEqual(ctx.eqs["w"].bounds(("a",)), (0, 0))
+        self.assertEqual(ctx.eqs["w"].bounds(("b",)), (float("-inf"), 0))
+        for name in "gn":
+            self.assertEqual(ctx.eqs[name].bounds(()), (0, 0))
+
+    def test_explicit_zero_bound_before_definition(self):
+        for sense, attr in (("l", "lo"), ("g", "up")):
+            for tail in ("", "Scalar t /5/;"):
+                source = f"Variable x; Equation e; e.{attr}=0; e.. x ={sense}= 1; Scalar r; r=e.{attr}; {tail}"
+                self.assertEqual(self.value(source), 0)
 
     def test_equation_bounds_before_solve(self):  # vardat01
         inf = float("inf")
@@ -1024,6 +1068,9 @@ class EmbeddedCodeTests(Case):
             self.refused(source, "'p'", "not listed")
         for source in self.both(self.CODE, "s, p", off):
             self.assertEqual(self.value(source + "Scalar r; r = card(s) + card(p);"), 3)
+
+    def test_later_declaration_cannot_supply_an_output(self):
+        self.refused("EmbeddedCode Python:\ngams.set('q', [1])\nendEmbeddedCode q\nScalar q /2/;", "error 140")
 
     def test_listed_but_not_set(self):
         for source in self.both(self.CODE, "t"):

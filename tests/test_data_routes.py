@@ -60,8 +60,8 @@ class Routes(unittest.TestCase):
     def path(self, name):
         return os.path.join(self.dir, name)
 
-    def check(self, name, symbols, lost=()):
-        """The file holds the symbols as in EXPECTED; those in ``lost`` were declared over ``*``."""
+    def check(self, name, symbols):
+        """The file holds the symbols as in EXPECTED."""
         with contextlib.closing(open_data(self.path(name))) as file:
             file.acronyms = ["blue", "red"]
             loaded = [file.load(symbol) for symbol in symbols]
@@ -70,9 +70,6 @@ class Routes(unittest.TestCase):
                 special_name(v) or v for v in (value if isinstance(value, tuple) else (value,))])
             for key, value in symbol.records.items()]) for symbol in loaded}
         expected = {symbol: EXPECTED[symbol] for symbol in symbols}
-        for symbol in lost:
-            kind, subtype, _, records = expected[symbol]
-            expected[symbol] = (kind, subtype, ["*"], records)
         self.maxDiff = None
         self.assertEqual(found, expected)
 
@@ -135,14 +132,13 @@ class KeepTest(Routes):
             routes += [
                 (f"execute_load {file}", every, f"{declared}execute_load '{file}', {listed};"),
                 (f"execute_loaddc {file}", every, f"{declared}execute_loaddc '{file}', {listed};"),
-                (f"execute_load {file}, no list", every, f"$onUndf\nAcronym blue, red; execute_load '{file}';"),
                 (f"$load {file}", every, f"{opened}$load {words}\n"), (f"$loaddc {file}", every, f"{opened}$loaddc {words}\n"),
                 (f"$loadm {file}", every, f"{opened}$loadm {words}\n"), (f"$loadr {file}", every, f"{opened}$loadr {words}\n"),
             ]
         for route, symbols, source in routes:
             with self.subTest(route=route):
                 self.run_gams(source + "\nexecute_unload 'out.gdx';")
-                self.check("out.gdx", symbols, lost=["oo", "x", "e"] if "no list" in route else ())
+                self.check("out.gdx", symbols)
         for route, ctx in (("load_ogdx, fresh", ExecutionContext()), ("load_ogdx, program", self.run_gams(declared))):
             with self.subTest(route=route):
                 load_ogdx(ctx, self.path("all.json"))
@@ -256,10 +252,8 @@ class RefuseTest(LoadCase):
         self.write("Parameter p(*) / a 3 /;", "p")
         for declared, kind in (("Acronym p;", "acronym"), ("Set i; Alias (i,p);", "alias"), ("Model p / all /;", "model")):
             ctx = self.run_gams(declared)
-            for route, load in (("load_ogdx", lambda: load_ogdx(ctx, self.path("data.json"))),
-                                ("execute_load", lambda: self.run_gams(f"{declared} execute_load 'data.json';"))):
-                with self.subTest(route=route, kind=kind), self.assertRaisesRegex(OpenGAMSError, f"already declared as {kind}"):
-                    load()
+            with self.subTest(kind=kind), self.assertRaisesRegex(OpenGAMSError, f"already declared as {kind}"):
+                load_ogdx(ctx, self.path("data.json"))
             self.assertEqual(ctx.params, {})
         self.write("Acronym red; Parameter q(*) / a red /;", "q")
         with self.assertRaisesRegex(OpenGAMSError, "'red' is already declared as set"):

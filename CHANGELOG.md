@@ -18,7 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `$clear` resets compile-time data, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
 - `.uel` gives the label’s position in the global list. Quoted indices now take their place in source order for loops and exported files too. Setting `.prior` to infinity relaxes the selected discrete variables. Continuous variables reject `.prior`. Setting `.scale` never relaxes a discrete variable. Solvers still choose the branching order.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
-- Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero.
+- Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
+- A later declaration can no longer hide an earlier undeclared name, missing parameter value or quoted label outside the domain.
+- Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero. Explicit zero bounds are preserved, including those declared before the equation definition.
+- Without a symbol list, `execute_load` and `execute_loaddc` now leave data unchanged and log a reminder to list the symbols.
 - Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
 - A self-declared set such as `Set i(i)` now rejects out-of-domain labels, including when it follows `Set i(*)`. This redeclaration no longer reports a circular domain.
 

@@ -482,6 +482,7 @@ class EqSymbol(_Levels):
         self._make_fields(0.0, 0.0)
         # Assigning the default leaves no sparse record but still overrides declaration data.
         self.written = {attr: Field(0.0) for attr in FIELD_NAMES}
+        self.explicit_bounds: set[tuple[str, Key]] = set()  # zero bounds awaiting the equation type
         self.solved: set[Key] = set()
         self.loaded: set[Key] = set()
 
