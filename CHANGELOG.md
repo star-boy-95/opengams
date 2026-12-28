@@ -12,7 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
 - Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
-- Data lists now accept values inside tuples, including variable levels. Complete inner values end at the newline. Inner factors multiply without a switch. Use `$onEmbedded` to multiply them by an outer value or join set texts with spaces.
+- Data lists now accept values inside tuples, including variable levels. A group with missing values can continue on the next line under `$onEmbedded`. Acronyms must stand alone. Inner factors multiply without a switch. Use `$onEmbedded` to multiply them by an outer value or join set texts with spaces.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
 - `$clear` resets compile-time data, including sets named through an alias, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.

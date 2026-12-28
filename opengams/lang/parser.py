@@ -2632,11 +2632,14 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
 _TEXT_END = {q: re.compile(rf"{q}(?:[^{q}]|{q}{q})*{q}(?!{q})\s*(\S.*)", re.DOTALL) for q in "'\""}
 
 
-def _value_start(raw: str, pos: int, tuples: list[tuple[str, ...]], grouped: bool) -> int:
+def _value_start(raw: str, pos: int, tuples: list[tuple[str, ...]], grouped: bool, embedded: bool) -> int:
     """A complete inner entry ends at a newline. A plain label can still await its value."""
     while pos < len(raw) and raw[pos].isspace():
-        if grouped and raw[pos] == "\n" and any(isinstance(part, _Embedded) for key in tuples for part in key):
-            return pos
+        if grouped and raw[pos] == "\n":
+            # Only $onEmbedded permits an outer value on a partially filled group.
+            complete = all if embedded else any
+            if complete(any(isinstance(part, _Embedded) for part in key) for key in tuples):
+                return pos
         pos += 1
     if pos < len(raw) and raw[pos] == "=":
         pos += 1
@@ -2660,6 +2663,9 @@ def _tuple_values(
             # VARDAT04 multiplies inner factors alone without $onEmbedded.
             if outer is not None and row not in switches.embedded:
                 raise ParseError(f"Use $onEmbedded to combine inner and outer {kind} values", line)
+            if len(factors) + bool(token) > 1 and any(
+                    part.strip().lower() in acronyms for part in (*factors, token)):
+                raise ParseError("Cannot multiply an acronym by another data value", line)
             key = tuple(part for part in key if not isinstance(part, _Embedded))
             value = 1.0
             for factor in factors:
@@ -2715,7 +2721,7 @@ def _parse_param_data(
 
         # Skip whitespace and optional '='
         grouped = "(" in raw[counted:pos]
-        pos = _value_start(raw, pos, tuples, grouped)
+        pos = _value_start(raw, pos, tuples, grouped, line - first_line in switches.embedded)
 
         # Read numeric value token up to whitespace or comma
         val_token, pos = _value_token(raw, pos)
@@ -2811,7 +2817,7 @@ def _parse_var_data(
         tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
 
         grouped = "(" in raw[counted:pos]
-        pos = _value_start(raw, pos, tuples, grouped)
+        pos = _value_start(raw, pos, tuples, grouped, line - first_line in switches.embedded)
 
         val_token, pos = _value_token(raw, pos)
         value_line = line + raw.count("\n", counted, pos)

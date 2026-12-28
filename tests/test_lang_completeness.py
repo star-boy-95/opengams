@@ -882,6 +882,11 @@ class MatchingOperatorTests(LangCompletenessCase):
         with self.assertRaisesRegex(EvaluationError, "Domain violation"):
             self.run_gams("Set i(*); Set i(i) /a/; Scalar r; r=i('zz');")
 
+    def test_self_domain_before_later_extension(self):
+        for first in ("i", "i(*)"):
+            with self.subTest(first=first), self.assertRaisesRegex(EvaluationError, "170"):
+                self.run_gams(f"Set {first}; Set i(i) /a/; Scalar r; r=i('b');\n$onMulti\nSet i /b/;")
+
     def test_self_domain_after_universe(self):
         ctx = self.run_gams("Set i(*), j(*) /a/; Parameter p(i); Set i(i) /b/;\n$onMulti\nSet j(j) /c/;")
         self.assertEqual(ctx.sets["i"].members_1d(), ["b"])

@@ -188,7 +188,7 @@ class Checker:
         old, itself = self.symbols.get(name), False
         if self._mode("externalinput", item.line):
             self.external.add(name)
-        if kind == "set" and old is None and name in domain:  # "Set s(s)" occurs
+        if kind == "set" and name in domain and (old is None or list(domain) == [name]):  # "Set s(s)" occurs
             domain = [UNIVERSE if d == name else d for d in domain]
             itself = len(domain) == 1
         found = [name] if itself else self._components(domain) if domain else [] if isinstance(item, ast.ScalarDeclItem) else None
@@ -280,6 +280,12 @@ class Checker:
     def _VarDecl(self, stmt: ast.VarDecl) -> None:
         for item in stmt.items:
             self._declare("variable", item, item.name, item.domain, item.has_data)
+            # Reject an incompatible load before committing the scalar declaration.
+            if not item.domain and item.initial_attrs and not item.initial_attrs[0][0]:
+                for load in self.program.loads:
+                    if load.name == item.name and load.line >= item.line and load.symbol.dim:
+                        raise EvaluationError(
+                            f"{item.name!r} is a scalar, but the loaded symbol has {load.symbol.dim} dimension(s)", load.line)
 
     def _EqDecl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:

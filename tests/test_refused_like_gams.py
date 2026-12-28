@@ -291,6 +291,16 @@ class TableTests(Case):
 
 
 class DataListTests(Case):
+    def test_acronym_in_tuple_is_a_single_value(self):
+        head = "Acronym foo, bar;\n$onEmbedded\n"
+        self.assertEqual(self.value(head + "Parameter p(*) /(a foo)/; Scalar r; r=p('a')=foo;"), 1)
+        for data in ("(a foo) 2", "(a 2) foo", "(a foo).(b 2)"):
+            self.refused(head + f"Parameter p /{data}/;", "acronym")
+
+    def test_incomplete_group_continues_to_outer_value(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b)\n 10 /;")
+        self.assertEqual(ctx.params["p"].values, {("a",): 20, ("b",): 10})
+
     def test_outer_variable_factor_requires_switch(self):
         self.refused("Variable x(*) / (a 1,b 2).l 3 /;", "$onEmbedded")
 
@@ -916,9 +926,10 @@ class AttributeDataTests(Case):
     def test_variable_data_precede_assignments(self):
         for mode in ("$onMulti", "$onMultiR"):
             with self.subTest(mode=mode):
-                head = f"Positive Variable x /lo 3/; x.l = 5;\n{mode}\n"
+                head = f"Variable x /lo 3/; x.l = 5;\n{mode}\n"
                 self.assertEqual(self.value(head + "Variable x /lo 4/; Scalar r; r = x.l + x.lo;"), 9)
-                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"), 8 if mode == "$onMulti" else 5)
+                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"),
+                                 8 if mode == "$onMulti" else -float("inf"))
 
     def test_late_data_do_not_change_an_earlier_solve(self):
         for mode in ("$onMulti", "$onMultiR"):

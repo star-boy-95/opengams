@@ -805,7 +805,8 @@ class Preprocessor:
     def _do_setddlist(self, name: str, tag: str, text: str, end: int) -> None:
         if tag != "cont":
             self._no_tag(name, tag)
-        for word in text[end:].rstrip(" ;").split():
+        tail = text.find("$", end)
+        for word in text[end:tail if tail >= 0 else None].rstrip(" ;").split():
             if not re.fullmatch(r"[A-Za-z_]\w*", word):
                 self._fail(f"Invalid $setDDList name {word!r}")
             self._dd_pending.add(word.lower())
@@ -815,7 +816,7 @@ class Preprocessor:
                 self._fail("$setDDList: double dash variables not referenced: " + ", ".join("--" + k for k in sorted(unused)))
             self._dd_read.update(self._dd_pending)
             self._dd_pending.clear()
-        self._emit("")
+        self._finish(text, tail if tail >= 0 else len(text))
 
     def _do_setlocal(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
@@ -1529,6 +1530,7 @@ class Preprocessor:
         file, items = _take_word(text[end:])
         if not file:
             self._fail("$gdxLoad needs a file name")
+        items, more, tail = items.partition("$")
         previous, opened = self.gdx_in, self.gdx_open["gdxin"]
         self.gdx_in, self.gdx_open["gdxin"] = None, True
         try:
@@ -1542,6 +1544,8 @@ class Preprocessor:
         finally:
             self._close_gdx("gdxin")
             self.gdx_in, self.gdx_open["gdxin"] = previous, opened
+        if more:
+            self._govern(text, len(text) - len(tail) - 1)
 
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)

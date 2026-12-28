@@ -319,6 +319,8 @@ class SymbolScanner:
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par"):
             self.store(name, records, replace)
+        elif kind == "var" and replace and records == {}:
+            self.store(name, {}, replace=True)
         elif kind == "equ" and records is not None:
             self.defined.add(name)
             defaults = self._equation_data.setdefault(name, {})

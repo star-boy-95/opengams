@@ -505,12 +505,18 @@ class MultiAndDotLTests(TreeCase):
         ctx = run_gams("Set i /a,b/; Parameter p(i) /#i 1/;\n$onMultiR\n$clear i\n")
         self.assertEqual(ctx.params["p"].values, {})
 
+    def test_clear_domain_after_empty_replacement(self):
+        ctx = run_gams("Set i /a/; Variable x(i) /a.l 1/;\n$onMultiR\nVariable x(i) / /;\n$offMulti\n$clear i")
+        self.assertEqual(ctx.sets["i"].elements, [])
+        self.assertEqual(ctx.vars["x"].level, {})
+
     def test_clear_alias_and_following_directive(self):
         ctx = run_gams("Set i /a,b/; Alias(i,j);\n$clear j $eval n card(i)\nScalar n /%n%/;")
         self.assertEqual(ctx.params["n"].get(()), 0)
         self.assertEqual(ctx.sets["i"].elements, [])
 
     def test_setddlist(self):
+        self.assertIn("done", pp("$setDDList foo $log done").log)
         pp("$setDDList foo\n$setDDList", gams_args={"--foo": "1"})
         self.assertIn("no effect", pp("$setDDList.Cont foo").log[-1])
         args = {"--One": "1", "--two": "2", "--three": "3"}

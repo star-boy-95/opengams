@@ -126,6 +126,10 @@ class CompileTimeLoadTests(DataCase):
         ctx = self.run_gams("Scalar a,b;\n$gdxIn data\n$gdxLoad 'other file.gdx' a=s\n$load b=s\n")
         self.assertEqual([ctx.params[k].get(()) for k in "ab"], [11, 7])
 
+    def test_gdxload_followed_by_directive(self):
+        ctx = self.run_gams("Scalar a,b;\n$gdxIn data\n$gdxLoad data a=s $load b=s\n")
+        self.assertEqual([ctx.params[k].get(()) for k in "ab"], [7, 7])
+
     def test_loads_on_both_sides_of_reduction(self):
         for load in ("$load", "$loadR"):
             with self.subTest(load=load):
