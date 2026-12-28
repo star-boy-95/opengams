@@ -489,7 +489,7 @@ def context_to_dict(ctx: ExecutionContext) -> dict[str, Any]:
 
     return {
         "title": ctx.title,
-        "labels": list((ctx.first_labels | ctx.labels).values()),  # in entry order
+        "labels": list(ctx.labels.values()),  # in entry order
         "sets": sets_out,
         "parameters": params_out,
         "initial_parameters": initial_params_out,

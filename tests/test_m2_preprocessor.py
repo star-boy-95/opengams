@@ -1462,11 +1462,11 @@ class AuditRegressions(TreeCase):
             ("Parameter p(*) / seattle 1 /;", "seattle", ["x=1;"]),
             ("Table t(*,*)\n   a\nb  1\n;", "seattle", []),
             ("Table t(*,*)\n   a\nb  1\n;", "A", ["x=1;"]),
+            ("Set i(*);\ni('seattle') = yes;", "Seattle", ["x=1;"]),
+            ("Set i(*); display 'seattle';", "seattle", []),
         ):
             with self.subTest(data=data, label=label):
                 self.assertEqual(code(f"{data}\n$if uelexist {label} x=1;")[data.count("\n") + 1:], expected)
-        with self.assertRaises(LexError):
-            pp("Set i(*);\ni('seattle') = yes;\n$if uelexist seattle x=1;")
 
     def test_hostile_input_raises_lexerror(self):
         base = self.tree({"b.gms": "x = %" + "1" * 5000 + ";\n"})

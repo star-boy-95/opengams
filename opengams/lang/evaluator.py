@@ -76,7 +76,9 @@ SYMBOLIC_ARGS = {
     **dict.fromkeys(SMOOTH_UNARY_FUNCS, (1, 2)),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
-SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
+UNORDERED = ("is not ordered: its labels appear in another order earlier in the program. "
+             "Declare the set before that place, or write $offOrder to use the order of the labels")
+SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev", "uel"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
@@ -317,7 +319,7 @@ class Evaluator:
             lag = offset(f) if offset is not None else amount
             assert lag is not None
             if symbol.unordered and self.rt.needs_order(arg.line):
-                raise EvaluationError(f"Lag/lead on {name!r}: set {symbol.name!r} is not ordered", arg.line)
+                raise EvaluationError(f"Lag/lead on {name!r}: set {symbol.name!r} {UNORDERED}", arg.line)
             if not math.isfinite(lag) or abs(lag - round(lag)) > 1e-9:
                 raise EvaluationError(f"Lag/lead offset on {name!r} must be an integer, got {lag}", arg.line)
             f[target] = symbol.shifted(round(lag), circular).get(f[source]) if round(lag) else f[source]
@@ -365,7 +367,7 @@ class Evaluator:
         if self.rt._mode("uni", line):
             for p in parts:
                 if p.literal is not None:
-                    self.rt._labels.setdefault(p.literal, *self.rt.ctx.spell((p.literal,)))
+                    self.rt._labels.setdefault(p.literal, p.literal)
             self.rt._learn_labels()
             return build
         tests: list[tuple[int, int, SetSymbol, str]] = []
@@ -605,6 +607,8 @@ class Evaluator:
             build = lambda f: tuple([f[s] for s in slots])  # noqa: E731
             symbol = bind.set
             assert symbol is not None
+        if attr == "ord" and symbol.unordered and self._dim(symbol) == 1 and self.rt.needs_order(line):
+            raise EvaluationError(f"{name}.ord: set {symbol.name!r} {UNORDERED}, or take .pos", line)
 
         def value(f: Frame) -> float:
             key = build(f)
@@ -616,6 +620,8 @@ class Evaluator:
                 return _label_value(key[0], name, line)
             if attr == "len":
                 return float(len(key[0]))
+            if attr == "uel":
+                return self.rt.rank(key)[0] + 1.0
             place = symbol.positions().get(key)
             if place is None:
                 return 0.0
@@ -723,7 +729,7 @@ class Evaluator:
             symbol, slot = bind.set, bind.slots[0]
             assert symbol is not None
             if symbol.unordered and self.rt.needs_order(line):
-                raise EvaluationError(f"ord({name}): set {symbol.name!r} is not ordered", line)
+                raise EvaluationError(f"ord({name}): set {symbol.name!r} {UNORDERED}", line)
             return lambda f: symbol.positions().get((f[slot],), -1) + 1.0
         if name in ctx.params:
             values = ctx.params[name].values

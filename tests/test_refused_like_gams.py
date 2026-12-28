@@ -1068,8 +1068,11 @@ class AttributeDataTests(Case):
         self.refused("Variable b / prior 2 /;", ".prior", "binary and integer", line=1)
         self.refused("Equation e / prior 2 /;", "attribute", "equation", line=1)
 
-    def test_uel_not_supported(self):
-        self.refused("Set i /a,b/; Parameter r(i); r(i)=i.uel;", ".uel")
+    def test_ord_needs_an_ordered_set(self):
+        """UG_SetDefinition, "Set Attributes": .ord is "Same as .pos but for ordered sets only"."""
+        head = "Set j / b, a /, i / a, b /; Parameter r(i);\n"
+        self.refused(head + "r(i) = i.ord;", "i.ord", "not ordered", line=2)
+        self.assertEqual(self.run_source(head + "r(i) = i.pos;").params["r"].values, {("b",): 1.0, ("a",): 2.0})
 
 
 class EmbeddedCodeTests(Case):

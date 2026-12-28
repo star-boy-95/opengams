@@ -401,7 +401,7 @@ Scalar level;
 execute "lib\bin\lhs.exe in.txt > out/lhs.log"; level = errorLevel;
 execute "%GAMSEXE% lib/to_gdx.gms --lhsout=out/lhsout.gms --nDraws=4 --gdxfile=out/lhs.gdx lo=2 o=out\sub.lst";
 level = level + errorLevel;
-Parameter draws(*,*), pv(*); execute_load "out/lhs.gdx" draws=doe, pv=pValue;
+Set known / d1*d4, f1, f2 /; Parameter draws(*,*), pv(*); execute_load "out/lhs.gdx" draws=doe, pv=pValue;
 """)
         self.assertEqual(self.values(ctx, "level"), {})
         draws = self.values(ctx, "draws")
@@ -439,7 +439,7 @@ class Transfer(WorkDir):
 
     def test_container_to_gdx(self):
         ctx = self.gams("""
-Set i / i1*i3 /; Parameter doe(*,*), cost(i), total, m(*); Set d(*), arc(*,*);
+Set i / i1*i3 /, known / d1*d3, f1, a, b, c /; Parameter doe(*,*), cost(i), total, m(*); Set d(*), arc(*,*);
 embeddedCode Python:
   import gams.transfer as gt
   m = gt.Container()
@@ -519,7 +519,7 @@ m.write('zero.gdx', symbols=['i', 'p'])
     @unittest.skipUnless(has("pandas", "numpy"), "pandas not installed")
     def test_dataframes(self):
         ctx = self.gams("""
-Parameter p(*,*);
+Set known / a, b, 1, 2 /; Parameter p(*,*);
 embeddedCode Python:
   import numpy as np, pandas as pd
   from gams import transfer as gt

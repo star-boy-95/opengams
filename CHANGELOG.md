@@ -9,11 +9,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Order of labels.** Sets are visited, displayed and written in the order in which their labels first appear anywhere in the program, as in GAMS. Before, labels in an earlier `p('b') = 1`, in blank rows or columns of a table and in groups such as `(a,b).(c,d)` did not count in this order.
+- `ord`, `.ord` and lags stop with an error on a set whose labels appeared in another order earlier in the program, as in GAMS. Before, they gave numbers that differ from GAMS. Declare the set before you use its labels, or write `$offOrder`.
+- `execute_load` no longer adds labels that the program does not mention: these records are left out with a message, and `execute_loaddc` stops, as in GAMS. List the labels in a set, or use `$load`.
+- `alias(*,u)` contains all labels of the program, also those that only occur as in `p('total')`. Reports that sum over all labels can have more rows.
+- `$unload` and embedded Python before the run see sets in the same order as the running program, also when `#i:#j` matches two sets.
+- Files of `execute_unload` list only the labels that their symbols need.
 - `$loadR` and `$loadDCR` of a set without `$onMultiR` are an error if another symbol has data over elements that the set would lose, as in GAMS. Before, these data stayed outside the set.
 - `x.scale = inf` on a binary or integer variable is an error. It had no effect before.
 
 ### Added
 
+- The set attribute `.uel`, the place of a label in the list of all labels.
 - The attribute `.prior` of binary and integer variables, also in GDX files. `.prior = inf` relaxes the variable, as in GAMS. Finite priorities are stored and shown, but do not steer the solvers.
 
 ## [0.6.1] - 2026-12-28

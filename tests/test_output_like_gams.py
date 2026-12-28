@@ -27,7 +27,7 @@ from unittest import mock
 
 from opengams import context_to_dict, generate_listing, run_gams
 from opengams.api import Container, Equation, Model, Set, Sum, Variable, log
-from opengams.errors import ModelError, OpenGAMSError
+from opengams.errors import EvaluationError, ModelError, OpenGAMSError
 from opengams.gdx.binary import GdxFile
 from opengams.gdx.model import fold_label
 from opengams.gdx.ogdx import context_to_ogdx_dict, export_symbol_csv, load_ogdx
@@ -483,27 +483,34 @@ execute_unload 'all.gdx'; file f / 'out.txt' /; put f; loop((city,t), put city.t
                 for line in expected:
                     self.assertIn(f"\n\n{line}", text)
         program = "Parameter P(*); P('ZeD') = 2; Set i / A, zed /; Parameter q(i); q(i) = 1; "
-        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "A ZeD\n")  # see below
+        self.assertEqual(put(program + "File f / out.txt /; put f; loop(i, put i.tl:0 ' ');"), "ZeD A\n")
         self.assertEqual(list(context_to_dict(run_gams(program))["parameters"]["q"]["values"]), ["ZeD", "A"])
         self.assertEqual(context_to_dict(run_gams(program))["labels"], ["ZeD", "A"])
         self.assertEqual(context_to_dict(run_gams(program))["sets"]["i"]["elements"], ["ZeD", "A"])
         with tempfile.TemporaryDirectory() as folder:
-            run_gams(program + "execute_unload 'a.gdx', i, q;", base_dir=folder)
-            with GdxFile(Path(folder, "a.gdx")) as gdx:
-                self.assertEqual(list(gdx.load_all()["i"].records), [("A",), ("ZeD",)])
+            run_gams(program + "\n$gdxout b.gdx\n$unload i\n$gdxout\nexecute_unload 'a.gdx', i, q;", base_dir=folder)
+            for name in ("a.gdx", "b.gdx"):
+                with GdxFile(Path(folder, name)) as gdx:
+                    self.assertEqual(list(gdx.load_all()["i"].records), [("ZeD",), ("A",)])
 
-    def test_no_reference_takes_the_order_of_a_set(self) -> None:
-        """UG_OrderedSets: texts are no labels. For references GAMS would refuse ord(i); sets keep the order of their data."""
-        for before in ("loop(j, display 'Total';);", "if((1), abort$0 'Total';);", "P('Total') = 3;",
-                       "File f; if((card(j) = 0), put f 'Total' /;);", "Scalar s ('Total') / 1 /;", "x.fx('total') = 1;"):
-            with self.subTest(before):
-                ctx = run_gams(f"""Parameter P(*); Variable x(*); Set j / 1 /; {before} Set i / a, total, b /;
+    def test_texts_are_no_labels(self) -> None:
+        """UG_OrderedSets: a label in a reference counts, and ord and lags are refused where it changes the order of a set."""
+        source = """Parameter P(*); Variable x(*); Set j / 1 /; %s Set i / a, total, b /;
 Parameter q(i), lag(i); P('Total') = 1;
-q(i) = ord(i); lag(i) = q(i-1); display i;""")
+q(i) = ord(i); lag(i) = q(i-1); display i;"""
+        for before in ("loop(j, display 'Total';);", "if((1), abort$0 'Total';);", "P(j)$sameas(j,'Total') = 3;",
+                       "File f; if((card(j) = 0), put f 'Total' /;);", "Scalar s ('Total') / 1 /;"):
+            with self.subTest(before):
+                ctx = run_gams(source % before)
                 self.assertEqual(ctx.params["q"].values, {("a",): 1, ("total",): 2, ("b",): 3})
                 self.assertEqual(ctx.params["lag"].values, {("total",): 1, ("b",): 2})
-                if "('Total') =" not in before and "x.fx" not in before:
-                    self.assertIn("\na    ,    total,    b", generate_listing(ctx))
+                self.assertIn("\na    ,    total,    b", generate_listing(ctx))
+        for before in ("P('Total') = 3;", "x.fx('total') = 1;", "if(0, P('total') = 1;);"):
+            with self.subTest(before):
+                with self.assertRaisesRegex(EvaluationError, "ord.i.: set 'i' is not ordered"):
+                    run_gams(source % before)
+                ctx = run_gams("$offOrder\n" + source % before)
+                self.assertEqual(ctx.params["q"].values, {("total",): 1, ("a",): 2, ("b",): 3})
 
     def test_keys_that_look_the_same(self) -> None:
         """Labels may contain the dots and commas that join them (UG_SetDefinition, "Elements")."""
@@ -565,7 +572,7 @@ Parameter p(i,j); p(i,j) = 1;"""))
             self.assertEqual(data["sets"]["s"]["elements"], [["t1"], ["t3"], ["last"], ["new"]])
             self.assertEqual(data["sets"]["s"]["elements"], [value["key"] for value in data["parameters"]["p"]["values"]])
             self.assertEqual(context_to_ogdx_dict(ctx)["sets"]["s"]["texts"], ["", "", "", "text"])
-            for load in ("execute_load 'a.ogdx.json', {};", "\n$gdxin a.ogdx.json\n$load {}\n"):
+            for load in ("Set known / t1, t3, last, new /; execute_load 'a.ogdx.json', {};", "\n$gdxin a.ogdx.json\n$load {}\n"):
                 lists = ("b=s", "b<s.dim1", "b<p.dim1") if "$" in load else ("b=s", "s, b=s")
                 orders = [run_gams(f"Set b, s(*); Parameter n(*); {load.format(names)} n(b) = ord(b);",
                                    base_dir=folder).params["n"].values for names in lists]
@@ -573,7 +580,7 @@ Parameter p(i,j); p(i,j) = 1;"""))
                 self.assertEqual(orders[0], {("t1",): 1, ("t3",): 2, ("last",): 3, ("new",): 4})
 
     def test_gdx_and_ogdx_files_list_the_labels_in_the_same_order(self) -> None:
-        """The data first, then the other labels as the records bring them, wherever the program mentions a label before."""
+        """That of their first occurrence, and only the labels that the symbols need (UG_GamsCall, "gdxUels")."""
         for source in ("q('B') = 2; p('A') = 1; p('B') = 2;", "if(0, p('B') = 1;); p('A') = 1; p('B') = 2;",
                        "x.up('B') = 2; p('A') = 1; p('B') = 2; x.l('C') = 1;", "Set d /C/; q('B') = 3; p('A') = 1; p('B') = 2;"):
             for names in ("", ", q, p, x", ", p"):
@@ -581,13 +588,14 @@ Parameter p(i,j); p(i,j) = 1;"""))
                     run_gams(f"Parameter p(*), q(*); Variable x(*); {source}\n"
                              f"execute_unload 'a.gdx'{names}; execute_unload 'a.ogdx.json'{names};", base_dir=folder)
                     with GdxFile(Path(folder, "a.gdx")) as gdx:
+                        needed = "C" in source and (not names or "x.l" in source and "x" in names)
+                        self.assertEqual("".join(gdx.uels), ("CBA" if "d /C/" in source else "BAC").replace("C", "C" * needed))
                         self.assertEqual(gdx.uels, json.loads(Path(folder, "a.ogdx.json").read_text(encoding="utf-8"))["labels"])
                     gdx_sum, ogdx_sum = (
-                        run_gams(f"Set i; Parameter p(i), s; execute_load '{file}', i<p.dim1, p; s = sum(i, ord(i) * p(i));",
+                        run_gams(f"Set known /B, A, C/, i; Parameter p(i), s; execute_load '{file}', i<p.dim1, p; s = sum(i, ord(i) * p(i));",
                                  base_dir=folder).params["s"].values[()] for file in ("a.gdx", "a.ogdx.json"))
                     self.assertEqual(gdx_sum, ogdx_sum)
-                    if names != ", q, p, x":  # q brings B before A
-                        self.assertEqual(gdx_sum, 5)
+                    self.assertEqual(gdx_sum, 4)
 
     def test_ogdx_and_csv(self) -> None:
         data = context_to_ogdx_dict(self.ctx)
@@ -609,6 +617,103 @@ Parameter p(i,j); p(i,j) = 1;"""))
         self.assertEqual(symbols["x"].domain, ["City", "T"])
         self.assertEqual(list(symbols["need"].records), [("t1",), ("t2",), ("t10",)])
         self.assertEqual(Path(self.folder.name, "out.txt").read_text().split("\n")[2], "New York    t10")
+
+
+class EntryOrderTest(unittest.TestCase):
+    """The list of all labels. UG_OrderedSets: "the order in which the individual labels first appear in the GAMS program".
+
+    UG_SetDefinition, "Set Attributes": .uel is the "element position in the unique element list".
+    """
+
+    def test_every_label_of_the_text_counts_where_it_stands(self) -> None:
+        for source, labels in {
+            "Set s / b 'x', 'c d', 3*5, a /;": "b,c d,3,4,5,a",
+            "Set s(*,*) / (b,a).(d,c), z.(k2*k3) /;": "b,a,d,c,z,k2,k3",
+            "Parameter p(*,*) / (b,a).(d,c) 1, z.(y 2, x eps) /;": "b,a,d,c,z,y,x",
+            "Parameter p / b 1, a 2 /;": "b,a",
+            "Parameter p(*) / b 1, '50%' 2, a inf /;": "b,50%,a",
+            "Acronym red; Parameter p(*) / b red, a 2 /;": "b,a",
+            "Variable x(*) / (b,l).up 3, a.l 1 /; Equation e(*) / m.m 2 /;": "b,l,a,m",
+            "Set i; Parameter p(i<) / b 1, a 2 /;": "b,a",
+            "Table t(*,*)\n     B    c    empty\nz\na    1    2\n+    d\nz    3\n;": "B,c,empty,z,a,d",
+            "Table t(*,*,*)\n             x\n'v1.0'.(b,a)\nc.e1*e2   \n;": "x,v1.0,b,a,c,e1,e2",
+            "Variable Table x(*)\n     l    up\nb\na    1\n;": "b,a",
+            "$onDelim\nTable t(*,*)\ndummy,b,a\nd,,\nc,1,2\n;\n$offDelim": "b,a,d,c",
+            "Parameter p(*); p('B') = 1; Set s / a, b /;": "B,a",
+            "Variable x(*); Equation e; e.. x('b') =e= x.l('a'); Set s / a, b /;": "b,a",
+            "$macro one(q) q('b')\nParameter p(*); one(p) = 1; Set s / a, b /;": "b,a",
+            "Parameter p(*); if(0, p(\"b's\") = 1;); Set s / a, 'b''s' /;": "b's,a",
+            "$ontext\nSet t / b /;\n$offtext\n$if 'b' == 'c' Set t / b /;\nScalar r 'b' / 1 /; display 'b'; r = max(1, 2); Set s / a, b /;": "a,b",
+            "Set s(*);\n$onEmbeddedCode Python:\ngams.set('s', ['b', 'a'])\n$offEmbeddedCode s\nSet t / c, a /;": "b,a,c",
+        }.items():
+            with self.subTest(source):
+                ctx = run_gams(source + "\nAlias (*,u); Parameter place(*); place(u) = u.uel;", allow_exec=True)
+                self.assertEqual(",".join(ctx.labels.values()), labels)
+                self.assertEqual([*ctx.params["place"].values.values()], [n + 1 for n in range(len(ctx.labels))])
+
+    def test_brackets_and_texts(self) -> None:
+        """[ ] and { } mean ( ) after a name; in an explanatory text no bracket means anything."""
+        for text in ("Table p(*,*) t\n    b  z\na   2\n;", "Parameter r(*), p(*,*) / b.z 1, a.b 2 /;", "Set z / c, b, a /, p(z,z) 'x' / b.a 2 /;",
+                     "$onDelim\nParameter p(*,*) /\nb,a,2\n/;\n$offDelim", "Set k / b /; Alias (k,m),(k,n); Set o(k) / b /;",
+                     "Set k / b /; Table p(k,*)\n   z\nb  2\nParameter\nq(k) / b 3 /;"):
+            expected = [*run_gams(text + " Set t / a, 1*3 /;").labels]
+            for pair in "[]", "{}":
+                with self.subTest(text, pair=pair):
+                    other = text.translate(str.maketrans("()", pair))
+                    self.assertEqual([*run_gams(other + " Set t / a, 1*3 /;").labels], expected)
+        for text in ("range (b", "range [b", "range b)", "in (x, y", "in [x, y]", "in (x\n y)"):
+            with self.subTest(text):
+                self.assertEqual([*run_gams(f"Set i {text} / b /; Set t / a, b /;").labels], ["b", "a"])
+
+    def test_labels_of_files(self) -> None:
+        """Included text counts at its $include, loaded labels at the $load."""
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, "more.inc").write_text("Set m / z, b /;\n", encoding="utf-8")
+            run_gams("Set s / y, b /; execute_unload 's.gdx', s;", base_dir=folder)
+            ctx = run_gams("Set a / a /, s;\n$include more.inc\n$gdxin s.gdx\n$load s\n$gdxin\nSet t / t, y /;", base_dir=folder)
+            self.assertEqual("".join(ctx.labels), "azbyt")
+
+    def test_programs_see_one_order_while_they_compile_and_run(self) -> None:
+        """UG_OrderedSets: "The order of the elements in any one set is the same as the order of those elements in the unique element list"."""
+        python = "gams.set('%s', [('x', ' '.join([*gams.get('j'), *(key for key, _ in gams.get('q'))]))])\n"
+        with tempfile.TemporaryDirectory() as folder:
+            ctx = run_gams(f"""Parameter p(*); p('B') = 2; Set j / a, b, c /, k / k1*k3 /, jk(*,*) / #j:#k /; Parameter q(*) / c 3, a 1, b 2 /; Set s(*), t(*);
+$gdxOut c.gdx
+$unload
+$gdxOut
+$onEmbeddedCode Python:
+{python % "s"}$offEmbeddedCode s
+embeddedCode Python:
+{python % "t"}endEmbeddedCode t
+execute_unload 'r.gdx';""", base_dir=folder, allow_exec=True)
+            self.assertEqual([ctx.sets[name].element_descs[("x",)] for name in "st"], ["B a c B a c"] * 2)
+            for name in ("c.gdx", "r.gdx"):
+                with GdxFile(Path(folder, name)) as gdx:
+                    symbols = gdx.load_all()
+                    self.assertEqual([*symbols["j"].records], [("B",), ("a",), ("c",)])
+                    self.assertEqual([*symbols["jk"].records], [("B", "k1"), ("a", "k2"), ("c", "k3")])
+
+    def test_files_have_the_labels_of_their_symbols(self) -> None:
+        """UG_GamsCall, "gdxUels": "only the UELs that are required by the exported symbols are exported"."""
+        with tempfile.TemporaryDirectory() as folder:
+            run_gams("Set z / z /, i / b, a /; Alias (*,u); execute_unload 'i.gdx', i; execute_unload 'u.gdx', i, u;", base_dir=folder)
+            for name, labels in (("i.gdx", ["b", "a"]), ("u.gdx", ["z", "b", "a"])):
+                with GdxFile(Path(folder, name)) as gdx:
+                    self.assertEqual(gdx.uels, labels)
+
+    def test_execute_load_adds_no_labels(self) -> None:
+        """UG_GDX: "Note, that only labels known to the GAMS program will be loaded"; execute_loaddc makes them an error."""
+        with tempfile.TemporaryDirectory() as folder:
+            run_gams("Set i / a, new /; Parameter p(i) / a 1, new 2 /; execute_unload 'i.gdx', i, p;", base_dir=folder)
+            head = "Set known / a /, i; Parameter p(*); "
+            ctx = run_gams(head + "execute_load 'i.gdx', i, p;", base_dir=folder)
+            self.assertEqual((ctx.sets["i"].elements, ctx.params["p"].values, [*ctx.labels]), ([("a",)], {("a",): 1}, ["a"]))
+            self.assertIn("execute_load adds no labels to the program", "".join(ctx.log))
+            for text in ("", "$onUni\n"):
+                ctx = run_gams(f"Set i / a /, j;\n{text}execute_load 'i.gdx', j=*;", base_dir=folder)
+                self.assertEqual(ctx.sets["j"].elements, [("a",)])
+            with self.assertRaisesRegex(OpenGAMSError, "'new'"):
+                run_gams(head + "execute_loaddc 'i.gdx', p;", base_dir=folder)
 
 
 class ExportTest(unittest.TestCase):

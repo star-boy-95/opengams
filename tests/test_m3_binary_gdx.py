@@ -295,7 +295,7 @@ class DamagedOgdxTest(Temp):
                 source.append(sym(f"{kind}_{subtype}_{field}", kind, 1, {
                     key: tuple(v if n == field else n + 1.5 for n in range(5)) for key, v in zip(keys, values)}, subtype=subtype))
         write_gdx(self.path, source, acronyms=("red", "blue"))
-        declared = " ".join(f"{dict(set='Set', par='Parameter', var='Variable', equ='Equation')[item.kind]} "
+        declared = "Set known / k0*k7 /; " + " ".join(f"{dict(set='Set', par='Parameter', var='Variable', equ='Equation')[item.kind]} "
                             f"{item.name}{'(*)' if item.dim else ''};" for item in source)
         names = ",".join(item.name for item in source)
         run_gams(f"Acronym red, blue; {declared} execute_load 't.gdx', {names}; execute_unload 'a.json';", base_dir=self.dir)
@@ -315,7 +315,7 @@ class DamagedOgdxTest(Temp):
         with open(self.path, "w", encoding="utf-8") as file:
             json.dump({"format": "ogdx", "version": "1.0", "title": "", "sets": {}, "variables": {}, "equations": {}, "parameters": {
                 "p": {"domain": ["*"], "description": "", "is_scalar": False, "values": records}}}, file)
-        load = "Parameter p(*); execute_load 't.gdx', p;"
+        load = "Set known / a, b, c /; Parameter p(*); execute_load 't.gdx', p;"
         ctx = run_gams("Acronym red, blue; " + load, base_dir=self.dir)  # NA, and the second acronym of the reader
         self.assertEqual([bits(v) for v in ctx.params["p"].values.values()], [bits(v) for v in (NA, EPS, 2e301)])
         with self.assertRaisesRegex(OpenGAMSError, "acronym number 2 is not declared.*do not tell acronyms from numbers"):
@@ -324,7 +324,7 @@ class DamagedOgdxTest(Temp):
     def test_acronyms_keep_their_names(self):
         for name, others in (("blue", "red, blue"), ("red", "red, blue"), ("red", "green, blue, red")):
             run_gams(f"Acronym {name}; Parameter p(*) / a {name} /; execute_unload 'a.json', p;", base_dir=self.dir)
-            ctx = run_gams(f"Acronym {others}; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
+            ctx = run_gams(f"Acronym {others}; Set known / a /; Parameter p(*); execute_load 'a.json', p;", base_dir=self.dir)
             self.assertEqual(ctx.params["p"].values, {("a",): 1e301 * (ctx.acronyms.index(name) + 1)}, name)
         fresh = ExecutionContext()  # takes over the acronyms of the file, as its symbols
         load_ogdx(fresh, os.path.join(self.dir, "a.json"))
@@ -339,7 +339,7 @@ class DamagedOgdxTest(Temp):
     def test_infinity_literals_and_byte_order_mark(self):
         with open(self.path, "w", encoding="utf-8-sig") as file:
             file.write('{"parameters": {"p": {"domain": ["*"], "values": [{"key": [1], "value": -Infinity}]}}}')
-        ctx = run_gams("Parameter p(*); execute_load 't.gdx', p;", base_dir=self.dir)
+        ctx = run_gams("Set known / 1 /; Parameter p(*); execute_load 't.gdx', p;", base_dir=self.dir)
         self.assertEqual(ctx.params["p"].values, {("1",): -INF})
 
 

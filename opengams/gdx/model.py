@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import struct
 from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Iterable, Optional, Sequence
+from itertools import islice, repeat
+from operator import is_, itemgetter, le
+from typing import Any, Callable, Collection, Iterable, Mapping, Optional, Sequence
 
 from opengams.errors import OpenGAMSError
 
@@ -67,6 +69,29 @@ def first_key(keys: Iterable[Key], labels: Iterable[str]) -> Key:
     """The element that a singleton set takes: the first in the order in which the program met its ``labels``."""
     rank = {label: n for n, label in enumerate(labels)}
     return min(keys, key=lambda key: [rank.get(fold_label(label), len(rank)) for label in key])
+
+
+def ranking(labels: Iterable[str]) -> dict[str, int]:
+    """The places of the program's labels."""
+    return {label: n for n, label in enumerate(labels)}
+
+
+def in_order(keys: Collection[Key], ranks: Mapping[str, int]) -> list[Key]:
+    """Keys of one symbol by the entry order of the labels, see ``ranking``, the first index varying slowest."""
+    keys, unknown = list(keys), len(ranks)
+    places = [0] * len(keys)  # one number for each key
+    for n in range(len(keys[0]) if keys else 0):
+        column = map(ranks.get, map(itemgetter(n), keys), repeat(unknown))
+        places = [place * (unknown + 1) + rank for place, rank in zip(places, column)]
+    if all(map(le, places, islice(places, 1, None))):
+        return keys
+    return [keys[n] for n in sorted(range(len(keys)), key=places.__getitem__)]
+
+
+def arranged(records: dict[Key, Any], ranks: Mapping[str, int]) -> dict[Key, Any]:
+    """The records of a symbol in entry order, see ``in_order``."""
+    keys = in_order(records, ranks)
+    return records if all(map(is_, keys, records)) else {key: records[key] for key in keys}
 
 
 def special_name(value: float) -> str:
