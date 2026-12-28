@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- On Linux, IPOPT could end the whole program without a result when all slopes of a constraint vanish at the solution, as for `sqr(x)*(1-y) =e= 0` at `x = 0`. The new `opengams-ipopt` contains MUMPS 5.8, which does not do this.
+
 ## [0.6.0] - 2026-12-28
 
 This version is about speed: the baseline of MANAGE for Ghana takes about 45% less time than with 0.5.1, and the whole suite about 40% less. Programs need no changes.
