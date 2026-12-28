@@ -1119,6 +1119,13 @@ class EmbeddedCodeTests(DataCase):
             with self.subTest(parts), self.assertRaisesRegex(OpenGAMSError, "needs 1 numeric value"):
                 self.run_gams(self.python(*parts, base=labels), allow_exec=True)
 
+    def test_given_dimension_takes_known_labels(self):
+        one = ("x", "gams.set('s', ['new'], dimension=1)")
+        for parts in (("Set s;\n", one), ("Set s(*);\n", one),
+                      ("Set s;\n", ("x", "gams.set('s', [], dimension=1)"), ("x", "gams.set('s', ['new'])"))):
+            with self.subTest(parts), self.assertRaisesRegex(OpenGAMSError, "no label 'new'"):
+                self.run_gams(self.python(*parts), allow_exec=True)
+
     def test_new_dimension_takes_known_labels(self):
         table = "Table t(*,*)\n    B   c\na       2;\nParameter p;\n"  # nothing stands under B
         ctx = self.run_gams(self.python(table, ("x", "gams.set('p', [('b', 7)])")), allow_exec=True)

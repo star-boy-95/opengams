@@ -737,6 +737,8 @@ class EmbeddedPython:
         if dimension is not None and (isinstance(dimension, bool) or not isinstance(dimension, int) or not (
                 info.kind == "set") <= dimension <= MAX_DIM):
             raise OpenGAMSError(f"gams.set('{info.name}'): invalid dimension: {dimension!r}")
+        if dimension is not None:
+            self._shared.sized.add(info.name.lower())
         if not info.open_dim:
             if dimension not in (None, info.dim):
                 raise OpenGAMSError(f"gams.set('{info.name}'): the symbol has dimension {info.dim}, not {dimension}")
@@ -747,7 +749,7 @@ class EmbeddedPython:
         return replace(info, dim=dim, domain=["*"] * dim, open_dim=False)
 
     def _require_known(self, info: GdxSymbol, records: Iterable[Key]) -> None:
-        """At execution time, a symbol that got its dimension from its records or uses takes no new labels."""
+        """At execution time, a symbol that got its dimension from its records or uses, or from ``dimension=``, takes no new labels."""
         key = info.name.lower()
         plain = self.store.symbol(info.name, records=False)
         if plain is not None and plain.open_dim and plain.dim != info.dim:
@@ -758,8 +760,8 @@ class EmbeddedPython:
             if not self._is_label(label):
                 raise OpenGAMSError(
                     f"gams.set('{info.name}'): the program has no label {label!r}, and embedded code cannot add one at "
-                    f"execution time. {info.name!r} is declared without a domain and takes {info.dim} label(s) per record"
-                    + (f"; for one label and its text, declare {info.name}(*)" if info.kind == "set" else ""))
+                    f"execution time. {info.name!r} takes {info.dim} label(s) per record"
+                    + (f"; for one label and its text, declare {info.name}(*)" if info.kind == "set" and info.dim > 1 else ""))
 
     def _meta(self, name: str) -> Optional[GdxSymbol]:
         symbol = self._stored(name, False)
