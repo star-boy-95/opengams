@@ -163,6 +163,7 @@ class GdxSymbol:
     records: dict[Key, Any] = field(default_factory=dict)
     alias_of: str = ""
     absent: Collection[int] = ()  # fields of an equation that no record of an OGDX file gives, by their place in the records
+    open_dim: bool = False  # declared without domain and empty: ``dim`` is only what GAMS takes for an empty symbol
 
     def labels(self) -> Iterable[str]:
         for key in self.records:

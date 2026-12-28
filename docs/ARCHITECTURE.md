@@ -54,6 +54,7 @@ opengams/
 │   ├── ad.py            # Affine expressions and iterative reverse-mode AD DAG
 │   ├── precise.py       # Outward-rounded interval arithmetic (up to 128 digits)
 │   ├── external.py      # $call/execute dispatch (gdxxrw, lhs.exe, nested gams, shell)
+│   ├── dimensions.py    # Index positions of symbols declared without a domain
 │   ├── embedded.py      # Opt-in embedded Python bridge (gams.get/set/db/ws)
 │   ├── lhs.py           # Pure-Python Latin hypercube sampler (replaces lhs.exe)
 │   ├── grid.py          # solveLink 3/4/6/7 thread pool and handle functions

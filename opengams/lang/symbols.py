@@ -277,11 +277,11 @@ class SymbolScanner:
         name = self.spelled[low]
         if low != root:
             return GdxSymbol(name, "alias", 1, alias_of=self.spelled[root])
-        dim = self.dimension(low)
-        if dim is None:
-            dim = 1 if kind == "set" else 0
+        found = self.dimension(low)
+        dim = found if found is not None else 1 if kind == "set" else 0
         domain = self.domains.get(low, [])
         out = GdxSymbol(name, kind, dim, self.texts.get(low, ""), list(domain) if len(domain) == dim else ["*"] * dim)
+        out.open_dim = found is None
         out.subtype = "singleton" if low in self.singletons else (
             self.types.get(low) or self.loaded_types.get(low) or {"var": "free", "equ": "e"}.get(kind, ""))
         if records:

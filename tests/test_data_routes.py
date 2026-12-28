@@ -120,7 +120,7 @@ class KeepTest(Routes):
         listed, words = ",".join(every), " ".join(every)
         connect = ("- GDXReader: {file: few.gdx, symbols: [%s]}\n- GAMSWriter: {writeAll: True}\n" % ", ".join(f"{{name: {n}}}" for n in few))
         python = ("gams.epsAsZero = False\ndb = gams.ws.add_database_from_gdx('few.gdx')\n"
-                  "for n in ('i', 'o', 'oo'): gams.set(n, [(r.key(0), r.text) for r in db[n]])\n"
+                  "for n in ('i', 'o', 'oo'): gams.set(n, [((r.key(0),), r.text) for r in db[n]])\n"
                   "gams.set('p', [(r.key(0), r.value) for r in db['p']])\nfor n in ('s', 'z'): gams.set(n, [r.value for r in db[n]])\n")
         routes = [
             ("Connect", few, f"{READER}embeddedCode Connect:\n{connect}endEmbeddedCode\n"),

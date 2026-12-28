@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import os
+import re
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -56,7 +57,8 @@ from opengams.lang.evaluator import (
     has_varying_lag, special, unwind_left
 )
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE, _split_label_tuple, parse_gams
-from opengams.lang.embedded import EmbeddedPython
+from opengams.lang.dimensions import Dimensions
+from opengams.lang.embedded import EmbeddedPython, PythonGlobals
 from opengams.lang.external import ignore_case, run_command, start_command
 from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, SolveJob
 from opengams.lang.precise import precise_interval
@@ -460,6 +462,10 @@ class GAMSRuntime:
         self._pending: list[CompileLoad] = []
         self._env: dict[str, Optional[str]] = {}
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
+        self._program = ast.Program()
+        self._python: Optional[PythonGlobals] = None  # of the running program, once it is needed
+        self._dimensions: Optional[Dimensions] = None  # the same
+        self._settled: dict[str, int] = {}  # index positions that symbols got while running, though they may be empty again
         self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
     def run_source(self, source: str) -> ExecutionContext:
@@ -474,6 +480,10 @@ class GAMSRuntime:
         return self.run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
+        self._program, self._python, self._dimensions = program, None, None
+        self._settled.update((name, self.ctx.set_dimension(symbol)) for name, symbol in self.ctx.sets.items())
+        for table in (self.ctx.params, self.ctx.vars, self.ctx.eqs):  # what an earlier program left
+            self._settled.update((name, self.ctx.dimension(symbol.domain)) for name, symbol in table.items())
         self.ctx.title = program.title
         self.ctx.source = program.source
         self._modes = program.modes
@@ -1007,6 +1017,7 @@ class GAMSRuntime:
                 avail.remove(chosen)
                 mapping.append(chosen)
 
+        self._settled[target.name] = tgt_dim
         if isinstance(source, SetSymbol):
             src_items: list[tuple[Key, float]] = [(k, 1.0) for k in source.elements]
         else:
@@ -1130,6 +1141,7 @@ class GAMSRuntime:
                 )
             result_tuples = [min(result_tuples, key=self.rank)]
 
+        self._settled[target.name] = total_dim
         target.clear()
         for tup in result_tuples:
             target.add(tup)
@@ -2194,7 +2206,11 @@ class GAMSRuntime:
         for symbol in new:
             declare(self.ctx, symbol)
         for name, symbol, records, replace in staged:
+            domain = self._get_symbol_domain(name)
             store(self.ctx, name, symbol, records, self._labels, replace, point, exact)
+            if self._get_symbol_domain(name) != domain:
+                self.ev.epoch += 1
+            self._settled.setdefault(name, symbol.dim)
             self.ctx.assigned.add(name)
             if name in self.ctx.sets and not exact:
                 self.ctx.sets[name].arrange(self.rank)
@@ -2457,13 +2473,17 @@ class GAMSRuntime:
             if block.language:
                 if block.language.lower() != "python":
                     raise NotSupportedError(f"Embedded code for {block.language} is not supported")
-                self._session = EmbeddedPython(
+                if self._python is None:
+                    self._python = (self._program.python or PythonGlobals()).for_run()
+                session = EmbeddedPython(
                     store, os.path.abspath(self.base_dir), scratch_dir(),
                     log=self._print, find_file=self._find_file, default_merge="merge",
+                    shared=self._python, dimension=self._stated_dimension, is_label=self._is_label,
                 )
             elif self._session is None:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
-            session = self._session
+            else:
+                session = self._session
             changed = session.run(block.body, self._env, args=block.args)
             staged = session.outputs(block.outputs, bool(self.ctx.options.get("ecimplicitload", 1)))
 
@@ -2475,8 +2495,31 @@ class GAMSRuntime:
             for key, value in changed.items():
                 self._env.pop(key, None)
                 self._env[key] = value
-            if not block.pause:
+            if block.pause:
+                self._session = session
+            elif session is self._session:  # another section may be paused
                 self._session = None
+
+    def _stated_dimension(self, name: str) -> Optional[int]:
+        """Index positions of an empty symbol without domain, if anything in the program tells them."""
+        name = self.ctx.resolve_set_name(name)
+        if name in self._settled:
+            return self._settled[name]
+        if self._dimensions is None:
+            self._dimensions = Dimensions(self._program)
+        return self._dimensions.find(name)
+
+    def _is_label(self, label: str) -> bool:
+        low = fold_label(label)
+        if low in self._labels or low in self.ctx.first_labels:
+            return True
+        # Rows and columns without values are in no list of labels
+        lines, statements = self._program.source.split("\n"), self._program.statements
+        word = re.compile(rf"(?<![\w+-]){re.escape(low)}(?![\w+-])", re.IGNORECASE)
+        return any(
+            isinstance(stmt, ast.TableDecl) and any(
+                word.search(line) for line in lines[stmt.line:after.line - 1 if after else None])
+            for stmt, after in itertools.zip_longest(statements, statements[1:]))
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays

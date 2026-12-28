@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Callable, Iterator, Optional, Sequence
 
 if TYPE_CHECKING:
     from opengams.gdx.exchange import LoadItem
+    from opengams.lang.embedded import PythonGlobals
     from opengams.lang.preprocessor import CodeBlock, CompileLoad, ModeLog, SourceMap
 
 
@@ -436,3 +437,4 @@ class Program(Node):
     names: Callable[[], dict[str, str]] = dict
     aborted_no_error: bool = False
     compile_log: list[str] = field(default_factory=list)
+    python: Optional[PythonGlobals] = field(default=None, repr=False, compare=False)  # what embedded code defined

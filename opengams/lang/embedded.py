@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ast
 import builtins
+import functools
 import importlib.abc
 import io
 import math
@@ -24,12 +25,12 @@ import weakref
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from types import CodeType
-from typing import Any, Callable, Iterator, Mapping, Optional, Protocol
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, Optional, Protocol
 
 from opengams.errors import NotSupportedError, OpenGAMSError, SourceError, naming
 from opengams.gdx import connect, transfer
 from opengams.gdx.exchange import LoadItem, select
-from opengams.gdx.model import EPS, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps, is_na
+from opengams.gdx.model import EPS, MAX_DIM, NA, UNDF, VAR_DEFAULTS, GdxSymbol, Key, SymbolTable, fold_label, is_eps, is_na
 
 # How GAMS shows its special values to Python: EPS is the smallest denormal, NA is any NaN.
 SV_EPS = 4.94066e-324
@@ -179,10 +180,14 @@ class _Symbol:
     _record: type[_Record]
 
     def __init__(self, database: GamsDatabase, name: str, info: GdxSymbol) -> None:
-        self._database, self._name, self._info = database, name, info  # info: an alias is followed
+        self._database, self._name, self._declared = database, name, info  # info: an alias is followed
+
+    @functools.cached_property
+    def _info(self) -> GdxSymbol:  # on first use: finding the dimension can take a look at the whole program
+        return self._database._complete(self._declared)
 
     name = property(lambda self: self._name)
-    text = property(lambda self: self._info.text)
+    text = property(lambda self: self._declared.text)
     dimension = property(lambda self: self._info.dim)
     database = property(lambda self: self._database)
     number_records = property(lambda self: len(self))
@@ -192,7 +197,7 @@ class _Symbol:
         return list(self._info.domain) or ["*"] * self._info.dim
 
     def _records(self) -> dict[Key, Any]:
-        return self._database._load(self._info.name).records
+        return self._database._load(self._declared.name).records
 
     def __len__(self) -> int:
         return len(self._records())
@@ -258,8 +263,9 @@ class GamsDatabase:
         meta: Callable[[str], Optional[GdxSymbol]],
         load: Callable[[str], GdxSymbol],
         file: str = "",
+        complete: Callable[[GdxSymbol], GdxSymbol] = lambda info: info,
     ) -> None:
-        self._names, self._meta, self._load, self._file = names, meta, load, file
+        self._names, self._meta, self._load, self._file, self._complete = names, meta, load, file, complete
 
     def get_symbol(self, name: str) -> _Symbol:
         with naming(*[self._file] if self._file else []):
@@ -347,7 +353,7 @@ class ECGamsDatabase:
         self._session = session
         self._system_directory = session.system_dir
         self._ws: Optional[GamsWorkspace] = None
-        self._db = GamsDatabase(session.store.names, session._meta, session._current)
+        self._db = GamsDatabase(session.names, lambda name: session._stored(name, False), session._loaded, complete=session._complete)
 
     db = property(lambda self: self._db)
     wdir = property(lambda self: os.path.join(self._session.work_dir, ""))  # as %gams.wdir%
@@ -413,23 +419,42 @@ class ECGamsDatabase:
         return ECSymbol(rows)
 
     def set(self, symbolName: str, data: Any, mergeType: str = MergeType.DEFAULT,
-            domCheck: str = DomainCheckType.DEFAULT, mapKeys: Callable[[Any], Any] = lambda x: x) -> None:
+            domCheck: str = DomainCheckType.DEFAULT, mapKeys: Callable[[Any], Any] = lambda x: x,
+            dimension: Optional[int] = None) -> None:
         merge = _choice(MergeType, mergeType)
         check = _choice(DomainCheckType, domCheck)
         info = _follow(symbolName, self._session._meta)
+        if hasattr(data, "__iter__") and not isinstance(data, (str, bytes, _Symbol)):
+            data = list(data)  # the first record is looked at twice
+        info = self._session._sized(info, data, dimension)
         if isinstance(data, _Symbol):
             if (data.dimension, data._info.kind) != (info.dim, info.kind):
                 raise OpenGAMSError(f"cannot copy '{data.name}' into '{info.name}': type or dimension differs")
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
+        self._session._require_known(info, records)
         if (self._session.default_merge if merge == MergeType.DEFAULT else merge) != MergeType.MERGE:
             self._session._written.pop(info.name.lower(), None)
-        self._session.write(
+        self._session._keep(
             info.name, replace(info, records=records),
             None if merge == MergeType.DEFAULT else merge,
             None if check == DomainCheckType.DEFAULT else check,
         )
+
+
+def _first_dimension(kind: str, data: Any) -> int:
+    """Index positions by the rules of the User's Guide for gams.set: the first record decides."""
+    if isinstance(data, _Symbol):
+        return data.dimension
+    record = data[0] if isinstance(data, list) and data else None
+    if not isinstance(record, tuple) or not record:
+        return int(kind == "set")
+    if isinstance(record[0], tuple) and (kind == "set" or len(record) > 1):
+        return len(record[0])
+    if isinstance(record[-1], tuple):  # the text or the values
+        return len(record) - 1
+    return max(len(record) - {"set": 0, "par": 1}.get(kind, 5), 0)
 
 
 def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -> dict[Key, Any]:
@@ -460,7 +485,8 @@ def _parse_records(info: GdxSymbol, data: Any, map_keys: Callable[[Any], Any]) -
             raise error(f"record {item!r} has {len(keys)} keys, the symbol has dimension {dim}")
         keys = tuple(map(map_keys, keys))
         if not all(isinstance(k, str) for k in keys):
-            raise error(f"keys of {item!r} must be labels (str); convert numbers with mapKeys=str")
+            raise error(f"keys of {item!r} must be labels (str); convert numbers with mapKeys=str"
+                        + ". Only an explanatory text can follow them" * (kind == "set"))
         if kind == "set":
             if len(rest) > 1 or (rest and not isinstance(rest[0], str)):
                 raise error(f"a set record takes at most an explanatory text, got {item!r}")
@@ -496,13 +522,14 @@ class _GamsImportBlocker(importlib.abc.MetaPathFinder):
             _refuse_import(fullname)
 
 
-def _gams_modules(session: EmbeddedPython) -> dict[str, types.ModuleType]:
+def _gams_modules() -> dict[str, types.ModuleType]:
     """Stand-ins for the GAMS packages, by name."""
 
     class ConnectDatabase(connect.ConnectDatabase):
         def __init__(self, system_directory: str, ecdb: Any = None) -> None:
             if not isinstance(ecdb, ECGamsDatabase):
                 raise NotSupportedError("ConnectDatabase needs the gams object: ConnectDatabase(dir, ecdb=gams)")
+            session = ecdb._session  # the class itself may come from an earlier section
             super().__init__(session, session.work_dir, session.find_file)
 
         def exec_task(self, task: Any) -> None:
@@ -575,13 +602,16 @@ def _compile(code: str, filename: str) -> CodeType:
     return compile(ast.increment_lineno(tree, -1), filename, "exec")
 
 
-def _failure(error: BaseException, filename: str, tag: str) -> OpenGAMSError:
+def _failure(error: BaseException, filename: str, tag: str, taken: Collection[str]) -> OpenGAMSError:
     if isinstance(error, SyntaxError) and error.filename == tag:
         line, detail = error.lineno, error.msg
     else:
         lines = [f.lineno for f in traceback.extract_tb(error.__traceback__) if f.filename == tag]
         line = lines[-1] if lines else None
         detail = error.message if isinstance(error, SourceError) else str(error)
+    if isinstance(error, NameError) and error.name in taken:
+        detail += (f". {error.name!r} was defined at compile time, and only the first run of a program gets these names. "
+                   "Parse the source again for every run")
     where = f" at line {line} of the block" if line else ""
     message = f"{filename}: embedded Python code failed{where}: "
     if isinstance(error, NotSupportedError):  # renders its own class name
@@ -610,8 +640,48 @@ class _Written:
         pass
 
 
+class PythonGlobals:
+    """The global names of a job, which all its embedded Python sections share (User's Guide: "a single Python
+    interpreter is used and the code "lives" in Python's global scope").
+
+    Functions hold on to the dictionary itself, so there is one, and never a copy: only the first run of a
+    program gets what its compile phase defined.
+    """
+
+    _API = (KeyType, KeyFormat, ValueFormat, RecordFormat, MergeType, DomainCheckType, GamsSet,
+            GamsParameter, GamsVariable, GamsEquation, GamsDatabase, GamsWorkspace)
+
+    def __init__(self, taken: Iterable[str] = (), sized: Iterable[str] = ()) -> None:
+        self.names: dict[str, Any] = {}
+        self.section: Optional[EmbeddedPython] = None  # whose ``gams`` object is valid
+        self.runs = 0
+        self.sized = set(sized)  # symbols that got their dimension from the records of gams.set
+        self.taken = frozenset(taken)  # names that another run has
+        self._compiled: Optional[tuple[frozenset[str], frozenset[str]]] = None
+
+    def __reduce__(self) -> tuple[Any, ...]:  # of a copied program: modules and functions cannot be copied
+        return PythonGlobals, self._left()
+
+    def _left(self) -> tuple[frozenset[str], frozenset[str]]:
+        """What a run without the names of the compile phase knows about them."""
+        return self._compiled or (self.taken | self.names.keys(), frozenset(self.sized))
+
+    def for_run(self) -> PythonGlobals:
+        """The names for one run of the program: as compiling left them, or none of them in later runs."""
+        with _LOCK:
+            if self._compiled is not None:
+                return PythonGlobals(*self._compiled)
+            self._compiled = self._left()
+            return self
+
+    def enter(self, gams: ECGamsDatabase) -> None:
+        """What every new section sets anew."""
+        self.names.update({"__name__": "__main__", "__builtins__": builtins, "gams": gams},
+                          **{item.__name__: item for item in self._API})
+
+
 class EmbeddedPython:
-    """One embedded Python interpreter: its namespace lives as long as this object."""
+    """One embedded Python section, which may be paused and continued: a ``gams`` object and what it stored."""
 
     def __init__(
         self,
@@ -622,7 +692,14 @@ class EmbeddedPython:
         log: Callable[[str], None] = print,
         find_file: Optional[Callable[[str], Optional[str]]] = None,
         default_merge: Optional[str] = None,
+        shared: Optional[PythonGlobals] = None,
+        dimension: Callable[[str], Optional[int]] = lambda name: None,
+        is_label: Optional[Callable[[str], bool]] = None,
     ) -> None:
+        """``dimension`` tells the index positions of a symbol with ``open_dim``, None if they are unknown.
+
+        ``is_label``, at execution time, tells the labels of the program.
+        """
         self.store = store
         self.default_merge = default_merge
         self.work_dir = os.path.abspath(work_dir)
@@ -633,28 +710,75 @@ class EmbeddedPython:
         self._written: dict[str, GdxSymbol] = {}
         self._writes: dict[str, list[tuple[GdxSymbol, Optional[str]]]] = {}  # with the domain check of each
         self._merge: dict[str, Optional[str]] = {}
-        self._runs = 0
+        self._dimension, self._is_label = dimension, is_label
         self._gams = ECGamsDatabase(self)
-        api = (KeyType, KeyFormat, ValueFormat, RecordFormat, MergeType, DomainCheckType, GamsSet,
-               GamsParameter, GamsVariable, GamsEquation, GamsDatabase, GamsWorkspace)
-        self._namespace: dict[str, Any] = {
-            "__name__": "__main__", "__builtins__": builtins, "gams": self._gams,
-            **{item.__name__: item for item in api},
-        }
+        self._shared = PythonGlobals() if shared is None else shared
+        self._namespace = self._shared.names
+        self._shared.enter(self._gams)
+        self._shared.section = self
+
+    def _stored(self, name: str, records: bool) -> Optional[GdxSymbol]:
+        self._require_open()
+        return self._written.get(name.lower()) or self.store.symbol(name, records)
+
+    def _complete(self, symbol: GdxSymbol) -> GdxSymbol:
+        """With the dimension that the program tells for a symbol declared without domain."""
+        if symbol.open_dim and (dim := self._dimension(symbol.name)) is not None:
+            return replace(symbol, dim=dim, domain=["*"] * dim, open_dim=False)
+        return symbol
+
+    def _require_open(self) -> None:
+        if self._shared.section is not self:
+            raise OpenGAMSError("this gams object belongs to an embedded Python section that has ended. "
+                                "Every section sets the name 'gams' anew: use that instead of a copy")
+
+    def _sized(self, info: GdxSymbol, data: Any, dimension: Optional[int]) -> GdxSymbol:
+        """A symbol about to receive ``data``; if its dimension is unknown, that of ``data``."""
+        if dimension is not None and (isinstance(dimension, bool) or not isinstance(dimension, int) or not (
+                info.kind == "set") <= dimension <= MAX_DIM):
+            raise OpenGAMSError(f"gams.set('{info.name}'): invalid dimension: {dimension!r}")
+        if not info.open_dim:
+            if dimension not in (None, info.dim):
+                raise OpenGAMSError(f"gams.set('{info.name}'): the symbol has dimension {info.dim}, not {dimension}")
+            return info
+        dim = _first_dimension(info.kind, data) if dimension is None else dimension
+        if dim > MAX_DIM:
+            raise OpenGAMSError(f"gams.set('{info.name}'): {dim} keys, but a symbol has at most {MAX_DIM}")
+        return replace(info, dim=dim, domain=["*"] * dim, open_dim=False)
+
+    def _require_known(self, info: GdxSymbol, records: Iterable[Key]) -> None:
+        """At execution time, a symbol that got its dimension from its records or uses takes no new labels."""
+        key = info.name.lower()
+        plain = self.store.symbol(info.name, records=False)
+        if plain is not None and plain.open_dim and plain.dim != info.dim:
+            self._shared.sized.add(key)
+        if self._is_label is None or key not in self._shared.sized:
+            return
+        for label in dict.fromkeys(label for record in records for label in record):
+            if not self._is_label(label):
+                raise OpenGAMSError(
+                    f"gams.set('{info.name}'): the program has no label {label!r}, and embedded code cannot add one at "
+                    f"execution time. {info.name!r} is declared without a domain and takes {info.dim} label(s) per record"
+                    + (f"; for one label and its text, declare {info.name}(*)" if info.kind == "set" else ""))
 
     def _meta(self, name: str) -> Optional[GdxSymbol]:
-        return self._written.get(name.lower()) or self.store.symbol(name, records=False)
+        symbol = self._stored(name, False)
+        return symbol and self._complete(symbol)
 
     def _current(self, name: str) -> GdxSymbol:
-        symbol = self._written.get(name.lower()) or self.store.symbol(name)
+        return self._complete(self._loaded(name))
+
+    def _loaded(self, name: str) -> GdxSymbol:
+        symbol = self._stored(name, True)
         if symbol is None:
             raise OpenGAMSError(f"no symbol named '{name}'")
         return symbol
 
     def declared(self, name: str) -> bool:
-        return self._meta(name) is not None
+        return self._stored(name, False) is not None
 
     def names(self) -> list[str]:
+        self._require_open()
         return self.store.names()
 
     def run_python(self, code: str, names: dict[str, Any]) -> None:
@@ -680,6 +804,9 @@ class EmbeddedPython:
         does not take back that the old data were replaced.
         """
         self.accept(name, symbol)
+        self._keep(name, symbol, merge, check)
+
+    def _keep(self, name: str, symbol: GdxSymbol, merge: Optional[str], check: Optional[str]) -> None:
         name = _follow(name, self._meta).name
         key = name.lower()
         merge = merge or self.default_merge
@@ -703,14 +830,18 @@ class EmbeddedPython:
         with _LOCK:
             self._written, self._writes, self._merge = {}, {}, {}
             self._gams.arguments = args
-            self._runs += 1
-            tag = f"{filename}#{self._runs}"  # tells frames of this block from earlier blocks
+            shared = self._shared
+            if shared.section is not self:  # another one ran during a pause
+                shared.section = self
+                shared.enter(self._gams)
+            shared.runs += 1
+            tag = f"{filename}#{shared.runs}"  # tells frames of this block from earlier blocks
             environ, saved, cwd = os.environ, dict(os.environ), os.getcwd()
             output = _LogWriter(self.log)
             blocker = _GamsImportBlocker()
             hidden = {m: sys.modules.pop(m) for m in list(sys.modules) if _is_gams(m)}
             sys.meta_path.insert(0, blocker)
-            sys.modules.update(_gams_modules(self))
+            sys.modules.update(_gams_modules())
             try:
                 for name, value in env.items():
                     if value is None:
@@ -727,7 +858,7 @@ class EmbeddedPython:
             except KeyboardInterrupt:
                 raise
             except BaseException as e:
-                raise _failure(e, filename, tag) from e
+                raise _failure(e, filename, tag, shared.taken) from e
             finally:
                 os.environ = environ
                 for name in [n for n in environ if n not in saved]:
