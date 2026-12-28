@@ -447,41 +447,40 @@ def _optimality_failure(problem: OptimizationProblem, result: SolveResult, deadl
     return ""
 
 
-def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline: float) -> Optional[list[float]]:
-    """Probe the tangent space in both senses, restoring balances along the way."""
-    x = result.primal
-    row, coef, _ = _find_eliminable_obj_eq(problem)
-    if row is None or len(result.duals) != problem.num_eqs or not any(
-        not eq.is_linear and eq.sense != EqSense.FREE and eq.row != row for eq in problem.equations
-    ):
-        return None
-    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
-    if len(free) < 2 or _passes_curvature(problem, result, deadline):
-        return None
-    active = _active_rows(problem, x)
-    binding = [(eq, -1 if eq.sense == EqSense.GE else 1) for eq in problem.equations
-               if eq.row != row and eq.row in active and (eq.sense == EqSense.EQ or result.duals[eq.row])]
-    normals = []
-    for eq, _ in binding:
-        grad = eq.all_slopes(x)
-        scale = max((abs(grad.get(j, 0.0)) for j in free), default=0.0) or 1.0
-        normals.append({j: grad[j] / scale for j in free if grad.get(j)})
-    for i in free:
-        tangent, _ = _least_squares([float(i == j) for j in range(len(x))], normals)
-        if abs(tangent[i]) < 1e-8:
-            continue
-        for sign in (1, -1):
-            direction = {j: sign * tangent[j] for j in free}
-            witness: list[float] = []
-            _passes_joint_check(problem, x, row, coef, binding, direction, deadline, witness)
-            if witness and _improves(problem, x, witness, STRICT_TOLERANCE):
-                return witness
-    return None
+def _restore(active: list[tuple[EquationIR, int]], trial: list[float], free: list[int], rounds: int, deadline: float = math.inf) -> bool:
+    """Bring the active rows back to their right hand sides with the columns ``free``. False if a row has no value."""
+    for _ in range(rounds):
+        # Solve J dx = -r together so restoring a balance cannot undo a linked equation.
+        columns: dict[int, dict[int, float]] = {j: {} for j in free}
+        errors = []
+        for i, (eq, sense) in enumerate(active):
+            if time.perf_counter() >= deadline:
+                raise TimeoutError
+            residual = exact_residual(eq, trial)
+            if residual is None:
+                return False
+            grad = eq.all_slopes(trial)
+            scale = max(abs(grad.get(j, 0.0)) for j in free) or 1.0
+            if eq.sense != EqSense.EQ:
+                # Stay just inside the inequality when the equalities round their shared variables.
+                residual += sense * 4 * math.ulp(max(abs(grad.get(j, 0.0) * trial[j]) for j in free))
+            errors.append(-residual / scale)
+            for j in free:
+                columns[j][i] = grad.get(j, 0.0) / scale
+        size = max(map(abs, errors), default=0.0)
+        if not size:
+            break
+        _, step = _least_squares([e / size for e in errors], list(columns.values()))
+        before = trial[:]
+        for j, change in zip(free, step):
+            trial[j] += size * change
+        if trial == before:
+            break
+    return True
 
 
 def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, coef: float,
-                        active: list[tuple[EquationIR, int]], direction: dict[int, float], deadline: float,
-                        witness: Optional[list[float]] = None) -> bool:
+                        active: list[tuple[EquationIR, int]], direction: dict[int, float], deadline: float) -> bool:
     """Follow the projected gradient, restoring the active rows after each step."""
     if not any(direction.values()):
         return True
@@ -504,58 +503,80 @@ def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, 
         return False
     # Restore the starting point too. A small violation can hide the entire gain along a flat balance.
     base = 0.0
-    adjust = list(direction)
-    if witness is not None:
-        # Hold the largest component fixed so the correction cannot undo the probe.
-        adjust.remove(max(direction, key=lambda j: abs(direction[j])))
-    gain = 0.0
-    for length in (0.0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.125 if witness is not None else 0.1, 0.5):
+    for length in (0.0, 1e-6, 1e-5, 1e-4, 1e-3, 0.01, 0.1, 0.5):
         if time.perf_counter() >= deadline:
             raise TimeoutError
         trial = x[:]
         for j, d in direction.items():
             trial[j] += length * radius * d
-        for _ in range(len(direction) + 1 if witness is not None else 4):
-            # Solve J dx = -r together so restoring a balance cannot undo a linked equation.
-            columns: dict[int, dict[int, float]] = {j: {} for j in adjust}
-            errors = []
-            for i, (eq, sense) in enumerate(active):
-                residual = exact_residual(eq, trial)
-                if residual is None:
-                    return False
-                grad = eq.all_slopes(trial)
-                scale = max(abs(grad.get(j, 0.0)) for j in adjust) or 1.0
-                if eq.sense != EqSense.EQ:
-                    # Stay just inside the inequality when the equalities round their shared variables.
-                    residual += sense * 4 * math.ulp(max(abs(grad.get(j, 0.0) * trial[j]) for j in adjust))
-                errors.append(-residual / scale)
-                for j in adjust:
-                    columns[j][i] = grad.get(j, 0.0) / scale
-            size = max(map(abs, errors), default=0.0)
-            if not size:
-                break
-            _, step = _least_squares([e / size for e in errors], list(columns.values()))
-            before = trial[:]
-            for j, change in zip(adjust, step):
-                trial[j] += size * change
-            if trial == before:
-                break
+        if not _restore(active, trial, list(direction), 4):
+            return False
         if not length:
             base = _objective(problem, trial)
-        elif witness is not None:
-            # Do not cross a rise to a better but distant local optimum.
-            change = sign * (base - _objective(problem, trial))
-            if change < gain - 64 * math.ulp(base) or (length >= 0.01 and change <= 64 * math.ulp(base)):
-                break
-            gain = change
-            if (gain > STRICT_TOLERANCE * max(1.0, abs(base)) and _admissible_trial(problem, x, trial, row, coef)
-                    and verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
-                witness.extend(trial)
-                return False
         elif (sign * (base - _objective(problem, trial)) > 64 * math.ulp(base)
               and _admissible_trial(problem, x, trial, row, coef)):
             return False
     return True
+
+
+def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline: float) -> bool:
+    """Whether the objective falls from the point on along the constraints, where the curvature does not exclude it.
+
+    A better point alone is no evidence: it can lie behind a rise. So the way back to the point must be free of one.
+    """
+    x = result.primal
+    row, coef, _ = _find_eliminable_obj_eq(problem)
+    if row is None or len(result.duals) != problem.num_eqs or not any(
+        not eq.is_linear and eq.sense != EqSense.FREE and eq.row != row for eq in problem.equations
+    ):
+        return False
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    if len(free) < 2 or _passes_curvature(problem, result, deadline):
+        return False
+    active = _active_rows(problem, x)
+    binding = [(eq, -1 if eq.sense == EqSense.GE else 1) for eq in problem.equations
+               if eq.row != row and eq.row in active and (eq.sense == EqSense.EQ or result.duals[eq.row])]
+    normals = []
+    for eq, _ in binding:
+        grad = eq.all_slopes(x)
+        scale = max((abs(grad.get(j, 0.0)) for j in free), default=0.0) or 1.0
+        normals.append({j: grad[j] / scale for j in free if grad.get(j)})
+    sign = 1 if problem.sense == ObjSense.MIN else -1
+
+    def moved(direction: dict[int, float], length: float, held: int) -> Optional[list[float]]:
+        trial = x[:]
+        for j, d in direction.items():
+            trial[j] += length * d
+        # Hold the largest component fixed so the correction cannot undo the step.
+        return trial if _restore(binding, trial, [j for j in free if j != held], len(free) + 1, deadline) else None
+
+    start = moved({}, 0.0, free[0])
+    if start is None:
+        return False
+    base = _objective(problem, start)
+    noise = 64 * math.ulp(base)
+    for i in free:
+        tangent, _ = _least_squares([float(i == j) for j in range(len(x))], normals)
+        direction = {j: tangent[j] for j in free if abs(tangent[j]) > 1e-8}
+        if i not in direction:
+            continue
+        held = max(direction, key=lambda j: abs(direction[j]))
+        reach = min((abs(x[j]) or 1.0) / abs(d) for j, d in direction.items())
+        for side in (1, -1):
+            for length in (0.5, 0.125, 0.03):
+                trial = moved(direction, side * length * reach, held)
+                if (trial is None or sign * (base - _objective(problem, trial)) <= STRICT_TOLERANCE * max(1.0, abs(base))
+                        or not _admissible_trial(problem, x, trial, row, coef)
+                        or not verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
+                    continue
+                for _ in range(40):
+                    length /= 2
+                    trial = moved(direction, side * length * reach, held)
+                    if trial is None or sign * (_objective(problem, trial) - base) > noise:
+                        break
+                else:
+                    return True
+    return False
 
 
 def _stationary(problem: OptimizationProblem, result: SolveResult, deadline: Optional[float] = None) -> bool:
@@ -1205,7 +1226,9 @@ class SolverRegistry:
             # A final feasibility check needs no solver iterations, even if the last one used up iterlim.
             if result.is_optimal and result.solver_name == "auglag" and time.perf_counter() < timer.deadline(problem):
                 try:
-                    if _curved_descent(problem, result, timer.deadline(problem)) is not None:
+                    now = time.perf_counter()
+                    until = now + min(1.0, max(0.25, 0.1 * (now - timer.started)))
+                    if _curved_descent(problem, result, min(until, timer.deadline(problem))):
                         result = replace(result, solve_status=SolveStatus.TERMINATED_BY_SOLVER,
                                          model_status=ModelStatus.INTERMEDIATE_NONOPTIMAL,
                                          message="Feasible descent along the constraints near the reported solution")
