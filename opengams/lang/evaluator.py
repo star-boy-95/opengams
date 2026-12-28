@@ -76,7 +76,7 @@ SYMBOLIC_ARGS = {
     **dict.fromkeys(SMOOTH_UNARY_FUNCS, (1, 2)),
     **dict.fromkeys(SMOOTH_MIN_FUNCS, (2, 3)),
 }
-SET_ATTRS = {"uel", "val", "pos", "ord", "off", "len", "first", "last", "rev"}
+SET_ATTRS = {"val", "pos", "ord", "off", "len", "first", "last", "rev"}
 TEXT_ATTRS = {"tl", "te", "ts"}
 DERIVED_ATTRS = {"range", "slacklo", "slackup", "slack", "infeas"}  # computed from level and bounds, read only
 BLANKET_SIZE = 100_000  # tuples from which a constant assignment to all of them is stored as a default
@@ -611,8 +611,6 @@ class Evaluator:
                 return 0.0
             if len(key) != 1:
                 raise EvaluationError(f"{name}.{attr} requires a 1-dimensional set index", line)
-            if attr == "uel":
-                return self.rt.rank(key)[0] + 1.0 if key in symbol.element_set else 0.0
             if attr == "val":
                 return _label_value(key[0], name, line)
             if attr == "len":

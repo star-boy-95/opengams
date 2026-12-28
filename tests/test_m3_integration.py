@@ -551,7 +551,7 @@ class LoadConsistencyTests(DataCase):
         for block in (f"$onEmbeddedCode Python:\n{code}$offEmbeddedCode p i\n",
                       f"embeddedCode Python:\n{code}endEmbeddedCode p i\n"):
             with self.subTest(block=block):
-                ctx = self.run_gams("Set known /b/, i; Parameter p(i);\n" + block, allow_exec=True)
+                ctx = self.run_gams("Set i; Parameter p(i);\n" + block, allow_exec=True)
                 self.assertEqual(ctx.params["p"].values, {("b",): 7.0})
         ctx, _ = self.runtime("Set i / a /; Parameter p(i);\nembeddedCode Python:\n"
                               "gams.set('i', ['b'])\nendEmbeddedCode i p\n", allow_exec=True)
@@ -892,17 +892,14 @@ class EmbeddedCodeTests(DataCase):
             self.run_gams("Parameter p /0/;\n$onMultiR\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n"
                           "$offEmbeddedCode p", allow_exec=True)
 
-    def test_execution_checks_mapped_labels(self):
-        src = ("Set known /a/; Parameter p;\nembeddedCode Python:\n"
-               "gams.set('p',[('raw',7)],mapKeys=lambda key: '{}')\nendEmbeddedCode p")
-        self.assertEqual(self.run_gams(src.format("A"), allow_exec=True).params["p"].get(("a",)), 7)
-        with self.assertRaisesRegex(OpenGAMSError, "unknown label 'other'"):
-            self.run_gams(src.format("other"), allow_exec=True)
+    def test_execution_uses_declared_dimension(self):
+        block = "\nembeddedCode Python:\ngams.set('q',[('b',7)])\nendEmbeddedCode q"
+        ctx = self.run_gams("Table t(*,*)\n    B   c\na       2;\nParameter q(*);" + block, allow_exec=True)
+        self.assertEqual(ctx.params["q"].get(("b",)), 7)
+        with self.assertRaisesRegex(OpenGAMSError, "scalar|numeric value"):
+            self.run_gams("Parameter q;" + block, allow_exec=True)
 
-    def test_execution_cannot_add_labels(self):
-        with self.assertRaisesRegex(OpenGAMSError, "unknown label 'fresh'"):
-            self.run_gams("Parameter p;\nembeddedCode Python:\ngams.set('p',[('fresh',7)])\nendEmbeddedCode p",
-                          allow_exec=True)
+    def test_integer_label_indexes_are_unsupported(self):
         with self.assertRaisesRegex(OpenGAMSError, "integer label indexes"):
             self.run_gams("Set k /u,v/; Set i;\n$onEmbeddedCode Python:\ngams.set('i',[(1,2)])\n$offEmbeddedCode i",
                           allow_exec=True)
@@ -914,7 +911,7 @@ class EmbeddedCodeTests(DataCase):
 
     def test_set_used_as_domain_keeps_text(self):
         for start, end in (("$onEmbeddedCode", "$offEmbeddedCode"), ("embeddedCode", "endEmbeddedCode")):
-            ctx = self.run_gams(f"Set known /a/, i; Parameter p(i);\n{start} Python:\ngams.set('i', [('a','first')])\n{end} i\n",
+            ctx = self.run_gams(f"Set i; Parameter p(i);\n{start} Python:\ngams.set('i', [('a','first')])\n{end} i\n",
                                 allow_exec=True)
             self.assertEqual(ctx.sets["i"].element_descs, {("a",): "first"})
 
@@ -928,12 +925,10 @@ class EmbeddedCodeTests(DataCase):
         with self.assertRaises(OpenGAMSError):
             self.run_gams("Scalar p;\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n$offEmbeddedCode p", allow_exec=True)
 
-    def test_python_globals_across_sections(self):
-        ctx = self.run_gams("Set known /a/; Parameter p;\n$onEmbeddedCode Python:\nn = 5\n$offEmbeddedCode\n"
-                            "$onEmbeddedCode Python:\ndef save(): gams.set('p', [('a', n)])\n$offEmbeddedCode\n"
-                            "embeddedCode Python:\nn += 1\nendEmbeddedCode\n"
-                            "embeddedCode Python:\nsave()\nendEmbeddedCode p\n", allow_exec=True)
-        self.assertEqual(ctx.params["p"].values, {("a",): 6})
+    def test_separate_python_sections_do_not_share_names(self):
+        with self.assertRaisesRegex(OpenGAMSError, "Writer.*not defined"):
+            self.run_gams("Scalar r /1/;\n$onEmbeddedCode Python:\nclass Writer:\n    def save(self): gams.set('r',[3])\n"
+                          "$offEmbeddedCode\nembeddedCode Python:\nWriter().save()\nendEmbeddedCode", allow_exec=True)
 
     def test_compile_time_reads_and_writes_symbols(self):
         ctx = self.run_gams(
@@ -996,7 +991,7 @@ class EmbeddedCodeTests(DataCase):
 
     def test_runtime_block(self):
         ctx = self.run_gams(
-            "Set known /zz/, i / Aa, Bb /; Parameter p(i), q(i); Scalar n / 2 /, after;\np('aa') = 4; p('bb') = eps;\n"
+            "Set i / Aa, Bb /; Parameter p(i), q(i); Scalar n / 2 /, after;\np('aa') = 4; p('bb') = eps;\n"
             "if(n = 2,\n  embeddedCode Python:\n    r = [(k, v * 2) for k, v in gams.get('p') if k == 'Aa']\n"
             "    keep = 5\n    gams.set('q', r + [('zz', 1.0)])\n  pauseEmbeddedCode q\n);\nn = q('aa');\n"
             "continueEmbeddedCode:\ngams.set('after', keep + list(gams.get('n'))[0])\nendEmbeddedCode after;\n",

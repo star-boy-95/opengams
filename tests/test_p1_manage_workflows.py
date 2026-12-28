@@ -1264,7 +1264,6 @@ endEmbeddedCode
         self.write("one.inc", self.ONE)
         ctx = self.gams("""
 $setglobal book out
-Set known /gdp, endo, '-', output, 2020*2022, tfp, exo, productivity/;
 Set blocks / Macro, "Sector shares" /; Parameter out(*,*,*,*,*,*,*,*); Singleton Set cur(blocks);
 embeddedCode Python:
   from gams.connect import ConnectDatabase

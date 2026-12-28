@@ -118,14 +118,15 @@ class KeepTest(Routes):
         listed, words = ",".join(every), " ".join(every)
         connect = ("- GDXReader: {file: few.gdx, symbols: [%s]}\n- GAMSWriter: {writeAll: True}\n" % ", ".join(f"{{name: {n}}}" for n in few))
         python = ("gams.epsAsZero = False\ndb = gams.ws.add_database_from_gdx('few.gdx')\n"
-                  # UG_EmbeddedCode: a flat pair in a set of unknown dimension means two keys.
-                  "for n in ('i', 'o', 'oo'): gams.set(n, [((r.key(0),), r.text) for r in db[n]])\n"
+                  "for n in ('i', 'o', 'oo'): gams.set(n, [(r.key(0), r.text) for r in db[n]])\n"
                   "gams.set('p', [(r.key(0), r.value) for r in db['p']])\nfor n in ('s', 'z'): gams.set(n, [r.value for r in db[n]])\n")
+        # Only compile-time gams.set infers a two-dimensional key from a flat pair.
+        compile_python = python.replace("(r.key(0), r.text)", "((r.key(0),), r.text)")
         routes = [
             ("Connect", few, f"{READER}embeddedCode Connect:\n{connect}endEmbeddedCode\n"),
             ("$ Connect", few, f"{READER}$onEmbeddedCode Connect:\n{connect}$offEmbeddedCode\n"),
-            ("gams.set", few, f"{READER}Set known /'Ä','ä',Bb,c,d,f/;\nembeddedCode Python:\n{python}endEmbeddedCode {' '.join(few)}\n"),
-            ("$ gams.set", few, f"{READER}$onEmbeddedCode Python:\n{python}$offEmbeddedCode {' '.join(few)}\n"),
+            ("gams.set", few, f"{READER}embeddedCode Python:\n{python}endEmbeddedCode {' '.join(few)}\n"),
+            ("$ gams.set", few, f"{READER}$onEmbeddedCode Python:\n{compile_python}$offEmbeddedCode {' '.join(few)}\n"),
         ]
         for file in ("all.gdx", "all.json"):
             opened = f"{declared}$gdxin {file}\n"
@@ -164,7 +165,7 @@ class LoadCase(Routes):
         extra = ", mergeType='merge'" * merge + ", domCheck='checked'" * check
         code = "Python:\ndb = gams.ws.add_database_from_gdx('data.gdx')\n" + "".join(
             f"gams.set('{n}', [(*r.keys, r.{'text' if n == 's' else 'value'}) for r in db['{n}']]{extra})\n" for n in names)
-        yield "gams.set", f"{declared}Set known /b,a,'é'/;{now}embeddedCode {code}endEmbeddedCode {words}\n"
+        yield "gams.set", f"{declared}{now}embeddedCode {code}endEmbeddedCode {words}\n"
         yield "$ gams.set", f"{before}{declared}\n$onEmbeddedCode {code}$offEmbeddedCode {words}\n"
 
         def load():

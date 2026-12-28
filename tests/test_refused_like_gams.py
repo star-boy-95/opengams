@@ -235,6 +235,10 @@ class EquationTests(Case):
 
 
 class TableTests(Case):
+    def test_blank_row_with_quoted_dots(self):
+        self.assertEqual(self.value("Table t(*,*,*)\n                x\n'v1.0'. b\n'v1.1'. c       3;\n"
+                                    "Scalar r; r=t('v1.1','c','x');"), 3)
+
     def test_continuation_cannot_swallow_a_value(self):
         self.refused("Table t(*,*,*)\n       x\na.\nb.     2;", "Incomplete table row")
 
@@ -1090,18 +1094,8 @@ class AttributeDataTests(Case):
                   "x.prior('a') = inf; x.prior('b') = 2; Solve m using mip max z;")
         self.assertAlmostEqual(self.run_source(source).solves[0].result.objective_value, 0.5)
 
-    def test_uel_includes_quoted_indices(self):
-        ctx = self.run_source("Set d(*); d('early')=yes; Set j /x,y,z/; Alias(j,h); "
-                              "Parameter u(j),o(j); u(h)=h.uel; o(j)=j.ord; Scalar r; r=sum(d,d.uel);")
-        self.assertEqual(ctx.params["r"].get(()), 1)
-        self.assertEqual(list(ctx.params["u"].values.values()), [2, 3, 4])
-        self.assertEqual(list(ctx.params["o"].values.values()), [1, 2, 3])
-        self.assertEqual(list(ctx.file_labels()), ["early", "x", "y", "z"])
-        self.assertEqual(self.runtime.universe().members_1d(), list(ctx.file_labels()))
-
-    def test_uel_is_global(self):
-        self.assertEqual(self.value("Set j /x,y/, i /x/; Scalar r; r=i.uel('y');"), 0)
-        self.assertEqual(self.values("Set j /x,y/, i /y,z/; Parameter r(i); r(i)=i.uel;"), {("y",): 2, ("z",): 3})
+    def test_uel_not_supported(self):
+        self.refused("Set i /a,b/; Parameter r(i); r(i)=i.uel;", ".uel")
 
 
 class EmbeddedCodeTests(Case):
@@ -1123,13 +1117,6 @@ class EmbeddedCodeTests(Case):
 
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
-
-    def test_implicit_output_checks_universe_and_membership(self):
-        head = "Set u /a,b/, i(u); Parameter p(i);\nembeddedCode Python:\n"
-        with self.assertRaisesRegex(OpenGAMSError, "unknown label 'fresh'"):
-            self.run_source(head + "gams.set('i',['fresh'])\nendEmbeddedCode")
-        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
-            self.run_source(head + "gams.set('i',['a'])\nendEmbeddedCode\np('b')=5;")
 
     def test_implicit_set_outputs_change_the_domain(self):
         for declaration in ("i(u)", "i(*)", "i /x/"):

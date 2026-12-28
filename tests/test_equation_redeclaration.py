@@ -540,7 +540,7 @@ class MixedDimensionTests(Case):
                 self.rejects("has 0 dimension", declared, f"{name}.{field} = 7;", f"execute_load 'd.gdx', {name};")
         for mode in MODES[1:]:
             with self.subTest(mode=mode):
-                with self.assertRaisesRegex(OpenGAMSError, "'w' has 0 dimension"):
+                with self.assertRaisesRegex(OpenGAMSError, "'w' is a scalar"):
                     self.run_lines("Variable w / m 5 /;", mode, "$gdxin d.gdx", "$load w", "$gdxin")
                 self.assertNotIn("w", self.runtime.ctx.vars)
 

@@ -244,7 +244,6 @@ class GAMSParser:
             source_map=self.pre.source_map,
             modes=self.pre.modes,
             loads=self.pre.loads,
-            python_globals=self.pre.python_globals,
             env=self.pre.env,
             values_read=self.pre.values_read,
             labels=self.pre.labels,
@@ -2988,6 +2987,12 @@ def _parse_table_body(
     row_dim = 0  # labels per row, if known
     expect_headers = True
 
+    def _row_width(parts: list[tuple[str, int, int]]) -> int:
+        """Count index positions, ignoring dots inside quoted labels and tuple alternatives."""
+        label = "".join(text for text, _, _ in parts).removesuffix(".")
+        keys = _split_label_tuple(label, line, fold)
+        return len(keys[0]) if keys else 0
+
     prefix = ""
     for row_number, row_line in lines:
         line = first_line + row_number
@@ -3016,11 +3021,11 @@ def _parse_table_body(
         while n_label < len(toks) and (
             len(_labels(toks[: n_label + 1])) == 1
             # "1 .2" is a label as long as the row needs more of them, else ".2" is a value
-            or row_dim and toks[n_label][0].startswith(".") and "".join(t[0] for t in toks[:n_label]).count(".") < row_dim - 1
+            or row_dim and toks[n_label][0].startswith(".") and _row_width(toks[:n_label]) < row_dim
         ):
             n_label += 1
         if len(toks) <= n_label:
-            if row_dim and n_label > 1 and toks[-2][0].endswith(".") and toks[-2][0].count(".") >= row_dim:
+            if row_dim and n_label > 1 and toks[-2][0].endswith(".") and _row_width(toks[:-1]) >= row_dim:
                 raise ParseError("Incomplete table row label before a value", line)
             if toks and toks[-1][0].endswith("."):
                 prefix = "".join(text for text, _, _ in toks)

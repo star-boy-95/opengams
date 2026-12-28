@@ -510,12 +510,6 @@ class MultiAndDotLTests(TreeCase):
         self.assertEqual(ctx.params["n"].get(()), 0)
         self.assertEqual(ctx.sets["i"].elements, [])
 
-    def test_embedded_names_belong_to_one_run(self):
-        program = parse_gams("Scalar r;\n$onEmbeddedCode Python:\nn=0\ndef save(): gams.set('r',n)\n"
-                             "$offEmbeddedCode\nembeddedCode Python:\nn+=1\nsave()\nendEmbeddedCode r", allow_exec=True)
-        for _ in range(2):
-            self.assertEqual(GAMSRuntime(allow_exec=True).run_program(program).params["r"].get(()), 1)
-
     def test_setddlist(self):
         pp("$setDDList foo\n$setDDList", gams_args={"--foo": "1"})
         self.assertIn("no effect", pp("$setDDList.Cont foo").log[-1])
