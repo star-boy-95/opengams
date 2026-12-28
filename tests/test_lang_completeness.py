@@ -915,6 +915,12 @@ class MatchingOperatorTests(LangCompletenessCase):
         self.assertEqual(ctx.sets["i"].members_1d(), ["b"])
         self.assertEqual(ctx.sets["j"].members_1d(), ["a", "c"])
 
+    def test_table_continued_row(self):
+        ctx = self.run_gams("Table p(*,*,*,*)\n           x    y\n a.\n b.\n (c,d)          3;")
+        self.assertEqual(ctx.params["p"].values, {("a", "b", k, "y"): 3 for k in "cd"})
+        with self.assertRaisesRegex(ParseError, "Incomplete table row"):
+            self.run_gams("Table p(*,*,*)\n      x\n a.;")
+
     def test_set_param_and_table_matching_operator(self) -> None:
         src = """
 Set s1 / (a, b):(1, 2) /;

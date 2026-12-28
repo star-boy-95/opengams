@@ -2921,10 +2921,13 @@ def _parse_table_body(
     row_dim = 0  # labels per row, if known
     expect_headers = True
 
+    prefix = ""
     for row_number, row_line in lines:
         line = first_line + row_number
         # Continuation table headers with '+' at start (GAMS multi-panel tables)
         if not expect_headers and row_line.lstrip().startswith("+"):
+            if prefix:
+                raise ParseError("Incomplete table row label before continuation header", line)
             row_line = row_line.replace("+", " ", 1)
             expect_headers = True
         if expect_headers:
@@ -2936,6 +2939,11 @@ def _parse_table_body(
             continue
 
         toks = _tokens(row_line)
+        if prefix:
+            # Keep cell offsets relative to the physical line containing the values.
+            text, start, end = toks[0]
+            toks[0] = (prefix + text, start, end)
+            prefix = ""
         # The row label is one token, plus more while dots or parentheses continue it
         n_label = 1
         while n_label < len(toks) and (
@@ -2945,6 +2953,8 @@ def _parse_table_body(
         ):
             n_label += 1
         if len(toks) <= n_label:
+            if toks and toks[-1][0].endswith("."):
+                prefix = "".join(text for text, _, _ in toks)
             continue  # all cells blank
 
         label = "".join(text for text, _, _ in toks[:n_label])
@@ -2988,6 +2998,8 @@ def _parse_table_body(
                         )
                     _store(full_key, val, line)
 
+    if prefix:
+        raise ParseError(f"Incomplete table row label {prefix!r}", line)
     return data, eps_keys, at
 
 
