@@ -91,6 +91,8 @@ class BuiltinStoppingTests(unittest.TestCase):
             ("x.lo=0; x.up=1;", "o.. z=e=-1*{}sqr(y); b.. y=e=sqr(x); c.. y=g=0.25*x;"),
             ("x.lo=-1; x.up=1;", "o.. z=e={}(sqr(y)*(1e-6-y)+1000)-({}1000); b.. y=e=sqr(x); c.. w=e=0;"),
             ("x.lo=0; x.up=1; y.l=1;", "o.. z=e={}(y-1-sqr(x)-power(max(0,x-0.1),4)); b.. y=e=1+sqr(x); c.. w=e=0;"),
+            ("x.lo=0; x.up=1; y.l=1;", "o.. z=e={}(y-1-sqr(x)-power(max(0,x-0.124),4)); b.. y=e=1+sqr(x); c.. w=e=0;"),
+            ("x.lo=0; x.up=1; y.l=1000;", "o.. z=e={}(y-1000-sqr(x)-power(max(0,x-0.06),4)); b.. y=e=1000+sqr(x); c.. w=e=0;"),
         ):
             for sense, sign in (("min", ""), ("max", "-")):
                 with self.subTest(equations=equations, sense=sense):

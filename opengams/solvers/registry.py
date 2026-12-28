@@ -578,18 +578,17 @@ def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline:
         reach = min((abs(x[j]) or 1.0) / abs(d) for j, d in direction.items())
         for side in (1, -1):
             for length in (0.5, 0.125, 0.03):
-                expected = math.inf
+                expected = 0.0
                 for halved in range(41):
                     trial = moved(direction, side * length * reach / 2**halved, held)
                     better = gain(trial) if trial else None
                     if trial is None or better is None or not halved and better[0] <= limit:
                         break
                     fall, noise = better[0] - before[0], better[1] + before[1]
-                    # A descent from the point on fades like a power of the length. A gain that stops at once began at a threshold.
-                    if fall > noise:
-                        expected = fall / 1024
-                    elif expected > noise or fall <= -noise:
+                    # A descent from the point on fades like a power of the length. A gain that drops faster began at a threshold.
+                    if fall + noise < expected or fall <= -noise:
                         break
+                    expected = max(fall, 0.0) / 1024
                     if (not halved and fall <= limit or not _admissible_trial(problem, x, trial, row, coef)
                             or not verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
                         break
