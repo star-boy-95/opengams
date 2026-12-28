@@ -261,12 +261,24 @@ class BuiltinStoppingTests(unittest.TestCase):
         # With v=s, w=s², t=s³, x=1+s⁶ and y=t/2 the objective falls by 0.2497*s⁶, within the slack of 9e-13 and 7e-6
         for idle in ("c..x=g=0.9999999999991+1e-8*sqr(v); e..q=e=0;",
                      "c..x=g=0.9999999999991+1e-8*sqr(v); e..x=g=0.9999999999992+1e-8*sqr(v)+0*q;",
-                     "c..1e-5*(q+x)=g=200000.00000999993+1e-10*sqr(v); e..q=e=2e10; q.l=2e10;"):
+                     "c..1e-5*(q+x)=g=200000.00000999993+1e-10*sqr(v); e..q=e=2e10; q.l=2e10;",
+                     "c..q+x=g=200000000000.99994+1e-5*sqr(v); e..q=e=2e11; q.l=2e11;",
+                     "c..q+x=g=200000000000.99994+1e-5*sqr(v); e..q+y=e=2e11+y; q.l=2e11;"):
             with self.subTest(idle=idle):
                 _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,e; "
                              f"o..z=e=0.0003*x+sqr(y)-y*t; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {idle} "
                              "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; Model m/all/; Solve m using nlp min z;")
                 self.assertNotIn("after refinement", r.message)  # auglag itself takes the point with two such rows
+
+    def test_the_curvature_check_ends_with_the_time_limit(self):
+        p = run_gams("Set i /1*250/; Variables x,v,z; Equations o,b,c(i); o..z=e=x+sqr(v); b..x=g=1; c(i)..x=g=1-1e-13*ord(i)/250; "
+                     "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+        at = {"x": 1.0, "v": 0.0, "z": 1.0}
+        point = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 1,
+                            [at[v.symbol] for v in p.variables], duals=[1.0, 1.0] + [0.0] * 250)
+        self.assertTrue(registry._passes_curvature(p, point))
+        with self.assertRaises(TimeoutError):
+            registry._passes_curvature(p, point, time.perf_counter())
 
     def test_a_price_too_small_to_tell_gives_no_curvature(self):
         for relation in ("=g=", "=e="):

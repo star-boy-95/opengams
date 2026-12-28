@@ -192,33 +192,73 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
     return _eliminate(matrix) and all(matrix[i][i] > 0 for i in range(n))
 
 
-def _without_idle_rows(problem: OptimizationProblem, result: SolveResult) -> tuple[OptimizationProblem, SolveResult]:
-    """Leave out each inequality with slack that the point does not need to be stationary, the one with the most slack first.
+def _terms_that_move(problem: OptimizationProblem, x: list[float], grads: dict[int, dict[int, float]]) -> dict[int, float]:
+    """For each row the size of its largest term that can change without breaking an equality, such as x in q + x if q = 1e11."""
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    sizes = [abs(x[j]) or 1.0 for j in free]
 
-    Next to a binding row, one with a tiny slack can take a share of the price, and so of the curvature. No tolerance tells
-    them apart, but without the idle row the other one can take all of the price.
+    def across(vector: list[float], basis: list[list[float]]) -> list[float]:
+        for _ in range(2):  # the second pass removes the rounding of the first one
+            for unit in basis:
+                share = math.fsum(a * b for a, b in zip(vector, unit))
+                vector = [a - share * b for a, b in zip(vector, unit)]
+        return vector
+
+    basis: list[list[float]] = []
+    for eq in problem.equations:
+        if eq.sense == EqSense.EQ and problem.objective_col not in grads[eq.row]:
+            normal = [grads[eq.row].get(j, 0.0) * size for j, size in zip(free, sizes)]
+            norm = math.hypot(*normal)
+            rest = across([a / norm for a in normal], basis) if norm else []
+            norm = math.hypot(*rest)
+            if norm > 1e-10:
+                basis.append([a / norm for a in rest])
+    moves = {j: math.hypot(*across([float(j == k) for k in free], basis)) * abs(x[j]) for j in free}
+    return {row: max((abs(a) * moves[j] for j, a in grad.items() if j in moves), default=0.0) for row, grad in grads.items()}
+
+
+def _needed_rows(
+    problem: OptimizationProblem, result: SolveResult, deadline: float
+) -> Optional[tuple[OptimizationProblem, SolveResult]]:
+    """Leave out all inequalities without which the point stays stationary, and fit the prices again. None if that fails.
+
+    An idle row next to a binding one can take a share of the price, and so of the curvature, or even all of it. So only rows
+    that bind for sure count, and of these with a rest of slack only those that are needed.
     """
     x = result.primal
-    slacks = []
+    grads = {eq.row: eq.all_slopes(x) for eq in problem.equations if eq.sense != EqSense.FREE}
+    terms = _terms_that_move(problem, x, grads)
+    idle, slack = set(), []
     for eq in problem.equations:
-        if eq.sense not in (EqSense.EQ, EqSense.FREE) and result.duals[eq.row]:
-            residual = abs(accurate_residual(eq, x)[0])
-            if residual:
-                slope = max((abs(a) for j, a in eq.all_slopes(x).items() if problem.variables[j].lower < problem.variables[j].upper),
-                            default=0.0)
-                slacks.append((residual / slope if slope else math.inf, eq.row))
-    for _, row in sorted(slacks, reverse=True):
-        left = replace(problem, equations=[replace(eq, sense=EqSense.FREE) if eq.row == row else eq for eq in problem.equations])
+        if eq.sense not in (EqSense.EQ, EqSense.FREE):
+            residual, size = abs(accurate_residual(eq, x)[0]), terms[eq.row]
+            # With a slack of 5e-7 in x >= 1 + 0.01*sqr(v), v can move by 0.007. IPOPT itself stops 1e-13 short
+            if not residual <= max(1e-12 * min(1.0, size), 4 * math.ulp(size)):
+                idle.add(eq.row)
+            elif residual:
+                slack.append((residual / size, eq.row))
+
+    def without(rows: set[int]) -> Optional[tuple[OptimizationProblem, SolveResult]]:
+        if time.perf_counter() >= deadline:
+            raise TimeoutError
+        left = replace(problem, equations=[replace(eq, sense=EqSense.FREE) if eq.row in rows else eq for eq in problem.equations])
         trial = replace(result)
-        if _stationary(left, trial):
-            problem, result = left, trial
-    return problem, result
+        return (left, trial) if _stationary(left, trial) else None
+
+    found = without(idle | {row for _, row in slack})
+    if found or not slack:
+        return found
+    found = without(idle)
+    for _, row in sorted(slack, reverse=True) if found else ():
+        if fewer := without(idle | {row}):
+            idle, found = idle | {row}, fewer
+    return found
 
 
-def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool:
+def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf) -> bool:
     """Require positive Lagrangian curvature on the tangent space before reversing a refusal.
 
-    Only equalities and tight inequalities and bounds with a price restrict that space. At a zero price the point can move
+    Only equalities and needed inequalities and bounds with a price restrict that space. At a zero price the point can move
     away from an inequality at no cost, so the curvature has to be positive there too. It must not come from the curvature of
     an equation whose price is that small, either.
     """
@@ -229,7 +269,10 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
         return False
     if len(result.duals) != problem.num_eqs:
         return False
-    problem, result = _without_idle_rows(problem, result)
+    needed = _needed_rows(problem, result, deadline)
+    if needed is None:
+        return False
+    problem, result = needed
     grads = {eq.row: eq.all_slopes(x) for eq in problem.equations if eq.sense != EqSense.FREE}
     values = [[result.duals[i] * grad[j] for i, grad in grads.items() if j in grad] for j in range(len(x))]
     # Below this, a price is within what a stationary point can miss
@@ -245,10 +288,7 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     for eq in problem.equations:
         if eq.row in active and eq.row != row:
             grad = grads[eq.row]
-            # Any slack leaves room: with 5e-7 in x >= 1 + 0.01*sqr(v), v can move by 0.007. IPOPT itself stops 1e-13 short
-            size = max(abs(grad.get(j, 0.0) * x[j]) for j in free)
-            tight = abs(accurate_residual(eq, x)[0]) <= max(1e-12 * min(1.0, size), 4 * math.ulp(size))
-            if (tight or eq.sense == EqSense.EQ) and any(abs(result.duals[eq.row] * grad.get(j, 0.0)) > noise[j] for j in free):
+            if any(abs(result.duals[eq.row] * grad.get(j, 0.0)) > noise[j] for j in free):
                 priced.add(eq.row)
             elif eq.sense != EqSense.EQ:
                 continue
@@ -1363,7 +1403,7 @@ class SolverRegistry:
                         verified = self._confirm_refinement(problem, backend, candidate, timer)
                     finally:
                         used = candidate.iterations
-                    if verified is None or not _passes_curvature(problem, verified):
+                    if verified is None or not _passes_curvature(problem, verified, timer.deadline(problem)):
                         return incumbent()
                     checked = verified
                 if time.perf_counter() >= timer.deadline(problem):
