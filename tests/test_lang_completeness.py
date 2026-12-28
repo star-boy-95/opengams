@@ -902,7 +902,7 @@ class MatchingOperatorTests(LangCompletenessCase):
             self.run_gams("$onEmbedded\n$offEmbedded\nSet s(*) /(a text)/;")
 
     def test_embedded_levels(self):
-        ctx = self.run_gams("Variable x(*,*) /1.(a 1,b 2,c 3).l/, y(*,*) /(1 2,2 4).(a 1.5,b 2).l/;")
+        ctx = self.run_gams("$onEmbedded\nVariable x(*,*) /1.(a 1,b 2,c 3).l/, y(*,*) /(1 2,2 4).(a 1.5,b 2).l/;")
         self.assertEqual(ctx.vars["x"].level, {("1", k): v for v, k in enumerate("abc", 1)})
         self.assertEqual(ctx.vars["y"].level[("2", "a")], 6)
 

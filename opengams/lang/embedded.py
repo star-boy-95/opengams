@@ -452,6 +452,8 @@ def _infer_dimension(kind: str, data: Any) -> int:
     if not isinstance(data, list) or not data or not isinstance(data[0], tuple):
         return int(kind == "set")
     record = data[0]
+    if kind != "set" and len(record) == 1 and isinstance(record[0], tuple):
+        return 0  # one tuple of values, no keys (ValueFormat.TUPLE)
     if record and isinstance(record[0], tuple):
         return len(record[0])
     if record and isinstance(record[-1], tuple):
@@ -670,6 +672,18 @@ class EmbeddedPython:
             "__name__": "__main__", "__builtins__": builtins, "gams": self._gams,
             **{item.__name__: item for item in api},
         }
+
+    @staticmethod
+    def job_globals(original: dict[str, Any]) -> dict[str, Any]:
+        """Bind functions from compile-time sections to this job's namespace."""
+        namespace = original.copy()
+        for name, value in original.items():
+            if isinstance(value, types.FunctionType) and value.__globals__ is original:
+                fn = types.FunctionType(value.__code__, namespace, value.__name__, value.__defaults__, value.__closure__)
+                fn.__kwdefaults__ = value.__kwdefaults__
+                fn.__dict__.update(value.__dict__)
+                namespace[name] = fn
+        return namespace
 
     def share_globals(self, namespace: dict[str, Any]) -> None:
         """All Python sections of a job share globals, including those captured by functions."""

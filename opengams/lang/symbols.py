@@ -332,7 +332,7 @@ class SymbolScanner:
         elif kind == "equ" and records is not None:
             self.defined.add(name)
             defaults = self._equation_data.setdefault(name, {})
-            if replace and records:
+            if replace:
                 defaults.clear()
             for key, attrs in records.items():
                 spelled = tuple(self.labels[fold_label(label)] for label in key)

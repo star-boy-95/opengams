@@ -261,6 +261,14 @@ class DataListTests(Case):
         self.refused("Set i /a/;\n$onMultiR\nSet i /a.b/;", "dimension")
         self.refused("Variable x(*) / (a 1,b 2).l 3 /;", "$onEmbedded")
 
+    def test_embedded_values_are_not_label_positions(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*,*) / (a = [1 + 2], b = 4) .3 4 /;")
+        self.assertEqual(ctx.params["p"].values, {("a", "3"): 12, ("b", "3"): 16})
+        ctx = self.run_source("Set i /x,y/; Parameter p(*,*) / ('value:1','value:2'):#i 5 /;")
+        self.assertEqual(ctx.params["p"].values, {("value:1", "x"): 5, ("value:2", "y"): 5})
+        self.refused("Parameter p(*,*) / (a 2,b 3).(c 5) /;", "$onEmbedded")
+        self.refused("Equation e(*,*) / 1.(a 2,b 3).l 5 /;", "$onEmbedded")
+
     def test_complete_inner_values_end_at_newline(self):
         ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b 3)\n c 7 /;\n"
                               "$offEmbedded\nVariable x(*) / (a 2,b 3).l\n c.l 7 /;")
@@ -268,6 +276,9 @@ class DataListTests(Case):
         self.assertEqual(ctx.vars["x"].level, ctx.params["p"].values)
         self.refused("Parameter p(*) /(a 2,b)\n c 7/;", "missing value")
         self.refused("Parameter p(*) /(a 2,b 3) = /;", "Missing number")
+        self.refused("$onEmbedded\nParameter p(*) / (a 10,b 20)\n 2 5\n 3 /;", "missing value")
+        ctx = self.run_source("Variable x(*,*) /1.(a 1,b 2).l\n2.(a 3,b 4).l/;")
+        self.assertEqual(ctx.vars["x"].level[("2", "a")], 3)
 
 
     """UG_DataEntry, UG_SetDefinition and UG_DollarControlOptions ("$onMulti")."""
@@ -851,6 +862,12 @@ class AttributeDataTests(Case):
                                          [8, expected, expected])
                         self.assertEqual(ctx.solves[-1].result.objective_value, expected)
 
+    def test_empty_replacing_attribute_lists(self):
+        ctx = self.run_source("Set i /a/; Variable x(i) /a.l 3/; Equation e(i) /a.m 7/;\n"
+                              "$onMultiR\nVariable x(i) / /; Equation e(i) / /;")
+        self.assertEqual(ctx.vars["x"].level, {})
+        self.assertEqual(ctx.eqs["e"].marginal, {})
+
     def test_multir_replaces_variable_lists_and_tables(self):
         ctx = self.run_source("Set i /a,b,c/; Variable v(i) /#i.l 3/; Variable Table w(i)\n"
                               "   l\na  1\nb  2\nc  3;\n$onMultiR\nVariable v(i) /c.l 3/; "
@@ -1008,6 +1025,18 @@ class AttributeDataTests(Case):
         self.refused("Binary Variable x /prior 2,scale 5/;", ".prior", ".scale")
         self.refused("Equation e /prior 1/;", "attribute")
 
+    def test_priority_does_not_change_model_class(self):
+        src = ("Binary Variable x; Variable z; Equations a,b; a.. z=e=x; b.. x=l=.5; Model m /all/; "
+               "x.prior=inf; solve m using ")
+        for kind in ("lp", "nlp", "qcp", "dnlp"):
+            with self.subTest(kind=kind):
+                self.refused(src + kind + " max z;", "discrete variable")
+        for kind in ("cns", "mcp"):
+            self.refused("Binary Variable x; Equation b; b.. x=e=.5; Model m /b.x/; "
+                         f"x.prior=inf; solve m using {kind};", "discrete variable")
+        ctx = self.run_source(src.replace("=inf", "=-inf") + "rmip max z;")
+        self.assertEqual(ctx.solves[0].result.objective_value, 0.5)
+
     def test_scale_never_relaxes_a_binary(self):
         source = ("Binary Variable x; Variable z; Equations a,b; a.. z=e=x; b.. x=l=.5; Model m /all/; "
                   "x.scale=inf; Scalar r; r=x.prior; solve m using mip max z;")
@@ -1031,6 +1060,7 @@ class AttributeDataTests(Case):
         self.assertEqual(self.runtime.universe().members_1d(), list(ctx.file_labels()))
 
     def test_uel_is_global(self):
+        self.assertEqual(self.value("Set j /x,y/, i /x/; Scalar r; r=i.uel('y');"), 0)
         self.assertEqual(self.values("Set j /x,y/, i /y,z/; Parameter r(i); r(i)=i.uel;"), {("y",): 2, ("z",): 3})
 
 

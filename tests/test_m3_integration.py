@@ -855,6 +855,14 @@ class ExecuteTests(DataCase):
 
 
 class EmbeddedCodeTests(DataCase):
+    def test_scalar_value_tuples(self):
+        ctx = self.run_gams("Parameter p /5/, q; Variable v;\n$onEmbeddedCode Python:\n"
+                            "recs=list(gams.get('p',valueFormat=ValueFormat.TUPLE,recordFormat=RecordFormat.TUPLE))\n"
+                            "gams.set('q',recs)\ngams.set('v',[((1.,0.,0.,10.,1.),)])\n$offEmbeddedCode q v",
+                            allow_exec=True)
+        self.assertEqual(ctx.params["q"].get(()), 5)
+        self.assertEqual(ctx.vars["v"].upper[()], 10)
+
     def test_write_after_emptying_keeps_dimension(self):
         for src in ("Set p /a/;\n$clear p", "Set p;\n$onEmbeddedCode Python:\ngams.set('p',[])\n$offEmbeddedCode p"):
             ctx = self.run_gams(src + "\n$onEmbeddedCode Python:\ngams.set('p',[('a','b')])\n$offEmbeddedCode p",

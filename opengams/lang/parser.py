@@ -862,7 +862,7 @@ class GAMSParser:
             self.without_value[name_tok.value.lower()] = kind
             return (ast.VarDeclItem if kind == "variable" else ast.EqDeclItem)(
                 line=kw.line, name=name_tok.value.lower(), domain=domain, description=desc,
-                initial_attrs=_table_attributes(data, eps_keys, lines, kind), implicit_domains=implicit_domains)
+                has_data=has_data, initial_attrs=_table_attributes(data, eps_keys, lines, kind), implicit_domains=implicit_domains)
         return ast.TableDecl(
             line=kw.line,
             name=name_tok.value.lower(),
@@ -940,7 +940,8 @@ class GAMSParser:
             domain, implicit_domains = self._parse_optional_domain()
             desc = self._read_description_until_delim(stop_on_slash=True)
             initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = []
-            if self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/":
+            has_data = self.peek_non_nl().kind == "OP" and self.peek_non_nl().value == "/"
+            if has_data:
                 data_line = self.peek_non_nl().line
                 raw = self._extract_slash_block(constants=True)
                 switches = self._switches(data_line, raw)
@@ -949,7 +950,7 @@ class GAMSParser:
                 initial_attrs = _parse_var_data(raw, data_line, switches, kind)
             items.append(item(
                 line=name_tok.line, name=name_tok.value.lower(), domain=domain, description=desc,
-                initial_attrs=initial_attrs, implicit_domains=implicit_domains))
+                has_data=has_data, initial_attrs=initial_attrs, implicit_domains=implicit_domains))
             if self.peek().kind == "PUNCT" and self.peek().value == ",":
                 self.advance()
 
@@ -2350,6 +2351,8 @@ def _has_match(tuples: list[tuple[str, ...]]) -> bool:
 
 def _to_expr_tree(tuples: list[tuple[str, ...]]) -> Any:
     """Serialize a list of label tuples (possibly containing SET_REFERENCE / MATCH_EXPR) for runtime evaluation."""
+    if any(isinstance(part, _Embedded) for key in tuples for part in key):
+        raise ParseError("Embedded values with dynamic matching are not supported")
     if not _has_dynamic(tuples):
         return ["lit", [list(t) for t in tuples]]
     if len(tuples) == 1 and len(tuples[0]) == 1:
@@ -2402,9 +2405,12 @@ def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
 
 
 # Keep embedded values alongside their labels through Cartesian products and ranges.
-_EMBEDDED = "\0value:"
+class _Embedded(str):
+    """A factor or text attached to a tuple, never a label or an index position."""
+
+
 _GROUP_TEXT = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|[^,()'"]+""")
-_GROUP_NUMBER = re.compile(r"=?\s*([^,()\s]+)")
+_GROUP_NUMBER = re.compile(r"[^,()\s=]+")
 
 
 def _consume_label_expr(
@@ -2419,7 +2425,6 @@ def _consume_label_expr(
     - Cartesian tuple grouping: (a,b).(c,d) -> [('a','c'), ('a','d'), ('b','c'), ('b','d')]
     - Unquoted ranges: t1*t3 -> [('t1',), ('t2',), ('t3',)]
     """
-    start = pos
     n = len(text)
 
     def _parse_factor(idx: int) -> tuple[list[tuple[str, ...]], int]:
@@ -2473,15 +2478,17 @@ def _consume_label_expr(
                         if embedded == "text":
                             match = _GROUP_TEXT.match(text, idx)
                         else:
+                            if text[idx] == "=":
+                                idx += 1
+                                while idx < n and text[idx].isspace():
+                                    idx += 1
                             match = _BRACKETS.match(text, idx) or _GROUP_NUMBER.match(text, idx)
                         if not match:
                             raise ParseError("Expected embedded value in tuple", line)
                         value = match[0].strip()
                         if embedded == "text" and value.startswith(("'", '"')):
                             value = value[1:-1]
-                        elif embedded != "text":
-                            value = value.removeprefix("=").strip()
-                        sub_tuples = [key + (_EMBEDDED + value,) for key in sub_tuples]
+                        sub_tuples = [key + (_Embedded(value),) for key in sub_tuples]
                         idx = match.end()
                 group_tuples.extend(sub_tuples)
                 while idx < n and text[idx] in (" ", "\t", "\r", "\n"):
@@ -2552,8 +2559,6 @@ def _consume_label_expr(
                 tuples = [lhs + rhs for lhs, rhs in zip(tuples, next_factor)]
         else:
             break
-    if embedded and ":" in text[start:pos] and _has_match(tuples) and any("value:" in part for key in tuples for part in key):
-        raise ParseError("Embedded values with dynamic matching are not supported", line)
     return tuples, pos
 
 
@@ -2614,9 +2619,9 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
         for tup in tuples:
             description = desc
             if row in switches.embedded:
-                texts = [part[len(_EMBEDDED):] for part in tup if part.startswith(_EMBEDDED)]
+                texts = [str(part) for part in tup if isinstance(part, _Embedded)]
                 description = " ".join(filter(None, [*texts, desc]))
-                tup = tuple(part for part in tup if not part.startswith(_EMBEDDED))
+                tup = tuple(part for part in tup if not isinstance(part, _Embedded))
             if tup in seen and row not in switches.multi:
                 _repeated("Element", tup, at)
             seen.add(tup)
@@ -2631,7 +2636,7 @@ _TEXT_END = {q: re.compile(rf"{q}(?:[^{q}]|{q}{q})*{q}(?!{q})\s*(\S.*)", re.DOTA
 def _value_start(raw: str, pos: int, tuples: list[tuple[str, ...]], grouped: bool) -> int:
     """A complete inner entry ends at a newline. A plain label can still await its value."""
     while pos < len(raw) and raw[pos].isspace():
-        if grouped and raw[pos] == "\n" and any(part.startswith(_EMBEDDED) for key in tuples for part in key):
+        if grouped and raw[pos] == "\n" and any(isinstance(part, _Embedded) for key in tuples for part in key):
             return pos
         pos += 1
     if pos < len(raw) and raw[pos] == "=":
@@ -2650,13 +2655,13 @@ def _tuple_values(
     """Multiply inner factors and the optional outer value, in source order."""
     outer = _parse_gams_number(token, line, acronyms, switches, row) if token else None
     for key in tuples:
-        factors = [part[len(_EMBEDDED):] for part in key if part.startswith(_EMBEDDED)]
+        factors = [str(part) for part in key if isinstance(part, _Embedded)]
         value = outer
         if factors:
-            # VARDAT04 uses complete inner values alone even without the switch.
-            if outer is not None and row not in switches.embedded:
-                raise ParseError(f"Use $onEmbedded to combine inner and outer {kind} values", line)
-            key = tuple(part for part in key if not part.startswith(_EMBEDDED))
+            # A single inner value completes an entry. Products require $onEmbedded.
+            if (outer is not None or len(factors) > 1) and row not in switches.embedded:
+                raise ParseError(f"Use $onEmbedded to combine multiple {kind} values", line)
+            key = tuple(part for part in key if not isinstance(part, _Embedded))
             value = 1.0
             for factor in factors:
                 value = mul(value, _parse_gams_number(factor, line, acronyms, switches, row))
@@ -2704,7 +2709,8 @@ def _parse_param_data(
         counted = pos
         # Consume label/tuple expression
         tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
-        while len(tuples[0]) < dim and not _has_dynamic(tuples) and (dot := _DOT_DIGIT.match(raw, pos)):
+        while (dot := _DOT_DIGIT.match(raw, pos)) and not _has_dynamic(tuples) and (
+                sum(not isinstance(part, _Embedded) for part in tuples[0]) < dim):
             more, pos = _consume_label_expr(raw, dot.end(), line, fold)
             tuples = [left + right for left in tuples for right in more]
 

@@ -479,7 +479,7 @@ class GAMSRuntime:
         return self.run_program(program)
 
     def run_program(self, program: ast.Program) -> ExecutionContext:
-        self._python_globals = program.python_globals
+        self._python_globals = EmbeddedPython.job_globals(program.python_globals)
         self.ctx.title = program.title
         self.ctx.source = program.source
         self._modes = program.modes
@@ -1810,9 +1810,9 @@ class GAMSRuntime:
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
         if {"scale", "prior"} <= {attr for _, attr, _, _ in item.initial_attrs}:
             raise EvaluationError("Cannot specify .prior and .scale together in variable data", item.line)
-        if item.initial_attrs and isinstance(symbol, VarSymbol) and self._mode("multi", item.line) == "r":
+        if item.has_data and isinstance(symbol, VarSymbol) and self._mode("multi", item.line) == "r":
             symbol.clear()
-        if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
+        if item.has_data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
             symbol.explicit_bounds.clear()
             for name, field in FIELD_NAMES.items():
                 values = getattr(symbol, field)
@@ -2728,27 +2728,18 @@ class GAMSRuntime:
                 init_val = lo
             if math.isfinite(up) and init_val > up:
                 init_val = up
-            # UG_Variables: the fifth field is a priority on discrete columns. +INF
-            # relaxes only that column, regardless of the model's priorOpt setting.
-            var_type, scale = vsym.var_type, vsym.scale[key]
-            if var_type in (VarType.BINARY, VarType.INTEGER):
-                if scale == INF:
-                    var_type = VarType.POSITIVE
-                elif not math.isfinite(scale):
-                    raise ModelError(f"Invalid .prior for {vsym.name!r}: {scale}")
-                scale = 1.0
             col = len(var_list)
             var_list.append(
                 VariableIR(
                     col=col,
                     symbol=vsym.name,
                     indices=key,
-                    var_type=var_type,
+                    var_type=vsym.var_type,
                     lower=lo,
                     upper=up,
                     initial=init_val,
                     description=vsym.description,
-                    scale=scale,
+                    scale=vsym.scale[key],
                 )
             )
             vsym.columns[key] = col
@@ -2790,11 +2781,15 @@ class GAMSRuntime:
         except ValueError as exc:
             raise ModelError(f"Unsupported model type {problem_type_str!r}") from exc
 
-        # The relaxed types make discrete variables continuous
-        if ptype in (ProblemType.RMIP, ProblemType.RMINLP, ProblemType.RMIQCP):
-            for v in var_list:
-                if v.var_type in (VarType.BINARY, VarType.INTEGER):
+        # Keep discrete columns intact for the continuous model-type checks in validate_problem.
+        relaxed = ptype in (ProblemType.RMIP, ProblemType.RMINLP, ProblemType.RMIQCP)
+        for v in var_list:
+            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                priority, v.scale = v.scale, 1.0
+                if relaxed or (ptype in DISCRETE_TYPES and priority == INF):
                     v.var_type = VarType.POSITIVE
+                elif ptype in DISCRETE_TYPES and not math.isfinite(priority):
+                    raise ModelError(f"Invalid .prior for {v.full_name!r}: {priority}")
 
         sense_enum = ObjSense.MIN if sense_str.lower().startswith("min") else ObjSense.MAX
         merged_options = dict(self.ctx.options)

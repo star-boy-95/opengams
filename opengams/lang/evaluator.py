@@ -612,7 +612,7 @@ class Evaluator:
             if len(key) != 1:
                 raise EvaluationError(f"{name}.{attr} requires a 1-dimensional set index", line)
             if attr == "uel":
-                return self.rt.rank(key)[0] + 1.0
+                return self.rt.rank(key)[0] + 1.0 if key in symbol.element_set else 0.0
             if attr == "val":
                 return _label_value(key[0], name, line)
             if attr == "len":

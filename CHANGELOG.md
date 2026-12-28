@@ -12,11 +12,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
 - Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
-- Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
+- Data lists now accept values inside tuples, including variable levels. Complete inner values end at the newline. Use `$onEmbedded` to combine multiple factors or join set texts with spaces.
 - Embedded Python sections now share names within a job. `gams.set` infers the dimension of a symbol declared without a domain from its first record. For an undeclared dimension, `[('a','red')]` now means a two-label key. Write `[(('a',),'red')]` or declare `Set i(*)` to attach text to a single label. Clearing records preserves the dimension. Execution-time writes require labels already known to the program.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
-- `$clear` resets compile-time data, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
-- `.uel` gives the label’s position in the global list. Quoted indices now take their place in source order for loops and exported files too. Setting `.prior` to infinity relaxes the selected discrete variables. Continuous variables reject `.prior`. Setting `.scale` never relaxes a discrete variable. Solvers still choose the branching order.
+- `$clear` resets compile-time data, including sets named through an alias, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
+- `.uel` gives the label’s position in the global list. Quoted indices now take their place in source order for loops and exported files too. Setting `.prior` to infinity relaxes the selected discrete variables in mixed-integer models. Continuous model types still reject discrete variables. Continuous variables reject `.prior`. Setting `.scale` never relaxes a discrete variable. Solvers still choose the branching order.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
 - Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
 - A later declaration can no longer hide an earlier undeclared name, missing parameter value or quoted label outside the domain.

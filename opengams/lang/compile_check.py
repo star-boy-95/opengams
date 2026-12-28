@@ -69,7 +69,7 @@ class Checker:
         self.given = {name.lower() for name in provided}
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
-                           for item in stmt.items if item.initial_attrs)
+                           for item in stmt.items if item.has_data)
         self.names = ctx.names
         self.position = 0
         self.labels: dict[int, list[tuple[str, str, str, int]]] = {}
@@ -278,11 +278,11 @@ class Checker:
 
     def _VarDecl(self, stmt: ast.VarDecl) -> None:
         for item in stmt.items:
-            self._declare("variable", item, item.name, item.domain, bool(item.initial_attrs))
+            self._declare("variable", item, item.name, item.domain, item.has_data)
 
     def _EqDecl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:
-            self._declare("equation", item, item.name, item.domain, bool(item.initial_attrs))
+            self._declare("equation", item, item.name, item.domain, item.has_data)
 
     def _EqDef(self, stmt: ast.EqDef) -> None:
         symbol = self.symbols.get(stmt.name)

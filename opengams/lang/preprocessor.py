@@ -403,6 +403,8 @@ class Preprocessor:
         self.frames.append(_Frame(path, filename, self._split(source), scoped=dict(self.double_dash)))
         try:
             self._run_frame()
+            if self._dd_pending:
+                self.result.log.append("$setDDList.Cont without a following $setDDList has no effect")
             self._close_gdx("gdxout")
         except RecursionError:
             self._fail("Input is too deeply nested")
@@ -812,6 +814,7 @@ class Preprocessor:
             unused = self.double_dash.keys() - self._dd_read - self._dd_pending
             if unused:
                 self._fail("$setDDList: double dash variables not referenced: " + ", ".join("--" + k for k in sorted(unused)))
+            self._dd_read.update(self._dd_pending)
             self._dd_pending.clear()
         self._emit("")
 
@@ -1502,11 +1505,13 @@ class Preprocessor:
 
     def _do_clear(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
-        names = text[end:].lower().rstrip(" ;").split()
+        tail = text.find("$", end)
+        names = text[end:tail if tail >= 0 else None].lower().rstrip(" ;").split()
         if not names:
             self._fail("$clear needs at least one symbol")
         table = self.symbols
         for target in names:
+            target = table.resolve(target)
             symbol = table.symbol(target, records=False)
             if symbol is None or symbol.kind == "alias":
                 self._fail(f"$clear: {target!r} is not a declared set, parameter, variable or equation")
@@ -1516,7 +1521,7 @@ class Preprocessor:
                 self._fail(f"$clear: {target!r} is a domain set with dependent data; use $onMultiR")
             table.clear(target)
             self.result.loads.append(CompileLoad(target, symbol, True, len(self.out), clear=True))
-        self._emit("")
+        self._finish(text, tail if tail >= 0 else len(text))
 
     def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
         """One $load with a temporary input file, preserving a surrounding $gdxIn."""
