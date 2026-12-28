@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Faster verification of large CNS solutions, including repeated solves in loops.
+
 ## [0.5.1] - 2026-12-28
 
 This version corrects wrong optima, mostly of small nonlinear models with very small or very large numbers, and of two kinds of integer models. **If you use such models, run them again.** Programs need no changes.
