@@ -618,6 +618,19 @@ class AttributeDataTests(Case):
                     self.assertTrue(is_eps(symbol.marginal["c",]))
         self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
 
+    def test_equation_bounds_before_solve(self):  # vardat01
+        inf = float("inf")
+        for sense, bounds in (("l", (-inf, 0)), ("g", (0, inf)), ("e", (0, 0)), ("n", (-inf, inf))):
+            with self.subTest(sense=sense), tempfile.TemporaryDirectory() as folder:
+                ctx = GAMSRuntime(base_dir=folder).run_source(
+                    f"Variable x; Equation w /l 5/; w.. x ={sense}= 10; Scalars a,b; a=w.lo; b=w.up; "
+                    "display w.lo,w.up; execute_unload 'w.gdx', w; w.lo = -2; w.up = 3;")
+                self.assertEqual(tuple(ctx.params[n].get(()) for n in "ab"), bounds)
+                self.assertEqual(tuple(d.data for d in ctx.displays), bounds)
+                with GdxFile(Path(folder, "w.gdx")) as gdx:
+                    self.assertEqual(gdx.load("w").records[()][2:4], bounds)
+                self.assertEqual(ctx.eqs["w"].bounds(()), (-2, 3))
+
     def test_data_of_an_equation_start_the_solve(self):
         source = "Variables x, z / fx 3 /; Equation e 'rule' / l 3, m -9, up 0 /; e.. x =g= z; Scalar r; r = e.l + e.m + z.lo + z.up;"
         self.assertEqual(self.value(source), 0)

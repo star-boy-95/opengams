@@ -24,7 +24,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, fold_label, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -1836,6 +1836,9 @@ class GAMSRuntime:
             self._check_equation_head(stmt, eq.domain, stmt.line)
             eq.always_scalar = not eq.domain
         eq.definition = stmt
+        low, up = equation_bounds(eq.type_letter)
+        eq.lower.rebase(low)
+        eq.upper.rebase(up)
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
                 symbol = self.ctx.vars.get(ref.name) or self.ctx.params.get(ref.name)
@@ -2582,7 +2585,7 @@ class GAMSRuntime:
             symbol.expand(ctx.members)
             low, up = symbol.lower.base, symbol.upper.base
             if kind == "EQUATION":
-                low, up = {"g": (0.0, INF), "l": (-INF, 0.0), "n": (-INF, INF)}.get(symbol.type_letter, (0.0, 0.0))
+                low, up = equation_bounds(symbol.type_letter)
             default = {"lo": low, "up": up, "scale": 1.0, "fx": None}.get(attr or "l", 0.0)
             if attr in DERIVED_ATTRS:  # of a record without any assignment
                 default = symbol.derive(attr, 0.0, low, up)
