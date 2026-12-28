@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import gc
 import json
 import logging
 import math
@@ -697,6 +698,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     # Show what put_utility, execute and solver notices log while a program runs
     logging.basicConfig(format="%(message)s", stream=sys.stderr)
     logging.getLogger("opengams").setLevel(logging.INFO)
+    gc.set_threshold(200_000, 10, 10)  # large models are millions of objects; Python's default scans them all the time
     code = 0
     try:
         code = args.func(args)

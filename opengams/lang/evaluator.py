@@ -1459,6 +1459,18 @@ class Evaluator:
             start = self.sym(first, sc)
             steps = [(1.0 if n.op == "+" else -1.0, self.sym(n.right, sc)) for n in spine]
 
+            if self._unfolded is not None:
+                # The operands are already nodes. There is no affine part to collect.
+                ops = [("+" if sign > 0 else "-", term) for sign, term in steps]
+
+                def chain(f: Frame) -> SymExpr:
+                    node = _to_nl(start(f))
+                    for op, term in ops:
+                        node = NLBinOp(op, node, _to_nl(term(f)))
+                    return node
+
+                return chain
+
             def total(f: Frame) -> SymExpr:
                 acc = _Total(in_order=True)
                 acc.add(1.0, start(f))
@@ -1483,6 +1495,25 @@ class Evaluator:
             if params or not safe:
                 checks.append((self.sym(part, sc), safe, params))
 
+        if self._unfolded is not None:
+            # Keep the same constants-first order and zero test, without trying to fold nodes.
+            def unfolded(f: Frame) -> SymExpr:
+                acc = None
+                for op, _, factor in fixed:
+                    part = _to_nl(factor(f))
+                    acc = part if acc is None and op == "*" else NLBinOp(op, acc or NLConst(1.0), part)
+                if acc is not None and varying and (
+                    acc.value == 0.0 if isinstance(acc, NLConst) else precise_interval(acc, ()) == (0.0, 0.0)
+                    and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
+                ):
+                    return 0.0
+                for op, _, factor in varying:
+                    acc = NLBinOp(op, acc or NLConst(1.0), _to_nl(factor(f)))
+                assert acc is not None
+                return acc
+
+            return unfolded
+
         def product(f: Frame) -> SymExpr:
             """Constants first: the variables of a term with coefficient zero are not in the model.
 
@@ -1491,17 +1522,9 @@ class Evaluator:
             acc: SymExpr = 1.0
             for op, combine, factor in fixed:
                 part = factor(f)
-                # In a graph of the operations as written, 1*part would be one more
-                acc = part if type(acc) is float and op == "*" and isinstance(part, NLNode) else combine(acc, part)
+                acc = combine(acc, part)
             if isinstance(acc, AffineExpr):
                 acc = acc.const
-            if isinstance(acc, NLNode) and varying and (
-                acc.value == 0.0
-                if isinstance(acc, NLConst)
-                else precise_interval(acc, ()) == (0.0, 0.0)
-                and not loses_constants(acc, lambda _: (0.0, 0.0), 0.0, 0.0)
-            ):
-                return 0.0
             if not acc:
                 for check, safe, params in checks:
                     if not safe or special(params):
