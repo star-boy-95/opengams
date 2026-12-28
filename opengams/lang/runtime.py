@@ -9,7 +9,6 @@ import logging
 import math
 import os
 import time
-from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -63,6 +62,7 @@ from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, 
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PAGE_NUMBER, PutFiles
+from opengams.lang.symbols import removed_records
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
@@ -461,7 +461,6 @@ class GAMSRuntime:
         self._same = SetSymbol("sameas", ["*", "*"])
         self._notices: set[str] = set()
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
-        self._loads: dict[str, list[CompileLoad]] = {}
         self._pending: list[CompileLoad] = []
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
@@ -491,14 +490,6 @@ class GAMSRuntime:
             self.ctx.first_labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
-        self._loads.clear()
-        # A single variable declaration and its loads can be checked atomically. With
-        # several declarations a load must follow exactly the data it replaces.
-        declarations = Counter(item.name for stmt in program.statements if isinstance(stmt, ast.VarDecl)
-                               for item in stmt.items) if program.loads else {}
-        for load in program.loads:
-            if load.symbol.kind == "equ" or declarations.get(load.name) == 1:
-                self._loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
             for msg in program.compile_log:
                 self._print(msg)
@@ -543,7 +534,7 @@ class GAMSRuntime:
             with nesting(lambda: stmt.line):
                 # Compile declarations in order. Only replacements of model lists and
                 # equation definitions need to stay between the solves that use them.
-                self._pending = [load for load in reversed(program.loads) if load.name not in self._loads]
+                self._pending = list(reversed(program.loads))
                 executable = []
                 for i, stmt in enumerate(program.statements):
                     self._loads_before(stmt.line)
@@ -1196,7 +1187,7 @@ class GAMSRuntime:
             ctx.sets, ctx.params, ctx.vars, ctx.eqs, ctx.initial_params, ctx.models, self.put.files)
         states = [(table, name, table.get(name), snapshot(table[name]) if name in table else {})
                   for table in tables for name in names]
-        loads, overrides = dict(self._loads), set(ctx.applied_overrides)
+        overrides = set(ctx.applied_overrides)
         aliases, acronyms = dict(ctx.aliases), list(ctx.acronyms)
         try:
             yield
@@ -1207,7 +1198,7 @@ class GAMSRuntime:
                 else:
                     restore(symbol, state)
                     table[name] = symbol
-            self._loads, ctx.applied_overrides = loads, overrides
+            ctx.applied_overrides = overrides
             ctx.aliases, ctx.acronyms = aliases, acronyms
             self.ev.epoch += 1
             raise
@@ -1287,7 +1278,7 @@ class GAMSRuntime:
                     line,
                 )
             if multi == "r":
-                self._check_replaceable(ssym, set(deduped), line)
+                self._reduce_domain(ssym, set(deduped), line)
                 ssym.clear()
             for elem in deduped:
                 self._labels.setdefault(elem[0], elem[0])
@@ -1309,7 +1300,7 @@ class GAMSRuntime:
         for item in stmt.items:
             self._loads_before(item.line)
             self_domain = item.domain == [item.name]
-            if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
+            if self_domain or (item.name in item.domain and item.name not in self.ctx.sets):
                 item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
             if item.implicit_domains:
                 self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
@@ -1329,6 +1320,7 @@ class GAMSRuntime:
             else:
                 if item.domain and (not sym.domain or sym.domain == ["*"] * len(item.domain)):
                     sym.domain = item.domain
+                    sym.self_domain = sym.self_domain or self_domain
                     for existing_key in sym.elements:
                         self._validate_key(item.name, sym.domain, existing_key, item.line)
                 if item.implicit_domains:
@@ -1343,7 +1335,7 @@ class GAMSRuntime:
                 if implicit and sym.domain:
                     self._populate_implicit_domains(sym.domain, implicit, [key for key, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
-                    self._check_replaceable(sym, {key for key, entry in records if not entry.remove}, item.line)
+                    self._reduce_domain(sym, {key for key, entry in records if not entry.remove}, item.line)
                     sym.clear()
                 for key, entry in records:
                     if sym.domain:
@@ -1363,7 +1355,6 @@ class GAMSRuntime:
                     sym.discard(sym.elements[1:])
                 self._learn_labels()
                 sym.arrange(self.rank, data=True)
-            self._apply_loads(item.name)
 
     def _switched(self, name: str) -> bool:
         """Whether the program uses $on<name> or $off<name> at all."""
@@ -1415,14 +1406,6 @@ class GAMSRuntime:
             choices.append(found.elements)
         return [tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*choices)]
 
-    def _apply_loads(self, name: str) -> None:
-        """Give a symbol what $load and compile-time code loaded, right after its declaration.
-
-        GAMS loads while compiling, so every statement of the program sees the loaded records.
-        """
-        for load in self._loads.pop(name, ()):
-            self._store_load(load)
-
     def _loads_before(self, line: int) -> None:
         # A directive can even stand between two items of the same declaration.
         while self._pending and self._pending[-1].line < line:
@@ -1432,22 +1415,74 @@ class GAMSRuntime:
         from opengams.gdx.context import store
 
         name = load.name
+        if not self._kind_of(name):
+            raise EvaluationError(f"Cannot load {name!r} inside its declaration", load.line)
+        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton and self._mode("multi", load.line + 1) == "r":
+            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
+        if load.symbol.kind == "equ" and load.replace:
+            self.ctx.eqs[name].explicit_bounds.clear()
+        if load.equation_defaults:
+            eq = self.ctx.eqs[name]
+            for labels, attrs in load.equation_defaults.items():
+                key = tuple(map(fold_label, labels))
+                if key not in eq.loaded:
+                    for attr, value in attrs.items():
+                        values = getattr(eq, FIELD_NAMES[attr])
+                        if not values.is_base(value):
+                            values[key] = value
+                        elif attr in ("lo", "up") and eq.definition is None:
+                            eq.explicit_bounds.add((attr, key))
         if name in self.ctx.sets:
             self.ctx.sets[name].arrange(self.rank)
         elif name in self.ctx.initial_params:
             self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
-    def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
-        """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
-        if sym.element_set <= new_keys:
+    def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
+        """$onMultiR removes records over deleted members, transitively through subsets."""
+        ctx = self.ctx
+        if sym.singleton:  # which candidate stays is decided later, so nothing is reduced here
+            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values()) if not sym.element_set <= new_keys else ():
+                if other is not sym and sym.name in map(ctx.resolve_set_name, other.domain):
+                    raise EvaluationError(
+                        f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported", line)
             return
-        for other in (*self.ctx.sets.values(), *self.ctx.params.values(), *self.ctx.vars.values()):
-            if other is not sym and any(self.ctx.resolve_set_name(d) == sym.name for d in other.domain):
-                raise EvaluationError(
-                    f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported",
-                    line,
-                )
+        removed = {sym.name: sym.element_set - new_keys} if not sym.element_set <= new_keys else {}
+        while removed:
+            more = {}
+            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
+                if not any(ctx.resolve_set_name(d) in removed for d in other.domain):
+                    continue
+                keys: Iterable[Key]
+                if isinstance(other, SetSymbol):
+                    keys = other.elements
+                elif isinstance(other, ParamSymbol):
+                    keys = other.values
+                else:
+                    keys = itertools.chain.from_iterable(other.fields())
+                    if isinstance(other, EqSymbol):
+                        keys = itertools.chain(keys, other.loaded, (k for _, k in other.explicit_bounds))
+                gone = removed_records(other.domain, keys, removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
+                if isinstance(other, SetSymbol):
+                    if gone:
+                        more[other.name] = gone
+                        other.discard(gone)
+                elif isinstance(other, ParamSymbol):
+                    other.update((key, 0.0) for key in gone)
+                    if other.name in ctx.initial_params:
+                        ctx.initial_params[other.name].update((key, 0.0) for key in gone)
+                else:
+                    if isinstance(other, EqSymbol):
+                        other.explicit_bounds = {(a, k) for a, k in other.explicit_bounds if k not in gone}
+                        other.loaded.difference_update(gone)
+                        other.solved.difference_update(gone)
+                        for written in other.written.values():
+                            for key in gone:
+                                written.reset(key)
+                    for values in other.fields():
+                        for key in gone:
+                            values.reset(key)
+            removed = more
 
     def _exec_alias_decl(self, names: list[str], line: int) -> None:
         what = f"Alias({', '.join(names)})"
@@ -1730,14 +1765,11 @@ class GAMSRuntime:
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
                 symbol.set_type(VarType(stmt.var_type))
             self._store_attributes(symbol, "variable", item)
-            self._apply_loads(item.name)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:  # a declared one keeps its definition, attributes and type
             self._loads_before(item.line)
             symbol = self._declare_levels(self.ctx.eqs, item, lambda: EqSymbol(item.name, item.domain, item.description))
-            # A replacing load still leaves unmentioned rows for the declaration to fill.
-            self._apply_loads(item.name)
             self._store_attributes(symbol, "equation", item)
 
     def _declare_levels(self, table: dict[str, Any], item: ast.VarDeclItem | ast.EqDeclItem, make: Callable[[], Any]) -> Any:
@@ -1773,7 +1805,9 @@ class GAMSRuntime:
                 raise EvaluationError(f"The value of {symbol.name}.{attr} in the data of the {kind} is not a number", line)
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
-        if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
+        if item.has_data and isinstance(symbol, VarSymbol) and self._mode("multi", item.line) == "r":
+            symbol.clear()
+        if item.has_data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
             symbol.explicit_bounds.clear()
             for name, field in FIELD_NAMES.items():
                 values = getattr(symbol, field)

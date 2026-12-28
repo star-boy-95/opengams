@@ -64,11 +64,11 @@ _DEFAULT_ON = frozenset(
 _LOADS = frozenset("load loaddc loaddcm loaddcr loadm loadr".split())
 # Documented directives without support: named so that their indented form is reported, too.
 _UNSUPPORTED = frozenset(
-    "calltool clear clearerror clearerrors compress decompress dollar "
-    "encrypt escape expose gdxload gdxloadall gdxunload hiddencall hiddencalltool hide "
+    "calltool clearerror clearerrors compress decompress dollar "
+    "encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide "
     "kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand "
     "offnestcom onexpand onnestcom phantom prefixpath "
-    "protect purge save scratchfilename setcomps setddlist setnames "
+    "protect purge save scratchfilename setcomps setnames "
     "slice splitoption sysinclude terminate use205 use225 "
     "version xsave".split()
 )
@@ -186,6 +186,7 @@ class DataSwitches(NamedTuple):
     A value goes by the switch at its own row, which may change inside the statement and by an include file.
     """
 
+    embedded: Container[int] = NO_ROW
     delim: Container[int] = NO_ROW
     eps: Container[int] = NO_ROW  # zeros are EPS
     multi: Container[int] = NO_ROW  # $onMulti[R]: a later value replaces an earlier one
@@ -207,6 +208,8 @@ class CompileLoad:
     symbol: GdxSymbol
     replace: bool
     line: int  # after which it stands
+    clear: bool = False
+    equation_defaults: Optional[dict[Key, dict[str, float]]] = None
 
 
 @dataclass
@@ -369,6 +372,8 @@ class Preprocessor:
         self.gams_args = {k.lower(): str(v) for k, v in (gams_args or {}).items() if not k.startswith("--")}
         self.double_dash = {k[2:].lower(): str(v) for k, v in (gams_args or {}).items() if k.startswith("--")}
 
+        self._dd_pending: set[str] = set()
+        self._dd_read: set[str] = set()
         self.global_vars: dict[str, str] = {}
         self.macros: dict[str, _Macro] = {}
         self.random = random.Random(3141)  # as at run time; the generator differs from that of GAMS
@@ -397,6 +402,8 @@ class Preprocessor:
         self.frames.append(_Frame(path, filename, self._split(source), scoped=dict(self.double_dash)))
         try:
             self._run_frame()
+            if self._dd_pending:
+                self.result.log.append("$setDDList.Cont without a following $setDDList has no effect")
             self._close_gdx("gdxout")
         except RecursionError:
             self._fail("Input is too deeply nested")
@@ -711,7 +718,10 @@ class Preprocessor:
         """What ``name`` stands for here, noted in ``values_read``."""
         if name in self.frame.local:  # of this file only, so the variable that others see keeps its value
             return self.frame.local[name]
-        return self._note(name, (self._scope_of(name) or self.global_vars).get(name))
+        scope = self._scope_of(name)
+        if scope is self.frames[0].scoped and name in self.double_dash:
+            self._dd_read.add(name)
+        return self._note(name, (scope or self.global_vars).get(name))
 
     def _note(self, name: str, value: Optional[str]) -> Optional[str]:
         if value is not None and value not in (read := self.result.values_read.setdefault(name, []))[-1:]:
@@ -792,6 +802,22 @@ class Preprocessor:
         self._no_tag(name, tag)
         self._set(self.frame.scoped, text, end)
 
+    def _do_setddlist(self, name: str, tag: str, text: str, end: int) -> None:
+        if tag != "cont":
+            self._no_tag(name, tag)
+        tail = text.find("$", end)
+        for word in text[end:tail if tail >= 0 else None].rstrip(" ;").split():
+            if not re.fullmatch(r"[A-Za-z_]\w*", word):
+                self._fail(f"Invalid $setDDList name {word!r}")
+            self._dd_pending.add(word.lower())
+        if not tag:
+            unused = self.double_dash.keys() - self._dd_read - self._dd_pending
+            if unused:
+                self._fail("$setDDList: double dash variables not referenced: " + ", ".join("--" + k for k in sorted(unused)))
+            self._dd_read.update(self._dd_pending)
+            self._dd_pending.clear()
+        self._finish(text, tail if tail >= 0 else len(text))
+
     def _do_setlocal(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
         self._set(self.frame.local, text, end)
@@ -835,10 +861,16 @@ class Preprocessor:
         variable, expression = _take_word(text[end:])
         if not re.fullmatch(r"[A-Za-z_]\w*", variable) or not expression.strip():
             self._fail(f"${name} needs a variable name and an expression")
-        expression = expression.rstrip()
+        expression = expression.strip()
+        rest = ""
+        quoted = expression.startswith(("'", '"'))
+        if quoted:
+            expression, rest = _take_word(expression)
         unknown: list[str] = []
         value, pos = self._run_expr(expression, unknown)
-        rest = expression[pos:].strip()
+        if quoted and expression[pos:].strip():
+            self._fail(f"Invalid compile-time expression {expression!r}")
+        rest = rest or expression[pos:].strip()
         if unknown:
             self._assume(f"${name} {variable}: {'; '.join(unknown)}")
             target[variable.lower()] = f"({expression[:pos].strip()})"
@@ -867,7 +899,7 @@ class Preprocessor:
         """
         pending = [m for m in _UNRESOLVED_ENV.finditer(text) if self._mentioned(m[1])]
         masked = _UNRESOLVED_ENV.sub(lambda m: "0" * len(m[0]) if self._mentioned(m[1]) else m[0], text)
-        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random)
+        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random, dollar_eval=not embedded)
         try:
             value = parser.evaluate()
         except CTExprError as exc:
@@ -1471,6 +1503,50 @@ class Preprocessor:
     def _do_offput(self, name: str, tag: str, text: str, end: int) -> None:
         self._fail("$offput without matching $onput")
 
+    def _do_clear(self, name: str, tag: str, text: str, end: int) -> None:
+        self._no_tag(name, tag)
+        tail = text.find("$", end)
+        names = text[end:tail if tail >= 0 else None].lower().rstrip(" ;").split()
+        if not names:
+            self._fail("$clear needs at least one symbol")
+        table = self.symbols
+        for target in names:
+            target = table.resolve(target)
+            symbol = table.symbol(target, records=False)
+            if symbol is None or symbol.kind == "alias":
+                self._fail(f"$clear: {target!r} is not a declared set, parameter, variable or equation")
+            reduces = symbol.kind == "set" and any(target in map(table.resolve, domain) and table.content(other) != {}
+                                                   for other, domain in table.domains.items())
+            if reduces and self.modes.get("multi") != "r":
+                self._fail(f"$clear: {target!r} is a domain set with dependent data; use $onMultiR")
+            table.clear(target)
+            self.result.loads.append(CompileLoad(target, symbol, True, len(self.out), clear=True))
+        self._finish(text, tail if tail >= 0 else len(text))
+
+    def _do_gdxload(self, name: str, tag: str, text: str, end: int) -> None:
+        """One $load with a temporary input file, preserving a surrounding $gdxIn."""
+        self._no_tag(name, tag)
+        self._require_file_io("$gdxLoad")
+        file, items = _take_word(text[end:])
+        if not file:
+            self._fail("$gdxLoad needs a file name")
+        items, more, tail = items.partition("$")
+        previous, opened = self.gdx_in, self.gdx_open["gdxin"]
+        self.gdx_in, self.gdx_open["gdxin"] = None, True
+        try:
+            if not self.dry_run:
+                path = self._find_file(file, extension=".gdx")
+                if path is None:
+                    self._fail(f"$gdxLoad file not found: {file}")
+                with self._errors():
+                    self.gdx_in = open_data(path)
+            self._load("load", "", items, 0)
+        finally:
+            self._close_gdx("gdxin")
+            self.gdx_in, self.gdx_open["gdxin"] = previous, opened
+        if more:
+            self._govern(text, len(text) - len(tail) - 1)
+
     def _gdx(self, name: str, tag: str, text: str, end: int) -> None:
         self._no_tag(name, tag)
         self._require_file_io(f"${name}")
@@ -1668,13 +1744,14 @@ class Preprocessor:
             old = () if replace else table.content(name) or ()
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
-        table.store(name, records, replace)
+        table.store(name, records, replace, reduce_domain=self.modes.get("multi") == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
-        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out)))
+        defaults = table.equation_defaults(name) if replace and symbol.kind == "equ" else None
+        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out), equation_defaults=defaults))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []

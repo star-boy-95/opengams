@@ -228,6 +228,7 @@ class VarDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    has_data: bool = False
     initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # key, attribute, value, line
     implicit_domains: list[int] = field(default_factory=list)
 
@@ -243,6 +244,7 @@ class EqDeclItem(Node):
     name: str = ""
     domain: list[str] = field(default_factory=list)
     description: str = ""
+    has_data: bool = False
     initial_attrs: list[tuple[tuple[str, ...], str, float, int]] = field(default_factory=list)  # as of variables
     implicit_domains: list[int] = field(default_factory=list)
 

@@ -9,17 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
+- Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
+- A table row label can continue after a dot on the next line. Values still line up with their original columns.
+- Data lists now accept values inside tuples, including variable levels. A group with missing values can continue on the next line under `$onEmbedded`. Acronyms must stand alone. Inner factors multiply without a switch. Use `$onEmbedded` to multiply them by an outer value or join set texts with spaces.
+- `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
+- `$clear` resets compile-time data, including sets named through an alias, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
 - On Linux, IPOPT could end the whole program without a result when all slopes of a constraint vanish at the solution, as for `sqr(x)*(1-y) =e= 0` at `x = 0`. The new `opengams-ipopt` contains MUMPS 5.8, which does not do this.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
 - Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
 - Redeclaring a parameter without data in a later runtime call now keeps its assigned value instead of applying the same override again.
 - A later declaration can no longer hide an earlier undeclared name, missing parameter value or quoted label outside the domain.
 - Model matches now require both equations and variables to be declared first, even after an assignment.
-- Quoted labels now follow the expanded positions of multidimensional indices. After embedded code can change a set, its labels are checked at execution.
+- Quoted labels now follow the expanded positions of multidimensional indices. Labels of sets that embedded code may change are checked at execution. With `ECImplicitLoad=off`, unlisted sets keep their earlier checks after Python blocks.
 - Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero. Explicit zero bounds are preserved, including those declared before the equation definition.
 - Without a symbol list, `execute_load` and `execute_loaddc` now leave data unchanged and log a reminder to list the symbols.
 - Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
-- A quoted label outside a self-declared set such as `Set i(i)` now gives a domain violation instead of a false membership test.
+- A self-declared set such as `Set i(i)` now rejects out-of-domain labels, including when it follows `Set i` or `Set i(*)`. This redeclaration no longer reports a circular domain.
 
 ## [0.6.0] - 2026-12-28
 

@@ -52,6 +52,19 @@ _EMPTY = "'\0'"
 Records = dict[Key, Any]
 
 
+def removed_records(domain, keys, removed, resolve, dimension) -> set[Key]:
+    """Project each occurrence of a reduced domain set, including aliases and tuple sets."""
+    spans = []
+    offset = 0
+    for index in domain:
+        root = resolve(index)
+        width = dimension(root) or 1
+        if root in removed:
+            spans.append((offset, offset + width, removed[root]))
+        offset += width
+    return {key for key in keys if any(key[a:b] in gone for a, b, gone in spans)} if spans else set()
+
+
 class SymbolScanner:
     """Consumes emitted source line by line and tracks declared and defined symbols."""
 
@@ -151,7 +164,16 @@ class SymbolScanner:
         self._unsure = True
         self.store(name, None)
 
-    def store(self, name: str, records: Optional[Mapping[Key, Any]], replace: bool = False) -> None:
+    def equation_defaults(self, name: str) -> dict[Key, dict[str, float]]:
+        """Declaration values behind a replacing equation load, as of this directive."""
+        return {key: attrs.copy() for key, attrs in self._equation_data.get(name, {}).items()}
+
+    def clear(self, name: str) -> None:
+        self._equation_data.pop(name, None)
+        self.store(name, {}, replace=True)
+
+    def store(self, name: str, records: Optional[Mapping[Key, Any]], replace: bool = False,
+              *, reduce_domain: bool = True) -> None:
         """Add records to a symbol's compile-time content, or replace it."""
         name = self.resolve(name)
         self.defined.add(name)
@@ -170,7 +192,24 @@ class SymbolScanner:
             first = first_key(old, self.labels)
             old = {first: old[first]}
         self.entries.append((self.place, len(self.labels)))
+        if replace and reduce_domain and self.kinds.get(name) == "set" and name not in self.singletons and self.data.get(name):
+            gone = set(self.data[name] or ()) - old.keys()
+            if gone:
+                self._reduce_domains({name: gone})
         self.data[name] = old
+
+    def _reduce_domains(self, removed: dict[str, set[Key]]) -> None:
+        while removed:
+            more = {}
+            for name, domain in self.domains.items():
+                for records in (self.data.get(name), self._equation_data.get(name)):
+                    if records:
+                        gone = removed_records(domain, records, removed, self.resolve, self.dimension)
+                        for key in gone:
+                            del records[key]
+                        if gone and self.kinds.get(name) == "set":
+                            more[name] = gone
+            removed = more
 
     def content(self, name: str) -> Optional[Records]:
         """Compile-time records, or None when they cannot be known here."""
@@ -281,10 +320,12 @@ class SymbolScanner:
         replace = self._name_multi == "r" or (kind == "par" and not self._name_multi)
         if kind in ("set", "par"):
             self.store(name, records, replace)
+        elif kind == "var" and replace and records == {}:
+            self.store(name, {}, replace=True)
         elif kind == "equ" and records is not None:
             self.defined.add(name)
             defaults = self._equation_data.setdefault(name, {})
-            if replace and records:
+            if replace:
                 defaults.clear()
             for key, attrs in records.items():
                 spelled = tuple(self.labels[fold_label(label)] for label in key)

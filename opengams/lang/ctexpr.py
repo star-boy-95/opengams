@@ -140,6 +140,7 @@ class CTExpr:
         nonstop: bool = False,
         number: Callable[[str], float] = lambda literal: _checked(float(literal)),
         rng: Optional[random.Random] = None,
+        dollar_eval: bool = False,
     ) -> None:
         self.number = number
         self.rng = rng
@@ -148,6 +149,7 @@ class CTExpr:
         self.embedded = embedded
         self.constant = constant
         self.nonstop = nonstop
+        self.dollar_eval = dollar_eval
         self.pos = 0
         self.depth = 0
 
@@ -335,6 +337,10 @@ class CTExpr:
         return value
 
     def _checked(self, value: float, *operands: float) -> float:
+        # EVAL01: arithmetic on in-range operands in $eval can yield +/-INF, then UNDF.
+        # Keep rejecting overflows involving numbers outside the GAMS literal range.
+        if self.dollar_eval and math.isinf(value) and all(abs(x) < 1e300 for x in operands):
+            return value
         return value if self.nonstop else _checked(value, *operands)
 
     def _call(self, impl: Callable[..., float], *args: float) -> float:

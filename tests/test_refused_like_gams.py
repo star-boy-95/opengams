@@ -235,6 +235,18 @@ class EquationTests(Case):
 
 
 class TableTests(Case):
+    def test_blank_row_with_quoted_dots(self):
+        self.assertEqual(self.value("Table t(*,*,*)\n                x\n'v1.0'. b\n'v1.1'. c       3;\n"
+                                    "Scalar r; r=t('v1.1','c','x');"), 3)
+
+    def test_continuation_cannot_swallow_a_value(self):
+        self.refused("Table t(*,*,*)\n       x\na.\nb.     2;", "Incomplete table row")
+
+    def test_embedded_table_labels(self):
+        for table, heading in (("Table t(*,*)", "x"), ("Variable Table t(*)", "l")):
+            self.refused(f"$onEmbedded\n{table}\n             {heading}\n(a 2,b 3)    4;", "Embedded values")
+
+
     """UG_DataEntry, "Tables": a value overlaps its column heading, and labels are not repeated."""
 
     HEAD = "Set i / a, b /, j / x, y /;\nTable t(i,j)\n"
@@ -279,6 +291,49 @@ class TableTests(Case):
 
 
 class DataListTests(Case):
+    def test_acronym_in_tuple_is_a_single_value(self):
+        head = "Acronym foo, bar;\n$onEmbedded\n"
+        self.assertEqual(self.value(head + "Parameter p(*) /(a foo)/; Scalar r; r=p('a')=foo;"), 1)
+        for data in ("(a foo) 2", "(a 2) foo", "(a foo).(b 2)"):
+            self.refused(head + f"Parameter p /{data}/;", "acronym")
+
+    def test_incomplete_group_continues_to_outer_value(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b)\n 10 /;")
+        self.assertEqual(ctx.params["p"].values, {("a",): 20, ("b",): 10})
+
+    def test_outer_variable_factor_requires_switch(self):
+        self.refused("Variable x(*) / (a 1,b 2).l 3 /;", "$onEmbedded")
+
+    def test_embedded_values_are_not_label_positions(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*,*) / (a = [1 + 2], b = 4) .3 4 /;")
+        self.assertEqual(ctx.params["p"].values, {("a", "3"): 12, ("b", "3"): 16})
+        ctx = self.run_source("Set i /x,y/; Parameter p(*,*) / ('value:1','value:2'):#i 5 /;")
+        self.assertEqual(ctx.params["p"].values, {("value:1", "x"): 5, ("value:2", "y"): 5})
+        self.refused("Parameter p(*,*) / (a 2,b 3).(c 5) 7 /;", "$onEmbedded")
+        self.refused("Equation e(*,*) / 1.(a 2,b 3).l 5 /;", "$onEmbedded")
+
+    def test_inner_products_without_switch(self):
+        """GAMS test library vardat04 uses the same two inner factors for x.l and px without $onEmbedded."""
+        src = ("Set i /1*3/, j /a*c/;\n$set update (1 1,2 2,3 3).(a 1.1,b 1.2,c 1.3).l\n"
+               "Variable x(i,j) /%update%/; Parameter px(i,j,*) /%update%/; Equation e(i,j) /%update%/;")
+        ctx = self.run_source(src)
+        expected = {(str(i), j): i * factor for i in range(1, 4) for j, factor in zip("abc", (1.1, 1.2, 1.3))}
+        self.assertEqual(ctx.vars["x"].level, expected)
+        self.assertEqual(ctx.eqs["e"].level, expected)
+        self.assertEqual(ctx.params["px"].values, {(*key, "l"): value for key, value in expected.items()})
+
+    def test_complete_inner_values_end_at_newline(self):
+        ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b 3)\n c 7 /;\n"
+                              "$offEmbedded\nVariable x(*) / (a 2,b 3).l\n c.l 7 /;")
+        self.assertEqual(ctx.params["p"].values, {("a",): 2, ("b",): 3, ("c",): 7})
+        self.assertEqual(ctx.vars["x"].level, ctx.params["p"].values)
+        self.refused("Parameter p(*) /(a 2,b)\n c 7/;", "missing value")
+        self.refused("Parameter p(*) /(a 2,b 3) = /;", "Missing number")
+        self.refused("$onEmbedded\nParameter p(*) / (a 10,b 20)\n 2 5\n 3 /;", "missing value")
+        ctx = self.run_source("Variable x(*,*) /1.(a 1,b 2).l\n2.(a 3,b 4).l/;")
+        self.assertEqual(ctx.vars["x"].level[("2", "a")], 3)
+
+
     """UG_DataEntry, UG_SetDefinition and UG_DollarControlOptions ("$onMulti")."""
 
     def test_repeated_labels(self):
@@ -668,6 +723,17 @@ class AttributeDataTests(Case):
                     self.assertTrue(is_eps(symbol.marginal["c",]))
         self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
 
+    def test_clear_before_equation_definition_discards_explicit_zero(self):
+        self.assertEqual(self.value("Variable x; Equation e /lo 0/;\n$clear e\ne.. x =l= 1; Scalar r; r=e.lo;"),
+                         -float("inf"))
+
+    def test_clear_equation_restores_type_bounds(self):
+        for sense, expected in (("l", (-float("inf"), 0)), ("g", (0, float("inf")))):
+            ctx = self.run_source(f"Variable x; Equation e /lo -2, up 7, m 3/; e.. x ={sense}= 1; "
+                                  "Scalar a,b; a=e.lo; b=e.up;\n$clear e\n")
+            self.assertEqual(tuple(ctx.params[n].get(()) for n in "ab"), expected)
+            self.assertEqual(ctx.eqs["e"].marginal, {})
+
     def test_late_types_do_not_depend_on_trailing_data(self):
         for tail in ("", "Scalar t /1/;"):
             ctx = self.run_source("Variable x; Equation w; Scalars a,b,c; a=w.lo; b=w.up; c=x.lo; "
@@ -843,12 +909,27 @@ class AttributeDataTests(Case):
                                          [8, expected, expected])
                         self.assertEqual(ctx.solves[-1].result.objective_value, expected)
 
+    def test_empty_replacing_attribute_lists(self):
+        ctx = self.run_source("Set i /a/; Variable x(i) /a.l 3/; Equation e(i) /a.m 7/;\n"
+                              "$onMultiR\nVariable x(i) / /; Equation e(i) / /;")
+        self.assertEqual(ctx.vars["x"].level, {})
+        self.assertEqual(ctx.eqs["e"].marginal, {})
+
+    def test_multir_replaces_variable_lists_and_tables(self):
+        ctx = self.run_source("Set i /a,b,c/; Variable v(i) /#i.l 3/; Variable Table w(i)\n"
+                              "   l\na  1\nb  2\nc  3;\n$onMultiR\nVariable v(i) /c.l 3/; "
+                              "Variable Table w(i)\n   l\nb  2;")
+        self.assertEqual(ctx.vars["v"].level, {("c",): 3})
+        self.assertEqual(ctx.vars["w"].level, {("b",): 2})
+        self.assertEqual(self.value("Variable x /lo 3/;\n$onMultiR\nVariable x /l 2/; Scalar r; r=x.lo;"), -float("inf"))
+
     def test_variable_data_precede_assignments(self):
         for mode in ("$onMulti", "$onMultiR"):
             with self.subTest(mode=mode):
                 head = f"Variable x /lo 3/; x.l = 5;\n{mode}\n"
                 self.assertEqual(self.value(head + "Variable x /lo 4/; Scalar r; r = x.l + x.lo;"), 9)
-                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"), 8)
+                self.assertEqual(self.value(head + "Variable x /l 2/; Scalar r; r = x.l + x.lo;"),
+                                 8 if mode == "$onMulti" else -float("inf"))
 
     def test_late_data_do_not_change_an_earlier_solve(self):
         for mode in ("$onMulti", "$onMultiR"):
@@ -986,6 +1067,9 @@ class AttributeDataTests(Case):
         self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
         self.refused("Integer Variable b / prior 2 /;", ".prior", line=1)
 
+    def test_uel_not_supported(self):
+        self.refused("Set i /a,b/; Parameter r(i); r(i)=i.uel;", ".uel")
+
 
 class EmbeddedCodeTests(Case):
     """UG_EmbeddedCode and UG_DollarControlOptions, "$onECImplicitLoad"; embpy03, embpy12 and embpy13 of the test library."""
@@ -1022,6 +1106,13 @@ class EmbeddedCodeTests(Case):
                           "gams.set('P', [('a', 3), ('b', 5)])\ngams.set('q', [1])\n"
                           f"endEmbeddedCode {outputs}\nScalar r; r = sum(i, p(i)) + card(i);")
                 self.refused(source, "implicit set 'i'" if "p" in outputs else "Set 'i'")
+
+    def test_unlisted_set_still_checked_when_implicit_loading_is_off(self):
+        head = "Set i /a/; Parameter p(i); Scalar q;\noption ECImplicitLoad=off;\nEmbeddedCode Python:\n"
+        source = head + "gams.set('q',[4])\nendEmbeddedCode q\np('b')=9;\n$onMulti\nSet i /b/;"
+        self.refused(source, "error 170", "'b'", line=6)
+        self.assertEqual(self.values(head + "gams.set('i',['b'])\nendEmbeddedCode i\np('b')=9;", "p"),
+                         {("b",): 9})
 
     def test_implicit_loading_switched_off(self):
         off = "$offECImplicitLoad", "option ECImplicitLoad = off;"

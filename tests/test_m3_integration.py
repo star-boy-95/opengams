@@ -121,6 +121,56 @@ class CompileTimeLoadTests(DataCase):
                 self.pp(head + strict)
             self.assertEqual(ctx.exception.line, 3 + strict.count("\n"))
 
+    def test_gdxload_preserves_open_input(self):
+        write_gdx(self.path("other file.gdx"), [GdxSymbol("s", "par", records={(): 11.0})])
+        ctx = self.run_gams("Scalar a,b;\n$gdxIn data\n$gdxLoad 'other file.gdx' a=s\n$load b=s\n")
+        self.assertEqual([ctx.params[k].get(()) for k in "ab"], [11, 7])
+
+    def test_gdxload_followed_by_directive(self):
+        ctx = self.run_gams("Scalar a,b;\n$gdxIn data\n$gdxLoad data a=s $load b=s\n")
+        self.assertEqual([ctx.params[k].get(()) for k in "ab"], [7, 7])
+
+    def test_loads_on_both_sides_of_reduction(self):
+        for load in ("$load", "$loadR"):
+            with self.subTest(load=load):
+                ctx = self.run_gams("Set i /Seattle,Topeka/; Parameter p(i), q(i); Variable x(i); Equation e(i);\n"
+                                    f"$gdxin data\n{load} p=x.m x e\nScalar r; r=sum(i,x.l(i)+e.m(i)+p(i)+q(i));\n"
+                                    f"$onMultiR\nSet i /Topeka,Chicago/;\n{load} q=x.m\n$gdxLoad data x\n")
+                self.assertEqual(ctx.params["p"].values, {("topeka",): 3})
+                self.assertEqual(ctx.params["q"].values, ctx.params["p"].values)
+                self.assertEqual(ctx.params["r"].get(()), 11)
+                self.assertEqual(ctx.vars["x"].level, {})
+                self.assertEqual(ctx.eqs["e"].loaded, {("topeka",)})
+
+    def test_gdxload_after_reduction_and_reintroduction(self):
+        ctx = self.run_gams("Set i /Seattle,Topeka/; Positive Variable x(i); Equation e(i);\n"
+                            "$onMultiR\nSet i /Chicago/; Set i /Seattle,Topeka/;\n$gdxLoad data x e\n")
+        self.assertEqual(ctx.vars["x"].level, {("seattle",): 1})
+        self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5})
+
+    def test_replacing_load_reduces_domains_only_under_multir(self):
+        self.run_gams("Set i /b/; execute_unload 'only',i;")
+        for load in ("$loadR", "$loadDCR"):
+            for mode, count in (("", 2), ("$onMulti", 2), ("$onMultiR", 1)):
+                with self.subTest(load=load, mode=mode):
+                    ctx = self.run_gams("Set i /a,b/; Parameter p(i) /a 3,b 5/; Set j(i) /a,b/;\n"
+                                        f"{mode}\n$gdxIn only\n{load} i\n$gdxIn\n$eval n card(j)\n"
+                                        "Scalar r,n /%n%/; r=card(p);")
+                    self.assertEqual(ctx.sets["i"].elements, [("b",)])
+                    self.assertEqual([ctx.params[k].get(()) for k in "rn"], [count, count])
+
+    def test_replacing_load_of_a_singleton_domain(self):
+        self.run_gams("Set i /a,b/; Singleton Set s(i) /b/; execute_unload 'pick',s;")
+        for load in ("$load", "$loadR", "$loadDCR"):
+            with self.subTest(load=load):
+                ctx = self.run_gams("Set i /a,b/; Singleton Set s(i) /a/; Parameter p(s);\n$onMultiR\n$gdxIn pick\n"
+                                    f"{load} s\n$gdxIn\np(s)=9; Scalar r; r=p('b');")
+                self.assertEqual(ctx.params["r"].get(()), 9)
+
+    def test_multir_load_reduces_domain(self):
+        ctx = self.run_gams("Set i /Seattle,Boston/; Parameter p(i) /#i 2/;\n$onMultiR\n$gdxin data\n$load i\n")
+        self.assertEqual(ctx.params["p"].values, {("seattle",): 2})
+
     def test_existing_data_needs_multi(self):
         head = "Set i / Boston /;\n$gdxin data.gdx\n"
         with self.assertRaisesRegex(LexError, "already has data"):

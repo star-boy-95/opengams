@@ -469,6 +469,61 @@ class MultiAndDotLTests(TreeCase):
         expected = {"i1": 1, "i2": 3, "i6": 3, "i7": 2, "i8": 2, "i9": 2}
         self.assertEqual(nonzero(ctx.params["x"]), {(k,): float(v) for k, v in expected.items()})
 
+    def test_reduced_domain_before_assignment(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /#i 1/; p(i)=p(i)+1;\n"
+                       "$onMultiR\nSet i /b,c/; Scalar r; r=sum(i,p(i));")
+        self.assertEqual(ctx.initial_params["p"].values, {("b",): 1})
+        self.assertEqual(ctx.params["p"].values, {("b",): 2, ("c",): 1})
+        self.assertEqual(ctx.params["r"].get(()), 3)
+
+    def test_clear_between_data_statements(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /a 3/; p(i)=p(i)+1;\n$clear p\n"
+                       "Parameter p(i) /b 4/; Scalar r; r=sum(i,p(i));")
+        self.assertEqual(ctx.initial_params["p"].values, {("b",): 4})
+        self.assertEqual(ctx.params["r"].get(()), 6)
+
+    def test_table_and_attributes_see_domain_in_source_order(self):
+        ctx = run_gams("Set i /a,b/; Table t(i,*)\n     k\na    3\nb    4;\n"
+                       "Variable x(i) /#i.l 7/; Equation e(i) /#i.m 8/; Scalar r; "
+                       "r=sum(i,t(i,'k')+x.l(i)+e.m(i));\n$onMultiR\nSet i /b,c/;")
+        self.assertEqual(ctx.params["r"].get(()), 19)
+        self.assertEqual(ctx.vars["x"].level, {("b",): 7})
+        self.assertEqual(ctx.eqs["e"].marginal, {("b",): 8})
+
+    def test_clear_at_compile_time(self):
+        ctx = run_gams("Set i /a,b/; Scalar a /12/; a=5;\n$clear i a\n$eval n card(i)+a\nScalar n /%n%/;")
+        self.assertEqual(ctx.sets["i"].elements, [])
+        self.assertEqual([ctx.params[k].get(()) for k in ("a", "n")], [5, 0])
+
+    def test_clear_keeps_earlier_expansions_and_resets_attributes(self):
+        ctx = run_gams("Set i /a,b/, j /#i/; Variable x /l 3/; Equation e /m 7/;\n$clear i x e\n")
+        self.assertEqual(ctx.sets["j"].members_1d(), ["a", "b"])
+        self.assertEqual(ctx.vars["x"].level, {})
+        self.assertEqual(ctx.eqs["e"].marginal, {})
+
+    def test_clear_reduces_domain(self):
+        ctx = run_gams("Set i /a,b/; Parameter p(i) /#i 1/;\n$onMultiR\n$clear i\n")
+        self.assertEqual(ctx.params["p"].values, {})
+
+    def test_clear_domain_after_empty_replacement(self):
+        ctx = run_gams("Set i /a/; Variable x(i) /a.l 1/;\n$onMultiR\nVariable x(i) / /;\n$offMulti\n$clear i")
+        self.assertEqual(ctx.sets["i"].elements, [])
+        self.assertEqual(ctx.vars["x"].level, {})
+
+    def test_clear_alias_and_following_directive(self):
+        ctx = run_gams("Set i /a,b/; Alias(i,j);\n$clear j $eval n card(i)\nScalar n /%n%/;")
+        self.assertEqual(ctx.params["n"].get(()), 0)
+        self.assertEqual(ctx.sets["i"].elements, [])
+
+    def test_setddlist(self):
+        self.assertIn("done", pp("$setDDList foo $log done").log)
+        pp("$setDDList foo\n$setDDList", gams_args={"--foo": "1"})
+        self.assertIn("no effect", pp("$setDDList.Cont foo").log[-1])
+        args = {"--One": "1", "--two": "2", "--three": "3"}
+        pp("$log %one%\n$setDDList.Cont two\n$setDDList THREE", gams_args=args)
+        with self.assertRaisesRegex(LexError, "--three"):
+            pp("$log %one%\n$setDDList two\n$log %three%", gams_args=args)
+
     def test_doc_onmultir_replaces(self):
         ctx = run_gams(DOC_MULTI.format(r="R"))
         self.assertEqual(nonzero(ctx.params["x"]), {})
@@ -508,10 +563,35 @@ class MultiAndDotLTests(TreeCase):
         self.assertEqual(ctx.params["before"].get(()), 3)
         self.assertEqual(ctx.sets["k"].elements, [("b",), ("c",), ("e",), ("d",)])
 
-    def test_multir_shrinking_a_domain_set_is_refused(self):
-        # GAMS would also remove p('i1') and p('i2')
-        with self.assertRaisesRegex(EvaluationError, "domain of 'p'"):
-            run_gams("Set i / i1*i5 /;\nParameter p(i) / i1*i5 3  /;\n$onMultiR\nSet i / i3*i6 /;\n")
+    def test_multir_shrinking_a_domain_set(self):
+        ctx = run_gams("Set i /a,b,c/, j(i) /a,c/; Alias(i,k); Parameter p(j,k) /a.c 1,c.a 2,c.c 3/; "
+                       "Variable x(i) /#i.l 7/;\n$onMultiR\nSet i /c,d/;\n$eval n card(j)\nScalar n /%n%/;")
+        self.assertEqual(ctx.params["n"].get(()), 1)
+        self.assertEqual(ctx.sets["j"].elements, [("c",)])
+        self.assertEqual(ctx.params["p"].values, {("c", "c"): 3})
+        self.assertEqual(ctx.vars["x"].level, {("c",): 7})
+
+    def test_multir_singleton_domain_is_refused(self):
+        head = "Set i /a,b/; Singleton Set s(i) /b/; "
+        mode = "\n$offStrictSingleton\n$onMultiR\n"
+        replace = "Singleton Set s(i) /a,b/; "
+        for decl, value in (("Parameter p(s) /b 9/;", "p(s)"), ("Variable x(s) /b.l 9/;", "x.l(s)")):
+            with self.subTest(decl=decl), self.assertRaisesRegex(OpenGAMSError, "removes elements of set 's'"):
+                run_gams(head + decl + mode + replace + f"Singleton Set s(i) /b/; Scalar r; r=sum(s,{value});")
+        with self.assertRaisesRegex(OpenGAMSError, "the domain of 'j': not supported"):
+            run_gams(head + "Set j(s) /b/;" + mode + "Set k(s<) /a/;")
+        # The same element stays the first one, or there is nothing to lose
+        for data in ("/a,b/", "/b,a/", "/a/"):
+            with self.subTest(data=data):
+                ctx = run_gams("Set i /a,b/; Singleton Set s(i) /a/; Parameter p(s) /a 9/; Set j(s) /a/;" + mode
+                               + f"Singleton Set s(i) {data};\n$eval n card(j)\nScalar r,n /%n%/; r=sum(s,p(s));")
+                self.assertEqual([ctx.params[k].get(()) for k in "rn"], [9, 1])
+        self.assertEqual(run_gams(head + "Parameter p(s);\n$clear s\nScalar r; r=card(s);").params["r"].get(()), 0)
+
+    def test_multir_implicit_domain(self):
+        ctx = run_gams("Set food(*), fruit(food<) /apple,orange/\n$onMultiR\n meat(food<) /beef/;")
+        self.assertEqual(ctx.sets["fruit"].elements, [])
+        self.assertEqual(ctx.sets["food"].elements, [("beef",)])
 
     def test_ondotl(self):
         head = "positive variable x; x.l = 3; scalar y;\n"
@@ -528,11 +608,9 @@ class MultiAndDotLTests(TreeCase):
         self.assertAlmostEqual(ctx.params["y"].values[()], 2.0)
 
     def test_unimplemented_switches_are_refused(self):
-        for switch in ("onwarning", "onembedded"):
-            with self.subTest(switch=switch):
-                with self.assertRaisesRegex(OpenGAMSError, switch[2:]) as ctx:
-                    run_gams(f"Scalar a;\n${switch}\na = 1;\n")
-                self.assertEqual(ctx.exception.line, 2)
+        with self.assertRaisesRegex(OpenGAMSError, "warning") as ctx:
+            run_gams("Scalar a;\n$onwarning\na = 1;\n")
+        self.assertEqual(ctx.exception.line, 2)
 
 
 class MacroTests(TreeCase):
@@ -1117,6 +1195,14 @@ class Eval(Base):
 
     def test_several_scalars(self):
         self.assertEqual(log("Scalars a /2/\n  b 'bee' /3/;\n$eval c a*b\n$log %c%\n"), ["6"])
+
+    def test_eval_overflow(self):
+        self.assertEqual(log("$eval a 1e200*1e200\n$eval b -1e200*1e200\n"
+                             "$eval c 1e200*1e200-1e200*1e200\n$log %a% %b% %c%"), ["+INF -INF UNDF"])
+
+    def test_eval_quoted_expressions(self):
+        self.assertEqual(log("""$eval a '-0.9' $eval b "ceil( -0.9 )" $eval c 'floor(-0.9)'
+$log %a% %b% %c%"""), ["-0.9 0 -1"])
 
     def test_eval_scopes(self):
         root = self.tmp(child="$eval s 1+1\n$evallocal l 1+1\n$evalglobal g 1+1\n$include grand\n",

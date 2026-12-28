@@ -69,11 +69,12 @@ class Checker:
         self.given = {name.lower() for name in provided}
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
-                           for item in stmt.items if item.initial_attrs)
+                           for item in stmt.items if item.has_data)
         self.names = ctx.names
         self.position = 0
         self.labels: dict[int, list[tuple[str, str, str, int]]] = {}
         self.changed_sets: set[str] = set()
+        self.implicit_off = ctx.options.get("ecimplicitload") == 0
         self.dynamic: set[str] = set()
         # An implicit GAMSWriter output might supply any symbol, but cannot prove a domain is in use.
         self.populated = self.loaded | self.given
@@ -83,6 +84,7 @@ class Checker:
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
         self._needs: dict[int, dict[str, int]] = {}
         self.others: dict[str, str] = {name: "file" for name in files}  # names that are no symbols with records
+        self.clears = [(load.line, load.name) for load in reversed(program.loads) if load.clear]
         self.data_at: dict[str, int] = {}  # line of the statement that gave a symbol its data
         self._start_from(ctx)
 
@@ -186,7 +188,7 @@ class Checker:
         old, itself = self.symbols.get(name), False
         if self._mode("externalinput", item.line):
             self.external.add(name)
-        if kind == "set" and old is None and name in domain:  # "Set s(s)" occurs
+        if kind == "set" and name in domain and (old is None or list(domain) == [name]):  # "Set s(s)" occurs
             domain = [UNIVERSE if d == name else d for d in domain]
             itself = len(domain) == 1
         found = [name] if itself else self._components(domain) if domain else [] if isinstance(item, ast.ScalarDeclItem) else None
@@ -206,6 +208,8 @@ class Checker:
         if domain:
             self.over.setdefault(name, domain)
         if has_data and self._data(item):
+            while self.clears and self.clears[-1][0] < item.line:
+                self.data_at.pop(self.clears.pop()[1], None)
             if name in self.data_at and old is not None and old.kind == kind and not self._mode("multi", item.line):
                 raise EvaluationError(
                     f"{name!r} already got its data in an earlier statement, and a second one would replace them. Remove one of "
@@ -275,11 +279,17 @@ class Checker:
 
     def _VarDecl(self, stmt: ast.VarDecl) -> None:
         for item in stmt.items:
-            self._declare("variable", item, item.name, item.domain, bool(item.initial_attrs))
+            self._declare("variable", item, item.name, item.domain, item.has_data)
+            # Reject an incompatible load before committing the scalar declaration.
+            if not item.domain and item.initial_attrs and not item.initial_attrs[0][0]:
+                for load in self.program.loads:
+                    if load.name == item.name and load.line >= item.line and load.symbol.dim:
+                        raise EvaluationError(
+                            f"{item.name!r} is a scalar, but the loaded symbol has {load.symbol.dim} dimension(s)", load.line)
 
     def _EqDecl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:
-            self._declare("equation", item, item.name, item.domain, bool(item.initial_attrs))
+            self._declare("equation", item, item.name, item.domain, item.has_data)
 
     def _EqDef(self, stmt: ast.EqDef) -> None:
         symbol = self.symbols.get(stmt.name)
@@ -475,7 +485,11 @@ class Checker:
 
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
-            if kind == "format":
+            if kind == "assign" and name == "ecimplicitload":
+                # A switch in a branch or loop may never execute.
+                self.implicit_off = self.program.statements[self.position] is stmt and (
+                    value == 0 or str(value).lower() == "off")
+            elif kind == "format":
                 self._visible(name, stmt.line)
             elif kind == "project":
                 self._visible(name, stmt.line)
@@ -535,6 +549,10 @@ class Checker:
 
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
+            return
+        if self.implicit_off and stmt.block.language.lower() in ("python", ""):
+            # Python can then change only listed targets, including projections.
+            self._outputs(stmt.block.outputs, stmt.line)
             return
         # Python can construct output names dynamically. Connect can write an entire
         # container. Only execution can check subsequent labels against those sets.

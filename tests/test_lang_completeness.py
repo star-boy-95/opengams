@@ -615,10 +615,8 @@ b = x;
             self.run_gams("Positive Variable x; Scalar y;\n$onDotScale\n$offDotScale\ny = x;\n")
 
     def test_still_unsupported_switches_raise_explicit_error(self) -> None:
-        for switch, word in (("onwarning", "warning"), ("onembedded", "embedded")):
-            with self.subTest(switch=switch):
-                with self.assertRaisesRegex(ParseError, word):
-                    self.run_gams(f"Scalar x;\n${switch}\nx = 1;\n")
+        with self.assertRaisesRegex(ParseError, "warning"):
+            self.run_gams("Scalar x;\n$onwarning\nx = 1;\n")
 
 
 # ---------------------------------------------------------------------------
@@ -880,6 +878,39 @@ $gdxin
 
 
 class MatchingOperatorTests(LangCompletenessCase):
+    def test_self_domain_after_universe_checks_membership(self):
+        with self.assertRaisesRegex(EvaluationError, "Domain violation"):
+            self.run_gams("Set i(*); Set i(i) /a/; Scalar r; r=i('zz');")
+
+    def test_self_domain_before_later_extension(self):
+        for first in ("i", "i(*)"):
+            with self.subTest(first=first), self.assertRaisesRegex(EvaluationError, "170"):
+                self.run_gams(f"Set {first}; Set i(i) /a/; Scalar r; r=i('b');\n$onMulti\nSet i /b/;")
+
+    def test_self_domain_after_universe(self):
+        ctx = self.run_gams("Set i(*), j(*) /a/; Parameter p(i); Set i(i) /b/;\n$onMulti\nSet j(j) /c/;")
+        self.assertEqual(ctx.sets["i"].members_1d(), ["b"])
+        self.assertEqual(ctx.sets["j"].members_1d(), ["a", "c"])
+
+    def test_table_continued_row(self):
+        ctx = self.run_gams("Table p(*,*,*,*)\n           x    y\n a.\n b.\n (c,d)          3;")
+        self.assertEqual(ctx.params["p"].values, {("a", "b", k, "y"): 3 for k in "cd"})
+        with self.assertRaisesRegex(ParseError, "Incomplete table row"):
+            self.run_gams("Table p(*,*,*)\n      x\n a.;")
+
+    def test_embedded_values_and_text(self):
+        ctx = self.run_gams("$onEmbedded\nSet s(*,*) /(a 'one two',b three).(c four) five/; "
+                            "Parameter p(*,*) /(a 1,b 2).(c 3) 4/;")
+        self.assertEqual(ctx.sets["s"].element_descs[("a", "c")], "one two four five")
+        self.assertEqual(ctx.params["p"].values, {("a", "c"): 12, ("b", "c"): 24})
+        with self.assertRaises(ParseError):
+            self.run_gams("$onEmbedded\n$offEmbedded\nSet s(*) /(a text)/;")
+
+    def test_embedded_levels(self):
+        ctx = self.run_gams("$onEmbedded\nVariable x(*,*) /1.(a 1,b 2,c 3).l/, y(*,*) /(1 2,2 4).(a 1.5,b 2).l/;")
+        self.assertEqual(ctx.vars["x"].level, {("1", k): v for v, k in enumerate("abc", 1)})
+        self.assertEqual(ctx.vars["y"].level[("2", "a")], 6)
+
     def test_set_param_and_table_matching_operator(self) -> None:
         src = """
 Set s1 / (a, b):(1, 2) /;
