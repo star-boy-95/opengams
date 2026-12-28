@@ -47,7 +47,7 @@ A feature that is not listed stops the model with an error, too.
 - Data statements, including tables and `$onMulti[R]` additions, take effect before execution. Compile-time directives see the data up to that point. Equation declaration data fill only attributes that a load has left unset.
 - GDX loads and embedded code run while preprocessing, so later directives see their results. In a dry run they are only listed; conditions that depend on them count as false and are listed in `PreprocessedSource.assumptions`.
 - `$load` and embedded code leave out records outside the declared domain and log how many; `$loaddc` and `$offfiltered` make them an error. A symbol that already has data needs `$onmulti[r]`, `$loadm` or `$loadr`.
-- OpenGAMS applies each compile-time load once, at the symbol’s first declaration. Execution statements can see the data before the `$load` line. A second declaration can replace those data.
+- Compile-time loads of sets and parameters follow the order of the data statements. Execution sees the resulting data even above the `$load` line. Scenario overrides apply once after those loads and before execution.
 
 ---
 
