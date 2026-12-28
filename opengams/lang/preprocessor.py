@@ -207,6 +207,7 @@ class CompileLoad:
     symbol: GdxSymbol
     replace: bool
     line: int  # after which it stands
+    reduces_domain: bool = False
 
 
 @dataclass
@@ -1668,13 +1669,16 @@ class Preprocessor:
             old = () if replace else table.content(name) or ()
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
+        reduces = (replace and symbol.kind == "set" and self.modes.get("multi") == "r"
+                   and any(name in map(table.resolve, domain) and table.content(other) != {}
+                           for other, domain in table.domains.items()))
         table.store(name, records, replace)
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
             table.loaded_types[name] = symbol.subtype
         loaded = GdxSymbol(name, symbol.kind, symbol.dim, subtype=symbol.subtype, records=dict(records))
-        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out)))
+        self.result.loads.append(CompileLoad(name, loaded, replace, len(self.out), reduces))
 
     def _load_items(self, text: str, directive: str) -> list[LoadItem]:
         items: list[LoadItem] = []

@@ -501,10 +501,18 @@ class MultiAndDotLTests(TreeCase):
                     run_gams(f"Scalar a /12/;\na=a+1;\n{switch}\nScalar a /20/;\ndisplay a;\n")
                 self.assertEqual(ctx.exception.line, 4)
 
-    def test_multir_shrinking_a_domain_set_is_refused(self):
-        # GAMS would also remove p('i1') and p('i2')
-        with self.assertRaisesRegex(EvaluationError, "domain of 'p'"):
-            run_gams("Set i / i1*i5 /;\nParameter p(i) / i1*i5 3  /;\n$onMultiR\nSet i / i3*i6 /;\n")
+    def test_multir_shrinking_a_domain_set(self):
+        ctx = run_gams("Set i /a,b,c/, j(i) /a,c/; Alias(i,k); Parameter p(j,k) /a.c 1,c.a 2,c.c 3/; "
+                       "Variable x(i) /#i.l 7/;\n$onMultiR\nSet i /c,d/;\n$eval n card(j)\nScalar n /%n%/;")
+        self.assertEqual(ctx.params["n"].get(()), 1)
+        self.assertEqual(ctx.sets["j"].elements, [("c",)])
+        self.assertEqual(ctx.params["p"].values, {("c", "c"): 3})
+        self.assertEqual(ctx.vars["x"].level, {("c",): 7})
+
+    def test_multir_implicit_domain(self):
+        ctx = run_gams("Set food(*), fruit(food<) /apple,orange/\n$onMultiR\n meat(food<) /beef/;")
+        self.assertEqual(ctx.sets["fruit"].elements, [])
+        self.assertEqual(ctx.sets["food"].elements, [("beef",)])
 
     def test_ondotl(self):
         head = "positive variable x; x.l = 3; scalar y;\n"

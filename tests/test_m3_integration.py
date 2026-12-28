@@ -120,6 +120,10 @@ class CompileTimeLoadTests(DataCase):
                 self.pp(head + strict)
             self.assertEqual(ctx.exception.line, 3 + strict.count("\n"))
 
+    def test_multir_load_reduces_domain(self):
+        ctx = self.run_gams("Set i /Seattle,Boston/; Parameter p(i) /#i 2/;\n$onMultiR\n$gdxin data\n$load i\n")
+        self.assertEqual(ctx.params["p"].values, {("seattle",): 2})
+
     def test_existing_data_needs_multi(self):
         head = "Set i / Boston /;\n$gdxin data.gdx\n"
         with self.assertRaisesRegex(LexError, "already has data"):

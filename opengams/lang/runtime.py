@@ -62,6 +62,7 @@ from opengams.lang.grid import ASYNC_LINKS, GRID_TEST, THREADS_TEST, SolveGrid, 
 from opengams.lang.precise import precise_interval
 from opengams.lang.preprocessor import CompileLoad, ModeLog, scratch_dir
 from opengams.lang.put import PAGE_NUMBER, PutFiles
+from opengams.lang.symbols import removed_records
 from opengams.lang.storage import FIELD_NAMES, EqSymbol, ParamSymbol, SetSymbol, VarSymbol, restore, snapshot
 
 logger = logging.getLogger(__name__)
@@ -490,7 +491,8 @@ class GAMSRuntime:
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         self._set_loads.clear()
         for load in program.loads:
-            self._loads.setdefault(load.name, []).append(load)
+            if not load.reduces_domain:
+                self._loads.setdefault(load.name, []).append(load)
             if load.symbol.kind == "set":
                 self._set_loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
@@ -535,8 +537,17 @@ class GAMSRuntime:
     def _execute(self, program: ast.Program) -> None:
         try:
             with nesting(lambda: stmt.line):
+                # A replacement must see earlier data (including #set expansions) before pruning it.
+                replacements = iter(load for load in program.loads if load.reduces_domain)
+                pending = next(replacements, None)
                 for stmt in program.statements:
+                    while pending and pending.line < stmt.line:
+                        self._replace_domain_load(pending)
+                        pending = next(replacements, None)
                     self._exec_stmt(stmt, env={})
+                while pending:
+                    self._replace_domain_load(pending)
+                    pending = next(replacements, None)
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
                 raise
@@ -1263,7 +1274,7 @@ class GAMSRuntime:
                     line,
                 )
             if multi == "r":
-                self._check_replaceable(ssym, set(deduped), line)
+                self._reduce_domain(ssym, set(deduped), line)
                 ssym.clear()
             for elem in deduped:
                 self._labels.setdefault(elem[0], elem[0])
@@ -1317,7 +1328,7 @@ class GAMSRuntime:
                 if implicit and sym.domain:
                     self._populate_implicit_domains(sym.domain, implicit, [key for key, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
-                    self._check_replaceable(sym, {key for key, entry in records if not entry.remove}, item.line)
+                    self._reduce_domain(sym, {key for key, entry in records if not entry.remove}, item.line)
                     sym.clear()
                 for key, entry in records:
                     if sym.domain:
@@ -1389,6 +1400,14 @@ class GAMSRuntime:
             choices.append(found.elements)
         return [tuple(itertools.chain.from_iterable(combo)) for combo in itertools.product(*choices)]
 
+    def _replace_domain_load(self, load: CompileLoad) -> None:
+        from opengams.gdx.context import store
+
+        sym = self.ctx.sets[load.name]
+        self._reduce_domain(sym, {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
+        store(self.ctx, load.name, load.symbol, load.symbol.records, self._labels, True)
+        sym.arrange(self.rank)
+
     def _apply_loads(self, name: str) -> None:
         """Give a symbol what $load and compile-time code loaded, right after its declaration.
 
@@ -1412,16 +1431,41 @@ class GAMSRuntime:
                 line,
             )
 
-    def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
-        """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
-        if sym.element_set <= new_keys:
-            return
-        for other in (*self.ctx.sets.values(), *self.ctx.params.values(), *self.ctx.vars.values()):
-            if other is not sym and any(self.ctx.resolve_set_name(d) == sym.name for d in other.domain):
-                raise EvaluationError(
-                    f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported",
-                    line,
-                )
+    def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
+        """$onMultiR removes records over deleted members, transitively through subsets."""
+        ctx = self.ctx
+        removed = {sym.name: sym.element_set - new_keys} if not sym.element_set <= new_keys else {}
+        while removed:
+            more = {}
+            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
+                if not any(ctx.resolve_set_name(d) in removed for d in other.domain):
+                    continue
+                self._check_data_order(other.name, line)
+                keys: Iterable[Key]
+                if isinstance(other, SetSymbol):
+                    keys = other.elements
+                elif isinstance(other, ParamSymbol):
+                    keys = other.values
+                else:
+                    keys = itertools.chain.from_iterable(other.fields())
+                gone = removed_records(other.domain, keys, removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
+                if isinstance(other, SetSymbol):
+                    if gone:
+                        more[other.name] = gone
+                        other.discard(gone)
+                elif isinstance(other, ParamSymbol):
+                    other.update((key, 0.0) for key in gone)
+                else:
+                    if isinstance(other, EqSymbol):
+                        other.loaded.difference_update(gone)
+                        other.solved.difference_update(gone)
+                        for written in other.written.values():
+                            for key in gone:
+                                written.reset(key)
+                    for values in other.fields():
+                        for key in gone:
+                            values.reset(key)
+            removed = more
 
     def _exec_alias_decl(self, names: list[str], line: int) -> None:
         what = f"Alias({', '.join(names)})"
