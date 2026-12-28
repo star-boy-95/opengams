@@ -237,6 +237,7 @@ class SolveTimer:
     def __init__(self) -> None:
         self.started = time.perf_counter()
         self.compiled = _compiled.get()
+        self.discarded = 0  # iterations of a refinement that led to nothing
 
     def remaining(self, problem: OptimizationProblem, iterations: int) -> Optional[OptimizationProblem]:
         return remaining(problem, self.started + (_compiled.get() - self.compiled), iterations)

@@ -7,6 +7,7 @@ import time
 import unittest
 
 from dataclasses import replace
+from importlib.util import find_spec
 from unittest.mock import patch
 
 from opengams import run_gams
@@ -235,7 +236,9 @@ class BuiltinStoppingTests(unittest.TestCase):
 
     def test_rows_with_slack_do_not_hide_a_flat_direction(self):
         # As above: both rows leave v a slack of 10, which is little next to q but not for v.
-        for slack in ("d..q-v=g=99999990; c..q+v=g=99999990;", "d..-v=g=-10; c..v=g=-10;"):
+        # The curved rows leave x a slack of 0.1. Their marginal of 1e-9 must not count as curvature in v.
+        for slack in ("d..q-v=g=99999990; c..q+v=g=99999990;", "d..-v=g=-10; c..v=g=-10;",
+                      "c..q/100+x=g=1000000.9+0.01*sqr(v); d..q=g=0;", "c..x=g=0.9+0.01*sqr(v); d..q=g=0;"):
             for cost in ("-y*t", "+sqr(t)"):
                 with self.subTest(slack=slack, cost=cost):
                     _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,d; "
@@ -243,6 +246,33 @@ class BuiltinStoppingTests(unittest.TestCase):
                                  "q.fx=100000000; x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
                                  "Model m/all/; Solve m using nlp min z;")
                     self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+
+    def test_a_price_too_small_to_tell_gives_no_curvature(self):
+        for relation in ("=g=", "=e="):
+            p = run_gams(f"Variables x,v,z; Equations o,b; o..z=e=sqr(x-1); b..x{relation}1+sqr(v); "
+                         "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
+            at = {"x": 1.0, "v": 0.0, "z": 0.0}
+            for price in (1e-10, -1e-10):
+                point = SolveResult("auglag", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL,
+                                    0, [at[v.symbol] for v in p.variables], duals=[1, price])
+                self.assertFalse(registry._passes_curvature(p, point))
+                with patch.dict("sys.modules", {"numpy": None}):
+                    self.assertFalse(registry._passes_curvature(p, point))
+
+    @unittest.skipUnless(HAS_IPOPT, "requires IPOPT")
+    def test_a_proof_counts_the_iterations_of_a_discarded_refinement(self):
+        spent = []
+        run = ipopt._Session._run
+
+        def counted(self, *args, **kwargs):
+            result = run(self, *args, **kwargs)
+            spent.append(result.iterations)
+            return result
+
+        with patch.object(ipopt._Session, "_run", counted):
+            solve("Variables z,x,y; Equation o; o..z=e=1e-6*sqr(x-1e6)+1e6*sqr(y-1e-6); x.lo=-1e9; x.up=1e9; x.l=0; "
+                  "y.lo=-1e9; y.up=1e9; y.l=5e8; option nlp=ipopt,iterlim=40; Model m/all/; Solve m using nlp min z;")
+        self.assertLessEqual(sum(spent), 40)
 
     def test_a_tight_row_or_bound_without_a_price_does_not_hide_a_descent(self):
         # With y = x/2 the objective falls by x²/4. The row or the bound only says x >= 0, at a price of 0.
@@ -638,7 +668,7 @@ class BuiltinStoppingTests(unittest.TestCase):
                 self.assertAlmostEqual(level(context, result, "x"), 1e6)
                 self.assertAlmostEqual(level(context, result, "y"), 0)
                 self.assertAlmostEqual(result.duals[1] / 1e-11, 1)
-            elif relation == "=e=":
+            elif relation == "=e=" and find_spec("numpy"):  # without NumPy, a price of 1e-11 is too small to tell
                 self.fail(result.message)
 
     def test_stationarity_after_fitting_and_centering(self):

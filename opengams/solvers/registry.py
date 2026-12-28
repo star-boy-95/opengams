@@ -196,7 +196,8 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     """Require positive Lagrangian curvature on the tangent space before reversing a refusal.
 
     Only equalities and tight inequalities and bounds with a price restrict that space. At a zero price the point can move
-    away from an inequality at no cost, so the curvature has to be positive there too.
+    away from an inequality at no cost, so the curvature has to be positive there too. It must not come from the curvature of
+    an equation whose price is that small, either.
     """
     x = result.primal
     if problem.is_linear:
@@ -216,23 +217,25 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     active = _active_rows(problem, x)
     row, _, _ = _find_eliminable_obj_eq(problem)
     sign = 1 if problem.sense == ObjSense.MIN else -1
-    terms = [(eq, -sign * result.duals[eq.row] if eq.row in active else 0.0)
-             for eq in problem.equations if eq.sense != EqSense.FREE]
-    rows = []
-    for eq, _ in terms:
+    rows, priced = [], {row}
+    for eq in problem.equations:
         if eq.row in active and eq.row != row:
             grad = grads[eq.row]
-            if eq.sense != EqSense.EQ:
-                size = _row_scale(eq, x, grad)
-                if (abs(accurate_residual(eq, x)[0]) > max(STRICT_TOLERANCE * min(1.0, size), 4 * math.ulp(size))
-                        or all(abs(result.duals[eq.row] * grad.get(j, 0.0)) <= noise[j] for j in free)):
-                    continue
+            size = _row_scale(eq, x, grad)
+            tight = abs(accurate_residual(eq, x)[0]) <= max(STRICT_TOLERANCE * min(1.0, size), 4 * math.ulp(size))
+            if (tight or eq.sense == EqSense.EQ) and any(abs(result.duals[eq.row] * grad.get(j, 0.0)) > noise[j] for j in free):
+                priced.add(eq.row)
+            elif eq.sense != EqSense.EQ:
+                continue
             scale = max(abs(grad.get(j, 0.0)) for j in free) or 1.0
             rows.append([grad.get(j, 0.0) / scale for j in free])
+    # With the other prices, too, as they can make the curvature negative
+    variants = [[(eq, -sign * result.duals[eq.row] if eq.row in chosen else 0.0) for eq in problem.equations if eq.sense != EqSense.FREE]
+                for chosen in (priced, active)]
     try:
         import numpy as np
     except ImportError:
-        return _builtin_curvature(x, free, rows, terms)
+        return all(_builtin_curvature(x, free, rows, terms) for terms in variants)
     a = np.asarray(rows).reshape(-1, len(free))
     eps = math.ulp(1.0) * max(a.shape)
     try:
@@ -241,12 +244,15 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
         if not len(tangent):
             return True
         system = _Session(problem, math.inf).system
-        h = np.zeros((system.n, system.n))
-        r, c = system.hess_rows, system.hess_cols
-        h[r, c] = h[c, r] = system.hessian(np.asarray(x), [w for _, w in terms])
-        h = h[np.ix_(free, free)]
-        smallest = np.linalg.eigvalsh(tangent @ h @ tangent.T)[0]
-        return bool(smallest > eps * np.linalg.norm(h, ord=np.inf))
+        for terms in variants:
+            h = np.zeros((system.n, system.n))
+            r, c = system.hess_rows, system.hess_cols
+            h[r, c] = h[c, r] = system.hessian(np.asarray(x), [w for _, w in terms])
+            h = h[np.ix_(free, free)]
+            smallest = np.linalg.eigvalsh(tangent @ h @ tangent.T)[0]
+            if not smallest > eps * np.linalg.norm(h, ord=np.inf):
+                return False
+        return True
     except np.linalg.LinAlgError:
         return False
 
@@ -1075,7 +1081,12 @@ class SolverRegistry:
                 and (result.is_optimal or result.model_status in _UNSETTLED)):
             result = self._refine(problem, result, timer)
             result.solve_time = time.perf_counter() - timer.started
-        return result if undecided else self._confirm(problem, solver_name, result, time.perf_counter() - timer.started)
+        if undecided:
+            return result
+        if timer.discarded:  # these iterations count, too
+            limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+            problem = replace(problem, options={**problem.options, "iterlim": limit - timer.discarded})
+        return self._confirm(problem, solver_name, result, time.perf_counter() - timer.started)
 
     def _confirm(
         self, problem: OptimizationProblem, solver_name: Optional[str], result: SolveResult, elapsed: float
@@ -1199,7 +1210,8 @@ class SolverRegistry:
 
         def incumbent() -> SolveResult:
             if used > first.iterations:
-                first.message += f"; discarded refinement used {used - first.iterations} additional iterations"
+                timer.discarded = used - first.iterations
+                first.message += f"; discarded refinement used {timer.discarded} additional iterations"
             return first
 
         try:
