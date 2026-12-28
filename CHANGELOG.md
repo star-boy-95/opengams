@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- `$loadR` and `$loadDCR` of a set without `$onMultiR` are an error if another symbol has data over elements that the set would lose, as in GAMS. Before, these data stayed outside the set.
+- `x.scale = inf` on a binary or integer variable is an error. It had no effect before.
+
+### Added
+
+- The attribute `.prior` of binary and integer variables, also in GDX files. `.prior = inf` relaxes the variable, as in GAMS. Finite priorities are stored and shown, but do not steer the solvers.
+
 ## [0.6.1] - 2026-12-28
 
 This version corrects differences from GAMS and a crash on Linux. **Some programs that ran before can now give another result or stop with an error**, where GAMS does the same; see "Changed". The economic results of MANAGE for Ghana stay the same on Linux. On a Mac, GDP agrees to seven digits and values of single sectors to about five, because the new solver library stops at a neighbouring, almost equally good point of the household demand calibration (`ehcal`). The emission figures differ; the report tells you not to use them.
