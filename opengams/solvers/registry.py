@@ -1075,23 +1075,26 @@ class SolverRegistry:
             except Exception:  # whatever goes wrong in this additional check must not cost the result
                 pass
             result.solve_time = time.perf_counter() - timer.started
+        if undecided or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys():
+            return result  # in the second case it was here as "ipopt"
+        accepted = result.is_optimal
+        result = self._confirm(problem, result, time.perf_counter() - timer.started)
+        if result.is_optimal and not accepted:
+            return result
         # Only a few directions can be searched cheaply. Larger models keep the ordinary solver verdict.
-        if (not undecided and problem.num_vars <= 16 and problem.num_eqs <= SMALL_NLP
+        if (problem.num_vars <= 16 and problem.num_eqs <= SMALL_NLP
                 and problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
                 and result.solver_name in ("ipopt", "auglag") and result.primal and constant_objective(problem) is None
                 and (result.is_optimal or result.model_status in _UNSETTLED)):
             result = self._refine(problem, result, timer)
             result.solve_time = time.perf_counter() - timer.started
-        if undecided:
-            return result
-        if timer.discarded:  # these iterations count, too
-            limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
-            problem = replace(problem, options={**problem.options, "iterlim": limit - timer.discarded})
-        return self._confirm(problem, solver_name, result, time.perf_counter() - timer.started)
+            if accepted and not result.is_optimal:  # the refinement found a fault
+                limit = int(problem.options.get("iterlim", 100000)) - timer.discarded  # type: ignore[call-overload]
+                left = replace(problem, options={**problem.options, "iterlim": limit})
+                result = self._confirm(left, result, time.perf_counter() - timer.started)
+        return result
 
-    def _confirm(
-        self, problem: OptimizationProblem, solver_name: Optional[str], result: SolveResult, elapsed: float
-    ) -> SolveResult:
+    def _confirm(self, problem: OptimizationProblem, result: SolveResult, elapsed: float) -> SolveResult:
         """What IPOPT found, but could not confirm, is accepted with a proof only. All other results stay as they are."""
         if (
             problem.problem_type not in NONLINEAR_TYPES or problem.problem_type in NO_OBJECTIVE_TYPES
@@ -1099,7 +1102,6 @@ class SolverRegistry:
             or result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.UNBOUNDED)
             or result.solve_status == SolveStatus.RESOURCE_INTERRUPT
             or result.solver_name != "ipopt" or not self._solvers["ipopt"].is_available()
-            or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()  # was here as "ipopt"
         ):
             return result
         started = time.perf_counter()

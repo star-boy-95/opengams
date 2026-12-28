@@ -262,19 +262,38 @@ class BuiltinStoppingTests(unittest.TestCase):
                     self.assertFalse(registry._passes_curvature(p, point))
 
     @unittest.skipUnless(HAS_IPOPT, "requires IPOPT")
-    def test_a_proof_counts_the_iterations_of_a_discarded_refinement(self):
-        spent = []
+    def test_proof_and_refinement_share_iterlim(self):
         run = ipopt._Session._run
+        fit = ("Variables z,x,y; Equation o; o..z=e=1e-6*sqr(x-1e6)+1e6*sqr(y-1e-6); x.lo=-1e9; x.up=1e9; x.l=0; "
+               "y.lo=-1e9; y.up=1e9; y.l=5e8; option nlp=ipopt,iterlim=40; Model m/all/; Solve m using nlp min z;")
+        # Under another name, a model must not be refined twice
+        valley = ("Variables x1,x2,x3,x4,z; Equations o,c1,c2; x1.lo=-100; x1.up=100; x2.lo=-100; x2.up=100; x3.lo=-100; "
+                  "x3.up=100; x4.lo=-100; x4.up=100; x1.l=50; x2.l=-50; x3.l=50; x4.l=-50; "
+                  "o..z=e=1e6*(sqr(x1-1)+1e6*sqr(x2-2*x1)+1e6*sqr(x3-sqr(x2)/10)+sqr(x4-x3)+1e9); c1..x1+x2+x3+x4=g=2; "
+                  "c2..x1*x4=l=50; option nlp=conopt,iterlim=1000; Model m/all/; Solve m using nlp min z;")
+        for source, limit in ((fit, 40), (valley, 1000)):
+            spent = []
 
-        def counted(self, *args, **kwargs):
-            result = run(self, *args, **kwargs)
-            spent.append(result.iterations)
-            return result
+            def counted(self, *args, **kwargs):
+                result = run(self, *args, **kwargs)
+                spent.append(result.iterations)
+                return result
 
-        with patch.object(ipopt._Session, "_run", counted):
-            solve("Variables z,x,y; Equation o; o..z=e=1e-6*sqr(x-1e6)+1e6*sqr(y-1e-6); x.lo=-1e9; x.up=1e9; x.l=0; "
-                  "y.lo=-1e9; y.up=1e9; y.l=5e8; option nlp=ipopt,iterlim=40; Model m/all/; Solve m using nlp min z;")
-        self.assertLessEqual(sum(spent), 40)
+            with patch.object(ipopt._Session, "_run", counted):
+                solve(source)
+            self.assertLessEqual(sum(spent), limit)
+
+    @unittest.skipUnless(HAS_IPOPT and find_spec("highspy"), "requires IPOPT and highspy")
+    def test_a_refinement_leaves_the_proof_its_iterations(self):
+        _, r = solve("""Set a /1*4/, h /1*3/; Alias(a,aa);
+            Parameters f(a) /1 1e-12, 2 0.004, 3 3, 4 2500/, c(h) /1 0.25, 2 0.25, 3 0.5/, y(h), t(h,a);
+            y(h) = c(h)*sum(a, f(a)); t(h,a) = f(a)*c(h)*(1 + 0.3*sin(ord(h)*ord(a)));
+            Variable z; Positive Variable x(h,a); Equations obj, cost(a), income(h);
+            obj.. z*sum((h,a), 0.1) =e= sum((h,a), sqr((x(h,a) - t(h,a))/t(h,a)));
+            cost(a).. 1 =e= sum(h, x(h,a))/f(a); income(h).. 1 =e= sum(a, x(h,a))/y(h);
+            x.l(h,a) = t(h,a)*y(h)/sum(aa, t(h,aa)); option nlp=ipopt, iterlim=1000; Model m /all/; Solve m using nlp min z;""")
+        self.assertTrue(r.is_optimal, r.message)
+        self.assertAlmostEqual(r.objective_value, 0.194577175, places=8)
 
     def test_a_tight_row_or_bound_without_a_price_does_not_hide_a_descent(self):
         # With y = x/2 the objective falls by x²/4. The row or the bound only says x >= 0, at a price of 0.

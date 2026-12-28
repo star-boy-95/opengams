@@ -437,7 +437,7 @@ class SolveTests(unittest.TestCase):
             mock.patch.object(registry, "misjudged_rows", return_value=[]),
             mock.patch.object(registry.time, "perf_counter", side_effect=[1.0, 1.03, 1.04]),
         ):
-            result = registry.DEFAULT_REGISTRY._confirm(problem, "ipopt", refused, 0.01)
+            result = registry.DEFAULT_REGISTRY._confirm(problem, refused, 0.01)
         self.assertIs(result, refused)
         self.assertGreaterEqual(result.solve_time, 0.04)
 
