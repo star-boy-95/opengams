@@ -26,8 +26,10 @@ import tempfile
 from bisect import bisect_right
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, field
-from typing import Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union
+from dataclasses import dataclass, field, replace
+from typing import (
+    TYPE_CHECKING, Any, Callable, Collection, Container, Iterator, Mapping, NamedTuple, NoReturn, Optional, Union,
+)
 
 from opengams.errors import LexError, NotSupportedError, OpenGAMSError, SourceOrigin, naming
 from opengams.gdx.binary import write_gdx
@@ -38,9 +40,12 @@ from opengams.gdx.exchange import (
 )
 from opengams.gdx.model import EPS, GdxSymbol, Key, fold_label, is_eps
 from opengams.lang.ctexpr import CTExpr, CTExprError, format_number
-from opengams.lang.embedded import EmbeddedPython
+from opengams.lang.embedded import EmbeddedPython, PythonGlobals
 from opengams.lang.external import ignore_case, read_source, run_command
 from opengams.lang.symbols import APOSTROPHE, SymbolScanner
+
+if TYPE_CHECKING:
+    from opengams.lang.dimensions import Dimensions
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +265,7 @@ class PreprocessedSource:
     loads: list[CompileLoad] = field(default_factory=list)
     code_blocks: dict[int, CodeBlock] = field(default_factory=dict)  # by first line
     put_blocks: dict[int, list[str]] = field(default_factory=dict)  # $onPut[S|V] lines by first line
+    python: PythonGlobals = field(default_factory=PythonGlobals, repr=False, compare=False)  # what embedded code defined
     aborted_no_error: bool = False  # $abort.noError stops compilation cleanly without execution
     labels: Callable[[], dict[str, str]] = dict  # the unique elements of the program, see SymbolScanner
     names: Callable[[], dict[str, str]] = dict  # the same for declared symbols
@@ -1890,7 +1896,8 @@ class Preprocessor:
                 raise NotSupportedError(f"Embedded code for {language or 'an unnamed language'} is not supported")
             session = EmbeddedPython(self.symbols, self.work_dir, self._gams_option("scrdir"), log=self._print,
                                      find_file=functools.partial(self._find_file, extension=""),
-                                     default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)))
+                                     default_merge={True: "merge", "r": "replace"}.get(self.modes.get("multi", False)),
+                                     shared=self.result.python, dimension=self._stated_dimension())
             changed = session.run(action.body, self.env, args=args.strip())
             staged = session.outputs(action.items, bool(self.modes.get("ecimplicitload", True)))
 
@@ -1903,6 +1910,27 @@ class Preprocessor:
                 self.env.pop(key, None)  # keeps the order in which variables were set
                 self.env[key] = value
         action.done = True
+
+    def _stated_dimension(self) -> Callable[[str], Optional[int]]:
+        """Looks up index positions that the program up to here gives a symbol without domain."""
+        @functools.lru_cache(None)
+        def dimensions() -> Optional[Dimensions]:
+            from opengams.lang.dimensions import Dimensions
+            from opengams.lang.parser import GAMSParser, tokenize
+
+            here = replace(self.result, text="\n".join([*self.out, ";"]), eolcom=self.eolcom)
+            try:
+                return Dimensions(GAMSParser(tokenize(here), here).parse_program())
+            except OpenGAMSError:  # inside a statement, or in a program that will be refused
+                return None
+
+        def find(name: str) -> Optional[int]:
+            found = dimensions()
+            if found is None:  # leave the symbol as it is
+                return int(self.symbols.kinds[self.symbols.resolve(name)] == "set")
+            return found.find(name)
+
+        return find
 
     def _require_outputs(self, items: list[LoadItem], written: list[str]) -> None:
         names = {self.symbols.resolve(name) for name in written}

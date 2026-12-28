@@ -6,6 +6,7 @@ OPENGAMS_MANAGE_WB_DIR is set.
 
 from __future__ import annotations
 
+import copy
 import importlib.util
 import json
 import math
@@ -14,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -26,6 +28,7 @@ from opengams.gdx.ogdx import load_ogdx
 from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
 from opengams.lang.runtime import GAMSRuntime
 from opengams.lang.external import fix_case, ignore_case
+from opengams.lang.parser import parse_gams
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.studio.server import handle_export_request, handle_run_request
 
@@ -1009,6 +1012,132 @@ class EmbeddedCodeTests(DataCase):
             self.pp("Set a;\n$onEmbeddedCode Python:\npass\n$offEmbeddedCode a\n", allow_exec=True)
         with self.assertRaises(LexError):
             self.pp("$onEmbeddedCode Python:\ngams.set('zz', ['a'])\n$offEmbeddedCode zz\n", allow_exec=True)
+
+    def python(self, *parts, base=""):
+        """A program of GAMS text and of embedded code: ("c", code) at compile time, ("x", code) at execution time."""
+        frames = {"c": "$onEmbeddedCode Python:\n%s\n$offEmbeddedCode\n", "x": "embeddedCode Python:\n%s\nendEmbeddedCode\n"}
+        return base + "".join(part if isinstance(part, str) else frames[part[0]] % part[1] for part in parts)
+
+    def test_sections_share_names(self):
+        helpers = (
+            "import math as m\nn = 2\n"
+            "class Writer:\n    def save(self): gams.set('r', [n])\n    def read(self): return list(gams.get('q'))[0]\n"
+            "def make(k):\n    return lambda: k + n + Writer().read()\nkept = [make(10), make(20)]")
+        ctx = self.run_gams(self.python(
+            "Scalar r /1/, q /3/, s;\n", ("c", helpers), "q = 4;\n", ("x", "n = 7\nWriter().save()"),
+            ("x", "n += 1\ngams.set('s', [kept[1]() + m.floor(1.5)])")), allow_exec=True)
+        self.assertEqual((ctx.params["r"].get(()), ctx.params["s"].get(())), (7, 33))
+
+    def test_section_sets_its_names_anew(self):
+        ctx = self.run_gams(self.python("Scalar r;\n", ("x", "gams = KeyFormat = 5"), (
+            "x", "gams.set('r', [len(gams.get('r', keyFormat=KeyFormat.SKIP))])")), allow_exec=True)
+        self.assertEqual(ctx.params["r"].get(()), 1)
+        ctx = self.run_gams(  # a paused section keeps its gams object, whatever runs in between
+            "Scalar r;\nembeddedCode Python:\ngams.mine = n = 1\npauseEmbeddedCode\nembeddedCode Python:\nn = 5\nendEmbeddedCode\n"
+            "continueEmbeddedCode:\ngams.set('r', [gams.mine + n])\nendEmbeddedCode\n", allow_exec=True)
+        self.assertEqual(ctx.params["r"].get(()), 6)
+
+    def test_gams_object_of_an_ended_section(self):
+        for keep, use in (("old = gams", "old.set('r', [3])"), ("old = gams.set", "old('r', [3])"),
+                          ("old = gams.db['r']", "old.first_record()"), ("def f(g=gams): return g.get('r')", "f()")):
+            with self.subTest(use), self.assertRaisesRegex(EvaluationError, "section that has ended"):
+                self.run_gams(self.python("Scalar r /1/;\n", ("c", keep), ("x", use)), allow_exec=True)
+
+    def test_jobs_do_not_share_names(self):
+        src = self.python("Scalar r, q;\n", ("c", "n = 1"), ("x", "gams.set('q', ['late' in globals()])\nlate = 1\n%s"))
+        program = parse_gams(src % "n += 1\ngams.set('r', [n])", allow_exec=True)
+        ctx = GAMSRuntime(allow_exec=True).run_program(program)
+        self.assertEqual((ctx.params["r"].get(()), ctx.params["q"].get(())), (2, 0))
+        with self.assertRaisesRegex(EvaluationError, "'n' was defined at compile time.*Parse the source again"):
+            GAMSRuntime(allow_exec=True).run_program(program)
+        program = parse_gams(src % "", allow_exec=True)
+        for again in (program, program, copy.deepcopy(program)):
+            self.assertEqual(GAMSRuntime(allow_exec=True).run_program(again).params["q"].get(()), 0)
+
+        results = {}
+
+        def job(n):
+            loop = "Set t / 1*10 /; Scalar r;\nloop(t,\n%s);" % self.python(("x", "k += 1\ngams.set('r', [get()])"))
+            ctx = run_gams(self.python(("c", f"k = {n}\ndef get(): return k")) + loop, allow_exec=True)
+            results[n] = ctx.params["r"].get(())
+
+        threads = [threading.Thread(target=job, args=(n,)) for n in (100, 200, 300, 400)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        self.assertEqual(results, {n: n + 10 for n in (100, 200, 300, 400)})
+
+    def test_first_record_gives_the_dimension(self):
+        five = "1, 0, 0, 10, 1"
+        for word, record, keys in (
+            ("Set", "'a'", [("a",)]), ("Set", "('a',)", [("a",)]), ("Set", "('a', 'b')", [("a", "b")]),
+            ("Set", "('a', 'b', ('text',))", [("a", "b")]), ("Set", "(('a', 'b'), 'text')", [("a", "b")]),
+            ("Set", "(('a',), 'text')", [("a",)]),
+            ("Parameter", "3", [()]), ("Parameter", "(3,)", [()]), ("Parameter", "('a', 'b', 3)", [("a", "b")]),
+            ("Parameter", "('a', (3,))", [("a",)]), ("Parameter", "(('a', 'b'), 3)", [("a", "b")]),
+            ("Variable", f"({five})", [()]), ("Variable", f"('a', {five})", [("a",)]),
+            ("Variable", f"('a', 'b', ({five}))", [("a", "b")]), ("Variable", f"(('a', 'b'), {five})", [("a", "b")]),
+        ):
+            for when in "cx":
+                with self.subTest(word=word, record=record, when=when):
+                    ctx = self.run_gams(self.python(
+                        f"Set u / a, b /;\n{word} s;\n", (when, f"gams.set('s', [{record}])")), allow_exec=True)
+                    found = {"Set": lambda: ctx.sets["s"].elements, "Parameter": lambda: ctx.params["s"].values,
+                             "Variable": lambda: ctx.vars["s"].level}[word]()
+                    self.assertEqual(list(found), keys)
+        ctx = self.run_gams(self.python("Set m / a.b /, s, t;\n", (
+            "c", "gams.set('s', gams.db['m'])\ngams.set('t', [('a', 'text')], dimension=1)")), allow_exec=True)
+        self.assertEqual((ctx.sets["s"].elements, ctx.sets["t"].element_descs), ([("a", "b")], {("a",): "text"}))
+
+    def test_known_dimension_stays(self):
+        """A flat pair is a label with its text wherever the program shows that the set has one dimension."""
+        write, empty = "gams.set('s', [('a', 'b')])", "gams.set('s', [])"
+        labels = "Set u / a, b /; Alias (u, v); Parameter one(*) / a 1 /, r;\n"
+        for parts in (
+            ("Set s / a /;\ns(u) = no;\n", ("x", write)), ("Set s / a /;\n$clear s\n", ("c", write)),
+            ("Set s / a /;\noption clear = s;\n", ("x", write)), ("Set s; Parameter p(s);\n", ("c", write)),
+            ("Set s;\ns('b') = no;\n", ("c", write)), ("Set s;\n", ("x", write), "r = sum(u$s(u), 1);\n"),
+            ("Set s;\n", ("x", write), "r = sum(s, one(s));\n"), ("Set s;\n", ("c", empty), ("c", write)),
+            ("Set s;\n", ("x", empty), ("x", write)), ("Set s;\n", ("x", f"{empty}\n{write}")),
+            ("Set s;\n", ("x", "gams.set('s', ['a'])"), "option clear = s;\n", ("x", write)),
+            ("Set s;\noption s < one; option clear = s;\n", ("x", write)),
+        ):
+            with self.subTest(parts):
+                ctx = self.run_gams(self.python(*parts, base=labels), allow_exec=True)
+                self.assertEqual(ctx.sets["s"].element_descs, {("a",): "b"})
+        for parts in (("Set s / b.a /;\n$clear s\n", ("c", write)), ("Set s;\n", ("x", write), "r = sum((u,v)$s(u,v), 1);\n"),
+                      ("Set s / #u.#v /;\noption clear = s;\n", ("x", write))):
+            with self.subTest(parts):
+                self.assertEqual(self.run_gams(self.python(*parts, base=labels), allow_exec=True).sets["s"].elements, [("a", "b")])
+        src = self.python("Set s;\n", ("x", "gams.set('r', [gams.db['s'].dimension])"), "display$sum(s(u,v), 1) r;\n", base=labels)
+        ctx = self.run_gams(src, allow_exec=True)
+        self.assertEqual(ctx.params["r"].get(()), 2)
+        write = "gams.set('p', [('a', 1)])"
+        for parts in (("Parameter p / 0 /;\n$onMultiR\n", ("c", write)), ("Parameter p; p = 0;\n", ("x", write)),
+                      ("Parameter p;\n", ("c", "gams.set('p', [])"), ("c", write)), ("Parameter p;\n", ("x", write), "r = p;\n")):
+            with self.subTest(parts), self.assertRaisesRegex(OpenGAMSError, "needs 1 numeric value"):
+                self.run_gams(self.python(*parts, base=labels), allow_exec=True)
+
+    def test_given_dimension_takes_known_labels(self):
+        one = ("x", "gams.set('s', ['new'], dimension=1)")
+        for parts in (("Set s;\n", one), ("Set s(*);\n", one),
+                      ("Set s;\n", ("x", "gams.set('s', [], dimension=1)"), ("x", "gams.set('s', ['new'])"))):
+            with self.subTest(parts), self.assertRaisesRegex(OpenGAMSError, "no label 'new'"):
+                self.run_gams(self.python(*parts), allow_exec=True)
+
+    def test_new_dimension_takes_known_labels(self):
+        table = "Table t(*,*)\n    B   c\na       2;\nParameter p;\n"  # nothing stands under B
+        ctx = self.run_gams(self.python(table, ("x", "gams.set('p', [('b', 7)])")), allow_exec=True)
+        self.assertEqual(ctx.params["p"].values, {("b",): 7})
+        for parts in (("Parameter p;\n", ("x", "gams.set('p', [('fresh', 7)])")),
+                      ("Set p;\n", ("x", "gams.set('p', [('u', 'fresh')])")),
+                      ("Set i / a /; Parameter p;\n", ("x", "gams.set('p', [('a', 7)])"), ("x", "gams.set('p', [('fresh', 7)])"))):
+            with self.subTest(parts), self.assertRaisesRegex(EvaluationError, "the program has no label"):
+                self.run_gams(self.python(*parts), allow_exec=True)
+        ctx = self.run_gams(self.python("Set s; Parameter q(*);\n", (
+            "x", "gams.set('s', ['fresh'])\ngams.set('q', [('new', 7)])")), allow_exec=True)  # as before
+        self.assertEqual((ctx.sets["s"].elements, ctx.params["q"].values), ([("fresh",)], {("new",): 7}))
 
 
 class CaseFallbackTests(DataCase):

@@ -250,6 +250,7 @@ class GAMSParser:
             names=self.pre.names,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
+            python=self.pre.python,
         )
 
     def parse_statement(self) -> ast.Statement:

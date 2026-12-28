@@ -171,6 +171,7 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         dim = ctx.set_dimension(elements)
         out = GdxSymbol(name, "set", dim, elements.description, _domain(elements.domain, dim))
         out.subtype = "singleton" if elements.singleton else ""
+        out.open_dim = not elements.domain and not elements.elements
         if records:
             texts = elements.element_descs
             out.records = {spell(key): texts.get(key, "") for key in elements.elements}
@@ -178,12 +179,14 @@ def export_symbol(ctx: ExecutionContext, name: str, labels: dict[str, str], reco
         parameter = ctx.params[name]
         dim = len(next(iter(parameter.values), ())) or ctx.dimension(parameter.domain)
         out = GdxSymbol(name, "par", dim, parameter.description, _domain(parameter.domain, dim))
+        out.open_dim = not (parameter.domain or parameter.values or parameter.has_initial_data or parameter.always_scalar)
         if records:
             out.records = {spell(key): value for key, value in parameter.values.items()}
     elif name in ctx.vars or name in ctx.eqs:
         variable = ctx.vars.get(name) or ctx.eqs[name]
         dim = ctx.dimension(variable.domain)
         out = GdxSymbol(name, "equ", dim, variable.description, _domain(variable.domain, dim))
+        out.open_dim = not (variable.domain or variable.always_scalar or any(variable.fields()))
         if isinstance(variable, VarSymbol):
             out.kind, out.subtype = "var", variable.var_type.value
             low, up = variable.default_bounds()

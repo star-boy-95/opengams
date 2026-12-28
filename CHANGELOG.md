@@ -17,9 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Files of `execute_unload` list only the labels that their symbols need.
 - `$loadR` and `$loadDCR` of a set without `$onMultiR` are an error if another symbol has data over elements that the set would lose, as in GAMS. Before, these data stayed outside the set.
 - `x.scale = inf` on a binary or integer variable is an error. It had no effect before.
+- For `Set s;` without any other hint in the program, `gams.set('s', [('a', 'b')])` stores one element with the two labels `a` and `b`, as in GAMS. Before, `b` became the explanatory text. To store a text, declare `Set s(*);` or write `(('a',), 'b')`.
 
 ### Added
 
+- Embedded Python sections share their names: a function, class or variable of one section can be used in all later ones, at compile time and at execution time.
+- `gams.set` works for symbols declared without a domain. The first record gives the number of labels, unless the program already shows it or you give it with `dimension=`.
 - The set attribute `.uel`, the place of a label in the list of all labels.
 - The attribute `.prior` of binary and integer variables, also in GDX files. `.prior = inf` relaxes the variable, as in GAMS. Finite priorities are stored and shown, but do not steer the solvers.
 
