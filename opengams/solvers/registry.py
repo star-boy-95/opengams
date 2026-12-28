@@ -1049,7 +1049,9 @@ class SolverRegistry:
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
-        impossible = _impossible_row(problem) if problem.problem_type in (ProblemType.NLP, ProblemType.DNLP) else None
+        # Options meant for IPOPT itself may let it move even fixed variables
+        provable = problem.problem_type in (ProblemType.NLP, ProblemType.DNLP) and "ipopt_options" not in problem.options
+        impossible = _impossible_row(problem) if provable else None
         if impossible:  # IPOPT could go on up to iterlim, for nothing
             problem = _refinement_limit(problem, "ipopt")
         # A small NLP has a second solver, so IPOPT gets its own default iteration limit before that one has a turn

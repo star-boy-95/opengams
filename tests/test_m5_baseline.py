@@ -20,15 +20,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from opengams import run_gams
 from opengams.gdx.exchange import open_data
-from opengams.ir import ModelStatus, SolveStatus, row_violations
+from opengams.ir import (
+    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveStatus, VariableIR, row_violations,
+)
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.ipopt import IPOPTSolver
-from opengams.solvers.registry import SolverRegistry
+from opengams.solvers.registry import SolverRegistry, solve_problem
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 KIT = os.environ.get("OPENGAMS_MANAGE_KIT_DIR", "")
@@ -171,6 +174,15 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
                 self.assertEqual(limits[0], 3000 if impossible else 90000)
                 self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
                 self.assertFalse(impossible and result.has_feasible_solution)
+
+        problem = OptimizationProblem(
+            "m", ProblemType.NLP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", ()), VariableIR(1, "x", (), lower=0, upper=1)],
+            [EquationIR(0, "e", (), EqSense.EQ, linear_coeffs={1: 1.0}, rhs=3.0)], options={"iterlim": 90000})
+        for options, limit in (({}, 3000), ({"ipopt_options": {}}, 90000)):
+            with self.subTest(options), mock.patch.object(SolverRegistry, "_solve", side_effect=StopIteration) as solve:
+                with self.assertRaises(StopIteration):
+                    solve_problem(replace(problem, options={**problem.options, **options}), solver_name="ipopt")
+                self.assertEqual(solve.call_args.args[0].options["iterlim"], limit)
 
     def test_retry_loop_repeats_only_the_years_that_failed(self):
         # run.gms: loop(iter $ (solvestat or modelstat report a failure), solve ...) inside the loop over years
