@@ -295,8 +295,11 @@ class DamagedOgdxTest(Temp):
                 source.append(sym(f"{kind}_{subtype}_{field}", kind, 1, {
                     key: tuple(v if n == field else n + 1.5 for n in range(5)) for key, v in zip(keys, values)}, subtype=subtype))
         write_gdx(self.path, source, acronyms=("red", "blue"))
-        run_gams("Acronym red, blue; execute_load 't.gdx'; execute_unload 'a.json';", base_dir=self.dir)
-        run_gams("Acronym blue, red; execute_load 'a.json'; execute_unload 'b.gdx';", base_dir=self.dir)
+        declared = " ".join(f"{dict(set='Set', par='Parameter', var='Variable', equ='Equation')[item.kind]} "
+                            f"{item.name}{'(*)' if item.dim else ''};" for item in source)
+        names = ",".join(item.name for item in source)
+        run_gams(f"Acronym red, blue; {declared} execute_load 't.gdx', {names}; execute_unload 'a.json';", base_dir=self.dir)
+        run_gams(f"Acronym blue, red; {declared} execute_load 'a.json', {names}; execute_unload 'b.gdx';", base_dir=self.dir)
         with GdxFile(os.path.join(self.dir, "b.gdx")) as g:
             g.acronyms = ("red", "blue")
             got = g.load_all()

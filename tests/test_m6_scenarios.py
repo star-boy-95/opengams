@@ -159,7 +159,7 @@ class HandoffTests(WorkDir):
         ctx = self.run_gams(
             "Set t; Singleton Set t0(t);\n$gdxin bau\n$load t t0\n$gdxin\n"
             "Parameter g(t), seen(t), fixed; Positive Variable x(t); Variable er(t);\n"
-            "execute_load 'bau'; seen(t)$g(t) = 1; fixed = x.up('2015');\n"
+            "execute_load 'bau', g,x,er; seen(t)$g(t) = 1; fixed = x.up('2015');\n"
             "option kill=x.lo, kill=x.up; er.fx(t) = er.l(t0) * 1.1;\n"
             "execute_unload 'sim.gdx';")
         self.assertEqual(set(ctx.params["seen"].values), {("2015",), ("2016",)})
@@ -289,7 +289,7 @@ class LateDomainTests(WorkDir):
                     with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension|'p' already got its data"):
                         runtime.run_source("\n".join(("Set i / u, v /, m(i,i) / u.v /;", first, mode, second)))
                     if "p('v')" in first:
-                        self.assertEqual(runtime.ctx.params["p"].values, {("v",): 7.0})
+                        self.assertEqual(runtime.ctx.params["p"].values, {})
         for lines, values in (("Parameter p(m); Parameter p(i,i); p('u','v') = 2;", {("u", "v"): 2.0}),
                               ("Parameter p(i,i); Parameter p(m) / u.v 2 /;", {("u", "v"): 2.0}),
                               ("Parameter p; Parameter p(i) / u 1 /;", {("u",): 1.0}),

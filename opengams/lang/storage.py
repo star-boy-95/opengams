@@ -118,6 +118,7 @@ class SetSymbol:
     singleton: bool = False
     unordered: bool = False  # the data came in another order than the labels, so GAMS defines no ord and lag
     implicit_domains: list[int] = field(default_factory=list)
+    self_domain: bool = False  # i(i) checks references against i, but its own data introduce labels
 
     def __post_init__(self) -> None:
         self.keys = Keys()
@@ -458,6 +459,7 @@ class EqSymbol(_Levels):
         self._make_fields(0.0, 0.0)
         # Assigning the default leaves no sparse record but still overrides declaration data.
         self.written = {attr: Field(0.0) for attr in FIELD_NAMES}
+        self.explicit_bounds: set[tuple[str, Key]] = set()  # zero bounds awaiting the equation type
         self.solved: set[Key] = set()
         self.loaded: set[Key] = set()
 

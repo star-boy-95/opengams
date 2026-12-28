@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Optional, Sequence
 
+from opengams.gdx.model import fold_label
 from opengams.errors import EvaluationError, ParseError, nesting
 from opengams.lang import ast_nodes as ast
 from opengams.lang.parser import MATCH_EXPR, SET_REFERENCE
@@ -33,6 +34,7 @@ class Symbol:
     domain: Domain
     line: int = 0
     comma: bool = False  # the item after this one may be the rest of its text, with its data
+    assigned_dim: Optional[int] = None
 
 
 @dataclass
@@ -42,13 +44,14 @@ class Model:
     known: bool = True
 
 
-def check_program(program: ast.Program, ctx: ExecutionContext, provided: Iterable[str] = (), files: Iterable[str] = ()) -> None:
+def check_program(program: ast.Program, ctx: ExecutionContext, provided: Iterable[str] = (), files: Iterable[str] = ()) -> Checker:
     """Raise the first error. ``provided`` names the symbols that get their data from outside the text."""
     checker = Checker(program, ctx, provided, files)
     try:
         with nesting(lambda: stmt.line):
-            for stmt in program.statements:
+            for checker.position, stmt in enumerate(program.statements):
                 checker.statement(stmt)
+        return checker
     except (EvaluationError, ParseError) as exc:
         if program.source_map is not None:
             exc.locate(program.source_map.origin(exc.line or stmt.line))
@@ -63,11 +66,18 @@ class Checker:
         self.models: dict[str, Model] = {}
         self.acronyms = set(ctx.acronyms)
         self.definitions: dict[str, ast.EqDef] = {}
-        self.given = {name.lower() for name in provided} | set(ctx.assigned)
+        self.given = {name.lower() for name in provided}
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
                            for item in stmt.items if item.initial_attrs)
+        self.names = ctx.names
+        self.position = 0
+        self.labels: dict[int, list[tuple[str, str, str, int]]] = {}
+        self.changed_sets: set[str] = set()
         self.dynamic: set[str] = set()
+        # An implicit GAMSWriter output might supply any symbol, but cannot prove a domain is in use.
+        self.populated = self.loaded | self.given
+        self.external = set(ctx.external_inputs)
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
@@ -78,9 +88,11 @@ class Checker:
 
     def _start_from(self, ctx: ExecutionContext) -> None:
         """What earlier programs of the same runtime left."""
+        self.given.update(ctx.assigned)
         for name, a_set in ctx.sets.items():
             self.symbols[name] = Symbol("set", None)
             if a_set.elements:
+                self.populated.add(name)
                 self.given.add(name)
         for name, a_set in ctx.sets.items():
             self.symbols[name].domain = self._components(a_set.domain) if a_set.domain else (
@@ -88,10 +100,14 @@ class Checker:
         for name, parameter in ctx.params.items():
             scalar = parameter.always_scalar or parameter.is_scalar and bool(parameter.values)
             self.symbols[name] = Symbol("parameter", self._components(parameter.domain) if parameter.domain or scalar else None)
+            if parameter.values:
+                self.populated.add(name)
             if parameter.has_initial_data or parameter.values:
                 self.given.add(name)
         for kind, table in (("variable", ctx.vars), ("equation", ctx.eqs)):
             for name, item in table.items():
+                if any(item.fields()):
+                    self.populated.add(name)
                 known = item.domain or item.always_scalar
                 self.symbols[name] = Symbol(kind, self._components(item.domain) if known else None)
                 self.given.add(name)
@@ -99,6 +115,7 @@ class Checker:
             if equation.definition is not None:
                 self.definitions[name] = equation.definition
         for symbols in (ctx.sets, ctx.params, ctx.vars, ctx.eqs):
+            self.over.update((name, item.domain) for name, item in symbols.items() if item.domain)
             self.fills.update((name, [item.domain[n] for n in item.implicit_domains if n < len(item.domain)])
                               for name, item in symbols.items() if item.implicit_domains)
         for name in ctx.models:
@@ -167,6 +184,8 @@ class Checker:
 
     def _declare(self, kind: str, item: ast.Node, name: str, domain: Sequence[str], has_data: bool, more: bool = False) -> None:
         old, itself = self.symbols.get(name), False
+        if self._mode("externalinput", item.line):
+            self.external.add(name)
         if kind == "set" and old is None and name in domain:  # "Set s(s)" occurs
             domain = [UNIVERSE if d == name else d for d in domain]
             itself = len(domain) == 1
@@ -174,6 +193,8 @@ class Checker:
         if old is None or old.kind != kind:
             self.symbols[name] = Symbol(kind, found, item.line, more)
         elif domain:
+            if old.domain is None and old.assigned_dim is not None and found is not None and old.assigned_dim != len(found):
+                raise EvaluationError(f"Redeclaration of {name!r} changes its dimension (index arity mismatch)", item.line)
             old.domain = found
         if implicit := getattr(item, "implicit_domains", ()):
             before = self.over.get(name, ())
@@ -190,6 +211,7 @@ class Checker:
                     f"{name!r} already got its data in an earlier statement, and a second one would replace them. Remove one of "
                     "them, or write $onMulti before this line to merge both ($onMultiR to replace the first)", item.line)
             self.data_at[name] = item.line
+            self.populated.add(name)
         if has_data or name in self.loaded:
             self._gets_data(name)
 
@@ -266,8 +288,10 @@ class Checker:
             raise EvaluationError(
                 f"Equation {stmt.name!r} is defined, but was never declared (GAMS error 140). Add it to an Equation "
                 f"statement, or correct the name{self._similar(stmt.name)}", stmt.line)
+        # The runtime checks the head against the declaration, including inferred domains.
         self._reference(ast.SymbolRef(line=stmt.line, name=stmt.name, indices=stmt.indices), bare=True)
         self._domain_expressions(stmt.indices)
+        self.labels.pop(self.position, None)
         for expr in (stmt.cond, stmt.lhs, stmt.rhs):
             self.expression(expr, in_equation=True)
         self.definitions[stmt.name] = stmt
@@ -294,6 +318,12 @@ class Checker:
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-") and n not in item.pairs
                 symbol = self.symbols.get(name)
+                if n in item.pairs:
+                    if symbol is None or symbol.kind != "equation":
+                        raise EvaluationError(f"{name!r} is matched with a variable, but is not a declared equation", item.line)
+                    for variable in item.pairs[n]:
+                        if variable not in self.symbols or self.symbols[variable].kind != "variable":
+                            raise EvaluationError(f"Equation {name!r} is matched with {variable!r}, which is not a variable", item.line)
                 if name == "all" and (symbol is None or symbol.kind != "equation"):
                     names = [n for n, s in self.symbols.items() if s.kind == "equation"]
                 elif name in self.models and (symbol is None or symbol.kind != "equation"):
@@ -312,6 +342,8 @@ class Checker:
             self.models[item.name] = model
 
     def _SolveStmt(self, stmt: ast.SolveStmt) -> None:
+        self._visible(stmt.model_name.lower(), stmt.line)
+        self._visible(stmt.objective.lower(), stmt.line)
         model = self.models.get(stmt.model_name.lower())
         if model is None or not model.known:  # the runtime knows more, or refuses it
             self.given.update(name for name, s in self.symbols.items() if s.kind in ("variable", "equation"))
@@ -336,6 +368,7 @@ class Checker:
                         f"Equation {name!r} uses {found.kind} {used!r}, which has no {'elements' if found.kind == 'set' else 'values'} when model {stmt.model_name!r} is "
                         f"solved (GAMS error 66). {self._advice(used)}", stmt.line)
         self.given |= solved
+        self.populated |= solved
 
     def _data_of(self, definition: ast.EqDef) -> dict[str, int]:
         """The sets, parameters and variables of an equation, with the line of their first use."""
@@ -356,6 +389,11 @@ class Checker:
     def _AssignStmt(self, stmt: ast.AssignStmt) -> None:
         target = stmt.target
         self._reference(target)
+        symbol = self.symbols.get(target.name)
+        if symbol and symbol.domain is None and symbol.assigned_dim is None and symbol.kind != "set":
+            indices = [self._restricted(arg) for arg in target.indices]
+            if all(parts is not None for parts in indices):
+                symbol.assigned_dim = sum(len(parts) for parts in indices if parts is not None)
         if target.indices:
             self._domain_expressions(target.indices)
             for index in self._index_names(target.indices):
@@ -368,8 +406,10 @@ class Checker:
     def _assigned(self, name: str, line: int, loaded: bool = False) -> None:
         root = self._root(name)
         self.given.add(root)
+        self.populated.add(root)
         if self._set(root) is None:
             return
+        self.changed_sets.add(root)
         if not loaded:  # what is loaded has the order of the file
             self.dynamic.add(root)
         for controlling in self.loops:
@@ -425,49 +465,88 @@ class Checker:
 
     def _PutStmt(self, stmt: ast.PutStmt) -> None:
         self.expression(stmt.cond)
-        for _, items in stmt.files:
+        self.expression(stmt.utility, bare=True)
+        for name, items in stmt.files:
+            if name:
+                self._visible(name, stmt.line)
             for item in items:
                 for expr in (item.expr, item.width, item.decimals):
                     self.expression(expr, bare=True)
 
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
-            if kind == "project":
+            if kind == "format":
+                self._visible(name, stmt.line)
+            elif kind == "project":
+                self._visible(name, stmt.line)
+                self._visible(value[1], stmt.line)
                 # "<" and "<=" project onto the left side, ">" stores permutations there
                 self._assigned(value[1] if value[0] == ">=" else name, stmt.line)
             elif kind == "match" or name in ("clear", "kill") and isinstance(value, str):
                 target = name if kind == "match" else value.lower().partition(".")[0]
+                self._visible(target, stmt.line)
+                if kind == "match":
+                    for group in value:
+                        for index in group:
+                            self._visible(index, stmt.line)
                 if target in self.symbols or target in self.aliases:
                     self._assigned(target, stmt.line)
+                    if kind != "match" and "." not in value:
+                        self.populated.discard(self._root(target))
 
     def _GdxStmt(self, stmt: ast.GdxStmt) -> None:
+        self.expression(stmt.cond)
+        for item in stmt.items:
+            self._visible(item.target.lower(), stmt.line)
         if stmt.action == "unload":
             return
-        self.expression(stmt.cond)
-        if not stmt.items:  # the file may hold any symbol, and a point file any variable or equation
-            self.given.update(name for name, s in self.symbols.items()
-                              if stmt.action != "loadpoint" or s.kind in ("variable", "equation"))
+        if not stmt.items and stmt.action == "loadpoint":
+            self.given.update(name for name, s in self.symbols.items() if s.kind in ("variable", "equation"))
+        if stmt.action in ("load", "loaddc"):
+            for item in stmt.items:
+                name = item.target.lower()
+                if name in self.aliases:
+                    raise EvaluationError(
+                        f"Cannot load alias {name!r}. Load the set {self._root(name)!r} instead", stmt.line)
+                if name in self.external and self._mode("idcprotect", stmt.line):
+                    raise EvaluationError(
+                        f"Cannot load protected external input {name!r} at execution time (see $offIDCProtect)", stmt.line)
+                if self._set(name):
+                    for other, domain in self.over.items():
+                        if other != name and other in self.populated and any(self._root(d) == name for d in domain):
+                            raise EvaluationError(
+                                f"Cannot load set {name!r} at execution time. It is the domain of {other!r}, "
+                                "which already has data. Use $load at compile time", stmt.line)
         self._outputs(stmt.items, stmt.line)
 
-    def _outputs(self, items: Iterable[Any], line: int) -> None:
-        """Symbols that a load or embedded code fills, with the sets i of d(i<)."""
+    def _outputs(self, items: Sequence[Any], line: int) -> None:
+        """Only compile-time data can define domain sets implicitly."""
+        targets = {item.target.lower() for item in items}
         for item in items:
             name = item.target.lower()
+            self._visible(name, line)
+            inline = [d for d in getattr(item, "implicit", ()) if d]
+            for domain in inline or self.fills.get(name, ()):
+                if inline or domain not in targets and domain not in self.given:
+                    raise EvaluationError(
+                        f"Cannot define implicit set {domain!r} from {name!r} at execution time. "
+                        "Use $load at compile time or load the set explicitly", line)
             self._assigned(name, line, loaded=True)
-            self._gets_data(self._root(name))
-            self.given.update(self._root(filled) for filled in getattr(item, "implicit", ()) if filled)
 
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
             return
-        self._outputs(stmt.block.outputs, stmt.line)
-        # Implicit outputs may also supply the sets in their domains.
+        # Python can construct output names dynamically. Connect can write an entire
+        # container. Only execution can check subsequent labels against those sets.
+        self.changed_sets.update(name for name, symbol in self.symbols.items() if symbol.kind == "set")
+        # Implicit outputs can supply the domain of a listed output.
         body = stmt.block.body.lower()
         for name in body.replace("'", " ").replace('"', " ").split():
             if (root := self._root(name)) in self.symbols:
-                self._gets_data(root)
+                self.given.add(root)
         if "gamswriter" in body:
             self.given.update(self.symbols)
+        self._outputs(stmt.block.outputs, stmt.line)
 
     # -- expressions ----------------------------------------------------
 
@@ -496,6 +575,10 @@ class Checker:
                 self._control(node.domain, in_equation)
                 todo.append(node.body)
             elif isinstance(node, ast.FuncCall):
+                if node.name in WITHOUT_INDEX:
+                    for arg in node.args:
+                        if isinstance(arg, ast.SymbolRef):
+                            self._visible(arg.name, arg.line)
                 if node.name == "ord" and len(node.args) == 1:
                     self._ordered(node.args[0], "ord")
                 todo += [arg for arg in reversed(node.args) if node.name not in WITHOUT_INDEX or not (
@@ -515,6 +598,8 @@ class Checker:
             self.expression(expr, in_equation=True)
 
     def _control(self, domain: ast.DomainSpec, in_equation: bool = False) -> None:
+        for index in self._index_names(domain.items, filters=True):
+            self._visible(index, domain.line)
         for expr in self._parts(domain.items):
             self.expression(expr, in_equation)
         if not in_equation:
@@ -584,13 +669,34 @@ class Checker:
                     f"Acronym {operand.name!r} has no numerical value: only = and <> can be used with it, not "
                     f"{getattr(node, 'op', '')!r}", node.line)
 
+    def _visible(self, name: str, line: int) -> None:
+        # The runtime still diagnoses unknown builtins and other names. Catch declarations
+        # further down here, before the data pass makes them visible to earlier statements.
+        if (name in self.names and name not in self.symbols and name not in self.aliases
+                and name not in self.models and name not in self.others and name not in self.acronyms):
+            raise EvaluationError(f"Undeclared symbol {name!r} (GAMS error 140). Declare it before this line", line)
+
+    def check_labels(self, position: int, ctx: ExecutionContext) -> None:
+        """Check literals against sets as they stand at this point in the data pass."""
+        for name, domain, label, line in self.labels.get(position, ()):
+            symbol = ctx.sets.get(domain)
+            if symbol is not None and (label,) not in symbol.element_set:
+                raise EvaluationError(
+                    f"Domain violation for {name!r}: {label!r} is not a member of set {domain!r} (GAMS error 170)", line)
+
     def _reference(self, ref: ast.SymbolRef, bare: bool = False) -> None:
         """Number and sets of the indices against the declaration."""
+        self._visible(ref.name, ref.line)
+        for index in self._index_names(ref.indices, filters=True):
+            self._visible(index, ref.line)
         symbol = self.symbols.get(self._root(ref.name))
         if symbol is None or symbol.domain is None or not ref.indices and (not symbol.domain or bare or symbol.kind == "set"):
             return
         found: list[tuple[list[str], str]] = []  # per position the sets that restrict it, and the index as written
+        literals = []
         for arg in ref.indices:
+            if isinstance(arg.expr, ast.StringLit):
+                literals.append((len(found), arg.expr.value))
             here = self._restricted(arg)
             if here is None:
                 return
@@ -603,6 +709,10 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
+        for offset, label in literals:
+            root = self._root(declared[offset])
+            if root != UNIVERSE and root not in self.changed_sets and root in self.symbols:
+                self.labels.setdefault(self.position, []).append((ref.name, root, fold_label(label), ref.line))
         for (sets, index), wanted in zip(found, declared):
             if self._any_fits(sets, wanted):
                 continue

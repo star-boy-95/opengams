@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
+- Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
+- Redeclaring a parameter without data in a later runtime call now keeps its assigned value instead of applying the same override again.
+- A later declaration can no longer hide an earlier undeclared name, missing parameter value or quoted label outside the domain.
+- Model matches now require both equations and variables to be declared first, even after an assignment.
+- Quoted labels now follow the expanded positions of multidimensional indices. After embedded code can change a set, its labels are checked at execution.
+- Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero. Explicit zero bounds are preserved, including those declared before the equation definition.
+- Without a symbol list, `execute_load` and `execute_loaddc` now leave data unchanged and log a reminder to list the symbols.
+- Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
+- A quoted label outside a self-declared set such as `Set i(i)` now gives a domain violation instead of a false membership test.
+
 ## [0.6.0] - 2026-12-28
 
 This version is about speed: the baseline of MANAGE for Ghana takes about 45% less time than with 0.5.1, and the whole suite about 40% less. Programs need no changes.
