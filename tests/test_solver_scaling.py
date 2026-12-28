@@ -236,9 +236,11 @@ class BuiltinStoppingTests(unittest.TestCase):
 
     def test_rows_with_slack_do_not_hide_a_flat_direction(self):
         # As above: both rows leave v a slack of 10, which is little next to q but not for v.
-        # The curved rows leave x a slack of 0.1. Their marginal of 1e-9 must not count as curvature in v.
+        # The curved rows leave x a slack of 0.1 or 0.001. Their small marginals must not count as curvature in v.
         for slack in ("d..q-v=g=99999990; c..q+v=g=99999990;", "d..-v=g=-10; c..v=g=-10;",
-                      "c..q/100+x=g=1000000.9+0.01*sqr(v); d..q=g=0;", "c..x=g=0.9+0.01*sqr(v); d..q=g=0;"):
+                      "c..q/100+x=g=1000000.9+0.01*sqr(v); d..q=g=0;", "c..x=g=0.9+0.01*sqr(v); d..q=g=0;",
+                      "c..1e-5*(q/100+x)=g=10.00000999+1e-10*sqr(v); d..q=g=0;",
+                      "c..q/100+x=g=1000000.999+1e-5*sqr(v); d..q=g=0;"):
             for cost in ("-y*t", "+sqr(t)"):
                 with self.subTest(slack=slack, cost=cost):
                     _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,d; "

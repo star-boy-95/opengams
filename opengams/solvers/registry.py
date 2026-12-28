@@ -221,8 +221,9 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     for eq in problem.equations:
         if eq.row in active and eq.row != row:
             grad = grads[eq.row]
-            size = _row_scale(eq, x, grad)
-            tight = abs(accurate_residual(eq, x)[0]) <= max(STRICT_TOLERANCE * min(1.0, size), 4 * math.ulp(size))
+            # No variable may have room to move, whatever the units of the row and its fixed terms
+            room = STRICT_TOLERANCE * min((abs(grad[j]) * min(1.0, abs(x[j]) or 1.0) for j in free if grad.get(j)), default=0.0)
+            tight = abs(accurate_residual(eq, x)[0]) <= max(room, 4 * math.ulp(_row_scale(eq, x, grad)))
             if (tight or eq.sense == EqSense.EQ) and any(abs(result.duals[eq.row] * grad.get(j, 0.0)) > noise[j] for j in free):
                 priced.add(eq.row)
             elif eq.sense != EqSense.EQ:
