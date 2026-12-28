@@ -21,14 +21,9 @@
 | Corrections | 0.4.2 | Wrong optima of integer models with large numbers; HiGHS on Python 3.10 | [#132](https://github.com/star-boy-95/opengams/pull/132), [#130](https://github.com/star-boy-95/opengams/pull/130) |
 | M8 | 0.5.0 | Measure where the time goes; faster checks, GDX and reports; scenarios at the same time (`manage run -j`); most [speed targets](#m8-speed-of-050) were missed | [#88](https://github.com/star-boy-95/opengams/issues/88), [#90](https://github.com/star-boy-95/opengams/issues/90), [#91](https://github.com/star-boy-95/opengams/issues/91) |
 | Corrections | 0.5.0 | MANAGE uses the SAM and the settings you chose, or refuses to start; output as in GAMS; damaged data files; Python equations that follow the data; Ctrl+C; MANAGE-WB through 2016 for [110 of 140 regions](MANAGE_GUIDE.md#which-countries-run) | [#127](https://github.com/star-boy-95/opengams/pull/127), [#128](https://github.com/star-boy-95/opengams/pull/128), [#122](https://github.com/star-boy-95/opengams/pull/122), [#125](https://github.com/star-boy-95/opengams/pull/125), [#126](https://github.com/star-boy-95/opengams/pull/126), [#129](https://github.com/star-boy-95/opengams/pull/129), [#141](https://github.com/star-boy-95/opengams/pull/141) |
+| Corrections | 0.5.1 | Optima of small nonlinear models with very small or very large numbers; integer models with tiny demands or very wide bounds. Some [rare cases](https://github.com/star-boy-95/opengams/issues/116) stay open | [#123](https://github.com/star-boy-95/opengams/pull/123), [#144](https://github.com/star-boy-95/opengams/pull/144) |
 
 [#22](https://github.com/star-boy-95/opengams/issues/22) is the tracking issue of these milestones. The [changelog](../CHANGELOG.md) lists all changes.
-
-## Next: corrections
-
-| Release | Content | Issues |
-|---|---|---|
-| 0.5.1 | Optima of nonlinear models with very small or very large numbers, and the other known faults of the solvers | [#116](https://github.com/star-boy-95/opengams/issues/116), [#123](https://github.com/star-boy-95/opengams/pull/123) |
 
 ## Next: speed, and OpenGAMS in the browser
 
