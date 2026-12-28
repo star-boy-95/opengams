@@ -93,9 +93,9 @@ class RejectionTests(Case):
         for mode in MODES:
             with self.subTest(first=first, rows=rows, again=again, mode=mode):
                 self.run_lines(first, rows, attribute)
-                before = self.equation
+                before = copy.deepcopy(self.equation)
                 with self.assertRaisesRegex(OpenGAMSError, message):
-                    self.run_lines(first, rows, attribute, mode, again)
+                    self.runtime.run_source(mode + "\n" + again)
                 after = self.equation
                 self.assertEqual((after.domain, after.domain_inferred, after.fields(), after.definition is None),
                                  (before.domain, before.domain_inferred, before.fields(), before.definition is None))
@@ -132,8 +132,9 @@ class RejectionTests(Case):
         with self.assertRaisesRegex(OpenGAMSError, "arity mismatch for scalar 'e'"):
             self.run_lines("Equation e;", SCALAR, "e.l('u') = 3;")
         self.assertEqual(self.equation.domain, [])
-        with self.assertRaisesRegex(OpenGAMSError, "'e' changes its dimension"):
-            self.run_lines("Equation e;", "e.l = 3;", ROWS)
+        self.run_lines("Equation e;", "e.l = 3;")
+        with self.assertRaisesRegex(OpenGAMSError, "error 148"):
+            self.runtime.run_source(ROWS)
         self.assertEqual((self.equation.domain, self.equation.definition), ([], None))
 
     def test_only_onmultir_replaces_a_definition(self):
@@ -380,7 +381,7 @@ class FailedDeclarationTests(Case):
         with unittest.mock.patch("opengams.lang.evaluator.BLANKET_SIZE", 1):
             self.run_lines("Variable w; Alias (a,*); w.lo(a) = 5;")
             with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
-                self.run_lines("Variable w; Alias (a,*); w.lo(a) = 5;", "Positive Variable w(i);")
+                self.runtime.run_source("Positive Variable w(i);")
         kept = self.runtime.ctx.vars["w"]
         self.assertEqual((kept.lower.default, kept.lower.blanket, kept.lower.base, dict(kept.lower)), (5.0, True, float("-inf"), {}))
 
@@ -502,9 +503,12 @@ class MixedDimensionTests(Case):
                         getattr(symbol, "definition", None))
 
             self.run_lines(*lines[:-1])
-            before = state()
+            before = copy.deepcopy(state())
             with self.assertRaisesRegex(OpenGAMSError, message):
-                self.run_lines(*lines)
+                if lines[-1].startswith(("Equation ", "Positive Variable ")) or ".." in lines[-1]:
+                    self.runtime.run_source(lines[-1])
+                else:
+                    self.run_lines(*lines)
             self.assertEqual(state(), before)
 
     def test_assignments(self):
@@ -520,7 +524,7 @@ class MixedDimensionTests(Case):
     def test_definitions_and_declarations(self):
         for field in self.FIELDS:
             for value in (7, self.BASE[field]):
-                self.rejects("changes its dimension", "Equation e;", f"e.{field} = {value};", ROWS)
+                self.rejects("error 148", "Equation e;", f"e.{field} = {value};", ROWS)
                 self.rejects("changes its dimension", "Equation e;", f"e.{field} = {value};", "Equation e(i);")
                 self.rejects("changes its dimension", "Variable w;", f"w.{field} = {value};", "Positive Variable w(i);")
             self.rejects("defined with index arity 0", "Equation e;", f"e.{field}('u') = 7;", SCALAR)

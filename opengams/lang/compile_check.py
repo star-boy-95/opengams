@@ -669,7 +669,7 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
-        if len(ref.indices) == len(declared):
+        if not isinstance(self.program.statements[self.position], ast.EqDef) and len(ref.indices) == len(declared):
             for arg, domain in zip(ref.indices, declared):
                 root = self._root(domain)
                 if (isinstance(arg.expr, ast.StringLit) and root != UNIVERSE and root not in self.changed_sets

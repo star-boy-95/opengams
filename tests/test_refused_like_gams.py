@@ -631,6 +631,26 @@ class AttributeDataTests(Case):
                     self.assertTrue(is_eps(symbol.marginal["c",]))
         self.assertEqual(self.value("Set i / a, b /; Variable x(i) / #i.l 3 /; Scalar r; r = sum(i, x.l(i));"), 6)
 
+    def test_late_types_do_not_depend_on_trailing_data(self):
+        for tail in ("", "Scalar t /1/;"):
+            ctx = self.run_source("Variable x; Equation w; Scalars a,b,c; a=w.lo; b=w.up; c=x.lo; "
+                                  "w.. x =l= 10; Positive Variable x; " + tail)
+            self.assertEqual([ctx.params[n].get(()) for n in "abc"], [float("-inf"), 0, 0])
+
+    def test_explicit_zero_bound_in_declaration(self):
+        ctx = self.run_source("Set i /a,b/; Variable x(i); Equation w(i) /a.lo 0/, g /up 0/, n /lo 0, up 0/; "
+                              "w(i).. x(i) =l= 10; g.. x('a') =g= 1; n.. x('b') =n= 2;")
+        self.assertEqual(ctx.eqs["w"].bounds(("a",)), (0, 0))
+        self.assertEqual(ctx.eqs["w"].bounds(("b",)), (float("-inf"), 0))
+        for name in "gn":
+            self.assertEqual(ctx.eqs[name].bounds(()), (0, 0))
+
+    def test_explicit_zero_bound_before_definition(self):
+        for sense, attr in (("l", "lo"), ("g", "up")):
+            for tail in ("", "Scalar t /5/;"):
+                source = f"Variable x; Equation e; e.{attr}=0; e.. x ={sense}= 1; Scalar r; r=e.{attr}; {tail}"
+                self.assertEqual(self.value(source), 0)
+
     def test_equation_bounds_before_solve(self):  # vardat01
         inf = float("inf")
         for sense, bounds in (("l", (-inf, 0)), ("g", (0, inf)), ("e", (0, 0)), ("n", (-inf, inf))):

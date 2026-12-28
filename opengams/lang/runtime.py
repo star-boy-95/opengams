@@ -419,16 +419,6 @@ DECLARATIONS: dict[type[ast.Statement], str] = {
 }
 
 
-def _has_data(stmt: ast.Statement) -> bool:
-    if isinstance(stmt, ast.TableDecl):
-        return True
-    if isinstance(stmt, (ast.SetDecl, ast.ScalarDecl, ast.ParamDecl)):
-        return any(item.has_data for item in stmt.items)
-    if isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
-        return any(item.initial_attrs for item in stmt.items)
-    return False
-
-
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
 
@@ -550,16 +540,14 @@ class GAMSRuntime:
     def _execute(self, program: ast.Program, checker: Checker) -> None:
         try:
             with nesting(lambda: stmt.line):
-                # Delay execution through the last data statement. Keep declarations in order
-                # (notably Model /all/), and leave later domain refinements where they were.
+                # Compile declarations in order. Only replacements of model lists and
+                # equation definitions need to stay between the solves that use them.
                 self._pending = [load for load in reversed(program.loads) if load.name not in self._loads]
-                end = max((i for i, stmt in enumerate(program.statements) if _has_data(stmt)), default=-1)
                 executable = []
                 for i, stmt in enumerate(program.statements):
                     self._loads_before(stmt.line)
-                    if i <= end or self._pending:
-                        checker.check_labels(i, self.ctx)
-                    if type(stmt) not in DECLARATIONS or (i > end and not self._pending):
+                    checker.check_labels(i, self.ctx)
+                    if type(stmt) not in DECLARATIONS:
                         executable.append(stmt)
                     elif isinstance(stmt, ast.ModelDecl) and executable:
                         # Keep model replacements between solves. Bind /all/ at its declaration.
@@ -1803,6 +1791,7 @@ class GAMSRuntime:
             if attr == "fx" and not math.isfinite(value):
                 raise EvaluationError(f"Variable bound {symbol.name}.fx must be finite, got {value}", line)
         if data and isinstance(symbol, EqSymbol) and self._mode("multi", item.line) == "r":
+            symbol.explicit_bounds.clear()
             for name, field in FIELD_NAMES.items():
                 values = getattr(symbol, field)
                 for key in list(values):
@@ -1813,6 +1802,11 @@ class GAMSRuntime:
                 if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
                     continue
                 values = getattr(symbol, FIELD_NAMES[name])
+                if isinstance(symbol, EqSymbol) and symbol.definition is None and name in ("lo", "up"):
+                    if values.is_base(value):
+                        symbol.explicit_bounds.add((name, key))
+                    else:
+                        symbol.explicit_bounds.discard((name, key))
                 if values.is_base(value):  # not worth a record
                     values.reset(key)
                 else:
@@ -1841,8 +1835,21 @@ class GAMSRuntime:
             eq.always_scalar = not eq.domain
         eq.definition = stmt
         low, up = equation_bounds(eq.type_letter)
-        eq.lower.rebase(low)
-        eq.upper.rebase(up)
+        for name, key in eq.explicit_bounds:
+            getattr(eq, FIELD_NAMES[name]).setdefault(key, 0.0)
+        eq.explicit_bounds.clear()
+        for attr, values, base in (("lo", eq.lower, low), ("up", eq.upper, up)):
+            # An assignment of the old default left no sparse record. It still wins.
+            written = eq.written[attr]
+            if written.blanket:
+                values.blanket = True
+                for key in written:
+                    if not written[key] and key not in values:
+                        values[key] = base
+            elif values.base != base:
+                for key in written:
+                    values.setdefault(key, values.default)
+            values.rebase(base)
         for ref in ast.walk(stmt):  # a load may come before the first solve
             if isinstance(ref, ast.SymbolRef) and ref.indices:
                 symbol = self.ctx.vars.get(ref.name) or self.ctx.params.get(ref.name)

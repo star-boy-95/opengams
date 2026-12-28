@@ -289,7 +289,7 @@ class LateDomainTests(WorkDir):
                     with self.assertRaisesRegex(OpenGAMSError, "'p' changes its dimension|'p' already got its data"):
                         runtime.run_source("\n".join(("Set i / u, v /, m(i,i) / u.v /;", first, mode, second)))
                     if "p('v')" in first:
-                        self.assertEqual(runtime.ctx.params["p"].values, {("v",): 7.0} if second == "Scalar p;" else {})
+                        self.assertEqual(runtime.ctx.params["p"].values, {})
         for lines, values in (("Parameter p(m); Parameter p(i,i); p('u','v') = 2;", {("u", "v"): 2.0}),
                               ("Parameter p(i,i); Parameter p(m) / u.v 2 /;", {("u", "v"): 2.0}),
                               ("Parameter p; Parameter p(i) / u 1 /;", {("u",): 1.0}),
