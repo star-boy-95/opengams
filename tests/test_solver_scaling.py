@@ -131,6 +131,52 @@ class BuiltinStoppingTests(unittest.TestCase):
         self.assertEqual(limited.objective_value, 0.003)
         self.assertLessEqual(limited.iterations, 4)
 
+        _, exhausted = solve("option iterlim=100; " + source.replace("-1; v.up = 1;", "-1.5; v.up = 1.5;"), "auglag")
+        self.assertTrue(exhausted.is_optimal, exhausted.message)
+        self.assertEqual(exhausted.iterations, 100)
+        self.assertIn("discarded refinement used 96 additional iterations", exhausted.message)
+
+        # The positive probe is outside the domain. The negative one still reaches the bound.
+        context, result = solve(source.replace("- sqr(t);", "- sqr(t)*(1+0.1*log(0.5-v));"), "auglag")
+        self.assertTrue(result.is_optimal, result.message)
+        self.assertAlmostEqual(level(context, result, "v"), -1)
+
+    def test_auglag_retry_can_leave_an_old_inequality_slack(self):
+        source = """Variables z,x,v,w,t; Equations o,b,g,h,c;
+            o.. z=e=0.003*x-0.503*sqr(t)+0.1*power(t,4); b.. x=g=1+sqr(t); c.. x=g=0.5+1.5*sqr(t);
+            g.. w=e=sqr(v); h.. t=e=v*w; x.lo=0; x.l=1; v.lo=-1.125; v.up=1.125;
+            Model m/all/; Solve m using nlp min z;"""
+        p = run_gams(source, check_only=True).solves[-1].problem
+        first = AugmentedLagrangianNLPSolver().solve(p)
+        # Supply an exact retry so its rounding cannot obscure which inequality binds.
+        v = 1.125
+        at = dict(x=0.5 + 1.5*v**6, t=v**3, w=v**2, v=v, z=0.0)
+        retry = replace(first, primal=[at[q.symbol] for q in p.variables])
+        with patch.object(AugmentedLagrangianNLPSolver, "solve", side_effect=[first, retry]):
+            context, result = solve(source, "auglag")
+        self.assertAlmostEqual(level(context, result, "x"), at["x"])
+
+    def test_auglag_keeps_a_strict_minimum_before_a_barrier(self):
+        for factor in ("2-18*w+25*sqr(w)-10*power(w,3)", "6-28*w+33*sqr(w)-12*power(w,3)", "1-2*w"):
+            for sense, sign in (("min", ""), ("max", "-")):
+                with self.subTest(factor=factor, sense=sense):
+                    _, result = solve(f"""Variables z,v,w; Equations o,g;
+                        o.. z=e={sign}sqr(w)*({factor}); g.. w=e=sqr(v);
+                        v.lo=-2; v.up={1 if factor == '1-2*w' else 2}; Model m/all/; Solve m using nlp {sense} z;""", "auglag")
+                    self.assertTrue(result.is_optimal, result.message)
+                    self.assertEqual(result.objective_value, 0)
+
+    def test_auglag_checks_curvature_at_the_replacement(self):
+        # Both curves descend from zero. At v=1 one has a maximum, the other a stationary inflection.
+        for cost in ("0.703*sqr(t)+power(t,3)-0.4*power(t,4)", "0.603*sqr(t)+0.8*power(t,3)-0.3*power(t,4)"):
+            with self.subTest(cost=cost):
+                context, result = solve(f"""Variables z,x,v,w,t; Equations o,b,g,h;
+                    o.. z=e=0.003*x-{cost}; b.. x=g=1+sqr(t); g.. w=e=sqr(v); h.. t=e=v*w;
+                    x.lo=0; x.l=1; v.lo=-2; v.up=2; t.lo=-10; t.up=10;
+                    Model m/all/; Solve m using nlp min z;""", "auglag")
+                self.assertTrue(result.is_optimal, result.message)
+                self.assertIn(abs(level(context, result, "v")), (0, 2))
+
     def test_descent_persists_in_flat_valleys(self):
         for expression in ("sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,10)+power(y,10)",
                            "sqr(x)*(sqr(0.3*y-x)-0.05*sqr(x))+power(x,6)+0.1*power(y,6)",

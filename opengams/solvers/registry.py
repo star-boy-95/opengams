@@ -142,7 +142,7 @@ def _same_point(problem: OptimizationProblem, x: list[float], y: list[float]) ->
 
 
 def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
-                       terms: list[tuple[EquationIR, float]]) -> bool:
+                       terms: list[tuple[EquationIR, float]], margin: float = 0.0) -> bool:
     """Without NumPy, difference exact gradients and test the projected matrix by elimination."""
     from opengams.solvers.relaxation import _eliminate
 
@@ -177,7 +177,7 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
         return False
     scale = max(abs(a) for row in h for a in row) or 1.0
     for i in range(n):
-        h[i][i] -= eps**2 * n * scale + error[i]
+        h[i][i] -= max(eps**2 * n * scale, margin * max(1.0, scale)) + error[i]
 
     def dot(a: list[float], b: list[float]) -> float:
         return math.fsum(u * v for u, v in zip(a, b))
@@ -259,7 +259,8 @@ def _needed_rows(
     return found
 
 
-def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf) -> bool:
+def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadline: float = math.inf,
+                      *, margin: float = 0.0) -> bool:
     """Require positive Lagrangian curvature on the tangent space before reversing a refusal.
 
     Only equalities and needed inequalities and bounds with a price restrict that space. At a zero price the point can move
@@ -304,7 +305,7 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadlin
     try:
         import numpy as np
     except ImportError:
-        return all(_builtin_curvature(x, free, rows, terms) for terms in variants)
+        return all(_builtin_curvature(x, free, rows, terms, margin) for terms in variants)
     a = np.asarray(rows).reshape(-1, len(free))
     eps = math.ulp(1.0) * max(a.shape)
     try:
@@ -319,7 +320,8 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult, deadlin
             h[r, c] = h[c, r] = system.hessian(np.asarray(x), [w for _, w in terms])
             h = h[np.ix_(free, free)]
             smallest = np.linalg.eigvalsh(tangent @ h @ tangent.T)[0]
-            if not smallest > eps * np.linalg.norm(h, ord=np.inf):
+            scale = np.linalg.norm(h, ord=np.inf)
+            if not smallest > max(eps * scale, margin * max(1.0, scale)):
                 return False
         return True
     except np.linalg.LinAlgError:
@@ -635,7 +637,26 @@ def _flat_restart(problem: OptimizationProblem, first: SolveResult, timer: Solve
             free.remove(pivot)
     if not free:
         return first
-    used = first.iterations
+
+    def restore(trial: list[float], retry: bool = False) -> bool:
+        for _ in range(4):
+            if time.perf_counter() >= deadline:
+                raise TimeoutError
+            before = trial[:]
+            for eq, k in pivots:
+                if retry and eq.sense != EqSense.EQ:
+                    continue
+                slope = eq.all_slopes(trial).get(k)
+                residual = exact_residual(eq, trial)
+                if slope and residual is not None:
+                    trial[k] -= residual / slope
+            if before == trial:
+                break
+        trial[obj] = 0.0
+        trial[obj] = -problem.equations[row].eval_residual(trial)[0] / coef
+        return _admissible_trial(problem, x, trial, row, coef)
+
+    sign = 1 if problem.sense == ObjSense.MIN else -1
     obj = problem.objective_col
     origin = x[:]
     origin[obj] = 0.0
@@ -643,53 +664,66 @@ def _flat_restart(problem: OptimizationProblem, first: SolveResult, timer: Solve
     if residual is None:
         return first
     base = -residual / coef
+
+    def descends(j: int, delta: float) -> bool:
+        # A distant improvement can lie across a barrier. Require descent near the incumbent.
+        last = base
+        for fraction in (1 / 128, 1 / 64, 1 / 32):
+            near = x[:]
+            near[j] += fraction * delta
+            if not restore(near) or not sign * (last - near[obj]) > 64 * math.ulp(last):
+                return False
+            last = near[obj]
+        return True
+
     for j in free[:3]:
         v = problem.variables[j]
         for step in (1, -1):
             trial = x[:]
             trial[j] = min(v.upper, max(v.lower, x[j] + step * max(1.0, abs(x[j]))))
+            if timer.remaining(problem, first.iterations + timer.discarded) is None:
+                return first
             if trial[j] == x[j]:
                 continue
-            for retry in (False, True):
-                left = timer.remaining(problem, used)
-                if left is None or time.perf_counter() >= deadline:
-                    return first
-                if retry:
-                    start = [replace(var, initial=trial[var.col]) for var in problem.variables]
-                    seconds = deadline - time.perf_counter()
-                    if seconds <= 0:
+            try:
+                if not descends(j, trial[j] - x[j]):
+                    continue
+                for retry in (False, True):
+                    left = timer.remaining(problem, first.iterations + timer.discarded)
+                    if left is None or time.perf_counter() >= deadline:
                         return first
-                    options = {**left.options, "reslim": seconds}
-                    other = backend.solve(replace(left, variables=start, options=options))
-                    used += other.iterations
-                    if not other.is_optimal or other.iterations > cast(int, left.options["iterlim"]):
+                    if retry:
+                        start = [replace(var, initial=trial[var.col]) for var in problem.variables]
+                        seconds = deadline - time.perf_counter()
+                        if seconds <= 0:
+                            return first
+                        options = {**left.options, "reslim": seconds}
+                        other = backend.solve(replace(left, variables=start, options=options))
+                        timer.discarded += other.iterations
+                        if not other.is_optimal or other.iterations > cast(int, left.options["iterlim"]):
+                            break
+                        trial = other.primal[:]
+                    else:
+                        timer.discarded += 1
+                    if not restore(trial, retry):
                         break
-                    trial = other.primal[:]
-                else:
-                    used += 1
-                for _ in range(4):
-                    if time.perf_counter() >= deadline:
+                    gain = (base - trial[obj]) * sign
+                    if not (gain > STRICT_TOLERANCE * max(1.0, abs(base))
+                            and _improves(problem, x, trial, STRICT_TOLERANCE)):
+                        break
+                    candidate = replace(first, primal=trial, objective_value=trial[obj],
+                                        iterations=first.iterations + timer.discarded)
+                    # Allow for cancellation in the Hessian and roundoff in the fitted prices.
+                    if (_checked_refinement(problem, candidate, deadline, joint=False)
+                            and _passes_curvature(problem, candidate, deadline, margin=1e-8)):
+                        candidate.equation_levels = [eq.eval_residual(trial)[0] + eq.rhs for eq in problem.equations]
+                        candidate.message = "Locally optimal after refinement along a flat direction"
+                        if time.perf_counter() < deadline:
+                            timer.discarded = 0
+                            return candidate
                         return first
-                    before = trial[:]
-                    for eq, k in pivots:
-                        slope = eq.all_slopes(trial).get(k)
-                        residual = exact_residual(eq, trial)
-                        if slope and residual is not None:
-                            trial[k] -= residual / slope
-                    if before == trial:
-                        break
-                trial[obj] = 0.0
-                if not _admissible_trial(problem, x, trial, row, coef):
-                    break
-                gain = (base - trial[obj]) * (1 if problem.sense == ObjSense.MIN else -1)
-                if not (gain > STRICT_TOLERANCE * max(1.0, abs(base))
-                        and _improves(problem, x, trial, STRICT_TOLERANCE)):
-                    break
-                candidate = replace(first, primal=trial, objective_value=trial[obj], iterations=used)
-                if _checked_refinement(problem, candidate, deadline, joint=False):
-                    candidate.equation_levels = [eq.eval_residual(trial)[0] + eq.rhs for eq in problem.equations]
-                    candidate.message = "Locally optimal after refinement along a flat direction"
-                    return candidate if time.perf_counter() < deadline else first
+            except (EvaluationError, ArithmeticError, ValueError, SolverError):
+                continue  # The opposite direction can still be in the domain.
     return first
 
 
@@ -1422,9 +1456,13 @@ class SolverRegistry:
                     row, coef, _ = _find_eliminable_obj_eq(problem)
                     if row is not None:
                         try:
-                            return _flat_restart(problem, first, timer, self._solvers[first.solver_name], row, coef)
+                            candidate = _flat_restart(problem, first, timer, self._solvers[first.solver_name], row, coef)
+                            if candidate is not first:
+                                return candidate
                         except Exception:  # An optional probe must never cost an accepted solution.
-                            return first
+                            pass
+                        used += timer.discarded
+                        return replace(incumbent(), iterations=used)
                 return first
             backend = self._solvers[first.solver_name]
             if not first.is_optimal:
