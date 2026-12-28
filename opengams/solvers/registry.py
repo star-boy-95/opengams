@@ -193,8 +193,8 @@ def _builtin_curvature(x: list[float], free: list[int], rows: list[list[float]],
 
 
 def _terms_that_move(problem: OptimizationProblem, x: list[float], grads: dict[int, dict[int, float]]) -> dict[int, float]:
-    """For each row the size of its largest term that can change without breaking an equality, such as x in q + x if q = 1e11."""
-    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < v.upper]
+    """For each row the size of its largest term that can change without breaking an equality or bound, as x in q + x if q = 1e11."""
+    free = [v.col for v in problem.variables if v.col != problem.objective_col and v.lower < x[v.col] < v.upper]
     sizes = [abs(x[j]) or 1.0 for j in free]
 
     def across(vector: list[float], basis: list[list[float]]) -> list[float]:

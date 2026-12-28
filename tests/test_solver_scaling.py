@@ -285,6 +285,15 @@ class BuiltinStoppingTests(unittest.TestCase):
                              f"{idle} x.l=1; u.l=1; v.lo=-1; v.up=1; option nlp=ipopt; Model m/all/; Solve m using nlp min z;")
                 self.assertFalse(r.is_optimal, r.message)
 
+    def test_a_variable_at_its_bound_does_not_set_the_scale(self):
+        p = run_gams("Variables x,q,v,t,w,y,z; Equations o,b,h,g,c; q.lo=10; o..z=e=0.0003*x+0.01*q+sqr(y)-y*t; b..x=g=1+sqr(t); "
+                     "h..t=e=v*w; g..w=e=sqr(v); c..x+100*q=g=1000.9999999999995+1e-8*sqr(v); Model m/all/; "
+                     "Solve m using nlp min z;", check_only=True).solves[-1].problem
+        at = {"x": 1 + 1e-13, "q": 10.0}
+        point = SolveResult("ipopt", SolveStatus.NORMAL_COMPLETION, ModelStatus.LOCALLY_OPTIMAL, 0.1003,
+                            [at.get(v.symbol, 0.0) for v in p.variables], duals=[1.0, 0.00015, 0.0, 0.0, 0.00015])
+        self.assertFalse(registry._passes_curvature(p, point))
+
     def test_the_curvature_check_ends_with_the_time_limit(self):
         p = run_gams("Set i /1*250/; Variables x,v,z; Equations o,b,c(i); o..z=e=x+sqr(v); b..x=g=1; c(i)..x=g=1-1e-13*ord(i)/250; "
                      "Model m/all/; Solve m using nlp min z;", check_only=True).solves[-1].problem
