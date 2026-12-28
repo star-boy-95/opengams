@@ -879,6 +879,45 @@ def without_large_offsets(
     return result
 
 
+def _lost_slope_error(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], allowed: float) -> float:
+    """Check a balance in units of the variable whose coefficient nearly disappeared as written."""
+    written = exact_row(eq, {})
+    if written is None:
+        return 0.0
+    slopes = written[1]
+    limit = allowed
+    for col, slope in eq.linear_coeffs.items():
+        size = max(map(abs, slopes.get(col, (0.0, 0.0))))
+        # A fixed variable may already be part of the written constant. Only a remaining slope can repair the row.
+        if 0.0 < size < abs(slope) * 0.5 and problem.variables[col].lower < problem.variables[col].upper:
+            limit = min(limit, max(1e-12, size * max(STRICT_TOLERANCE, 1e-9 * abs(x[col]))))
+    if limit == allowed:
+        return 0.0
+    residual = exact_residual(eq, x)
+    if residual is None:
+        return 0.0
+    # A shared y = 1e9/3 leaves the same rounding error in both rows. Remove only the part
+    # explained by the last digit of a level independently fixed by another equation.
+    remaining = set(slopes)
+    for other in problem.equations:
+        if other is eq or not other.is_linear or other.sense != EqSense.EQ or len(other.linear_coeffs) != 1:
+            continue
+        col = next(iter(other.linear_coeffs))
+        if col not in remaining:
+            continue
+        pin = exact_row(other, {})
+        if pin is None or pin[1].keys() != {col}:
+            continue
+        slope = middle(pin[1][col])
+        error = exact_residual(other, x)
+        weight = middle(slopes[col])
+        if slope and error is not None and weight is not None and abs(error / slope) <= math.ulp(x[col]):
+            residual -= weight * (error / slope)
+            remaining.remove(col)
+    gap = _violation(eq.sense, residual)
+    return gap if gap > limit else 0.0
+
+
 def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
     """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
     for v in problem.variables:
@@ -899,6 +938,10 @@ def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digi
         limits = (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed)
         low, high = residual_interval(eq, x, accept=limits)
         verdict = _settle((low, high), limits)
+        if verdict and eq.is_linear and eq.exact is not None and max(abs(low), abs(high)) > 1e-12:
+            gap = _lost_slope_error(problem, eq, x, allowed)
+            if gap:
+                yield gap, f"Equation {eq.full_name} is violated by {gap:.3e} after coefficient cancellation"
         if verdict is None:
             yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
         elif not verdict:

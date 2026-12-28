@@ -601,6 +601,23 @@ class OffsetTests(unittest.TestCase):
             self.assertIn(result.model_status, statuses or (
                 ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.INTERMEDIATE_INFEASIBLE, ModelStatus.INTERMEDIATE_NONOPTIMAL))
 
+    def test_cns_checks_a_lost_coefficient_after_shared_rounding(self):
+        for offset in ("1e9", "1e9/3"):
+            for target in (0, 1):
+                source = (f"Variables x,y; Equations a,b; a.. y+x=e=(1e16+1-1e16)*x+1e-8*({target}-x)+{offset}; "
+                          f"b.. y=e={offset}; Model m/all/; Solve m using cns;")
+                for solver in SOLVERS:
+                    with self.subTest(offset=offset, target=target, solver=solver):
+                        ctx = run_gams(source, solver=solver)
+                        problem = ctx.solves[-1].problem
+                        point = [1e9 / (3 if "/" in offset else 1) if v.symbol == "y" else 0.0 for v in problem.variables]
+                        self.assertEqual(complementarity_failures(problem, point) == [], target == 0)
+                        result = ctx.solves[-1].result
+                        if result.is_optimal:
+                            self.assertAlmostEqual(ctx.vars["x"].level[()], target, places=5)
+                        elif not target and solver == "mcp":
+                            self.fail(result.message)
+
     def test_an_offset_in_a_fixed_variable(self):
         for body, y in (
             ("y - x =n= 1e14 + 0.75", "1e14"), ("y - x =n= 1e14 + 0.1", "1e14"), ("y - 1e-3*x =n= 1e12 + 1e-3", "1e12"),
