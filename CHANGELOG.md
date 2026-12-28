@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-28
+
+In short:
+
+- **OpenGAMS refuses more programs that GAMS refuses**, instead of calculating with wrong or missing data. Run your programs again after the update.
+- **MANAGE-WB** runs from the data step through 2016 for 110 of the 140 countries and regions of its GTAP 9 data. It uses the SAM and the settings that you chose, or stops with a message. Two scenarios can run at the same time (`-j 2`).
+- **Displays, listings and GDX files** look as in GAMS. Programs that read this output may have to be adapted.
+- **Damaged data files** stop with a clear message, and **Ctrl-C** ends a solve at once.
+
 ### Programs that are refused now
 
-OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.1 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
+OpenGAMS ran some programs that GAMS refuses, and could report `1 Optimal` with a wrong number. It now follows the GAMS documentation. **If you used 0.4.2 or earlier, run your programs again**: one that stops with a message below may have given wrong results, one that still runs gives the same results as before, except for the changes at the end of this section. Each message has the line and the symbol, and most say what to write instead.
 
 - **Indices of another set or in another order** (`Domain violation for 'f': it is declared over 'i', but 'j' is used here`, GAMS errors 171 and 148): labels that did not fit counted as 0. This is checked in the whole text, also in parts that are never executed. A subset, an alias, `*` and `$onUni` work as before.
 - **Data that were never given** (`Parameter 'a' is declared, but has no values at this point`, errors 141 and 66) counted as 0. Often the declaration lost its data to a comma in the text without quotes: `Scalar price of steel, in dollars / 5 /`. As in GAMS, an assignment counts from its place in the text on, even if it is not executed, and `$onImplicitAssign` turns the check off. `Table t(i,j);` only declares `t`; with a header line it has data, all 0.
@@ -50,7 +59,7 @@ The following changes can affect results without a diagnostic.
 
 ### Changed
 
-**Programs that read the output of 0.4.1 may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b`, the last pass of some `for` loops (see Added and Fixed) and the changes in the section above.
+**Programs that read the output of 0.4.2 or earlier may have to be adapted.** Values, solver results and the numbers in GDX files are the same, except for `option a(i,j:k)`, `option a > b`, the last pass of some `for` loops (see Added and Fixed) and the changes in the section above.
 
 - **`display` follows the layout of the GAMS User's Guide**:
   - `option decimals`, `option a:d` and `option a:d:r:c` count from their place in the program on. The last `option decimals` used to apply to all displays, and `a:d:r:c` had no effect.
@@ -110,9 +119,6 @@ The following changes can affect results without a diagnostic.
 - Expressions may be nested several hundred levels deep; what is deeper is an error with its line.
 - `(1*100).(1*100).(1*100).(1*100)` in data is an error and no longer fills the memory.
 - Data statements load faster: 100,000 records of a parameter take 2.3 instead of 11 seconds, because the preprocessor copied the text before every word.
-
-### Fixed
-
 - IPOPT now tries a stricter line search for constant-objective models when the usual attempt fails and `iterlim` is at least 1,000. For annual DNLP retries with limits of 200–999, MANAGE keeps the full iteration budget and can try up to 50 additional iterations within the original time limit. Fixes #119.
 - **Windows:** output that is closed early (`opengams library list | more`, then `q`) ends quietly instead of with `[Errno 22]`, and a port that another program holds is reported as such. Fixes #136.
 - **Ctrl-C during a solve** ends the program at once, also with HiGHS, SciPy, SCIP and asynchronous solves. With IPOPT it could crash Python or be ignored, and the other solvers went on until their time limit.
