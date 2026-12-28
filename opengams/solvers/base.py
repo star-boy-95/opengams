@@ -181,8 +181,9 @@ class InterruptibleLock(_thread.RLock):  # type: ignore[misc]
         nested = self._is_owned()  # type: ignore[attr-defined]
         try:
             deadline = lock_deadline.get()
-            while not self.acquire(timeout=max(0.0, min(0.2, deadline - time.perf_counter()))):
-                if time.perf_counter() >= deadline:
+            limited = deadline < float("inf")
+            while not self.acquire(timeout=max(0.0, min(0.2, deadline - time.perf_counter())) if limited else 0.2):
+                if limited and time.perf_counter() >= deadline:
                     raise TimeoutError
         except BaseException:  # Python 3.14 can raise it when the lock has just been acquired
             if self._is_owned() and not nested:  # type: ignore[attr-defined]

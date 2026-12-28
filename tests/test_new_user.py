@@ -75,6 +75,12 @@ class OutputTests(TempDirTest):
                 code, err = run_cli(*argv, "--port", port, "--no-open")
                 self.assertEqual(code, 2)
                 self.assertIn(f"Port {port} is already in use", err)
+        denied = PermissionError(errno.EACCES, "forbidden")
+        with mock.patch("opengams.studio.server.create_studio_server", side_effect=denied):
+            self.assertIn("forbidden", run_cli("studio", "--port", port, "--no-open")[1])  # such as port 80 on Linux
+        denied.winerror = 10013
+        with mock.patch("opengams.studio.server.create_studio_server", side_effect=denied):
+            self.assertIn(f"Port {port} is already in use or reserved by Windows", run_cli("studio", "--port", port, "--no-open")[1])
 
 
 class ClosedPipeTests(TempDirTest):
@@ -99,10 +105,8 @@ class ClosedPipeTests(TempDirTest):
         big = self.root / "big.gms"
         big.write_text("Set i / 1*20000 /;\nParameter p(i);\np(i) = ord(i);\nDisplay p;\n", encoding="utf-8")
         for unbuffered in ("", "1"):
-            for argv in (["run", str(big)], ["library", "show", "trnsport"], ["solvers", "--json"]):
+            for argv in (["run", str(big)], ["library", "show", "trnsport"], ["library", "list"], ["solvers"], ["check", str(big)]):
                 self.assertEqual(self.run_closed("-m", "opengams", *argv, unbuffered=unbuffered), (1, ""), argv)
-        # several short lines, which stay in the buffer until the command ends
-        self.assertEqual(self.run_closed("-m", "opengams", "library", "list"), (1, ""))
 
     def test_another_closed_pipe_is_an_error(self) -> None:
         for exc in (BrokenPipeError(errno.EPIPE, "Broken pipe"), OSError(errno.EINVAL, "Invalid argument")):
@@ -117,13 +121,26 @@ class ClosedPipeTests(TempDirTest):
             def flush(self) -> None:
                 raise self.error
 
-        for platform, error, expected in (
-            (sys.platform, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
-            (sys.platform, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
-            ("win32", OSError(errno.EINVAL, "Invalid"), (2, "OpenGAMS Error: [Errno 22] Invalid\n")),
+            def fileno(self) -> int:
+                return self.fd
+
+        read_end, pipe = os.pipe()
+        self.addCleanup(os.close, read_end)
+        self.addCleanup(os.close, pipe)
+        report = os.open(self.root / "report.txt", os.O_WRONLY | os.O_CREAT)
+        self.addCleanup(os.close, report)
+        invalid = (2, "OpenGAMS Error: [Errno 22] Invalid\n")
+        for platform, fd, error, expected in (
+            (sys.platform, pipe, BrokenPipeError(errno.EPIPE, "Broken pipe"), (1, "")),
+            (sys.platform, report, OSError(errno.ENOSPC, "No space left"), (2, "OpenGAMS Error: [Errno 28] No space left\n")),
+            ("win32", pipe, OSError(errno.EINVAL, "Invalid"), (1, "")),
+            ("win32", report, OSError(errno.EINVAL, "Invalid"), invalid),
+            ("linux", pipe, OSError(errno.EINVAL, "Invalid"), invalid),
         ):
             stream = Broken()
             stream.error = error
+            stream.fd = os.dup(fd)  # the command points it to the null device
+            self.addCleanup(os.close, stream.fd)
             err = io.StringIO()
             with (
                 mock.patch.object(sys, "platform", platform),

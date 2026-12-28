@@ -169,9 +169,13 @@ class ProofTests(unittest.TestCase):
 
     def test_rounding_the_targets_counts_against_the_tolerance(self):
         # In floats, 3*x misses 1e12 by 1/16384. At a weight of 100 that costs 3.7e-7, and at 1 too little to count.
-        source = "Variables x, z; Equation o; o.. z =e= {}*sqr(3*x - 1e12); Model m /all/; Solve m using NLP min z;"
-        self.assertIsNone(self.at(source.format(100)))
-        self.assertIsNotNone(self.at(source.format(1)))
+        for weight, accepted in ((100, False), (1, True)):
+            problem = instantiate(f"Variables x, z; Equation o; o.. z =e= {weight}*sqr(3*x - 1e12); Model m /all/; "
+                                  "option iterlim = 0; Solve m using NLP min z;")
+            values = {"x": 1e12 / 3}
+            point = SolveResult("ipopt", SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL,
+                                primal=[values.get(v.symbol, 0.0) for v in problem.variables])
+            self.assertEqual(confirm.confirm_result(problem, point, 0.0) is not None, accepted)
 
     def test_a_retry_waits_for_another_solve_only_within_the_time_limit(self):
         problem = instantiate("Variables z,x; Equation e; e.. z =e= sqr(x-3); Model m /all/; solve m using nlp min z;")

@@ -75,7 +75,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Run MANAGE runner tests
-        run: python -m unittest tests.test_manage_runner -v
+        run: python -m unittest tests.test_manage_runner tests.test_new_user -v
 
   test-ipopt:
     name: Test with IPOPT
