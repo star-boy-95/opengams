@@ -223,23 +223,24 @@ def _needed_rows(
     """Leave out all inequalities without which the point stays stationary, and fit the prices again. None if that fails.
 
     An idle row next to a binding one can take a share of the price, and so of the curvature, or even all of it. So only rows
-    that bind for sure count, and of these with a rest of slack only those that are needed.
+    without slack but rounding count, and of these the ones that are less tight than another one only if they are needed.
     """
     x = result.primal
     grads = {eq.row: eq.all_slopes(x) for eq in problem.equations if eq.sense != EqSense.FREE}
     terms = _terms_that_move(problem, x, grads)
-    idle, slack = set(), []
+    idle, rooms = set(), []
     for eq in problem.equations:
         if eq.sense not in (EqSense.EQ, EqSense.FREE):
             residual, size = exact_residual(eq, x), terms[eq.row]  # exact, as a total on both sides can hide a slack
             if residual is None:
                 return None
-            room = float(residual if eq.sense == EqSense.GE else -residual)  # a row that is just violated binds for sure
+            room = float(residual if eq.sense == EqSense.GE else -residual)  # below 0 if the row is violated by rounding
             # With a slack of 5e-7 in x >= 1 + 0.01*sqr(v), v can move by 0.007. IPOPT itself stops 1e-13 short
             if room > max(1e-12 * min(1.0, size), 4 * math.ulp(size)):
                 idle.add(eq.row)
-            elif room > 0:
-                slack.append((room / size, eq.row))
+            else:
+                rooms.append((room / (size or 1.0), eq.row))
+    slack = [pair for pair in rooms if pair[0] > min(rooms)[0]]
 
     def without(rows: set[int]) -> Optional[tuple[OptimizationProblem, SolveResult]]:
         if time.perf_counter() >= deadline:
