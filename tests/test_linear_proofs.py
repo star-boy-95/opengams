@@ -386,6 +386,22 @@ class IntegerSolutionTests(unittest.TestCase):
                 self.assertEqual(run.result.primal[run.problem.objective_col], best)
                 self.assertEqual(run.result.equation_levels[0], 0)
 
+    @unittest.skipUnless(is_available("scipy"), "needs SciPy")
+    def test_unrelated_balances_do_not_stop_the_recovery_of_costs(self):
+        text = ("Integer Variables x,y; x.lo=-1e10; y.lo=-1e10; x.up=1e10; y.up=1e10; Positive Variables u,v;"
+                "Variable z,t; Equations o,d,c,h,g; o.. z =e= 6*x + 20*y; d.. x =g= 8; c.. y =g= 1; h.. u + v =e= 1;"
+                "g.. 13*t =e= 123456789; Model m /all/; Solve m using mip minimizing z;")
+        answer = run_gams(text, solver="scipy").solves[-1].result
+        self.assertEqual((answer.model_status, answer.objective_value), (OPTIMAL, 68))
+
+    @unittest.skipUnless(is_available("highs"), "needs HiGHS")
+    def test_unrelated_balances_cost_the_second_solve_no_time(self):
+        text = ("Set i /i1*i600/; Integer Variables n,k; n.lo=-1e7; n.up=1e7; k.lo=-1e7; k.up=1e7; Positive Variable x(i);"
+                "Variables z,t; Equations o,d(i),c,g,h; o.. z =e= 4*n + 6*k; g.. n =g= 5; h.. k =g= 4; c.. 13*t =e= 123456789;"
+                "d(i).. 10*x(i) + x(i++1) + x(i++17) + x(i++41) + x(i++97) =e= 0; Model m /all/; m.reslim=3;"
+                "Solve m using mip minimizing z;")
+        self.assertEqual(run_gams(text, solver="highs").solves[-1].result.objective_value, 44)
+
     def check_unchanged(self, text, solver, result):
         """A residual within tolerance or a rejected challenger can leave an inherited error."""
         with mock.patch("opengams.solvers.duality._Claim.recheck", lambda claim, highs: claim.result):

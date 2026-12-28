@@ -640,36 +640,54 @@ class _Claim:
         return False
 
     def defined_cost(self) -> SolveResult:
-        """Recover costs lost to cancellation at wide bounds, only where the integers determine the continuous levels."""
+        """Recover costs lost to cancellation at wide bounds, only where the integers determine what the costs depend on."""
         point = self.result.primal
         if self.goal in self.integers or any(point[j] != round(point[j]) for j in self.integers):
             return self.result
         if not any(NEAR < abs(ends[j]) < INF for ends in (self.low, self.high) for j in self.integers):
             return self.result
-        if not any(eq.sense == EqSense.EQ and abs(math.fsum([-eq.rhs, *(c * point[j] for j, c in eq.linear_coeffs.items())])) > 1e-9
-                   for eq in self.used):
+        # The equations that lead from the objective to the integers. An unrelated balance must not cost time.
+        users: dict[int, list[int]] = {}
+        for n, eq in enumerate(self.used):
+            if eq.sense == EqSense.EQ:
+                for j in eq.linear_coeffs.keys() - self.integers:
+                    users.setdefault(j, []).append(n)
+        linked, queue, found = {self.goal}, [self.goal], set()
+        while queue:
+            for n in users.get(queue.pop(), ()):
+                if n not in found:
+                    found.add(n)
+                    new = self.used[n].linear_coeffs.keys() - self.integers - linked
+                    linked |= new
+                    queue.extend(new)
+        if not any(abs(math.fsum([-eq.rhs, *(c * point[j] for j, c in eq.linear_coeffs.items())])) > 1e-9
+                   for eq in (self.used[n] for n in found)):
             return self.result
         rows = [({j: c for j, c in line.items() if j not in self.integers},
                  -const - sum(c * int(point[j]) for j, c in line.items() if j in self.integers))
-                for sense, (const, line) in self.cuts if sense == EqSense.EQ]
-        values = _solve_exactly(rows, self.deadline, first=False)
+                for const, line in (self.cuts[n][1] for n in sorted(found))]
+        now = time.perf_counter()
+        values = _solve_exactly(rows, now + min(BRIEF, (self.stop - now) / 10), first=False)
         # A missing pivot leaves a free choice. Do not assign an arbitrary value to it.
-        if not values or self.goal not in values or any(line.keys() - values.keys() for line, _ in rows):
+        if not values or linked - values.keys():
             return self.result
         cost = float(values[self.goal])
-        if abs(cost - point[self.goal]) <= 1e-9:
+        if abs(cost - point[self.goal]) <= 1e-9 or any(
+                self.low[j] > -INF and v < as_written(self.low[j]) or self.high[j] < INF and v > as_written(self.high[j])
+                for j, v in values.items()):
             return self.result
-        self.x = [values[j] if j in values else as_written(v) for j, v in enumerate(point)]
-        if any(lo > -INF and v < as_written(lo) or hi < INF and v > as_written(hi) for v, lo, hi in zip(self.x, self.low, self.high)):
-            return self.result
-        for sense, (const, line) in self.cuts:
-            error = const + sum(c * self.x[j] for j, c in line.items())
+        levels = self.result.equation_levels.copy()
+        for eq, (sense, (const, line)) in zip(self.used, self.cuts):
+            if linked.isdisjoint(line):
+                continue
+            error = const + sum(c * values.get(j, as_written(point[j])) for j, c in line.items())
             if error and (sense == EqSense.EQ or not _has_valid_sign(sense, -error)):
                 return self.result
-        self.result = replace(self.result, equation_levels=self.result.equation_levels.copy())
-        if self.result.best_bound == point[self.goal]:
-            self.result.best_bound = cost
-        self.apply()
+            if levels:
+                levels[eq.row] = float(error + as_written(eq.rhs))
+        primal = [float(values[j]) if j in values else v for j, v in enumerate(point)]
+        bound = cost if self.result.best_bound == point[self.goal] else self.result.best_bound
+        self.result = replace(self.result, primal=primal, objective_value=cost, equation_levels=levels, best_bound=bound)
         return self.result
 
     def recheck(self, highs: SolverBackend) -> SolveResult:
@@ -682,7 +700,6 @@ class _Claim:
             return original
         large = self.large_numbers()
         if large:
-            self.deadline = self.stop
             original = self.defined_cost()
         # Count extra work only if it changes the answer.
         result = self.result = replace(original)
