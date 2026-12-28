@@ -536,6 +536,9 @@ class Checker:
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
             return
+        # Python can construct output names dynamically. Connect can write an entire
+        # container. Only execution can check subsequent labels against those sets.
+        self.changed_sets.update(name for name, symbol in self.symbols.items() if symbol.kind == "set")
         # Implicit outputs can supply the domain of a listed output.
         body = stmt.block.body.lower()
         for name in body.replace("'", " ").replace('"', " ").split():
@@ -690,7 +693,10 @@ class Checker:
         if symbol is None or symbol.domain is None or not ref.indices and (not symbol.domain or bare or symbol.kind == "set"):
             return
         found: list[tuple[list[str], str]] = []  # per position the sets that restrict it, and the index as written
+        literals = []
         for arg in ref.indices:
+            if isinstance(arg.expr, ast.StringLit):
+                literals.append((len(found), arg.expr.value))
             here = self._restricted(arg)
             if here is None:
                 return
@@ -703,12 +709,10 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
-        if len(ref.indices) == len(declared):
-            for arg, domain in zip(ref.indices, declared):
-                root = self._root(domain)
-                if (isinstance(arg.expr, ast.StringLit) and root != UNIVERSE and root not in self.changed_sets
-                        and root in self.symbols):
-                    self.labels.setdefault(self.position, []).append((ref.name, root, fold_label(arg.expr.value), ref.line))
+        for offset, label in literals:
+            root = self._root(declared[offset])
+            if root != UNIVERSE and root not in self.changed_sets and root in self.symbols:
+                self.labels.setdefault(self.position, []).append((ref.name, root, fold_label(label), ref.line))
         for (sets, index), wanted in zip(found, declared):
             if self._any_fits(sets, wanted):
                 continue

@@ -147,6 +147,18 @@ class NoDataTests(Case):
                      "e.. x=e=p('b'); Model m /all/; solve m using lp min x;\n$onMulti\nSet i /b/;",
                      "error 170", line=2)
 
+    def test_literal_after_multidimensional_index(self):
+        self.refused("Set i/a,b/, j/c,d/, k/x,y/, map(i,j)/a.c/; Parameter p(i,j,k)/a.c.x 7/; Scalar r;\n"
+                     "r=sum(map,p(map,'bad'));\n$onMulti\nSet k/bad/;", "error 170", "'bad'", line=2)
+
+    def test_labels_after_runtime_set_changes(self):
+        head = "Set u /a,b/, i(u), s(u) /a/; Parameter p(i); "
+        for change in ("i(u)=yes;", "loop(u, i(u)=yes;);", "option i<s;", "option s>=i;", "option i(s);"):
+            with self.subTest(change=change):
+                self.assertEqual(self.values(head + change + " p('a')=5;", "p"), {("a",): 5})
+        for option in ("clear", "kill"):
+            self.refused("Set i /a/; Parameter p(i);\n" + f"option {option}=i;\np('a')=5;", "Domain violation", line=3)
+
     def test_comma_in_the_text(self):
         self.refused("Scalar price of steel, in dollars / 5 /, b;\nb = price;", "'price'", "comma")
 
@@ -994,6 +1006,14 @@ class EmbeddedCodeTests(Case):
 
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
+
+    def test_implicit_set_outputs_change_the_domain(self):
+        for declaration in ("i(u)", "i(*)", "i /x/"):
+            for end in ("endEmbeddedCode", "pauseEmbeddedCode"):
+                source = (f"Set u /a,b/; Set {declaration}; Parameter p(i);\nembeddedCode Python:\n"
+                          f"gams.set('i', ['a','b'])\n{end}\np('a')=5;")
+                with self.subTest(declaration=declaration, end=end):
+                    self.assertEqual(self.values(source, "p"), {("a",): 5})
 
     def test_execution_time_output_cannot_define_its_domain(self):
         for outputs in ("", "q", "q p"):

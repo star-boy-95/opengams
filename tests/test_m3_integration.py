@@ -215,6 +215,17 @@ class CompileTimeLoadTests(DataCase):
 
 
 class RuntimeLoadTests(DataCase):
+    def test_domain_labels_after_execution_time_loads(self):
+        head = "Set i; Parameter p(i);\n"
+        for action in ("execute_load 'data.gdx', i;", "execute_loaddc 'data.gdx', i;",
+                       "embeddedCode Connect:\n- GDXReader: {file: data.gdx, symbols: [{name: i}]}\n"
+                       "- GAMSWriter: {writeAll: True}\nendEmbeddedCode"):
+            with self.subTest(action=action):
+                ctx = self.run_gams(head + action + "\np('Seattle')=5;", allow_exec=True)
+                self.assertEqual(ctx.params["p"].get(("seattle",)), 5)
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+            self.run_gams(head + "execute_loadpoint 'data.gdx'; p('Seattle')=5;")
+
     def test_unlisted_load_does_not_make_every_set_a_domain_with_data(self):
         ctx = self.run_gams("Scalar a /1/; execute_unload 'only.gdx', a; Set i; Parameter p(i); "
                             "execute_load 'only.gdx'; execute_load 'data.gdx', i;")
