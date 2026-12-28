@@ -1,4 +1,3 @@
-import gc
 import math
 import random
 import unittest
@@ -14,19 +13,6 @@ from opengams.lang.runtime import GAMSRuntime
 
 
 class CNSEnclosureTests(unittest.TestCase):
-    def test_collection_restored_after_failed_cns_check(self):
-        row = ir.EquationIR(0, "e", (), ir.EqSense.EQ)
-        problem = ir.OptimizationProblem("m", ir.ProblemType.CNS, ir.ObjSense.MIN, "", -1, [], [row] * 1000)
-        enabled = gc.isenabled()
-        try:
-            with patch.object(ir.threading, "active_count", return_value=1):
-                for before in (True, False):
-                    (gc.enable if before else gc.disable)()
-                    self.assertIsNone(ir.complementarity_failures(problem, [0.0]))
-                    self.assertEqual(gc.isenabled(), before)
-        finally:
-            (gc.enable if enabled else gc.disable)()
-
     def test_tree_interval_matches_iterative_evaluation(self):
         a = NLBinOp("/", NLConst(1), NLConst(3))
         shared = a

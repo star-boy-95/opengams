@@ -9,6 +9,7 @@ nothing of an earlier run can still write.
 from __future__ import annotations
 
 import errno
+import gc
 import logging
 import logging.handlers
 import math
@@ -472,6 +473,7 @@ def _pack(exc: Exception) -> tuple[str, str, Any, bytes]:
 
 def _main(lock_path: str) -> None:
     """Run one function for the parent, in a process of its own."""
+    gc.set_threshold(200_000, 10, 10)  # as in cli.main
     lock = _lock(os.open(lock_path, os.O_RDWR))  # held until this process ends
     if lock is None:
         return

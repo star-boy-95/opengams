@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import gc
 import math
-import threading
 from collections import Counter
 from dataclasses import dataclass, field, replace
 from decimal import DefaultContext, DivisionByZero, InvalidOperation, Overflow, getcontext
@@ -995,19 +993,10 @@ def complementarity_failures(
     a matched row then needs F = 0, or F > 0 and x at its lower, or F < 0 and x at its upper bound. F is known as
     ``residual_interval``, all of which has to agree. A row that this does not settle fails with the amount 0.
     """
-    # Building the original trees triggers repeated scans of the whole model. Defer cyclic
-    # collection for this batch only when there are no other Python threads.
-    collect = (problem.problem_type == ProblemType.CNS and problem.num_eqs >= 1000
-               and threading.active_count() == 1 and gc.isenabled())
     try:
-        if collect:
-            gc.disable()
         return list(_failures(problem, x, tol))
     except (OpenGAMSError, ArithmeticError, ValueError):
         return None
-    finally:
-        if collect:
-            gc.enable()
 
 
 def is_undecided(problem: OptimizationProblem, x: Sequence[float]) -> bool:
