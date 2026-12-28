@@ -81,17 +81,15 @@ OpenGAMS checks your choices before the run starts. If one cannot be used, such 
 
 This table shows how far version 0.5.0 gets with the GTAP 9 data of the model: the data step and the baseline of 2015 and 2016, for all 140 countries and regions. "Runs" only means that every year was solved. The results were compared with GAMS for Ghana alone, and later years can still fail.
 
-<!-- Update the first two rows when ehcal gets its proof -->
-
 | Result | Number | Countries and regions (GTAP codes) |
 |---|---:|---|
-| Runs | 59 | ARE BEN BFA BHR BWA CHN CIV CMR COL CRI CZE DOM ECU FIN FRA GHA GIN GTM HND HUN IDN ISR JAM JPN KAZ KHM KWT LAO LTU LVA MAR MDG MLT MUS MWI NGA NIC NOR NPL PER PHL POL PRT PRY ROU RWA SEN SLV SVK SVN THA TUN TUR TWN TZA UGA URY ZAF ZMB |
-| Stops in the calibration of household demand (`ehcal`): OpenGAMS finds a solution, but cannot confirm it | 60 | ALB ARG ARM AUS AUT AZE BEL BGD BGR BLR BOL BRA BRN CAN CHE CHL CYP DEU DNK ESP EST ETH GBR GEO GRC HKG HRV IND IRL IRN ITA JOR KEN KGZ KOR LKA LUX MEX MNG MOZ MYS NAM NLD NZL OMN PAK PAN PRI QAT RUS SAU SGP SWE TGO TTO UKR USA VEN VNM ZWE |
-| Stops in the baseline: no solution found for 2015 | 1 | EGY |
+| Runs | 110 | ALB ARE ARG ARM AZE BEL BEN BFA BGD BGR BHR BLR BOL BRA BRN BWA CAN CHL CHN CIV CMR COL CRI CYP CZE DEU DNK DOM ECU ESP EST ETH FIN FRA GBR GEO GHA GIN GRC GTM HKG HND HRV HUN IDN IND IRL IRN ISR ITA JAM JOR JPN KAZ KHM KOR KWT LAO LKA LTU LUX LVA MAR MDG MEX MLT MNG MOZ MUS MWI MYS NAM NGA NIC NLD NOR NPL NZL OMN PAK PER PHL POL PRI PRT PRY QAT ROU RUS RWA SAU SEN SGP SLV SVK SVN SWE TGO THA TTO TUN TWN TZA UGA UKR URY VNM ZAF ZMB ZWE |
+| Stops in the baseline: in the first year, one of the solves has more free variables than equations | 5 | AUS AUT CHE TUR USA |
+| Stops in the baseline: no solution confirmed for a year | 5 | EGY (2015), KEN KGZ PAN VEN (2016) |
 | No population projections in the data of the model, which only has them for single countries | 19 | XAC XCA XCB XEA XEC XEE XEF XER XNA XNF XOC XSA XSC XSE XSM XSU XTW XWF XWS |
 | No income elasticities in the data of the model: the data step divides by zero | 1 | XCF |
 
-Kenya, Kyrgyzstan and Venezuela may need more than the calibration. In a test with an unfinished version that got past it, they stopped in 2016. In Kenya and Kyrgyzstan, the government deficit of that year is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year.
+In Kenya and Kyrgyzstan, the government deficit of 2016 is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year. In Panama, a solve ends at its time limit, so the result can depend on the computer.
 
 If a solve stops the run, the message gives the solver's final report and the largest equation gap, if one was measured. The gap is in the units of that equation. A local search can miss a solution because of the starting values. Check the inputs and starting values before drawing conclusions about the data.
 
