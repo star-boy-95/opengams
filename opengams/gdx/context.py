@@ -80,7 +80,6 @@ def store(
         target.domain = ["*"] * symbol.dim
         target.domain_inferred = True
     if isinstance(target, SetSymbol):
-        target.data_dimension = symbol.dim
         if replace:
             target.clear()
         for key, text in data:

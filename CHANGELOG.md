@@ -13,10 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Under `$onMultiR`, a new variable data list or table now replaces earlier values, including rows and attributes omitted from the new data.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
 - Data lists now accept values inside tuples, including variable levels. Complete inner values end at the newline. Inner factors multiply without a switch. Use `$onEmbedded` to multiply them by an outer value or join set texts with spaces.
-- At compile time, `gams.set` infers the dimension of a symbol declared without a domain from its first record. For an undeclared dimension, `[('a','red')]` now means a two-label key. Write `[(('a',),'red')]` or declare `Set i(*)` to attach text to a single label. Clearing records preserves the dimension.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
 - `$clear` resets compile-time data, including sets named through an alias, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
-- Setting `.prior` to infinity relaxes the selected discrete variables in mixed-integer models. Continuous model types still reject discrete variables. Continuous variables reject `.prior`. Setting `.scale` never relaxes a discrete variable. Solvers still choose the branching order.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
 - Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
 - Redeclaring a parameter without data in a later runtime call now keeps its assigned value instead of applying the same override again.
@@ -26,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Before the first solve, equation bounds now reflect the equation type. For example, an `=l=` equation starts with a lower bound of `-INF` and an upper bound of zero. Explicit zero bounds are preserved, including those declared before the equation definition.
 - Without a symbol list, `execute_load` and `execute_loaddc` now leave data unchanged and log a reminder to list the symbols.
 - Runtime loads now reject aliases, protected external inputs and sets used as domains of symbols with data. Implicit sets such as `i` in `p(i<)` no longer gain members at execution time.
-- A self-declared set such as `Set i(i)` now rejects out-of-domain labels, including when it follows `Set i(*)`. This redeclaration no longer reports a circular domain.
+- A self-declared set such as `Set i(i)` now rejects out-of-domain labels, including when it follows `Set i` or `Set i(*)`. This redeclaration no longer reports a circular domain.
 
 ## [0.6.0] - 2026-12-28
 

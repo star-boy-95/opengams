@@ -872,64 +872,6 @@ class ExecuteTests(DataCase):
 
 
 class EmbeddedCodeTests(DataCase):
-    def test_scalar_value_tuples(self):
-        ctx = self.run_gams("Parameter p /5/, q; Variable v;\n$onEmbeddedCode Python:\n"
-                            "recs=list(gams.get('p',valueFormat=ValueFormat.TUPLE,recordFormat=RecordFormat.TUPLE))\n"
-                            "gams.set('q',recs)\ngams.set('v',[((1.,0.,0.,10.,1.),)])\n$offEmbeddedCode q v",
-                            allow_exec=True)
-        self.assertEqual(ctx.params["q"].get(()), 5)
-        self.assertEqual(ctx.vars["v"].upper[()], 10)
-
-    def test_write_after_emptying_keeps_dimension(self):
-        for src in ("Set p /a/;\n$clear p", "Set p;\n$onEmbeddedCode Python:\ngams.set('p',[])\n$offEmbeddedCode p"):
-            ctx = self.run_gams(src + "\n$onEmbeddedCode Python:\ngams.set('p',[('a','b')])\n$offEmbeddedCode p",
-                                allow_exec=True)
-            self.assertEqual(ctx.sets["p"].element_descs, {("a",): "b"})
-        ctx = self.run_gams("Set k /a,b/, p /a/; p(k)=no;\nembeddedCode Python:\ngams.set('p',[('a','b')])\n"
-                            "endEmbeddedCode p\nScalar r; r=sum(k$p(k),1);", allow_exec=True)
-        self.assertEqual(ctx.params["r"].get(()), 1)
-        with self.assertRaises(OpenGAMSError):
-            self.run_gams("Parameter p /0/;\n$onMultiR\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n"
-                          "$offEmbeddedCode p", allow_exec=True)
-
-    def test_execution_uses_declared_dimension(self):
-        block = "\nembeddedCode Python:\ngams.set('q',[('b',7)])\nendEmbeddedCode q"
-        ctx = self.run_gams("Table t(*,*)\n    B   c\na       2;\nParameter q(*);" + block, allow_exec=True)
-        self.assertEqual(ctx.params["q"].get(("b",)), 7)
-        with self.assertRaisesRegex(OpenGAMSError, "scalar|numeric value"):
-            self.run_gams("Parameter q;" + block, allow_exec=True)
-
-    def test_integer_label_indexes_are_unsupported(self):
-        with self.assertRaisesRegex(OpenGAMSError, "integer label indexes"):
-            self.run_gams("Set k /u,v/; Set i;\n$onEmbeddedCode Python:\ngams.set('i',[(1,2)])\n$offEmbeddedCode i",
-                          allow_exec=True)
-
-    def test_flat_pair_in_unknown_set_is_two_keys(self):
-        ctx = self.run_gams("Set pairs;\n$onEmbeddedCode Python:\ngams.set('pairs', [('a','b')])\n$offEmbeddedCode pairs",
-                            allow_exec=True)
-        self.assertEqual(ctx.sets["pairs"].elements, [("a", "b")])
-
-    def test_set_used_as_domain_keeps_text(self):
-        for start, end in (("$onEmbeddedCode", "$offEmbeddedCode"), ("embeddedCode", "endEmbeddedCode")):
-            ctx = self.run_gams(f"Set i; Parameter p(i);\n{start} Python:\ngams.set('i', [('a','first')])\n{end} i\n",
-                                allow_exec=True)
-            self.assertEqual(ctx.sets["i"].element_descs, {("a",): "first"})
-
-    def test_inferred_dimensions_and_projection(self):
-        ctx = self.run_gams("Parameter p; Set j, pairs;\n$onEmbeddedCode Python:\n"
-                            "gams.set('p', [('a','b',3), ('c','d',4)])\ngams.set('pairs', [(('a','b'),'pair')])\n"
-                            "$offEmbeddedCode j<p.dim2\n", allow_exec=True)
-        self.assertEqual(ctx.params["p"].values, {("a", "b"): 3, ("c", "d"): 4})
-        self.assertEqual(ctx.sets["j"].members_1d(), ["b", "d"])
-        self.assertEqual(ctx.sets["pairs"].element_descs, {("a", "b"): "pair"})
-        with self.assertRaises(OpenGAMSError):
-            self.run_gams("Scalar p;\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n$offEmbeddedCode p", allow_exec=True)
-
-    def test_separate_python_sections_do_not_share_names(self):
-        with self.assertRaisesRegex(OpenGAMSError, "Writer.*not defined"):
-            self.run_gams("Scalar r /1/;\n$onEmbeddedCode Python:\nclass Writer:\n    def save(self): gams.set('r',[3])\n"
-                          "$offEmbeddedCode\nembeddedCode Python:\nWriter().save()\nendEmbeddedCode", allow_exec=True)
-
     def test_compile_time_reads_and_writes_symbols(self):
         ctx = self.run_gams(
             "Set i; Set tag(*), pair(*,i); Scalar big;\n$gdxin data.gdx\n$load i\n$gdxin\n"

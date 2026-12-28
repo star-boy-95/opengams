@@ -413,7 +413,7 @@ class Evaluator:
             if symbol.has_initial_data or symbol.always_scalar or symbol.values:
                 return
             symbol.is_scalar = False
-        elif symbol.data_dimension is not None if isinstance(symbol, SetSymbol) else symbol.always_scalar or any(symbol.fields()):
+        elif symbol.elements if isinstance(symbol, SetSymbol) else symbol.always_scalar or any(symbol.fields()):
             return
         symbol.domain = ["*"] * dim
         symbol.domain_inferred = True
@@ -572,7 +572,7 @@ class Evaluator:
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
-        if attr not in FIELD_NAMES and attr not in DERIVED_ATTRS and not (attr == "prior" and kind == "variable"):
+        if attr not in FIELD_NAMES and attr not in DERIVED_ATTRS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {kind} {name!r}", line)
         build = self.record_key(ref, symbol, sc)
         if attr in DERIVED_ATTRS:
@@ -580,8 +580,8 @@ class Evaluator:
         if attr in ("lo", "up") and kind == "variable":
             which = attr == "up"
             return lambda f: symbol.effective_bounds(key)[which] if None not in (key := build(f)) else 0.0
-        values = symbol.source_field(attr, line) if isinstance(symbol, VarSymbol) else getattr(symbol, FIELD_NAMES[attr])
-        if attr in ("scale", "prior"):
+        values: Field = getattr(symbol, FIELD_NAMES[attr])
+        if attr == "scale":
             return lambda f: values[build(f)]
 
         def level(f: Frame) -> float:
@@ -1179,7 +1179,7 @@ class Evaluator:
             else:
                 raise EvaluationError(
                     f"Cannot assign directly to variable {name!r}; use {name}.l, .lo, .up, .fx, or .m", line)
-        if not plain and attr not in FIELD_NAMES and (attr not in ("prior", "fx") or not isinstance(symbol, VarSymbol)):
+        if not plain and attr not in FIELD_NAMES and (attr != "fx" or not isinstance(symbol, VarSymbol)):
             kind = "variable" if isinstance(symbol, VarSymbol) else "equation"
             raise EvaluationError(f"Unknown {kind} attribute '.{attr}' on {name!r}", line)
 
@@ -1231,7 +1231,7 @@ class Evaluator:
             return update
         blanket = self._blanket(stmt.expr, symbol, conds, domain, plan)
         targets = [symbol.lower, symbol.upper, symbol.level] if attr == "fx" else [
-            symbol.source_field(attr or "", line) if isinstance(symbol, VarSymbol) else getattr(symbol, FIELD_NAMES[attr or ""])]
+            getattr(symbol, FIELD_NAMES[attr or ""])]
         written = symbol.written.get(attr) if isinstance(symbol, EqSymbol) else None
 
         def store(f: Frame) -> None:

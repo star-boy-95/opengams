@@ -120,13 +120,11 @@ class KeepTest(Routes):
         python = ("gams.epsAsZero = False\ndb = gams.ws.add_database_from_gdx('few.gdx')\n"
                   "for n in ('i', 'o', 'oo'): gams.set(n, [(r.key(0), r.text) for r in db[n]])\n"
                   "gams.set('p', [(r.key(0), r.value) for r in db['p']])\nfor n in ('s', 'z'): gams.set(n, [r.value for r in db[n]])\n")
-        # Only compile-time gams.set infers a two-dimensional key from a flat pair.
-        compile_python = python.replace("(r.key(0), r.text)", "((r.key(0),), r.text)")
         routes = [
             ("Connect", few, f"{READER}embeddedCode Connect:\n{connect}endEmbeddedCode\n"),
             ("$ Connect", few, f"{READER}$onEmbeddedCode Connect:\n{connect}$offEmbeddedCode\n"),
             ("gams.set", few, f"{READER}embeddedCode Python:\n{python}endEmbeddedCode {' '.join(few)}\n"),
-            ("$ gams.set", few, f"{READER}$onEmbeddedCode Python:\n{compile_python}$offEmbeddedCode {' '.join(few)}\n"),
+            ("$ gams.set", few, f"{READER}$onEmbeddedCode Python:\n{python}$offEmbeddedCode {' '.join(few)}\n"),
         ]
         for file in ("all.gdx", "all.json"):
             opened = f"{declared}$gdxin {file}\n"

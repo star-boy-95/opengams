@@ -291,8 +291,7 @@ class TableTests(Case):
 
 
 class DataListTests(Case):
-    def test_unclear_replacements_and_factors(self):
-        self.refused("Set i /a/;\n$onMultiR\nSet i /a.b/;", "dimension")
+    def test_outer_variable_factor_requires_switch(self):
         self.refused("Variable x(*) / (a 1,b 2).l 3 /;", "$onEmbedded")
 
     def test_embedded_values_are_not_label_positions(self):
@@ -725,12 +724,6 @@ class AttributeDataTests(Case):
             self.assertEqual(tuple(ctx.params[n].get(()) for n in "ab"), expected)
             self.assertEqual(ctx.eqs["e"].marginal, {})
 
-    def test_priority_relaxes_only_later_solves(self):
-        solve = "solve m using mip max z;"
-        source = ("Binary Variable x; Variable z; Equations obj, cap; obj.. z =e= x; cap.. x =l= .5; "
-                  f"Model m /all/; {solve} x.prior=inf; {solve} x.prior=2; {solve}")
-        self.assertEqual([s.result.objective_value for s in self.run_source(source).solves], [0, 0.5, 0])
-
     def test_late_types_do_not_depend_on_trailing_data(self):
         for tail in ("", "Scalar t /1/;"):
             ctx = self.run_source("Variable x; Equation w; Scalars a,b,c; a=w.lo; b=w.up; c=x.lo; "
@@ -1061,38 +1054,7 @@ class AttributeDataTests(Case):
         self.refused(head + "Variable Table x(i)\n   l   red\na  1   2;", "attribute", "red", line=4)
         self.refused(head + "Variable x(i);\nTable x(i,i)\n   a\na  1;", "'x' is declared as one", "attributes")
         self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
-
-    def test_priority_requires_discrete_variable(self):
-        self.assertEqual(self.value("Integer Variable b /prior 2/; Scalar r; r=b.prior;"), 2)
-        self.all_refused(["Variable x /prior 3/;", "Variable x; x.prior=3;", "Variable x; display x.prior;",
-                          "Variable x; Scalar r; r=x.prior;"], ".prior", "discrete")
-        self.refused("Binary Variable x /prior 2,scale 5/;", ".prior", ".scale")
-        self.refused("Equation e /prior 1/;", "attribute")
-
-    def test_priority_does_not_change_model_class(self):
-        src = ("Binary Variable x; Variable z; Equations a,b; a.. z=e=x; b.. x=l=.5; Model m /all/; "
-               "x.prior=inf; solve m using ")
-        for kind in ("lp", "nlp", "qcp", "dnlp"):
-            with self.subTest(kind=kind):
-                self.refused(src + kind + " max z;", "discrete variable")
-        for kind in ("cns", "mcp"):
-            self.refused("Binary Variable x; Equation b; b.. x=e=.5; Model m /b.x/; "
-                         f"x.prior=inf; solve m using {kind};", "discrete variable")
-        ctx = self.run_source(src.replace("=inf", "=-inf") + "rmip max z;")
-        self.assertEqual(ctx.solves[0].result.objective_value, 0.5)
-
-    def test_scale_never_relaxes_a_binary(self):
-        source = ("Binary Variable x; Variable z; Equations a,b; a.. z=e=x; b.. x=l=.5; Model m /all/; "
-                  "x.scale=inf; Scalar r; r=x.prior; solve m using mip max z;")
-        ctx = self.run_source(source)
-        self.assertEqual(ctx.params["r"].get(()), 1)
-        self.assertEqual(ctx.solves[0].result.objective_value, 0)
-
-    def test_infinite_priority_relaxes_just_one_column(self):
-        source = ("Set i /a,b/; Binary Variable x(i); Variable z; Equation obj, cap(i); "
-                  "obj.. z =e= sum(i,x(i)); cap(i).. x(i) =l= 0.5; Model m /all/; "
-                  "x.prior('a') = inf; x.prior('b') = 2; Solve m using mip max z;")
-        self.assertAlmostEqual(self.run_source(source).solves[0].result.objective_value, 0.5)
+        self.refused("Integer Variable b / prior 2 /;", ".prior", line=1)
 
     def test_uel_not_supported(self):
         self.refused("Set i /a,b/; Parameter r(i); r(i)=i.uel;", ".uel")

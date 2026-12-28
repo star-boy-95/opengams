@@ -1740,7 +1740,6 @@ class Preprocessor:
             old = () if replace else table.content(name) or ()
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
-        table.dimensions.setdefault(name, symbol.dim)
         table.store(name, records, replace)
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
