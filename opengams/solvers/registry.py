@@ -863,24 +863,24 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
 def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
     """A linear equation that no point comes near to, even one as far outside the bounds as a solver may accept."""
     ranges = [(v.lower - max(1e-5, 1e-8 * abs(v.lower)), v.upper + max(1e-5, 1e-8 * abs(v.upper))) for v in problem.variables]
-
-    def misses(eq: EquationIR, low: float, high: float, size: float) -> bool:
-        gap = max(low if eq.sense != EqSense.GE else -math.inf, -high if eq.sense != EqSense.LE else -math.inf)
-        return gap > 1e-6 * max(1.0, size)
-
     for eq in problem.equations:
         if eq.nl_node is not None or eq.nl_eval is not None or eq.sense == EqSense.FREE:
             continue
         ends = [sorted((c * ranges[col][0], c * ranges[col][1])) for col, c in eq.linear_coeffs.items()]
         low, high = sum(a for a, _ in ends) - eq.rhs, sum(b for _, b in ends) - eq.rhs
-        size = max([abs(eq.rhs), *(min(abs(a), abs(b)) for a, b in ends)])
-        if not misses(eq, low, high, size):
+        tol = 1e-6 * max([1.0, abs(eq.rhs), *(min(abs(a), abs(b)) for a, b in ends)])
+        gap = max(low if eq.sense != EqSense.GE else -math.inf, -high if eq.sense != EqSense.LE else -math.inf)
+        if not tol < gap < math.inf:
             continue
         # Collecting the terms may have lost a small one next to a large one, so the equation as written has to agree.
         # One look at an equation of ordinary size: the time for it grows with the square of the length.
         written = eq.exact() if eq.exact is not None else None
-        agrees = written is None or len(_post_order(written)) <= 1000 and misses(eq, *precise_interval(written, ranges), size)
-        return eq.full_name if agrees else None
+        if written is None:
+            return eq.full_name
+        if len(_post_order(written)) > 1000:
+            return None
+        same = all(a == b or abs(a - b) <= 0.1 * tol for a, b in zip(precise_interval(written, ranges), (low, high)))
+        return eq.full_name if same else None
     return None
 
 
