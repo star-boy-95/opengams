@@ -318,14 +318,22 @@ class Checker:
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-") and n not in item.pairs
                 symbol = self.symbols.get(name)
+                if n in item.pairs:
+                    if symbol is None or symbol.kind != "equation":
+                        raise EvaluationError(f"{name!r} is matched with a variable, but is not a declared equation", item.line)
+                    for variable in item.pairs[n]:
+                        if variable not in self.symbols or self.symbols[variable].kind != "variable":
+                            raise EvaluationError(f"Equation {name!r} is matched with {variable!r}, which is not a variable", item.line)
                 if name == "all" and (symbol is None or symbol.kind != "equation"):
                     names = [n for n, s in self.symbols.items() if s.kind == "equation"]
                 elif name in self.models and (symbol is None or symbol.kind != "equation"):
                     other = self.models[name]
                     names, model.known = other.equations, model.known and other.known
                     model.variables |= other.variables
-                else:
+                elif symbol is not None and symbol.kind == "equation":
                     names = [name]
+                else:
+                    raise EvaluationError(f"Model {item.name!r}: {name!r} is not a declared equation or model (GAMS error 140)", item.line)
                 for equation in names:
                     if remove:
                         equations.pop(equation, None)
@@ -459,14 +467,19 @@ class Checker:
 
     def _PutStmt(self, stmt: ast.PutStmt) -> None:
         self.expression(stmt.cond)
-        for _, items in stmt.files:
+        self.expression(stmt.utility, bare=True)
+        for name, items in stmt.files:
+            if name:
+                self._visible(name, stmt.line)
             for item in items:
                 for expr in (item.expr, item.width, item.decimals):
                     self.expression(expr, bare=True)
 
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
-            if kind == "project":
+            if kind == "format":
+                self._visible(name, stmt.line)
+            elif kind == "project":
                 self._visible(name, stmt.line)
                 self._visible(value[1], stmt.line)
                 # "<" and "<=" project onto the left side, ">" stores permutations there
@@ -474,6 +487,10 @@ class Checker:
             elif kind == "match" or name in ("clear", "kill") and isinstance(value, str):
                 target = name if kind == "match" else value.lower().partition(".")[0]
                 self._visible(target, stmt.line)
+                if kind == "match":
+                    for group in value:
+                        for index in group:
+                            self._visible(index, stmt.line)
                 if target in self.symbols or target in self.aliases:
                     self._assigned(target, stmt.line)
                     if kind != "match" and "." not in value:

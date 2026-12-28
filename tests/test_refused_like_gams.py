@@ -122,6 +122,20 @@ class NoDataTests(Case):
                 self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
                              "Domain violation", "'b'", "error 170", line=2)
 
+    def test_model_entries_must_be_declared_before_the_list(self):
+        for assignment in ("", "x.l=1;"):
+            for entry in ("e.x", "-e.x", "e", "all - e"):
+                self.refused(f"Variable x; {assignment}\nModel m /{entry}/;\nEquation e; e..x=e=7; solve m using mcp;",
+                             "'e'", "not a declared equation", line=2)
+            self.refused(f"Variable x; Equation e; e..x=g=1;\n{assignment}\nModel m /e.y/;\nVariable y;",
+                         "'y'", "not a variable", line=3)
+
+    def test_forward_names_in_options_and_output(self):
+        self.refused("Scalar r;\noption q:3;\nScalar q /1/;", "'q'", "error 140", line=2)
+        self.refused("Set i /a/, k(*,*);\noption k(i:j);\nSet j /b/;", "'j'", "error 140", line=2)
+        self.refused("Scalar r;\nput f 'hello';\nFile f /out.txt/;", "'f'", "error 140", line=2)
+        self.refused("Scalar r;\nr=m.modelstat;\nModel m /all/;", "'m'", "error 140", line=2)
+
     def test_order_of_references_and_declarations(self):
         self.refused("Scalar q,r;\nr=q;\nScalar q /5/;", "error 141", line=2)
         self.refused("Variable x;\nx.l=3;\nSet i /a/; Variable x(i);", "changes its dimension", line=3)

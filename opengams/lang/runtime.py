@@ -1956,12 +1956,8 @@ class GAMSRuntime:
 
     def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
         """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
-        if equation not in self.ctx.eqs:
-            raise EvaluationError(f"{equation!r} is matched with a variable, but is not a declared equation", line)
         esym = self.ctx.eqs[equation]
         for name in variables:
-            if name not in self.ctx.vars:
-                raise EvaluationError(f"Equation {equation!r} is matched with {name!r}, which is not a variable", line)
             vsym = self.ctx.vars[name]
             known = all(s.domain or s.always_scalar for s in (esym, vsym))
             if known and self.ctx.dimension(esym.domain) != self.ctx.dimension(vsym.domain):
