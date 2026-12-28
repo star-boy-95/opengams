@@ -8,7 +8,6 @@ import json
 import logging
 import math
 import os
-import re
 import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -2478,7 +2477,7 @@ class GAMSRuntime:
                 session = EmbeddedPython(
                     store, os.path.abspath(self.base_dir), scratch_dir(),
                     log=self._print, find_file=self._find_file, default_merge="merge",
-                    shared=self._python, dimension=self._stated_dimension, is_label=self._is_label,
+                    shared=self._python, dimension=self._stated_dimension, is_label=lambda label: fold_label(label) in self._labels,
                 )
             elif self._session is None:
                 raise OpenGAMSError("continueEmbeddedCode without a preceding pauseEmbeddedCode")
@@ -2508,18 +2507,6 @@ class GAMSRuntime:
         if self._dimensions is None:
             self._dimensions = Dimensions(self._program)
         return self._dimensions.find(name)
-
-    def _is_label(self, label: str) -> bool:
-        low = fold_label(label)
-        if low in self._labels or low in self.ctx.first_labels:
-            return True
-        # Rows and columns without values are in no list of labels
-        lines, statements = self._program.source.split("\n"), self._program.statements
-        word = re.compile(rf"(?<![\w+-]){re.escape(low)}(?![\w+-])", re.IGNORECASE)
-        return any(
-            isinstance(stmt, ast.TableDecl) and any(
-                word.search(line) for line in lines[stmt.line:after.line - 1 if after else None])
-            for stmt, after in itertools.zip_longest(statements, statements[1:]))
 
     # ------------------------------------------------------------------
     # Assignments, Loops, Displays
