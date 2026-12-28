@@ -65,7 +65,7 @@ class Checker:
         self.models: dict[str, Model] = {}
         self.acronyms = set(ctx.acronyms)
         self.definitions: dict[str, ast.EqDef] = {}
-        self.given = {name.lower() for name in provided} | set(ctx.assigned)
+        self.given = {name.lower() for name in provided}
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
                            for item in stmt.items if item.initial_attrs)
@@ -76,7 +76,7 @@ class Checker:
         self.dynamic: set[str] = set()
         # An implicit GAMSWriter output might supply any symbol, but cannot prove a domain is in use.
         self.populated = self.loaded | self.given
-        self.external: set[str] = set()
+        self.external = set(ctx.external_inputs)
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one
         self.loops: list[list[str]] = []  # controlling sets of the loops around the statement
@@ -87,9 +87,11 @@ class Checker:
 
     def _start_from(self, ctx: ExecutionContext) -> None:
         """What earlier programs of the same runtime left."""
+        self.given.update(ctx.assigned)
         for name, a_set in ctx.sets.items():
             self.symbols[name] = Symbol("set", None)
             if a_set.elements:
+                self.populated.add(name)
                 self.given.add(name)
         for name, a_set in ctx.sets.items():
             self.symbols[name].domain = self._components(a_set.domain) if a_set.domain else (
@@ -97,10 +99,14 @@ class Checker:
         for name, parameter in ctx.params.items():
             scalar = parameter.always_scalar or parameter.is_scalar and bool(parameter.values)
             self.symbols[name] = Symbol("parameter", self._components(parameter.domain) if parameter.domain or scalar else None)
+            if parameter.values:
+                self.populated.add(name)
             if parameter.has_initial_data or parameter.values:
                 self.given.add(name)
         for kind, table in (("variable", ctx.vars), ("equation", ctx.eqs)):
             for name, item in table.items():
+                if any(item.fields()):
+                    self.populated.add(name)
                 known = item.domain or item.always_scalar
                 self.symbols[name] = Symbol(kind, self._components(item.domain) if known else None)
                 self.given.add(name)
@@ -108,6 +114,7 @@ class Checker:
             if equation.definition is not None:
                 self.definitions[name] = equation.definition
         for symbols in (ctx.sets, ctx.params, ctx.vars, ctx.eqs):
+            self.over.update((name, item.domain) for name, item in symbols.items() if item.domain)
             self.fills.update((name, [item.domain[n] for n in item.implicit_domains if n < len(item.domain)])
                               for name, item in symbols.items() if item.implicit_domains)
         for name in ctx.models:
@@ -459,6 +466,8 @@ class Checker:
                 self._visible(target, stmt.line)
                 if target in self.symbols or target in self.aliases:
                     self._assigned(target, stmt.line)
+                    if kind != "match" and "." not in value:
+                        self.populated.discard(self._root(target))
 
     def _GdxStmt(self, stmt: ast.GdxStmt) -> None:
         self.expression(stmt.cond)

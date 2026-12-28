@@ -24,6 +24,7 @@ from opengams.errors import EvaluationError, LexError, NotSupportedError, OpenGA
 from opengams.gdx.binary import GdxFile, write_gdx
 from opengams.gdx.ogdx import load_ogdx
 from opengams.gdx.model import EPS, NA, UNDF, GdxSymbol, is_eps, is_na
+from opengams.lang.runtime import GAMSRuntime
 from opengams.lang.external import fix_case, ignore_case
 from opengams.lang.preprocessor import preprocess_gams
 from opengams.studio.server import handle_export_request, handle_run_request
@@ -212,6 +213,22 @@ class RuntimeLoadTests(DataCase):
         ctx = self.run_gams("Scalar a /1/; execute_unload 'only.gdx', a; Set i; Parameter p(i); "
                             "execute_load 'only.gdx'; execute_load 'data.gdx', i;")
         self.assertIn(("topeka",), ctx.sets["i"].elements)
+
+    def test_empty_domains_can_be_reloaded(self):
+        for declaration in ("Parameter p(i) /old 1/; option clear=p;", "Parameter p(i); option kill=p;",
+                            "$onEmpty\nParameter p(i) / /;"):
+            ctx = self.run_gams("Set i /old/;\n" + declaration + "\nexecute_load 'data.gdx', i;")
+            self.assertIn(("topeka",), ctx.sets["i"].elements)
+
+    def test_restricted_targets_across_runs(self):
+        runtime = GAMSRuntime(base_dir=self.dir)
+        runtime.run_source("Set i /old/; Parameter p(i) /old 1/;\n$onExternalInput\nScalar s /2/;")
+        with self.assertRaisesRegex(OpenGAMSError, "domain of 'p'"):
+            runtime.run_source("execute_load 'data.gdx', i;")
+        with self.assertRaisesRegex(OpenGAMSError, "protected external input"):
+            runtime.run_source("execute_load 'data.gdx', s;")
+        runtime.run_source("option clear=p;")
+        runtime.run_source("execute_load 'data.gdx', i;")
 
     def test_restricted_targets(self):  # load15
         for load in ("execute_load", "execute_loaddc"):

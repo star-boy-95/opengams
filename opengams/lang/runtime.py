@@ -277,6 +277,7 @@ class ExecutionContext:
     aliases: dict[str, str] = field(default_factory=dict)  # alias -> canonical set name
     params: dict[str, ParamSymbol] = field(default_factory=dict)
     initial_params: dict[str, ParamSymbol] = field(default_factory=dict)
+    external_inputs: set[str] = field(default_factory=set)
     assigned: set[str] = field(default_factory=set)  # sets and parameters changed by statements
     applied_overrides: set[str] = field(default_factory=set)
     unknown_param_overrides: list[str] = field(default_factory=list)
@@ -558,6 +559,7 @@ class GAMSRuntime:
                         self._exec_stmt(stmt, env={})
                 while self._pending:
                     self._store_load(self._pending.pop())
+                self.ctx.external_inputs.update(checker.external)
                 if self.param_overrides:
                     self._apply_overrides(program)
                 for stmt in executable:
