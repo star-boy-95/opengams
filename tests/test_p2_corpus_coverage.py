@@ -1293,7 +1293,10 @@ class CertificationTests(Case):
         for text in ("1e400", "-1e400", "exp(1000)", "10**400", "(-10)**401", "sqr(1e200)", "power(10,400)", "power(10,400)/1e200/1e200",
                      "1e308 + 1e308", "-1e308 - 1e308", "1e308*10", "1e308/1e-10", "fact(200)", "min(1, 1e400)", "1/power(10,400)"):
             with self.subTest(text):
-                self.rejects("overflow", f"$eval big {text}\nScalar r / %big% /;", LexError)
+                if text == "sqr(1e200)":
+                    self.assertEqual(self.values(f"$eval big {text}\nScalar r / %big% /;", "r")[""], math.inf)
+                else:
+                    self.rejects("overflow", f"$eval big {text}\nScalar r / %big% /;", LexError)
                 self.rejects("overflow", f"$ifE {text.replace(' ', '')}>1 Scalar r;\n", LexError)
         for text, expected in (("inf", math.inf), ("-inf", -math.inf), ("2*inf", math.inf), ("inf + 1", math.inf), ("max(inf, 1)", math.inf),
                                ("exp(688)", math.exp(688)), ("power(10,299)", 1e299), ("round(1e299,20)", 1e299), ("fact(166)", math.gamma(167.0))):

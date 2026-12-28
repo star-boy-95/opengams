@@ -1117,6 +1117,14 @@ class Eval(Base):
     def test_several_scalars(self):
         self.assertEqual(log("Scalars a /2/\n  b 'bee' /3/;\n$eval c a*b\n$log %c%\n"), ["6"])
 
+    def test_eval_overflow(self):
+        self.assertEqual(log("$eval a 1e200*1e200\n$eval b -1e200*1e200\n"
+                             "$eval c 1e200*1e200-1e200*1e200\n$log %a% %b% %c%"), ["+INF -INF UNDF"])
+
+    def test_eval_quoted_expressions(self):
+        self.assertEqual(log("""$eval a '-0.9' $eval b "ceil( -0.9 )" $eval c 'floor(-0.9)'
+$log %a% %b% %c%"""), ["-0.9 0 -1"])
+
     def test_eval_scopes(self):
         root = self.tmp(child="$eval s 1+1\n$evallocal l 1+1\n$evalglobal g 1+1\n$include grand\n",
                         grand="$log %s% %l% %g%\n")

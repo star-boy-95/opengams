@@ -838,10 +838,16 @@ class Preprocessor:
         variable, expression = _take_word(text[end:])
         if not re.fullmatch(r"[A-Za-z_]\w*", variable) or not expression.strip():
             self._fail(f"${name} needs a variable name and an expression")
-        expression = expression.rstrip()
+        expression = expression.strip()
+        rest = ""
+        quoted = expression.startswith(("'", '"'))
+        if quoted:
+            expression, rest = _take_word(expression)
         unknown: list[str] = []
         value, pos = self._run_expr(expression, unknown)
-        rest = expression[pos:].strip()
+        if quoted and expression[pos:].strip():
+            self._fail(f"Invalid compile-time expression {expression!r}")
+        rest = rest or expression[pos:].strip()
         if unknown:
             self._assume(f"${name} {variable}: {'; '.join(unknown)}")
             target[variable.lower()] = f"({expression[:pos].strip()})"
@@ -870,7 +876,7 @@ class Preprocessor:
         """
         pending = [m for m in _UNRESOLVED_ENV.finditer(text) if self._mentioned(m[1])]
         masked = _UNRESOLVED_ENV.sub(lambda m: "0" * len(m[0]) if self._mentioned(m[1]) else m[0], text)
-        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random)
+        parser = CTExpr(masked, self._lookup_into(unknown), embedded, rng=self.random, dollar_eval=not embedded)
         try:
             value = parser.evaluate()
         except CTExprError as exc:
