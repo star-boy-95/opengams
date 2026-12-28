@@ -18,6 +18,9 @@
 | P2 | 0.3.0 | Test on public GAMS models; see the [corpus sweep](CORPUS_SWEEP.md) | [#20](https://github.com/star-boy-95/opengams/issues/20) |
 | P3 | 0.3.0 | `MINLP`, `MIQCP`, asynchronous solves, GAMS Connect | [#21](https://github.com/star-boy-95/opengams/issues/21) |
 | Public release | 0.4.0 | SCIP and Clarabel, more functions and syntax, tutorials, PyPI | [#44](https://github.com/star-boy-95/opengams/issues/44)–[#55](https://github.com/star-boy-95/opengams/issues/55) |
+| Corrections | 0.4.2 | Wrong optima of integer models with large numbers; HiGHS on Python 3.10 | [#132](https://github.com/star-boy-95/opengams/pull/132), [#130](https://github.com/star-boy-95/opengams/pull/130) |
+| M8 | 0.5.0 | Measure where the time goes; faster checks, GDX and reports; scenarios at the same time (`manage run -j`); most [speed targets](#m8-speed-of-050) were missed | [#88](https://github.com/star-boy-95/opengams/issues/88), [#90](https://github.com/star-boy-95/opengams/issues/90), [#91](https://github.com/star-boy-95/opengams/issues/91) |
+| Corrections | 0.5.0 | MANAGE uses the SAM and the settings you chose, or refuses to start; output as in GAMS; damaged data files; Python equations that follow the data; Ctrl+C; MANAGE-WB through 2016 for [110 of 140 regions](MANAGE_GUIDE.md#which-countries-run) | [#127](https://github.com/star-boy-95/opengams/pull/127), [#128](https://github.com/star-boy-95/opengams/pull/128), [#122](https://github.com/star-boy-95/opengams/pull/122), [#125](https://github.com/star-boy-95/opengams/pull/125), [#126](https://github.com/star-boy-95/opengams/pull/126), [#129](https://github.com/star-boy-95/opengams/pull/129), [#141](https://github.com/star-boy-95/opengams/pull/141) |
 
 [#22](https://github.com/star-boy-95/opengams/issues/22) is the tracking issue of these milestones. The [changelog](../CHANGELOG.md) lists all changes.
 
@@ -25,8 +28,6 @@
 
 | Release | Content | Issues |
 |---|---|---|
-| 0.4.2 | Before 0.5.0: wrong optima of integer models with large numbers; HiGHS on Python 3.10 | [#132](https://github.com/star-boy-95/opengams/pull/132), [#130](https://github.com/star-boy-95/opengams/pull/130) |
-| 0.5.0 | With M8: MANAGE uses the SAM and the settings you chose, or refuses to start; output as in GAMS; damaged data files; Python equations that follow the data; Ctrl+C | [#127](https://github.com/star-boy-95/opengams/pull/127), [#128](https://github.com/star-boy-95/opengams/pull/128), [#122](https://github.com/star-boy-95/opengams/pull/122), [#125](https://github.com/star-boy-95/opengams/pull/125), [#126](https://github.com/star-boy-95/opengams/pull/126) |
 | 0.5.1 | Optima of nonlinear models with very small or very large numbers, and the other known faults of the solvers | [#116](https://github.com/star-boy-95/opengams/issues/116), [#123](https://github.com/star-boy-95/opengams/pull/123) |
 
 ## Next: speed, and OpenGAMS in the browser
@@ -35,7 +36,6 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 
 | Milestone | Planned for | Content | Issues |
 |---|---|---|---|
-| M8 | 0.5.0 | Measure where the time goes; faster checks, GDX and reports; scenarios at the same time (`manage run -j`) | [#88](https://github.com/star-boy-95/opengams/issues/88), [#90](https://github.com/star-boy-95/opengams/issues/90), [#91](https://github.com/star-boy-95/opengams/issues/91) |
 | M9 | 0.6.0 | Reuse the equations of one year for the next | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#94](https://github.com/star-boy-95/opengams/issues/94) |
 | M10 | 0.7.0 | Optional core in the language Rust: GDX, derivatives, calls to IPOPT | [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98) |
 | M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
@@ -43,15 +43,16 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 
 The Rust core stays optional: `pip install opengams` will still work without it. No milestone may weaken the checks of the results.
 
-### M8: the speed targets were missed
+### M8: speed of 0.5.0
 
-The targets for 0.5.0 were 75 seconds for the baseline of MANAGE-WB, and 4 minutes (Mac) or 8 minutes (Linux) for the whole suite: data, baseline and the scenarios `none` and `numtest`. **Version 0.5.0 does not reach them.**
+The targets for 0.5.0 were 75 seconds for the baseline of MANAGE-WB, and 4 minutes (Mac) or 8 minutes (Linux) for the whole suite: data, baseline and the scenarios `none` and `numtest`. **The baseline takes more than three times its target. The whole suite reaches the Linux target only with two scenarios at the same time (`-j 2`).** One after the other, 0.5.0 is as fast as 0.4.1.
 
-| | Target | Reached in 0.5.0 |
-|---|---:|---:|
-| Baseline 2015–2050 | 75 s | measured before the release |
-| Whole suite, Mac | 4 min | measured before the release |
-| Whole suite, Linux | 8 min | measured before the release |
+| Ghana, on a Linux server with 16 processor cores | Target | 0.4.1 | 0.5.0 | 0.5.0 with `-j 2` |
+|---|---:|---:|---:|---:|
+| Baseline 2015–2050 | 1 min 15 s | 4 min 3 s | 4 min 6 s | 4 min 13 s |
+| Whole suite | 8 min | 10 min 23 s | 10 min 23 s | 7 min 19 s |
+
+Each time is one run. All three runs give the same numbers in the result files. The Mac was not measured for this release.
 
 The [profiling page](PROFILING.md#v04x-baseline-after-105) has the times before M8. The faster equation building of [#89](https://github.com/star-boy-95/opengams/issues/89) was tried and is not part of 0.5.0: in the test it saved 0.26% of the total time, and building the equations became slower.
 

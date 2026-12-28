@@ -330,7 +330,7 @@ The two zeros for `EPS` are the defaults of GAMS. `gams.get` shows `UNDF` as 1e3
     valueSubstitutions: {.nan: NA, UNDEF: UNDEF, EPS: EPS, INF: INF, -INF: -INF}
 ```
 
-- **OGDX files of OpenGAMS 0.4.1 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
+- **OGDX files of OpenGAMS 0.4.2 and older** hold less: `null` stands for both `NA` and `UNDF` and is read as `NA`. Acronyms are numbers (1e301 for the first, 2e301 for the second) and are assumed to be declared in the same order in the reading program; other numbers of 1e301 and more are an error, because these files do not tell them from acronyms. `EPS` in variables and equations, bounds of equations, `.scale` and set texts are missing. Labels such as `Ä` were stored as `ä`.
 - **OGDX files of other programs** need every entry that OpenGAMS writes: `domain` and `elements`, `values` or `records` of each symbol, the `type` of a variable, and in each record `key` with `value`, or with `level` and `marginal`, and for variables `lower` and `upper`.
 
 ### GAMS Connect
