@@ -2658,9 +2658,9 @@ def _tuple_values(
         factors = [str(part) for part in key if isinstance(part, _Embedded)]
         value = outer
         if factors:
-            # A single inner value completes an entry. Products require $onEmbedded.
-            if (outer is not None or len(factors) > 1) and row not in switches.embedded:
-                raise ParseError(f"Use $onEmbedded to combine multiple {kind} values", line)
+            # VARDAT04 multiplies inner factors alone without $onEmbedded.
+            if outer is not None and row not in switches.embedded:
+                raise ParseError(f"Use $onEmbedded to combine inner and outer {kind} values", line)
             key = tuple(part for part in key if not isinstance(part, _Embedded))
             value = 1.0
             for factor in factors:

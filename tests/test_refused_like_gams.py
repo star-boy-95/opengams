@@ -296,8 +296,18 @@ class DataListTests(Case):
         self.assertEqual(ctx.params["p"].values, {("a", "3"): 12, ("b", "3"): 16})
         ctx = self.run_source("Set i /x,y/; Parameter p(*,*) / ('value:1','value:2'):#i 5 /;")
         self.assertEqual(ctx.params["p"].values, {("value:1", "x"): 5, ("value:2", "y"): 5})
-        self.refused("Parameter p(*,*) / (a 2,b 3).(c 5) /;", "$onEmbedded")
+        self.refused("Parameter p(*,*) / (a 2,b 3).(c 5) 7 /;", "$onEmbedded")
         self.refused("Equation e(*,*) / 1.(a 2,b 3).l 5 /;", "$onEmbedded")
+
+    def test_inner_products_without_switch(self):
+        """GAMS test library vardat04 uses the same two inner factors for x.l and px without $onEmbedded."""
+        src = ("Set i /1*3/, j /a*c/;\n$set update (1 1,2 2,3 3).(a 1.1,b 1.2,c 1.3).l\n"
+               "Variable x(i,j) /%update%/; Parameter px(i,j,*) /%update%/; Equation e(i,j) /%update%/;")
+        ctx = self.run_source(src)
+        expected = {(str(i), j): i * factor for i in range(1, 4) for j, factor in zip("abc", (1.1, 1.2, 1.3))}
+        self.assertEqual(ctx.vars["x"].level, expected)
+        self.assertEqual(ctx.eqs["e"].level, expected)
+        self.assertEqual(ctx.params["px"].values, {(*key, "l"): value for key, value in expected.items()})
 
     def test_complete_inner_values_end_at_newline(self):
         ctx = self.run_source("$onEmbedded\nParameter p(*) / (a 2,b 3)\n c 7 /;\n"
@@ -1113,6 +1123,13 @@ class EmbeddedCodeTests(Case):
 
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
+
+    def test_implicit_output_checks_universe_and_membership(self):
+        head = "Set u /a,b/, i(u); Parameter p(i);\nembeddedCode Python:\n"
+        with self.assertRaisesRegex(OpenGAMSError, "unknown label 'fresh'"):
+            self.run_source(head + "gams.set('i',['fresh'])\nendEmbeddedCode")
+        with self.assertRaisesRegex(OpenGAMSError, "Domain violation"):
+            self.run_source(head + "gams.set('i',['a'])\nendEmbeddedCode\np('b')=5;")
 
     def test_implicit_set_outputs_change_the_domain(self):
         for declaration in ("i(u)", "i(*)", "i /x/"):
