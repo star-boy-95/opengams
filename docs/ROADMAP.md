@@ -31,7 +31,7 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 
 | Milestone | Planned for | Content | Issues |
 |---|---|---|---|
-| M9 | 0.6.0 | Reuse the equations of one year for the next | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#94](https://github.com/star-boy-95/opengams/issues/94) |
+| M9 | 0.6.0 | Faster years in MANAGE: first the exact check of each solution, which takes most of the time, then the building of the equations | [#150](https://github.com/star-boy-95/opengams/issues/150), [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#94](https://github.com/star-boy-95/opengams/issues/94) |
 | M10 | 0.7.0 | Optional core in the language Rust: GDX, derivatives, calls to IPOPT | [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98) |
 | M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
 | M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |

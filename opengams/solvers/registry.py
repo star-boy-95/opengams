@@ -31,7 +31,8 @@ from opengams.ir import (
     validate_problem,
     verify_primal_feasibility,
 )
-from opengams.lang.ad import extract_linear_var_from_nl
+from opengams.lang.ad import NLAbsent, extract_linear_var_from_nl
+from opengams.lang.precise import _post_order, precise_interval
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
@@ -859,6 +860,32 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
     return replace(problem, options={**problem.options, "iterlim": limit})
 
 
+def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
+    """A linear equation that no point comes near to, even one as far outside the bounds as a solver may accept."""
+    ranges = [(v.lower, v.upper) if v.lower == v.upper else
+              (v.lower - max(1e-5, 1e-8 * abs(v.lower)), v.upper + max(1e-5, 1e-8 * abs(v.upper))) for v in problem.variables]
+    for eq in problem.equations:
+        if eq.nl_node is not None or eq.nl_eval is not None or eq.sense == EqSense.FREE:
+            continue
+        ends = [sorted((c * ranges[col][0], c * ranges[col][1])) for col, c in eq.linear_coeffs.items()]
+        low, high = sum(a for a, _ in ends) - eq.rhs, sum(b for _, b in ends) - eq.rhs
+        tol = 1e-6 * max([1.0, abs(eq.rhs), *(min(abs(a), abs(b)) for a, b in ends)])
+        gap = max(low if eq.sense != EqSense.GE else -math.inf, -high if eq.sense != EqSense.LE else -math.inf)
+        if not tol < gap < math.inf:
+            continue
+        # Collecting the terms may have lost a small one next to a large one, so the equation as written has to agree.
+        # One look at an equation of ordinary size: the time for it grows with the square of the length.
+        written = eq.exact() if eq.exact is not None else None
+        if written is None:
+            return eq.full_name
+        nodes = _post_order(written)
+        if len(nodes) > 1000 or any(isinstance(node, NLAbsent) for node in nodes):  # a variable was lost
+            return None
+        same = all(a == b or abs(a - b) <= 0.1 * tol for a, b in zip(precise_interval(written, ranges), (low, high)))
+        return eq.full_name if same else None
+    return None
+
+
 class SolverRegistry:
     def __init__(self) -> None:
         self._solvers: dict[str, SolverBackend] = {}
@@ -1022,6 +1049,11 @@ class SolverRegistry:
         if broken:
             return SolveResult(
                 solver_name or "auto", SolveStatus.NORMAL_COMPLETION, ModelStatus.INFEASIBLE, message=broken)
+        # Options meant for IPOPT itself may let it move even fixed variables
+        provable = problem.problem_type in (ProblemType.NLP, ProblemType.DNLP) and "ipopt_options" not in problem.options
+        impossible = _impossible_row(problem) if provable else None
+        if impossible:  # IPOPT could go on up to iterlim, for nothing
+            problem = _refinement_limit(problem, "ipopt")
         # A small NLP has a second solver, so IPOPT gets its own default iteration limit before that one has a turn
         is_auto = not solver_name or solver_name.lower() == "auto"
         second_chance = (
@@ -1114,6 +1146,8 @@ class SolverRegistry:
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
             exact = again("mcp")
             result = exact if exact and exact.is_optimal else result
+        if impossible and not result.has_feasible_solution and "the model has no solution" not in result.message:
+            result.message += f"; the model has no solution: {impossible} cannot hold within the bounds of its variables"
         result.solve_time = time.perf_counter() - timer.started
         # The verdict on an MCP or CNS solution already rests on the equations as written
         certified = result.is_optimal and problem.problem_type in NO_OBJECTIVE_TYPES

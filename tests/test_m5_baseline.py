@@ -20,13 +20,18 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 from opengams import run_gams
 from opengams.gdx.exchange import open_data
-from opengams.ir import ModelStatus, SolveStatus, row_violations
+from opengams.ir import (
+    EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveStatus, VariableIR, row_violations,
+)
 from opengams.lang.runtime import GAMSRuntime
 from opengams.solvers.ipopt import IPOPTSolver
+from opengams.solvers.registry import SolverRegistry, solve_problem
 
 SOURCE = os.environ.get("OPENGAMS_MANAGE_WB_DIR", "")
 KIT = os.environ.get("OPENGAMS_MANAGE_KIT_DIR", "")
@@ -145,6 +150,39 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
         self.assertLessEqual(self.value(ctx, "scaled", "b"), 0.02 + 1e-6)
         for year in "123":
             self.assertEqual((self.value(ctx, "out", year), self.value(ctx, "stat", year)), (float(year), 1.0))
+
+    def test_model_without_a_solution_ends_at_the_default_limit_of_ipopt(self):
+        for row, impossible in (
+            ("x + y =e= 3", True), ("x + y =g= 3", True), ("-x - y =l= -3", True), ("x + y =l= 3", False),
+            ("x + y =e= 2", False), ("x + t =e= 3", False),
+            ("1e6*x =e= -0.00005", False),  # holds just outside the bound of x, where solvers accept points
+            ("x + 1e16 + 1 - 1e16 =e= 2", False),  # collecting the terms loses the 1
+            ("((1e22 + 1e6) - 1e22)*w + x =e= -0.00005", False),  # and here w, which holds just below 0
+            ("x + f =e= 3", True),
+        ):
+            text = (f"Variables z,t,f; Positive Variables x,y,w; x.up=1; y.up=1; f.fx=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y)+sqr(t);"
+                    f"e.. {row}; Model m /all/; m.iterlim=90000; Solve m using nlp minimizing z;")
+            limits = []
+            solve = SolverRegistry._solve
+
+            def spy(registry, problem, name):
+                limits.append(problem.options["iterlim"])
+                return solve(registry, problem, name)
+
+            with self.subTest(row), mock.patch.object(SolverRegistry, "_solve", spy):
+                result = run_gams(text, solver="ipopt" if IPOPTSolver().is_available() else "auglag").solves[-1].result
+                self.assertEqual(limits[0], 3000 if impossible else 90000)
+                self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
+                self.assertFalse(impossible and result.has_feasible_solution)
+
+        problem = OptimizationProblem(
+            "m", ProblemType.NLP, ObjSense.MIN, "z", 0, [VariableIR(0, "z", ()), VariableIR(1, "x", (), lower=0, upper=1)],
+            [EquationIR(0, "e", (), EqSense.EQ, linear_coeffs={1: 1.0}, rhs=3.0)], options={"iterlim": 90000})
+        for options, limit in (({}, 3000), ({"ipopt_options": {}}, 90000)):
+            with self.subTest(options), mock.patch.object(SolverRegistry, "_solve", side_effect=StopIteration) as solve:
+                with self.assertRaises(StopIteration):
+                    solve_problem(replace(problem, options={**problem.options, **options}), solver_name="ipopt")
+                self.assertEqual(solve.call_args.args[0].options["iterlim"], limit)
 
     def test_retry_loop_repeats_only_the_years_that_failed(self):
         # run.gms: loop(iter $ (solvestat or modelstat report a failure), solve ...) inside the loop over years
