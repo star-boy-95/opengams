@@ -279,6 +279,12 @@ class ContextStore:
     def names(self) -> list[str]:
         return symbol_names(self.ctx)
 
+    def check_embedded_labels(self, name: str, keys: Iterable[Key]) -> None:
+        """Execution-time gams.set cannot extend the universe."""
+        for label in dict.fromkeys(chain.from_iterable(keys)):
+            if fold_label(label) not in self.labels:
+                raise OpenGAMSError(f"gams.set('{name}'): unknown label {label!r} at execution time")
+
     def embedded_dimension(self, name: str) -> Optional[int]:
         """An unused declaration without a domain can still take its dimension from gams.set."""
         ctx = self.ctx

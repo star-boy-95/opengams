@@ -2446,10 +2446,6 @@ class GAMSRuntime:
 
             def written(item: LoadItem, kind: str, dim: Optional[int]) -> tuple[GdxSymbol, bool, bool]:
                 _, symbol, merge, check = staged[int(item.source)]
-                for key in symbol.records:
-                    for label in key:
-                        if fold_label(label) not in self._labels:
-                            raise OpenGAMSError(f"gams.set('{symbol.name}'): unknown label {label!r} at execution time")
                 return symbol, check == "checked", merge == "replace"
 
             self.store_all([LoadItem(write[0], str(n)) for n, write in enumerate(staged)], written, "embeddedCode")

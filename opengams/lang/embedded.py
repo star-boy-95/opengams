@@ -435,6 +435,9 @@ class ECGamsDatabase:
             records = dict(data._records())
         else:
             records = _parse_records(info, data, mapKeys)
+        check_labels = getattr(self._session.store, "check_embedded_labels", None)
+        if check_labels:
+            check_labels(info.name, records)
         if (self._session.default_merge if merge == MergeType.DEFAULT else merge) != MergeType.MERGE:
             self._session._written.pop(info.name.lower(), None)
         self._session.write(

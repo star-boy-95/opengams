@@ -867,6 +867,13 @@ class EmbeddedCodeTests(DataCase):
             self.run_gams("Parameter p /0/;\n$onMultiR\n$onEmbeddedCode Python:\ngams.set('p',[('a',1)])\n"
                           "$offEmbeddedCode p", allow_exec=True)
 
+    def test_execution_checks_mapped_labels(self):
+        src = ("Set known /a/; Parameter p;\nembeddedCode Python:\n"
+               "gams.set('p',[('raw',7)],mapKeys=lambda key: '{}')\nendEmbeddedCode p")
+        self.assertEqual(self.run_gams(src.format("A"), allow_exec=True).params["p"].get(("a",)), 7)
+        with self.assertRaisesRegex(OpenGAMSError, "unknown label 'other'"):
+            self.run_gams(src.format("other"), allow_exec=True)
+
     def test_execution_cannot_add_labels(self):
         with self.assertRaisesRegex(OpenGAMSError, "unknown label 'fresh'"):
             self.run_gams("Parameter p;\nembeddedCode Python:\ngams.set('p',[('fresh',7)])\nendEmbeddedCode p",
