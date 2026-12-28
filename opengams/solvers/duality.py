@@ -667,7 +667,7 @@ class _Claim:
             return self.result
         linked, queue = {self.goal}, [self.goal]
         while queue:
-            for j in self.used[source[queue.pop()]].linear_coeffs.keys() & source.keys() - linked:
+            for j in (self.used[source[queue.pop()]].linear_coeffs.keys() & source.keys()) - linked:
                 linked.add(j)
                 queue.append(j)
         values: dict[int, Fraction] = {}
