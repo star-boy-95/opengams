@@ -937,13 +937,13 @@ class EmbeddedCodeTests(Case):
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
 
-    def test_unlisted_output_defines_its_domain(self):
+    def test_execution_time_output_cannot_define_its_domain(self):
         for outputs in ("", "q", "q p"):
             with self.subTest(outputs):
                 source = ("Set i; Parameter p(i<); Scalar q;\nEmbeddedCode Python:\n"
                           "gams.set('P', [('a', 3), ('b', 5)])\ngams.set('q', [1])\n"
                           f"endEmbeddedCode {outputs}\nScalar r; r = sum(i, p(i)) + card(i);")
-                self.assertEqual(self.value(source), 10)
+                self.refused(source, "implicit set 'i'" if "p" in outputs else "Set 'i'")
 
     def test_implicit_loading_switched_off(self):
         off = "$offECImplicitLoad", "option ECImplicitLoad = off;"
@@ -1081,11 +1081,6 @@ class ImplicitSetTests(Case):
                        "Set i; Parameter p(i<);\nParameter p(i) / a 1, b 2 /;"):
             with self.subTest(source):
                 self.assertEqual(self.value(source + " Scalar r; r = card(i);"), 2)
-        for before, load in (("d(i<,j<)", "d"), ("d(i,j)", "d(i<,j<)")):  # an extension of OpenGAMS
-            with self.subTest(load):
-                self.assertEqual(self.value(
-                    "Set a / a1, a2 /, b / b1 /; Parameter q(a,b); q(a,b) = 1; execute_unload 'x', q=d;\n"
-                    f"Set i, j; Parameter {before}; execute_load 'x', {load};\nScalar r; r = 10*card(i) + sum((i,j), d(i,j));"), 22)
 
 
 if __name__ == "__main__":

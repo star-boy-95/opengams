@@ -2102,6 +2102,8 @@ class GAMSRuntime:
             return records, replace
 
         def entries(item: LoadItem) -> list[tuple[str, bool]]:
+            if not exact:  # GAMS execution-time loads never define implicit sets. Keep load_ogdx's API.
+                return []
             name = self.ctx.resolve_set_name(item.target)
             declared = next((table[name] for table in (self.ctx.sets, self.ctx.params, self.ctx.vars, self.ctx.eqs) if name in table), None)
             found = domain_entries(item, self._get_symbol_domain(name), getattr(declared, "implicit_domains", ()))
