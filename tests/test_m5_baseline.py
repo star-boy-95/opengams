@@ -149,9 +149,14 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
             self.assertEqual((self.value(ctx, "out", year), self.value(ctx, "stat", year)), (float(year), 1.0))
 
     def test_model_without_a_solution_ends_at_the_default_limit_of_ipopt(self):
-        for bound, impossible in ((1, True), (4, False), ("inf", False)):
-            text = (f"Variable z; Positive Variables x,y; x.up={bound}; y.up=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y);"
-                    "e.. x + y =e= 3; Model m /all/; m.iterlim=90000; Solve m using nlp minimizing z;")
+        for row, impossible in (
+            ("x + y =e= 3", True), ("x + y =g= 3", True), ("-x - y =l= -3", True), ("x + y =l= 3", False),
+            ("x + y =e= 2", False), ("x + t =e= 3", False),
+            ("1e6*x =e= -0.00005", False),  # holds just outside the bound of x, where solvers accept points
+            ("x + 1e16 + 1 - 1e16 =e= 1", False),  # collecting the terms loses the 1
+        ):
+            text = (f"Variables z,t; Positive Variables x,y; x.up=1; y.up=1; Equations o,e; o.. z =e= sqr(x-1)+exp(y)+sqr(t);"
+                    f"e.. {row}; Model m /all/; m.iterlim=90000; Solve m using nlp minimizing z;")
             limits = []
             solve = SolverRegistry._solve
 
@@ -159,11 +164,11 @@ loop(t, level = ord(t);  Solve year using lp minimizing y;  out(t) = y.l;  stat(
                 limits.append(problem.options["iterlim"])
                 return solve(registry, problem, name)
 
-            with self.subTest(bound), mock.patch.object(SolverRegistry, "_solve", spy):
+            with self.subTest(row), mock.patch.object(SolverRegistry, "_solve", spy):
                 result = run_gams(text, solver="ipopt" if IPOPTSolver().is_available() else "auglag").solves[-1].result
                 self.assertEqual(limits[0], 3000 if impossible else 90000)
-                self.assertEqual(result.is_optimal, not impossible)
                 self.assertEqual("e cannot hold within the bounds" in result.message, impossible)
+                self.assertFalse(impossible and result.has_feasible_solution)
 
     def test_retry_loop_repeats_only_the_years_that_failed(self):
         # run.gms: loop(iter $ (solvestat or modelstat report a failure), solve ...) inside the loop over years

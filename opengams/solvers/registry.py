@@ -32,6 +32,7 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.lang.ad import extract_linear_var_from_nl
+from opengams.lang.precise import precise_interval
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
@@ -860,16 +861,25 @@ def _refinement_limit(problem: OptimizationProblem, solver: str) -> Optimization
 
 
 def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
-    """A linear equation that no point within the bounds comes near to."""
+    """A linear equation that no point comes near to, even one as far outside the bounds as a solver may accept."""
+    ranges = [(v.lower - max(1e-5, 1e-8 * abs(v.lower)), v.upper + max(1e-5, 1e-8 * abs(v.upper))) for v in problem.variables]
+
+    def misses(eq: EquationIR, low: float, high: float, size: float) -> bool:
+        gap = max(low if eq.sense != EqSense.GE else -math.inf, -high if eq.sense != EqSense.LE else -math.inf)
+        return gap > 1e-6 * max(1.0, size)
+
     for eq in problem.equations:
         if eq.nl_node is not None or eq.nl_eval is not None or eq.sense == EqSense.FREE:
             continue
-        terms = [(-eq.rhs, -eq.rhs)] + [
-            (c * v.lower, c * v.upper) for v, c in ((problem.variables[col], c) for col, c in eq.linear_coeffs.items())]
-        for sense, sign in ((EqSense.LE, 1.0), (EqSense.GE, -1.0)):
-            ends = [min(sign * a, sign * b) for a, b in terms]  # the least that is left on the wrong side
-            if eq.sense in (sense, EqSense.EQ) and sum(ends) > 1e-6 * max(1.0, *map(abs, ends)):
-                return eq.full_name
+        ends = [sorted((c * ranges[col][0], c * ranges[col][1])) for col, c in eq.linear_coeffs.items()]
+        low, high = sum(a for a, _ in ends) - eq.rhs, sum(b for _, b in ends) - eq.rhs
+        size = max([abs(eq.rhs), *(min(abs(a), abs(b)) for a, b in ends)])
+        if not misses(eq, low, high, size):
+            continue
+        # Collecting the terms may have lost a small one next to a large one, so the equation as written has to agree
+        written = eq.exact() if eq.exact is not None else None
+        if written is None or misses(eq, *precise_interval(written, ranges), size):
+            return eq.full_name
     return None
 
 
@@ -1131,7 +1141,7 @@ class SolverRegistry:
         ):  # IPOPT only knows floats, while the built-in solver evaluates the equations as written
             exact = again("mcp")
             result = exact if exact and exact.is_optimal else result
-        if impossible and "the model has no solution" not in result.message:
+        if impossible and not result.has_feasible_solution and "the model has no solution" not in result.message:
             result.message += f"; the model has no solution: {impossible} cannot hold within the bounds of its variables"
         result.solve_time = time.perf_counter() - timer.started
         # The verdict on an MCP or CNS solution already rests on the equations as written
