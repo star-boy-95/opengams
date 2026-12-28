@@ -544,8 +544,7 @@ class _Claim:
         return x
 
     def fits(self, x: Sequence[float], moves: Mapping[int, float]) -> bool:
-        """Whether the rows still hold after ``moves`` led to x. Only what is certain counts, not the noise of large terms:
-        what the moves changed, and the exact value of rows that have only integers."""
+        """Whether x fits after rounding. Check what moved, integer rows, and flows a solver may have rounded away."""
         if any(not self.low[j] <= x[j] <= self.high[j] for j in moves if j in self.integers):
             return False
         for eq in self.used:
@@ -553,11 +552,16 @@ class _Claim:
             shift = math.fsum(c * moves[j] for j, c in line.items() if j in moves)
             only_integers = line.keys() <= self.integers
             if not shift and not only_integers:
-                continue
+                # The solver may have dropped the entire demand or rounded a switch to zero while keeping the flow.
+                missing = 0 < abs(eq.rhs) <= 1e-6 and not any(x[j] for j in line) and any(not x[j] for j in self.integers)
+                if not missing:
+                    capacity = max((abs(c) for j, c in line.items() if j in self.integers and not x[j]), default=0.0)
+                    if not capacity or not any(j not in self.integers and 0 < NEAR * abs(c) <= capacity for j, c in line.items()):
+                        continue
             error = math.fsum([-eq.rhs, *(c * x[j] for j, c in line.items())])
             if eq.sense != EqSense.EQ and _has_valid_sign(eq.sense, -error) or abs(error) <= 1e-15 * sum(abs(c * x[j]) for j, c in line.items()):
                 continue
-            violation: Union[float, Fraction] = min(abs(error), abs(shift))
+            violation: Union[float, Fraction] = min(abs(error), abs(shift)) if shift else abs(error)
             if only_integers:
                 constant, written = written_row(eq)
                 exact = constant + sum(c * int(x[j]) for j, c in written.items())
@@ -635,6 +639,39 @@ class _Claim:
                 return True
         return False
 
+    def defined_cost(self) -> SolveResult:
+        """Recover costs lost to cancellation at wide bounds, only where the integers determine the continuous levels."""
+        point = self.result.primal
+        if self.goal in self.integers or any(point[j] != round(point[j]) for j in self.integers):
+            return self.result
+        if not any(NEAR < abs(ends[j]) < INF for ends in (self.low, self.high) for j in self.integers):
+            return self.result
+        if not any(eq.sense == EqSense.EQ and abs(math.fsum([-eq.rhs, *(c * point[j] for j, c in eq.linear_coeffs.items())])) > 1e-9
+                   for eq in self.used):
+            return self.result
+        rows = [({j: c for j, c in line.items() if j not in self.integers},
+                 -const - sum(c * int(point[j]) for j, c in line.items() if j in self.integers))
+                for sense, (const, line) in self.cuts if sense == EqSense.EQ]
+        values = _solve_exactly(rows, self.deadline, first=False)
+        # A missing pivot leaves a free choice. Do not assign an arbitrary value to it.
+        if not values or self.goal not in values or any(line.keys() - values.keys() for line, _ in rows):
+            return self.result
+        cost = float(values[self.goal])
+        if abs(cost - point[self.goal]) <= 1e-9:
+            return self.result
+        self.x = [values[j] if j in values else as_written(v) for j, v in enumerate(point)]
+        if any(lo > -INF and v < as_written(lo) or hi < INF and v > as_written(hi) for v, lo, hi in zip(self.x, self.low, self.high)):
+            return self.result
+        for sense, (const, line) in self.cuts:
+            error = const + sum(c * self.x[j] for j, c in line.items())
+            if error and (sense == EqSense.EQ or not _has_valid_sign(sense, -error)):
+                return self.result
+        self.result = replace(self.result, equation_levels=self.result.equation_levels.copy())
+        if self.result.best_bound == point[self.goal]:
+            self.result.best_bound = cost
+        self.apply()
+        return self.result
+
     def recheck(self, highs: SolverBackend) -> SolveResult:
         """Keep the original verdict unless rounding disproves feasibility or a better point disproves optimality."""
         from opengams.solvers.mip import BranchAndBoundMIPSolver
@@ -643,6 +680,10 @@ class _Claim:
         self.stop = time.perf_counter() + float(self.problem.options.get("reslim", 60.0)) - original.solve_time  # type: ignore[arg-type]
         if time.perf_counter() >= self.stop:
             return original
+        large = self.large_numbers()
+        if large:
+            self.deadline = self.stop
+            original = self.defined_cost()
         # Count extra work only if it changes the answer.
         result = self.result = replace(original)
         value = result.primal[goal]
@@ -669,6 +710,8 @@ class _Claim:
             size = max(size, sum(abs(c * result.primal[j]) for j, c in eq.linear_coeffs.items() if j != goal) / abs(eq.linear_coeffs[goal]))
         material = max(tolerance, self.optcr * size)
         fake = not self.fits(rounded, moves) or abs(moves.get(goal, 0.0)) > material
+        # For tiny balances, the fixed LP itself may miss the entire demand within its tolerance.
+        disputed = fake and self.is_small and all(result.primal[j] == rounded[j] for j in self.integers)
         best = None
         interrupted = None
         if fake:
@@ -679,13 +722,13 @@ class _Claim:
                 if lp.solve_status in (SolveStatus.RESOURCE_INTERRUPT, SolveStatus.ITERATION_INTERRUPT):
                     interrupted = lp.solve_status
                 if lp.is_optimal:
-                    best = self.verified(lp, strict=False)
+                    best = self.verified(lp, strict=disputed)
                 # Without a point only a proof counts: a limit or the tolerance of the solver can also leave nothing.
                 fake = (abs(best[goal] - value) > material if best else
                         not lp.is_optimal and _Claim(fixed, lp, self.solve).is_infeasible())
             except (ArithmeticError, SolverError, ValueError):
                 fake = False
-        if self.large_numbers() and highs.is_available() and time.perf_counter() < self.stop:
+        if large and highs.is_available() and time.perf_counter() < self.stop:
             until = min(self.stop, time.perf_counter() + max(BRIEF, 2 * result.solve_time))
             self.deadline = until
             try:
@@ -704,7 +747,8 @@ class _Claim:
                         best = point
             except (Infeasible, ArithmeticError, SolverError, ValueError):
                 pass  # the narrowed model proves nothing
-        if not fake and (not best or self.sign * (value - best[goal]) <= tolerance):
+        unconfirmed = not fake and (not best or self.sign * (value - best[goal]) <= tolerance)
+        if unconfirmed and not disputed:
             return original
         proven = False
         if self.is_small:
@@ -720,6 +764,8 @@ class _Claim:
                     proven = proof.is_optimal and point[goal] == proof.objective_value
             except (ArithmeticError, SolverError, ValueError):
                 pass  # keep any point already verified
+        if unconfirmed and (not proven or not best or abs(best[goal] - value) <= 1e-9):
+            return original
         message = "Large numbers affected the integer solution. Use tighter bounds."
         if time.perf_counter() >= self.stop:
             interrupted = SolveStatus.RESOURCE_INTERRUPT
