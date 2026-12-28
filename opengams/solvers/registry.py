@@ -522,7 +522,7 @@ def _passes_joint_check(problem: OptimizationProblem, x: list[float], row: int, 
 def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline: float) -> bool:
     """Whether the objective falls from the point on along the constraints, where the curvature does not exclude it.
 
-    A better point alone is no evidence: it can lie behind a rise. So the way back to the point must be free of one.
+    A better point alone is no evidence: it can lie behind a rise or a gap. So the way back to the point must be free of both.
     """
     x = result.primal
     row, coef, _ = _find_eliminable_obj_eq(problem)
@@ -550,11 +550,22 @@ def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline:
         # Hold the largest component fixed so the correction cannot undo the step.
         return trial if _restore(binding, trial, [j for j in free if j != held], len(free) + 1, deadline) else None
 
+    goal = problem.objective_col
+
+    def gain(trial: list[float]) -> Optional[tuple[float, float]]:
+        """How much better the objective is than at the point, and the rounding in it. Exact, as a constant can hide a rise."""
+        point = trial[:]
+        point[goal] = x[goal]
+        residual = exact_residual(problem.equations[row], point)
+        slopes = problem.equations[row].all_slopes(point)
+        noise = 8 * sum(abs(a) * math.ulp(point[j]) for j, a in slopes.items() if j != goal) / abs(coef)
+        return None if residual is None else (sign * residual / coef, noise)
+
     start = moved({}, 0.0, free[0])
-    if start is None:
+    before = gain(start) if start else None
+    if before is None:
         return False
-    base = _objective(problem, start)
-    noise = 64 * math.ulp(base)
+    limit = STRICT_TOLERANCE * max(1.0, abs(_objective(problem, x)))
     for i in free:
         tangent, _ = _least_squares([float(i == j) for j in range(len(x))], normals)
         direction = {j: tangent[j] for j in free if abs(tangent[j]) > 1e-8}
@@ -564,15 +575,12 @@ def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline:
         reach = min((abs(x[j]) or 1.0) / abs(d) for j, d in direction.items())
         for side in (1, -1):
             for length in (0.5, 0.125, 0.03):
-                trial = moved(direction, side * length * reach, held)
-                if (trial is None or sign * (base - _objective(problem, trial)) <= STRICT_TOLERANCE * max(1.0, abs(base))
-                        or not _admissible_trial(problem, x, trial, row, coef)
-                        or not verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
-                    continue
-                for _ in range(40):
-                    length /= 2
-                    trial = moved(direction, side * length * reach, held)
-                    if trial is None or sign * (_objective(problem, trial) - base) > noise:
+                for halved in range(41):
+                    trial = moved(direction, side * length * reach / 2**halved, held)
+                    better = gain(trial) if trial else None
+                    if (trial is None or better is None or better[0] - before[0] <= (-better[1] - before[1] if halved else limit)
+                            or not _admissible_trial(problem, x, trial, row, coef)
+                            or not verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
                         break
                 else:
                     return True

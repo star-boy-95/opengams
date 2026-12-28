@@ -88,10 +88,12 @@ class BuiltinStoppingTests(unittest.TestCase):
         for bounds, equations in (
             ("x.l=1e8; x.lo=0; x.up=2e8;", "o.. z=e={}sqr(y)*(1-y); b.. y=e=sqr(x-1e8); c.. w=e=0;"),
             ("x.l=1e6; w.l=1; y.lo=-1e6; y.up=1e6;", "o.. z=e={}(sqr(y)-2*power(y,3)); b.. x+y=e=1e6; c.. w=g=sqr(y);"),
+            ("x.lo=0; x.up=1;", "o.. z=e=-1*{}sqr(y); b.. y=e=sqr(x); c.. y=g=0.25*x;"),
+            ("x.lo=-1; x.up=1;", "o.. z=e={}(sqr(y)*(1e-6-y)+1000)-({}1000); b.. y=e=sqr(x); c.. w=e=0;"),
         ):
             for sense, sign in (("min", ""), ("max", "-")):
                 with self.subTest(equations=equations, sense=sense):
-                    _, r = solve(f"Variables z,x,y,w; Equations o,b,c; {equations.format(sign)} {bounds} "
+                    _, r = solve(f"Variables z,x,y,w; Equations o,b,c; {equations.format(sign, sign)} {bounds} "
                                  f"Model m/all/; Solve m using nlp {sense} z;", "auglag")
                     self.assertTrue(r.is_optimal, r.message)
                     self.assertEqual(r.objective_value, 0)
