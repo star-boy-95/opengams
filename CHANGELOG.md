@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - Large CNS models in a loop, as in MANAGE, run faster: the whole Ghana suite with `-j 2` takes 5 min 22 s instead of 7 min 7 s on a Linux server, with the same numbers. The `opengams` command frees unused memory less often, so small models in long loops can need some megabytes more.
+- With NumPy, the equations of a large CNS solution are checked together. Only those that this does not settle are checked one by one as before. A year of MANAGE for Ghana takes about 11% less time.
 - A nonlinear model with a linear equation that cannot hold within the bounds of its variables has no solution. IPOPT now stops there after 3,000 iterations at most, and the message names the equation. MANAGE for Ghana saves about 50 seconds per run in its emissions model `m_ghginv`. The emission figures, which the report tells you not to use, change; all other results stay the same.
 
 ## [0.5.1] - 2026-12-28

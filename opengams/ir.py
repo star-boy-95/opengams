@@ -879,15 +879,57 @@ def without_large_offsets(
     return result
 
 
-def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False) -> Iterator[tuple[float, str]]:
+_Checks = Iterator[tuple[EquationIR, Interval | None]]
+
+
+def _square_failures(
+    problem: OptimizationProblem, x: Sequence[float], last_digit: bool = False, *, batch: bool = False,
+) -> Iterator[tuple[float, str]]:
     """What keeps x from solving a CNS. Bounds and equations hold to 1e-6, however large the numbers are."""
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
         if outside > STRICT_TOLERANCE:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
+    checks = _square_limits(problem, x, last_digit)
+    if batch and problem.num_eqs >= 1000 and _cns_decimal_context():
+        checks = _bulk_checks(problem, x, checks)
+    for eq, limits in checks:
+        if limits is None:
+            yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
+            continue
+        low, high = residual_interval(eq, x, accept=limits)
+        verdict = _settle((low, high), limits)
+        if verdict is None:
+            yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
+        elif not verdict:
+            gap = low if eq.sense == EqSense.LE else -high if eq.sense == EqSense.GE else max(low, -high)
+            yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
+
+
+def _bulk_checks(problem: OptimizationProblem, x: Sequence[float], checks: _Checks) -> _Checks:
+    # Only the runtime's original rows are stable across a batch. User
+    # callbacks may change x or the graph on the very next call.
+    from functools import partial
+
+    from opengams.lang.runtime import Originals
+
+    if type(x) is not list or not all(type(v) is float for v in x) or not all(
+        type(e.exact) is partial and getattr(e.exact.func, "__func__", None) is Originals.get
+        and (e.nl_eval is None or getattr(e.nl_eval, "__func__", None) is NLNode.eval_and_grad)
+        for e in problem.equations
+    ):
+        return checks
+    try:
+        from opengams.lang.enclosure import unresolved
+    except ImportError:
+        return checks
+    return unresolved(checks, x)
+
+
+def _square_limits(problem: OptimizationProblem, x: Sequence[float], last_digit: bool) -> _Checks:
     for eq in problem.equations:
         if not is_defined(eq, x):
-            yield INF, f"Equation {eq.full_name} is undefined at the solution of the others"
+            yield eq, None
             continue
         if eq.sense == EqSense.FREE:
             continue
@@ -897,13 +939,7 @@ def _square_failures(problem: OptimizationProblem, x: Sequence[float], last_digi
             allowed += sum(abs(g) * math.ulp(x[col]) for col, g in grad.items()
                            if problem.variables[col].lower < problem.variables[col].upper)
         limits = (-INF if eq.sense == EqSense.LE else -allowed, INF if eq.sense == EqSense.GE else allowed)
-        low, high = residual_interval(eq, x, accept=limits)
-        verdict = _settle((low, high), limits)
-        if verdict is None:
-            yield 0.0, f"{eq.full_name} is between {low:.3e} and {high:.3e}, too uncertain to check it"
-        elif not verdict:
-            gap = low if eq.sense == EqSense.LE else -high if eq.sense == EqSense.GE else max(low, -high)
-            yield gap, f"Equation {eq.full_name} is violated by {gap:.3e}"
+        yield eq, limits
 
 
 def holds(sense: EqSense, residual: Interval) -> Optional[bool]:
@@ -994,7 +1030,7 @@ def complementarity_failures(
     ``residual_interval``, all of which has to agree. A row that this does not settle fails with the amount 0.
     """
     try:
-        return list(_failures(problem, x, tol))
+        return list(_failures(problem, x, tol, batch=True))
     except (OpenGAMSError, ArithmeticError, ValueError):
         return None
 
@@ -1018,12 +1054,12 @@ def solves_mcp(problem: OptimizationProblem, x: Sequence[float], last_digit: boo
 
 
 def _failures(
-    problem: OptimizationProblem, x: Sequence[float], tol: float, last_digit: bool = False
+    problem: OptimizationProblem, x: Sequence[float], tol: float, last_digit: bool = False, *, batch: bool = False,
 ) -> Iterator[tuple[float, str]]:
     if len(x) != problem.num_vars or not all(map(math.isfinite, x)):
         raise ValueError("not a point")
     if problem.problem_type == ProblemType.CNS:
-        yield from _square_failures(problem, x, last_digit)
+        yield from _square_failures(problem, x, last_digit, batch=batch)
         return
     for v in problem.variables:
         outside = max(v.lower - x[v.col], x[v.col] - v.upper)
