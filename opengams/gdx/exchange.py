@@ -178,8 +178,8 @@ def checked(item: LoadItem, symbol: GdxSymbol, kind: str, dim: Optional[int]) ->
             f"but the loaded {item.source!r} is a {KIND_NAMES[symbol.kind]}"
         )
     if dim is not None and symbol.dim != dim:
-        if dim == 0 and kind == "var":
-            raise OpenGAMSError(f"{item.target!r} is a scalar and has 0 dimension(s), but the loaded {item.source!r} has {symbol.dim}")
+        if dim == 0 and kind == "var" and item.target == item.source:
+            raise OpenGAMSError(f"{item.target!r} is a scalar and has 0 dimensions, but the loaded variable has {symbol.dim}")
         raise OpenGAMSError(f"{item.target!r} has {dim} dimension(s), but the loaded {item.source!r} has {symbol.dim}")
     if kind == "par" and not symbol.dim and not symbol.records:  # no record means 0, which $onMulti must not skip
         return replace(symbol, records={(): 0.0})
