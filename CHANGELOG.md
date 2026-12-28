@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Data lists now accept values inside tuples, including variable levels. A group with missing values can continue on the next line under `$onEmbedded`. Acronyms must stand alone. Inner factors multiply without a switch. Use `$onEmbedded` to multiply them by an outer value or join set texts with spaces.
 - `$eval` now reads quoted expressions and returns signed infinity for overflowing products of in-range numbers.
 - `$clear` resets compile-time data, including sets named through an alias, `$gdxLoad` reads a file without closing an earlier input, and `$setDDList` checks unused double-dash arguments.
+- On Linux, IPOPT could end the whole program without a result when all slopes of a constraint vanish at the solution, as for `sqr(x)*(1-y) =e= 0` at `x = 0`. The new `opengams-ipopt` contains MUMPS 5.8, which does not do this.
 - Assignments and solves now see data from later declarations, including tables and additions under `$onMulti`. A later data statement no longer overwrites an assignment or causes an error just because the assignment came first.
 - Partial parameter overrides now apply once after compile-time loads, keeping the loaded values for all other records.
 - Redeclaring a parameter without data in a later runtime call now keeps its assigned value instead of applying the same override again.

@@ -14,9 +14,9 @@ on:
         default: "3.14.*"
         type: string
       mumps_version:
-        description: "Conda-forge sequential MUMPS version spec (e.g. 5.7.*)"
+        description: "Conda-forge sequential MUMPS version spec (e.g. 5.8.*)"
         required: false
-        default: "5.7.*"
+        default: "5.8.*"
         type: string
       blas_backend:
         description: "Single-threaded BLAS/LAPACK backend from conda-forge"
@@ -113,7 +113,7 @@ jobs:
         shell: bash
         env:
           IPOPT_VER: ${{ inputs.ipopt_version || '3.14.*' }}
-          MUMPS_VER: ${{ inputs.mumps_version || '5.7.*' }}
+          MUMPS_VER: ${{ inputs.mumps_version || '5.8.*' }}
           BLAS_BACKEND: ${{ inputs.blas_backend || 'openblas' }}
           # Solve for the wheel tag's macOS 14.0, not the runner's 15 (ignored off macOS).
           CONDA_OVERRIDE_OSX: "14.0"
@@ -371,6 +371,16 @@ jobs:
               opengams_obj = float(res.objective_value)
               opengams_status = res.model_status.name
               assert abs(opengams_obj - obj_sol) < 1e-6, (opengams_obj, obj_sol)
+
+              # MUMPS 5.7 ends the whole process where all slopes of a constraint vanish (#147)
+              for start in ("", "x.l = 0.5;", "x.l = 1e-9; y.l = 0.3;", "y.l = 1;"):
+                  for objective in ("-power(x,4)", "-sqr(x)", "power(x,4)"):
+                      opengams.run_gams(f"""
+                      Variables z, x, y; Equations o, b;
+                      o.. z =e= {objective}; b.. sqr(x)*(1 - y) =e= 0;
+                      x.lo = 0; x.up = 1; y.lo = 0; y.up = 1; {start}
+                      Model m /all/; Solve m using nlp minimizing z;
+                      """, solver="ipopt")
 
           result = {
               "platform": platform_tag,
