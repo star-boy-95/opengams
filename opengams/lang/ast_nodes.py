@@ -431,9 +431,8 @@ class Program(Node):
     # Results of the compile phase that execution starts from
     loads: list[CompileLoad] = field(default_factory=list)
     env: dict[str, Optional[str]] = field(default_factory=dict)
-    labels: Callable[[], dict[str, str]] = dict
+    labels: Callable[[], dict[str, str]] = dict  # all of them in entry order, see SymbolScanner
     values_read: dict[str, list[str]] = field(default_factory=dict)
-    first_labels: Callable[[], dict[str, str]] = dict  # with those of references such as p('a'), by first occurrence
     names: Callable[[], dict[str, str]] = dict
     aborted_no_error: bool = False
     compile_log: list[str] = field(default_factory=list)

@@ -9,6 +9,7 @@ import logging
 import math
 import re
 from array import array
+from contextlib import suppress
 from typing import Any, Iterable, Iterator, Mapping, NoReturn, Optional, Sequence
 
 from opengams.errors import LexError, NotSupportedError, ParseError, SourceError, nesting
@@ -50,7 +51,7 @@ PUT_ACTIONS = {
     "putclose": "putclose", "putpage": "putpage", "putclear": "putclear", "putfmcl": "putclear", "put_utility": "put_utility", "put_utilities": "put_utility",
 }
 # Attributes of set elements and identifiers that take no index: the "(" after them starts another put item
-_UNINDEXED_ATTRS = {"tl", "ts"}
+UNINDEXED_ATTRS = {"tl", "ts"}
 
 VAR_TYPE_KEYWORDS = {
     "free", "positive", "nonnegative", "negative", "nonpositive", "binary", "integer", "sos1", "sos2", "semicont", "semiint",
@@ -134,7 +135,6 @@ class GAMSParser:
         self.files: set[str] = set()
         self.functions: dict[str, str] = {}  # declared name -> library.function
         self.acronyms: dict[str, float] = {}  # name -> value, numbered in the order of declaration
-        self.literals: list[tuple[tuple[int, int], str]] = []  # line and column of quoted labels in references
         self._comma_parens: set[int] = set()  # "(" tokens with a "," directly inside
         stack: list[int] = []
         for index, token in enumerate(tokens):
@@ -247,7 +247,6 @@ class GAMSParser:
             env=self.pre.env,
             values_read=self.pre.values_read,
             labels=self.pre.labels,
-            first_labels=lambda: self.pre.first_labels(self.literals),
             names=self.pre.names,
             aborted_no_error=self.pre.aborted_no_error,
             compile_log=list(self.pre.log),
@@ -610,7 +609,7 @@ class GAMSParser:
 
         ``in_list``: of declarations, where what cannot be meant as an assignment is a name with its text.
         """
-        start, literals = self.pos, len(self.literals)
+        start = self.pos
         self.pos = start if at is None else at
         try:
             self.skip_newlines()
@@ -627,7 +626,6 @@ class GAMSParser:
         except SourceError:
             complete = False
         self.pos = start
-        del self.literals[literals:]
         if complete:
             raise ParseError(f"missing ';' before {first.value!r}", first.line, first.col)
 
@@ -1991,7 +1989,7 @@ class GAMSParser:
             attr = self.expect("IDENT", skip_nl=False).value.lower()
 
         # Indices: (i, j) or ('seattle', t-1) or (arc(i,j), k)
-        if self._at("(") and attr not in _UNINDEXED_ATTRS:
+        if self._at("(") and attr not in UNINDEXED_ATTRS:
             self.advance()
             indices = self._parse_index_list()
 
@@ -2014,7 +2012,6 @@ class GAMSParser:
         # Quoted literal label like 'seattle' or "new-york"
         if tok.kind == "STRING":
             self.advance()
-            self.literals.append(((tok.line, tok.col), tok.value.rstrip()))
             return ast.IndexArg(
                 line=tok.line,
                 expr=ast.StringLit(line=tok.line, value=fold_label(tok.value.rstrip())),
@@ -2228,6 +2225,11 @@ def _parse_scalar_data(raw: str, line: int, acronyms: Mapping[str, float], switc
     return _parse_gams_number(raw, line + row, acronyms, switches, row)
 
 
+# The labels of data in the order in which the text has them, with their places in the label expression: from 0 on, or
+# up to -1 in the columns of a table. The last place holds the attributes in the data of variables and equations.
+Found = list[tuple[str, int]]
+
+
 def _csv_cells(text: str, line: int) -> list[str]:
     """The cells of a line under $onDelim, without empty ones at the end, where GAMS allows a comma."""
     try:
@@ -2274,7 +2276,7 @@ def _undelimited(raw: str, dim: int, switches: DataSwitches, kind: str, line: in
 
 
 def _delimited_table(
-    rows: list[str], at: list[int], dim: int, fold: bool
+    rows: list[str], at: list[int], dim: int, fold: bool, found: Optional[Found] = None
 ) -> list[tuple[tuple[str, ...], str, int]]:
     """(key, value, line) for the cells of a comma delimited table: a header, whose first cells do not count, and rows.
 
@@ -2296,6 +2298,8 @@ def _delimited_table(
     columns = [_split_at_dots([cell], depth) if cell else None for cell in header[n_label:]]
     if () in columns:
         raise ParseError(f"Expected {depth} label(s) per column in the comma delimited line {rows[0].strip()!r}", line)
+    if found is not None:
+        found += [(label, place - depth) for column in columns if column for place, label in enumerate(column)]
     out: list[tuple[tuple[str, ...], str, int]] = []
     for n, cells in enumerate(body, 1):
         if not cells:
@@ -2304,6 +2308,8 @@ def _delimited_table(
         labels = _split_at_dots(cells[:n_label], row_dim)
         if not labels:
             raise ParseError(f"Expected {row_dim} row label(s) in the comma delimited line {rows[n].strip()!r}", line)
+        if found is not None:
+            found += [(label, 0) for label in labels]
         for place, value in enumerate(cells[n_label:]):
             if not value:
                 continue
@@ -2413,9 +2419,12 @@ _GROUP_NUMBER = re.compile(r"[^,()\s=]+")
 
 
 def _consume_label_expr(
-    text: str, pos: int, line: int, fold: bool = True, strict: bool = True, embedded: str = ""
+    text: str, pos: int, line: int, fold: bool = True, strict: bool = True, embedded: str = "",
+    found: Optional[Found] = None, place: int = 0,
 ) -> tuple[list[tuple[str, ...]], int]:
     """Consume a GAMS label/tuple expression starting at `pos`; ``fold`` makes labels lower case.
+
+    ``found`` collects the labels, of which the first stands at ``place``.
 
     Supports:
     - Quoted single labels preserving internal dots: 'v1.0' -> [('v1.0',)]
@@ -2427,6 +2436,16 @@ def _consume_label_expr(
     n = len(text)
 
     def _parse_factor(idx: int) -> tuple[list[tuple[str, ...]], int]:
+        """The next factor, whose labels go to ``found``."""
+        nonlocal place
+        factor, end = _read_factor(idx)
+        if found is not None:
+            if text[idx] != "(":  # whose entries are there already
+                found.extend([(key[0], place) for key in factor if not key[0].startswith(SET_REFERENCE)])
+            place += _width(factor)
+        return factor, end
+
+    def _read_factor(idx: int) -> tuple[list[tuple[str, ...]], int]:
         if idx >= n:
             raise ParseError("Expected label in data block", line)
         ch = text[idx]
@@ -2469,7 +2488,7 @@ def _consume_label_expr(
                 if idx < n and text[idx] == ")":
                     idx += 1
                     break
-                sub_tuples, idx = _consume_label_expr(text, idx, line, fold, strict, embedded)
+                sub_tuples, idx = _consume_label_expr(text, idx, line, fold, strict, embedded, found, place)
                 if embedded:
                     while idx < n and text[idx].isspace():
                         idx += 1
@@ -2561,12 +2580,19 @@ def _consume_label_expr(
     return tuples, pos
 
 
-def _split_label_tuple(raw_label: str, line: int = 0, fold: bool = True, strict: bool = True) -> list[tuple[str, ...]]:
+def _width(tuples: list[tuple[str, ...]]) -> int:
+    """Labels per tuple, without embedded values."""
+    return sum(not isinstance(part, _Embedded) for part in tuples[0])
+
+
+def _split_label_tuple(
+    raw_label: str, line: int = 0, fold: bool = True, strict: bool = True, found: Optional[Found] = None
+) -> list[tuple[str, ...]]:
     """Split a GAMS label/tuple expression into a list of element tuples; ``strict`` asks for quotes where GAMS does."""
     s = raw_label.strip()
     if not s:
         return []
-    tuples, end_pos = _consume_label_expr(s, 0, line, fold, strict)
+    tuples, end_pos = _consume_label_expr(s, 0, line, fold, strict, found=found)
     if s[end_pos:].strip():
         raise ParseError(f"Unexpected trailing text {s[end_pos:]!r} in label {raw_label!r}", line)
     return tuples
@@ -2599,7 +2625,9 @@ def _repeated(what: str, key: tuple[str, ...], line: int) -> NoReturn:
     raise ParseError(f"{what} {_shown(key)!r} appears more than once in the data of one statement. Remove one of them", line)
 
 
-def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitches = DataSwitches()) -> list[ast.SetEntry]:
+def _parse_set_data(
+    raw: str, line: int, fold: bool = True, switches: DataSwitches = DataSwitches(), found: Optional[Found] = None
+) -> list[ast.SetEntry]:
     """Parse contents inside `/ ... /` for a Set declaration."""
     entries: list[ast.SetEntry] = []
     seen: set[tuple[str, ...]] = set()
@@ -2608,7 +2636,7 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
         if not c:
             continue
         at = line + row
-        tuples, next_pos = _consume_label_expr(c, 0, at, fold, embedded="text" if row in switches.embedded else "")
+        tuples, next_pos = _consume_label_expr(c, 0, at, fold, embedded="text" if row in switches.embedded else "", found=found)
         desc = c[next_pos:].strip()
         if desc[:1] in ("'", '"') and desc and (rest := _TEXT_END[desc[0]].match(desc)) is not None:
             raise ParseError(
@@ -2684,6 +2712,7 @@ def _parse_param_data(
     fold: bool = True,
     acronyms: Mapping[str, float] = {},
     switches: DataSwitches = DataSwitches(),
+    found: Optional[Found] = None,
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]], Sequence[int]]:
     """Parse contents inside `/ ... /` for a Parameter declaration into (values, eps_keys, line of each value)."""
     data: dict[tuple[str, ...], float] = {}
@@ -2713,10 +2742,10 @@ def _parse_param_data(
         line += raw.count("\n", counted, pos)
         counted = pos
         # Consume label/tuple expression
-        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
+        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number", found=found)
         while (dot := _DOT_DIGIT.match(raw, pos)) and not _has_dynamic(tuples) and (
-                sum(not isinstance(part, _Embedded) for part in tuples[0]) < dim):
-            more, pos = _consume_label_expr(raw, dot.end(), line, fold)
+                _width(tuples) < dim):
+            more, pos = _consume_label_expr(raw, dot.end(), line, fold, found=found)
             tuples = [left + right for left in tuples for right in more]
 
         # Skip whitespace and optional '='
@@ -2797,6 +2826,7 @@ def _parse_var_data(
     switches: DataSwitches = DataSwitches(),
     kind: str = "variable",
     fold: bool = True,
+    found: Optional[Found] = None,
 ) -> list[tuple[tuple[str, ...], str, float, int]]:
     """The (key, attribute, value, line) in the ``/ ... /`` of a variable or equation, such as ``/ a.lo 1, (a,b).up 5 /``."""
     entries: list[tuple[tuple[str, ...], str, float, int]] = []
@@ -2812,7 +2842,11 @@ def _parse_var_data(
 
         line += raw.count("\n", counted, pos)
         counted = pos
-        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
+        labels: Optional[Found] = None if found is None else []
+        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number", found=labels)
+        if found is not None:
+            attributes = _width(tuples) - 1
+            found += [entry for entry in labels or () if entry[1] != attributes]
 
         grouped = "(" in raw[counted:pos]
         pos = _value_start(raw, pos, tuples, grouped, line - first_line in switches.embedded)
@@ -2921,6 +2955,7 @@ def _parse_table_body(
     fold: bool = True,
     acronyms: Mapping[str, float] = {},
     switches: DataSwitches = DataSwitches(),
+    found: Optional[Found] = None,
 ) -> tuple[dict[tuple[str, ...], float], set[tuple[str, ...]], Sequence[int]]:
     """Parse a column-aligned or (under $onDelim) comma delimited Table body.
 
@@ -2952,7 +2987,11 @@ def _parse_table_body(
 
     def _expand(label: str, what: str, seen: set[tuple[str, ...]]) -> list[tuple[str, ...]]:
         """The labels of a row or a column; none of them may head another one."""
-        tuples = _split_label_tuple(label, line, fold)
+        labels: Optional[Found] = None if found is None else []
+        tuples = _split_label_tuple(label, line, fold, found=labels)
+        if found is not None:
+            width = _width(tuples) if what == "column" else 0
+            found.extend([(text, place - width) for text, place in labels or ()])
         _reject_set_references(tuples, "table", line)
         for tup in tuples:
             if tup in seen and line - first_line not in switches.multi:
@@ -2981,7 +3020,7 @@ def _parse_table_body(
         if len(delimited) < len(lines):
             raise ParseError("A table must be comma delimited ($onDelim) as a whole", line)
         source = raw.split("\n")
-        for key, text, line in _delimited_table([source[n] for n in delimited], [first_line + n for n in delimited], dim, fold):
+        for key, text, line in _delimited_table([source[n] for n in delimited], [first_line + n for n in delimited], dim, fold, found):
             _store(key, _parse_gams_number(text, line, acronyms, switches, line - first_line), line)
         return data, eps_keys, at
 
@@ -3033,6 +3072,9 @@ def _parse_table_body(
                 raise ParseError("Incomplete table row label before a value", line)
             if toks and toks[-1][0].endswith("."):
                 prefix = "".join(text for text, _, _ in toks)
+            elif found is not None:
+                with suppress(ParseError):
+                    _split_label_tuple("".join(text for text, _, _ in toks), line, fold, strict=False, found=found)
             continue  # all cells blank
 
         label = "".join(text for text, _, _ in toks[:n_label])

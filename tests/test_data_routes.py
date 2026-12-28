@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import tempfile
 import unittest
 
@@ -115,6 +116,7 @@ class KeepTest(Routes):
         self.run_gams(DATA + LEVELS + "execute_unload 'all.gdx'; execute_unload 'all.json';")
         self.run_gams(DATA.replace("a(*) / x blue, y red /", "a(*)") + "execute_unload 'few.gdx';")
         few, every, declared = SETS_AND_PARAMETERS, EVERYTHING, READER + READER_LEVELS
+        labels = "Set known / 'Ä', 'ä', Bb, c, d, f, x, y /;\n"
         listed, words = ",".join(every), " ".join(every)
         connect = ("- GDXReader: {file: few.gdx, symbols: [%s]}\n- GAMSWriter: {writeAll: True}\n" % ", ".join(f"{{name: {n}}}" for n in few))
         python = ("gams.epsAsZero = False\ndb = gams.ws.add_database_from_gdx('few.gdx')\n"
@@ -129,8 +131,8 @@ class KeepTest(Routes):
         for file in ("all.gdx", "all.json"):
             opened = f"{declared}$gdxin {file}\n"
             routes += [
-                (f"execute_load {file}", every, f"{declared}execute_load '{file}', {listed};"),
-                (f"execute_loaddc {file}", every, f"{declared}execute_loaddc '{file}', {listed};"),
+                (f"execute_load {file}", every, f"{labels}{declared}execute_load '{file}', {listed};"),
+                (f"execute_loaddc {file}", every, f"{labels}{declared}execute_loaddc '{file}', {listed};"),
                 (f"$load {file}", every, f"{opened}$load {words}\n"), (f"$loaddc {file}", every, f"{opened}$loaddc {words}\n"),
                 (f"$loadm {file}", every, f"{opened}$loadm {words}\n"), (f"$loadr {file}", every, f"{opened}$loadr {words}\n"),
             ]
@@ -153,7 +155,7 @@ class LoadCase(Routes):
         dc, listed, words = "dc" * check, ", ".join(names), " ".join(names)
         for file in ("data.gdx", "data.json"):
             if not merge:
-                yield f"execute_load{dc} {file}", f"{declared}{now}execute_load{dc} '{file}', {listed};"
+                yield f"execute_load{dc} {file}", f"Set known / {self.known} /;\n{declared}{now}execute_load{dc} '{file}', {listed};"
             yield f"$load{dc} {file}", f"{before}{declared}\n$gdxin {file}\n$load{dc}{'m' * merge} {words}\n"
             writer = "".join(["domainCheckType: checked, " * check, "mergeType: merge, " * merge])
             code = "Connect:\n- GDXReader: {file: %s}\n- GAMSWriter: {%ssymbols: [%s]}\n" % (
@@ -180,6 +182,7 @@ class LoadCase(Routes):
             yield "load_ogdx", load
 
     def write(self, source, names):
+        self.known = ",".join(dict.fromkeys(re.findall(r"\b[a-c]\b(?=[ ,])", source)))  # labels that execute_load asks for
         self.run_gams(f"{source} execute_unload 'data.gdx', {names}; execute_unload 'data.json', {names};")
 
     def go(self, program):
@@ -285,7 +288,7 @@ class ConsistentTest(LoadCase):
 
     def test_several_symbols_that_fill_a_singleton_set(self):
         self.write("Parameter p(*) / a 1 /, q(*) / b 2 /;", "p, q")
-        head = "Singleton Set s; Parameter p(s<), q(s<);\n"
+        head = "Set known / a, b /; Singleton Set s; Parameter p(s<), q(s<);\n"
         for file in ("data.gdx", "data.json"):
             for source, message in ((f"{head}execute_load '{file}', p, q;", "implicit set"),
                                     (f"{head}$gdxin {file}\n$loadr p q\n", "more than one element"),
@@ -362,14 +365,14 @@ class OrderTest(LoadCase):
 
     def test_ord_and_lags(self):
         use = "Parameter n(k), lag(k); n(k) = ord(k); lag(k) = p(k-1);"
-        head = "Set k; Parameter p(k);"
+        head = "Set k, known / a, b, c /; Parameter p(k);"
         for file in self.files():
             for source in (f"{head} execute_load '{file}', k, p; {use}", f"{head}\n$gdxin {file}\n$load k p\n{use}"):
                 with self.subTest(source=source):
                     ctx = self.run_gams(source)
                     self.assertEqual((ctx.sets["k"].elements, ctx.params["n"].values, ctx.params["lag"].values), (
                         [("a",), ("b",), ("c",)], {("a",): 1.0, ("b",): 2.0, ("c",): 3.0}, {("b",): 10.0, ("c",): 20.0}))
-            single = self.run_gams(f"Singleton Set k; option strictSingleton = 0; execute_load '{file}', k;")
+            single = self.run_gams(f"Set known / a, b /; Singleton Set k; option strictSingleton = 0; execute_load '{file}', k;")
             self.assertEqual(single.sets["k"].elements, [("a",)])
 
     def test_load_ogdx(self):

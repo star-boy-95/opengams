@@ -120,7 +120,7 @@ def context_to_ogdx_dict(
         payload["acronyms"] = [name for name in ctx.acronyms if name.upper() not in _SPECIAL]
 
     # Sets do not always tell their order. What load_ogdx took from a file without it keeps the order that it has
-    labels = ctx.file_labels(symbols or ()) if ctx.labels or ctx.first_labels else {}
+    labels = ctx.file_labels(symbols or ()) if ctx.labels else {}
     if labels:
         payload["labels"] = list({low.rstrip(): label.rstrip() for low, label in labels.items()}.values())
     rank = {label: n for n, label in enumerate(labels)}

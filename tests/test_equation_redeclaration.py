@@ -579,7 +579,7 @@ class DataFileTests(Case):
         for name in ("s.gdx", "s.json"):
             with self.subTest(name=name):
                 GAMSRuntime(base_dir=str(self.dir)).run_source(source.format(f"execute_unload '{name}';"))
-                ctx = GAMSRuntime(base_dir=str(self.dir)).run_source(f"Set s; Alias (s,a); Scalar k; execute_load '{name}', s,k;")
+                ctx = GAMSRuntime(base_dir=str(self.dir)).run_source(f"Set s, known / u /; Alias (s,a); Scalar k; execute_load '{name}', s,k;")
                 self.assertEqual((ctx.sets["s"].elements, ctx.params["k"].get(())), ([("u",)], 7.0))
 
     def test_loop_variable_respects_other_symbols(self):

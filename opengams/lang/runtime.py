@@ -23,7 +23,7 @@ from opengams.gdx.exchange import (
     KIND_NAMES, LoadItem, checked, default_extension, domain_entries, domains_first, fill, in_domain, one_element, open_data, select,
     wants_compression,
 )
-from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, is_na
+from opengams.gdx.model import NA, GdxSymbol, Key, domain_dimension, equation_bounds, fold_label, in_order, is_na
 from opengams.ir import (
     DISCRETE_TYPES,
     NO_OBJECTIVE_TYPES,
@@ -297,21 +297,20 @@ class ExecutionContext:
     solves: list[SolveRecord] = field(default_factory=list)
     log: list[str] = field(default_factory=list)  # output of put_utility, execute and embedded code
     acronyms: list[str] = field(default_factory=list)
-    # Lower case -> spelling: the elements of the data, in the order in which sets are visited, and all quoted labels
-    # of the program as well, in the order of their first occurrence, which is the order of the output
+    # The unique elements, lower case -> spelling, in entry order: that of the first occurrence in the program, in which
+    # sets are visited and written. Those that only come up while the program runs follow
     labels: dict[str, str] = field(default_factory=dict)
-    first_labels: dict[str, str] = field(default_factory=dict)
     names: dict[str, str] = field(default_factory=dict)  # of declared symbols: lower case -> spelling
     page_width: int = 32767  # of the listing
 
     def spell(self, key: Key) -> Key:
         """The labels of a key as GAMS shows them: in the spelling of their first occurrence."""
-        labels, others = self.labels, self.first_labels
-        return tuple([labels.get(label) or others.get(label, label) for label in key])
+        labels = self.labels
+        return tuple([labels.get(label, label) for label in key])
 
     def spell_all(self, keys: Collection[Key]) -> list[Key]:
         """The same for many keys of one symbol: an index position at a time, which is faster."""
-        names = self.first_labels | self.labels
+        names = self.labels
         if all(low == label for low, label in names.items()):
             return list(keys)
         columns = ([key[n] for key in keys] for n in range(len(next(iter(keys), ()))))
@@ -319,18 +318,15 @@ class ExecutionContext:
 
     def in_order(self, keys: Collection[Key]) -> list[Key]:
         """Keys of one symbol by the entry order of their labels, the first index varying slowest."""
-        ranks = {label: n for n, label in enumerate(self.first_labels | self.labels)}
-        keys, unknown = list(keys), len(ranks)
-        places = [0] * len(keys)  # one number for each key
-        for n in range(len(keys[0]) if keys else 0):
-            places = [place * (unknown + 1) + ranks.get(key[n], unknown) for place, key in zip(places, keys)]
-        return [keys[n] for n in sorted(range(len(keys)), key=places.__getitem__)]
+        return in_order(keys, self.labels)
 
     def file_labels(self, names: Iterable[str] = ()) -> dict[str, str]:
-        """The order of the labels in GDX and OGDX files: that of the data, then the others as the symbols to write bring them."""
-        out = dict(self.labels)
-        for name in names or [*self.sets, *self.params, *self.vars, *self.eqs]:
+        """The labels that a GDX or OGDX file of these symbols needs, in entry order (UG_GamsCall, "gdxUels")."""
+        used: dict[str, None] = {}
+        for name in names or [*self.sets, *self.params, *self.vars, *self.eqs, *self.aliases]:
             name = self.resolve_set_name(name)
+            if name == "*":  # an alias of the universe
+                return dict(self.labels)
             keys: Iterable[Key] = ()
             if name in self.sets:
                 keys = self.sets[name].elements
@@ -339,9 +335,9 @@ class ExecutionContext:
             elif single := self.vars.get(name) or self.eqs.get(name):
                 single.expand(self.members)
                 keys = itertools.chain.from_iterable(single.fields())
-            for label in dict.fromkeys(itertools.chain.from_iterable(keys)):
-                out.setdefault(label, self.first_labels.get(label, label))
-        return out
+            used.update(dict.fromkeys(itertools.chain.from_iterable(keys)))
+        return {low: label for low, label in self.labels.items() if low in used} | {
+            low: low for low in used if low not in self.labels}
 
     def full_name(self, item: Union[VariableIR, EquationIR]) -> str:
         """x(i,j) of a single variable or equation, as spelled in the program."""
@@ -463,7 +459,6 @@ class GAMSRuntime:
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._pending: list[CompileLoad] = []
         self._env: dict[str, Optional[str]] = {}
-        self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
         self._gdx: dict[str, str] = {}  # files named by put_utility 'gdxin' and 'gdxout'
 
@@ -483,12 +478,10 @@ class GAMSRuntime:
         self.ctx.source = program.source
         self._modes = program.modes
         self._env = dict(program.env)
-        self._source_labels = program.labels
         self.ctx.values_read = program.values_read
         self.ctx.names = program.names()
-        for low, label in program.first_labels().items():  # after those of a program that ran before
-            self.ctx.first_labels.setdefault(low, label)
-        self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
+        for low, label in program.labels().items():  # after those of a program that ran before
+            self._labels.setdefault(low, label)
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
         if program.aborted_no_error:
             for msg in program.compile_log:
@@ -2109,7 +2102,7 @@ class GAMSRuntime:
                 self._print(f"execute_{stmt.action}: nothing loaded. List the symbols to load.")
                 return
             self.store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
-                           f"execute_{stmt.action}", point=point, line=stmt.line)
+                           f"execute_{stmt.action}", point=point, line=stmt.line, new_labels=False)
         finally:
             file.close()
 
@@ -2122,12 +2115,14 @@ class GAMSRuntime:
         point: bool = False,
         line: int = 0,
         exact: bool = False,
+        new_labels: bool = True,
     ) -> None:
         """Check the records of all items, then store them: a failure changes nothing.
 
         ``fetch`` gives an item's records, whether the domain is enforced, and whether they
         replace the old ones. ``new`` symbols are declared first. Of variables and equations, a
         ``point`` holds only the levels and marginals. ``exact`` keeps the order of the file and defaults.
+        Without ``new_labels``, records with labels that the program does not have are outside the domain, too.
         """
         from opengams.gdx.context import check_declarable, declare, store
 
@@ -2181,15 +2176,17 @@ class GAMSRuntime:
             if filled:  # a set takes the labels of all items over it, as under $onMulti
                 domain = entries(item)
                 skip = {name.lower() for name, fills in domain if fills}
-                records = symbol.records if uni else self.in_domain(symbol, name, strict, sets, skip)[0]
+                records = symbol.records if uni else self.in_domain(symbol, name, strict, sets, skip, new_labels)[0]
                 symbol = fill(filled, symbol, records, domain, lambda name: self.ctx.dimension([name], sets))
                 name, kind, replace = filled, "set", replace and filled not in sets
 
             records, dropped = (
-                (symbol.records, 0) if uni else self.in_domain(symbol, name, strict, sets)
+                (symbol.records, 0) if uni else self.in_domain(symbol, name, strict, sets, new_labels=new_labels)
             )
             if dropped:
-                messages.append(f"{what} {filled or item.target}: {dropped} record(s) outside the domain left out")
+                hint = "" if new_labels or "*" not in (self._get_symbol_domain(name) or "*") else (
+                    " (execute_load adds no labels to the program)")
+                messages.append(f"{what} {filled or item.target}: {dropped} record(s) outside the domain left out{hint}")
             if kind == "set":
                 records, replace = taken(name, symbol.dim, records, replace)
             staged.append((name, symbol, records, replace))
@@ -2207,14 +2204,18 @@ class GAMSRuntime:
 
     def in_domain(
         self, symbol: GdxSymbol, name: str, strict: bool, sets: Mapping[str, tuple[int, Optional[set[Key]]]],
-        skip: Collection[str] = (),
+        skip: Collection[str] = (), new_labels: bool = True,
     ) -> tuple[dict[Key, Any], int]:
-        """Records inside the declared domain of ``name``, but for the sets ``skip``; ``sets`` holds sets about to change."""
+        """Records inside the declared domain of ``name``, but for the sets ``skip``; ``sets`` holds sets about to change.
+
+        Without ``new_labels``, the universe consists of the labels that the program has. UG_GDX, "execute_load": "only
+        labels known to the GAMS program will be loaded".
+        """
         members: list[Optional[tuple[int, Optional[set[Key]]]]] = []
-        for domain in self._get_symbol_domain(name):
+        for domain in self._get_symbol_domain(name) or ["*"] * symbol.dim:
             elements = self.ctx.resolve_set(domain) if domain != "*" else None
             if elements is None:
-                members.append(None)
+                members.append(None if new_labels else (1, self.universe().element_set))
             elif elements.name in skip:
                 members.append((self.ctx.dimension([domain], sets), None))
             else:
@@ -2238,11 +2239,8 @@ class GAMSRuntime:
     # Files and external code
     # ------------------------------------------------------------------
 
-    @functools.cached_property
+    @property
     def _labels(self) -> dict[str, str]:
-        """Unique elements in the order GAMS would list them: lower case -> spelling."""
-        for label, spelling in self._source_labels().items():
-            self.ctx.labels.setdefault(label, spelling)
         return self.ctx.labels
 
     def universe(self) -> SetSymbol:

@@ -8,14 +8,13 @@ statements, assignments and equation definitions; full parsing stays in ``parser
 from __future__ import annotations
 
 import re
-import sys
 from contextlib import contextmanager
 from itertools import chain
 from typing import TYPE_CHECKING, Any, Iterable, Iterator, Mapping, Optional, Union
 
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import (
-    EPS, EQU_TYPES, GdxSymbol, Key, domain_dimension, equation_bounds, first_key, fold_label, is_eps,
+    ACRONYM, EPS, EQU_TYPES, GdxSymbol, Key, arranged, domain_dimension, equation_bounds, first_key, fold_label, in_order, is_eps,
 )
 
 if TYPE_CHECKING:
@@ -24,7 +23,7 @@ if TYPE_CHECKING:
 # In "farmer's" the apostrophe quotes nothing. "farmers' share" cannot be told from "put i.tl' '", unless it has no partner
 APOSTROPHE = re.compile(r"(?<=\w)'(?:s|t|re|ll|ve|d|m)(?=[\s,.;)]|\Z)", re.IGNORECASE)
 _TOKEN = re.compile(
-    APOSTROPHE.pattern + r"""|'[^'\n]*'|"[^"\n]*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
+    APOSTROPHE.pattern + r"""|'[^'\n]*(?:''[^'\n]*)*'|"[^"\n]*(?:""[^"\n]*)*"|[A-Za-z_]\w*|\d[\w.]*|\.\.|=[a-zA-Z]=|==|<>|<=|>=|\n|[^\s]"""
 )
 _KINDS = {
     "set": "set", "sets": "set",
@@ -47,7 +46,6 @@ _TABLE_END = re.compile(r"[ \t]*([a-z]\w*)(?:[ \t]+([a-z_]\w*)|\s*\Z)", re.IGNOR
 _IDENT = re.compile(r"[A-Za-z_]\w*\Z")
 _SET_REFERENCE = re.compile(r"""'[^']*'|"[^"]*"|(?<![\w+-])(?:set\s*\.\s*|\#)([A-Za-z_]\w*)(?![\w+-])""", re.IGNORECASE)
 _NOTHING = "\0"  # stands for the elements of an empty set
-_EMPTY = "'\0'"
 
 Records = dict[Key, Any]
 
@@ -72,13 +70,10 @@ class SymbolScanner:
         self.kinds: dict[str, str] = {}
         self.defined: set[str] = set()
         self.loaded: set[str] = set()
-        self.quoted: set[str] = set()  # quoted text in statements, which may be labels
         self.modes = modes
         self.line = 0  # line of the program being fed
         self._first_line = 0  # of the data statement
         self._bracket = ""  # what closes the brackets of the constant expression that the data are in
-        self.place: tuple[int, float] = (0, 0)  # line and column of the token being scanned
-        self.entries: list[tuple[tuple[int, float], int]] = []  # where labels came in -> number of labels then
         # Compile-time content by data statements, $load and embedded code. Labels have the spelling
         # they were first seen with. None: cannot be known here.
         self.data: dict[str, Optional[Records]] = {}
@@ -92,7 +87,9 @@ class SymbolScanner:
         self.implicit_domains: dict[str, list[int]] = {}  # domain positions declared with '<'
         self.scalars: set[str] = set()
         self.singletons: set[str] = set()
-        self.labels: dict[str, str] = {}  # unique elements: lower case -> spelling
+        # The unique elements: lower case -> spelling, both of the first occurrence in the text. This is the entry order
+        # of GAMS (User's Guide, "Ordered and Unordered Sets") for the whole program, also when it runs
+        self.labels: dict[str, str] = {}
         self._unsure = False  # some data could not be read, so labels may be missing
         self._name_multi: Union[bool, str] = False
         self._after_name = False
@@ -107,6 +104,8 @@ class SymbolScanner:
         self._first_name = True  # no name follows the keyword so far
         self._depth = 0
         self._firsts: list[Optional[str]] = [None]  # first identifier of the statement, per paren level
+        self._indices = [False]  # whether the paren level holds the indices of a symbol
+        self._before = ("", "")  # the two tokens before, in a statement
         self._keyword = ""
         self._in_domain = False
         self._alias_names: list[str] = []
@@ -141,14 +140,13 @@ class SymbolScanner:
     def all_or_nothing(self, names: Iterable[str]) -> Iterator[None]:
         """If the block fails, forget what it stored into ``names``."""
         names = [self.resolve(name) for name in names]
-        defined, labels, entries = set(self.defined), dict(self.labels), len(self.entries)
+        defined, labels = set(self.defined), dict(self.labels)
         domains, types = dict(self.domains), dict(self.loaded_types)
         data = {name: None if self.data[name] is None else dict(self.data[name]) for name in names if name in self.data}
         try:
             yield
         except Exception:
             self.defined, self.labels, self.domains, self.loaded_types = defined, labels, domains, types
-            del self.entries[entries:]
             for name in names:
                 self.data.pop(name, None)
             self.data.update(data)
@@ -191,7 +189,6 @@ class SymbolScanner:
         if name in self.singletons and len(old) > 1:  # the runtime refuses this, or does the same
             first = first_key(old, self.labels)
             old = {first: old[first]}
-        self.entries.append((self.place, len(self.labels)))
         if replace and reduce_domain and self.kinds.get(name) == "set" and name not in self.singletons and self.data.get(name):
             gone = set(self.data[name] or ()) - old.keys()
             if gone:
@@ -236,24 +233,10 @@ class SymbolScanner:
         return None if content is None else len(content)
 
     def has_label(self, label: str) -> Optional[bool]:
-        """Whether data introduced ``label``; None when that cannot be told here."""
+        """Whether the program has ``label`` so far; None when that cannot be told here."""
         if fold_label(label) in self.labels:
             return True
-        return None if self._unsure or fold_label(label) in self.quoted else False
-
-    def first_labels(self, literals: Iterable[tuple[tuple[int, int], str]]) -> dict[str, str]:
-        """The labels of the data and the quoted indices of the program, in the order and spelling of their first occurrence."""
-        waiting = sorted(literals, reverse=True)
-        labels, done = list(self.labels.values()), 0
-        out: dict[str, str] = {}
-        for place, count in [*self.entries, ((sys.maxsize, 0), len(labels))]:
-            while waiting and waiting[-1][0] < place:
-                label = waiting.pop()[1]
-                out.setdefault(fold_label(label), label)
-            for label in labels[done:count]:
-                out.setdefault(fold_label(label), label)
-            done = max(done, count)
-        return out
+        return None if self._unsure else False
 
     def scalar(self, name: str) -> Optional[float]:
         if self.kinds.get(name) != "par" or self.domains.get(name) or name not in self.data:
@@ -296,7 +279,7 @@ class SymbolScanner:
             content = self.content(low)
             if content is None:
                 raise OpenGAMSError(f"The content of {name!r} is not known at compile time")
-            out.records = dict(content)
+            out.records = dict(arranged(content, self.labels.values()))
         return out
 
     def names(self) -> list[str]:
@@ -309,11 +292,6 @@ class SymbolScanner:
         if kind != self._kind:  # The runtime diagnoses conflicting declarations.
             return
         records = self._parse_data(raw) if kind in ("set", "par", "var", "equ") else {}
-        if records is None:
-            self._unsure = True
-        for label in dict.fromkeys(chain.from_iterable(records or ())):
-            self.labels.setdefault(fold_label(label), label)
-        self.entries.append((self.place, len(self.labels)))
         if name in self.implicit_domains:
             self._populate_implicit_domains(name, records)
         # As in the runtime: a set grows unless $onMultiR, a parameter only grows under $onMulti
@@ -358,15 +336,15 @@ class SymbolScanner:
                 self.store(dname, extracted if records is not None else None, replace=self._name_multi == "r")
 
     def _parse_data(self, raw: str) -> Optional[Records]:
+        """The records of a data statement, None if they cannot be known here. All its labels join the program."""
         from opengams.errors import ParseError
         from opengams.lang.parser import (
-            _parse_param_data, _parse_set_data, _parse_table_body, _parse_var_data, _table_attributes, _undelimited,
+            Found, _is_scalar_data, _parse_param_data, _parse_set_data, _parse_table_body, _parse_var_data, _table_attributes,
+            _undelimited,
         )
         from opengams.lang.preprocessor import EVERY_ROW, DataSwitches
 
-        if "%" in raw:  # unresolved %variables%
-            return None
-        unknown = False
+        unknown = "%" in raw  # unresolved %variables%
 
         def elements(match: re.Match[str]) -> str:
             nonlocal unknown
@@ -374,26 +352,30 @@ class SymbolScanner:
                 return match[0]
             content = self.content(match[1]) if self.kinds.get(self.resolve(match[1])) == "set" else None
             unknown = unknown or content is None
-            quoted = (".".join("'" + label.replace("'", "''") + "'" for label in key) for key in content or ())
-            return f"({','.join(quoted) or _EMPTY})"
+            keys = in_order(content or {}, self.labels.values())
+            quoted = (".".join("'" + label.replace("'", "''") + "'" for label in key) for key in keys)
+            nothing = ".".join([f"'{_NOTHING}'"] * (self.dimension(match[1]) or 1))
+            return f"({','.join(quoted) or nothing})"
 
         switches = DataSwitches.of(self.modes, self._first_line, raw)._replace(multi=EVERY_ROW, undf=EVERY_ROW)
         raw = _SET_REFERENCE.sub(elements, raw)
-        if unknown:
-            return None
-        dim = len(self.domains.get(self._name or "", ()))
+        dim = self.dimension(self._name or "") or 0
+        if self._kind == "par" and not dim and not self._table and not _is_scalar_data(raw):
+            dim = 1  # "Parameter p / a 1 /"
         levels = self._kind in ("var", "equ")  # its data end with an attribute
+        found: Found = []
         try:
             if self._kind == "set" and not self._table:
                 raw = _undelimited(raw, dim, switches, "set", 0)
-                records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, fold=False, switches=switches)}
+                records: Records = {e.key: e.description for e in _parse_set_data(raw, 0, False, switches, found)}
             elif levels:
                 kind = "equation" if self._kind == "equ" else "variable"
                 if self._table:
-                    cells = _parse_table_body(raw, dim + 1 if dim else dim, 0, fold=False, switches=switches)
+                    cells = _parse_table_body(raw, dim + 1 if dim else dim, 0, False, switches=switches, found=found)
+                    found = [entry for entry in found if entry[1] != -1]
                     attrs = _table_attributes(*cells, kind)
                 else:
-                    attrs = _parse_var_data(raw, 0, switches, kind, fold=False)
+                    attrs = _parse_var_data(raw, 0, switches, kind, False, found)
                 if self._kind == "equ":
                     records = {}
                     for key, attr, value, _ in attrs:
@@ -402,14 +384,19 @@ class SymbolScanner:
                     records = {key: "" for key, _, _, _ in attrs}
             else:
                 parse = _parse_table_body if self._table else _parse_param_data
-                values, eps, _ = parse(raw, dim, 0, fold=False, switches=switches)
+                acronyms = {name: ACRONYM for name in self.acronyms}
+                values, eps, _ = parse(raw, dim, 0, False, acronyms, switches, found)
+                unknown = unknown or ACRONYM in values.values()
                 if self._kind == "set":
                     records = {key: "" if value or key in eps else 0.0 for key, value in values.items()}  # 0 removes
                 else:
                     records = {key: EPS if key in eps else value for key, value in values.items()}
         except ParseError:
-            return None
-        return {key: value for key, value in records.items() if _NOTHING not in key}
+            unknown = self._unsure = True
+        for label in dict.fromkeys(label for label, _ in found):
+            if label != _NOTHING:
+                self.labels.setdefault(fold_label(label), label)
+        return None if unknown else {key: value for key, value in records.items() if _NOTHING not in key}
 
     # -- scanning -------------------------------------------------------
 
@@ -427,7 +414,6 @@ class SymbolScanner:
             if self._state in ("data", "table"):
                 self._raw.append(line[end:match.start()])
             end = match.end()
-            self.place = number, end
             self._scan(token)
             self._line_start = False
 
@@ -469,7 +455,7 @@ class SymbolScanner:
             self._begin(low)
             return
         self._state = "exec"
-        self._firsts = [None]
+        self._firsts, self._indices, self._before = [None], [False], ("", "")
         self._keyword = low
         self._in_exec(token, low)
 
@@ -510,7 +496,8 @@ class SymbolScanner:
 
     def _in_text(self, token: str, low: str) -> None:
         """After a declared name: optional (domain), optional text, optional / data /."""
-        if self._after_name and token == "(" and self._name and set(self.domains.get(self._name, ())) <= {"*"}:
+        if (self._after_name and token == "(" and self._name and self._name not in self.scalars
+                and set(self.domains.get(self._name, ())) <= {"*"}):
             self.domains[self._name] = []
             self.implicit_domains.pop(self._name, None)
             self._in_domain = True
@@ -593,14 +580,21 @@ class SymbolScanner:
             self._state = "start"
 
     def _in_exec(self, token: str, low: str) -> None:
-        firsts = self._firsts
-        if token[0] in "'\"":
-            self.quoted.add(fold_label(token[1:-1]))
+        firsts, before = self._firsts, self._before
+        if token != "\n":
+            self._before = before[1], token
+        if self._indices[-1] and before[1] in ("(", "[", "{", ",") and token[0] in "'\"0123456789":
+            label = token
+            if token[0] in "'\"":
+                label = token[1:-1].replace(token[0] * 2, token[0]).rstrip()
+            self.labels.setdefault(fold_label(label), label)
         if token in "([{":
             firsts.append(None)
+            self._indices.append(self._takes_indices(*before))
         elif token in ")]}":
             if len(firsts) > 1:
                 firsts.pop()
+                self._indices.pop()
         elif token == ";":
             if len(firsts) == 1:
                 self._state = "start"
@@ -623,6 +617,15 @@ class SymbolScanner:
             self._assign(firsts[-1])
         elif low[0] == "=" and low[1:2] in EQU_TYPES.values() and firsts[0] is not None:
             self.types[firsts[0]] = low[1]
+
+    def _takes_indices(self, dot: str, name: str) -> bool:
+        """Whether the "(" after these two tokens opens the indices of a symbol, whose quoted ones are labels."""
+        from opengams.lang.parser import UNINDEXED_ATTRS
+
+        name = name.lower()
+        if dot == ".":
+            return _IDENT.match(name) is not None and name not in UNINDEXED_ATTRS
+        return self.kinds.get(self.resolve(name), "mod") not in ("mod", "fil", "acr")  # not declared: a function
 
     def _assign(self, name: str) -> None:
         name = self.resolve(name)
