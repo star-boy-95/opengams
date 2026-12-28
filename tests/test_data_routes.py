@@ -134,7 +134,6 @@ class KeepTest(Routes):
             routes += [
                 (f"execute_load {file}", every, f"{declared}execute_load '{file}', {listed};"),
                 (f"execute_loaddc {file}", every, f"{declared}execute_loaddc '{file}', {listed};"),
-                (f"execute_load {file}, no list", every, f"$onUndf\nAcronym blue, red; execute_load '{file}';"),
                 (f"$load {file}", every, f"{opened}$load {words}\n"), (f"$loaddc {file}", every, f"{opened}$loaddc {words}\n"),
                 (f"$loadm {file}", every, f"{opened}$loadm {words}\n"), (f"$loadr {file}", every, f"{opened}$loadr {words}\n"),
             ]
@@ -255,10 +254,8 @@ class RefuseTest(LoadCase):
         self.write("Parameter p(*) / a 3 /;", "p")
         for declared, kind in (("Acronym p;", "acronym"), ("Set i; Alias (i,p);", "alias"), ("Model p / all /;", "model")):
             ctx = self.run_gams(declared)
-            for route, load in (("load_ogdx", lambda: load_ogdx(ctx, self.path("data.json"))),
-                                ("execute_load", lambda: self.run_gams(f"{declared} execute_load 'data.json';"))):
-                with self.subTest(route=route, kind=kind), self.assertRaisesRegex(OpenGAMSError, f"already declared as {kind}"):
-                    load()
+            with self.subTest(kind=kind), self.assertRaisesRegex(OpenGAMSError, f"already declared as {kind}"):
+                load_ogdx(ctx, self.path("data.json"))
             self.assertEqual(ctx.params, {})
         self.write("Acronym red; Parameter q(*) / a red /;", "q")
         with self.assertRaisesRegex(OpenGAMSError, "'red' is already declared as set"):

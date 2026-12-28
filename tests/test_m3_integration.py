@@ -310,11 +310,14 @@ class RuntimeLoadTests(DataCase):
         self.assertEqual(ctx.params["p"].eps_keys, {("b",)})
         self.assertEqual(ctx.sets["k"].members_1d(), ["a", "b"])
 
-    def test_load_everything_declares_what_is_missing(self):
-        ctx = self.run_gams("execute_load 'data.gdx';")
-        self.assertEqual(ctx.params["s"].get(()), 7)
-        self.assertEqual(ctx.sets["i"].members_1d(), ["seattle", "topeka", "chicago"])
-        self.assertEqual(ctx.vars["x"].upper, {("seattle",): 9.0})
+    def test_no_targets_load_nothing(self):
+        for load in ("execute_load", "execute_loaddc"):
+            ctx = self.run_gams(f"{load} 'data.gdx'; Scalar s /1/, r; r=s;")
+            self.assertEqual(ctx.params["r"].get(()), 1)
+            self.assertFalse(ctx.sets)
+            self.assertIn("nothing loaded", ctx.log[0])
+            with self.assertRaisesRegex(OpenGAMSError, "error 141"):
+                self.run_gams(f"Scalar s,r; {load} 'data.gdx'; r=s;")
 
     def test_na_and_undf(self):
         write_gdx(self.path("n.gdx"), [GdxSymbol("p", "par", 1, records={("a",): NA, ("b",): UNDF, ("c",): 1.0})])
@@ -364,7 +367,7 @@ class LoadConsistencyTests(DataCase):
     def test_singleton_sets_take_one_element(self):
         for fmt in self.FORMATS:
             self.run_gams(f"Set s / b, a /; Singleton Set one / b /; execute_unload 'x.{fmt}';")
-            ctx = self.run_gams(f"execute_load 'x.{fmt}'; one('c') = yes;")
+            ctx = self.run_gams(f"Set s; Singleton Set one; execute_load 'x.{fmt}', s, one; one('c') = yes;")
             self.assertEqual((ctx.sets["one"].elements, ctx.sets["s"].singleton), ([("c",)], False), fmt)
             head, load = "Singleton Set s;\n", f"\n$gdxin x.{fmt}\n$load s\n"
             for source, message in ((f"{head}execute_load 'x.{fmt}', s;", "option strictSingleton"), (head + load, "onStrictSingleton"),
@@ -484,26 +487,19 @@ class LoadConsistencyTests(DataCase):
                               "gams.set('i', ['b'])\nendEmbeddedCode i p\n", allow_exec=True)
         self.assertEqual(ctx.sets["i"].members_1d(), ["a"])
 
-    def test_failed_load_of_everything_changes_nothing(self):
-        for fmt in self.FORMATS:
-            name = self.write("Set i / a /; Parameter p(i) / a 1 /; Variable v(i); v.l('a') = 1;", fmt)
-            for load in ("execute_load", "execute_loaddc"):
-                for declared in ("Scalar p / 5 /;", "Set v / z /;"):
-                    with self.subTest(fmt=fmt, load=load, declared=declared):
-                        ctx, _ = self.runtime(f"{declared} {load} '{name}';")
-                        self.assertEqual(snapshot(ctx), snapshot(self.run_gams(declared)))
+    def test_unlisted_load_ignores_incompatible_symbols(self):
         write_gdx(self.path("sos.gdx"), [GdxSymbol("i", "set", 1), GdxSymbol("v", "var", 0, subtype="sos1")])
-        self.assertEqual(self.runtime("execute_load 'sos.gdx';")[0].sets, {})
+        self.assertEqual(self.run_gams("execute_load 'sos.gdx';").sets, {})
 
     def test_equation_type_survives(self):
         for letter in "eglnxcb":
             write_gdx(self.path("e.gdx"), [
                 GdxSymbol("e", "equ", 1, "", ["*"], letter, {("a",): (1.0, 2.0, 3.0, 4.0, 5.0)}), GdxSymbol("f", "equ", 0, "", [], letter)])
-            for load in ("execute_load 'e.gdx';", "Equation e(*), f; execute_load 'e.gdx', e, f;",
+            for load in ("Equation e(*), f; execute_load 'e.gdx', e, f;",
                          "Equation e(*), f;\n$gdxin e.gdx\n$load e f\n$gdxout c.gdx\n$unload e f\n$gdxout\n"):
                 with self.subTest(letter=letter, load=load):
                     self.run_gams(load + "\nexecute_unload 'out.gdx', e, f; execute_unload 'out.ogdx.json', e, f;")
-                    self.run_gams("execute_load 'out.ogdx.json'; execute_unload 'again.gdx';")
+                    self.run_gams("Equation e(*), f; execute_load 'out.ogdx.json', e, f; execute_unload 'again.gdx';")
                     for name in ["out.gdx", "again.gdx"] + ["c.gdx"] * ("$unload" in load):
                         with GdxFile(self.path(name)) as gdx:
                             self.assertEqual([gdx.load(s).subtype for s in "ef"], [letter] * 2, name)
@@ -543,12 +539,11 @@ class LoadConsistencyTests(DataCase):
         for populated, source in ((False, empty), (True, full + data.partition("\n")[0])):
             for fmt in self.FORMATS:
                 self.run_gams(f"{source}\nexecute_unload 'x.{fmt}'; execute_unload 'only.{fmt}', p, q, x, e;")
-                loads = [f"execute_load 'x.{fmt}';", f"execute_loaddc 'x.{fmt}', {names};",
+                loads = [f"execute_loaddc 'x.{fmt}', {names};",
                          f"execute_loaddc 'x.{fmt}', e, x, q, p, deep, sub, ij, i;", f"execute_load 'only.{fmt}', p, q, x, e;",
                          f"\n$gdxin x.{fmt}\n$loaddcr e x q p deep sub ij i\n$gdxin\n"]
                 programs = [source + "\n" + load for load in loads]
-                programs += [empty.replace(" / a, b /", "") + load for load in loads[:3] + loads[4:]]
-                programs += [f"execute_load 'x.{fmt}';", f"execute_load 'only.{fmt}';"]
+                programs += [empty.replace(" / a, b /", "") + load for load in loads[:2] + loads[3:]]
                 for program in programs:
                     with self.subTest(populated=populated, fmt=fmt, program=program):
                         if populated and program.startswith(full) and "execute_loaddc" in program:
@@ -559,7 +554,7 @@ class LoadConsistencyTests(DataCase):
                         with GdxFile(self.path("o.gdx")) as gdx:
                             symbols = gdx.load_all()
                         self.assertEqual({n: s.dim for n, s in symbols.items()}, {n: dims[n] for n in symbols})
-                        self.assertEqual(len(symbols), 4 if program.startswith("execute_load 'only") else 8)
+                        self.assertEqual(len(symbols), 8)
                         self.assertEqual(ctx.log, [])
                         if populated:
                             self.assertEqual(symbols["p"].records, {("a", "b"): 2.0})
@@ -704,12 +699,12 @@ class LoadConsistencyTests(DataCase):
             for dim in (1, 2, 3):
                 stars = ",".join("*" * dim)
                 name = self.write(f"Set ij({stars}); Parameter p({stars});", fmt)
-                for load in (f"Set ij; execute_load '{name}', ij;", f"execute_load '{name}';",
+                for load in (f"Set ij; execute_load '{name}', ij;", f"Set ij({stars}); execute_load '{name}', ij;",
                              f"Set ij;\n$gdxin {name}\n$load ij\n$gdxout c.gdx\n$unload ij\n$gdxout\n",
                              f"Set ij;\n$gdxin {name}\n$load ij\n$gdxin\nexecute_loaddc '{name}', ij;"):
                     with self.subTest(fmt=fmt, dim=dim, load=load):
                         self.run_gams(load + "\nexecute_unload 'out.gdx', ij; execute_unload 'out.ogdx.json', ij;")
-                        self.run_gams("execute_load 'out.ogdx.json'; execute_unload 'again.gdx';")
+                        self.run_gams("Set ij; execute_load 'out.ogdx.json', ij; execute_unload 'again.gdx';")
                         for out in ["out.gdx", "again.gdx"] + ["c.gdx"] * ("$unload" in load):
                             with GdxFile(self.path(out)) as gdx:
                                 self.assertEqual(gdx.symbols["ij"].dim, dim, out)

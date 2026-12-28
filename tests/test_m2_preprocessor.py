@@ -1638,7 +1638,7 @@ class DataBeforeAssignments(TreeCase):
             "b": "Parameter b(i) /x 2/;",
             "t": "Table t(i,i)\n   x\nx  2\n;",
         }
-        for load in ("execute_load 'one.ogdx.json';", "execute_load 'two.ogdx.json', A, s;"):
+        for load in ("execute_load 'one.ogdx.json', A, s;", "execute_load 'two.ogdx.json', A, s;"):
             for switch in ("$onmulti", "$onmultir"):
                 start = f"{head}{load}\n{switch}\n"
                 with self.subTest(load=load, switch=switch):

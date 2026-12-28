@@ -455,9 +455,8 @@ class Checker:
         if stmt.action == "unload":
             return
         self.expression(stmt.cond)
-        if not stmt.items:  # the file may hold any symbol, and a point file any variable or equation
-            self.given.update(name for name, s in self.symbols.items()
-                              if stmt.action != "loadpoint" or s.kind in ("variable", "equation"))
+        if not stmt.items and stmt.action == "loadpoint":
+            self.given.update(name for name, s in self.symbols.items() if s.kind in ("variable", "equation"))
         if stmt.action in ("load", "loaddc"):
             for item in stmt.items:
                 name = item.target.lower()

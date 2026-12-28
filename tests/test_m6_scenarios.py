@@ -159,7 +159,7 @@ class HandoffTests(WorkDir):
         ctx = self.run_gams(
             "Set t; Singleton Set t0(t);\n$gdxin bau\n$load t t0\n$gdxin\n"
             "Parameter g(t), seen(t), fixed; Positive Variable x(t); Variable er(t);\n"
-            "execute_load 'bau'; seen(t)$g(t) = 1; fixed = x.up('2015');\n"
+            "execute_load 'bau', g,x,er; seen(t)$g(t) = 1; fixed = x.up('2015');\n"
             "option kill=x.lo, kill=x.up; er.fx(t) = er.l(t0) * 1.1;\n"
             "execute_unload 'sim.gdx';")
         self.assertEqual(set(ctx.params["seen"].values), {("2015",), ("2016",)})

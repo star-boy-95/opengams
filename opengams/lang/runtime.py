@@ -2046,17 +2046,15 @@ class GAMSRuntime:
         file = open_data(path)
         file.acronyms = self.ctx.acronyms
         try:
-            items, new = stmt.items, []
-            if point and not items:  # the variables and equations of the program; the others are left alone
+            items = stmt.items
+            if point and not items:
                 items = [LoadItem(s.name, s.name) for s in file.symbols.values()
                          if s.kind in ("var", "equ") and self._kind_of(s.name) == s.kind]
-                if not items:
-                    return
-            if not items:
-                known = [s for s in file.symbols.values() if s.kind != "alias"]
-                items, new = [LoadItem(s.name, s.name) for s in known], self.undeclared(known, stmt.line)
+            elif not items:
+                self._print(f"execute_{stmt.action}: nothing loaded. List the symbols to load.")
+                return
             self.store_all(items, lambda item, kind, dim: (select(file, item, kind, dim), strict, not point),
-                            f"execute_{stmt.action}", new, point, line=stmt.line)
+                           f"execute_{stmt.action}", point=point, line=stmt.line)
         finally:
             file.close()
 

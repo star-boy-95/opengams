@@ -558,7 +558,7 @@ class DataFileTests(Case):
 
     LOADS = ("Equation e;\n$gdxin e.gdx\n$load e\n$gdxin", "Equation e(i);\n$gdxin e.gdx\n$load e\n$gdxin",
              "Equation e(i); execute_load 'e.gdx', e;", "Equation e(i); execute_load 'e.json', e;",
-             "execute_load 'e.gdx';", "execute_load 'e.json';")
+             )
 
     def test_records_and_type_survive(self):
         for load in self.LOADS:
@@ -571,38 +571,12 @@ class DataFileTests(Case):
                     self.assertEqual((symbol.subtype, symbol.domain), ("g", ["i"]))
                     self.assertEqual({key: record[:2] for key, record in symbol.records.items()}, {("u",): (5, 2), ("v",): (5, 0)})
 
-    def test_load_of_a_whole_file_respects_other_symbols(self):
-        """Without a list, execute_load declares what the file holds; one name that is taken stops all of it."""
-        bodies = {"parameter": "Scalar k / 7 /;", "set": "Set k / u /;", "variable": "Variable k; k.l = 7;", "equation": "Equation k; k.l = 7;"}
-        others = {**{kind: f"{kind} k;" for kind in bodies}, "model": "Model k;", "file": "File k;", "acronym": "Acronym k;",
-                  "alias": "Set old / x /; Alias (old,k);"}
-        for kind, body in bodies.items():
-            GAMSRuntime(base_dir=str(self.dir)).run_source(
-                f"Scalar before / 1 /; {body} Scalar fresh / 2 /; execute_unload 'k.gdx'; execute_unload 'k.json';")
-            for other, declaration in others.items():
-                for load in ("execute_load 'k.gdx';", "execute_loaddc 'k.gdx';", "execute_load 'k.json';"):
-                    with self.subTest(kind=kind, other=other, load=load):
-                        runtime = self.runtime = GAMSRuntime(base_dir=str(self.dir))
-                        ctx, source = runtime.ctx, f"Scalar before / 5 /; {declaration} {load}"
-                        if other == kind:
-                            runtime.run_source(source)
-                            self.assertEqual((ctx.params["before"].get(()), ctx.params["fresh"].get(())), (1.0, 2.0))
-                            continue
-                        with self.assertRaisesRegex(OpenGAMSError, f"'k' is already declared as {other}, so it cannot be declared as {kind}"):
-                            runtime.run_source(source)
-                        tables = {"set": ctx.sets, "parameter": ctx.params, "variable": ctx.vars, "equation": ctx.eqs, "model": ctx.models,
-                                  "file": runtime.put.files, "acronym": ctx.acronyms, "alias": ctx.aliases}
-                        self.assertEqual([name for name, table in tables.items() if "k" in table], [other])
-                        self.assertEqual((ctx.params["before"].get(()), "fresh" in ctx.params), (5.0, False))
-                        if other == "alias":
-                            self.assertEqual(ctx.sets["old"].elements, [("x",)])
-
     def test_aliases_in_the_file_are_no_obstacle(self):
         source = "Set s / u /; Alias (s,a); Scalar k / 7 /; {}"
         for name in ("s.gdx", "s.json"):
             with self.subTest(name=name):
                 GAMSRuntime(base_dir=str(self.dir)).run_source(source.format(f"execute_unload '{name}';"))
-                ctx = GAMSRuntime(base_dir=str(self.dir)).run_source(f"Set s; Alias (s,a); execute_load '{name}';")
+                ctx = GAMSRuntime(base_dir=str(self.dir)).run_source(f"Set s; Alias (s,a); Scalar k; execute_load '{name}', s,k;")
                 self.assertEqual((ctx.sets["s"].elements, ctx.params["k"].get(())), ([("u",)], 7.0))
 
     def test_loop_variable_respects_other_symbols(self):
@@ -619,7 +593,7 @@ class DataFileTests(Case):
         self.assertAlmostEqual(ctx.vars["z"].level[()], 4.0)
 
     def test_redeclaration_must_fit_the_records(self):
-        for load in (self.LOADS[0], *self.LOADS[4:]):
+        for load in self.LOADS[:1]:
             for again, message in (("Equation e(sub);", "Domain violation"), ("Equation e(m);", "changes its dimension")):
                 with self.subTest(load=load, again=again):
                     with self.assertRaisesRegex(OpenGAMSError, message):
