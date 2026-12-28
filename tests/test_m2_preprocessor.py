@@ -578,9 +578,15 @@ class MultiAndDotLTests(TreeCase):
         for decl, value in (("Parameter p(s) /b 9/;", "p(s)"), ("Variable x(s) /b.l 9/;", "x.l(s)")):
             with self.subTest(decl=decl), self.assertRaisesRegex(OpenGAMSError, "removes elements of set 's'"):
                 run_gams(head + decl + mode + replace + f"Singleton Set s(i) /b/; Scalar r; r=sum(s,{value});")
-        for data in (replace, "Set k(s<) /a/;"):
-            with self.subTest(data=data), self.assertRaisesRegex(OpenGAMSError, "the domain of 'j': not supported"):
-                pp(head + "Set j(s) /b/;" + mode + data + "\n$eval n card(j)\nScalar r,n /%n%/; r=card(j);")
+        with self.assertRaisesRegex(OpenGAMSError, "the domain of 'j': not supported"):
+            run_gams(head + "Set j(s) /b/;" + mode + "Set k(s<) /a/;")
+        # The same element stays the first one, or there is nothing to lose
+        for data in ("/a,b/", "/b,a/", "/a/"):
+            with self.subTest(data=data):
+                ctx = run_gams("Set i /a,b/; Singleton Set s(i) /a/; Parameter p(s) /a 9/; Set j(s) /a/;" + mode
+                               + f"Singleton Set s(i) {data};\n$eval n card(j)\nScalar r,n /%n%/; r=sum(s,p(s));")
+                self.assertEqual([ctx.params[k].get(()) for k in "rn"], [9, 1])
+        self.assertEqual(run_gams(head + "Parameter p(s);\n$clear s\nScalar r; r=card(s);").params["r"].get(()), 0)
 
     def test_multir_implicit_domain(self):
         ctx = run_gams("Set food(*), fruit(food<) /apple,orange/\n$onMultiR\n meat(food<) /beef/;")

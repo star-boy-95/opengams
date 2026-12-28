@@ -159,6 +159,14 @@ class CompileTimeLoadTests(DataCase):
                     self.assertEqual(ctx.sets["i"].elements, [("b",)])
                     self.assertEqual([ctx.params[k].get(()) for k in "rn"], [count, count])
 
+    def test_replacing_load_of_a_singleton_domain(self):
+        self.run_gams("Set i /a,b/; Singleton Set s(i) /b/; execute_unload 'pick',s;")
+        for load in ("$load", "$loadR", "$loadDCR"):
+            with self.subTest(load=load):
+                ctx = self.run_gams("Set i /a,b/; Singleton Set s(i) /a/; Parameter p(s);\n$onMultiR\n$gdxIn pick\n"
+                                    f"{load} s\n$gdxIn\np(s)=9; Scalar r; r=p('b');")
+                self.assertEqual(ctx.params["r"].get(()), 9)
+
     def test_multir_load_reduces_domain(self):
         ctx = self.run_gams("Set i /Seattle,Boston/; Parameter p(i) /#i 2/;\n$onMultiR\n$gdxin data\n$load i\n")
         self.assertEqual(ctx.params["p"].values, {("seattle",): 2})

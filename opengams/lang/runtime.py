@@ -1417,7 +1417,7 @@ class GAMSRuntime:
         name = load.name
         if not self._kind_of(name):
             raise EvaluationError(f"Cannot load {name!r} inside its declaration", load.line)
-        if load.symbol.kind == "set" and load.replace and self._mode("multi", load.line + 1) == "r":
+        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton and self._mode("multi", load.line + 1) == "r":
             self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if load.symbol.kind == "equ" and load.replace:
@@ -1441,11 +1441,12 @@ class GAMSRuntime:
     def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
         """$onMultiR removes records over deleted members, transitively through subsets."""
         ctx = self.ctx
-        if sym.singleton and sym.element_set and sym.element_set != new_keys:
-            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
+        if sym.singleton:  # which candidate stays is decided later, so nothing is reduced here
+            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values()) if not sym.element_set <= new_keys else ():
                 if other is not sym and sym.name in map(ctx.resolve_set_name, other.domain):
                     raise EvaluationError(
                         f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported", line)
+            return
         removed = {sym.name: sym.element_set - new_keys} if not sym.element_set <= new_keys else {}
         while removed:
             more = {}
