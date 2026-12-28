@@ -1147,6 +1147,13 @@ class EmbeddedCodeTests(Case):
                           f"endEmbeddedCode {outputs}\nScalar r; r = sum(i, p(i)) + card(i);")
                 self.refused(source, "implicit set 'i'" if "p" in outputs else "Set 'i'")
 
+    def test_unlisted_set_still_checked_when_implicit_loading_is_off(self):
+        head = "Set i /a/; Parameter p(i); Scalar q;\noption ECImplicitLoad=off;\nEmbeddedCode Python:\n"
+        source = head + "gams.set('q',[4])\nendEmbeddedCode q\np('b')=9;\n$onMulti\nSet i /b/;"
+        self.refused(source, "error 170", "'b'", line=6)
+        self.assertEqual(self.values(head + "gams.set('i',['b'])\nendEmbeddedCode i\np('b')=9;", "p"),
+                         {("b",): 9})
+
     def test_implicit_loading_switched_off(self):
         off = "$offECImplicitLoad", "option ECImplicitLoad = off;"
         for source in self.both(self.CODE, "s", off):

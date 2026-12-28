@@ -74,6 +74,7 @@ class Checker:
         self.position = 0
         self.labels: dict[int, list[tuple[str, str, str, int]]] = {}
         self.changed_sets: set[str] = set()
+        self.implicit_off = ctx.options.get("ecimplicitload") == 0
         self.dynamic: set[str] = set()
         # An implicit GAMSWriter output might supply any symbol, but cannot prove a domain is in use.
         self.populated = self.loaded | self.given
@@ -478,7 +479,11 @@ class Checker:
 
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
-            if kind == "format":
+            if kind == "assign" and name == "ecimplicitload":
+                # A switch in a branch or loop may never execute.
+                self.implicit_off = self.program.statements[self.position] is stmt and (
+                    value == 0 or str(value).lower() == "off")
+            elif kind == "format":
                 self._visible(name, stmt.line)
             elif kind == "project":
                 self._visible(name, stmt.line)
@@ -538,6 +543,10 @@ class Checker:
 
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
+            return
+        if self.implicit_off and stmt.block.language.lower() in ("python", ""):
+            # Python can then change only listed targets, including projections.
+            self._outputs(stmt.block.outputs, stmt.line)
             return
         # Python can construct output names dynamically. Connect can write an entire
         # container. Only execution can check subsequent labels against those sets.
