@@ -32,7 +32,7 @@ from opengams.ir import (
     verify_primal_feasibility,
 )
 from opengams.lang.ad import extract_linear_var_from_nl
-from opengams.lang.precise import precise_interval
+from opengams.lang.precise import _post_order, precise_interval
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
@@ -876,10 +876,11 @@ def _impossible_row(problem: OptimizationProblem) -> Optional[str]:
         size = max([abs(eq.rhs), *(min(abs(a), abs(b)) for a, b in ends)])
         if not misses(eq, low, high, size):
             continue
-        # Collecting the terms may have lost a small one next to a large one, so the equation as written has to agree
+        # Collecting the terms may have lost a small one next to a large one, so the equation as written has to agree.
+        # One look at an equation of ordinary size: the time for it grows with the square of the length.
         written = eq.exact() if eq.exact is not None else None
-        if written is None or misses(eq, *precise_interval(written, ranges), size):
-            return eq.full_name
+        agrees = written is None or len(_post_order(written)) <= 1000 and misses(eq, *precise_interval(written, ranges), size)
+        return eq.full_name if agrees else None
     return None
 
 
