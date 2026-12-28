@@ -32,8 +32,8 @@ Issue [#104](https://github.com/star-boy-95/opengams/issues/104) has the complet
 
 | Milestone | Planned for | Content | Issues |
 |---|---|---|---|
-| M10 | 0.7.0 | Optional core in the language Rust: GDX, derivatives, calls to IPOPT | [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98) |
-| M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
+| M10 | 0.7.0 | Optional core in the language Rust: GDX, derivatives, calls to IPOPT | [#94](https://github.com/star-boy-95/opengams/issues/94), [#95](https://github.com/star-boy-95/opengams/issues/95), [#96](https://github.com/star-boy-95/opengams/issues/96), [#97](https://github.com/star-boy-95/opengams/issues/97), [#98](https://github.com/star-boy-95/opengams/issues/98) |
+| M11 | 0.8.0 | Rust for data and equation building. Target: as fast as GAMS (30 seconds or less for the baseline) | [#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93), [#99](https://github.com/star-boy-95/opengams/issues/99), [#100](https://github.com/star-boy-95/opengams/issues/100), [#101](https://github.com/star-boy-95/opengams/issues/101) |
 | M12 | 0.9.0 | OpenGAMS in the browser, without installation and without internet | [#102](https://github.com/star-boy-95/opengams/issues/102), [#103](https://github.com/star-boy-95/opengams/issues/103), [#36](https://github.com/star-boy-95/opengams/issues/36) |
 
 The Rust core stays optional: `pip install opengams` will still work without it. No milestone may weaken the checks of the results.
@@ -49,7 +49,7 @@ The target for 0.6.0 was 45 seconds for the baseline of MANAGE-WB. **0.6.0 takes
 
 Each time is one run; the four ran at the same time, beside the test suite. The economic results agree to at least ten digits. The emission figures differ, because the model `m_ghginv` has no solution and IPOPT now gives up earlier.
 
-Most of a year went into the exact check of the solution and into freeing memory, not into building the equations. Reusing the equations of one year for the next ([#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93)) is not part of 0.6.0: the labels of almost all rows change every year, so a safe version needs more than 1,000 lines for an estimated 0.4 to 0.7 seconds per year.
+Most of a year went into the exact check of the solution and into freeing memory, not into building the equations. Reusing the equations of one year for the next ([#92](https://github.com/star-boy-95/opengams/issues/92), [#93](https://github.com/star-boy-95/opengams/issues/93)) moved to M11: the labels of almost all rows change every year, so a safe version needs more than 1,000 lines for an estimated 0.4 to 0.7 seconds per year.
 
 ### M8: speed of 0.5.0
 
