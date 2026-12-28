@@ -35,7 +35,8 @@ from opengams.lang.ad import extract_linear_var_from_nl
 from opengams.solvers.base import SolverBackend
 from opengams.solvers.bonmin import BonminSolver
 from opengams.solvers.clarabel import ClarabelSolver
-from opengams.solvers.duality import is_small, is_unproven
+from opengams.solvers.confirm import confirm_result, confirmation_budget
+from opengams.solvers.duality import _Claim, is_small, is_unproven
 from opengams.solvers.external import GLPKCliSolver, HiGHSSolver, SciPySolver
 from opengams.solvers.ipopt import (
     IPOPTSolver, SolveTimer, _Session, _in_units, _restore_objective, _scaled_objective, _variable_sizes, recheck_minimum,
@@ -1056,6 +1057,17 @@ class SolverRegistry:
             result.message += (
                 f"; {', '.join(undecided[:5])} with only fixed variables or terms that cancel cannot be checked to 1e-6, because terms are too "
                 "large or cancel, or a function jumps: scale the model")
+        if (result.model_status == ModelStatus.OPTIMAL and problem.problem_type in (ProblemType.MIP, ProblemType.MINLP, ProblemType.MIQCP)
+                and problem.is_linear and problem.has_discrete_vars and result.primal and (is_auto or result.solver_name != "bnb")):
+            mip = replace(problem, problem_type=ProblemType.MIP)
+            highs = HiGHSSolver(prove=False)
+            result.solve_time = time.perf_counter() - timer.started
+            check = _Claim(mip, result, highs.solve if highs.is_available() else SimplexLPSolver(prove=False).solve)
+            try:
+                result = check.recheck(highs)
+            except Exception:  # whatever goes wrong in this additional check must not cost the result
+                pass
+            result.solve_time = time.perf_counter() - timer.started
         # Only a few directions can be searched cheaply. Larger models keep the ordinary solver verdict.
         if (not undecided and problem.num_vars <= 16 and problem.num_eqs <= SMALL_NLP
                 and problem.problem_type in NONLINEAR_TYPES and problem.problem_type != ProblemType.CNS
@@ -1063,7 +1075,37 @@ class SolverRegistry:
                 and (result.is_optimal or result.model_status in _UNSETTLED)):
             result = self._refine(problem, result, timer)
             result.solve_time = time.perf_counter() - timer.started
-        return result
+        return result if undecided else self._confirm(problem, solver_name, result, time.perf_counter() - timer.started)
+
+    def _confirm(
+        self, problem: OptimizationProblem, solver_name: Optional[str], result: SolveResult, elapsed: float
+    ) -> SolveResult:
+        """What IPOPT found, but could not confirm, is accepted with a proof only. All other results stay as they are."""
+        if (
+            problem.problem_type not in NONLINEAR_TYPES or problem.problem_type in NO_OBJECTIVE_TYPES
+            or result.is_optimal or not result.primal
+            or result.model_status in (ModelStatus.INFEASIBLE, ModelStatus.LOCALLY_INFEASIBLE, ModelStatus.UNBOUNDED)
+            or result.solve_status == SolveStatus.RESOURCE_INTERRUPT
+            or result.solver_name != "ipopt" or not self._solvers["ipopt"].is_available()
+            or solver_name and solver_name.lower() in IPOPT_STANDS_IN_FOR - self._solvers.keys()  # was here as "ipopt"
+        ):
+            return result
+        started = time.perf_counter()
+        try:
+            proven = confirm_result(problem, result, elapsed)
+            if (
+                proven is None or not verify_primal_feasibility(problem, proven.primal, feas_tol=1e-6)[0]
+                or misjudged_rows(problem, proven.primal, local=True)
+            ):
+                return result
+            proven.solve_time = elapsed + (time.perf_counter() - started)
+            if proven.solve_time > elapsed + confirmation_budget(problem, elapsed):
+                return result
+        except Exception:  # an error evaluating the original equations also leaves the refusal in force
+            return result
+        finally:
+            result.solve_time = elapsed + (time.perf_counter() - started)
+        return proven
 
     def _confirm_refinement(self, problem: OptimizationProblem, backend: SolverBackend, candidate: SolveResult,
                             timer: SolveTimer) -> Optional[SolveResult]:
@@ -1355,8 +1397,9 @@ class SolverRegistry:
         is_auto = not solver_name or solver_name.lower() == "auto"
         if is_auto and problem.problem_type == ProblemType.MCP:
             return self._solve_mcp(problem)
-        if is_auto and problem.problem_type in (ProblemType.MINLP, ProblemType.MIQCP) and problem.is_linear:
-            return self._solve(replace(problem, problem_type=ProblemType.MIP), None)
+        if problem.problem_type in (ProblemType.MINLP, ProblemType.MIQCP) and problem.is_linear:
+            if is_auto or (requested and requested.name in ("highs", "scipy", "glpk")):
+                return self._solve(replace(problem, problem_type=ProblemType.MIP), solver_name)
         if not is_auto:
             backend = self.get(solver_name)  # type: ignore[arg-type]
             if not backend.supports(problem.problem_type):
