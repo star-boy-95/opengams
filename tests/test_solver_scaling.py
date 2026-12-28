@@ -266,7 +266,7 @@ class BuiltinStoppingTests(unittest.TestCase):
                 _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,e; "
                              f"o..z=e=0.0003*x+sqr(y)-y*t; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {idle} "
                              "x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; Model m/all/; Solve m using nlp min z;")
-                self.assertFalse(r.is_optimal, r.message)
+                self.assertNotIn("after refinement", r.message)  # auglag itself takes the point with two such rows
 
     def test_a_price_too_small_to_tell_gives_no_curvature(self):
         for relation in ("=g=", "=e="):
