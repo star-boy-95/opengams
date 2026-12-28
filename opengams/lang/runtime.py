@@ -1278,7 +1278,7 @@ class GAMSRuntime:
                     line,
                 )
             if multi == "r":
-                self._reduce_domain(ssym, set(deduped))
+                self._reduce_domain(ssym, set(deduped), line)
                 ssym.clear()
             for elem in deduped:
                 self._labels.setdefault(elem[0], elem[0])
@@ -1335,7 +1335,7 @@ class GAMSRuntime:
                 if implicit and sym.domain:
                     self._populate_implicit_domains(sym.domain, implicit, [key for key, _ in records], item.line)
                 if self._mode("multi", item.line) == "r":
-                    self._reduce_domain(sym, {key for key, entry in records if not entry.remove})
+                    self._reduce_domain(sym, {key for key, entry in records if not entry.remove}, item.line)
                     sym.clear()
                 for key, entry in records:
                     if sym.domain:
@@ -1417,8 +1417,8 @@ class GAMSRuntime:
         name = load.name
         if not self._kind_of(name):
             raise EvaluationError(f"Cannot load {name!r} inside its declaration", load.line)
-        if load.symbol.kind == "set" and load.replace:
-            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records})
+        if load.symbol.kind == "set" and load.replace and self._mode("multi", load.line + 1) == "r":
+            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if load.symbol.kind == "equ" and load.replace:
             self.ctx.eqs[name].explicit_bounds.clear()
@@ -1438,9 +1438,14 @@ class GAMSRuntime:
         elif name in self.ctx.initial_params:
             self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
-    def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key]) -> None:
+    def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
         """$onMultiR removes records over deleted members, transitively through subsets."""
         ctx = self.ctx
+        if sym.singleton and sym.element_set and sym.element_set != new_keys:
+            for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
+                if other is not sym and sym.name in map(ctx.resolve_set_name, other.domain):
+                    raise EvaluationError(
+                        f"$onMultiR removes elements of set {sym.name!r}, the domain of {other.name!r}: not supported", line)
         removed = {sym.name: sym.element_set - new_keys} if not sym.element_set <= new_keys else {}
         while removed:
             more = {}

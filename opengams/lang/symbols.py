@@ -172,7 +172,8 @@ class SymbolScanner:
         self._equation_data.pop(name, None)
         self.store(name, {}, replace=True)
 
-    def store(self, name: str, records: Optional[Mapping[Key, Any]], replace: bool = False) -> None:
+    def store(self, name: str, records: Optional[Mapping[Key, Any]], replace: bool = False,
+              *, reduce_domain: bool = True) -> None:
         """Add records to a symbol's compile-time content, or replace it."""
         name = self.resolve(name)
         self.defined.add(name)
@@ -191,8 +192,13 @@ class SymbolScanner:
             first = first_key(old, self.labels)
             old = {first: old[first]}
         self.entries.append((self.place, len(self.labels)))
-        if replace and self.kinds.get(name) == "set" and self.data.get(name):
+        if replace and reduce_domain and self.kinds.get(name) == "set" and self.data.get(name):
             gone = set(self.data[name] or ()) - old.keys()
+            if gone and name in self.singletons:
+                for other, domain in self.domains.items():
+                    if other != name and name in map(self.resolve, domain):
+                        raise OpenGAMSError(
+                            f"$onMultiR removes elements of set {name!r}, the domain of {other!r}: not supported")
             if gone:
                 self._reduce_domains({name: gone})
         self.data[name] = old

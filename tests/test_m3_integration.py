@@ -148,6 +148,17 @@ class CompileTimeLoadTests(DataCase):
         self.assertEqual(ctx.vars["x"].level, {("seattle",): 1})
         self.assertEqual(ctx.eqs["e"].marginal, {("topeka",): 5})
 
+    def test_replacing_load_reduces_domains_only_under_multir(self):
+        self.run_gams("Set i /b/; execute_unload 'only',i;")
+        for load in ("$loadR", "$loadDCR"):
+            for mode, count in (("", 2), ("$onMulti", 2), ("$onMultiR", 1)):
+                with self.subTest(load=load, mode=mode):
+                    ctx = self.run_gams("Set i /a,b/; Parameter p(i) /a 3,b 5/; Set j(i) /a,b/;\n"
+                                        f"{mode}\n$gdxIn only\n{load} i\n$gdxIn\n$eval n card(j)\n"
+                                        "Scalar r,n /%n%/; r=card(p);")
+                    self.assertEqual(ctx.sets["i"].elements, [("b",)])
+                    self.assertEqual([ctx.params[k].get(()) for k in "rn"], [count, count])
+
     def test_multir_load_reduces_domain(self):
         ctx = self.run_gams("Set i /Seattle,Boston/; Parameter p(i) /#i 2/;\n$onMultiR\n$gdxin data\n$load i\n")
         self.assertEqual(ctx.params["p"].values, {("seattle",): 2})

@@ -1744,7 +1744,7 @@ class Preprocessor:
             old = () if replace else table.content(name) or ()
             records, first = one_element(name, records, old, strict, "$onStrictSingleton", table.labels)
             replace = replace or first
-        table.store(name, records, replace)
+        table.store(name, records, replace, reduce_domain=self.modes.get("multi") == "r")
         if not table.domains.get(name) and symbol.dim > (symbol.kind == "set"):
             table.domains[name] = ["*"] * symbol.dim  # declared without domain: the data decide
         if symbol.kind == "equ" and (mode == "r" or not table.loaded_types.get(name)):
