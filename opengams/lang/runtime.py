@@ -1786,7 +1786,10 @@ class GAMSRuntime:
             symbol = self._declare_levels(
                 self.ctx.vars, item, lambda: VarSymbol(item.name, item.domain, VarType(stmt.var_type or "free"), item.description))
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
+                was_discrete = symbol.discrete
                 symbol.set_type(VarType(stmt.var_type))
+                if not was_discrete:
+                    symbol.check_scale(symbol.scale.items(), item.line)
             self._store_attributes(symbol, "variable", item)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:

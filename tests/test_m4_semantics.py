@@ -876,6 +876,8 @@ class BranchingPriority(Case):
             run("Binary Variable x / prior 2, scale 5 /;")
 
     def test_scale_does_not_relax(self):
+        with self.assertRaisesRegex(EvaluationError, "no scale factor"):
+            run("Variable x / scale inf /;  Binary Variable x;")
         for text in ("x.scale = inf;", "Binary Variable x / scale inf /;", "x.prior = inf;  x.scale = 2;",
                      "x.prior = inf;  option clear = x.scale;", "$ondotscale\nx = inf;"):
             with self.subTest(text=text), self.assertRaisesRegex(EvaluationError, "Use .prior"):
