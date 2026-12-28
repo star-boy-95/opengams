@@ -141,8 +141,8 @@ class RatioTests(unittest.TestCase):
         solvers = registry.DEFAULT_REGISTRY
         with mock.patch.object(registry.IPOPTSolver, "is_available", return_value=True):
             refused = point(problem, x=1.001)
-            answer = solvers._confirm(problem, "ipopt", refused, 0.1)
+            answer = solvers._confirm(problem, refused, 0.1)
             self.assertTrue(answer.is_optimal)
             self.assertGreaterEqual(answer.solve_time, 0.1)
             with mock.patch.object(registry, "misjudged_rows", side_effect=ValueError):
-                self.assertIs(solvers._confirm(problem, "ipopt", refused, 0.1), refused)
+                self.assertIs(solvers._confirm(problem, refused, 0.1), refused)

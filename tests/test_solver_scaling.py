@@ -240,7 +240,8 @@ class BuiltinStoppingTests(unittest.TestCase):
         for slack in ("d..q-v=g=99999990; c..q+v=g=99999990;", "d..-v=g=-10; c..v=g=-10;",
                       "c..q/100+x=g=1000000.9+0.01*sqr(v); d..q=g=0;", "c..x=g=0.9+0.01*sqr(v); d..q=g=0;",
                       "c..1e-5*(q/100+x)=g=10.00000999+1e-10*sqr(v); d..q=g=0;",
-                      "c..q/100+x=g=1000000.999+1e-5*sqr(v); d..q=g=0;"):
+                      "c..q/100+x=g=1000000.999+1e-5*sqr(v); d..q=g=0;", "c..x=g=0.9999995+1e-6*sqr(v); d..q=g=0;",
+                      "c..1e-5*(q/100+x)=g=10.000009999995+1e-11*sqr(v); d..q=g=0;"):
             for cost in ("-y*t", "+sqr(t)"):
                 with self.subTest(slack=slack, cost=cost):
                     _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,d; "
@@ -248,6 +249,13 @@ class BuiltinStoppingTests(unittest.TestCase):
                                  "q.fx=100000000; x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
                                  "Model m/all/; Solve m using nlp min z;")
                     self.assertEqual(r.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL, r.message)
+
+    def test_a_nearly_tight_row_does_not_hide_a_descent(self):
+        # Within the slack of 5e-7, v can move by 0.007, and the objective falls
+        _, r = solve("Positive Variable x; Variables z,y,v; Equations o,b,c; o..z=e=0.0003*x+sqr(y)-1e-6*sqr(v); b..x=g=1; "
+                     "c..x=g=0.9999995+0.01*sqr(v); x.l=1; v.lo=-1; v.up=1; option nlp=auglag,iterlim=180; "
+                     "Model m/all/; Solve m using nlp min z;")
+        self.assertFalse(r.is_optimal and r.objective_value > 0.00029, r.message)
 
     def test_a_price_too_small_to_tell_gives_no_curvature(self):
         for relation in ("=g=", "=e="):

@@ -221,9 +221,9 @@ def _passes_curvature(problem: OptimizationProblem, result: SolveResult) -> bool
     for eq in problem.equations:
         if eq.row in active and eq.row != row:
             grad = grads[eq.row]
-            # No variable may have room to move, whatever the units of the row and its fixed terms
-            room = STRICT_TOLERANCE * min((abs(grad[j]) * min(1.0, abs(x[j]) or 1.0) for j in free if grad.get(j)), default=0.0)
-            tight = abs(accurate_residual(eq, x)[0]) <= max(room, 4 * math.ulp(_row_scale(eq, x, grad)))
+            # Any slack leaves room: with 5e-7 in x >= 1 + 0.01*sqr(v), v can move by 0.007. IPOPT itself stops 1e-13 short
+            size = max(abs(grad.get(j, 0.0) * x[j]) for j in free)
+            tight = abs(accurate_residual(eq, x)[0]) <= max(1e-12 * min(1.0, size), 4 * math.ulp(size))
             if (tight or eq.sense == EqSense.EQ) and any(abs(result.duals[eq.row] * grad.get(j, 0.0)) > noise[j] for j in free):
                 priced.add(eq.row)
             elif eq.sense != EqSense.EQ:
