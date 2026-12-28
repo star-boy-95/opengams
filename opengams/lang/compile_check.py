@@ -67,6 +67,9 @@ class Checker:
         self.loaded = {load.name for load in program.loads}
         self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.VarDecl, ast.EqDecl))
                            for item in stmt.items if item.initial_attrs)
+        self.loaded.update(item.name for stmt in program.statements if isinstance(stmt, (ast.SetDecl, ast.ParamDecl, ast.ScalarDecl))
+                           for item in stmt.items if item.has_data)
+        self.loaded.update(stmt.name for stmt in program.statements if isinstance(stmt, ast.TableDecl) and stmt.has_data)
         self.dynamic: set[str] = set()
         self.fills: dict[str, list[str]] = {}  # the sets i that the data of a symbol declared over i< define
         self.over: dict[str, Sequence[str]] = {}  # the domain of a symbol in its first declaration that has one

@@ -9,6 +9,7 @@ import logging
 import math
 import os
 import time
+from collections import Counter
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
@@ -417,6 +418,17 @@ DECLARATIONS: dict[type[ast.Statement], str] = {
     ast.ModelDecl: "model", ast.FileDecl: "file", ast.AcronymDecl: "acronym",
 }
 
+
+def _has_data(stmt: ast.Statement) -> bool:
+    if isinstance(stmt, ast.TableDecl):
+        return True
+    if isinstance(stmt, (ast.SetDecl, ast.ScalarDecl, ast.ParamDecl)):
+        return any(item.has_data for item in stmt.items)
+    if isinstance(stmt, (ast.VarDecl, ast.EqDecl)):
+        return any(item.initial_attrs for item in stmt.items)
+    return False
+
+
 class GAMSRuntime:
     """Executes a GAMS Program AST and invokes solver backends on Solve statements."""
 
@@ -459,7 +471,7 @@ class GAMSRuntime:
         self._notices: set[str] = set()
         self._te_labels: dict[int, ast.SymbolRef] = {}  # i.te in a put statement -> i.tl
         self._loads: dict[str, list[CompileLoad]] = {}
-        self._set_loads: dict[str, list[CompileLoad]] = {}
+        self._pending: list[CompileLoad] = []
         self._env: dict[str, Optional[str]] = {}
         self._source_labels: Callable[[], dict[str, str]] = dict
         self._session: Optional[EmbeddedPython] = None  # paused embedded code
@@ -488,11 +500,14 @@ class GAMSRuntime:
             self.ctx.first_labels.setdefault(low, label)
         self._labels.update((low, self.ctx.first_labels.get(low, label)) for low, label in self._labels.items())
         self.ctx.page_width = int(self._call_option(32767, 72, 32767, "pagewidth", "pw"))
-        self._set_loads.clear()
+        self._loads.clear()
+        # A single variable declaration and its loads can be checked atomically. With
+        # several declarations a load must follow exactly the data it replaces.
+        declarations = Counter(item.name for stmt in program.statements if isinstance(stmt, ast.VarDecl)
+                               for item in stmt.items) if program.loads else {}
         for load in program.loads:
-            self._loads.setdefault(load.name, []).append(load)
-            if load.symbol.kind == "set":
-                self._set_loads.setdefault(load.name, []).append(load)
+            if load.symbol.kind == "equ" or declarations.get(load.name) == 1 or load.name in self.param_overrides:
+                self._loads.setdefault(load.name, []).append(load)
         if program.aborted_no_error:
             for msg in program.compile_log:
                 self._print(msg)
@@ -535,7 +550,25 @@ class GAMSRuntime:
     def _execute(self, program: ast.Program) -> None:
         try:
             with nesting(lambda: stmt.line):
-                for stmt in program.statements:
+                # Delay execution through the last data statement. Keep declarations in order
+                # (notably Model /all/), and leave later domain refinements where they were.
+                self._pending = [load for load in reversed(program.loads) if load.name not in self._loads]
+                end = max((i for i, stmt in enumerate(program.statements) if _has_data(stmt)), default=-1)
+                executable = []
+                for i, stmt in enumerate(program.statements):
+                    self._loads_before(stmt.line)
+                    if type(stmt) not in DECLARATIONS or (i > end and not self._pending):
+                        executable.append(stmt)
+                    elif isinstance(stmt, ast.ModelDecl) and executable:
+                        # Keep model replacements between solves. Bind /all/ at its declaration.
+                        executable.append(replace(stmt, all_equations=list(self.ctx.eqs)))
+                    elif isinstance(stmt, ast.EqDef) and stmt.name in self.ctx.eqs and self.ctx.eqs[stmt.name].definition:
+                        executable.append(stmt)
+                    else:
+                        self._exec_stmt(stmt, env={})
+                while self._pending:
+                    self._store_load(self._pending.pop())
+                for stmt in executable:
                     self._exec_stmt(stmt, env={})
         except (EvaluationError, ModelError, NotSupportedError, ParseError) as exc:
             if program.source_map is None:
@@ -1254,10 +1287,7 @@ class GAMSRuntime:
             deduped = list(dict.fromkeys(raw_elems))
             if not deduped:
                 continue
-            self._check_data_order(ssym.name, line)
-            # Labels loaded below this declaration do not count as earlier data.
-            below = {key for load in self._set_loads.get(ssym.name, ()) if load.line > line for key in load.symbol.records}
-            if not multi and not ssym.element_set <= below:
+            if not multi and ssym.elements:
                 raise EvaluationError(
                     f"Implicit set {ssym.name!r} already has data (use $onMulti to merge or $onMultiR to replace)",
                     line,
@@ -1283,6 +1313,7 @@ class GAMSRuntime:
 
     def _exec_set_decl(self, stmt: ast.SetDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             if item.name in item.domain and item.name not in self.ctx.sets:  # "Set s(s)" occurs
                 item = replace(item, domain=["*" if d == item.name else d for d in item.domain])
             if item.implicit_domains:
@@ -1309,7 +1340,6 @@ class GAMSRuntime:
                 if item.description:
                     sym.description = item.description
             if item.has_data:
-                self._check_data_order(item.name, item.line)
                 records = [
                     (key, entry) for entry in item.elements for key in self._expand_key(entry.key, entry.line)
                 ]
@@ -1394,23 +1424,23 @@ class GAMSRuntime:
 
         GAMS loads while compiling, so every statement of the program sees the loaded records.
         """
-        if name not in self._loads:
-            return
+        for load in self._loads.pop(name, ()):
+            self._store_load(load)
+
+    def _loads_before(self, line: int) -> None:
+        # A directive can even stand between two items of the same declaration.
+        while self._pending and self._pending[-1].line < line:
+            self._store_load(self._pending.pop())
+
+    def _store_load(self, load: CompileLoad) -> None:
         from opengams.gdx.context import store
 
-        for load in self._loads.pop(name):
-            store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
+        name = load.name
+        store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if name in self.ctx.sets:
             self.ctx.sets[name].arrange(self.rank)
-
-    def _check_data_order(self, name: str, line: int) -> None:
-        """Data statements run in source order here, but before all other statements in GAMS."""
-        if name in self.ctx.assigned and self._mode("multi", line):
-            raise EvaluationError(
-                f"Data statement for {name!r} under $onMulti[R] follows an assignment: GAMS would apply "
-                "the data before the assignment, which is not supported",
-                line,
-            )
+        elif name in self.ctx.initial_params:
+            self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
     def _check_replaceable(self, sym: SetSymbol, new_keys: set[tuple[str, ...]], line: int) -> None:
         """$onMultiR also drops removed elements from symbols over the set, which is not implemented."""
@@ -1444,6 +1474,7 @@ class GAMSRuntime:
 
     def _exec_scalar_decl(self, stmt: ast.ScalarDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             existing = self._redeclared(item, item.has_data)
             if existing is not None and item.value is None:
                 continue
@@ -1575,8 +1606,6 @@ class GAMSRuntime:
                 self._supply_domain(existing, domain, item.line)
         if existing is None or (has_data and not multi):
             return None
-        if has_data:
-            self._check_data_order(item.name, item.line)
         if domain and not existing.domain:
             return None  # "Parameter p; Parameter p(i);" supplies the domain later
         if multi == "r" and has_data:
@@ -1588,6 +1617,7 @@ class GAMSRuntime:
 
     def _exec_param_decl(self, stmt: ast.ParamDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             item = self._with_domain(item, item.data)
             if item.implicit_domains:
                 self._validate_implicit_domains(item.domain, item.implicit_domains, item.line)
@@ -1719,6 +1749,7 @@ class GAMSRuntime:
 
     def _exec_var_decl(self, stmt: ast.VarDecl) -> None:
         for item in stmt.items:
+            self._loads_before(item.line)
             symbol = self._declare_levels(
                 self.ctx.vars, item, lambda: VarSymbol(item.name, item.domain, VarType(stmt.var_type or "free"), item.description))
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
@@ -1728,6 +1759,7 @@ class GAMSRuntime:
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
         for item in stmt.items:  # a declared one keeps its definition, attributes and type
+            self._loads_before(item.line)
             symbol = self._declare_levels(self.ctx.eqs, item, lambda: EqSymbol(item.name, item.domain, item.description))
             # A replacing load still leaves unmentioned rows for the declaration to fill.
             self._apply_loads(item.name)
@@ -1903,7 +1935,8 @@ class GAMSRuntime:
                     matches = self.ctx.models[name].pairs
                 if name == "all" and "all" not in self.ctx.eqs:
                     # The equations declared up to here, also those removed before, in the order of declaration
-                    equations = dict.fromkeys([*self.ctx.eqs, *equations])
+                    declared = self.ctx.eqs if stmt.all_equations is None else stmt.all_equations
+                    equations = dict.fromkeys([*declared, *equations])
                     excluded.clear()
                     continue
                 target, other = (excluded, equations) if remove else (equations, excluded)
