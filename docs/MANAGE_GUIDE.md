@@ -89,7 +89,7 @@ This table shows how far version 0.5.0 gets with the GTAP 9 data of the model: t
 | No population projections in the data of the model, which only has them for single countries | 19 | XAC XCA XCB XEA XEC XEE XEF XER XNA XNF XOC XSA XSC XSE XSM XSU XTW XWF XWS |
 | No income elasticities in the data of the model: the data step divides by zero | 1 | XCF |
 
-In Kenya and Kyrgyzstan, the government deficit of 2016 is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year. In Panama, a solve ends at its time limit, so the result can depend on the computer.
+In the five countries with more variables than equations, the balanced data have a few tiny land cells with a subsidy of 100%, such as `f-aez13` in `a-pfb` for Turkey. Their price after tax is 0, so the model leaves out the equation for the land demand but keeps the variable. In Kenya and Kyrgyzstan, the government deficit of 2016 is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year. In Panama, a solve ends at its time limit, so the result can depend on the computer.
 
 If a solve stops the run, the message gives the solver's final report and the largest equation gap, if one was measured. The gap is in the units of that equation. A local search can miss a solution because of the starting values. Check the inputs and starting values before drawing conclusions about the data.
 
