@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Replacing a set with `$onMultiR` now removes records that use its deleted members, including records over subsets.
 - Declaring `Set i(i)` after `Set i(*)` no longer reports a circular domain.
 - A table row label can continue after a dot on the next line. Values still line up with their original columns.
+- Data lists now accept values inside tuples, including variable levels. With `$onEmbedded`, set texts join with spaces and parameter factors multiply.
 
 ## [0.6.0] - 2026-12-28
 

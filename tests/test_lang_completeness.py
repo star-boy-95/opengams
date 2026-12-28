@@ -615,10 +615,8 @@ b = x;
             self.run_gams("Positive Variable x; Scalar y;\n$onDotScale\n$offDotScale\ny = x;\n")
 
     def test_still_unsupported_switches_raise_explicit_error(self) -> None:
-        for switch, word in (("onwarning", "warning"), ("onembedded", "embedded")):
-            with self.subTest(switch=switch):
-                with self.assertRaisesRegex(ParseError, word):
-                    self.run_gams(f"Scalar x;\n${switch}\nx = 1;\n")
+        with self.assertRaisesRegex(ParseError, "warning"):
+            self.run_gams("Scalar x;\n$onwarning\nx = 1;\n")
 
 
 # ---------------------------------------------------------------------------
@@ -920,6 +918,19 @@ class MatchingOperatorTests(LangCompletenessCase):
         self.assertEqual(ctx.params["p"].values, {("a", "b", k, "y"): 3 for k in "cd"})
         with self.assertRaisesRegex(ParseError, "Incomplete table row"):
             self.run_gams("Table p(*,*,*)\n      x\n a.;")
+
+    def test_embedded_values_and_text(self):
+        ctx = self.run_gams("$onEmbedded\nSet s(*,*) /(a 'one two',b three).(c four) five/; "
+                            "Parameter p(*,*) /(a 1,b 2).(c 3) 4/;")
+        self.assertEqual(ctx.sets["s"].element_descs[("a", "c")], "one two four five")
+        self.assertEqual(ctx.params["p"].values, {("a", "c"): 12, ("b", "c"): 24})
+        with self.assertRaises(ParseError):
+            self.run_gams("$onEmbedded\n$offEmbedded\nSet s(*) /(a text)/;")
+
+    def test_embedded_levels(self):
+        ctx = self.run_gams("Variable x(*,*) /1.(a 1,b 2,c 3).l/, y(*,*) /(1 2,2 4).(a 1.5,b 2).l/;")
+        self.assertEqual(ctx.vars["x"].level, {("1", k): v for v, k in enumerate("abc", 1)})
+        self.assertEqual(ctx.vars["y"].level[("2", "a")], 6)
 
     def test_set_param_and_table_matching_operator(self) -> None:
         src = """

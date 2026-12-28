@@ -15,7 +15,7 @@ from opengams.errors import LexError, NotSupportedError, ParseError, SourceError
 from opengams.gdx.exchange import LoadItem
 from opengams.gdx.model import EPS, NA, UNDF, fold_label, is_eps as _is_eps, is_na
 from opengams.lang import ast_nodes as ast
-from opengams.lang.arith import ACRONYM, FUNCTIONS
+from opengams.lang.arith import ACRONYM, FUNCTIONS, mul
 from opengams.lang.ctexpr import LOGICAL, WORD_RELATIONS, CTExpr, CTExprError
 from opengams.lang.preprocessor import DataSwitches
 from opengams.lang.symbols import APOSTROPHE, RESERVED_VALUES, TABLE_ENDS
@@ -73,7 +73,6 @@ END_KEYWORDS = frozenset({"endif", "endloop", "endwhile", "endfor"})
 
 # Switches that change the meaning of data or statements in ways the runtime does not implement yet.
 _UNIMPLEMENTED_MODES = {
-    "embedded": "$onembedded (embedded values in data lists) is not supported; use $onEmbeddedCode for embedded code",
     "warning": "$onwarning is not supported: domain and compile errors are not downgraded to warnings",
 }
 
@@ -2401,8 +2400,14 @@ def _expand_range(left: str, right: str, line: int = 0) -> list[str]:
     return [f"{prefix}{str(k).zfill(width)}{suffix}" for k in range(start, end + step, step)]
 
 
+# Keep embedded values alongside their labels through Cartesian products and ranges.
+_EMBEDDED = "\0value:"
+_GROUP_TEXT = re.compile(r"""'(?:[^']|'')*'|"(?:[^"]|"")*"|[^,()'"]+""")
+_GROUP_NUMBER = re.compile(r"=?\s*([^,()\s]+)")
+
+
 def _consume_label_expr(
-    text: str, pos: int, line: int, fold: bool = True, strict: bool = True
+    text: str, pos: int, line: int, fold: bool = True, strict: bool = True, embedded: str = ""
 ) -> tuple[list[tuple[str, ...]], int]:
     """Consume a GAMS label/tuple expression starting at `pos`; ``fold`` makes labels lower case.
 
@@ -2458,7 +2463,24 @@ def _consume_label_expr(
                 if idx < n and text[idx] == ")":
                     idx += 1
                     break
-                sub_tuples, idx = _consume_label_expr(text, idx, line, fold, strict)
+                sub_tuples, idx = _consume_label_expr(text, idx, line, fold, strict, embedded)
+                if embedded:
+                    while idx < n and text[idx].isspace():
+                        idx += 1
+                    if idx < n and text[idx] not in ",)":
+                        if embedded == "text":
+                            match = _GROUP_TEXT.match(text, idx)
+                        else:
+                            match = _BRACKETS.match(text, idx) or _GROUP_NUMBER.match(text, idx)
+                        if not match:
+                            raise ParseError("Expected embedded value in tuple", line)
+                        value = match[0].strip()
+                        if embedded == "text" and value.startswith(("'", '"')):
+                            value = value[1:-1]
+                        elif embedded != "text":
+                            value = value.removeprefix("=").strip()
+                        sub_tuples = [key + (_EMBEDDED + value,) for key in sub_tuples]
+                        idx = match.end()
                 group_tuples.extend(sub_tuples)
                 while idx < n and text[idx] in (" ", "\t", "\r", "\n"):
                     idx += 1
@@ -2528,6 +2550,8 @@ def _consume_label_expr(
                 tuples = [lhs + rhs for lhs, rhs in zip(tuples, next_factor)]
         else:
             break
+    if embedded and _has_match(tuples) and any("value:" in part for key in tuples for part in key):
+        raise ParseError("Embedded values with dynamic matching are not supported", line)
     return tuples, pos
 
 
@@ -2578,7 +2602,7 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
         if not c:
             continue
         at = line + row
-        tuples, next_pos = _consume_label_expr(c, 0, at, fold)
+        tuples, next_pos = _consume_label_expr(c, 0, at, fold, embedded="text" if row in switches.embedded else "")
         desc = c[next_pos:].strip()
         if desc[:1] in ("'", '"') and desc and (rest := _TEXT_END[desc[0]].match(desc)) is not None:
             raise ParseError(
@@ -2586,15 +2610,44 @@ def _parse_set_data(raw: str, line: int, fold: bool = True, switches: DataSwitch
                 "Is a comma or a closing quote missing?", at)
         desc = desc.strip("'\"")
         for tup in tuples:
+            description = desc
+            if row in switches.embedded:
+                texts = [part[len(_EMBEDDED):] for part in tup if part.startswith(_EMBEDDED)]
+                description = " ".join(filter(None, [*texts, desc]))
+                tup = tuple(part for part in tup if not part.startswith(_EMBEDDED))
             if tup in seen and row not in switches.multi:
                 _repeated("Element", tup, at)
             seen.add(tup)
-            entries.append(ast.SetEntry(line=at, key=tup, description=desc))
+            entries.append(ast.SetEntry(line=at, key=tup, description=description))
     return entries
 
 
 # What follows a quoted text, other than blanks
 _TEXT_END = {q: re.compile(rf"{q}(?:[^{q}]|{q}{q})*{q}(?!{q})\s*(\S.*)", re.DOTALL) for q in "'\""}
+
+
+def _tuple_values(
+    tuples: list[tuple[str, ...]], token: str, line: int, switches: DataSwitches, row: int,
+    acronyms: Mapping[str, float], kind: str,
+) -> Iterable[tuple[tuple[str, ...], float]]:
+    """Multiply inner factors and the optional outer value, in source order."""
+    outer = _parse_gams_number(token, line, acronyms, switches, row) if token else None
+    for key in tuples:
+        factors = [part[len(_EMBEDDED):] for part in key if part.startswith(_EMBEDDED)]
+        value = outer
+        if factors:
+            # VARDAT04 uses complete inner values alone even without the switch.
+            if kind == "parameter" and outer is not None and row not in switches.embedded:
+                raise ParseError("Use $onEmbedded to combine inner and outer parameter values", line)
+            key = tuple(part for part in key if not part.startswith(_EMBEDDED))
+            value = 1.0
+            for factor in factors:
+                value = mul(value, _parse_gams_number(factor, line, acronyms, switches, row))
+            if outer is not None:
+                value = mul(value, outer)
+        if value is None:
+            raise ParseError(f"Malformed {kind} data entry: missing value after {_shown(key)!r}", line)
+        yield key, EPS if value == 0.0 and row in switches.eps else value
 
 
 def _parse_param_data(
@@ -2633,7 +2686,7 @@ def _parse_param_data(
         line += raw.count("\n", counted, pos)
         counted = pos
         # Consume label/tuple expression
-        tuples, pos = _consume_label_expr(raw, pos, line, fold)
+        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
         while len(tuples[0]) < dim and not _has_dynamic(tuples) and (dot := _DOT_DIGIT.match(raw, pos)):
             more, pos = _consume_label_expr(raw, dot.end(), line, fold)
             tuples = [left + right for left in tuples for right in more]
@@ -2648,16 +2701,11 @@ def _parse_param_data(
 
         # Read numeric value token up to whitespace or comma
         val_token, pos = _value_token(raw, pos)
-        if not val_token:
-            raise ParseError(f"Malformed parameter data entry: missing value after {_shown(tuples[0])!r}", line)
-
-        value_line = line + raw.count("\n", counted, pos)  # the label may stand before it
-        val = _parse_gams_number(val_token, value_line, acronyms, switches, value_line - first_line)
-        is_eps = val == 0.0 and (_is_eps(val) or value_line - first_line in switches.eps)
-        val = val or 0.0
+        value_line = line + raw.count("\n", counted, pos)
         sets = sets or _has_dynamic(tuples)
-
-        for tup in tuples:
+        for tup, val in _tuple_values(tuples, val_token, value_line, switches, value_line - first_line, acronyms, "parameter"):
+            is_eps = _is_eps(val)
+            val = val or 0.0
             if len(tup) < dim and not any(label.startswith((SET_REFERENCE, MATCH_EXPR)) for label in tup):
                 raise ParseError(
                     f"Parameter data entry {_shown(tup)!r} has dimension {len(tup)}, expected {dim}",
@@ -2731,7 +2779,7 @@ def _parse_var_data(
 
         line += raw.count("\n", counted, pos)
         counted = pos
-        tuples, pos = _consume_label_expr(raw, pos, line, fold)
+        tuples, pos = _consume_label_expr(raw, pos, line, fold, embedded="number")
 
         while pos < n and raw[pos] in (" ", "\t", "\r", "\n"):
             pos += 1
@@ -2741,17 +2789,8 @@ def _parse_var_data(
                 pos += 1
 
         val_token, pos = _value_token(raw, pos)
-        if not val_token:
-            raise ParseError(
-                f"Malformed {kind} data entry: missing value after {_shown(tuples[0])!r}",
-                line,
-            )
-
         value_line = line + raw.count("\n", counted, pos)
-        val = _parse_gams_number(val_token, value_line, switches=switches, row=value_line - first_line)
-        if val == 0.0 and value_line - first_line in switches.eps:
-            val = EPS
-        for tup in tuples:
+        for tup, val in _tuple_values(tuples, val_token, value_line, switches, value_line - first_line, {}, kind):
             attr = _data_attribute(tup, kind, line)
             if tup in seen and line - first_line not in switches.multi:
                 _repeated("Label", tup, line)

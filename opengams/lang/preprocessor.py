@@ -186,6 +186,7 @@ class DataSwitches(NamedTuple):
     A value goes by the switch at its own row, which may change inside the statement and by an include file.
     """
 
+    embedded: Container[int] = NO_ROW
     delim: Container[int] = NO_ROW
     eps: Container[int] = NO_ROW  # zeros are EPS
     multi: Container[int] = NO_ROW  # $onMulti[R]: a later value replaces an earlier one
