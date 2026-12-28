@@ -231,12 +231,15 @@ def _needed_rows(
     idle, slack = set(), []
     for eq in problem.equations:
         if eq.sense not in (EqSense.EQ, EqSense.FREE):
-            residual, size = abs(accurate_residual(eq, x)[0]), terms[eq.row]
+            residual, size = exact_residual(eq, x), terms[eq.row]  # exact, as a total on both sides can hide a slack
+            if residual is None:
+                return None
+            room = float(residual if eq.sense == EqSense.GE else -residual)  # a row that is just violated binds for sure
             # With a slack of 5e-7 in x >= 1 + 0.01*sqr(v), v can move by 0.007. IPOPT itself stops 1e-13 short
-            if not residual <= max(1e-12 * min(1.0, size), 4 * math.ulp(size)):
+            if room > max(1e-12 * min(1.0, size), 4 * math.ulp(size)):
                 idle.add(eq.row)
-            elif residual:
-                slack.append((residual / size, eq.row))
+            elif room > 0:
+                slack.append((room / size, eq.row))
 
     def without(rows: set[int]) -> Optional[tuple[OptimizationProblem, SolveResult]]:
         if time.perf_counter() >= deadline:

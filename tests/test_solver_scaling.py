@@ -263,7 +263,9 @@ class BuiltinStoppingTests(unittest.TestCase):
                      "c..x=g=0.9999999999991+1e-8*sqr(v); e..x=g=0.9999999999992+1e-8*sqr(v)+0*q;",
                      "c..1e-5*(q+x)=g=200000.00000999993+1e-10*sqr(v); e..q=e=2e10; q.l=2e10;",
                      "c..q+x=g=200000000000.99994+1e-5*sqr(v); e..q=e=2e11; q.l=2e11;",
-                     "c..q+x=g=200000000000.99994+1e-5*sqr(v); e..q+y=e=2e11+y; q.l=2e11;"):
+                     "c..q+x=g=200000000000.99994+1e-5*sqr(v); e..q+y=e=2e11+y; q.l=2e11;",
+                     "c..q+x=g=q+0.999999999999+1e-8*sqr(v); e..x=g=0; q.fx=1000000;",
+                     "c..q+x=g=q+0.999999999999+1e-8*sqr(v); e..x=g=0; q.fx=100000;"):
             with self.subTest(idle=idle):
                 _, r = solve("Positive Variable x; Variables z,y,t,v,w,q; Equations o,b,h,g,c,e; "
                              f"o..z=e=0.0003*x+sqr(y)-y*t; b..x=g=1+sqr(t); h..t=e=v*w; g..w=e=sqr(v); {idle} "
