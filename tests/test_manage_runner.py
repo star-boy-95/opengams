@@ -2656,7 +2656,7 @@ class TestStoppedRun(unittest.TestCase):
 
     def test_too_few_degrees_of_freedom(self) -> None:
         data = SYNTHETIC_DATA_GMS.replace("Model hpd /", """Equations a,b,c;
-            a.. d_stb =e= 60; b.. e_stb =e= 40; c.. d_flt =e= 5; Model hpd /a,b,c,""")
+            a.. d_stb =e= 60; b.. e_stb =e= 41; c.. d_flt =e= 5; Model hpd /a,b,c,""")
         message, (solve,) = self.failure(self.ipopt(data))
         self.assertEqual(solve["solve_status"], "CAPABILITY_PROBLEM")
         self.assertIn("more equations than free variables", message)
