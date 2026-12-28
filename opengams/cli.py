@@ -10,6 +10,7 @@ import math
 import os
 import shlex
 import signal
+import stat
 import subprocess
 import sys
 from contextlib import contextmanager, suppress
@@ -40,10 +41,14 @@ def _print_result(text: str, end: str = "\n") -> None:
     try:
         print(text, end=end, flush=True)
     except OSError as exc:
+        closed = isinstance(exc, BrokenPipeError)
+        if sys.platform == "win32" and exc.errno == errno.EINVAL:  # a closed pipe on Windows, but also other errors of a file
+            with suppress(OSError, ValueError):
+                closed = stat.S_ISFIFO(os.fstat(sys.stdout.fileno()).st_mode)
         # Drop what could not be written, or Python fails again when it flushes at exit
         with suppress(Exception), open(os.devnull, "wb") as devnull:  # stdout may have no file descriptor
             os.dup2(devnull.fileno(), sys.stdout.fileno())
-        if isinstance(exc, BrokenPipeError) or sys.platform == "win32" and exc.errno == errno.EINVAL:  # Windows reports either
+        if closed:
             raise _OutputClosed from exc
         raise
 
@@ -183,12 +188,12 @@ def _cmd_check(args: argparse.Namespace) -> int:
 
     rt = GAMSRuntime(check_only=True, **_source_options(args, path))
     ctx = rt.run_source(read_source(str(path)))
-    print(f"Syntax & instantiation OK: {path.name}")
-    print(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
+    _print_result(f"Syntax & instantiation OK: {path.name}")
+    _print_result(f"  Sets: {len(ctx.sets)}, Parameters: {len(ctx.params)}, Variables: {len(ctx.vars)}, Equations: {len(ctx.eqs)}")
     for sr in ctx.solves:
         p = sr.problem
         goal = f" {p.sense.value} {p.objective_var}" if p.objective_var else ""
-        print(
+        _print_result(
             f"  Model {p.model_name!r} ({p.problem_type.value.upper()}{goal}): "
             f"{p.num_vars} vars ({p.num_discrete_vars} discrete), {p.num_eqs} eqs, {p.num_nonzeros} nonzeros"
         )
@@ -231,7 +236,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
     if args.output:
         Path(args.output).write_text(out_text, encoding="utf-8")
-        print(f"Exported {fmt.upper()} to {args.output}")
+        _print_result(f"Exported {fmt.upper()} to {args.output}")
     else:
         _print_result(out_text)
     return 0
@@ -242,12 +247,12 @@ def _cmd_solvers(args: argparse.Namespace) -> int:
     if args.json:
         _print_result(json.dumps(solvers, indent=2))
         return 0
-    print(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
-    print("-" * 80)
+    _print_result(f"{'SOLVER':<12} {'STATUS':<12} {'TYPES':<20} DESCRIPTION")
+    _print_result("-" * 80)
     for s in solvers:
         status = "available" if s["available"] else "not installed"
         types = ", ".join(s["supported_types"])  # type: ignore[arg-type]
-        print(f"{s['name']:<12} {status:<12} {types:<20} {s['description']}")
+        _print_result(f"{s['name']:<12} {status:<12} {types:<20} {s['description']}")
     return 0
 
 
@@ -255,10 +260,10 @@ def _cmd_library(args: argparse.Namespace) -> int:
     action = args.lib_action
     if action == "list":
         models = list_library_models()
-        print(f"{'NAME':<15} {'TYPE':<6} {'CATEGORY':<20} DESCRIPTION")
-        print("-" * 80)
+        _print_result(f"{'NAME':<15} {'TYPE':<6} {'CATEGORY':<20} DESCRIPTION")
+        _print_result("-" * 80)
         for m in models:
-            print(f"{m['name']:<15} {m['type']:<6} {m['category']:<20} {m['description']}")
+            _print_result(f"{m['name']:<15} {m['type']:<6} {m['category']:<20} {m['description']}")
         return 0
 
     if not args.name:
@@ -336,12 +341,12 @@ def _cmd_manage_setup(args: argparse.Namespace) -> int:
         skip_preflight=args.skip_preflight,
         force=args.force,
     )
-    print(f"Initialized MANAGE project: {cfg.project_dir}")
-    print(f"  Upstream repo:    {cfg.upstream_repo}")
-    print(f"  Pinned commit:    {cfg.pinned_commit}")
-    print(f"  Manifest SHA-256: {cfg.manifest_sha256}")
-    print(f"  Defaults:         country={cfg.country}, years={cfg.start_year}-{cfg.end_year}, scenarios={','.join(cfg.scenarios)}")
-    print(f"  Next step:        {_command_line(['opengams', 'manage', 'run', str(cfg.project_dir)])}")
+    _print_result(f"Initialized MANAGE project: {cfg.project_dir}")
+    _print_result(f"  Upstream repo:    {cfg.upstream_repo}")
+    _print_result(f"  Pinned commit:    {cfg.pinned_commit}")
+    _print_result(f"  Manifest SHA-256: {cfg.manifest_sha256}")
+    _print_result(f"  Defaults:         country={cfg.country}, years={cfg.start_year}-{cfg.end_year}, scenarios={','.join(cfg.scenarios)}")
+    _print_result(f"  Next step:        {_command_line(['opengams', 'manage', 'run', str(cfg.project_dir)])}")
     return 0
 
 
@@ -393,26 +398,26 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
         _print_result(json.dumps(result.to_dict(), indent=2))
     else:
         badge = overall_status or result.status.upper()
-        print(f"MANAGE run finished: {result.run_id} ({badge})")
-        print(f"  Run directory: {result.run_dir}")
-        print(f"  SAM:           {result.provenance['settings']['sam_read']['text']}")
+        _print_result(f"MANAGE run finished: {result.run_id} ({badge})")
+        _print_result(f"  Run directory: {result.run_dir}")
+        _print_result(f"  SAM:           {result.provenance['settings']['sam_read']['text']}")
         if result.baseline_gdx:
-            print(f"  Baseline GDX:  {result.baseline_gdx}")
+            _print_result(f"  Baseline GDX:  {result.baseline_gdx}")
         if result.artifacts is not None:
             if getattr(result.artifacts, "excel_path", None):
-                print(f"  Excel report:  {result.artifacts.excel_path}")
+                _print_result(f"  Excel report:  {result.artifacts.excel_path}")
             elif getattr(result.artifacts, "csv_dir", None):
-                print(f"  CSV reports:   {result.artifacts.csv_dir}")
+                _print_result(f"  CSV reports:   {result.artifacts.csv_dir}")
             if getattr(result.artifacts, "markdown_path", None):
-                print(f"  Summary MD:    {result.artifacts.markdown_path}")
+                _print_result(f"  Summary MD:    {result.artifacts.markdown_path}")
             if getattr(result.artifacts, "html_path", None):
-                print(f"  Summary HTML:  {result.artifacts.html_path}")
+                _print_result(f"  Summary HTML:  {result.artifacts.html_path}")
         caveats = getattr(result.checks, "caveats", None) or []
         if caveats:
-            print(f"  Caveats ({len(caveats)}):")
+            _print_result(f"  Caveats ({len(caveats)}):")
             for item in caveats:
                 title = getattr(item, "title", None) or str(item)
-                print(f"    - [{getattr(item, 'severity', 'info').upper()}] {title}")
+                _print_result(f"    - [{getattr(item, 'severity', 'info').upper()}] {title}")
 
     if result.status != "completed" or overall_status == "FAIL":
         return 1
@@ -441,23 +446,23 @@ def _cmd_manage_sam_template(args: argparse.Namespace) -> int:
         except KeyboardInterrupt:
             print("\nStopped. No workbook was made.", file=sys.stderr)
             return 130
-        print(f"Created SAM workbook: {out_path}")
-        print(f"  It is complete and holds the GTAP data of {country}. Replace them by your own: the sheet SAM, and gdp in the")
-        print("  sheet defPar; then labor, GDPComposition, Energy and the other sheets that belong to your country.")
+        _print_result(f"Created SAM workbook: {out_path}")
+        _print_result(f"  It is complete and holds the GTAP data of {country}. Replace them by your own: the sheet SAM, and gdp in the")
+        _print_result("  sheet defPar; then labor, GDPComposition, Energy and the other sheets that belong to your country.")
         choice = ["--country", args.country] if args.country else []
-        print(f"  Check after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
-        print(f"  Then run:            {_command_line(['opengams', 'manage', 'run', str(project), '--sam', str(out_path), *choice])}")
+        _print_result(f"  Check after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
+        _print_result(f"  Then run:            {_command_line(['opengams', 'manage', 'run', str(project), '--sam', str(out_path), *choice])}")
         return 0
 
     sectors = _parse_csv_items(args.sectors if args.sectors is not None else "agr,ind,srv", flag="--sectors")
     country = args.country or "NEW"
     out_path = create_sam_template(args.output, country_code=country, sectors=sectors, overwrite=args.force)
-    print(f"Created SAM workbook template: {out_path}")
-    print(f"  Country: {country} | Sectors: {', '.join(sectors)}")
+    _print_result(f"Created SAM workbook template: {out_path}")
+    _print_result(f"  Country: {country} | Sectors: {', '.join(sectors)}")
     if project is None:
-        print(f"  {SMALL_FORM}")
+        _print_result(f"  {SMALL_FORM}")
     else:
-        print(f"  Validate after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
+        _print_result(f"  Validate after editing: {_command_line(['opengams', 'manage', 'sam-check', str(out_path)])}")
     return 0
 
 
