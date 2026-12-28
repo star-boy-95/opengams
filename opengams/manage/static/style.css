@@ -515,6 +515,8 @@ button:disabled {
 }
 
 .alert-danger {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   background: var(--err-bg);
   border-color: var(--err-border);
   color: var(--err-text);

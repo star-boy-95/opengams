@@ -4,7 +4,7 @@ MANAGE-WB is a dynamic CGE model of the World Bank, written in GAMS. This guide 
 
 OpenGAMS is an independent project. It is not affiliated with GAMS Development Corp. or the World Bank. The model and its data belong to their authors. OpenGAMS downloads them from [worldbank/MANAGE-WB](https://github.com/worldbank/MANAGE-WB) when you ask for it.
 
-**Tested with:** Ghana (`GHA`), GTAP 9, 2015 to 2050, and the scenarios `none` and `numtest`. Results for other countries and scenarios have not been compared with GAMS. Other countries may not run at all: in a test, Ethiopia (`ETH`), Kenya (`KEN`) and Vietnam (`VNM`) stopped with an error in the data step.
+**Tested with:** Ghana (`GHA`), GTAP 9, 2015 to 2050, and the scenarios `none` and `numtest`. Results for other countries and scenarios have not been compared with GAMS. Many other countries do not run yet: see [Which countries run](#which-countries-run).
 
 ---
 
@@ -76,6 +76,22 @@ Common options:
 | `--json` | Print the result as JSON, for scripts |
 
 OpenGAMS checks your choices before the run starts. If one cannot be used, such as a wrong scenario name or a misspelled setting, it stops with a message.
+
+### Which countries run
+
+This table shows how far version 0.5.0 gets with the GTAP 9 data of the model: the data step and the baseline of 2015 and 2016, for all 140 countries and regions. "Runs" only means that every year was solved. The results were compared with GAMS for Ghana alone, and later years can still fail.
+
+| Result | Number | Countries and regions (GTAP codes) |
+|---|---:|---|
+| Runs | 110 | ALB ARE ARG ARM AZE BEL BEN BFA BGD BGR BHR BLR BOL BRA BRN BWA CAN CHL CHN CIV CMR COL CRI CYP CZE DEU DNK DOM ECU ESP EST ETH FIN FRA GBR GEO GHA GIN GRC GTM HKG HND HRV HUN IDN IND IRL IRN ISR ITA JAM JOR JPN KAZ KHM KOR KWT LAO LKA LTU LUX LVA MAR MDG MEX MLT MNG MOZ MUS MWI MYS NAM NGA NIC NLD NOR NPL NZL OMN PAK PER PHL POL PRI PRT PRY QAT ROU RUS RWA SAU SEN SGP SLV SVK SVN SWE TGO THA TTO TUN TWN TZA UGA UKR URY VNM ZAF ZMB ZWE |
+| Stops in the baseline: in the first year, one of the solves has more free variables than equations | 5 | AUS AUT CHE TUR USA |
+| Stops in the baseline: no solution confirmed for a year | 5 | EGY (2015), KEN KGZ PAN VEN (2016) |
+| No population projections in the data of the model, which only has them for single countries | 19 | XAC XCA XCB XEA XEC XEE XEF XER XNA XNF XOC XSA XSC XSE XSM XSU XTW XWF XWS |
+| No income elasticities in the data of the model: the data step divides by zero | 1 | XCF |
+
+In the five countries with more variables than equations, the balanced data have a few tiny land cells with a subsidy of 100%, such as `f-aez13` in `a-pfb` for Turkey. Their price after tax is 0, so the model leaves out the equation for the land demand but keeps the variable. In Kenya and Kyrgyzstan, the government deficit of 2016 is larger than the savings in the country (Kenya: 14,974 against 3,187), and the model does not let the government borrow abroad after the first year. In Panama, a solve ends at its time limit, so the result can depend on the computer.
+
+If a solve stops the run, the message gives the solver's final report and the largest equation gap, if one was measured. The gap is in the units of that equation. A local search can miss a solution because of the starting values. Check the inputs and starting values before drawing conclusions about the data.
 
 ### Settings in `manage.toml`
 
@@ -181,7 +197,7 @@ opengams manage sam-check ./my-manage-project/inputs/my_country_sam.xlsx
 
 The check says `PASS`, or lists each error with its place and how to correct it. It looks for accounts whose row and column totals differ, text instead of numbers, numbers that the model would not read, wrong account names and missing sheets. `--balance-tol` makes the check of the totals stricter.
 
-`PASS` does not mean that the data make sense or that the model can be solved with them. The check does not test the signs in the SAM or whether the other sheets fit your country. The model also balances the data once more itself, and this can fail: in a test, the data of Ghana with `--country KEN` passed the check and then stopped in the baseline with an error in `m_balancexfmsup`. Change your data in small steps, and try each with `--to 2015 --scenarios none`.
+`PASS` does not mean that the data make sense or that the model can be solved with them. The check does not test the signs in the SAM or whether the other sheets fit your country. A run that ends without an error does not show it either: in a test, the data of Ghana with the wrong code `--country KEN` passed the check, and the year 2015 was solved. The model also balances the data once more itself, and this can fail. Change your data in small steps, and try each with `--to 2015 --scenarios none`.
 
 **4. Run it:**
 

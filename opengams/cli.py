@@ -364,7 +364,7 @@ def _cmd_manage_run(args: argparse.Namespace) -> int:
     def _on_progress(event: ProgressEvent) -> None:
         nonlocal run_id
         run_id = event.run_id
-        if not args.json and event.message:
+        if not args.json and event.message and event.event != "step_failed":
             print(f"[{event.pct:5.1f}%] {event.message}", file=sys.stderr)
 
     try:
