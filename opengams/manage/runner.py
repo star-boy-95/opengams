@@ -17,6 +17,7 @@ import ctypes
 import difflib
 import errno
 import hashlib
+import html
 import importlib
 import json
 import math
@@ -26,6 +27,7 @@ import re
 import secrets
 import shutil
 import tempfile
+import threading
 import time
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass, field, replace
@@ -34,7 +36,7 @@ from functools import lru_cache, partial, wraps
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, TypeVar, Union
 
-from opengams.errors import OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError
 from opengams.gdx.exchange import open_data
 from opengams.gdx.model import fold_label
 from opengams.ir import (
@@ -57,6 +59,7 @@ from opengams.manage.provenance import (
     collect_input_hashes,
     detect_ipopt_info,
     infer_solve_year,
+    largest_equation_gap,
     summarize_solve_record,
     write_provenance,
 )
@@ -1266,25 +1269,54 @@ def _emit_progress(
         callback(event)
 
 
-def _step_has_failure(step_kind: str, solves: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """Return an error message if a primary model solve in this step failed."""
-    if not solves:
-        return None
-    superseded = superseded_solves(solves)
-    for index, s in enumerate(solves):
-        if index in superseded:
-            continue
-        # Auxiliary models (e.g. m_ghgInv) are allowed to fail without aborting the run;
-        # reports/checks surface them prominently as Do-Not-Use caveats.
-        if s.get("auxiliary"):
-            continue
-        clean, reason, *_ = _evaluate_record(s)
-        if not clean or not s.get("has_feasible_solution", False):
-            return (
-                f"Primary model {s.get('model_name')!r} (year={s.get('year')}) failed in step "
-                f"{step_kind!r}: model_status={s.get('model_status')}, solve_status={s.get('solve_status')} ({reason})"
-            )
+def _failed_solve(solves: Sequence[Mapping[str, Any]], read: Optional[set[str]] = None) -> Optional[int]:
+    """On a model error only the latest result of a model read by that statement is relevant."""
+    if read is None:
+        superseded = superseded_solves(solves)
+        candidates = [i for i, s in enumerate(solves) if i not in superseded and not s.get("auxiliary")]
+    else:
+        latest = {s["model_name"].lower(): i for i, s in enumerate(solves)}
+        candidates = sorted((latest[name] for name in read if name in latest), reverse=True)
+    for i in candidates:
+        solve = solves[i]
+        if not _evaluate_record(solve)[0] or not solve.get("has_feasible_solution", False):
+            return i
     return None
+
+
+def _solver_report(problem: OptimizationProblem, result: SolveResult, sam: Optional[str]) -> str:
+    status = result.solve_status.name
+    option = {"RESOURCE_INTERRUPT": ("time", "resLim"), "ITERATION_INTERRUPT": ("iteration", "iterlim")}.get(status)
+    steps = []
+    if option:
+        fact = f"stopped at the {option[0]} limit."
+        steps.append(f"You could raise {option[1]} for this solve.")
+    elif status == "CAPABILITY_PROBLEM" and "degrees of freedom" in result.message.lower():
+        fact = "reported more equations than free variables."
+        steps.append("You could check which variables are fixed.")
+    elif result.model_status.name == "LOCALLY_INFEASIBLE":
+        fact = "found no point that satisfies all equations. This can be due to the data or the starting point."
+    elif result.model_status.name in ("INFEASIBLE", "INTEGER_INFEASIBLE", "NO_SOLUTION"):
+        fact = "found no solution."
+    elif result.model_status.name == "UNBOUNDED":
+        fact = "reported that the objective can improve without limit."
+    elif result.has_feasible_solution:
+        fact = "returned values, but the run checks did not pass."
+    else:
+        fact = "did not confirm a solution."
+    if result.primal and len(result.primal) == problem.num_vars and problem.problem_type != ProblemType.MCP:
+        gap = largest_equation_gap(problem, result.primal)
+        if gap and gap[0] > 1e-6:
+            amount = f"{gap[0]:.5g}" if gap[0] >= 0.0001 else f"{gap[0]:.9f}".rstrip("0")
+            fact += f"\nThe largest gap was in equation {gap[1]} ({amount} in model units)."
+            if not steps:
+                steps.append("You could check the inputs and starting values for this equation.")
+    if sam and sam.lower().endswith(".xlsx"):
+        from opengams.cli import _command_line
+
+        command = _command_line(["opengams", "manage", "sam-check", sam])
+        steps.append(f"From the project folder, you could run {command}")
+    return "\n".join([fact, *steps])
 
 
 def _execute_step(
@@ -1302,7 +1334,7 @@ def _execute_step(
     to_year: int,
     scenario: Optional[str],
     sam_file: Optional[str],
-    bridge_file: Optional[str] = None,
+    sam_path: Optional[Path] = None,
     progress_callback: Optional[Callable[[ProgressEvent], Any]],
     run_started_perf: float,
     custom_solve_wrapper: Optional[Callable[[OptimizationProblem, Optional[str]], SolveResult]] = None,
@@ -1313,6 +1345,9 @@ def _execute_step(
     solver = (project.qcp_solver if step_kind == "data" else "") or project.solver
     # Pre-create reg/<country>, res/<country>, and scr/ so POSIX runs never trip on Windows idioms
     safe_ctry = _validate_safe_identifier(country, "country")
+    if sam_path and sam_path.is_relative_to(project.project_dir):
+        sam_path = sam_path.relative_to(project.project_dir)
+    own_sam = sam_path.as_posix() if sam_path else None
     (workdir / "reg" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "res" / safe_ctry).mkdir(parents=True, exist_ok=True)
     (workdir / "scr").mkdir(parents=True, exist_ok=True)
@@ -1324,7 +1359,7 @@ def _execute_step(
         to_year=to_year,
         scenario=scenario,
         sam_file=sam_file,
-        bridge_file=bridge_file,
+        bridge_file=sam_path.stem if sam_path and not sam_file else None,
     )
     entry_path = workdir / entry_gms
     if not entry_path.is_file():
@@ -1360,10 +1395,34 @@ def _execute_step(
     solve_summaries: list[dict[str, Any]] = []
     pending: dict[tuple[int, int], dict[str, Any]] = {}
     collected_logs: list[str] = []
+    reports: dict[int, str] = {}  # keep explanations out of the saved solve records
+    thread = threading.get_ident()
+    background: set[str] = set()  # models solved with solveLink 3, 4, 6 or 7
+
+    def explain(read: Optional[set[str]] = None) -> Optional[str]:
+        i = _failed_solve(solve_summaries, read)
+        if i is None:
+            return None
+        solve = solve_summaries[i]
+        name = solve["model_name"]
+        attempts = [s for s in solve_summaries if s["model_name"] == name]
+        heading = f"{country}, step {step_name}, model {name}. SAM from {own_sam or 'the model data'}."
+        if name in background:  # collected in any order, twice or never: which result counts is unknown
+            return f"{heading}\nAt least one solve of this model failed."
+        subject = "The solver"
+        if _evaluate_record(attempts[-1])[0]:
+            heading += " Another solve of this model succeeded later."
+        else:
+            solve = attempts[-1]
+            if any(id(s) in reports for s in attempts[:-1]):
+                subject = "On the last solve of this model, the solver"
+        return f"{heading}\n{subject} {reports[id(solve)]}"
 
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
         nonlocal solve_counter, year_counter
         solve_counter += 1
+        if threading.get_ident() != thread:
+            background.add(problem.model_name)
         year = infer_solve_year(problem)
         if year is not None and year not in seen_years:
             seen_years.add(year)
@@ -1414,6 +1473,7 @@ def _execute_step(
 
         # Keep BLAS/OpenMP single-threaded across all solves for reproducibility and to avoid
         # multi-thread sparse linear-algebra contention on small fronts.
+        other = None
         retry_note = ""
         with _single_thread_blas_openmp():
             started = time.perf_counter()
@@ -1454,6 +1514,9 @@ def _execute_step(
             + f": {res.model_status.name}"
         )
 
+        if not _evaluate_record(summary)[0]:
+            reports[id(summary)] = _solver_report(problem, other if other is not None else res, own_sam)
+
         done_frac = 0.5
         if expected_years and year_counter > 0:
             done_frac = min(0.99, year_counter / expected_years)
@@ -1487,6 +1550,8 @@ def _execute_step(
         summary = pending.pop((id(rec.problem), id(rec.result)), None)
         if summary is None:
             summary = summarize_solve_record(rec, step=step_name)
+            if not _evaluate_record(summary)[0]:
+                reports[id(summary)] = _solver_report(rec.problem, rec.result, own_sam)
             collected_solves.append(summary)
         solve_summaries.append(summary)
 
@@ -1510,6 +1575,12 @@ def _execute_step(
         ctx = rt.run_source(source)
     except BaseException as exc:
         wall = time.perf_counter() - step_started
+        if isinstance(exc, EvaluationError):
+            if exc.message.startswith("Aborted:") and (why := explain(rt.model_results_read)):
+                exc.args = (f"{exc}\n{why}",)
+            elif (not own_sam and re.fullmatch("X[A-Z]{2}", country) and project.project_config
+                  and project.project_config.settings.gtap_version == "gtapData9"):
+                exc.args = (f'{exc}\nFor data coverage in {country}, see "Which countries run" in the MANAGE guide.',)
         log_lines = [
             f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s status=failed",
             *collected_logs,
@@ -1542,10 +1613,13 @@ def _execute_step(
         raise
     wall = time.perf_counter() - step_started
 
+    step_err = explain()
     log_lines = [
         f"# step={step_name} entry={entry_gms} gui={gui_path.name} wall={wall:.3f}s",
         *ctx.log,
     ]
+    if step_err:
+        log_lines.append(f"ERROR: {step_err}")
     log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     years_solved = [s["year"] for s in solve_summaries if s.get("year") is not None]
@@ -1574,7 +1648,6 @@ def _execute_step(
             canonical_gdx = outputs_dir / f"{safe_step_file}.gdx"
         shutil.copy2(discovered_gdx, canonical_gdx)
 
-    step_err = _step_has_failure(step_kind, solve_summaries)
     status = "failed" if step_err else "completed"
     result = StepResult(
         step=step_name,
@@ -2096,6 +2169,7 @@ def _run_sensitivity_draw(
             to_year=inputs.to_year,
             scenario=None,
             sam_file=inputs.sam_file,
+            sam_path=inputs.sam,
             progress_callback=None,
             run_started_perf=started,
             custom_solve_wrapper=_pert_solve,
@@ -2114,6 +2188,7 @@ def _run_sensitivity_draw(
             to_year=inputs.to_year,
             scenario=None,
             sam_file=inputs.sam_file,
+            sam_path=inputs.sam,
             progress_callback=None,
             run_started_perf=started,
         )
@@ -2660,12 +2735,15 @@ def run_project(
     check_folder()
 
     # From here on the run has its own copy of the SAM
-    if inputs.sam is not None and sam_data is not None:
-        copy = run_dir / "inputs" / inputs.sam.name
-        if inputs.sam != copy:
+    sam_source = inputs.sam
+    if sam_source is not None and sam_data is not None:
+        copy = run_dir / "inputs" / sam_source.name
+        if sam_source != copy:
             copy.parent.mkdir(exist_ok=True)
             copy.write_bytes(sam_data)
         inputs = replace(inputs, sam=copy)
+        if not sam_source.is_relative_to(proj_path):
+            sam_source = copy
     if fresh:
         _prepare_workspace(inputs, workspace_dir)
         state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
@@ -2889,7 +2967,7 @@ def run_project(
                     to_year=safe_to_year,
                     scenario=scenario_name,
                     sam_file=inputs.sam_file,
-                    bridge_file=inputs.bridge_stem,
+                    sam_path=sam_source,
                     run_started_perf=run_started_perf,
                 )
                 if parallel_step:
@@ -2951,6 +3029,10 @@ def run_project(
                     state["workspace_manifest_sha256"] = _compute_workspace_manifest_sha256(run_dir)
                 state["updated_at"] = _utc_now_iso()
                 save_state()
+                if not is_interrupt:
+                    with suppress(OSError, UnicodeError):
+                        (run_dir / "summary.md").write_text("    " + run_error.replace("\n", "\n    ") + "\n", encoding="utf-8")
+                        (run_dir / "summary.html").write_text(f'<meta charset="utf-8"><pre>{html.escape(run_error)}</pre>', encoding="utf-8")
                 _emit_progress(
                     progress_callback,
                     ProgressEvent(

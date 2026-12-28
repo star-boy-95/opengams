@@ -11,6 +11,7 @@ import _thread
 import atexit
 import contextlib
 import errno
+import html
 import io
 import json
 import os
@@ -59,7 +60,9 @@ from opengams.manage.trust import (
     revoke_trust,
     scan_exec_directives,
 )
+from opengams.manage.web import ManageWebApp
 from opengams.manage.workers import FOLDER, Workers, _is_free, _programs, _remove, copy_scratch, hold_run
+from opengams.solvers.ipopt import IPOPTSolver
 from opengams.solvers.registry import solve_problem
 
 
@@ -635,6 +638,17 @@ class TestImmutableRunsAndProgress(unittest.TestCase):
             e.year for e in events if e.step == "baseline" and e.event == "solve_completed" and e.year
         ]
         self.assertEqual(bau_years_emitted, ["2015", "2016", "2017"])
+        self.assertEqual(
+            [e.message for e in events if e.step == "baseline" and e.model_name == "cge"],
+            [
+                "[baseline] Solving cge (year 2015)",
+                "[baseline] Solved cge (2015): SOLVED",
+                "[baseline] Solving cge (year 2016)",
+                "[baseline] Solved cge (2016): SOLVED",
+                "[baseline] Solving cge (year 2017)",
+                "[baseline] Solved cge (2017): SOLVED",
+            ],
+        )
 
         # Verify reports hook was invoked with full contract
         self.assertEqual(len(reports_calls), 1)
@@ -2334,8 +2348,9 @@ class TestProvenance(unittest.TestCase):
         self.assertEqual(attempts[2].options["ipopt_options"], {"gamma_phi": 0.9, "resto.gamma_phi": 1e-8})
         record = load_provenance(run.run_dir)["steps"]["baseline"]["solves"][-2]
         self.assertGreater(record["iterations"], 200)
-        for path in ("logs/baseline.log", "summary.md"):
-            self.assertIn(record["ipopt_retry"], (run.run_dir / path).read_text(encoding="utf-8"))
+        log = (run.run_dir / "logs/baseline.log").read_text(encoding="utf-8")
+        self.assertIn(f"[baseline] probe (2015) {record['ipopt_retry']}", log)
+        self.assertIn(record["ipopt_retry"], (run.run_dir / "summary.md").read_text(encoding="utf-8"))
 
     def test_one_fresh_summary_per_solve(self) -> None:
         from opengams.manage import provenance
@@ -2455,6 +2470,197 @@ class TestProvenance(unittest.TestCase):
     @staticmethod
     def _forbid_json_constant(token: str) -> Any:
         raise AssertionError(f"Non-standard JSON constant found: {token}")
+
+
+class TestStoppedRun(unittest.TestCase):
+    solve = "Solve hpd using qcp minimizing z;"
+
+    def project(self, data: str, *, after_aux: str = "") -> Path:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        aux = "Solve m_ghgInv using nlp minimizing ghg_obj;"
+        run = SYNTHETIC_RUN_GMS.replace(aux, aux + "\n" + after_aux)
+        with (mock.patch(__name__ + ".SYNTHETIC_DATA_GMS", data),
+              mock.patch(__name__ + ".SYNTHETIC_RUN_GMS", run)):
+            return _build_synthetic_project(Path(tmp.name), include_aux_fail=bool(after_aux))
+
+    def failure(self, project: Path, step: str = "data") -> tuple[str, list[dict]]:
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            code = main(["manage", "run", str(project), "--country", "SYN", "--to", "2015",
+                         "--scenarios", "none", "--trust-model", "--skip-preflight"])
+        self.assertEqual(code, 2, err.getvalue())
+        folder, = (project / "runs").iterdir()
+        state = json.loads((folder / STATE_FILENAME).read_text())
+        self.assertEqual(state["status"], "failed")
+        message = state["error"]
+        self.assertEqual(err.getvalue().count(message), 1)
+        self.assertIn(message.replace("\n", "\n    "), (folder / "summary.md").read_text())
+        self.assertIn(html.escape(message), (folder / "summary.html").read_text())
+        self.assertIn(message, (folder / "logs" / f"{step}.log").read_text())
+        app = ManageWebApp(project)
+        self.assertEqual(app.get_run_summary(folder.name)[1]["summary"]["error"], message)
+        self.assertEqual(app.get_run_status(folder.name)[1]["run"]["error"], message)
+        solves = state["steps"][step]["solves"]
+        self.assertEqual(load_provenance(folder)["steps"][step]["solves"], solves)
+        return message, solves
+
+    def test_unrelated_error_after_auxiliary_failure(self) -> None:
+        for statement, reason in (('abort "Missing population data";', "Aborted: Missing population data"),
+                                  ("scalar bad; bad = m_ghgInv.modelstat / (1 - 1);", "division by zero"),
+                                  ("scalar bad; bad = 1 / 0;", "division by zero")):
+            with self.subTest(statement=statement):
+                message, (aux,) = self.failure(self.project(SYNTHETIC_DATA_GMS, after_aux=statement), "baseline")
+                self.assertTrue(aux["auxiliary"])
+                self.assertFalse(aux["has_feasible_solution"])
+                self.assertRegex(message, rf"(?i)^EvaluationError \(run.gms, line [0-9]+\): {reason}.*$")
+
+    def test_only_results_read_by_the_stopped_statement_count(self) -> None:
+        check = "abort$(m_ghgInv.numinfes > 0) 'Check emissions';"
+        message, _ = self.failure(self.project(SYNTHETIC_DATA_GMS, after_aux=check), "baseline")
+        self.assertIn("Aborted: Check emissions\nSYN, step baseline, model m_ghginv.", message)
+        data = SYNTHETIC_DATA_GMS.replace('abort$(hpd.modelstat > 2) "SAM balancing failed";',
+                                          'scalar status; status = hpd.modelstat; abort "Missing <data>";')
+        message, _ = self.failure(self.project(data.replace("tot_stb / 100.0", "tot_stb / 199.0")))
+        self.assertTrue(message.endswith("Aborted: Missing <data>"))
+
+    def test_if_guarded_abort_reports_the_failed_model(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace("tot_stb / 100.0", "tot_stb / 199.0").replace(
+            'abort$(hpd.modelstat > 2) "SAM balancing failed";', 'if(hpd.modelstat > 2, abort "SAM balancing failed";);')
+        message, _ = self.failure(self.project(data))
+        self.assertIn("Aborted: SAM balancing failed\nSYN, step data, model hpd.", message)
+
+    def test_indices_are_not_reported_as_solve_years(self) -> None:
+        data = """Set t /2015,2016/; Positive Variable investment(t); Variable cost;
+            investment.fx('2015') = 5; investment.up('2016') = 10;
+            Equations capital, obj;
+            capital.. investment('2015') + investment('2016') =e= 20;
+            obj.. cost =e= investment('2016');
+            Model cge_invest /all/; solve cge_invest using lp minimizing cost;
+            abort$(cge_invest.modelstat > 2) "2016 capital plan failed";"""
+        message, (solve,) = self.failure(self.project(data))
+        self.assertEqual(solve["year"], "2015")
+        self.assertIn("Aborted: 2016 capital plan failed\nSYN, step data, model cge_invest.", message)
+
+        data = """Set sector /2011/; Positive Variable x(sector); Variable cost;
+            Equations required(sector), obj;
+            required(sector).. x(sector) =e= -1;
+            obj.. cost =e= sum(sector, x(sector));
+            Model allocation /all/; solve allocation using lp minimizing cost;"""
+        message, (solve,) = self.failure(self.project(data))
+        self.assertEqual(solve["year"], "2011")
+        self.assertIn("SYN, step data, model allocation.", message)
+
+        data = """Set t /2015,2016/, active(t) /2015/; Scalar target /-1/;
+            Positive Variable x(t); Variable cost; Equations required(t), obj;
+            required(t)$active(t).. x(t) =e= target;
+            obj.. cost =e= sum(active, x(active));
+            Model allocation /all/; solve allocation using lp minimizing cost;
+            target = 1; solve allocation using lp minimizing cost;
+            active('2015') = no; active('2016') = yes;
+            target = -1; solve allocation using lp minimizing cost;"""
+        message, solves = self.failure(self.project(data))
+        self.assertEqual([(s["year"], s["has_feasible_solution"]) for s in solves],
+                         [("2015", False), ("2015", True), ("2016", False)])
+        self.assertIn("On the last solve of this model, the solver found no solution.", message)
+
+    def test_background_solves_are_not_explained_one_by_one(self) -> None:
+        source = """Set t /2015,2016/, active(t) /2015/; Parameter target(t) /2015 -1, 2016 1/, h(t); Scalar got;
+            Positive Variable x(t); Variable cost; Equations required(t), obj;
+            required(t)$active(t).. x(t) =e= target(t); obj.. cost =e= sum(active, x(active));
+            Model allocation /all/; allocation.solveLink = 6; option threadsAsync = 1;
+            loop(t, active(active) = no; active(t) = yes;
+                solve allocation using lp minimizing cost; h(t) = allocation.handle; got = readyCollect(allocation.handle););
+            """
+        both = "got = handleCollect(h('2016')); got = handleCollect(h('2015'));"
+        for collect in (both, both + "abort$(allocation.modelstat > 2) 'Check';", "got = handleCollect(h('2015'));"):
+            with self.subTest(collect=collect):
+                message, _ = self.failure(self.project(source + collect))
+                self.assertTrue(message.endswith("SAM from the model data.\nAt least one solve of this model failed."), message)
+
+    def test_limit_options(self) -> None:
+        for status, text, option in ((SolveStatus.RESOURCE_INTERRUPT, "time limit", "resLim"),
+                                     (SolveStatus.ITERATION_INTERRUPT, "iteration limit", "iterlim")):
+            result = SolveResult("test", status, ModelStatus.ERROR_UNKNOWN)
+            with self.subTest(status=status), mock.patch("opengams.manage.runner.solve_problem", return_value=result):
+                message, _ = self.failure(self.project(SYNTHETIC_DATA_GMS))
+                self.assertIn(f"The solver stopped at the {text}.", message)
+                self.assertIn(f"raise {option}", message)
+                self.assertNotIn("gap", message)
+
+    def ipopt(self, data: str) -> Path:
+        if not IPOPTSolver().is_available():
+            self.skipTest("needs IPOPT")
+        return self.project("option qcp=ipopt, nlp=ipopt;\n" + data)
+
+    def test_different_total_does_not_repair_failed_solve(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace(self.solve, f"""
+            scalar saved; tot_stb = 199; {self.solve}
+            saved = d_stb.l; tot_stb = 100; {self.solve}
+        """).replace("sam_dom('stb') = d_stb.l;", "sam_dom('stb') = saved;")
+        project = self.ipopt(data)
+        message, (failed, solved) = self.failure(project)
+        self.assertFalse(failed["has_feasible_solution"])
+        self.assertTrue(solved["has_feasible_solution"])
+        self.assertIn("bal_stb", message)
+        self.assertIn("Another solve of this model succeeded later.", message)
+        self.assertNotIn("earlier attempt", message)
+        self.assertFalse(list((project / "runs").glob("*/outputs/baseline.gdx")))
+
+    def test_small_gap_on_large_totals(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace("99.0;", "1000000;").replace("=e= tot_stb;", "=e= 1000000;")
+        data = data.replace("d_flt + e_flt =e= tot_flt;", "d_stb + e_stb =e= 1000000.0001;")
+        message, (solve,) = self.failure(self.ipopt(data))
+        self.assertEqual(solve["primal_violations"], 2)
+        self.assertAlmostEqual(solve["max_residual"], 5e-5, delta=1e-6)
+        self.assertRegex(message, r"bal_(stb|flt).*0\.00005")
+
+    def test_starting_point_changes_outcome(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace("d_stb + e_stb =e= tot_stb", "sqr(d_stb - 4) =e= 16")
+        data = data.replace("using qcp", "using nlp")
+        message, (solve,) = self.failure(self.ipopt(data.replace("d_stb.l = 60.0", "d_stb.l = 1")))
+        self.assertEqual(solve["model_status"], "LOCALLY_INFEASIBLE")
+        self.assertIn("data or the starting point", message)
+        good = self.ipopt(data.replace("d_stb.l = 60.0", "d_stb.l = 8"))
+        result = run_project(good, country="SYN", to_year=2015, scenarios=(), trust_model=True, skip_preflight=True)
+        self.assertAlmostEqual(result.steps["data"].max_residual, 0)
+
+    def test_last_attempt_after_timeout(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace(self.solve, f"""
+            tot_stb = 199; hpd.reslim = 0.00001; {self.solve}
+            hpd.reslim = 20; {self.solve}
+        """)
+        message, (first, last) = self.failure(self.ipopt(data))
+        self.assertEqual(first["solve_status"], "RESOURCE_INTERRUPT")
+        self.assertEqual(last["model_status"], "LOCALLY_INFEASIBLE")
+        self.assertIn("Aborted: SAM balancing failed\n", message)
+        self.assertIn("On the last solve of this model, the solver found no point", message)
+        self.assertIn("bal_stb", message)
+        self.assertIn("starting point", message)
+        self.assertNotIn("resLim", message)
+
+    def test_last_attempt_after_an_intervening_model(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace(self.solve, f"""
+            tot_stb = 199; hpd.reslim = 0.00001; {self.solve}
+            hpd.reslim = 20; hpd.iterlim = 1; {self.solve}
+            model estimate /bal_flt, obj_hpd/; solve estimate using qcp minimizing z;
+            hpd.iterlim = 400; {self.solve}
+        """).replace('abort$(hpd.modelstat > 2) "SAM balancing failed";', "")
+        message, (first, second, estimate, last) = self.failure(self.ipopt(data))
+        self.assertEqual(first["solve_status"], "RESOURCE_INTERRUPT")
+        self.assertEqual(second["solve_status"], "ITERATION_INTERRUPT")
+        self.assertTrue(estimate["has_feasible_solution"])
+        self.assertEqual(last["model_status"], "LOCALLY_INFEASIBLE")
+        self.assertIn("On the last solve of this model, the solver found no point", message)
+        self.assertIn("bal_stb (1 in model units)", message)
+        self.assertNotIn("iterlim", message)
+
+    def test_too_few_degrees_of_freedom(self) -> None:
+        data = SYNTHETIC_DATA_GMS.replace("Model hpd /", """Equations a,b,c;
+            a.. d_stb =e= 60; b.. e_stb =e= 41; c.. d_flt =e= 5; Model hpd /a,b,c,""")
+        message, (solve,) = self.failure(self.ipopt(data))
+        self.assertEqual(solve["solve_status"], "CAPABILITY_PROBLEM")
+        self.assertIn("more equations than free variables", message)
+        self.assertNotIn("account", message)
 
 
 # ---------------------------------------------------------------------------

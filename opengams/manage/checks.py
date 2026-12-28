@@ -538,13 +538,10 @@ def _compare_variables(
     return all_ok, overall_max, {"years": compare_years, "variables": per_var}, errors_msg
 
 
-def _parse_sam_sensitivity(
-    sam_sensitivity: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None,
-) -> list[dict[str, Any]]:
+def _parse_sam_sensitivity(raw: Mapping[str, Any] | Sequence[Mapping[str, Any]] | None) -> list[dict[str, Any]]:
     """Extract normalized flagged high-sensitivity sectors from Item 6 output."""
-    if sam_sensitivity is None:
+    if raw is None:
         return []
-    raw = sam_sensitivity.to_dict() if hasattr(sam_sensitivity, "to_dict") else sam_sensitivity
 
     flagged: list[dict[str, Any]] = []
     threshold = 0.05
@@ -1491,7 +1488,24 @@ def check_run_results(
                 )
             )
 
-    flagged_sectors = _parse_sam_sensitivity(sam_sensitivity)
+    raw = sam_sensitivity.to_dict() if hasattr(sam_sensitivity, "to_dict") else sam_sensitivity
+    draws = raw.get("perturbations") if isinstance(raw, Mapping) else None
+    failed = [draw for draw in draws or () if isinstance(draw, Mapping) and draw.get("solved") is False]
+    if failed:
+        count = f"{len(failed)} of {len(draws)}"
+        message = "Only the successful draws are included in the comparison."
+        if len(failed) == len(draws):
+            count = f"all {len(draws)}"
+            message = "The check could not measure how much the results depend on how the SAM was balanced."
+        title = "SAM sensitivity check incomplete"
+        title += " (the only draw failed)" if len(draws) == 1 else f" ({count} draws failed)"
+        if failed[0].get("error"):
+            message += f"\n{failed[0]['error']}"
+        caveats.append(CaveatItem(
+            "sam_sensitivity_incomplete", "warn", "SAM sensitivity", title,
+            message, details={"failed": len(failed), "draws": len(draws)},
+        ))
+    flagged_sectors = _parse_sam_sensitivity(raw)
     for item in flagged_sectors:
         sec = item["sector"]
         shift = item.get("shift")

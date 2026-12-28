@@ -25,7 +25,7 @@ from opengams.manage.checks import CaveatItem, _check_reference, _evaluate_recor
 from opengams.manage.custom_sam import create_sam_template, validate_sam_workbook
 from opengams.manage.provenance import compute_max_residual, summarize_solve_record
 from opengams.manage.reports import generate_reports
-from opengams.manage.runner import _extract_sector_outputs, _step_has_failure
+from opengams.manage.runner import _extract_sector_outputs, _failed_solve
 
 HAS_OPENPYXL = importlib.util.find_spec("openpyxl") is not None
 
@@ -318,6 +318,21 @@ class VerificationChecksTests(unittest.TestCase):
         self.assertEqual(compute_max_residual(solved.problem, solved.result.primal), 0.0)
         self.assertEqual(compute_max_residual(solved.problem, [math.asin(0.5), 0.0]), 1000.0)
 
+    def test_failed_sensitivity_draws_are_a_caveat(self) -> None:
+        def report(*solved: bool):
+            draws = [{"index": k, "solved": ok, "error": None if ok else "no SAM"} for k, ok in enumerate(solved)]
+            return check_run_results(self.run_dir, baseline_gdx=self.bau, solve_records=_make_clean_solves(self.years),
+                                     sam_sensitivity={"perturbations": draws}, write_json=False)
+
+        for solved, title in (((False, False), "all 2 draws failed"), ((True, False), "1 of 2 draws failed")):
+            with self.subTest(solved=solved):
+                result = report(*solved)
+                caveat = next(c for c in result.caveats if c.code == "sam_sensitivity_incomplete")
+                self.assertIn(title, caveat.title)
+                self.assertIn("no SAM", caveat.message)
+                self.assertEqual(result.overall_status, "WARN")
+        self.assertEqual(report(True, True).overall_status, "PASS")
+
     def test_retried_solve_supersedes_the_failed_attempt_only_if_the_next_one_solves_it(self) -> None:
         def solve(ok: bool = False, model: str = "ehcal", year: str = "2020", **extra: object) -> dict[str, object]:
             status = ModelStatus.LOCALLY_OPTIMAL if ok else ModelStatus.INTERMEDIATE_NONOPTIMAL
@@ -344,6 +359,7 @@ class VerificationChecksTests(unittest.TestCase):
             ("other size", [solve(), solve(True, num_vars=112)], False),
             ("other year solves", [solve(), solve(True, year="2021")], False),
             ("other step", [solve(), solve(True, step="scenario:none")], False),
+            ("no year in data step", [solve(year=None, step="data"), solve(True, year=None, step="data")], False),
             ("no sizes", [solve(**unsized), solve(True, **unsized)], False),
             ("no step", [solve(step=None), solve(True, step=None)], False),
             ("blank step", [solve(step=""), solve(True, step="")], False),
@@ -352,7 +368,7 @@ class VerificationChecksTests(unittest.TestCase):
         )
         for name, solves, superseded in cases:
             with self.subTest(name):
-                self.assertEqual(_step_has_failure("baseline", solves) is None, superseded)
+                self.assertEqual(_failed_solve(solves) is None, superseded)
                 for model in ("cge_", "ehcal", "hpd"):  # core, auxiliary and data paths of the checks
                     records = [{**r, "model_name": model if r["model_name"] == "ehcal" else "cge_x"} for r in solves]
                     records.append(solve(True, "cge_", "2021"))
