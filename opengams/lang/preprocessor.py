@@ -210,6 +210,8 @@ class CompileLoad:
     line: int  # after which it stands
     clear: bool = False
     equation_defaults: Optional[dict[Key, dict[str, float]]] = None
+    # For $loadR without $onMultiR, what the same statement loads: no other symbol may lose records
+    keeps: Optional[frozenset[str]] = None
 
 
 @dataclass
@@ -1614,9 +1616,14 @@ class Preprocessor:
                 strict = name.startswith("loaddc") or not self.modes.get("filtered", True)
                 mode = {"m": True, "r": "r"}.get(name[-1], self.modes.get("multi", False))
                 file = self.gdx_in
+                loads = len(self.result.loads)
                 with naming(file.path):
                     self._store_all(action.items, lambda item, kind, dim: (select(file, item, kind, dim), strict, mode),
                                     f"${name}")
+                if name in ("loadr", "loaddcr") and self.modes.get("multi") != "r":
+                    targets = frozenset(self.symbols.resolve(item.target) for item in action.items)
+                    for load in self.result.loads[loads:]:
+                        load.keeps = targets
                 if not action.items:
                     self.result.log.append(f"{action.text or name}: " + ", ".join(
                         f"{s.name} ({s.kind}, {s.dim})" for s in self.gdx_in.symbols.values()))

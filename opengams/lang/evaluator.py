@@ -572,6 +572,7 @@ class Evaluator:
             raise EvaluationError(
                 f"{kind.capitalize()} {name!r} cannot be referenced in a numeric expression without an attribute "
                 f"suffix (use {name}.l, {name}.m, {name}.lo, or {name}.up)", line)
+        attr = symbol.attribute(attr, line)
         if attr not in FIELD_NAMES and attr not in DERIVED_ATTRS:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {kind} {name!r}", line)
         build = self.record_key(ref, symbol, sc)
@@ -1179,6 +1180,9 @@ class Evaluator:
             else:
                 raise EvaluationError(
                     f"Cannot assign directly to variable {name!r}; use {name}.l, .lo, .up, .fx, or .m", line)
+        written_as = attr
+        if not plain:
+            attr = symbol.attribute(attr, line)
         if not plain and attr not in FIELD_NAMES and (attr != "fx" or not isinstance(symbol, VarSymbol)):
             kind = "variable" if isinstance(symbol, VarSymbol) else "equation"
             raise EvaluationError(f"Unknown {kind} attribute '.{attr}' on {name!r}", line)
@@ -1229,7 +1233,9 @@ class Evaluator:
                 symbol.update(records.items())
 
             return update
-        blanket = self._blanket(stmt.expr, symbol, conds, domain, plan)
+        # .scale must neither relax a discrete variable nor take its relaxation back
+        guarded = written_as == "scale" and isinstance(symbol, VarSymbol) and symbol.discrete
+        blanket = None if guarded else self._blanket(stmt.expr, symbol, conds, domain, plan)
         targets = [symbol.lower, symbol.upper, symbol.level] if attr == "fx" else [
             getattr(symbol, FIELD_NAMES[attr or ""])]
         written = symbol.written.get(attr) if isinstance(symbol, EqSymbol) else None
@@ -1243,6 +1249,8 @@ class Evaluator:
                     written.cover(1, keys)
                 return
             records = staged(f)
+            if guarded:
+                symbol.check_scale(records, line)
             if attr != "fx" and written is None:
                 values = targets[0]
                 default = values.default

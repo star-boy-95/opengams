@@ -12,7 +12,7 @@ from opengams.errors import OpenGAMSError
 from opengams.gdx.binary import GdxFile, is_gdx
 from opengams.gdx.model import GdxSymbol, Key, SymbolTable, first_key, fold_label, is_eps
 
-_SUFFIXES = {"l": 0, "m": 1, "lo": 2, "up": 3, "scale": 4}
+_SUFFIXES = {"l": 0, "m": 1, "lo": 2, "up": 3, "scale": 4, "prior": 4}
 KIND_NAMES = {"set": "set", "par": "parameter", "var": "variable", "equ": "equation"}
 
 # For each domain position its size and its elements in lower case; None accepts everything.
@@ -154,6 +154,8 @@ def select(file: DataFile, item: LoadItem, kind: str, dim: Optional[int]) -> Gdx
     if item.suffix:
         if item.suffix not in _SUFFIXES or root.kind not in ("var", "equ"):
             raise OpenGAMSError(f"{item.source}.{item.suffix} is not a field of a variable or equation")
+        if item.suffix == "prior" and root.subtype not in ("binary", "integer"):
+            raise OpenGAMSError(f"{item.source}.prior: only binary and integer variables have a branching priority")
         if kind != "par":
             raise OpenGAMSError(f"{item.source}.{item.suffix} can only be loaded into a parameter, not {item.target}")
         at = _SUFFIXES[item.suffix]

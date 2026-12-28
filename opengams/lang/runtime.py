@@ -1155,8 +1155,11 @@ class GAMSRuntime:
             raise EvaluationError(f"Cannot {op} undeclared symbol {sym_name!r}", line)
         if not attr:
             levels.clear()
-        elif attr in FIELD_NAMES:
-            getattr(levels, FIELD_NAMES[attr]).clear()
+        elif levels.attribute(attr, line) in FIELD_NAMES:
+            field = getattr(levels, FIELD_NAMES[levels.attribute(attr, line)])
+            if attr == "scale":
+                levels.check_scale([(key, field.default) for key in field], line)
+            field.clear()
         else:
             raise EvaluationError(f"Cannot {op} attribute '.{attr}' of {sym_name!r}", line)
 
@@ -1417,8 +1420,12 @@ class GAMSRuntime:
         name = load.name
         if not self._kind_of(name):
             raise EvaluationError(f"Cannot load {name!r} inside its declaration", load.line)
-        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton and self._mode("multi", load.line + 1) == "r":
-            self._reduce_domain(self.ctx.sets[name], {tuple(map(fold_label, k)) for k in load.symbol.records}, load.line)
+        if load.symbol.kind == "set" and load.replace and not self.ctx.sets[name].singleton:
+            new_keys = {tuple(map(fold_label, k)) for k in load.symbol.records}
+            if self._mode("multi", load.line + 1) == "r":
+                self._reduce_domain(self.ctx.sets[name], new_keys, load.line)
+            elif load.keeps is not None:
+                self._keep_domain(self.ctx.sets[name], new_keys, load.keeps, load.line)
         store(self.ctx, name, load.symbol, load.symbol.records, self._labels, load.replace)
         if load.symbol.kind == "equ" and load.replace:
             self.ctx.eqs[name].explicit_bounds.clear()
@@ -1438,6 +1445,30 @@ class GAMSRuntime:
         elif name in self.ctx.initial_params:
             self.ctx.initial_params[name] = self.ctx.params[name].clone()
 
+    def _keep_domain(self, sym: SetSymbol, new_keys: set[Key], loaded: frozenset[str], line: int) -> None:
+        """Only $onMultiR redefines a domain set: without it, $loadR must not strand records of another symbol."""
+        ctx = self.ctx
+        gone = sym.element_set - new_keys
+        for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()) if gone else ():
+            if other is not sym and other.name not in loaded and removed_records(
+                    other.domain, self._record_keys(other), {sym.name: gone}, ctx.resolve_set_name,
+                    lambda d: ctx.dimension([d])):
+                raise EvaluationError(
+                    f"$loadR removes elements of set {sym.name!r}, the domain of {other.name!r}, which has records over "
+                    "them. Write $onMultiR to remove these records too, or $loadM to keep the elements", line)
+
+    @staticmethod
+    def _record_keys(symbol: SetSymbol | ParamSymbol | VarSymbol | EqSymbol) -> Iterable[Key]:
+        """The tuples that ``symbol`` holds records for."""
+        if isinstance(symbol, SetSymbol):
+            return symbol.elements
+        if isinstance(symbol, ParamSymbol):
+            return symbol.values
+        keys = itertools.chain.from_iterable(symbol.fields())
+        if isinstance(symbol, EqSymbol):
+            return itertools.chain(keys, symbol.loaded, (k for _, k in symbol.explicit_bounds))
+        return keys
+
     def _reduce_domain(self, sym: SetSymbol, new_keys: set[Key], line: int) -> None:
         """$onMultiR removes records over deleted members, transitively through subsets."""
         ctx = self.ctx
@@ -1453,16 +1484,8 @@ class GAMSRuntime:
             for other in (*ctx.sets.values(), *ctx.params.values(), *ctx.vars.values(), *ctx.eqs.values()):
                 if not any(ctx.resolve_set_name(d) in removed for d in other.domain):
                     continue
-                keys: Iterable[Key]
-                if isinstance(other, SetSymbol):
-                    keys = other.elements
-                elif isinstance(other, ParamSymbol):
-                    keys = other.values
-                else:
-                    keys = itertools.chain.from_iterable(other.fields())
-                    if isinstance(other, EqSymbol):
-                        keys = itertools.chain(keys, other.loaded, (k for _, k in other.explicit_bounds))
-                gone = removed_records(other.domain, keys, removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
+                gone = removed_records(
+                    other.domain, self._record_keys(other), removed, ctx.resolve_set_name, lambda d: ctx.dimension([d]))
                 if isinstance(other, SetSymbol):
                     if gone:
                         more[other.name] = gone
@@ -1763,7 +1786,10 @@ class GAMSRuntime:
             symbol = self._declare_levels(
                 self.ctx.vars, item, lambda: VarSymbol(item.name, item.domain, VarType(stmt.var_type or "free"), item.description))
             if stmt.var_type:  # "Positive Variable x;" after "Variable x(i,j);"; "Variable x;" keeps the type
+                was_discrete = symbol.discrete
                 symbol.set_type(VarType(stmt.var_type))
+                if not was_discrete:
+                    symbol.check_scale(symbol.scale.items(), item.line)
             self._store_attributes(symbol, "variable", item)
 
     def _exec_eq_decl(self, stmt: ast.EqDecl) -> None:
@@ -1799,6 +1825,9 @@ class GAMSRuntime:
                     symbol.domain, symbol.implicit_domains, [key for key, _, _, _ in data], item.line)
             self.ev.infer_domain(symbol, len(data[0][0]))
             symbol.always_scalar = not symbol.domain
+        if getattr(symbol, "discrete", False) and {"prior", "scale"} <= {attr for _, attr, _, _ in data}:
+            raise EvaluationError(
+                f"{symbol.name!r} is binary or integer, so it has a priority (.prior) and no scale factor (.scale)", item.line)
         for key, attr, value, line in data:
             self._validate_key(symbol.name, symbol.domain, key, line, is_scalar=not symbol.domain)
             if math.isnan(value):
@@ -1815,6 +1844,10 @@ class GAMSRuntime:
                     if not symbol.has_result(name, key):
                         values.reset(key)
         for key, attr, value, line in data:
+            if attr == "scale" and isinstance(symbol, VarSymbol):
+                symbol.check_scale([(key, value)], line)
+            elif attr == "prior":
+                attr = symbol.attribute(attr, line)
             for name in ("lo", "up", "l") if attr == "fx" else (attr,):
                 if isinstance(symbol, EqSymbol) and symbol.has_result(name, key):
                     continue
@@ -2592,9 +2625,10 @@ class GAMSRuntime:
         if attr in DERIVED_ATTRS:
             keys = dict.fromkeys(k for values in symbol.fields() for k in values) if symbol.domain else [()]
             return {k: symbol.derived(attr, k) for k in keys}
-        if (attr or "l") not in FIELD_NAMES:
+        name = symbol.attribute(attr or "l", line)
+        if name not in FIELD_NAMES:
             raise EvaluationError(f"Unknown attribute '.{attr}' on {symbol.name!r}", line)
-        values = getattr(symbol, FIELD_NAMES[attr or "l"])
+        values = getattr(symbol, FIELD_NAMES[name])
         if symbol.domain:
             return values
         return {(): symbol.bounds(())[attr == "up"] if attr in ("lo", "up") else values[()]}
@@ -2610,7 +2644,7 @@ class GAMSRuntime:
             low, up = symbol.lower.base, symbol.upper.base
             if kind == "EQUATION":
                 low, up = equation_bounds(symbol.type_letter)
-            default = {"lo": low, "up": up, "scale": 1.0, "fx": None}.get(attr or "l", 0.0)
+            default = {"lo": low, "up": up, "scale": 1.0, "prior": 1.0, "fx": None}.get(attr or "l", 0.0)
             if attr in DERIVED_ATTRS:  # of a record without any assignment
                 default = symbol.derive(attr, 0.0, low, up)
             if attr == "fx" and name in ctx.vars:
@@ -2717,17 +2751,18 @@ class GAMSRuntime:
             if math.isfinite(up) and init_val > up:
                 init_val = up
             col = len(var_list)
+            relaxed = vsym.discrete and vsym.scale[key] == math.inf  # .prior = inf
             var_list.append(
                 VariableIR(
                     col=col,
                     symbol=vsym.name,
                     indices=key,
-                    var_type=vsym.var_type,
+                    var_type=VarType.POSITIVE if relaxed else vsym.var_type,
                     lower=lo,
                     upper=up,
                     initial=init_val,
                     description=vsym.description,
-                    scale=vsym.scale[key],
+                    scale=1.0 if relaxed else vsym.scale[key],
                 )
             )
             vsym.columns[key] = col

@@ -1065,7 +1065,8 @@ class AttributeDataTests(Case):
         self.refused(head + "Variable Table x(i)\n   l   red\na  1   2;", "attribute", "red", line=4)
         self.refused(head + "Variable x(i);\nTable x(i,i)\n   a\na  1;", "'x' is declared as one", "attributes")
         self.refused(head + "Variable x(i) /\na.l 1\nc.l 3 /;", "Domain violation", "'c'", line=4)
-        self.refused("Integer Variable b / prior 2 /;", ".prior", line=1)
+        self.refused("Variable b / prior 2 /;", ".prior", "binary and integer", line=1)
+        self.refused("Equation e / prior 2 /;", "attribute", "equation", line=1)
 
     def test_uel_not_supported(self):
         self.refused("Set i /a,b/; Parameter r(i); r(i)=i.uel;", ".uel")
