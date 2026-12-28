@@ -174,10 +174,11 @@ def unresolved(checks: _Checks, x: list[float]) -> _Checks:
     def remaining() -> _Checks:
         with np.errstate(all="ignore"):
             bounds = batch.evaluate(roots)
+        same = x == batch.values[:len(x)]  # a node of the user's own may have changed the point
         for eq, left, right, (lo, hi) in zip(rows, lower, upper, bounds, strict=True):
             if left is None:
                 yield eq, None
-            elif not (left <= lo and hi <= right):
+            elif not (same and left <= lo and hi <= right):
                 yield eq, (left, right)
 
     for eq, limits in checks:

@@ -18,6 +18,21 @@ except ImportError:
 
 @unittest.skipIf(np is None, "NumPy is optional")
 class BulkCNSTests(unittest.TestCase):
+    def test_node_that_changes_the_point_leaves_all_rows_to_the_scalar_check(self):
+        class Change(NLVar):
+            def _forward(self, x, values):
+                x[999] = 2.0
+                return super()._forward(x, values)
+
+        rt = GAMSRuntime()
+        rt.run_source("Set i /i1*i1000/; Variable x(i); Equation e(i); e(i).. x(i) =e= 1; Model m /all/;")
+        problem = rt.instantiate_model("m", "cns")
+        first = problem.equations[0]
+        first.nl_node = Change(0)
+        first.nl_eval, first.is_linear = first.nl_node.eval_and_grad, False
+        self.assertEqual(ir.complementarity_failures(problem, [1.0] * 1000),
+                         [(1.0, "Equation e(i1000) is violated by 1.000e+00")])
+
     def test_batch_uses_this_years_rows_and_values(self):
         from opengams.lang import enclosure
 
