@@ -8,6 +8,7 @@ Zero third-party dependencies.
 from __future__ import annotations
 
 from fractions import Fraction
+from dataclasses import replace
 import math
 import time
 from typing import Callable, Optional
@@ -1097,30 +1098,122 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
         )
 
 
-def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], float]]) -> list[float]:
+def _center_objective(problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]) -> SolveResult:
+    """Remove a large additive constant before comparing objectives. Subtracting it after evaluation loses the gain."""
+    if not any(eq.nl_node is not None and math.ulp(eq.level_shift - eq.rhs) > 1e-6 for eq in problem.equations):
+        return solve(problem)
+    row, coef, rest = _find_eliminable_obj_eq(problem)
+    if row is None or rest is None:
+        return solve(problem)
+    eq = problem.equations[row]
+    shift = eq.level_shift - eq.rhs
+    if math.ulp(shift) <= 1e-6:
+        return solve(problem)
+    node = _without_constant(eq.nl_node)
+    equations = list(problem.equations)
+    equations[row] = replace(eq, nl_node=node, nl_eval=node.eval_and_grad, exact=None, level_shift=0.0, rhs=0.0)
+    result = solve(replace(problem, equations=equations))
+    if result.primal:
+        col = problem.objective_col
+        result.primal[col] -= shift / coef
+        result.objective_value = result.primal[col]
+        if result.equation_levels:
+            result.equation_levels[row] = eq.eval_residual(result.primal)[0] + eq.rhs
+    return result
+
+
+def _without_constant(root: NLNode) -> NLNode:
+    """Drop additive constants, keeping those inside functions and products intact."""
+    centered: dict[int, NLNode] = {}
+    for node in root._post_order():
+        if isinstance(node, NLConst):
+            node0: NLNode = NLConst(0.0)
+        elif type(node) is NLBinOp and node.op in ("+", "-"):
+            node0 = NLBinOp(node.op, centered[id(node.left)], centered[id(node.right)])
+        elif type(node) is NLUnaryOp and node.op == "-":
+            node0 = NLUnaryOp("-", centered[id(node.arg)])
+        else:
+            node0 = node
+        centered[id(node)] = node0
+    return centered[id(root)]
+
+
+def _nearby_slopes(eq: EquationIR, x: list[float], problem: OptimizationProblem, step: float, uneven: bool = True) -> dict[int, float]:
+    """Look within the domain, shrinking the step when both signs leave it."""
+    while step > math.ulp(1.0):
+        for direction in (step, -step):
+            point = [min(max(value + direction * (1.0 + 0.618 * v.col % 1.0 if uneven else 1.0) * max(1.0, abs(value)), v.lower), v.upper)
+                     for value, v in zip(x, problem.variables)]
+            try:
+                if point != x:
+                    return eq.all_slopes(point)
+            except (EvaluationError, OverflowError, ValueError):
+                pass
+        step *= 0.1
+    return {}
+
+
+def _least_residual(residual: list[float], rows: list[tuple[dict[int, float], float]],
+                    corrections: Optional[list[float]] = None) -> list[float]:
     """The residual less the best combination of the rows, by conjugate gradients.
 
-    Each row has a limit for its factor. If the best combination exceeds one, the residual is returned as it is.
+    When fitting new prices, enforce their signs. For existing prices, keep the original limits on corrections.
     """
     tops = [max(map(abs, row.values()), default=0.0) or 1.0 for row, _ in rows]
     scaled = [{j: a / top for j, a in row.items()} for (row, _), top in zip(rows, tops)]
-    r, factors = list(residual), [0.0] * len(rows)
+    r, factors = _least_squares(residual, scaled)
+    if corrections is None:
+        return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
+    if any(f > limit * top for f, (_, limit), top in zip(factors, rows, tops)):
+        # Dependent active rows can have many fits. Find one with nonpositive inequality multipliers.
+        free = [i for i, (_, limit) in enumerate(rows) if math.isinf(limit)]
+        factors = [0.0] * len(rows)
+        for _ in range(3 * len(rows)):
+            r, trial = _least_squares(residual, [scaled[i] for i in free])
+            blocked = [(factors[i] / (factors[i] - f), i) for i, f in zip(free, trial) if rows[i][1] == 0 and f > 0]
+            if blocked:
+                step, stop = min(blocked)
+                for i, f in zip(free, trial):
+                    factors[i] = min(rows[i][1], factors[i] + step * (f - factors[i]))
+                factors[stop] = 0.0
+                free.remove(stop)
+                continue
+            for i, f in zip(free, trial):
+                factors[i] = f
+            slope, enter = min(((sum(a * r[j] for j, a in row.items()), i)
+                                for i, row in enumerate(scaled) if i not in free), default=(0.0, -1))
+            if slope >= 0 or slope * slope <= 1e-20:
+                break
+            free.append(enter)
+        else:
+            return residual
+    if not all(math.isfinite(f) and f <= limit * top for f, (_, limit), top in zip(factors, rows, tops)):
+        return residual
+    corrections.extend(f / top for f, top in zip(factors, tops))
+    return r
+
+
+def _least_squares(residual: list[float], scaled: list[dict[int, float]]) -> tuple[list[float], list[float]]:
+    r, factors = list(residual), [0.0] * len(scaled)
     slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
     direction, square = slopes, sum(s * s for s in slopes)
-    for _ in range(2 * len(rows)):
+    for _ in range(2 * len(scaled)):
         if square <= 1e-20:
             break
         change = [0.0] * len(r)
         for d, row in zip(direction, scaled):
             for j, a in row.items():
                 change[j] += d * a
-        step = square / sum(c * c for c in change)
+        norm = sum(c * c for c in change)
+        if not norm or not math.isfinite(norm):
+            break
+        step = square / norm
         r = [value - step * c for value, c in zip(r, change)]
         factors = [f + step * d for f, d in zip(factors, direction)]
         slopes = [sum(a * r[j] for j, a in row.items()) for row in scaled]
         last, square = square, sum(s * s for s in slopes)
         direction = [s + square / last * d for s, d in zip(slopes, direction)]
-    return r if all(abs(f) <= limit * top for f, (_, limit), top in zip(factors, rows, tops)) else residual
+    return r, factors
 
 
 def _estimate_constraint_scale(

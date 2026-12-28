@@ -1187,9 +1187,8 @@ class TestReAuditLanguageADAndExporters(unittest.TestCase):
             "f.. z =e= 1e14 + log(x); c.. x =l= 1e10; "
             "Model m /all/; Solve m using NLP maximizing z;"
         )
-        # IPOPT cannot tell points apart in an objective of 1e14, and auglag leaves the marginal at 0: both may refuse
         r_act = c_act.solves[0].result
-        self.assertIn(r_act.model_status, (ModelStatus.LOCALLY_OPTIMAL, ModelStatus.INTERMEDIATE_NONOPTIMAL), r_act.message)
+        self.assertEqual(r_act.model_status, ModelStatus.LOCALLY_OPTIMAL, r_act.message)
         self.assertAlmostEqual(r_act.objective_value, 1e14 + math.log(1e10), delta=1e-1)
 
 

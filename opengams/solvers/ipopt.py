@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from typing import Any, Iterator, Optional
 
-from opengams.errors import EvaluationError, OpenGAMSError
+from opengams.errors import EvaluationError, OpenGAMSError, SolverError
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
@@ -43,7 +43,7 @@ from opengams.solvers._ipopt_capi import (
 )
 from opengams.solvers.base import InterruptibleLock, SolverBackend, import_in_thread, interruptible, remaining
 from opengams.solvers.mcp import mcp_result, start_point
-from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq
+from opengams.solvers.nlp import AugmentedLagrangianNLPSolver, _find_eliminable_obj_eq, _nearby_slopes
 
 __all__ = ["IPOPTSolver", "ipopt_backend_info"]
 
@@ -227,7 +227,23 @@ class _Attempt:
 
     result: SolveResult
     tiny_steps: bool = False  # the main run itself stopped on them, so no point was judged
-    rejected: bool = False  # the descent check turned a point down, which must not get a second chance
+
+
+# Nested retries and solver fallbacks all exclude equation compilation from reslim.
+_compiled = ContextVar("compiled_seconds", default=0.0)
+
+
+class SolveTimer:
+    def __init__(self) -> None:
+        self.started = time.perf_counter()
+        self.compiled = _compiled.get()
+        self.discarded = 0  # iterations of a refinement that led to nothing
+
+    def remaining(self, problem: OptimizationProblem, iterations: int) -> Optional[OptimizationProblem]:
+        return remaining(problem, self.started + (_compiled.get() - self.compiled), iterations)
+
+    def deadline(self, problem: OptimizationProblem) -> float:
+        return self.started + (_compiled.get() - self.compiled) + float(problem.options.get("reslim", 60.0))  # type: ignore[arg-type]
 
 
 class _Session:
@@ -244,7 +260,15 @@ class _Session:
         self.iterations = 0
         self.found_descent = False  # from a point that the descent check was asked to confirm
         self.weak = False  # the point judged last has directions of no clear curvature
-        self.system = CompiledNLSystem(problem)
+        started = time.perf_counter()
+        try:
+            self.system = CompiledNLSystem(problem)
+        except MemoryError as exc:
+            raise SolverError("Not enough memory to compile IPOPT derivatives. A product over many variables "
+                              "can have a dense Hessian. Split it into smaller products with auxiliary equations.") from exc
+        elapsed = time.perf_counter() - started
+        self.deadline += elapsed
+        _compiled.set(_compiled.get() + elapsed)
         senses = [eq.sense for eq in self.system.rows]
         self.lb = np.array([v.lower for v in problem.variables])
         self.ub = np.array([v.upper for v in problem.variables])
@@ -934,7 +958,10 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
         try:
             grad = eq.all_slopes(point)
         except (EvaluationError, OverflowError, ValueError):
-            continue
+            if point is not nearby or not 0 < size < _TINY_OBJECTIVE:
+                continue
+            # At a warm start, the only nonstationary sample can be outside the domain.
+            grad = _nearby_slopes(eq, x, problem, 0.01)
         size = max(size, max((abs(grad.get(j, 0.0) / coef) * max(1.0, abs(point[j])) for j in free), default=0.0))
     if not 1e-100 < size < _TINY_OBJECTIVE:
         return None
@@ -952,6 +979,16 @@ def _scaled_objective(problem: OptimizationProblem, x: list[float]) -> Optional[
     ]
     rows = [eq if other.row == row else other for other in problem.equations]
     return replace(problem, variables=variables, equations=rows), row, factor
+
+
+def _restore_objective(problem: OptimizationProblem, result: SolveResult, row: int, factor: float) -> None:
+    col = problem.objective_col
+    result.primal[col] /= factor
+    result.objective_value = result.primal[col]
+    result.equation_levels = [_equation_level(eq, result.primal) for eq in problem.equations]
+    result.duals = [lam if i == row else lam / factor for i, lam in enumerate(result.duals)]
+    # The objective variable and its bounds are scaled like the objective, so its own marginal is not
+    result.reduced_costs = [rc if j == col else rc / factor for j, rc in enumerate(result.reduced_costs)]
 
 
 def _variable_sizes(problem: OptimizationProblem, x: list[float]) -> dict[int, float]:
@@ -984,13 +1021,13 @@ def _in_units(problem: OptimizationProblem, x: list[float], sizes: dict[int, flo
 
 
 def recheck_minimum(
-    problem: OptimizationProblem, first: SolveResult, result: SolveResult, started: float
+    problem: OptimizationProblem, first: SolveResult, result: SolveResult, timer: SolveTimer
 ) -> tuple[bool, bool]:
     """Whether the descent check, in the model's own variables, confirms an optimum found in another way, and whether
     it turned it down for a descent. It takes from what is left of the limits, and its iterations are added to first."""
     import numpy as np
 
-    left = remaining(problem, started, first.iterations)
+    left = timer.remaining(problem, first.iterations)
     if left is None:
         return False, False
     sign = 1.0 if problem.sense == ObjSense.MIN else -1.0
@@ -1044,7 +1081,7 @@ class IPOPTSolver(SolverBackend):
 
     def _solve_equations(self, problem: OptimizationProblem, row: EquationIR) -> SolveResult:
         """With a constant objective only the equations matter, and without the objective IPOPT converges more reliably."""
-        started = time.perf_counter()
+        timer = SolveTimer()
         equations = replace(problem, problem_type=ProblemType.CNS, objective_col=-1, objective_var="")
         limit = int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
         retry = limit >= 1000  # Leave room to restart the usual search.
@@ -1055,7 +1092,7 @@ class IPOPTSolver(SolverBackend):
             if result.iterations >= 50:
                 attempts.append({})  # The first attempt was cut short. Give it the rest if needed.
             for changes in attempts:
-                left = remaining(equations, started, result.iterations)
+                left = timer.remaining(equations, result.iterations)
                 if left is None:
                     break
                 other = self._solve_in_units(replace(left, options={**left.options, **changes})).result
@@ -1063,7 +1100,7 @@ class IPOPTSolver(SolverBackend):
                 result = other
                 if result.is_optimal:
                     break
-            result.solve_time = time.perf_counter() - started
+            result.solve_time = time.perf_counter() - timer.started
         if result.primal:
             result.objective_value = result.primal[problem.objective_col]
         if result.is_optimal:
@@ -1073,12 +1110,12 @@ class IPOPTSolver(SolverBackend):
             result.reduced_costs = [0.0 if v.col == problem.objective_col else -dual * row.linear_coeffs.get(v.col, 0.0)
                                     for v in problem.variables]
             return result
-        left = remaining(problem, started, result.iterations)
+        left = timer.remaining(problem, result.iterations)
         if left is None:
             return result
         second = without_large_offsets(left, self._solve_in_scale)
         second.iterations = result.iterations = result.iterations + second.iterations
-        second.solve_time = result.solve_time = time.perf_counter() - started
+        second.solve_time = result.solve_time = time.perf_counter() - timer.started
         return result if result.model_status == ModelStatus.LOCALLY_INFEASIBLE and not second.is_optimal else second
 
     def _solve_in_scale(self, problem: OptimizationProblem) -> SolveResult:
@@ -1086,52 +1123,57 @@ class IPOPTSolver(SolverBackend):
 
         Not after an infeasible or unbounded verdict, nor after the descent check rejected a point.
         """
-        started = time.perf_counter()
+        timer = SolveTimer()
         attempt = self._solve_in_units(problem)
         first = attempt.result
         definite = first.model_status in (ModelStatus.UNBOUNDED, ModelStatus.LOCALLY_INFEASIBLE)
-        if definite or attempt.rejected or not first.primal:
+        if definite or first.rejected or not first.primal:
             return first
         scaled = _scaled_objective(problem, first.primal)
         if scaled is None:
             return first
         model, row, factor = scaled
-        left = remaining(model, started, first.iterations)
+        left = timer.remaining(model, first.iterations)
         why = "nothing is left of iterlim or reslim"
-        if left is not None:
+        if left is None:
+            first.solve_status = (SolveStatus.ITERATION_INTERRUPT
+                                  if first.iterations >= int(problem.options.get("iterlim", 100000))  # type: ignore[call-overload]
+                                  else SolveStatus.RESOURCE_INTERRUPT)
+        else:
             result = self._solve_in_units(left).result
             result.iterations = first.iterations = first.iterations + result.iterations
-            result.solve_time = first.solve_time = time.perf_counter() - started
+            result.solve_time = first.solve_time = time.perf_counter() - timer.started
             why = result.message
+            if result.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT):
+                first.solve_status = result.solve_status
             if result.is_optimal or result.model_status == ModelStatus.UNBOUNDED:
                 result.message += f"; objective scaled by {factor:.0e}"
                 if result.primal:
-                    col = problem.objective_col
-                    result.primal[col] /= factor
-                    result.objective_value = result.primal[col]
-                    result.equation_levels = [_equation_level(eq, result.primal) for eq in problem.equations]
-                    result.duals = [lam if i == row else lam / factor for i, lam in enumerate(result.duals)]
-                    # The objective variable and its bounds are scaled like the objective, so its own marginal is not
-                    result.reduced_costs = [rc if j == col else rc / factor for j, rc in enumerate(result.reduced_costs)]
+                    _restore_objective(problem, result, row, factor)
                 return result
         if first.is_optimal:
-            first.solve_status, first.model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
+            if first.solve_status == SolveStatus.NORMAL_COMPLETION:
+                first.solve_status = SolveStatus.TERMINATED_BY_SOLVER
+            first.model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
         first.message += f"; the objective is too small for the solver tolerances, and it was not solved scaled by {factor:.0e}: {why}"
         return first
 
     def _solve_in_units(self, problem: OptimizationProblem) -> _Attempt:
         """After IPOPT's steps became too small, as with values in units of 1e6, solve once more counted by their size."""
-        started = time.perf_counter()
+        timer = SolveTimer()
         attempt = self._solve(problem)
         first = attempt.result
         sizes = _variable_sizes(problem, first.primal) if attempt.tiny_steps and first.primal else {}
-        left = remaining(_in_units(problem, first.primal, sizes), started, first.iterations) if sizes else None
+        left = timer.remaining(_in_units(problem, first.primal, sizes), first.iterations) if sizes else None
         if left is None:
             return attempt
         second = self._solve(left)
         result = second.result
         first.iterations += result.iterations
-        attempt.rejected = second.rejected
+        first.rejected = result.rejected
+        if result.solve_status in (SolveStatus.ITERATION_INTERRUPT, SolveStatus.RESOURCE_INTERRUPT):
+            first.solve_status = result.solve_status
+            first.message += f"; retry in other units: {result.message}"
         if result.is_optimal and result.primal:
             # Judged as written, not as rewritten
             result.primal = x = [min(max(value * sizes.get(v.col, 1.0), v.lower), v.upper)
@@ -1140,15 +1182,15 @@ class IPOPTSolver(SolverBackend):
             confirmed = verify_primal_feasibility(problem, x, feas_tol=1e-6)[0]
             if confirmed and problem.problem_type != ProblemType.CNS:
                 result.objective_value = x[problem.objective_col]
-                confirmed = recheck_minimum(problem, first, result, started)[0]
+                confirmed = recheck_minimum(problem, first, result, timer)[0]
             if confirmed:
                 result.equation_levels = [_equation_level(eq, x) for eq in problem.equations]
                 result.iterations = first.iterations
-                result.solve_time = time.perf_counter() - started
+                result.solve_time = time.perf_counter() - timer.started
                 result.message += "; variables counted in units of their size"
                 return _Attempt(result)
-            attempt.rejected = True
-        first.solve_time = time.perf_counter() - started
+            first.rejected = True
+        first.solve_time = time.perf_counter() - timer.started
         return attempt
 
     def _solve(self, problem: OptimizationProblem) -> _Attempt:
@@ -1199,6 +1241,9 @@ class IPOPTSolver(SolverBackend):
         elif not is_cns and (doubt or run.status == _DIVERGING) and self._is_proven_unbounded(session):
             solve_status, model_status = SolveStatus.NORMAL_COMPLETION, ModelStatus.UNBOUNDED
             message += "; unboundedness proven by auglag"
+        elif doubt and (session.iterations >= session.iterlim or time.perf_counter() >= deadline):
+            solve_status = SolveStatus.ITERATION_INTERRUPT if session.iterations >= session.iterlim else SolveStatus.RESOURCE_INTERRUPT
+            model_status = ModelStatus.INTERMEDIATE_NONOPTIMAL
         elif doubt:
             solve_status, model_status = SolveStatus.TERMINATED_BY_SOLVER, ModelStatus.INTERMEDIATE_NONOPTIMAL
         else:
@@ -1228,7 +1273,8 @@ class IPOPTSolver(SolverBackend):
         result.solve_time = time.perf_counter() - t0
         if tiny_steps:
             result.message += "; the values differ by many orders of magnitude: state the model in other units"
-        return _Attempt(result, tiny_steps, session.found_descent and not certified)
+        result.rejected = session.found_descent and not certified
+        return _Attempt(result, tiny_steps)
 
     def _solve_mcp(self, problem: OptimizationProblem, t0: float) -> SolveResult:
         """Minimize the complementarity gap, then solve the equations that remain with the variables at a bound fixed.
@@ -1248,6 +1294,7 @@ class IPOPTSolver(SolverBackend):
         while True:
             model, start = (subproblem, points[-1]) if subproblem else _gap_problem(problem, x)
             session = _Session(model, deadline)
+            deadline = session.deadline
             session.iterations = iterations
             if not len(session.system.jac_rows):
                 break  # constants only, which IPOPT refuses

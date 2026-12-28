@@ -308,6 +308,7 @@ class SolveResult:
     best_bound: Optional[float] = None  # on the objective value, from a search over discrete variables
     message: str = ""
     degenerate: bool = False  # a local optimum with directions of no clear curvature, along which descent was only sampled
+    rejected: bool = False  # a descent check ruled this point out, even if another check is inconclusive
 
     @property
     def is_optimal(self) -> bool:
@@ -683,6 +684,74 @@ def _solves_square(problem: OptimizationProblem, x: Sequence[float]) -> bool:
                 if exact is None or abs(value - exact) > 1e-12 * _largest_term(eq, grad, nearby):  # more than rounding
                     return False
             except (OpenGAMSError, ArithmeticError, ValueError):
+                return False
+    return True
+
+
+def _violation(sense: EqSense, residual: float) -> float:
+    if sense == EqSense.EQ:
+        return abs(residual)
+    return max(0.0, residual if sense == EqSense.LE else -residual)
+
+
+def _written_residual(eq: EquationIR, x: Sequence[float]) -> Optional[float]:
+    interval = residual_interval(eq, x)
+    value = middle(interval)
+    # Directed rounding can leave a tiny asymmetric interval around an exact zero.
+    if interval[0] <= 0 <= interval[1] and value is not None and abs(value) <= 2.0**-49 and _float_residual(eq, x) == 0:
+        return 0.0
+    return value
+
+
+def _rounds_to_solution(problem: OptimizationProblem, eq: EquationIR, x: Sequence[float], residual: float,
+                        objective: int) -> bool:
+    """Can one last-digit correction explain this residual without borrowing slack from other rows?"""
+    columns = [problem.objective_col] if eq.row == objective else eq.all_slopes(list(x))
+    for j in columns:
+        v = problem.variables[j]
+        trial = list(x)
+        for bound in (v.lower, v.upper):
+            trial[j] = math.nextafter(x[j], bound)
+            if trial[j] == x[j]:
+                continue
+            other = _written_residual(eq, trial)
+            if other is None or (other > 0) == (residual > 0) or abs(other) < abs(residual):
+                continue
+            if eq.row == objective:
+                return True
+            # A shared variable must round the same way in every equation that pins it.
+            for row in problem.equations:
+                if row is eq or row.row == objective or row.sense == EqSense.FREE:
+                    continue
+                before, after = _written_residual(row, x), _written_residual(row, trial)
+                if before is None or after is None:
+                    break
+                if before == after or not (_violation(row.sense, before) or _violation(row.sense, after)):
+                    continue
+                if before / residual != after / other:
+                    break
+            else:
+                return True
+    return False
+
+
+def no_less_feasible(problem: OptimizationProblem, x: Sequence[float], trial: Sequence[float],
+                     objective: int) -> bool:
+    """Compare absolute violations of the written rows, independently of the solver's scaling."""
+    for v, old, new in zip(problem.variables, x, trial):
+        if not math.isfinite(new) or not min(v.lower, old) <= new <= max(v.upper, old):
+            return False
+    for eq in problem.equations:
+        if eq.sense == EqSense.FREE:
+            continue
+        new = _written_residual(eq, trial)
+        if new is None:
+            return False
+        error = _violation(eq.sense, new)
+        if error:
+            old = _written_residual(eq, x)
+            if old is None or (error > _violation(eq.sense, old) and
+                               not _rounds_to_solution(problem, eq, trial, new, objective)):
                 return False
     return True
 
