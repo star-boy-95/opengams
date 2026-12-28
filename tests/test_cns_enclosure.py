@@ -49,6 +49,7 @@ class CNSEnclosureTests(unittest.TestCase):
                     for record, expected in zip(records, (22, 22 + delta)):
                         self.assertEqual(record.result.model_status, ir.ModelStatus.SOLVED)
                         row, = record.problem.equations
+                        self.assertIsNotNone(row.exact())
                         self.assertEqual(ir.residual_interval(row, [0.0]), (-expected, -expected))
                         self.assertAlmostEqual(record.result.primal[0], expected)
 

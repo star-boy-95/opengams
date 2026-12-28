@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-- A year of a large CNS model in a loop, as in MANAGE, takes about a third less time. The results are the same, and memory use grows by less than 10%.
+- Large CNS models in a loop, as in MANAGE, run faster: the whole Ghana suite with `-j 2` takes 5 min 22 s instead of 7 min 7 s on a Linux server, with the same numbers. The `opengams` command frees unused memory less often, so small models in long loops can need some megabytes more.
 
 ## [0.5.1] - 2026-12-28
 
