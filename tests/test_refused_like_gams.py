@@ -122,12 +122,42 @@ class NoDataTests(Case):
                 self.refused(f"Set i /a/; Parameter p(i) /a 1/; Scalar r;\n{statement}\n$onMulti\nSet i /b/;",
                              "Domain violation", "'b'", "error 170", line=2)
 
+    def test_model_matches_must_be_declared_before_the_list(self):
+        for assignment in ("", "x.l=1;"):
+            for entry in ("e.x", "-e.x"):
+                self.refused(f"Variable x; {assignment}\nModel m /{entry}/;\nEquation e; e..x=e=7; solve m using mcp;",
+                             "'e'", "not a declared equation", line=2)
+            self.refused(f"Variable x; Equation e; e..x=g=1;\n{assignment}\nModel m /e.y/;\nVariable y;",
+                         "'y'", "not a variable", line=3)
+
+    def test_plain_model_entries_keep_forward_declarations(self):
+        for entry in ("e", "all - e"):
+            self.run_source(f"Variable x; x.l=1; Model m /{entry}/; Equation e; e..x=e=7;")
+
+    def test_forward_names_in_options_and_output(self):
+        self.refused("Scalar r;\noption q:3;\nScalar q /1/;", "'q'", "error 140", line=2)
+        self.refused("Set i /a/, k(*,*);\noption k(i:j);\nSet j /b/;", "'j'", "error 140", line=2)
+        self.refused("Scalar r;\nput f 'hello';\nFile f /out.txt/;", "'f'", "error 140", line=2)
+        self.refused("Scalar r;\nr=m.modelstat;\nModel m /all/;", "'m'", "error 140", line=2)
+
     def test_order_of_references_and_declarations(self):
         self.refused("Scalar q,r;\nr=q;\nScalar q /5/;", "error 141", line=2)
         self.refused("Variable x;\nx.l=3;\nSet i /a/; Variable x(i);", "changes its dimension", line=3)
         self.refused("Set i /a/; Parameter p(i) /a 1/; Variable x; Equation e;\n"
                      "e.. x=e=p('b'); Model m /all/; solve m using lp min x;\n$onMulti\nSet i /b/;",
                      "error 170", line=2)
+
+    def test_literal_after_multidimensional_index(self):
+        self.refused("Set i/a,b/, j/c,d/, k/x,y/, map(i,j)/a.c/; Parameter p(i,j,k)/a.c.x 7/; Scalar r;\n"
+                     "r=sum(map,p(map,'bad'));\n$onMulti\nSet k/bad/;", "error 170", "'bad'", line=2)
+
+    def test_labels_after_runtime_set_changes(self):
+        head = "Set u /a,b/, i(u), s(u) /a/; Parameter p(i); "
+        for change in ("i(u)=yes;", "loop(u, i(u)=yes;);", "option i<s;", "option s>=i;", "option i(s);"):
+            with self.subTest(change=change):
+                self.assertEqual(self.values(head + change + " p('a')=5;", "p"), {("a",): 5})
+        for option in ("clear", "kill"):
+            self.refused("Set i /a/; Parameter p(i);\n" + f"option {option}=i;\np('a')=5;", "Domain violation", line=3)
 
     def test_comma_in_the_text(self):
         self.refused("Scalar price of steel, in dollars / 5 /, b;\nb = price;", "'price'", "comma")
@@ -1083,6 +1113,14 @@ class EmbeddedCodeTests(Case):
 
     def run_source(self, source, **options):
         return super().run_source(source, allow_exec=True, **options)
+
+    def test_implicit_set_outputs_change_the_domain(self):
+        for declaration in ("i(u)", "i(*)", "i /x/"):
+            for end in ("endEmbeddedCode", "pauseEmbeddedCode"):
+                source = (f"Set u /a,b/; Set {declaration}; Parameter p(i);\nembeddedCode Python:\n"
+                          f"gams.set('i', ['a','b'])\n{end}\np('a')=5;")
+                with self.subTest(declaration=declaration, end=end):
+                    self.assertEqual(self.values(source, "p"), {("a",): 5})
 
     def test_execution_time_output_cannot_define_its_domain(self):
         for outputs in ("", "q", "q p"):

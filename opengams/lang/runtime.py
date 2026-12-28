@@ -1531,11 +1531,13 @@ class GAMSRuntime:
     def _apply_overrides(self, program: ast.Program) -> None:
         """Apply scenario inputs once, over the complete compile-time records."""
         declared = {}
+        loaded = {load.name for load in program.loads}
         for stmt in program.statements:
-            if isinstance(stmt, ast.TableDecl):
-                declared[stmt.name] = stmt
-            elif isinstance(stmt, (ast.ParamDecl, ast.ScalarDecl)):
-                declared.update((item.name, item) for item in stmt.items)
+            if isinstance(stmt, (ast.TableDecl, ast.ParamDecl, ast.ScalarDecl)):
+                for item in (stmt,) if isinstance(stmt, ast.TableDecl) else stmt.items:
+                    # A bare redeclaration in a later run preserves the previous run's assignments.
+                    if item.has_data or item.name in loaded or item.name not in self.ctx.applied_overrides:
+                        declared[item.name] = item
         for name, value in self.param_overrides.items():
             if name not in declared:
                 continue
@@ -1997,12 +1999,8 @@ class GAMSRuntime:
 
     def _model_match(self, equation: str, variables: tuple[str, ...], flipped: bool, line: int) -> Match:
         """Check the symbols of `equation.variable` in a model list; the labels are matched at the solve."""
-        if equation not in self.ctx.eqs:
-            raise EvaluationError(f"{equation!r} is matched with a variable, but is not a declared equation", line)
         esym = self.ctx.eqs[equation]
         for name in variables:
-            if name not in self.ctx.vars:
-                raise EvaluationError(f"Equation {equation!r} is matched with {name!r}, which is not a variable", line)
             vsym = self.ctx.vars[name]
             known = all(s.domain or s.always_scalar for s in (esym, vsym))
             if known and self.ctx.dimension(esym.domain) != self.ctx.dimension(vsym.domain):

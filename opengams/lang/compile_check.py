@@ -321,6 +321,12 @@ class Checker:
             for n, entry in enumerate(item.equations):
                 name, remove = entry.lstrip("-"), entry.startswith("-") and n not in item.pairs
                 symbol = self.symbols.get(name)
+                if n in item.pairs:
+                    if symbol is None or symbol.kind != "equation":
+                        raise EvaluationError(f"{name!r} is matched with a variable, but is not a declared equation", item.line)
+                    for variable in item.pairs[n]:
+                        if variable not in self.symbols or self.symbols[variable].kind != "variable":
+                            raise EvaluationError(f"Equation {name!r} is matched with {variable!r}, which is not a variable", item.line)
                 if name == "all" and (symbol is None or symbol.kind != "equation"):
                     names = [n for n, s in self.symbols.items() if s.kind == "equation"]
                 elif name in self.models and (symbol is None or symbol.kind != "equation"):
@@ -462,14 +468,19 @@ class Checker:
 
     def _PutStmt(self, stmt: ast.PutStmt) -> None:
         self.expression(stmt.cond)
-        for _, items in stmt.files:
+        self.expression(stmt.utility, bare=True)
+        for name, items in stmt.files:
+            if name:
+                self._visible(name, stmt.line)
             for item in items:
                 for expr in (item.expr, item.width, item.decimals):
                     self.expression(expr, bare=True)
 
     def _OptionStmt(self, stmt: ast.OptionStmt) -> None:
         for name, kind, value in stmt.items:
-            if kind == "project":
+            if kind == "format":
+                self._visible(name, stmt.line)
+            elif kind == "project":
                 self._visible(name, stmt.line)
                 self._visible(value[1], stmt.line)
                 # "<" and "<=" project onto the left side, ">" stores permutations there
@@ -477,6 +488,10 @@ class Checker:
             elif kind == "match" or name in ("clear", "kill") and isinstance(value, str):
                 target = name if kind == "match" else value.lower().partition(".")[0]
                 self._visible(target, stmt.line)
+                if kind == "match":
+                    for group in value:
+                        for index in group:
+                            self._visible(index, stmt.line)
                 if target in self.symbols or target in self.aliases:
                     self._assigned(target, stmt.line)
                     if kind != "match" and "." not in value:
@@ -524,6 +539,9 @@ class Checker:
     def _EmbeddedCodeStmt(self, stmt: ast.EmbeddedCodeStmt) -> None:
         if stmt.block is None:
             return
+        # Python can construct output names dynamically. Connect can write an entire
+        # container. Only execution can check subsequent labels against those sets.
+        self.changed_sets.update(name for name, symbol in self.symbols.items() if symbol.kind == "set")
         # Implicit outputs can supply the domain of a listed output.
         body = stmt.block.body.lower()
         for name in body.replace("'", " ").replace('"', " ").split():
@@ -678,7 +696,10 @@ class Checker:
         if symbol is None or symbol.domain is None or not ref.indices and (not symbol.domain or bare or symbol.kind == "set"):
             return
         found: list[tuple[list[str], str]] = []  # per position the sets that restrict it, and the index as written
+        literals = []
         for arg in ref.indices:
+            if isinstance(arg.expr, ast.StringLit):
+                literals.append((len(found), arg.expr.value))
             here = self._restricted(arg)
             if here is None:
                 return
@@ -691,12 +712,10 @@ class Checker:
                 + (f". It is declared as {written}" if declared else ", since it is a scalar"), ref.line)
         if self._mode("uni", ref.line):
             return
-        if len(ref.indices) == len(declared):
-            for arg, domain in zip(ref.indices, declared):
-                root = self._root(domain)
-                if (isinstance(arg.expr, ast.StringLit) and root != UNIVERSE and root not in self.changed_sets
-                        and root in self.symbols):
-                    self.labels.setdefault(self.position, []).append((ref.name, root, fold_label(arg.expr.value), ref.line))
+        for offset, label in literals:
+            root = self._root(declared[offset])
+            if root != UNIVERSE and root not in self.changed_sets and root in self.symbols:
+                self.labels.setdefault(self.position, []).append((ref.name, root, fold_label(label), ref.line))
         for (sets, index), wanted in zip(found, declared):
             if self._any_fits(sets, wanted):
                 continue
