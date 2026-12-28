@@ -6,6 +6,7 @@ import math
 import time
 import unittest
 
+from contextlib import nullcontext
 from dataclasses import replace
 from importlib.util import find_spec
 from unittest.mock import patch
@@ -83,6 +84,27 @@ def level(context, result, name):
 
 
 class BuiltinStoppingTests(unittest.TestCase):
+    def test_flat_saddle_along_linked_balances(self):
+        for modules in (nullcontext(), patch.dict("sys.modules", {"numpy": None})):
+            for sense, sign in (("min", ""), ("max", "-")):
+                for cost, limit in ((0.003, 1000), (0.003, 4), (1, 1000), (2, 1000)):
+                    with self.subTest(modules=modules, sense=sense, cost=cost, limit=limit), modules:
+                        ctx, result = solve(
+                            f"Variables z,x,v,w,t; Equations o,b,g,h; o.. z=e={sign}({cost}*x-sqr(t)); "
+                            "b.. x=g=1+sqr(t); g.. w=e=sqr(v); h.. t=e=v*w; x.lo=0; x.l=1; v.lo=-1; v.up=1; "
+                            f"option iterlim={limit}; Model m/all/; Solve m using nlp {sense} z;", "auglag")
+                        self.assertLessEqual(result.iterations, limit)
+                        if cost < 1:
+                            if result.is_optimal:
+                                self.assertAlmostEqual(abs(level(ctx, result, "v")), 1.0, places=5)
+                                self.assertAlmostEqual(result.objective_value, 0.994 if sign else -0.994, places=5)
+                            else:
+                                self.assertEqual(result.model_status, ModelStatus.INTERMEDIATE_NONOPTIMAL)
+                        else:
+                            self.assertTrue(result.is_optimal, result.message)
+                            self.assertEqual(level(ctx, result, "v"), 0.0)
+                            self.assertEqual(result.objective_value, -cost if sign else cost)
+
     def test_rounding_to_an_asymptote_is_not_a_finite_optimum(self):
         for sense, sign in (("min", "-"), ("max", "")):
             _, result = solve(f"Positive Variable x; Variable z; Equation o; o..z=e={sign}(x/(1+x)); "
