@@ -98,6 +98,15 @@ class BuiltinStoppingTests(unittest.TestCase):
                     self.assertTrue(r.is_optimal, r.message)
                     self.assertEqual(r.objective_value, 0)
 
+    def test_the_rounding_left_in_a_constraint_is_no_descent(self):
+        for relation in ("=g=", "=e="):
+            for sense, sign in (("min", ""), ("max", "-")):
+                with self.subTest(relation=relation, sense=sense):
+                    _, r = solve(f"Variables z,x,y,v; Equations o,b; o.. z=e={sign}(sqr(y)+1e-3*x+power(v,4)); b.. sqr(x)+1e-5*y{relation}1; "
+                                 f"x.lo=0.1; x.l=2; y.l=1; v.l=0; v.lo=-1; v.up=1; Model m/all/; Solve m using nlp {sense} z;", "auglag")
+                    self.assertTrue(r.is_optimal, r.message)
+                    self.assertAlmostEqual(abs(r.objective_value), 0.001, places=8)
+
     def test_flat_saddle_along_linked_balances(self):
         for modules in (nullcontext(), patch.dict("sys.modules", {"numpy": None})):
             for sense, sign in (("min", ""), ("max", "-")):

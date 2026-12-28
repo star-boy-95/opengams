@@ -561,10 +561,6 @@ def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline:
         noise = 8 * sum(abs(a) * math.ulp(point[j]) for j, a in slopes.items() if j != goal) / abs(coef)
         return None if residual is None else (sign * residual / coef, noise)
 
-    start = moved({}, 0.0, free[0])
-    before = gain(start) if start else None
-    if before is None:
-        return False
     limit = STRICT_TOLERANCE * max(1.0, abs(_objective(problem, x)))
     for i in free:
         tangent, _ = _least_squares([float(i == j) for j in range(len(x))], normals)
@@ -572,13 +568,19 @@ def _curved_descent(problem: OptimizationProblem, result: SolveResult, deadline:
         if i not in direction:
             continue
         held = max(direction, key=lambda j: abs(direction[j]))
+        # Corrected like the steps, or the rounding left in a constraint would count as a gain.
+        start = moved({}, 0.0, held)
+        before = gain(start) if start else None
+        if before is None:
+            continue
         reach = min((abs(x[j]) or 1.0) / abs(d) for j, d in direction.items())
         for side in (1, -1):
             for length in (0.5, 0.125, 0.03):
                 for halved in range(41):
                     trial = moved(direction, side * length * reach / 2**halved, held)
                     better = gain(trial) if trial else None
-                    if (trial is None or better is None or better[0] - before[0] <= (-better[1] - before[1] if halved else limit)
+                    if (trial is None or better is None or not halved and better[0] <= limit
+                            or better[0] - before[0] <= (-better[1] - before[1] if halved else limit)
                             or not _admissible_trial(problem, x, trial, row, coef)
                             or not verify_primal_feasibility(problem, trial, feas_tol=1e-6)[0]):
                         break
