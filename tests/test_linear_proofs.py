@@ -428,7 +428,7 @@ class IntegerSolutionTests(unittest.TestCase):
                     model = f"{text} Model m /all/; Solve m using {kind} minimizing z;"
                     answer = run_gams(model, solver=solver).solves[-1].result
                     if answer.objective_value != best and ((text, best) in borderline or
-                                                           solver == "glpk" and answer.model_status == ModelStatus.ERROR_UNKNOWN):
+                                                           solver == "glpk" and answer.model_status == ModelStatus.INTERMEDIATE_INFEASIBLE):
                         self.check_unchanged(model, solver, answer)
                         continue
                     self.assertIn(answer.model_status, (OPTIMAL, ModelStatus.INTEGER_SOLUTION), answer.message)
