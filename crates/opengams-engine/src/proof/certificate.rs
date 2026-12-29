@@ -399,8 +399,9 @@ impl Certificate {
         Some(trial)
     }
 
-    pub fn has_exact_point(&self, primal: &[f64]) -> bool {
-        self.snap(primal, &[]).is_some()
+    pub fn has_ray_base(&self, p: &Problem, primal: &[f64]) -> bool {
+        self.snap(primal, &[])
+            .is_some_and(|point| super::quadratic::original_ray(p, &point, None) == Some(true))
     }
 
     fn feasible(&self, point: &[Q]) -> bool {

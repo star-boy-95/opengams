@@ -359,6 +359,35 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn a_recession_direction_must_fit_the_original_cone() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for solver in ["simplex", "highs"] {
+            if solver == "highs" && !opengams_native::HAS_HIGHS {
+                continue;
+            }
+            // The collected slope coincides with the larger number,
+            // but the written upper slope is two. Only the zero point
+            // satisfies both inequalities in the first case.
+            for (slope, status) in [("2.0000000000000004", 4), ("1.5", 1)] {
+                let out = run(&Job {
+                    source: format!(
+                        "positive variables x,y; variable z;
+                        equations f,g,h; f.. z=e=x; g.. y=l=sqrt(2)*sqrt(2)*x;
+                        h.. y=g={slope}*x; model m/all/; option lp={solver};
+                        solve m using lp maximizing z;"
+                    ),
+                    ..Job::default()
+                });
+                let s = &out["solves"][0];
+                assert_eq!(s["solve_status"], status, "{out}");
+                assert_eq!(s["model_status"] == 3, status == 1, "{out}");
+            }
+        }
+    }
+
+    #[test]
     fn a_cancelled_coefficient_cannot_certify_the_wrong_endpoint() {
         if !opengams_native::precise::available() {
             return;

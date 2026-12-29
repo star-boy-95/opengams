@@ -6,6 +6,7 @@
 mod effect;
 mod points;
 mod repeated;
+mod witness;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
 use crate::generate::Problem;
@@ -14,6 +15,7 @@ use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
 pub(crate) use points::Claim;
 use points::{Activities, Limits};
+pub(crate) use witness::original_ray;
 
 use std::collections::{BTreeMap, BTreeSet};
 

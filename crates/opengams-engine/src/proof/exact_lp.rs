@@ -296,7 +296,10 @@ impl Pivot {
         }
         if let Some(j) = ray {
             let direction = self.recover(Some(j));
-            if !(&direction[0] * &sign).is_negative() || !feasible(p, &direction, true)? {
+            if !(&direction[0] * &sign).is_negative()
+                || !feasible(p, &direction, true)?
+                || !super::quadratic::original_ray(p, &point, Some(&direction))?
+            {
                 return None;
             }
             return Some(Verdict::Unbounded { base: point });
