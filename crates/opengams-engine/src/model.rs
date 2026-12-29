@@ -388,6 +388,15 @@ impl Runtime<'_> {
             });
         }
         #[cfg(feature = "native")]
+        if stmt.kind == "cns"
+            && (requested == "mcp"
+                || requested == "auto"
+                    && p.rows.len() <= 500
+                    && !opengams_native::nonlinear::available())
+        {
+            return crate::nonlinear::square::builtin(p, stmt, None);
+        }
+        #[cfg(feature = "native")]
         if stmt.kind == "mcp" && matches!(requested, "auto" | "ipopt" | "mcp") {
             return crate::mcp::solve(p, stmt, requested);
         }

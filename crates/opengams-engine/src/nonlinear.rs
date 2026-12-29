@@ -2,6 +2,7 @@
 //! units. The solver sees a flat constraint graph, never the source tape.
 pub(crate) mod complementarity;
 mod local;
+pub(crate) mod square;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::{Problem, Row};
@@ -280,11 +281,9 @@ impl System {
             return Err(Diagnostic::gap(self.line, "undefined solution derivative"));
         }
         let mut norms = vec![0f64; values.len()];
-        let mut sizes = vec![0f64; values.len()];
-        for (&[i, j], &g) in self.problem.jacobian.iter().zip(&jac) {
+        for (&[i, _], &g) in self.problem.jacobian.iter().zip(&jac) {
             let i = i as usize;
             norms[i] = norms[i].max(g.abs());
-            sizes[i] = sizes[i].max(x[j as usize].abs());
         }
         let folded = self.graph.enclosures(x).ok_or_else(|| {
             Diagnostic::gap(self.line, "cannot enclose collected nonlinear residuals")
@@ -309,12 +308,7 @@ impl System {
             }
             let mut tol = TOL;
             if norms[i] > 0. && norms[i] < 1. {
-                let unit = if self.problem.objective.is_none() {
-                    TOL.max(1e-9 * sizes[i])
-                } else {
-                    TOL
-                };
-                tol = tol.min(norms[i] * unit);
+                tol *= norms[i];
             }
             tolerances.push(tol);
             let holds = |[lo, hi]: [f64; 2]| {
@@ -326,12 +320,9 @@ impl System {
                     "original equation does not certify the nonlinear point",
                 ));
             }
-            // For a square system the reference uses the interval of
-            // the written equation. Its displayed value can lose a small
-            // term to cancellation even when both exact forms agree.
             if !holds(folded[i])
                 || !holds([values[i]; 2])
-                || (self.problem.objective.is_some() && !holds([residual; 2]))
+                || !holds([residual; 2])
                 || (r.affine.is_none() && !enclosure::original(&r.folded, x).is_some_and(holds))
             {
                 return Err(Diagnostic::gap(
@@ -359,9 +350,6 @@ impl System {
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
             let at = self.primal(p, &c.primal)?;
-            if self.problem.objective.is_none() {
-                return Ok(at.levels);
-            }
             if self.leak(c)? > self.allowed_leak(c) {
                 return Err(Diagnostic::gap(
                     self.line,
@@ -426,9 +414,10 @@ pub fn solve(
     }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     let mut c = system.candidate(p, &start, false)?;
-    let square = s.kind == "cns";
-    if !square
-        && matches!(c.status, 1 | 6)
+    if s.kind == "cns" {
+        return square::finish(p, s, &system, c, automatic);
+    }
+    if matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
         && system.remaining() > 0.
     {
@@ -437,66 +426,65 @@ pub fn solve(
             c = polished;
         }
     }
-    let (model_status, solve_status, levels) =
-        if c.status == 0 || square && matches!(c.status, 1 | 6) {
-            (if square { 16 } else { 2 }, 1, system.verify(p, &mut c)?)
-        } else {
-            // Iteration, resource and evaluation failures still carry the
-            // final iterate. It can seed another solve but is never optimal.
-            let (ms, ss) = match c.status {
-                -1 => (13, 2),
-                5 | -4 | -5 => (13, 3),
-                -10 => (14, 6),
-                -13 => (13, 5),
-                1 => (7, 4),
-                2 => {
-                    // Even a local infeasibility verdict needs evidence that
-                    // the solver saw the original equations.
-                    if p.rows.iter().all(|r| r.affine.is_some()) {
-                        if crate::proof::changed(p, &c.primal)? {
-                            (7, 4)
-                        } else {
-                            (5, 1)
-                        }
-                    } else if p
-                        .rows
-                        .iter()
-                        .all(|r| r.sense == "n" || r.expression == r.folded)
-                    {
-                        (5, 1)
+    let (model_status, solve_status, levels) = if c.status == 0 {
+        (2, 1, system.verify(p, &mut c)?)
+    } else {
+        // Iteration, resource and evaluation failures still carry the
+        // final iterate. It can seed another solve but is never optimal.
+        let (ms, ss) = match c.status {
+            -1 => (13, 2),
+            5 | -4 | -5 => (13, 3),
+            -10 => (14, 6),
+            -13 => (13, 5),
+            1 => (7, 4),
+            2 => {
+                // Even a local infeasibility verdict needs evidence that
+                // the solver saw the original equations.
+                if p.rows.iter().all(|r| r.affine.is_some()) {
+                    if crate::proof::changed(p, &c.primal)? {
+                        (7, 4)
                     } else {
-                        return Err(Diagnostic::gap(
-                            s.line,
-                            "cannot confirm local infeasibility of original rows",
-                        ));
+                        (5, 1)
                     }
-                }
-                status => {
+                } else if p
+                    .rows
+                    .iter()
+                    .all(|r| r.sense == "n" || r.expression == r.folded)
+                {
+                    (5, 1)
+                } else {
                     return Err(Diagnostic::gap(
                         s.line,
-                        format!("unconfirmed IPOPT status {status}"),
+                        "cannot confirm local infeasibility of original rows",
                     ));
                 }
-            };
-            if !c.primal.iter().all(|x| x.is_finite()) {
-                return Ok(Solution {
-                    solver: "ipopt",
-                    model_status: ms,
-                    solve_status: ss,
-                    iterations: system.iterations,
-                    ..Default::default()
-                });
             }
-            let levels = p
-                .rows
-                .iter()
-                .map(|r| {
-                    r.residual(&c.primal)
-                        .map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
-                })
-                .collect();
-            (ms, ss, levels)
+            status => {
+                return Err(Diagnostic::gap(
+                    s.line,
+                    format!("unconfirmed IPOPT status {status}"),
+                ));
+            }
         };
+        if !c.primal.iter().all(|x| x.is_finite()) {
+            return Ok(Solution {
+                solver: "ipopt",
+                model_status: ms,
+                solve_status: ss,
+                iterations: system.iterations,
+                ..Default::default()
+            });
+        }
+        let levels = p
+            .rows
+            .iter()
+            .map(|r| {
+                r.residual(&c.primal)
+                    .map_or(crate::arithmetic::UNDF, |v| v + r.rhs)
+            })
+            .collect();
+        (ms, ss, levels)
+    };
     let mut solution = Solution {
         solver: "ipopt",
         model_status,
@@ -505,26 +493,24 @@ pub fn solve(
         iterations: system.iterations,
         ..Default::default()
     };
-    if !square {
-        let sign = if s.maximize { -1. } else { 1. };
-        solution.objective = Some(c.primal[0]);
-        solution.reduced = c
-            .lower_dual
-            .iter()
-            .zip(&c.upper_dual)
-            .map(|(l, u)| sign * (l - u))
-            .collect();
-        let mut lam = c.multipliers.into_iter();
-        for r in &p.rows {
-            solution.duals.push(if r.sense == "n" {
-                0.
-            } else {
-                -sign
-                    * lam
-                        .next()
-                        .ok_or_else(|| Diagnostic::gap(s.line, "missing IPOPT row multiplier"))?
-            });
-        }
+    let sign = if s.maximize { -1. } else { 1. };
+    solution.objective = Some(c.primal[0]);
+    solution.reduced = c
+        .lower_dual
+        .iter()
+        .zip(&c.upper_dual)
+        .map(|(l, u)| sign * (l - u))
+        .collect();
+    let mut lam = c.multipliers.into_iter();
+    for r in &p.rows {
+        solution.duals.push(if r.sense == "n" {
+            0.
+        } else {
+            -sign
+                * lam
+                    .next()
+                    .ok_or_else(|| Diagnostic::gap(s.line, "missing IPOPT row multiplier"))?
+        });
     }
     solution.primal = c.primal;
     Ok(solution)
@@ -694,12 +680,16 @@ mod tests {
                 assert!(r["duals"].as_array().unwrap().is_empty());
                 assert_eq!(out["state"]["models"]["m"]["results"]["numnopt"], 0.);
             } else {
-                assert!(
-                    out["unsupported"]["message"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("original equation")),
-                    "{out}"
-                );
+                let r = &out["solves"][0];
+                assert_eq!(r["model_status"], 16, "{out}");
+                assert_eq!(r["solver"], "mcp");
+                assert!((r["primal"][0].as_f64().unwrap() - 5f64.sqrt()).abs() < 1e-9);
+                let explicit = run(&Job {
+                    source: job.source.replace("solve m", "option cns=ipopt; solve m"),
+                    ..Default::default()
+                });
+                assert_eq!(explicit["solves"][0]["model_status"], 13, "{explicit}");
+                assert_eq!(explicit["solves"][0]["solve_status"], 4);
             }
         }
     }
