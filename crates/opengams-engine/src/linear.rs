@@ -128,24 +128,37 @@ fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
         .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
     let confirmed = if p.cols.iter().any(|v| v.integer) {
         proof
-            .mip(p, &mut out, |fixed| {
-                let mut lp = p.clone();
-                for (j, v) in lp.cols.iter_mut().enumerate() {
-                    if v.integer
-                        && let Some(x) = fixed
-                    {
-                        let val = x.get(j)?.round().to_f64()?;
-                        v.lo = val;
-                        v.up = val;
+            .mip(
+                p,
+                &mut out,
+                |fixed| {
+                    let mut lp = p.clone();
+                    for (j, v) in lp.cols.iter_mut().enumerate() {
+                        if v.integer
+                            && let Some(x) = fixed
+                        {
+                            let val = x.get(j)?.round().to_f64()?;
+                            v.lo = val;
+                            v.up = val;
+                        }
+                        v.integer = false;
                     }
-                    v.integer = false;
-                }
-                let mut candidate = raw(&lp, s, interface).ok()?;
-                if candidate.model_status != 1 {
-                    return None;
-                }
-                Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
-            })
+                    let mut candidate = raw(&lp, s, interface).ok()?;
+                    if candidate.model_status != 1 {
+                        return None;
+                    }
+                    Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
+                },
+                || {
+                    let mut check = p.clone();
+                    let seconds = p.options.get("reslim").copied().unwrap_or(60.).min(1.);
+                    if seconds <= 0. {
+                        return None;
+                    }
+                    check.options.insert("reslim".into(), seconds);
+                    branch::solve(&check, s).ok()
+                },
+            )
             .is_some()
     } else {
         proof.lp(p, &mut out).is_some()
@@ -315,6 +328,21 @@ fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn exact_integer_search_can_disprove_a_small_gap_claim() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "integer variables x,y; variable z; x.up=1000; y.up=1000; z.lo=-1; equations o,e; o..z=e=1000*x-1000.0000000001*y; e..x=e=y; model m/all/; m.optca=1e-9;m.optcr=0;option mip=highs; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 7, "{out}");
+        assert_eq!(record["solve_status"], 4);
+    }
+
     #[test]
     fn milp_negative_claim_does_not_export_node_statistics() {
         if !opengams_native::HAS_HIGHS {

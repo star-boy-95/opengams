@@ -563,45 +563,15 @@ impl Certificate {
         Some(bound)
     }
 
-    /// Search only boxes capable of a better objective. Every cut and
-    /// integer split here is exact, including the two ends of each branch.
-    fn excludes_better(&self, initial: Vec<Range>, target: &Q) -> bool {
-        let mut open = vec![initial];
-        let budget = 2_000usize.min(100_000 / self.rows.len().max(1));
-        for _ in 0..budget {
-            let Some(mut bounds) = open.pop() else {
-                return true;
-            };
-            if self.tighten(&mut bounds, 8).is_none() {
-                continue;
-            }
-            if bounds[0]
-                .end(self.sign.is_negative())
-                .is_some_and(|v| &self.sign * v >= *target)
-            {
-                continue;
-            }
-            let Some((j, mid)) = bounds
-                .iter()
-                .enumerate()
-                .filter(|(_, r)| r.integer && !r.fixed())
-                .find_map(|(j, r)| {
-                    r.lower
-                        .as_ref()
-                        .zip(r.upper.as_ref())
-                        .map(|(a, b)| (j, ((a + b) / Q::from_integer(2.into())).floor()))
-                })
-            else {
-                return false;
-            };
-            let mut other = bounds.clone();
-            if !bounds[j].restrict(true, mid.clone()) || !other[j].restrict(false, mid + Q::one()) {
-                return false;
-            }
-            open.push(other);
-            open.push(bounds);
-        }
-        open.is_empty()
+    /// Reconstruct the signed objective of another search at its exact
+    /// integer point, if that point can be recovered.
+    fn signed_value(&self, x: &[f64]) -> Option<Q> {
+        let q = if let Some(point) = self.snap(x, &[]) {
+            point.first()?.clone()
+        } else {
+            rational(*x.first()?)?
+        };
+        Some(&self.sign * q)
     }
 
     pub fn mip(
@@ -609,6 +579,7 @@ impl Certificate {
         p: &Problem,
         out: &mut Solution,
         mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+        search: impl FnOnce() -> Option<Solution>,
     ) -> Option<()> {
         // With a strict gap, even a contradictory objective cutoff is
         // meaningful only at a value attained by an exact integer point.
@@ -658,13 +629,20 @@ impl Certificate {
         if bound.as_ref().is_some_and(|b| b >= &target) {
             return Some(());
         }
-        if self.small_problem {
-            let mut domain = self.bounds.clone();
-            domain
-                .first_mut()?
-                .restrict(self.sign.is_positive(), &self.sign * &target);
-            if self.excludes_better(domain, &target) {
-                return Some(());
+        if self.small_problem
+            && let Some(other) = search()
+        {
+            if other.model_status == 3 {
+                return None;
+            }
+            if matches!(other.model_status, 1 | 8) {
+                let found = self.signed_value(&other.primal)?;
+                if found < target {
+                    return None;
+                }
+                if other.model_status == 1 && found <= value + &self.tolerance {
+                    return Some(());
+                }
             }
         }
         if self.strict {
