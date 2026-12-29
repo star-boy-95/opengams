@@ -66,6 +66,13 @@ async function run({source, files, modules, main = ''}, solver) {
   }
   for (const s of result.solves || []) {
     const nonlinear = s.type === 'nlp' || s.type === 'qcp';
+    // A one-row nonlinear model can reduce to a box search. Auglag and
+    // IPOPT may reach different stationary points there. Decline if the
+    // non-objective gradient needs a bound multiplier above engine tolerance.
+    if (nonlinear && s.model_status === 2 && s.rows.length === 1 &&
+        s.reduced_costs.slice(1).some(v => !Number.isFinite(v) || Math.abs(v) > 1e-6)) {
+      return {result:{unsupported:{line:s.line, message:'Cannot confirm this bound-dependent nonlinear optimum.'}}, files:[]};
+    }
     const confirmed = nonlinear
       ? s.solver === 'auglag' && s.model_status === 2
       : ['lp','mip','rmip','mcp','cns'].includes(s.type) && s.model_status === (s.type === 'cns' ? 16 : 1);
@@ -79,7 +86,7 @@ async function run({source, files, modules, main = ''}, solver) {
   for (const [name, file] of dir.contents) {
     if (file instanceof File && !inputs.has(cwd ? cwd+'/'+name : name)) outputs.push([name,file.data]);
   }
-  return {result, files:outputs};
+  return {result, files:outputs, engineBytes:e.memory.buffer.byteLength};
 }
 
 async function execute(job) {

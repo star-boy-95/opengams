@@ -37,11 +37,16 @@ of edits and results before refreshing.
 ## Scope
 
 The page accepts successful LP, MIP, relaxed MIP and MCP solves with both status
-codes equal to 1 and CNS with model status 16 and solve status 1. It declines all other solve records, even if an intermediate
+codes equal to 1, CNS with model status 16 and solve status 1, and NLP or
+QCP when the built-in Auglag solver confirms a local optimum (2, 1).
+One-row nonlinear models are declined when a non-objective reduced
+cost exceeds 1e-6 in magnitude. Different search paths can yield conflicting
+local-optimum claims in these models.
+The page declines all other unconfirmed solve records, even if an intermediate
 solve failed and a later one succeeded. No host callbacks, Python, IPOPT or
 MPFR are provided. No support for general nonlinear models is implied.
 Displays show up to 500 records. Above 10,000 stored records, the download
-omits the full symbol snapshot. The Rust memory ceiling is 256 MiB. HiGHS, JS and the browser have their
+omits the full symbol snapshot. The Rust memory ceiling is 512 MiB on demand. HiGHS, JS and the browser have their
 own allocations. Large jobs can still exhaust memory.
 
 The service worker caches HiGHS for offline use. The worker only loads it
@@ -53,3 +58,14 @@ sync. The browser WASI shim supplies clocks and a memory-only directory.
 The engine-only build for size comparisons uses the same Cargo profile
 without the solvers feature, RUSTFLAGS or extra linker arguments, targeting
 wasm32-unknown-unknown.
+
+
+The offline test also solves a coupled Cobb-Douglas example and checks
+market values against the calibrated equilibrium. To generate a larger
+case from this directory, adjust the sector and region counts below.
+There are two equations per sector per region. The page time limit still
+applies.
+
+```sh
+node --input-type=module -e "import {cge} from './cge.mjs'; console.log(cge(2000,5))" > trade.gms
+```

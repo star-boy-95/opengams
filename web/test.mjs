@@ -1,3 +1,4 @@
+import {cge} from './cge.mjs';
 import {chromium} from 'playwright-core';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:http';
@@ -24,6 +25,14 @@ try {
   browser = await chromium.launch({executablePath:process.env.CHROMIUM || '/usr/bin/chromium',
     headless:true, args:process.env.SINGLE_PROCESS ? ['--single-process','--no-zygote','--disable-gpu'] : []});
   const page = await browser.newPage({acceptDownloads:true});
+  await page.addInitScript(() => {
+    window.Worker = class extends Worker {
+      constructor(...args) {
+        super(...args);
+        this.addEventListener('message', e => { window.engineBytes = e.data.engineBytes; });
+      }
+    };
+  });
   page.on('pageerror',console.error);
   page.on('console',m=>{ if (m.type()==='error') console.error(m.text()); });
   page.setDefaultTimeout(10000);
@@ -35,9 +44,18 @@ try {
   console.log('Cold ready ms', await ready());
   await page.getByText('Available offline').waitFor();
   await page.context().setOffline(true);
+  // Browser-managed service worker updates can bypass context emulation.
+  // Shut down the origin before reload so no network fallback can succeed.
+  if (server.listening) server.close();
   await page.reload();
   console.log('Offline ready ms', await ready());
   const count = requests.length;
+  const cdp = await page.context().newCDPSession(page);
+  async function memory(stage) {
+    const {usedSize,embedderHeapUsedSize,backingStorageSize} = await cdp.send('Runtime.getHeapUsage');
+    console.log(stage, 'page heap bytes', {usedSize,embedderHeapUsedSize,backingStorageSize});
+  }
+  await memory('Ready');
   async function solve() {
     await page.click('#run');
     await ready();
@@ -63,22 +81,45 @@ try {
   await page.setInputFiles('#includes',[]);
   assert.match(await solve(), /Objective 8/);
   await page.getByText('Remove').click();
-  await page.fill('#source','file report /out.txt/; put report; put "hello"; putclose;');
+  await page.fill('#source','file report /out.txt/; put report; put "hello"; putclose; put report; put "again"; putclose;');
   assert.match(await solve(),/out.txt/);
   await page.fill('#source','scalar a;\na = ;');
   await page.click('#run');
   await page.getByText(/Line 2/).waitFor();
   await page.fill('#source','variable x; equation e; e.. sqr(x)=e=4; x.l=1; model m/all/; solve m using cns;');
   assert.match(await solve(), /Model status 16/);
+  assert.throws(() => cge(2,1),RangeError);
+  await page.fill('#source',cge(201,5));
+  page.setDefaultTimeout(60000);
+  assert.match(await solve(), /Model status 16/);
+  const trade = page.waitForEvent('download');
+  await page.getByText('results.json').click();
+  const {columns,primal} = JSON.parse(readFileSync(await (await trade).path())).solves[0];
+  assert.equal(columns.length,2010);
+  const prices = new Map(columns.map(([name,key],i)=>[name+key,primal[i]]));
+  for (const [name,key] of columns) {
+    if (name === 'q') assert.ok(Math.abs(prices.get('p'+key)*prices.get('q'+key)-1) < 1e-8);
+  }
+  await memory('After 2010 rows');
+  const bytes = await page.evaluate(() => window.engineBytes);
+  assert.ok(bytes > 0 && bytes <= 512 * 1024 * 1024);
+  console.log('Engine Wasm bytes at 2010 rows',bytes);
+  page.setDefaultTimeout(10000);
   await page.fill('#source','positive variable x; equation e; e.. x=g=2; model m/e.x/; solve m using mcp;');
   assert.match(await solve(), /Model status 1/);
   for (const kind of ['nlp','qcp']) {
     await page.fill('#source',`positive variable x; equation e; e.. sqr(x)=l=4; x.l=1; model m/all/; solve m using ${kind} max x;`);
     assert.match(await solve(), /Locally optimal/);
   }
+  await page.fill('#source','positive variable x; variable z; equation e; e.. z=e=sqr(x+1); model m/all/; solve m using nlp min z;');
+  await page.click('#run');
+  await page.getByText(/bound-dependent/).waitFor();
   await page.fill('#source','scalar t; t=timeelapsed; display t;');
   await solve();
   await page.fill('#source','variable x; equation e; e.. sqr(x)=l=-4; model m/all/; solve m using nlp max x;');
+  await page.click('#run');
+  await page.getByText('Declined').waitFor();
+  await page.fill('#source',"set i /i1*i40/; variables x(i),z; equation f; f.. z=e=sum(i,sqr(x(i)))-2*sqr(x('i40')); model m/all/; solve m using nlp min z;");
   await page.click('#run');
   await page.getByText('Declined').waitFor();
   await page.fill('#source','scalar i; while(1, i=i+1;);');
@@ -119,9 +160,9 @@ try {
     } finally { worker.terminate(); }
   });
   assert.match(trap, /No results were accepted/);
-  assert.equal(requests.length,count);
+  assert.deepEqual(requests.slice(count),[]);
   console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
 } finally {
   await browser?.close();
-  server.close();
+  if (server.listening) server.close();
 }
