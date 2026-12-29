@@ -9,10 +9,10 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,821 currently match, of which 6,309 completed without a refusal.
+jobs. 8,827 currently match, of which 6,315 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,288 match through termination,
-including 1,475 matching refusals. The group has 60 differences.
+have identical pre-solve snapshots. 3,329 match through termination,
+including 1,464 matching refusals. The group has 58 differences.
 56 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 56 matching public successes took 25.56 s
@@ -142,26 +142,24 @@ walks and conjunctions without reordering reductions. Large constant
 field writes use a default plus exceptions at the reference threshold
 of 100,000 tuples. Output and card restore the explicit records.
 The preprocessor indexes jump targets per include and can inspect
-prior declarations while an execution block is still open. All four Ghana
-invocations have reached their first solve. The first pre-solve snapshot
-matches bit for bit. The second has three premature model declarations
-and one parameter description difference. The third differs on a
-description and an indexed parameter record. The first job now reaches the
-quadratic certificate, which currently declines its coefficients. In
-the third, all 9,197 row identities and their order matched before
-fixing an extra variable from a zero factor. Relation names now bind
-their current key. Recheck this case after rebuilding. Equation uses now establish variable
-domains before GDX reads. The latest capture recorded wall time, CPU,
-memory and date readings. These are replayed in order as external inputs. An unexpected function or missing reading is a gap and a
-successful run must consume the entire sequence. Clock-dependent
-outputs are still compared with the same exact criteria. The live
-implementation reads its own process clocks and memory on Linux and
-macOS and uses the host's local UTC offset for jnow. The second step alone
-takes 245 s in Rust before solving versus 161 s for the full Python step.
-Additional sparse domain optimizations are needed.
-All ten focused sparse speed cases now match, including the 16 million
-tuple model. Three-dimensional indexes and ordered relation composition
-are included.
+prior declarations while an execution block is still open. Equation uses
+establish variable domains before GDX reads. Model lists, including
+replacement declarations between solves, now follow execution order.
+Relation names bind their current key. Consecutive filtered axes can walk
+the records of a relation directly, including nested subsets and more
+than one independent relation. This brought a private postsolve reduction
+below its 420 s timeout. All ten focused sparse speed cases match,
+including the 16 million tuple model.
+
+Model activity uses the folded symbolic tree before flattening sums for
+derivatives. Linear terms retain their insertion order. Nonlinear
+activities keep additive constants in the solve record and shift them
+out of the equation fields. Recorded host inputs include wall time, CPU,
+memory, date and now the generation and solver durations used by model
+attributes. A replay must consume its entire sequence. Clock-dependent
+outputs use the same comparison as other symbols. Live jobs sample their
+own process clocks and memory on Linux and macOS.
+
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,
@@ -187,9 +185,24 @@ default scenarios are none and numtest for Ghana through 2050. Capture
 uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
-`python crates/parity/run.py --work "$WORK" manage --trust-model --report`. The private
-group currently contains four unsupported runs (284.19 s Rust up to the
-unsupported solves, 427.42 s for full reference invocations). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
-in git. Its Python times exclude writing the snapshots. This step measures
-replay with reference inputs. A full Rust integration still has to build
-the next step's inputs and compare the final artifacts.
+`python crates/parity/run.py --work "$WORK" manage --trust-model --timeout 420 --report`.
+The runner redacts diagnostics in verbose mode. Its Python times exclude
+writing the snapshots. A full Rust integration still has to build the next
+step's inputs and compare the final artifacts.
+
+The latest four independent replays used the sparse walk and ordered
+linear terms, before adding solve timers and the folded activity tree.
+The first, third and fourth finished. None matches completely.
+
+| Invocation | Python s | Rust s | Outstanding comparisons |
+| --- | ---: | ---: | --- |
+| 1 | 7.96 | 18.49 | Identical initial state and statuses. The objective agrees, but some primals and multipliers differ. Flatness has not been demonstrated. |
+| 2 | 160.88 | 95.98 partial | Two missing symbol spellings. Rust stops on the first IPOPT failure. Python records the failed attempt and continues. |
+| 3 | 124.22 | 71.93 | All 37 statuses and primals agree. Equation levels differ by less than 1e-13 in absolute terms but fail the relative check. |
+| 4 | 134.35 | 72.20 | All 37 solves run. Some primals and equation levels differ. |
+
+Invocations 3 and 4 also differ in one indexed parameter before solving.
+Recheck those records, logs, file hashes and nonzero counts after
+recapturing generation and solver clocks. Prioritize failed-solve
+continuation, preservation of model defaults and confirmation of general
+nonlinear minima. Do not treat these times as end-to-end speedups.

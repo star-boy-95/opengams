@@ -2,13 +2,13 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 8821 | 999 | 4953 | 6190/6210 |
+| tests | 14773 | 8827 | 997 | 4949 | 6208/6210 |
 | library | 7 | 5 | 1 | 1 | 7/7 |
 | tutorials | 7 | 3 | 2 | 2 | 7/7 |
 | public | 304 | 170 | 47 | 87 | 120/130 |
-| random | 5000 | 3288 | 60 | 1652 | 5000/5000 |
+| random | 5000 | 3329 | 58 | 1613 | 5000/5000 |
 | steel | 1 | 0 | 0 | 1 | 1/1 |
-| manage | 4 | 0 | 0 | 4 | 1/4 |
+| manage | 4 | 0 | 3 | 1 | 1/4 |
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
