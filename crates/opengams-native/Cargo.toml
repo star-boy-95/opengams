@@ -7,3 +7,6 @@ publish = false
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(unix, windows))'.dependencies]
+libloading = "0.8"

@@ -57,11 +57,11 @@ pub struct Candidate {
 }
 
 pub fn available() -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         crate::ipopt::available()
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -124,11 +124,11 @@ impl Problem {
     /// The caller must independently verify a successful candidate.
     pub fn solve(&self, x: &[f64], eval: &mut dyn Evaluate, options: Options) -> Result<Candidate> {
         self.validate(x, options)?;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             crate::ipopt::run(self, x, eval, options)
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             let _ = eval;
             Err("IPOPT is unavailable on this host")
@@ -191,7 +191,7 @@ mod tests {
         assert!(p.validate(&[1., 2.], opts).is_err());
     }
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn square_minimum_and_iteration_stop() {
         if std::env::var_os("OPENGAMS_IPOPT_LIB").is_none() {
             return;

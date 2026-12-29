@@ -5,8 +5,10 @@ pub mod clock;
 pub mod dense;
 #[cfg(has_highs)]
 mod highs;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod ipopt;
+#[cfg(any(unix, windows))]
+mod library;
 pub mod nonlinear;
 pub mod precise;
 pub mod vector_math;
