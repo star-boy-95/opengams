@@ -84,7 +84,7 @@ pub(super) fn deferred(rt: &Runtime<'_>, domain: &mut Domain) -> Vec<Id> {
     check
 }
 
-impl Builder {
+impl Builder<'_> {
     pub(super) fn decision(
         &mut self,
         rt: &Runtime<'_>,
