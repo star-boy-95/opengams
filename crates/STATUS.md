@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 11,322 currently match, of which 8,536 completed without a refusal.
+jobs. 11,649 currently match, of which 8,847 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 4,858 match through termination,
-including 1,464 matching refusals. The group has 89 differences and 53 gaps. The
+including 1,464 matching refusals. The group has 90 differences and 52 gaps. The
 latest test replay reached 6,426 matching pre-solve states in 6,426
-comparable programs. The 8,536 matching test successes took 80.42 s
-Python and 57.94 s Rust with a pinned copy of 6aedf9d. These times
+comparable programs. The 8,847 matching test successes took 82.29 s
+Python and 57.10 s Rust with a pinned copy of 7718aee. These times
 overlap other work and are indicative only.
 98 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
@@ -50,7 +50,7 @@ On the development host use `WORK=/data/workspace/engine`,
 `CACHE=/data/workspace/zcode/corpus-cache`, activate `$WORK/venv`,
 and set `TMPDIR=$WORK/tmp`, `PYTHONDONTWRITEBYTECODE=1`,
 `PYTHONHASHSEED=0`, `OMP_NUM_THREADS=1` and `OPENBLAS_NUM_THREADS=1`.
-Limit Cargo parallelism to three jobs. For native HiGHS testing export
+When sharing the host, use one Cargo job per build and at most two concurrent builds. For native HiGHS testing export
 `OPENGAMS_HIGHS_DIR=$WORK/highs` before building. It holds the unmodified
 library from the upstream 1.16.1 x86_64 Linux static MIT archive (SHA256
 `c642f5d8115eed942be9a94f625eef05469a36a7bb93aeb7fb428a55bd906f5f`,
@@ -291,9 +291,16 @@ the SciPy linprog and milp conventions. It does not import SciPy, so
 differences with the HiGHS version in SciPy remain possible. Negative
 LP claims now require an independent certificate. Integer solves check
 rounded switches and retry large bounds using remaining budgets.
-The three regressions involving a zero node limit and two changed
-coefficients in the 6aedf9d table match in a subsequent focused replay. Next extend intrinsic functions and affine certificates.
-Other work in progress covers nonlinear proofs, language diagnostics
-and calibration speed.
+The full replay at 7718aee recovered the zero node limit and changed
+coefficient cases. It lost no earlier matches. Gamma, loggamma, errorf,
+binomial, signed powers and two-argument arctangents now use separate
+scalar, derivative and outward verification paths. Linear certificates
+also compare irrational coefficients independently of the solution.
+The sparse sum merge at 64bea5f preserves all 1,207 focused outcomes.
+Its separate calibration replay matched the complete observation in
+6.87 s vs 8.67 s for Python with concurrent workloads. End-to-end
+comparisons above are still from the earlier builds. Next settle cancelled
+terms over the original variable bounds. Other work covers nonlinear
+proofs, language diagnostics and the built-in augmented Lagrangian solver.
 Keep the reference at 0.6.3 through this phase. Re-record the oracle
 against current main in a distinct cache after closing these gaps.
