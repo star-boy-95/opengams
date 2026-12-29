@@ -12,14 +12,15 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The full 0.6.4 test run at dbb64ad matched 13,035 of 14,870 jobs
-on the original metric and 13,593 for users. One other optimum was
-verified separately. Every prior user match at 2acc0b6 was preserved.
-All six previous wrong claims were removed. The new flag was c76fe038d9ed
-with a five-millisecond limit. Python reported a resource interruption
-at the same feasible point where optimized Rust declared a local minimum.
-All paired pre-solve states matched (6,513/6,513). Pricing, MINLP and data
-changes still need the full replay. The 0.6.4 public row is from d84e88d.
+The full 0.6.4 run at 101fc49 matched 13,574 of 14,870 jobs
+on the original measure and 14,178 for users. One other optimum was
+verified separately. All 6,513 paired pre-solve states matched exactly
+and no solve was falsely labelled optimal or solved. The five-millisecond
+limit case now matches. One interrupted MINLP has an incumbent only in
+Rust. One parallel-solve fixture lost its earlier user match and remains
+under investigation. The public row at f3c3d1e matched 246/304 exactly,
+253/304 for users. All 224 earlier user matches were preserved, all 141
+paired pre-solve states agreed and 287 audits found no false claims.
 With `--skip-uncaptured` a missing observation remains in
 the denominator as unmeasured, without writing a failed observation or
 competing with an ongoing Python capture.
@@ -504,3 +505,15 @@ as the reference. The full audit is running. The library now matches
 random stream 4,931/5,000 exactly and 4,996/5,000 for users.
 The workspace check passed 478 engine, 12 native and 40 harness tests.
 The two Ghana scenarios take priority before further rare language cases.
+
+
+## Exact price correction
+
+The bound search corrects candidate duals on the original decimal rows.
+A candidate basis is only a hint. Every reported bound uses valid
+multipliers over the entire box, rounded outward. An optimal HiGHS status
+without a primal can trigger a single LP retry without presolve under the
+remaining limits. The combined check passed 483 engine, 12 native and 40
+harness tests. A targeted replay matched 804 of 881 jobs exactly with 73
+differences, four gaps and no flagged claims. The full public and test
+rows still precede these changes.

@@ -2,10 +2,10 @@
 
 | Source | Programs | Equal (exact) | Different | Unsupported or unmeasured | Equal for users | Other optimum | Wrong claims / audited | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| tests | 14870 | 13035 | 1244 | 591 | 13593 | 1 | 1/14870 | 6513/6513 |
+| tests | 14870 | 13574 | 978 | 318 | 14178 | 1 | 0/14870 | 6513/6513 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 218 | 50 | 36 | 224 | 0 | 0/286 | 141/141 |
+| public | 304 | 246 | 26 | 32 | 253 | 0 | 0/287 | 141/141 |
 | random | 5000 | 4931 | 67 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 2 | 2 | 0 | 2 | 0 | 0/4 | 2/4 |
@@ -51,4 +51,4 @@ programs claiming an optimum or solved system without corresponding reference
 confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims and new incumbents.
 
-- tests `c76fe038d9ed` unconfirmed optimal or solved at solve 1
+- tests `519c88670770` unconfirmed incumbent at solve 1

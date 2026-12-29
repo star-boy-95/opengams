@@ -2,6 +2,8 @@
 //! check in the parent module uses the actual binary inputs. The separate
 //! optimality check interprets each input as its shortest round-trip decimal,
 //! as in the reference linear backends. Solver floats only suggest a basis.
+mod dual;
+
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
 use crate::generate::Problem;
@@ -15,7 +17,11 @@ type Line = BTreeMap<usize, Q>;
 /// Find one exact solution using sparse elimination. Missing unknowns are
 /// zero. A fill or precision budget stops proof attempts on pathological
 /// matrices. No partial result may be used as a certificate.
-pub(crate) fn solve(mut equations: Vec<(Line, Q)>) -> Option<Line> {
+pub(crate) fn solve(equations: Vec<(Line, Q)>) -> Option<Line> {
+    eliminate(equations, false)
+}
+
+fn eliminate(mut equations: Vec<(Line, Q)>, first: bool) -> Option<Line> {
     let mut users = BTreeMap::<usize, BTreeSet<usize>>::new();
     let mut queue = BinaryHeap::new();
     let mut work = 0usize;
@@ -39,9 +45,12 @@ pub(crate) fn solve(mut equations: Vec<(Line, Q)>) -> Option<Line> {
             }
             continue;
         }
-        let pivot = *row
-            .keys()
-            .min_by_key(|j| users.get(j).map_or(0, |s| s.len()))?;
+        let pivot = if first {
+            *row.first_key_value()?.0
+        } else {
+            *row.keys()
+                .min_by_key(|j| users.get(j).map_or(0, |s| s.len()))?
+        };
         for j in row.keys() {
             users.get_mut(j)?.remove(&i);
         }
@@ -461,114 +470,6 @@ impl Certificate {
         None
     }
 
-    fn weights(&self, duals: &[f64]) -> Option<Line> {
-        if self.rows.len() != duals.len() {
-            return None;
-        }
-        let mut y = Line::new();
-        for (i, (row, &d)) in self.rows.iter().zip(duals).enumerate() {
-            if d == 0. || row.sense == "n" {
-                continue;
-            }
-            let w = -&self.sign * rational(d)?;
-            if row.sense == "e" || w.is_positive() == (row.sense == "l") {
-                y.insert(i, w);
-            }
-        }
-        Some(y)
-    }
-
-    /// sign*z + sum(y_i * row_i) is a lower bound on sign*z at every
-    /// feasible point. Minimize this affine function over the column box.
-    fn cost(&self, y: &Line) -> Option<Exact> {
-        let mut form = Exact::column(0).scale(&self.sign)?;
-        for (&i, w) in y {
-            let row = self.rows.get(i)?;
-            if row.sense != "e" && (row.sense == "n" || w.is_positive() != (row.sense == "l")) {
-                return None;
-            }
-            form.offset += w * &row.form.offset;
-            if !small(&form.offset) {
-                return None;
-            }
-            for (&j, a) in &row.form.coefficients {
-                let c = form.coefficients.entry(j).or_default();
-                *c += a * w;
-                if !small(c) {
-                    return None;
-                }
-                if c.is_zero() {
-                    form.coefficients.remove(&j);
-                }
-            }
-        }
-        Some(form)
-    }
-
-    /// Try to remove slope noise exactly in the free columns of the
-    /// proposed basis. Always check signs and the resulting cost anew.
-    fn correct(&self, y: &Line, slope: &Line, point: &[Q]) -> Option<Line> {
-        let mut system = BTreeMap::new();
-        for (j, (r, x)) in self.bounds.iter().zip(point).enumerate() {
-            if r.fixed() {
-                continue;
-            }
-            if r.lower.as_ref() != Some(x) && r.upper.as_ref() != Some(x)
-                || slope
-                    .get(&j)
-                    .is_some_and(|s| r.end(s.is_negative()).is_none())
-            {
-                system.insert(
-                    j,
-                    (Line::new(), -slope.get(&j).cloned().unwrap_or_default()),
-                );
-            }
-        }
-        for (i, row) in self.rows.iter().enumerate() {
-            if row.sense != "e" && !y.contains_key(&i) {
-                continue;
-            }
-            for (&j, c) in &row.form.coefficients {
-                if let Some((line, _)) = system.get_mut(&j) {
-                    line.insert(i, c.clone());
-                }
-            }
-        }
-        let mut next = y.clone();
-        for (i, v) in solve(system.into_values().collect())? {
-            let w = next.entry(i).or_default();
-            *w += v;
-            if w.is_zero() {
-                next.remove(&i);
-            }
-        }
-        Some(next)
-    }
-
-    fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
-        let y = self.weights(duals)?;
-        let form = self.cost(&y)?;
-        let bound = |f: &Exact| {
-            f.value(|j| {
-                let c = f.coefficients.get(&j)?;
-                self.bounds.get(j)?.end(c.is_negative()).cloned()
-            })
-        };
-        let initial = bound(&form);
-        let value = &self.sign * point.first()?;
-        if initial
-            .as_ref()
-            .is_some_and(|b| &value - b <= self.tolerance)
-        {
-            return initial;
-        }
-        let corrected = self
-            .correct(&y, &form.coefficients, point)
-            .and_then(|weights| self.cost(&weights))
-            .and_then(|f| bound(&f));
-        initial.max(corrected)
-    }
-
     fn apply(&self, p: &Problem, out: &mut Solution, x: &[Q]) -> Option<()> {
         let z = x.first()?.to_f64()?;
         if out.bound == out.objective {
@@ -689,7 +590,16 @@ impl Certificate {
         }
         if self.strict {
             out.model_status = 8;
-            out.bound = bound.and_then(|b| (&self.sign * b).to_f64());
+            // The bound applies to sign*z. Round down before undoing the
+            // sign, so maximization gets an upper enclosure.
+            out.bound = bound.and_then(|b| {
+                let lower = super::outward_pair(&b)?[0];
+                Some(if self.sign.is_positive() {
+                    lower
+                } else {
+                    -lower
+                })
+            });
             out.gap = out
                 .bound
                 .zip(out.objective)
