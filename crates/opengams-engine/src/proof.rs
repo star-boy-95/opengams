@@ -319,15 +319,7 @@ fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> O
             }
         }
         if !end.is_infinite() {
-            let approx = v.to_f64()?;
-            let round = rational(approx)?;
-            *end = if i == 0 && round > v {
-                approx.next_down()
-            } else if i == 1 && round < v {
-                approx.next_up()
-            } else {
-                approx
-            };
+            *end = outward_pair(&v)?[i];
         }
     }
     Some(ends)
@@ -338,11 +330,14 @@ fn interval_of(written: &Exact, bounds: impl Fn(usize) -> Option<[f64; 2]>) -> O
 #[cfg(feature = "native")]
 pub fn affine_enclosure(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
     let exact = Exact::rebuild(ops)?.value(|j| rational(*x.get(j)?))?;
+    outward_pair(&exact)
+}
+fn outward_pair(exact: &Q) -> Option<[f64; 2]> {
     let v = exact.to_f64()?;
     let rounded = rational(v)?;
     Some([
-        if rounded > exact { v.next_down() } else { v },
-        if rounded < exact { v.next_up() } else { v },
+        if &rounded > exact { v.next_down() } else { v },
+        if &rounded < exact { v.next_up() } else { v },
     ])
 }
 
@@ -427,7 +422,14 @@ pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
         .coefficients
         .into_iter()
         .filter(|(_, v)| !v.is_zero())
-        .map(|(j, g)| Some((j, g.to_f64()?)))
+        .map(|(j, g)| {
+            // The search consumes the midpoint of the two outward
+            // binary64 endpoints. It can differ by one ulp from a
+            // conversion directly to the nearest representable value.
+            let [lo, hi] = outward_pair(&g)?;
+            let slope = if lo == hi { lo } else { lo * 0.5 + hi * 0.5 };
+            slope.is_finite().then_some((j, slope))
+        })
         .collect()
 }
 
@@ -786,6 +788,22 @@ mod tests {
         remove_additive_cancellations(&mut square);
         assert!(matches!(square[0], Absent(_)));
     }
+    #[cfg(feature = "native")]
+    #[test]
+    fn search_slopes_use_the_midpoint_of_adjacent_doubles() {
+        let ops = [
+            Number(1.),
+            Number(3.),
+            Binary(Op::Div),
+            Number(1e-12),
+            Binary(Op::Div),
+            Column(0),
+            Binary(Op::Mul),
+        ];
+        let g = slopes(&ops).unwrap();
+        assert_eq!(g, vec![(0, 333333333333.3334)]);
+    }
+
     #[test]
     fn exact_before_collection() {
         let ops = [

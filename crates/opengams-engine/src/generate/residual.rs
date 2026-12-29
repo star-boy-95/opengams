@@ -50,6 +50,9 @@ impl Row {
 
     #[cfg(feature = "native")]
     pub(crate) fn middle(&self, x: &[f64]) -> Option<f64> {
+        if let Some(value) = crate::decimal::middle(&self.expression, x) {
+            return Some(value);
+        }
         let [l, h] = self.interval(x)?;
         (h - l <= 1e-9f64.max(4. * ulp(l))).then_some(if l == h { l } else { l * 0.5 + h * 0.5 })
     }

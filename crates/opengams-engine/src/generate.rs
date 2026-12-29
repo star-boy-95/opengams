@@ -500,6 +500,27 @@ impl Builder {
         ops.push(step);
         Ok(())
     }
+    /// The reference compiles both sides before visiting a single row.
+    /// A refused literal is a compilation error even under a false guard.
+    fn check_literals(rt: &Runtime<'_>, eq: &Equation) -> Result<()> {
+        let mut todo = vec![eq.right, eq.left];
+        while let Some(id) = todo.pop() {
+            let node = &rt.program.exprs[id];
+            match &node.expr {
+                Expr::Call(name, _) if name == "$undf" => {
+                    return Err(Diagnostic::eval(node.line, "UNDF needs $onUndf"));
+                }
+                Expr::Ref(Reference { args, .. }) | Expr::Tuple(args) | Expr::Call(_, args) => {
+                    todo.extend(args.iter().rev())
+                }
+                Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
+                Expr::Binary(_, a, b) => todo.extend([*b, *a]),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+
     fn equation(
         &mut self,
         rt: &Runtime<'_>,
@@ -517,6 +538,7 @@ impl Builder {
         let outer = Env::new();
         let mut plan = Domain::build(rt, &head.args, &outer, false)?;
         plan.filters.extend(eq.condition);
+        Self::check_literals(rt, eq)?;
         let mut seen = HashSet::new();
         plan.walk(rt, &outer, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
@@ -814,6 +836,21 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn compile_refused_literals_before_evaluating_factors() {
+        for expr in ["(x-x)/eps=e=undf", "x=e=undf$0"] {
+            let out = run(&Job {
+                source: format!(
+                    "variable x;equation e;
+e..{expr};model m/e.x/;solve m using mcp;"
+                ),
+                ..Job::default()
+            });
+            assert_eq!(out["error"]["line"], 2, "{out}");
+            assert_eq!(out["error"]["message"], "UNDF needs $onUndf", "{out}");
+        }
+    }
+
     #[test]
     fn extrema_in_rows_and_vacuous_infinite_bounds() {
         let run_checked = |body: &str| {

@@ -236,11 +236,21 @@ fn evaluate(ops: &[Step], x: &[f64], c: Context) -> Option<Range> {
 }
 
 pub fn interval(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
-    let mut value = evaluate(ops, x, Context(40))?;
-    let width = value.hi.add(&value.lo.neg(), Context(40), Upper)?;
-    if width.out(Upper)? > 1e-20 {
-        value = evaluate(ops, x, Context(128))?;
-    }
+    // Loss of precision can put an intermediate value outside a
+    // function's domain. Retry that case as well as a wide result.
+    let first = evaluate(ops, x, Context(40));
+    let sharp = first.as_ref().is_some_and(|v| {
+        v.single()
+            || v.hi
+                .add(&v.lo.neg(), Context(40), Upper)
+                .and_then(|d| d.out(Upper))
+                .is_some_and(|w| w <= 1e-20)
+    });
+    let value = if sharp {
+        first?
+    } else {
+        evaluate(ops, x, Context(128)).or(first)?
+    };
     Some([value.lo.out(Lower)?, value.hi.out(Upper)?])
 }
 
@@ -256,6 +266,24 @@ pub fn middle(ops: &[Step], x: &[f64]) -> Option<f64> {
 mod tests {
     use super::*;
     use Step::*;
+    #[test]
+    fn retry_after_low_precision_leaves_the_log_domain() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let log = [
+            Number(1e100),
+            Column(0),
+            Binary(Op::Add),
+            Number(1e100),
+            Binary(Op::Sub),
+            Function("log"),
+            Number(0.),
+            Binary(Op::Sub),
+        ];
+        assert!(evaluate(&log, &[1.], Context(40)).is_none());
+        assert_eq!(middle(&log, &[1.]).unwrap().to_bits(), 0);
+    }
     #[test]
     fn cancellation_and_last_decimal_place() {
         let a = 0.2478885888207567;

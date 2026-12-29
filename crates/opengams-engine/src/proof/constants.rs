@@ -83,6 +83,22 @@ fn bounds(ops: &[Step], cols: &[Column]) -> Option<[f64; 2]> {
             _ => s,
         });
     }
+    if !point {
+        // Simplify a difference only inside its own additive subtree.
+        // For example sqrt(x-x) is identically zero but sqrt(x)-sqrt(x)
+        // is not defined throughout an unrestricted x domain.
+        let mut simplified = leaves.clone();
+        for step in &mut simplified {
+            if let Step::Column(j) = *step {
+                *step = Step::Absent(usize::MAX - j);
+            }
+        }
+        super::remove_additive_cancellations(&mut simplified);
+        if !simplified.iter().any(|op| matches!(op, Step::Absent(_))) {
+            leaves = simplified;
+            point = true;
+        }
+    }
     stable_steps(&leaves)?;
     #[cfg(feature = "native")]
     if point {
@@ -241,6 +257,26 @@ mod tests {
             holds("e", bounds(&[x, y, Binary(Op::Add)], &cols)),
             Verdict::Unknown
         ));
+    }
+    #[test]
+    #[cfg(feature = "native")]
+    fn variable_cancellation_stays_inside_the_function() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let cols = [Column {
+            name: "x".into(),
+            key: vec![],
+            lo: -1.,
+            up: 1.,
+            initial: 0.,
+            integer: false,
+        }];
+        let x = Step::Column(0);
+        let sqrt = Function("sqrt");
+        let sub = Binary(Op::Sub);
+        assert_eq!(bounds(&[x, x, sub, sqrt], &cols), Some([0., 0.]));
+        assert!(bounds(&[x, sqrt, x, sqrt, sub], &cols).is_none());
     }
     #[test]
     fn lost_units_do_not_cross_discontinuities() {

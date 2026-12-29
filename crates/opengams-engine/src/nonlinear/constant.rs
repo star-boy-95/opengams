@@ -26,7 +26,7 @@ fn nearby(p: &Problem, x: &[f64]) -> Option<bool> {
         .collect();
     for r in p.rows.iter().filter(|r| r.sense != "n") {
         let at = r.evaluate(&moved)?;
-        let exact = crate::decimal::middle(&r.expression, &moved).or_else(|| r.middle(&moved))?;
+        let exact = r.middle(&moved)?;
         let mut size = r.rhs.abs();
         for (&j, &g) in at.gradient.iter() {
             size = size.max((g * moved[j]).abs());
