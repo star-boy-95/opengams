@@ -59,6 +59,12 @@ impl Atoms {
                     Shape::Sum(constant.to_bits(), terms)
                 }
                 Action::Apply(k, a, b) => {
+                    // A square can also be spelled as an explicit
+                    // product or a power. Its copies can cancel.
+                    let (k, b) = match k {
+                        Kernel::Square | Kernel::FixedPow(2.) => (Kernel::Mul, Some(a)),
+                        _ => (k, b),
+                    };
                     let (flag, parameter) = match k {
                         Kernel::FixedPow(c) => (false, c.to_bits()),
                         Kernel::SmoothMin(sine, mu) => (sine, mu.to_bits()),

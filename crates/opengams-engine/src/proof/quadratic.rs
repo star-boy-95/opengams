@@ -174,7 +174,7 @@ impl Atoms {
                     inputs[&a].times(&inputs[&b], budget)?
                 }
                 Action::Apply(Kernel::Square | Kernel::FixedPow(2.), a, None)
-                    if inputs.get(&a)?.linear() =>
+                    if inputs.get(&a)?.expand_square() =>
                 {
                     inputs[&a].times(&inputs[&a], budget)?
                 }
@@ -217,11 +217,15 @@ impl Poly {
     fn is_constant(&self) -> bool {
         self.terms.keys().all(|&key| key == CONSTANT)
     }
-    fn linear(&self) -> bool {
-        self.degree <= 1
+    // Keep an affine shift inside its operation. The coefficient of
+    // sqr(y) in the source is independent of the one in sqr(y+1).
+    // Expanding the second term before testing the first coefficient
+    // could mistake ordinary rounding for the loss of that coefficient.
+    fn expand_square(&self) -> bool {
+        self.degree <= 1 && (self.terms.len() <= 1 || !self.terms.contains_key(&CONSTANT))
     }
     fn fits(&self, b: &Self) -> bool {
-        self.degree + b.degree <= 2
+        self.degree == 0 || b.degree == 0 || self.expand_square() && b.expand_square()
     }
     fn number(x: f64) -> Option<Self> {
         if x == 0. {
@@ -348,7 +352,7 @@ impl Poly {
                             match c.ends()? {
                                 [0., 0.] => Self::number(1.)?,
                                 [1., 1.] => a,
-                                [2., 2.] if a.linear() => a.times(&a, budget)?,
+                                [2., 2.] if a.expand_square() => a.times(&a, budget)?,
                                 _ if !a.is_constant() => atoms.power(a, c, columns)?,
                                 _ => Self::scalar(a.constant()?.binary(B::Pow, &c)?)?,
                             }
@@ -358,7 +362,7 @@ impl Poly {
                 }
                 Step::Function("sqr") => {
                     let a = stack.pop()?;
-                    if a.linear() {
+                    if a.expand_square() {
                         a.times(&a, budget)?
                     } else {
                         atoms.take(Kernel::Square, a, None)?
@@ -775,6 +779,66 @@ mod tests {
         );
         for claim in [Claim::Minimum(&[1e-6]), Claim::Infeasible] {
             assert_eq!(unchanged(&p, &mut t, &[0.], claim), Some(false));
+        }
+    }
+
+    #[test]
+    fn a_shifted_square_and_an_unshifted_square_are_distinct_terms() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (p, mut t) = single_row(
+            vec![
+                Number(1.),
+                Number(1e-16),
+                Binary(Op::Add),
+                Column(0),
+                Function("sqr"),
+                Binary(Op::Mul),
+                Column(0),
+                Number(1.),
+                Binary(Op::Add),
+                Function("sqr"),
+                Number(2.),
+                Column(0),
+                Binary(Op::Mul),
+                Binary(Op::Sub),
+                Number(1.),
+                Binary(Op::Sub),
+                Binary(Op::Sub),
+            ],
+            1e9,
+        );
+        let local = || Claim::Minimum(&[1e-6]);
+        assert_eq!(unchanged(&p, &mut t, &[0.], local()), Some(true));
+        assert_eq!(unchanged(&p, &mut t, &[5e8], local()), Some(false));
+        assert_eq!(unchanged(&p, &mut t, &[0.], Claim::Infeasible), Some(false));
+    }
+
+    #[test]
+    fn equivalent_spellings_of_a_shifted_square_still_cancel() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let base = [Column(0), Number(1.), Binary(Op::Add)];
+        for tail in [
+            vec![Function("sqr")],
+            vec![Number(2.), Binary(Op::Pow)],
+            vec![Column(0), Number(1.), Binary(Op::Add), Binary(Op::Mul)],
+        ] {
+            let mut expression = vec![Number(1.), Number(1e-16), Binary(Op::Add)];
+            expression.extend(base);
+            expression.extend([Function("sqr"), Binary(Op::Mul)]);
+            expression.extend(base);
+            expression.extend(tail);
+            expression.push(Binary(Op::Sub));
+            let (p, mut t) = single_row(expression, 1e9);
+            assert_eq!(
+                unchanged(&p, &mut t, &[0.], Claim::Minimum(&[1e-6])),
+                Some(false)
+            );
         }
     }
 
