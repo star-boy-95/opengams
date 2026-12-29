@@ -1,6 +1,9 @@
 //! Standalone interpreter for OpenGAMS source text.
 #![forbid(unsafe_code)]
+pub mod error;
 pub mod gdx;
+pub mod lexer;
+pub mod source;
 pub mod tape;
 
 use serde::Deserialize;
@@ -42,16 +45,37 @@ impl Default for Options {
 }
 
 pub fn run(job: &Job) -> Value {
-    if let Some((line, _)) = job
-        .source
-        .lines()
-        .enumerate()
-        .find(|(_, s)| !s.trim().is_empty() && !s.starts_with('*'))
-    {
-        return json!({"unsupported":{"line":line + 1,"file":job.options.filename,"message":"source statements are not implemented yet"}});
+    match execute(job) {
+        Ok(v) => v,
+        Err(mut err) => {
+            err.file = job.options.filename.clone();
+            if err.kind == "Unsupported" {
+                json!({"unsupported":err})
+            } else {
+                json!({"error":err,"displays":[],"solves":[]})
+            }
+        }
     }
-    json!({"state":{"title":"","labels":[],"names":{},"aliases":{},"acronyms":[],
-        "sets":{},"params":{},"vars":{},"eqs":{},"models":{},"displays":[],"log":[]},"solves":[]})
+}
+
+fn execute(job: &Job) -> error::Result<Value> {
+    let source = source::preprocess(job)?;
+    let tokens = lexer::lex(&source.text)?;
+    for tok in tokens {
+        if tok.kind == lexer::Kind::Stray {
+            return Err(tok.error("invalid token"));
+        }
+        if tok.kind != lexer::Kind::End && !tok.is(";") {
+            return Err(error::Diagnostic::gap(
+                tok.line,
+                format!("statement starting with {}", tok.describe()),
+            ));
+        }
+    }
+    Ok(
+        json!({"state":{"title":source.title,"labels":[],"names":{},"aliases":{},"acronyms":[],
+        "sets":{},"params":{},"vars":{},"eqs":{},"models":{},"displays":[],"log":source.log},"solves":[]}),
+    )
 }
 
 #[cfg(test)]

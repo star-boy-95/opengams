@@ -1,8 +1,10 @@
 # Rust engine handoff
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
-This branch is experimental. The first checkpoint establishes the reference
-and a CLI that accepts empty programs and explicitly declines statements.
+This branch is experimental. The lexer tracks byte ranges and character columns.
+The preprocessor handles comments, titles, basic variable expansion and
+mode switches. The CLI currently accepts empty jobs, returns diagnostics
+for malformed directives and explicitly declines executable statements.
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
 
