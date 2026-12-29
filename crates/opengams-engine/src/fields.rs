@@ -260,11 +260,12 @@ impl Runtime<'_> {
             return Ok(());
         }
         let mut staged = Vec::new();
+        let validate = self.key_check(name, &f.domain, line, f.declared_domain);
         plan.walk_field(self, env, r, value, &mut |scope| {
             let Some(k) = self.key(&r.args, scope)? else {
                 return Ok(());
             };
-            self.validate_key(name, &f.domain, &k, line, f.declared_domain)?;
+            validate(&k)?;
             let v = self.eval(value, scope)?;
             if staged.len() >= crate::runtime::MAX_ASSIGNMENT_RECORDS {
                 return Err(Diagnostic::gap(line, "field assignment record limit"));
@@ -272,6 +273,7 @@ impl Runtime<'_> {
             staged.push((k, v));
             Ok(())
         })?;
+        drop(validate);
         // Evaluate the entire right hand side before checking the records.
         // An expression error in a later row takes precedence over a bad
         // field value, and no part of the assignment has taken effect yet.

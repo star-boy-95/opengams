@@ -151,6 +151,49 @@ impl Runtime<'_> {
         Ok(())
     }
 
+    /// Resolve a target domain once for all rows of an assignment or
+    /// equation. Its sets cannot change before the staged writes commit.
+    /// Resolve errors only on a visited key, in the ordinary check order.
+    pub(crate) fn key_check<'a>(
+        &'a self,
+        name: &'a str,
+        domain: &'a [String],
+        line: usize,
+        declared: bool,
+    ) -> impl Fn(&[Label]) -> Result<()> + 'a {
+        let mut width = 0;
+        let mut checks = Vec::new();
+        let uni = self.source.modes(line).has(Mode::Uni);
+        let resolved = domain.iter().all(|d| {
+            let root = self.root(d);
+            if root == "*" {
+                width += 1;
+                return true;
+            }
+            let Some(set) = self.sets.get(root) else {
+                return false;
+            };
+            let end = width + set.dim.max(1);
+            if !uni {
+                checks.push((width..end, set));
+            }
+            width = end;
+            true
+        });
+        move |key| {
+            if resolved
+                && key.len() == width
+                && checks
+                    .iter()
+                    .all(|(range, set)| set.contains(&key[range.clone()]))
+            {
+                Ok(())
+            } else {
+                self.validate_key(name, domain, key, line, declared)
+            }
+        }
+    }
+
     pub fn validate_key(
         &self,
         name: &str,
@@ -511,6 +554,46 @@ mod tests {
             "{b}"
         );
     }
+    #[test]
+    fn prepared_membership_preserves_tuple_width_aliases_and_first_errors() {
+        let job = Job {
+            source: "set i /a,b/,j /c,d/, arc(i,j) /a.c/;\nalias(i,k);\n$onUni\nscalar n;".into(),
+            ..Default::default()
+        };
+        let source = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&source).unwrap();
+        let mut rt = crate::runtime::Runtime::new(&program, &source, &job.options);
+        rt.install_declarations().unwrap();
+        let last = source.text.lines().count();
+        assert!(source.modes(last).has(crate::source::Mode::Uni));
+        for line in [1, last] {
+            for names in [
+                vec!["arc", "*", "k"],
+                vec!["k", "j", "*", "k"],
+                vec!["i", "unknown"],
+            ] {
+                let domain: Vec<String> = names.into_iter().map(String::from).collect();
+                let check = rt.key_check("p", &domain, line, true);
+                for key in [
+                    vec![],
+                    vec![0, 2],
+                    vec![3, 0],
+                    vec![0, 2, 1, 1],
+                    vec![1, 2, 3, 0],
+                    vec![0, 2, 1, 3],
+                    vec![0, 2, 1, 3, 2],
+                ] {
+                    let original = rt.validate_key("p", &domain, &key, line, true);
+                    assert_eq!(
+                        check(&key).map_err(|e| e.message),
+                        original.map_err(|e| e.message),
+                        "{domain:?} {line} {key:?}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn new_scalar_data_replace_explanatory_text() {
         for (switch, kind, expected) in [
