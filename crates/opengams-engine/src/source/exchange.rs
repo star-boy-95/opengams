@@ -1,6 +1,7 @@
 //! Compile-time data are stored once at the position of each directive.
 //! Parser passes, including those for $eval, replay these loads without
 //! consulting the filesystem or executing any ordinary assignments.
+mod declare;
 mod unload;
 use super::{Modes, Source, files, word};
 use crate::Options;
@@ -55,12 +56,15 @@ impl Directive<'_> {
     fn fail(&self, msg: impl Into<String>) -> Diagnostic {
         Diagnostic::lex(self.line, 1, msg)
     }
+    fn spelling(&self) -> &str {
+        match self.name {
+            "gdxload" => "gdxLoad",
+            "declareandload" => "declareAndLoad",
+            name => name,
+        }
+    }
     fn open(&self, filename: &str) -> Result<Input> {
-        let name = if self.name == "gdxload" {
-            "gdxLoad"
-        } else {
-            "gdxin"
-        };
+        let name = self.spelling();
         let path =
             files::find_with_extension(filename, self.parent, None, self.opts, false, ".gdx")
                 .ok_or_else(|| self.fail(format!("${name} file not found: {filename}")))?;
@@ -116,7 +120,7 @@ impl DataFiles {
         if name != "clear" && !ctx.opts.allow_file_io {
             return Err(ctx.fail(format!(
                 "${} is disabled in restricted/Studio mode",
-                if name == "gdxload" { "gdxLoad" } else { name }
+                ctx.spelling()
             )));
         }
         if name == "gdxin" || name == "gdxout" {
@@ -136,22 +140,32 @@ impl DataFiles {
             }
             return Ok(tail);
         }
-        let (body, tail) = if matches!(name, "gdxload" | "clear") {
-            rest.split_at(rest.find('$').unwrap_or(rest.len()))
-        } else {
-            (rest, "")
-        };
+        let split_tail = |text: &'a str| text.split_at(text.find('$').unwrap_or(text.len()));
         let mut temporary;
-        let (input, body) = if name == "gdxload" {
-            let (file, items) = word(body);
+        let mut declared = None;
+        let (input, body, tail) = if matches!(name, "gdxload" | "declareandload") {
+            let (file, items) = word(rest);
+            let (items, tail) = split_tail(items);
             if file.is_empty() {
-                return Err(ctx.fail("$gdxLoad needs a file name"));
+                return Err(ctx.fail(format!("${} needs a file name", ctx.spelling())));
+            }
+            let declare = name == "declareandload";
+            if declare && !items.trim_matches([' ', ';']).is_empty() {
+                return Err(ctx.fail("$declareAndLoad takes only a file name"));
             }
             temporary = ctx.open(file)?;
+            if declare {
+                declared = Some(declare::from_file(source, &ctx, &temporary.file.symbols)?);
+            }
             ctx.name = "load";
-            (Some(&mut temporary), items)
+            (Some(&mut temporary), items, tail)
         } else {
-            (self.input.as_mut(), body)
+            let (body, tail) = if name == "clear" {
+                split_tail(rest)
+            } else {
+                (rest, "")
+            };
+            (self.input.as_mut(), body, tail)
         };
         if name == "unload" && self.output.is_none() {
             return Err(ctx.fail("$unload without an open GDX file (use $gdxout first)"));
@@ -161,7 +175,10 @@ impl DataFiles {
                 "${name} without an open GDX file (use $gdxin first)"
             )));
         }
-        let items = parser::load_items(source, body, ctx.name, ctx.line)?;
+        let items = match declared {
+            Some(items) => items,
+            None => parser::load_items(source, body, ctx.name, ctx.line)?,
+        };
         if items.is_empty() && !matches!(name, "unload" | "clear") {
             if let Some(input) = input {
                 let desc = input

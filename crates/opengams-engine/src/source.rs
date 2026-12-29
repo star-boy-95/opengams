@@ -15,7 +15,7 @@ mod macros;
 mod modes;
 pub(crate) use modes::Mode;
 pub use modes::Modes;
-const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
+const DIRECTIVES: &str = "set setlocal setglobal drop droplocal dropglobal eval evallocal evalglobal setddlist setenv dropenv setargs shift macro include batinclude libinclude if ifi ife ifthen ifthene iftheni elseif elseifi elseife else endif stop error exit abort label goto ontext offtext title stitle hidden double single eject lines stars remark show showfiles showmacros showvariables use999 maxgoto comment log funclibin eolcom inlinecom onecho onechos onechov offecho echo echon onput onputs onputv offput clear gdxin gdxout gdxload declareandload load loaddc loaddcm loaddcr loadm loadr unload call onembeddedcode onembeddedcodes onembeddedcodev offembeddedcode";
 const REFUSED: &str = "calltool clearerror clearerrors compress decompress dollar encrypt escape expose gdxloadall gdxunload hiddencall hiddencalltool hide kill loadfiltered loadfilteredm loadfilteredr loadidx maxcol mincol offexpand offnestcom onexpand onnestcom phantom prefixpath protect purge save scratchfilename setcomps setnames slice splitoption sysinclude terminate use205 use225 version xsave";
 
 fn listed(list: &str, key: &str) -> bool {
@@ -88,6 +88,14 @@ impl Source {
             .get(line.saturating_sub(1))
             .copied()
             .unwrap_or_default()
+    }
+    fn check_space(&self, line: usize, extra: usize) -> Result<()> {
+        if self.locations.len() >= 4_000_000
+            || self.text.len().saturating_add(extra) > 128 * 1024 * 1024
+        {
+            return Err(Diagnostic::gap(line, "expanded program limit"));
+        }
+        Ok(())
     }
     fn emit(&mut self, text: &str, modes: Modes) {
         if !self.modes.is_empty() {
@@ -750,9 +758,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
         }
         let line = frame.pos;
         result.current = (frame.id, line);
-        if result.locations.len() >= 4_000_000 || result.text.len() > 128 * 1024 * 1024 {
-            return Err(Diagnostic::gap(line, "expanded program limit"));
-        }
+        result.check_space(line, 0)?;
         let raw = pending.as_deref().unwrap_or(&frame.lines[line - 1]);
         let fail = |s: &str| Diagnostic::lex(line, 1, s);
         if frame.skip {
@@ -938,8 +944,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
             let mut tail = "";
             match name.as_str() {
-                "gdxin" | "gdxout" | "gdxload" | "load" | "loaddc" | "loadm" | "loadr"
-                | "loaddcm" | "loaddcr" | "unload" | "clear" => {
+                "gdxin" | "gdxout" | "gdxload" | "declareandload" | "load" | "loaddc" | "loadm"
+                | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
                     let ctx = exchange::Directive {
                         line,
                         name: &name,
