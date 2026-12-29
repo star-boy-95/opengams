@@ -178,11 +178,16 @@ fn records(
     if slot < fixed.len() && fixed.len() <= 2 && source.values.len() > 100_000 {
         return None;
     }
+    // A selected subset may have only a handful of members in a
+    // large table. Stop if a range turns out wider than a dense walk.
+    // On fallback both callers discard their partial, local result.
+    let mut budget = members.elements.len();
     if slot == fixed.len() {
         for (key, &value) in source.values.range(fixed.clone()..) {
             let Some(tail) = key.strip_prefix(fixed.as_slice()) else {
                 break;
             };
+            budget = budget.checked_sub(1)?;
             let &[label] = tail else { return None };
             if crate::arithmetic::truth(value) && members.elements.contains_key(tail) {
                 take(label, value);
@@ -191,6 +196,7 @@ fn records(
     } else if let Some(scan) = source.reverse.remaining(&source.values, slot, &fixed) {
         fixed.insert(slot, 0);
         for label in scan {
+            budget = budget.checked_sub(1)?;
             fixed[slot] = label;
             if members.elements.contains_key(&[label][..]) {
                 let value = source.get(&fixed);
@@ -473,6 +479,37 @@ mod tests {
                 "x:n4", "x:n6", "x:n7", "y:n6", "y:n7", "w:n4", "w:n6", "w:n7"
             ]
         );
+    }
+
+    #[test]
+    fn a_wide_range_abandons_partial_results_on_a_small_subset() {
+        let job = Job {
+            source: "set i /n1*n20/, s(i) /n1,n4,n9,n11/;
+                parameter a(*,i), b(i,*); a('q',i)=1; b(i,'q')=1;
+                variables z,x(i); equation e;
+                e.. z=e=sum(s$a('q',s),x(s))+sum(s$b(s,'q'),x(s));
+                model m/all/;"
+                .into(),
+            ..Default::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let eq = rt.models.definitions["e"];
+        let mut b = Builder {
+            varying: program.exprs.varying(|name| rt.vars.contains_key(name)),
+            ..Default::default()
+        };
+        b.prepare(&rt, eq).unwrap();
+        assert_eq!(b.reads.len(), 2);
+        for read in b.reads.values() {
+            assert!(records(read, &rt, &Env::new(), "s", |_, _| {}).is_none());
+        }
+        let mut ops = Vec::new();
+        b.expr(&rt, eq.right, &Env::new(), &mut ops).unwrap();
+        assert_eq!(b.p.cols.len(), 4);
+        assert_eq!(b.sums.len(), 6);
     }
 
     #[test]
