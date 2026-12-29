@@ -11,6 +11,10 @@ pub struct Diagnostic {
     pub col: usize,
     pub file: Option<String>,
     pub chain: Vec<(Option<String>, usize)>,
+    // The main file may be unnamed, so a missing filename cannot tell us
+    // whether an expanded line has already been mapped to its input.
+    #[serde(skip)]
+    pub(crate) located: bool,
 }
 
 impl Diagnostic {
@@ -22,6 +26,7 @@ impl Diagnostic {
             col,
             file: None,
             chain: Vec::new(),
+            located: false,
         }
     }
     pub fn lex(line: usize, col: usize, message: impl Into<String>) -> Self {

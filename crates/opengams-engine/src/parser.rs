@@ -36,7 +36,7 @@ pub fn parse(source: &Source) -> Result<Program> {
 /// block. Only prior declarations can supply compile-time data. The final
 /// parse still checks the entire block, including all of its statements.
 pub(crate) fn prefix(source: &Source) -> Result<Program> {
-    parse_program(source, true)
+    parse_program(source, true).map_err(|e| source.locate(e))
 }
 fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
