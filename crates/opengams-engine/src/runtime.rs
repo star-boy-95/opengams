@@ -542,6 +542,9 @@ impl<'a> Runtime<'a> {
             .iter()
             .map(|&id| self.eval(id, env))
             .collect::<Result<Vec<_>>>()?;
+        if crate::random::distribution(name) {
+            return self.system.random.borrow_mut().draw(name, &values, line);
+        }
         arithmetic::call(name, &values, line)
     }
     fn display(&self, line: usize, id: Id, env: &Env, follows: bool) -> Result<Value> {

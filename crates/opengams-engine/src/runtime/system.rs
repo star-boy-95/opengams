@@ -12,6 +12,7 @@ pub(crate) struct System {
     next: Cell<usize>,
     errors: i64,
     pub(super) seed: i64,
+    pub(super) random: std::cell::RefCell<crate::random::Generator>,
 }
 
 impl Default for System {
@@ -24,6 +25,7 @@ impl Default for System {
             next: Cell::new(0),
             errors: 0,
             seed: 3141,
+            random: std::cell::RefCell::new(crate::random::Generator::new(3141)),
         }
     }
 }
@@ -74,6 +76,7 @@ impl System {
             self.errors = value as i64;
         } else {
             self.seed = value as i64;
+            *self.random.get_mut() = crate::random::Generator::new(self.seed.unsigned_abs());
         }
         Ok(())
     }

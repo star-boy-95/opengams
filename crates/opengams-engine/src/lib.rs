@@ -23,6 +23,7 @@ mod nonlinear;
 pub mod parser;
 mod proof;
 mod put;
+mod random;
 mod results;
 mod runtime;
 #[cfg(feature = "native")]

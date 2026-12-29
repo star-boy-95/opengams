@@ -308,6 +308,12 @@ impl Builder {
             return Err(Diagnostic::gap(line, "equation operation limit"));
         }
         let step = match &node.expr {
+            Expr::Call(name, _) if crate::random::distribution(name) => {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!("{name}() cannot be used in an equation"),
+                ));
+            }
             Expr::Ref(r) if rt.vars.contains_key(&r.name) && r.attr.is_empty() => {
                 if let Some(key) = rt.key(&r.args, env)? {
                     self.column(rt, &r.name, key, false, line)?
