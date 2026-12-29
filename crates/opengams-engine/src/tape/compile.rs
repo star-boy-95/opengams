@@ -16,39 +16,19 @@ pub(crate) enum Action {
     Apply(Kernel, usize, Option<usize>),
 }
 
-// Terms stay in source order until the node is materialized. Constants
-// alone never need a gradient slot.
-#[derive(Default)]
-struct Part {
-    constant: f64,
-    terms: Vec<(usize, f64)>,
+// Keep linear operations as a small per-row arena until a nonlinear
+// operation needs their value. Folding (a*(b*(c*x))) as ((c*b)*a)*x
+// can change the Jacobian even when x happens to be zero.
+#[derive(Clone, Copy)]
+enum Part {
+    Number(f64),
+    Atom(usize),
+    Linear(usize),
 }
-impl Part {
-    fn atom(i: usize) -> Self {
-        Self {
-            constant: 0.,
-            terms: vec![(i, 1.)],
-        }
-    }
-    fn number(x: f64) -> Self {
-        Self {
-            constant: x,
-            terms: vec![],
-        }
-    }
-    fn scaled(mut self, c: f64) -> Self {
-        self.constant *= c;
-        for (_, v) in &mut self.terms {
-            *v *= c;
-        }
-        self
-    }
-    fn plus(mut self, rhs: Self, subtract: bool) -> Self {
-        let rhs = if subtract { rhs.scaled(-1.) } else { rhs };
-        self.constant += rhs.constant;
-        self.terms.extend(rhs.terms);
-        self
-    }
+#[derive(Clone, Copy)]
+enum Linear {
+    Scale(Part, f64),
+    Add(Part, Part, bool),
 }
 
 pub struct Builder {
@@ -58,6 +38,7 @@ pub struct Builder {
     actions: Vec<Action>,
     terms: Vec<(usize, f64)>,
     roots: Vec<usize>,
+    linear: Vec<Linear>,
 }
 impl Builder {
     pub fn new(columns: usize) -> Option<Self> {
@@ -71,6 +52,7 @@ impl Builder {
             actions: vec![Action::Input; columns],
             terms: vec![],
             roots: vec![],
+            linear: vec![],
         })
     }
     fn push(&mut self, level: usize, node: Node, action: Action) -> Option<usize> {
@@ -83,11 +65,47 @@ impl Builder {
         self.level.push(level);
         Some(id)
     }
+    fn linear(&mut self, op: Linear) -> Option<Part> {
+        if self.linear.len() >= LIMIT {
+            return None;
+        }
+        self.linear.push(op);
+        Some(Part::Linear(self.linear.len() - 1))
+    }
+
+    fn scaled(&mut self, part: Part, factor: f64) -> Option<Part> {
+        if let Part::Number(x) = part {
+            return Some(Part::Number(x * factor));
+        }
+        self.linear(Linear::Scale(part, factor))
+    }
+
     fn build(&mut self, part: Part) -> Option<usize> {
-        let Part {
-            constant,
-            mut terms,
-        } = part;
+        if let Part::Atom(j) = part {
+            return Some(j);
+        }
+        let mut pending = vec![(part, 1.)];
+        let mut constant = 0.;
+        let mut terms = Vec::new();
+        // Descend from the root, multiplying outer factors first. The
+        // right subtree contributes first, including its constant terms.
+        while let Some((child, factor)) = pending.pop() {
+            match child {
+                Part::Number(x) => constant += factor * x,
+                Part::Atom(j) => terms.push((j, factor)),
+                Part::Linear(i) => match self.linear[i] {
+                    Linear::Scale(a, c) => pending.push((a, factor * c)),
+                    Linear::Add(a, b, subtract) => {
+                        pending.push((a, factor));
+                        pending.push((b, if subtract { -factor } else { factor }));
+                    }
+                },
+            }
+        }
+        self.sum(constant, terms)
+    }
+
+    fn sum(&mut self, constant: f64, mut terms: Vec<(usize, f64)>) -> Option<usize> {
         if !constant.is_finite() || terms.iter().any(|&(_, v)| !v.is_finite()) {
             return None;
         }
@@ -99,9 +117,7 @@ impl Builder {
         {
             return Some(*node);
         }
-        // The reference expands an additive tree from the right. Repeated
-        // terms keep the first slot even if their coefficients cancel.
-        terms.reverse();
+        // Repeated terms keep the first slot even if their coefficients cancel.
         if terms.len() > 1 {
             let mut slots = HashMap::<usize, usize>::with_capacity(terms.len());
             let mut used = 0;
@@ -136,9 +152,16 @@ impl Builder {
     }
 
     fn apply(&mut self, k: Kernel, a: Part, b: Option<Part>) -> Option<Part> {
-        if a.terms.is_empty() && b.as_ref().is_none_or(|v| v.terms.is_empty()) {
-            let x = k.at(a.constant, b.map_or(0., |p| p.constant)).value;
-            return x.is_finite().then(|| Part::number(x));
+        if let Part::Number(x) = a {
+            let y = match b {
+                None => Some(0.),
+                Some(Part::Number(n)) => Some(n),
+                _ => None,
+            };
+            if let Some(y) = y {
+                let v = k.at(x, y).value;
+                return v.is_finite().then_some(Part::Number(v));
+            }
         }
         let left = self.build(a)?;
         let right = if let Some(rhs) = b {
@@ -154,7 +177,7 @@ impl Builder {
             second,
             degree,
         };
-        Some(Part::atom(self.push(
+        Some(Part::Atom(self.push(
             level,
             node,
             Action::Apply(k, left, right),
@@ -162,17 +185,17 @@ impl Builder {
     }
 
     fn binary(&mut self, op: Op, a: Part, b: Part) -> Option<Part> {
-        match op {
-            Op::Add | Op::Sub => Some(a.plus(b, op == Op::Sub)),
-            Op::Mul if a.terms.is_empty() => Some(b.scaled(a.constant)),
-            Op::Mul if b.terms.is_empty() => Some(a.scaled(b.constant)),
-            Op::Div if b.terms.is_empty() && b.constant.abs() > 1e-300 => {
-                Some(a.scaled(1. / b.constant))
-            }
-            Op::Pow if b.terms.is_empty() => self.apply(Kernel::FixedPow(b.constant), a, None),
-            Op::Mul => self.apply(Kernel::Mul, a, Some(b)),
-            Op::Div => self.apply(Kernel::Div, a, Some(b)),
-            Op::Pow => self.apply(Kernel::Pow, a, Some(b)),
+        use Part::Number;
+        match (op, a, b) {
+            (Op::Add, Number(x), Number(y)) => Some(Number(x + y)),
+            (Op::Sub, Number(x), Number(y)) => Some(Number(x - y)),
+            (Op::Add | Op::Sub, _, _) => self.linear(Linear::Add(a, b, op == Op::Sub)),
+            (Op::Mul, Number(c), p) | (Op::Mul, p, Number(c)) => self.scaled(p, c),
+            (Op::Div, _, Number(c)) if c.abs() > 1e-300 => self.scaled(a, 1. / c),
+            (Op::Pow, _, Number(c)) => self.apply(Kernel::FixedPow(c), a, None),
+            (Op::Mul, _, _) => self.apply(Kernel::Mul, a, Some(b)),
+            (Op::Div, _, _) => self.apply(Kernel::Div, a, Some(b)),
+            (Op::Pow, _, _) => self.apply(Kernel::Pow, a, Some(b)),
             _ => None,
         }
     }
@@ -180,12 +203,13 @@ impl Builder {
     /// Append one nonlinear residual. An absent column can occur only in
     /// the original representation of a fully collected affine row.
     pub fn expression(&mut self, ops: &[Step]) -> Option<()> {
+        self.linear.clear();
         let mut stack: Vec<Part> = Vec::new();
         for &step in ops {
             let part = match step {
-                Step::Column(j) if j < self.n => Part::atom(j),
-                Step::Number(x) if x.is_finite() => Part::number(x),
-                Step::Neg => stack.pop()?.scaled(-1.),
+                Step::Column(j) if j < self.n => Part::Atom(j),
+                Step::Number(x) if x.is_finite() => Part::Number(x),
+                Step::Neg => self.scaled(stack.pop()?, -1.)?,
                 Step::Binary(op) => {
                     let b = stack.pop()?;
                     self.binary(op, stack.pop()?, b)?
@@ -194,19 +218,21 @@ impl Builder {
                     let child = stack.pop()?;
                     if let Some(op) = Kernel::unary(name) {
                         self.apply(op, child, None)?
-                    } else if child.terms.is_empty() {
-                        Part::number(crate::arithmetic::call(name, &[child.constant], 0).ok()?)
+                    } else if let Part::Number(x) = child {
+                        Part::Number(crate::arithmetic::call(name, &[x], 0).ok()?)
                     } else {
                         return None;
                     }
                 }
                 Step::SmoothMin(sine) => {
-                    let mu = stack.pop()?;
-                    if !mu.terms.is_empty() || mu.constant < 0. || !mu.constant.is_finite() {
+                    let Part::Number(mu) = stack.pop()? else {
+                        return None;
+                    };
+                    if mu < 0. || !mu.is_finite() {
                         return None;
                     }
                     let b = stack.pop()?;
-                    self.apply(Kernel::SmoothMin(sine, mu.constant), stack.pop()?, Some(b))?
+                    self.apply(Kernel::SmoothMin(sine, mu), stack.pop()?, Some(b))?
                 }
                 Step::Extremum(minimum) => {
                     let b = stack.pop()?;
@@ -218,7 +244,7 @@ impl Builder {
                 }
                 _ => return None,
             };
-            if stack.len() >= LIMIT || part.terms.len() > LIMIT {
+            if stack.len() >= LIMIT {
                 return None;
             }
             stack.push(part);
@@ -236,12 +262,11 @@ impl Builder {
         constant: f64,
         terms: impl IntoIterator<Item = (usize, f64)>,
     ) -> Option<()> {
-        let mut terms = terms.into_iter().take(LIMIT + 1).collect::<Vec<_>>();
+        let terms = terms.into_iter().take(LIMIT + 1).collect::<Vec<_>>();
         if terms.len() > LIMIT || terms.iter().any(|(i, _)| *i >= self.n) {
             return None;
         }
-        terms.reverse();
-        let root = self.build(Part { constant, terms })?;
+        let root = self.sum(constant, terms)?;
         self.roots.push(root);
         Some(())
     }
@@ -260,6 +285,33 @@ impl Builder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn factors_and_constants_follow_root_order() {
+        use Step::*;
+        let mut builder = Builder::new(1).unwrap();
+        builder
+            .expression(&[
+                Number(0.1),
+                Number(0.2),
+                Number(0.3),
+                Column(0),
+                Binary(Op::Mul),
+                Binary(Op::Mul),
+                Binary(Op::Mul),
+                Number(-1e16),
+                Binary(Op::Add),
+                Number(1e16),
+                Binary(Op::Add),
+                Number(1.),
+                Binary(Op::Add),
+            ])
+            .unwrap();
+        assert_eq!(builder.terms, vec![(0, 0.006000000000000001)]);
+        assert!(matches!(
+            builder.actions.last(),
+            Some(Action::Sum { constant: 0., .. })
+        ));
+    }
     #[test]
     fn flat_sum_and_invalid_sequences() {
         let mut builder = Builder::new(10000).unwrap();
