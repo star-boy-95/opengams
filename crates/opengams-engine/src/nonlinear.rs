@@ -91,16 +91,16 @@ struct Primal {
     norms: Vec<f64>,
 }
 
-struct System {
+pub(crate) struct System {
     graph: Program,
     problem: ipopt::Problem,
     started: Instant,
     limit: Options,
-    iterations: i32,
+    pub(crate) iterations: i32,
     line: usize,
 }
 impl System {
-    fn new(p: &Problem, s: &Solve) -> Result<Self> {
+    pub(crate) fn new(p: &Problem, s: &Solve) -> Result<Self> {
         let rows = p.rows.iter().filter(|r| r.sense != "n");
         let graph = compile(p.cols.len(), rows.clone(), s.line)?;
         let mut problem = ipopt::Problem {
@@ -140,7 +140,12 @@ impl System {
     fn remaining(&self) -> f64 {
         (self.limit.seconds - self.started.elapsed().as_secs_f64()).max(0.)
     }
-    fn candidate(&mut self, p: &Problem, initial: &[f64], local: bool) -> Result<Candidate> {
+    pub(crate) fn candidate(
+        &mut self,
+        p: &Problem,
+        initial: &[f64],
+        local: bool,
+    ) -> Result<Candidate> {
         let mut options = self.limit;
         options.local = local;
         loop {
@@ -356,7 +361,7 @@ impl System {
         })
     }
 
-    fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<Vec<f64>> {
+    pub(crate) fn verify(&mut self, p: &Problem, c: &mut Candidate) -> Result<Vec<f64>> {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {

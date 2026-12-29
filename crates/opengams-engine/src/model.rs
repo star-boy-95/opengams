@@ -392,6 +392,13 @@ impl Runtime<'_> {
             let targets = settings.get(&stmt.name).or_else(|| settings.get("*"));
             return crate::nonlinear::solve(p, stmt, requested == "auto", targets.copied());
         }
+        #[cfg(feature = "native")]
+        if matches!(stmt.kind.as_str(), "minlp" | "miqcp")
+            && matches!(requested, "minlp" | "auto")
+            && p.rows.iter().any(|r| r.affine.is_none())
+        {
+            return crate::minlp::solve(p, stmt);
+        }
         if !matches!(requested, "highs" | "scipy" | "simplex" | "bnb" | "auto") {
             return Err(Diagnostic::gap(
                 stmt.line,
