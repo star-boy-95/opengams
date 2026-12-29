@@ -435,6 +435,16 @@ mod tests {
             assert_eq!(v["error"]["col"], col, "{v}");
             assert_eq!(v["error"]["message"], "Invalid index argument: '%'");
         }
+        for (statement, col) in [("loop(i(),n=1;);", 8), ("n=sum(i(),1);", 9)] {
+            let v = run(&Job {
+                source: format!("set i /a,b/; scalar n;\n{statement}"),
+                ..Job::default()
+            });
+            assert_eq!(v["error"]["kind"], "ParseError", "{v}");
+            assert_eq!(v["error"]["line"], 2);
+            assert_eq!(v["error"]["col"], col);
+            assert_eq!(v["error"]["message"], "Invalid index argument: ')'");
+        }
     }
 
     #[test]
