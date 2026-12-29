@@ -1,0 +1,245 @@
+//! Evaluate a scheduled graph. First derivatives propagate forward.
+//! An adjoint sweep weights the second partials of each operation by
+//! their contribution to the requested linear combination of rows.
+use super::{Schedule, compile::Action};
+
+pub struct Program {
+    n: usize,
+    pub(crate) actions: Vec<Action>,
+    pub(crate) terms: Vec<(usize, f64)>,
+    pub(crate) roots: Vec<usize>,
+    schedule: Schedule,
+    jac: Vec<[i32; 2]>,
+    hess: Vec<[i32; 2]>,
+    destinations: Vec<usize>,
+    values: Vec<f64>,
+    first: Vec<f64>,
+    second: Vec<f64>,
+    grad: Vec<f64>,
+    adj: Vec<f64>,
+    cached: bool,
+    gradients: bool,
+}
+impl Program {
+    pub(super) fn new(
+        n: usize,
+        actions: Vec<Action>,
+        terms: Vec<(usize, f64)>,
+        roots: Vec<usize>,
+        mut schedule: Schedule,
+    ) -> Self {
+        let size = actions.len();
+        let jac = schedule
+            .jacobian
+            .iter()
+            .map(|&[row, col, _]| [row as i32, col as i32])
+            .collect();
+        let key = |&[_, _, _, _, i, j]: &[usize; 6]| [i as i32, j as i32];
+        let mut hess: Vec<_> = schedule.pairs.iter().map(key).collect();
+        hess.sort_unstable();
+        hess.dedup();
+        let destinations = schedule
+            .pairs
+            .iter()
+            .map(|p| hess.partition_point(|&k| k < key(p)))
+            .collect();
+        let mut first = vec![0.; 2 * size];
+        first.append(&mut schedule.coefficients);
+        let mut grad = vec![0.; schedule.slots];
+        grad[..n].fill(1.);
+        Self {
+            n,
+            actions,
+            terms,
+            roots,
+            schedule,
+            jac,
+            hess,
+            destinations,
+            first,
+            second: vec![0.; 3 * size],
+            grad,
+            adj: vec![0.; size],
+            values: vec![0.; size],
+            cached: false,
+            gradients: false,
+        }
+    }
+    pub fn quadratic(&self) -> bool {
+        self.schedule.quadratic
+    }
+    pub fn jacobian_pattern(&self) -> &[[i32; 2]] {
+        &self.jac
+    }
+    pub fn hessian_pattern(&self) -> &[[i32; 2]] {
+        &self.hess
+    }
+    pub fn rows(&self) -> usize {
+        self.roots.len()
+    }
+
+    fn prepare(&mut self, x: &[f64]) -> bool {
+        if x.len() != self.n {
+            return false;
+        }
+        if self.cached && self.values[..self.n] == *x {
+            return true;
+        }
+        self.cached = true;
+        self.gradients = false;
+        self.values[..self.n].copy_from_slice(x);
+        let size = self.values.len();
+        for (i, &action) in self.actions.iter().enumerate().skip(self.n) {
+            self.values[i] = match action {
+                Action::Input => return false,
+                Action::Constant(c) => c,
+                Action::Sum {
+                    constant,
+                    start,
+                    end,
+                } => {
+                    let mut sum = 0.;
+                    for &(j, c) in &self.terms[start..end] {
+                        sum += self.values[j] * c;
+                    }
+                    constant + sum
+                }
+                Action::Apply(k, a, b) => {
+                    let f = k.at(self.values[a], b.map_or(0., |j| self.values[j]));
+                    self.first[i] = f.first[0];
+                    self.first[size + i] = f.first[1];
+                    for j in 0..3 {
+                        self.second[j * size + i] = f.second[j];
+                    }
+                    f.value
+                }
+            };
+        }
+        true
+    }
+    fn forward(&mut self, x: &[f64]) -> bool {
+        if !self.prepare(x) {
+            return false;
+        }
+        if !self.gradients {
+            self.grad[self.n..].fill(0.);
+            for group in self.schedule.forward.values() {
+                for &[dest, factor, source] in group {
+                    self.grad[dest] += self.first[factor] * self.grad[source];
+                }
+            }
+            self.gradients = true;
+        }
+        true
+    }
+    pub fn constraints(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        if out.len() != self.roots.len() || !self.prepare(x) {
+            return false;
+        }
+        for (v, &i) in out.iter_mut().zip(&self.roots) {
+            *v = self.values[i];
+        }
+        true
+    }
+    pub fn jacobian(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        if out.len() != self.jac.len() || !self.forward(x) {
+            return false;
+        }
+        for (v, &[_, _, slot]) in out.iter_mut().zip(&self.schedule.jacobian) {
+            *v = self.grad[slot];
+        }
+        true
+    }
+    pub fn hessian(&mut self, x: &[f64], weights: &[f64], out: &mut [f64]) -> bool {
+        if out.len() != self.hess.len() || weights.len() != self.roots.len() || !self.forward(x) {
+            return false;
+        }
+        self.adj.fill(0.);
+        for (&root, &w) in self.roots.iter().zip(weights) {
+            self.adj[root] += w;
+        }
+        for group in self.schedule.reverse.values().rev() {
+            for &[node, coef, child] in group {
+                self.adj[child] += self.adj[node] * self.first[coef];
+            }
+        }
+        out.fill(0.);
+        for (&[node, d2, a, b, _, _], &slot) in self.schedule.pairs.iter().zip(&self.destinations) {
+            out[slot] += self.adj[node] * self.second[d2] * self.grad[a] * self.grad[b];
+        }
+        true
+    }
+}
+
+#[cfg(feature = "native")]
+impl opengams_native::nonlinear::Evaluate for Program {
+    fn constraints(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.constraints(x, out)
+    }
+    fn jacobian(&mut self, x: &[f64], out: &mut [f64]) -> bool {
+        self.jacobian(x, out)
+    }
+    fn hessian(&mut self, x: &[f64], weights: &[f64], out: &mut [f64]) -> bool {
+        self.hessian(x, weights, out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::arithmetic::Op;
+    use crate::tape::{Builder, Step::*};
+    #[test]
+    fn weighted_mixed_repeated_and_linear_rows() {
+        let mut b = Builder::new(2).unwrap();
+        // x*(x+3*y) and (y-x)^2, plus an affine row.
+        b.expression(&[
+            Column(0),
+            Column(0),
+            Column(1),
+            Number(3.),
+            Binary(Op::Mul),
+            Binary(Op::Add),
+            Binary(Op::Mul),
+        ])
+        .unwrap();
+        b.expression(&[Column(1), Column(0), Binary(Op::Sub), Function("sqr")])
+            .unwrap();
+        b.affine(-3., [(0, 1.)]).unwrap();
+        let mut t = b.finish().unwrap();
+        assert!(t.quadratic());
+        let x = [2., 4.];
+        let mut rows = [0.; 3];
+        let mut h = [0.; 3];
+        let mut j = [0.; 5];
+        assert!(t.constraints(&x, &mut rows));
+        assert_eq!(rows, [28., 4., -1.]);
+        assert!(t.jacobian(&x, &mut j));
+        assert_eq!(j, [16., 6., -4., 4., 1.]);
+        assert_eq!(t.hessian_pattern(), [[0, 0], [1, 0], [1, 1]]);
+        assert!(t.hessian(&x, &[2., 3., 1.], &mut h));
+        assert_eq!(h, [10., 0., 6.]);
+        assert!(t.hessian(&x, &[1., 0., 0.], &mut h));
+        assert_eq!(h, [2., 3., 0.]);
+        assert!(t.jacobian(&[0., 3.], &mut j));
+        assert_eq!(j, [9., 0., -6., 6., 1.]);
+        assert!(!t.jacobian(&[0.], &mut j));
+        assert!(!t.hessian(&x, &[2.], &mut h));
+    }
+    #[test]
+    fn chained_transcendental_and_varying_power() {
+        let mut b = Builder::new(2).unwrap();
+        b.expression(&[Column(0), Column(1), Binary(Op::Pow), Function("log")])
+            .unwrap();
+        let mut t = b.finish().unwrap();
+        assert!(!t.quadratic());
+        let mut h = [0.; 3];
+        let mut j = [0.; 2];
+        assert!(t.hessian(&[2., 3.], &[1.], &mut h));
+        assert!(t.jacobian(&[2., 3.], &mut j));
+        assert!((j[0] - 1.5).abs() < 1e-14);
+        assert!((j[1] - 2f64.ln()).abs() < 1e-14);
+        for (v, expected) in h.into_iter().zip([-0.75, 0.5, 0.]) {
+            assert!((v - expected).abs() < 1e-14);
+        }
+    }
+}

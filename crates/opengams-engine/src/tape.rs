@@ -2,6 +2,13 @@
 //! Column encounter order fixes both the Jacobian order and the reduction order.
 use std::collections::BTreeMap;
 
+mod compile;
+mod execute;
+pub(crate) mod kernel;
+pub use crate::algebra::Step;
+pub use compile::Builder;
+pub use execute::Program;
+
 pub enum Node {
     Constant,
     Sum(Vec<(usize, f64)>),
