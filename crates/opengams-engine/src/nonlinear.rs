@@ -1,6 +1,7 @@
 //! Generate a solver problem and check its candidate in the model's own
 //! units. The solver sees a flat constraint graph, never the source tape.
 pub(crate) mod complementarity;
+mod constant;
 mod local;
 pub(crate) mod square;
 use crate::ast::Solve;
@@ -292,20 +293,26 @@ impl System {
         let mut levels = Vec::with_capacity(p.rows.len());
         let mut i = 0;
         for r in &p.rows {
-            let original = enclosure::original(&r.expression, x).ok_or_else(|| {
-                Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
-            })?;
-            let residual = r.residual(x)?;
+            let original = enclosure::original(&r.expression, x);
             if r.sense == "n" {
+                if original.is_none() && !crate::proof::defined_affine(&r.expression) {
+                    return Err(Diagnostic::gap(r.line, "undefined original free row"));
+                }
                 let mut free = compile(x.len(), [r], r.line)?;
                 let mut v = [0.];
                 if !free.constraints(x, &mut v) || !v[0].is_finite() || free.enclosures(x).is_none()
                 {
                     return Err(Diagnostic::gap(r.line, "undefined free row"));
                 }
-                levels.push(residual + r.rhs);
+                // A fixed row may have a finite value and a singular
+                // derivative. The reference reports an undefined level.
+                levels.push(r.residual(x).map_or(crate::arithmetic::UNDF, |v| v + r.rhs));
                 continue;
             }
+            let original = original.ok_or_else(|| {
+                Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
+            })?;
+            let residual = r.residual(x)?;
             let mut tol = TOL;
             if norms[i] > 0. && norms[i] < 1. {
                 tol *= norms[i];
@@ -333,7 +340,11 @@ impl System {
             levels.push(residual + r.rhs);
             i += 1;
         }
-        if levels.iter().any(|v| !v.is_finite()) {
+        if levels
+            .iter()
+            .zip(&p.rows)
+            .any(|(v, r)| !v.is_finite() && !(v.is_nan() && r.sense == "n"))
+        {
             return Err(Diagnostic::gap(self.line, "non-finite equation level"));
         }
         Ok(Primal {
@@ -413,10 +424,18 @@ pub fn solve(
         system.limit.iterations = 3000;
     }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
-    let mut c = system.candidate(p, &start, false)?;
     if s.kind == "cns" {
+        let c = system.candidate(p, &start, false)?;
         return square::finish(p, s, &system, c, automatic);
     }
+    if let Some((row, price)) = crate::proof::constant_objective(p) {
+        return system.equations(p, s, &start, row, price);
+    }
+    optimize(&mut system, p, s, &start)
+}
+
+fn optimize(system: &mut System, p: &Problem, s: &Solve, start: &[f64]) -> Result<Solution> {
+    let mut c = system.candidate(p, start, false)?;
     if matches!(c.status, 1 | 6)
         && system.iterations < system.limit.iterations
         && system.remaining() > 0.

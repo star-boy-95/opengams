@@ -21,6 +21,33 @@ pub mod quadratic;
 mod constants;
 pub(crate) use constants::Decisions;
 
+/// Find an affine equality that still fixes the objective after fixing
+/// columns and reconstructing all coefficients of the original equation.
+/// The reported marginal comes from the same collected row as in IPOPT.
+#[cfg(feature = "native")]
+pub(crate) fn constant_objective(p: &Problem) -> Option<(usize, f64)> {
+    p.rows.iter().enumerate().find_map(|(i, row)| {
+        if row.sense != "e" {
+            return None;
+        }
+        let slope = *row.affine.as_ref()?.terms.get(&0)?;
+        let price = 1. / slope;
+        if !price.is_finite() {
+            return None;
+        }
+        let ops: Vec<_> = row
+            .expression
+            .iter()
+            .map(|&s| match s {
+                Step::Column(j) if p.cols[j].lo == p.cols[j].up => Step::Number(p.cols[j].lo),
+                _ => s,
+            })
+            .collect();
+        let terms = Exact::rebuild(&ops)?.coefficients;
+        (terms.len() == 1 && terms.get(&0).is_some_and(|c| !c.is_zero())).then_some((i, price))
+    })
+}
+
 const MAX_BITS: u64 = 32_768;
 fn rational(x: f64) -> Option<Q> {
     Q::from_float(x)
@@ -402,6 +429,14 @@ pub fn slopes(steps: &[Step]) -> Option<Vec<(usize, f64)>> {
         .filter(|(_, v)| !v.is_zero())
         .map(|(j, g)| Some((j, g.to_f64()?)))
         .collect()
+}
+
+/// Every operation in an exactly reconstructed affine expression is
+/// defined for all finite inputs, including any removed column. No
+/// particular value is being substituted for that column here.
+#[cfg(feature = "native")]
+pub fn defined_affine(ops: &[Step]) -> bool {
+    Exact::rebuild(ops).is_some()
 }
 
 /// A rounded zero must not erase a column from the original equation.

@@ -13,6 +13,18 @@ pub fn value(steps: &[Step], x: &[f64], line: usize) -> Result<f64> {
     forward(steps, x, line, |_| {})
 }
 
+#[cfg(feature = "native")]
+pub(crate) fn largest(steps: &[Step], x: &[f64], line: usize) -> Option<f64> {
+    let mut size = 0f64;
+    let last = forward(steps, x, line, |args| {
+        for a in args {
+            size = size.max(a.abs());
+        }
+    })
+    .ok()?;
+    Some(size.max(last.abs()))
+}
+
 fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64])) -> Result<f64> {
     let bad = || Diagnostic::gap(line, "invalid equation level expression");
     let mut stack: Vec<f64> = Vec::new();

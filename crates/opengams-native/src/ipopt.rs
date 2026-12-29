@@ -258,6 +258,9 @@ impl Instance {
                 && (a.number)(h, c"bound_relax_factor".as_ptr(), o.bound_relax)
                 && (a.integer)(h, c"acceptable_iter".as_ptr(), 0)
                 && (a.string)(h, c"check_derivatives_for_naninf".as_ptr(), c"yes".as_ptr())
+                && (!o.strict
+                    || (a.number)(h, c"gamma_phi".as_ptr(), 0.9)
+                        && (a.number)(h, c"resto.gamma_phi".as_ptr(), 1e-8))
                 && (!o.local
                     || (a.number)(h, c"mu_init".as_ptr(), 1e-6)
                         && (a.number)(h, c"bound_push".as_ptr(), 1e-6)

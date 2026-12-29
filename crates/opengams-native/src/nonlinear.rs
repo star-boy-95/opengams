@@ -27,6 +27,7 @@ pub struct Options {
     pub seconds: f64,
     pub bound_relax: f64,
     pub local: bool,
+    pub strict: bool,
     pub tol: f64,
     pub constr_viol_tol: f64,
 }
@@ -37,6 +38,7 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             local: false,
+            strict: false,
             tol: 1e-9,
             constr_viol_tol: 1e-7,
         }
