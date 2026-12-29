@@ -3,6 +3,7 @@
 mod matching;
 mod order;
 pub(crate) mod residual;
+mod rewrites;
 use crate::algebra::{self, Affine, Step};
 use crate::arithmetic::{Op, truth};
 use crate::ast::*;
@@ -425,6 +426,7 @@ impl Builder {
                 };
                 return self.expr(rt, branch, env, ops);
             }
+            Expr::Call(name, args) if self.expand(rt, env, name, args, ops)? => return Ok(()),
             Expr::Call(name, args)
                 if matches!(name.as_str(), "power" | "rpower") && args.len() == 2 =>
             {

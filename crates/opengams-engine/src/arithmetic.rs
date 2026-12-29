@@ -377,8 +377,9 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
     let error =
         |s: &str| Diagnostic::eval(line, format!("Math domain/overflow error in {name}(): {s}"));
     let (lo, hi) = match name {
-        "min" | "max" => (1, 99),
-        "ncpvupow" | "ncpvusin" => (2, 3),
+        "min" | "max" | "edist" => (1, 99),
+        "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
+        "poly" => (4, 22),
         "round" | "slexp" | "sqexp" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
@@ -461,6 +462,35 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         });
     }
     let y = match name {
+        "poly" => args[1..].iter().rev().fold(0., |acc, c| acc * a + c),
+        "edist" => {
+            use num_rational::BigRational;
+            use num_traits::ToPrimitive;
+            let mut sum = BigRational::default();
+            for x in args {
+                let Some(term) = BigRational::from_float(x * x) else {
+                    if args.iter().any(|v| v.is_infinite()) {
+                        return Ok(INF);
+                    }
+                    return Err(error("math range error"));
+                };
+                sum += term;
+            }
+            sum.to_f64()
+                .ok_or_else(|| error("math range error"))?
+                .sqrt()
+        }
+        "centropy" => {
+            let z = args.get(2).copied().unwrap_or(1e-20);
+            if a < 0. || b + z <= 0. || z < 0. {
+                return Err(error("centropy(x,y,z) needs x >= 0, z >= 0 and y + z > 0"));
+            }
+            if a == 0. {
+                0.
+            } else {
+                a * ((a + z) / (b + z)).ln()
+            }
+        }
         "ncpvupow" | "ncpvusin" => {
             let mu = args.get(2).copied().unwrap_or(0.);
             if mu < 0. {
@@ -583,6 +613,15 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn numeric_polynomial_distance_and_cross_entropy() {
+        assert_eq!(call("poly", &[2., 1., 2., 3.], 7).unwrap(), 17.);
+        assert_eq!(call("edist", &[3., 4.], 7).unwrap(), 5.);
+        assert_eq!(call("centropy", &[2., 4.], 7).unwrap(), 2. * 0.5f64.ln());
+        assert_eq!(call("centropy", &[0., 2., 0.], 7).unwrap(), 0.);
+        assert_eq!(call("centropy", &[0., 0., 0.], 7).unwrap_err().line, 7);
+    }
+
     #[test]
     fn smoothed_minimum_and_tie() {
         assert_eq!(call("ncpvupow", &[2., 2., 0.8], 1).unwrap(), 1.85);
