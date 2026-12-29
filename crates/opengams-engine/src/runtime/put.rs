@@ -63,7 +63,13 @@ impl Runtime<'_> {
         };
         let first = path.ancestors().find(|p| p.exists()).ok_or_else(outside)?;
         let canonical = first.canonicalize().map_err(|_| outside())?;
-        if !self.options.allow_exec && !canonical.starts_with(&cwd)
+        if !self.options.allow_exec
+            && !canonical.starts_with(&cwd)
+            && !self
+                .source
+                .scratch
+                .path()
+                .is_some_and(|p| canonical.starts_with(p))
             || self
                 .options
                 .io_root

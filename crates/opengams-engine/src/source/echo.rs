@@ -18,6 +18,7 @@ impl<'a> Target<'a> {
         line: usize,
         rest: &'a str,
         opts: &Options,
+        owned: Option<&std::path::Path>,
     ) -> Result<(Self, &'a str)> {
         let fail = |why| Diagnostic::lex(line, 1, why);
         if !opts.allow_file_io {
@@ -75,7 +76,9 @@ impl<'a> Target<'a> {
             .and_then(|args| args.get("scrdir"))
             .and_then(|dir| cwd.join(dir).canonicalize().ok());
         let allowed = |path: &std::path::Path| {
-            (path.starts_with(&cwd) || scratch.as_ref().is_some_and(|s| path.starts_with(s)))
+            (path.starts_with(&cwd)
+                || owned.is_some_and(|s| path.starts_with(s))
+                || scratch.as_ref().is_some_and(|s| path.starts_with(s)))
                 && super::files::permitted(path, opts)
         };
         if !allowed(&base) || path.is_symlink() && !path.canonicalize().is_ok_and(|p| allowed(&p)) {
@@ -110,10 +113,11 @@ mod tests {
     #[test]
     fn redirect() {
         let opts = Options::default();
-        let (target, text) = Target::parse("echo", 1, "'a > b' >> 'with space'", &opts).unwrap();
+        let (target, text) =
+            Target::parse("echo", 1, "'a > b' >> 'with space'", &opts, None).unwrap();
         assert_eq!(text, "a > b");
         assert_eq!(target.name, "with space");
         assert!(target.append);
-        assert!(Target::parse("onecho", 2, "> ../outside", &opts).is_err());
+        assert!(Target::parse("onecho", 2, "> ../outside", &opts, None).is_err());
     }
 }

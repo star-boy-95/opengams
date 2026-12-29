@@ -5,6 +5,63 @@ use crate::error::{Diagnostic, Result};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+/// A run owns its implicit scratch directory from the first expansion
+/// through the last executable statement. An explicit scrdir is always
+/// caller-owned. Never reuse a directory that already existed.
+#[derive(Debug, Default)]
+pub(crate) struct Scratch(std::cell::OnceCell<PathBuf>);
+
+impl Scratch {
+    pub fn path(&self) -> Option<&Path> {
+        self.0.get().map(PathBuf::as_path)
+    }
+
+    pub(super) fn directory(&self, root: Option<&Path>, line: usize) -> Result<PathBuf> {
+        use std::fs::DirBuilder;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        if let Some(p) = self.path() {
+            return Ok(p.to_path_buf());
+        }
+        let err = |e: std::io::Error| {
+            Diagnostic::lex(line, 1, format!("Cannot create scratch directory: {e}"))
+        };
+        let base = root
+            .map_or_else(std::env::temp_dir, PathBuf::from)
+            .canonicalize()
+            .map_err(err)?;
+        let builder = DirBuilder::new();
+        #[cfg(unix)]
+        let builder = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut private = builder;
+            private.mode(0o700);
+            private
+        };
+        for _ in 0..128 {
+            let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("opengams-{}-{serial}", std::process::id()));
+            match builder.create(&dir) {
+                Ok(()) => {
+                    let _ = self.0.set(dir.clone());
+                    return Ok(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(err(e)),
+            }
+        }
+        Err(err(std::io::ErrorKind::AlreadyExists.into()))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_dir_all(path);
+        }
+    }
+}
+
 pub(crate) fn permitted(path: &Path, opts: &Options) -> bool {
     opts.allow_file_io
         && opts

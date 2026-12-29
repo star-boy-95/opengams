@@ -57,6 +57,7 @@ struct Input {
 
 #[derive(Default, Debug)]
 pub struct Source {
+    pub(crate) scratch: std::rc::Rc<files::Scratch>,
     pub title: String,
     pub(crate) blocks: BTreeMap<usize, crate::host::Block>,
     pub(crate) put_blocks: BTreeMap<usize, Vec<String>>,
@@ -110,6 +111,8 @@ impl Source {
 type Vars = HashMap<String, String>;
 #[derive(Default)]
 struct Variables {
+    scratch: std::rc::Rc<files::Scratch>,
+    io_root: Option<PathBuf>,
     local: Vars,
     scoped: Vars,
     global: Vars,
@@ -218,12 +221,22 @@ impl Variables {
                             .cloned()
                             .unwrap_or_else(|| format!("%{name}%")),
                         ("gams", "wdir" | "workdir" | "scrdir" | "optdir") => {
-                            require()?;
-                            let mut cwd = std::env::current_dir().unwrap_or_default();
-                            if let Some(dir) = self.gams.get(k) {
-                                cwd.push(dir);
+                            let k = if k == "workdir" { "wdir" } else { k };
+                            let dir = if let Some(dir) = self.gams.get(k) {
+                                std::env::current_dir().unwrap_or_default().join(dir)
+                            } else {
+                                require()?;
+                                if k == "scrdir" {
+                                    self.scratch.directory(self.io_root.as_deref(), line)?
+                                } else {
+                                    std::env::current_dir().unwrap_or_default()
+                                }
+                            };
+                            let mut name = dir.to_string_lossy().into_owned();
+                            if !name.ends_with('/') {
+                                name.push('/');
                             }
-                            format!("{}/", cwd.display())
+                            name
                         }
                         ("gams", k) if self.gams.contains_key(k) => self.gams[k].clone(),
                         ("gams", k)
@@ -654,6 +667,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
         });
     let mut vars = Variables {
+        scratch: result.scratch.clone(),
+        io_root: job.options.io_root.clone(),
         path: path.clone(),
         primary: path.clone(),
         io: job.options.allow_file_io,
@@ -945,7 +960,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     return Err(fail("$offembeddedcode without matching $onembeddedcode"));
                 }
                 _ if matches!(kind, "onecho" | "onechov" | "onechos") => {
-                    let (target, _) = echo::Target::parse(kind, line, rest, &job.options)?;
+                    let (target, _) =
+                        echo::Target::parse(kind, line, rest, &job.options, vars.scratch.path())?;
                     let (lines, _) =
                         frame.block_text(kind, "offecho", tag, &vars, result, modes)?;
                     let mut text = lines.join("\n");
@@ -956,7 +972,8 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     continue 'input;
                 }
                 "echo" | "echon" => {
-                    let (target, body) = echo::Target::parse(kind, line, rest, &job.options)?;
+                    let (target, body) =
+                        echo::Target::parse(kind, line, rest, &job.options, vars.scratch.path())?;
                     if kind == "echo" {
                         target.write(&format!("{body}\n"))?;
                     } else {
@@ -1363,6 +1380,26 @@ mod tests {
             source: text.into(),
             ..Job::default()
         })
+    }
+    #[test]
+    fn scratch_lives_through_execution_and_is_private_to_the_run() {
+        let text = "$echo 'scalar x /2/;' > %gams.scrdir%data.inc\n$include %gams.scrdir%data.inc";
+        let a = pp(text).unwrap();
+        let b = pp(text).unwrap();
+        assert!(a.text.contains("scalar x /2/;"));
+        let path = a.scratch.path().unwrap().to_path_buf();
+        assert_ne!(b.scratch.path().unwrap(), path);
+        assert!(path.join("data.inc").is_file());
+        drop(a);
+        assert!(!path.exists());
+        assert!(b.scratch.path().unwrap().join("data.inc").is_file());
+        assert!(
+            pp("$ifthen set skipped\n$log %gams.scrdir%\n$endif")
+                .unwrap()
+                .scratch
+                .path()
+                .is_none()
+        );
     }
     #[test]
     fn jump_leaves_nested_branches_and_skips_block_labels() {
