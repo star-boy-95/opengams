@@ -14,6 +14,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Models with integer or binary variables (`MIP`, `MIQCP`, `MINLP`) returned 0 for shadow prices and reduced costs (`.m`), without a message.** OpenGAMS now fixes the integers at the solution and solves the rest once more to get them, as GAMS does. Where that is not possible, or with `requestMarginals = 0`, they are `NA`.
+- The level and bounds of a nonlinear equation left out constants inside a product or quotient, as in `y =e= (x**(-1) - 1)/(-1)`. They are now on the right-hand side, as in GAMS. The solution itself was right.
+- In an `MCP`, the marginals of equations without a matched variable could belong to another variable. They now follow the order of the declarations.
+- `option nlp = conopt;` and similar names switched off the second attempts that OpenGAMS makes without this option. They now follow a failure of IPOPT.
+- Small square models (`CNS`, or an `NLP` with a dummy objective) are tried from other starting points when all other attempts fail. This helps small CGE models with a poor starting point.
+- After a solve without a solution, `objVal` is `NA`, not 0 or an old value.
+- A MIP solution that violates the model has the model status 6 (Intermediate Infeasible), not "Error Unknown".
 - `Parameter Table p(i,j)` was read as a parameter named `Table`. If `p` already had data, the values of the table were lost without a message.
 - `Table p(i) / a 5 /;` lost its data without a message. It is an error now: a table has rows and columns.
 - `option cns = path;` stopped with "Unknown solver". The default solver for `CNS` now stands in for PATH, with a notice.

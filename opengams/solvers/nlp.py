@@ -1100,13 +1100,13 @@ class AugmentedLagrangianNLPSolver(SolverBackend):
 
 def _center_objective(problem: OptimizationProblem, solve: Callable[[OptimizationProblem], SolveResult]) -> SolveResult:
     """Remove a large additive constant before comparing objectives. Subtracting it after evaluation loses the gain."""
-    if not any(eq.nl_node is not None and math.ulp(eq.level_shift - eq.rhs) > 1e-6 for eq in problem.equations):
+    if not any(eq.nl_node is not None and math.ulp(eq.solver_shift - eq.rhs) > 1e-6 for eq in problem.equations):
         return solve(problem)
     row, coef, rest = _find_eliminable_obj_eq(problem)
     if row is None or rest is None:
         return solve(problem)
     eq = problem.equations[row]
-    shift = eq.level_shift - eq.rhs
+    shift = eq.solver_shift - eq.rhs
     if math.ulp(shift) <= 1e-6:
         return solve(problem)
     node = _without_constant(eq.nl_node)

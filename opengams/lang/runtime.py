@@ -2872,6 +2872,8 @@ class GAMSRuntime:
             options=merged_options,
             undecided=originals.undecided,
         )
+        if ptype == ProblemType.MCP:
+            problem.order_mcp_columns(self.ctx.vars, self._labels)
         validate_problem(problem)
         return problem
 
@@ -2919,7 +2921,7 @@ class GAMSRuntime:
                     row.is_linear, row.nl_node, row.nl_eval = False, diff, diff.eval_and_grad
                     # Preserve pure constant RHS for accurate GAMS listing & activity levels
                     row.rhs = rhs or 0.0 if isinstance(rhs, float) else 0.0
-                    row.level_shift = additive_constant(diff, row.rhs)
+                    row.level_shift = additive_constant(diff, row.rhs, scaled=True)
                     row.expr_text = "<nonlinear expression>"
                 rows.append(row)
             if constant and sense != EqSense.FREE:
@@ -3175,7 +3177,9 @@ class GAMSRuntime:
             violations = row_violations(problem, result.primal) if result.primal else None
             if violations is not None:
                 count, total, worst = float(len(violations)), sum(violations), max(violations, default=0.0)
-        objective = result.objective_value if result.objective_value is not None else 0.0
+        objective = result.objective_value
+        if objective is None:
+            objective = 0.0 if problem.problem_type in NO_OBJECTIVE_TYPES else NA
         bound = result.best_bound
         if bound is None and problem.problem_type in DISCRETE_TYPES and result.model_status == ModelStatus.OPTIMAL:
             bound = objective
@@ -3193,7 +3197,7 @@ class GAMSRuntime:
             "numdvar": float(problem.num_discrete_vars), "numnz": float(problem.num_nonzeros),
             "numinfes": count, "suminfes": total, "maxinfes": worst, "meaninfes": total / count if count else 0.0,
             "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(redefined),
-            "marginals": float(bool(result.duals or result.reduced_costs)), "line": float(job.line),
+            "marginals": float(any(not is_na(x) for x in (result.duals or result.reduced_costs))), "line": float(job.line),
             "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
             "number": float(job.number), "handle": job.handle,
             # no domain violations are counted, no bounds projected and no dependencies looked for
