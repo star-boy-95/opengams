@@ -68,10 +68,14 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
         ok(Highs_setBoolOptionValue(ptr, c"output_flag".as_ptr(), 0))?;
         ok(Highs_setIntOptionValue(ptr, c"threads".as_ptr(), 1))?;
         let real = |key: &CStr, v| ok(Highs_setDoubleOptionValue(ptr, key.as_ptr(), v));
-        real(c"primal_feasibility_tolerance", 1e-9)?;
-        real(c"dual_feasibility_tolerance", 1e-9)?;
-        real(c"mip_feasibility_tolerance", 1e-9)?;
-        real(c"small_matrix_value", 1e-12)?;
+        if !limits.default_feasibility {
+            real(c"primal_feasibility_tolerance", 1e-9)?;
+            real(c"dual_feasibility_tolerance", 1e-9)?;
+            real(c"mip_feasibility_tolerance", 1e-9)?;
+        }
+        if !limits.default_small_matrix {
+            real(c"small_matrix_value", 1e-12)?;
+        }
         if let Some(t) = limits.time {
             real(c"time_limit", t)?;
         }

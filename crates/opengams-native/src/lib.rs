@@ -37,6 +37,10 @@ pub struct Limits {
     pub relative_gap: Option<f64>,
     pub absolute_gap: Option<f64>,
     pub disable_presolve: bool,
+    /// Leave all three feasibility tolerances at the library defaults.
+    pub default_feasibility: bool,
+    /// Retain the native 1e-9 matrix entry cutoff.
+    pub default_small_matrix: bool,
 }
 
 #[derive(Debug)]

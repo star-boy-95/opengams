@@ -1,6 +1,7 @@
 //! Convert a generated model to the solver's units and independently check
 //! the result in original units before exposing the solution to statements.
 mod branch;
+mod interface;
 mod simplex;
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
@@ -8,8 +9,9 @@ use crate::generate::Problem;
 use crate::proof::certificate::{Certificate, small_problem};
 use crate::results::Solution;
 use crate::scaling;
+use interface::Interface;
 use num_traits::ToPrimitive;
-use opengams_native::{Limits, Linear};
+use opengams_native::Linear;
 
 fn clean(x: f64, tol: f64) -> f64 {
     if x.abs() < tol { 0.0 } else { x }
@@ -32,7 +34,12 @@ pub fn solve(p: &Problem, s: &Solve, requested: &str) -> Result<Solution> {
             simplex::verified(p, s)
         };
     }
-    let out = external(p, s)?;
+    let interface = if requested == "scipy" {
+        Interface::Scipy
+    } else {
+        Interface::Highs
+    };
+    let out = external(p, s, interface)?;
     if requested == "auto"
         && (out.model_status == 13 || out.model_status == 7 && out.solve_status == 4)
         && small_problem(p)
@@ -99,14 +106,18 @@ fn confirm_negative(p: &Problem, s: &Solve, claim: u8) -> bool {
     branch::solve(&check, s).is_ok_and(|out| out.model_status == claim)
 }
 
-fn external(p: &Problem, s: &Solve) -> Result<Solution> {
-    let mut out = raw(p, s)?;
+fn external(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
+    let mut out = raw(p, s, interface)?;
     if matches!(out.model_status, 3 | 4 | 10)
         && (crate::proof::changed(p, &[])? || !confirm_negative(p, s, out.model_status))
     {
         unproven(&mut out);
     }
     if out.model_status != 1 {
+        if out.model_status == 8 && crate::proof::verify(p, &out, s.maximize, s.line).is_err() {
+            out.model_status = 13;
+            out.solve_status = 4;
+        }
         return Ok(out);
     }
     let gap = |why: &str| Diagnostic::gap(s.line, why);
@@ -127,7 +138,7 @@ fn external(p: &Problem, s: &Solve) -> Result<Solution> {
                     }
                     v.integer = false;
                 }
-                let mut candidate = raw(&lp, s).ok()?;
+                let mut candidate = raw(&lp, s, interface).ok()?;
                 if candidate.model_status != 1 {
                     return None;
                 }
@@ -148,7 +159,7 @@ fn external(p: &Problem, s: &Solve) -> Result<Solution> {
     Ok(out)
 }
 
-fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
+fn raw(p: &Problem, s: &Solve, interface: Interface) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {
@@ -163,7 +174,7 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         if lo > up + 1e-9 {
             return Ok(Solution {
-                solver: "highs".into(),
+                solver: interface.name().into(),
                 model_status: if integer { 10 } else { 4 },
                 solve_status: 1,
                 ..Default::default()
@@ -175,26 +186,37 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         bounds.push((lo, up));
     }
-    let scales = scaling::equilibrate(p, &bounds);
+    let Some(scales) = interface.scales(p, &bounds, integer) else {
+        return Ok(Solution {
+            solver: interface.name().into(),
+            model_status: 13,
+            solve_status: 4,
+            ..Default::default()
+        });
+    };
+    let sign = interface.objective_sign(s.maximize);
     let mut lp = Linear {
-        maximize: s.maximize,
+        maximize: s.maximize && interface == Interface::Highs,
         starts: vec![0],
         ..Linear::default()
     };
     for (j, v) in p.cols.iter().enumerate() {
         let cs = scales.cols[j];
-        lp.cost.push(if j == 0 { 1.0 / cs } else { 0.0 });
+        lp.cost.push(if j == 0 { sign / cs } else { 0.0 });
         lp.lower.push(bounds[j].0 * cs);
         lp.upper.push(bounds[j].1 * cs);
         lp.integer.push(i32::from(v.integer));
     }
-    for (i, row) in p.rows.iter().enumerate() {
+    let rows = interface.rows(p, integer);
+    for &(i, direction) in &rows {
+        let row = &p.rows[i];
         let rs = scales.rows[i];
         let (lo, up) = if scales.shift.is_some_and(|(r, _)| i == r) {
             (0.0, 0.0)
         } else {
             row.bounds()
         };
+        let (lo, up) = if direction < 0. { (-up, -lo) } else { (lo, up) };
         lp.row_lower.push(lo / rs);
         lp.row_upper.push(up / rs);
         let a = row
@@ -202,49 +224,37 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
             .as_ref()
             .ok_or_else(|| gap("nonlinear equation in a linear model"))?;
         for (&j, &x) in &a.terms {
-            let value = x / (rs * scales.cols[j]);
-            if value.abs() <= 1e-12 || !value.is_finite() {
-                return Err(gap("nonzero coefficient would be lost in HiGHS"));
-            }
+            let value = direction * x / (rs * scales.cols[j]);
             lp.indices.push(j as i32);
             lp.values.push(value);
         }
         lp.starts
             .push(i32::try_from(lp.indices.len()).map_err(|_| gap("too many LP coefficients"))?);
     }
-    let option = |key: &str, fallback: f64| p.options.get(key).copied().unwrap_or(fallback);
-    let limits = Limits {
-        iterations: Some(option("iterlim", 100000.0) as i32),
-        time: Some(option("reslim", 60.0)),
-        nodes: p
-            .options
-            .get("nodlim")
-            .filter(|&&v| v > 0.0)
-            .map(|&v| v as i32),
-        relative_gap: Some(option("optcr", 1e-6)),
-        absolute_gap: Some(option("optca", 1e-9)),
-        ..Default::default()
-    };
-    let c = lp.solve(&limits).map_err(gap)?;
-    let (model_status, solve_status) = match c.status {
-        7 => (1, 1),
-        8 => (if integer { 10 } else { 4 }, 1),
-        9 => (13, 1),
-        10 => (3, 1),
-        13 | 14 if c.primal.is_empty() => (14, if c.status == 13 { 3 } else { 2 }),
-        _ => return Err(gap("unverified interrupted HiGHS result")),
-    };
+    let c = lp.solve(&interface.limits(p, integer)).map_err(gap)?;
+    let (model_status, solve_status) =
+        interface.status(c.status, integer, !c.primal.is_empty(), c.gap);
     let shift = scales.shift.map_or(0.0, |(_, x)| x);
+    // scipy.optimize only publishes the MIP statistics when milp
+    // returns a solution vector. Native HiGHS may still count nodes.
+    let stats = interface != Interface::Scipy || !c.primal.is_empty();
     let mut out = Solution {
-        solver: "highs".into(),
+        solver: interface.name().into(),
         solve_status,
         model_status,
-        iterations: c.iterations,
-        nodes: c.nodes.max(0),
-        bound: c.bound.map(|v| v + shift),
+        iterations: if integer && interface == Interface::Scipy {
+            0
+        } else {
+            c.iterations
+        },
+        nodes: if stats { c.nodes.max(0) } else { 0 },
+        bound: c.bound.filter(|_| stats).map(|v| sign * v + shift),
+        gap: c.gap.filter(|_| stats),
         ..Default::default()
     };
-    if model_status != 1 {
+    if !matches!(model_status, 1 | 7 | 8)
+        || model_status == 7 && (interface == Interface::Scipy || c.primal.is_empty())
+    {
         return Ok(out);
     }
     if c.primal.len() != p.cols.len() {
@@ -259,28 +269,22 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
     out.primal[0] += shift;
     let z = out.primal[0];
     out.objective = Some(z);
-    if integer {
-        out.gap = c.gap;
-    } else {
+    if !integer && model_status == 1 {
         out.reduced = c
             .reduced
             .iter()
             .zip(&scales.cols)
-            .map(|(&v, &k)| clean(v, 1e-10) * k)
+            .map(|(&v, &k)| clean(sign * v, 1e-10) * k)
             .collect();
-        out.duals = c
-            .duals
-            .iter()
-            .zip(&scales.rows)
-            .zip(&p.rows)
-            .map(|((&v, &k), r)| {
-                if r.sense == "n" {
-                    0.0
-                } else {
-                    clean(v, 1e-11) / k
-                }
-            })
-            .collect();
+        out.duals = vec![0.; p.rows.len()];
+        if c.duals.len() != rows.len() {
+            return Err(gap("incomplete LP multipliers"));
+        }
+        for (&(i, direction), v) in rows.iter().zip(c.duals) {
+            if p.rows[i].sense != "n" {
+                out.duals[i] = clean(sign * direction * v, 1e-11) / scales.rows[i];
+            }
+        }
     }
     for r in &p.rows {
         let a = r
@@ -299,7 +303,7 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
         }
         out.levels.push(clean(sum, 1e-14 * largest) + 0.0);
     }
-    if crate::proof::changed(p, &out.primal)? {
+    if matches!(model_status, 1 | 8) && crate::proof::changed(p, &out.primal)? {
         unproven(&mut out);
     }
     Ok(out)
@@ -309,6 +313,53 @@ fn raw(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn milp_negative_claim_does_not_export_node_statistics() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "integer variable x; variable z; equations o,e; o..z=e=x; e..2*x=e=3; model m/all/; option mip=scipy; solve m using mip max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 10, "{out}");
+        assert_eq!(out["state"]["models"]["m"]["results"]["nodusd"], 0.);
+    }
+
+    #[test]
+    fn linprog_restores_sense_row_order_and_signs() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "variables x,z; equations obj,lim,slack; obj..z=e=-2*x;lim..x=g=3;slack..x=l=7; model m/all/; option lp=scipy; solve m using lp max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["solver"], "scipy", "{out}");
+        assert_eq!(record["model_status"], 1, "{out}");
+        assert_eq!(record["primal"], json!([-6., 3.]));
+        assert_eq!(record["duals"], json!([1., -2., 0.]));
+    }
+
+    #[test]
+    fn milp_restores_maximized_bound_and_integer_incumbent() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "integer variable x; variable z; equations o,e; o..z=e=3*x; e..2*x=l=5; model m/all/; option mip=scipy; solve m using mip max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 1, "{out}");
+        assert_eq!(record["best_bound"], 6.);
+        assert_eq!(record["primal"], json!([6., 2.]));
+    }
+
     #[test]
     fn narrow_external_ray_checks_all_rows() {
         if !opengams_native::HAS_HIGHS {
