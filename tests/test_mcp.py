@@ -527,6 +527,7 @@ class RefusalTests(unittest.TestCase):
             "log(1 + p + exp(-150))/p =e= log(2 + exp(-150))", "log(1 + p + 1e-70)/p =e= 0.5",
             "(p + 1 - 1/3 - 1/3 - 1/3)**(-0.5) =e= 1", "(p + 1 - (1/3 + 1/3 + 1/3))**(-0.5) =e= 1",
             "(p + 0.1 + 0.2 - 0.2 - 0.1)**(-0.5) =e= 1", "(p + sqrt(2)*sqrt(2) - 2)**(-0.5) =e= 1",
+            "(1e16 + 1 - 1e16)/sqrt(p) =e= p", "(exp(40) + 1 - exp(40))/sqrt(p) =e= p", "(1 + 1e-50 - 1)*p**(-0.5) + 1 =e= p",
         ):
             with self.subTest(body):
                 self.assertIn("undefined there", failures(body, 1e-15)[0][1])
