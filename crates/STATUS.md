@@ -9,8 +9,8 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 7,410 currently match, of which 5,526 completed without a refusal.
-1,431 need external code and five timed out. The 5,000 generated programs
+jobs. 7,896 currently match, of which 5,777 completed without a refusal.
+1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
 53 public programs ran through successfully, another 99 refusals matched,
@@ -30,7 +30,7 @@ with the 0.6.3 solver extras. Run from the repository root.
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK" --cache "$CACHE" library tutorials tests random public steel --report
+python crates/parity/run.py --work "$WORK" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
@@ -108,7 +108,12 @@ Trusted callbacks read only the symbols they request. The host returns
 writes for Rust to validate and install at the source position. The
 entry grammar now defers set references in data, including products and
 pairwise matches, until the declarations have been installed in order.
-The private jobs next encounter echo blocks and external commands.
+Compile-time echo writes feed includes. Runtime put blocks preserve raw
+lines. Synchronous commands and return codes use the opt-in host.
+Asynchronous commands and nested model execution remain unavailable.
+The first private step reaches a further unsupported operation in 16.47 s,
+already exceeding its 7.81 s reference runtime. Inspect pass costs and
+profile indexing before making performance claims.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,

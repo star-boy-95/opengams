@@ -132,7 +132,89 @@ pub(crate) fn external_disabled(what: &str) -> String {
     )
 }
 
+pub(crate) fn command(
+    options: &crate::Options,
+    env: &BTreeMap<String, Option<String>>,
+    line: usize,
+    what: &str,
+    text: &str,
+    check: bool,
+) -> Result<(i32, Option<String>)> {
+    let compile = what == "$call";
+    let fail = |why: String| {
+        if compile {
+            Diagnostic::lex(line, 1, why)
+        } else {
+            Diagnostic::eval(line, why)
+        }
+    };
+    if !options.allow_exec || !options.allow_file_io {
+        return Err(fail(external_disabled(what)));
+    }
+    if !compile && options.check_only {
+        return Ok((0, None));
+    }
+    let host = options
+        .host
+        .as_ref()
+        .ok_or_else(|| Diagnostic::gap(line, "external commands require the host"))?;
+    let request = json!({"command":text,"compile":compile,"env":env});
+    let reply = host
+        .invoke(&request, &|_, _| Value::Null)
+        .map_err(|why| Diagnostic::gap(line, why))?;
+    if let Some(reason) = reply["unsupported"].as_str() {
+        return Err(Diagnostic::gap(line, reason));
+    }
+    if let Some(reason) = reply["error"].as_str() {
+        if reply["kind"] == "NotSupportedError" {
+            return Err(Diagnostic::new("NotSupportedError", line, 0, reason));
+        }
+        return Err(fail(reason.into()));
+    }
+    let status = reply["code"]
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| Diagnostic::gap(line, "invalid host return code"))?;
+    if status != 0 && check {
+        return Err(fail(format!(
+            "{what} failed with return code {status}: {text}"
+        )));
+    }
+    let output = reply["output"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    Ok((status, output))
+}
+
 impl Runtime<'_> {
+    pub(crate) fn execute_command(
+        &mut self,
+        line: usize,
+        what: &str,
+        command: &str,
+        check: bool,
+        wait: bool,
+    ) -> Result<()> {
+        if !wait
+            && self.options.allow_exec
+            && self.options.allow_file_io
+            && !self.options.check_only
+        {
+            return Err(Diagnostic::gap(line, "asynchronous external command"));
+        }
+        let check = check
+            || self
+                .settings
+                .get("checkerrorlevel")
+                .is_some_and(|x| *x != 0.);
+        let (status, log) =
+            crate::host::command(self.options, &self.env, line, what, command, check)?;
+        self.errorlevel = status;
+        self.log.extend(log);
+        Ok(())
+    }
+
     fn host_symbol(&self, name: &str, records: bool, compile: bool) -> Value {
         let name = name.to_ascii_lowercase();
         let root = self.root(&name);

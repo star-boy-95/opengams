@@ -300,6 +300,12 @@ impl PutItem {
 
 #[derive(Debug)]
 pub enum Statement {
+    Command {
+        line: usize,
+        command: String,
+        check: bool,
+        wait: bool,
+    },
     Put(Put),
     Files(usize, Vec<FileSpec>),
     Acronyms(usize, Vec<String>),
@@ -328,6 +334,7 @@ impl Statement {
     pub fn line(&self) -> usize {
         match self {
             Self::Put(s) => s.line,
+            Self::Command { line, .. } => *line,
             Self::Acronyms(line, _)
             | Self::Files(line, _)
             | Self::Control(line, _)

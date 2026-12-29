@@ -52,6 +52,7 @@ impl<'a> Checker<'a> {
     fn body(&mut self, statements: &'a [Statement]) -> Result<()> {
         for stmt in statements {
             match stmt {
+                Statement::Command { .. } => {}
                 Statement::Files(_, specs) => {
                     for spec in specs {
                         self.free(&spec.name, "file", spec.line)?;

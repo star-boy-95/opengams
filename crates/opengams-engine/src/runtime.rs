@@ -33,6 +33,8 @@ pub struct Runtime<'a> {
     pub params: BTreeMap<String, Parameter>,
     pub displays: Vec<Value>,
     pub log: Vec<String>,
+    pub(crate) env: BTreeMap<String, Option<String>>,
+    pub(crate) errorlevel: i32,
     pub solves: Vec<Value>,
     pub before: Option<Value>,
     pub(crate) put: crate::put::Books,
@@ -57,6 +59,8 @@ impl<'a> Runtime<'a> {
             params: BTreeMap::new(),
             displays: Vec::new(),
             log: Vec::new(),
+            env: source.env.clone(),
+            errorlevel: 0,
             solves: Vec::new(),
             before: None,
             put: Default::default(),
@@ -179,6 +183,12 @@ impl<'a> Runtime<'a> {
     fn execute(&mut self, stmt: &Statement, env: &mut Env) -> Result<()> {
         match stmt {
             Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
+            Statement::Command {
+                line,
+                command,
+                check,
+                wait,
+            } => self.execute_command(*line, "execute", command, *check, *wait)?,
             Statement::Put(p) => self.put_statement(p, env)?,
             Statement::Exchange(e) => {
                 if self.test(e.condition, env)? {
@@ -400,10 +410,10 @@ impl<'a> Runtime<'a> {
             ("ifthen", [c, t, f]) => {
                 return self.eval(if truth(self.eval(*c, env)?) { *t } else { *f }, env);
             }
-            (
-                "timecomp" | "timestart" | "timeclose" | "execerror" | "errorlevel" | "jobhandle",
-                [],
-            ) => return Ok(0.0),
+            ("timecomp" | "timestart" | "timeclose" | "execerror" | "jobhandle", []) => {
+                return Ok(0.0);
+            }
+            ("errorlevel", []) => return Ok(self.errorlevel as f64),
             ("execseed", []) => return Ok(3141.0),
             ("gamsrelease", []) => return Ok(55.2),
             ("gamsversion", []) => return Ok(552.0),

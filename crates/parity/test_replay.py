@@ -121,3 +121,39 @@ display p;
             self.assertEqual(
                 actual["state"]["params"]["p"]["records"], [[["a"], 2], [["b"], 2]]
             )
+
+    def test_commands_and_echo(self):
+        from types import SimpleNamespace
+
+        from reference import ROOT
+        from run import replay
+
+        job = {
+            "options": {"allow_exec": True},
+            "source": """$call 'exit 1'
+$if errorlevel 1 $set n 42
+$onecho > inc.gms
+scalar r /%n%/;
+$offecho
+$include inc
+execute 'exit 2';
+r = r + errorlevel;
+File f / results.txt /; put f;
+$onputS
+text %n%
+
+$offput
+putclose r:0:0;
+""",
+        }
+        with TemporaryDirectory() as work:
+            args = SimpleNamespace(
+                work=Path(work),
+                timeout=15,
+                bin=ROOT / "target/debug/ogrun",
+                trust_fixtures=True,
+            )
+            expected, _ = replay(job, "python", args)
+            actual, _ = replay(job, "rust", args)
+            self.assertEqual(diff(expected, actual), None)
+            self.assertEqual(actual["state"]["params"]["r"]["records"], [[[], 44]])

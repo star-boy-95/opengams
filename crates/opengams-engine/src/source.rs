@@ -5,6 +5,7 @@ use condition::{BRANCHES, Branch, Context};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 mod condition;
+mod echo;
 mod exchange;
 pub(crate) mod files;
 mod macros;
@@ -56,8 +57,10 @@ struct Input {
 #[derive(Default, Debug)]
 pub struct Source {
     pub title: String,
+    pub(crate) put_blocks: BTreeMap<usize, Vec<String>>,
     pub(crate) batches: Vec<exchange::Batch>,
     pub compress: Option<bool>,
+    pub(crate) errorlevel: i32,
     pub(crate) env: BTreeMap<String, Option<String>>,
     pub text: String,
     pub log: Vec<String>,
@@ -456,7 +459,7 @@ impl Frame {
         vars: &Variables,
         source: &mut Source,
         modes: Modes,
-    ) -> Result<(String, String)> {
+    ) -> Result<(Vec<String>, String)> {
         let start = self.pos;
         let wanted = if tag.is_empty() {
             end.to_owned()
@@ -464,13 +467,14 @@ impl Frame {
             format!("{end}.{tag}")
         };
         let mut lines = Vec::new();
-        source.emit("", modes);
+        let mut bytes = 0;
+        source.emit(if end == "offput" { "put;" } else { "" }, modes);
         while let Some(text) = self.lines.get(self.pos) {
             self.pos += 1;
             source.current.1 = self.pos;
             source.emit("", modes);
             let expand = |s: &str| {
-                if opener.ends_with('v') {
+                if opener.ends_with('v') || opener == "onput" {
                     Ok(s.to_owned())
                 } else {
                     vars.expand(s, self.pos, source.locations.len())
@@ -479,9 +483,21 @@ impl Frame {
             if let Some((name, rest, _)) = directive(text)
                 && name == wanted
             {
-                return Ok((lines.join("\n"), expand(rest)?));
+                return Ok((
+                    lines,
+                    if end == "offembeddedcode" {
+                        expand(rest)?
+                    } else {
+                        rest.to_owned()
+                    },
+                ));
             }
-            lines.push(expand(text)?);
+            let value = expand(text)?;
+            bytes += value.len() + 1;
+            if bytes > 128 * 1024 * 1024 || source.locations.len() > 4_000_000 {
+                return Err(Diagnostic::gap(start, "expanded block limit"));
+            }
+            lines.push(value);
         }
         Err(Diagnostic::lex(
             start,
@@ -787,7 +803,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         line: flat,
                         language: language.into(),
                         arguments: arguments.trim().into(),
-                        body,
+                        body: body.join("\n"),
                         outputs,
                         compile: true,
                         pause: false,
@@ -812,6 +828,52 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 _ if kind == "offembeddedcode" => {
                     return Err(fail("$offembeddedcode without matching $onembeddedcode"));
                 }
+                _ if matches!(kind, "onecho" | "onechov" | "onechos") => {
+                    let (target, _) = echo::Target::parse(kind, line, rest, &job.options)?;
+                    let (lines, _) =
+                        frame.block_text(kind, "offecho", tag, &vars, result, modes)?;
+                    let mut text = lines.join("\n");
+                    if !lines.is_empty() {
+                        text.push('\n');
+                    }
+                    target.write(&text)?;
+                    continue 'input;
+                }
+                "echo" | "echon" => {
+                    let (target, body) = echo::Target::parse(kind, line, rest, &job.options)?;
+                    if kind == "echo" {
+                        target.write(&format!("{body}\n"))?;
+                    } else {
+                        target.write(body)?;
+                    }
+                }
+                _ if matches!(kind, "onput" | "onputs" | "onputv") => {
+                    if !job.options.allow_file_io {
+                        return Err(fail(&format!(
+                            "${kind} is disabled in restricted/Studio mode"
+                        )));
+                    }
+                    if !matches!(rest.trim(), "" | ";") {
+                        return Err(fail(&format!(
+                            "Unexpected text after ${kind}: {}",
+                            quoted(rest.trim())
+                        )));
+                    }
+                    let flat = result.locations.len() + 1;
+                    let (lines, end) =
+                        frame.block_text(kind, "offput", tag, &vars, result, modes)?;
+                    if !matches!(end.trim(), "" | ";") {
+                        return Err(Diagnostic::lex(
+                            frame.pos,
+                            1,
+                            format!("Unexpected text after $offput: {}", quoted(end.trim())),
+                        ));
+                    }
+                    result.put_blocks.insert(flat, lines);
+                    continue 'input;
+                }
+                _ if kind == "offecho" => return Err(fail("$offecho without matching $onecho")),
+                _ if kind == "offput" => return Err(fail("$offput without matching $onput")),
                 "log" => result.log.push(unquote(rest).into()),
                 "macro" => {
                     let mut definition = rest.trim().to_owned();
@@ -1086,10 +1148,31 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         "$onwarning is not supported: domain and compile errors are not downgraded to warnings",
                     ));
                 }
-                "call" | "call.checkerrorlevel" if !job.options.allow_exec => {
-                    return Err(fail(
-                        "$call runs external code and is disabled by default: pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio",
-                    ));
+                "call" | "call.checkerrorlevel" => {
+                    if !job.options.allow_exec {
+                        return Err(fail(&crate::host::external_disabled("$call")));
+                    }
+                    let mut cmd = rest.trim();
+                    if cmd.starts_with(['\'', '"']) {
+                        let (arg, t) = word(cmd);
+                        if t.is_empty() || t.starts_with('$') {
+                            cmd = arg;
+                            tail = t;
+                        }
+                    }
+                    if cmd.trim_start_matches(['=', ' ']).is_empty() {
+                        return Err(fail("$call needs a command"));
+                    }
+                    let (status, output) = crate::host::command(
+                        &job.options,
+                        &result.env,
+                        line,
+                        "$call",
+                        cmd,
+                        !tag.is_empty() || modes.enabled("checkerrorlevel"),
+                    )?;
+                    result.errorlevel = status;
+                    result.log.extend(output);
                 }
                 "include" | "batinclude" | "libinclude" if !job.options.allow_file_io => {
                     return Err(fail(&format!(

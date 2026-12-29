@@ -591,6 +591,18 @@ impl Output {
         }
         Ok(())
     }
+    pub fn block(&mut self, lines: &[String], line: usize) -> Result<()> {
+        for value in lines {
+            if value.is_empty() {
+                self.reach(WINDOW, line)?;
+            } else {
+                self.write(WINDOW, Piece::Text(value.clone()), line)?;
+            }
+            self.areas[WINDOW].row += 1;
+            self.areas[WINDOW].col = 1;
+        }
+        Ok(())
+    }
     pub fn include(&mut self, text: &str, line: usize) -> Result<()> {
         if self.areas[WINDOW].col > 1 {
             self.areas[WINDOW].row += 1;

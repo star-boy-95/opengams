@@ -113,7 +113,8 @@ impl Runtime<'_> {
                 }
                 "forlim" | "limrow" | "limcol" | "optcr" | "optca" | "reslim" | "iterlim"
                 | "nodlim" | "threads" | "decimals" | "strictsingleton" | "sysout" | "solprint"
-                | "solvelink" | "holdfixed" | "profile" | "domlim" | "bratio" => {
+                | "solvelink" | "holdfixed" | "profile" | "domlim" | "bratio"
+                | "checkerrorlevel" | "ecimplicitload" => {
                     let value = match v.as_str() {
                         "on" => 1.0,
                         "off" => 0.0,

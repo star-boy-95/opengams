@@ -243,7 +243,7 @@ impl Context<'_> {
                 if name == "gamsversion" {
                     n <= 552
                 } else {
-                    n == 0
+                    self.source.errorlevel >= n as i32
                 }
             }
             "exist" | "dexist" => {

@@ -330,6 +330,14 @@ impl Runtime<'_> {
         if self.options.check_only {
             return Ok(());
         }
+        if let Some(lines) = self.source.put_blocks.get(&p.line) {
+            let key = self.put.select("", p.line)?;
+            self.open_output(&key, p.line)?;
+            if let Some(f) = self.put.files.get_mut(&key) {
+                f.block(lines, p.line)?;
+            }
+            return Ok(());
+        }
         for &id in &p.conditions {
             if !self.condition(id, env)? {
                 return Ok(());
@@ -482,15 +490,13 @@ impl Runtime<'_> {
                 }
             }
             "exec" | "exec.async" | "shell" | "exec.checkerrorlevel" | "shell.checkerrorlevel" => {
-                if !self.options.allow_exec || !self.options.allow_file_io {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!(
-                            "put_utility '{kind}' runs external code and is disabled by default: pass --allow-exec (allow_exec=True) to permit it. It is never available in Studio"
-                        ),
-                    ));
-                }
-                return Err(Diagnostic::gap(line, "external commands require the host"));
+                self.execute_command(
+                    line,
+                    &format!("put_utility '{kind}'"),
+                    &text,
+                    kind.ends_with("checkerrorlevel"),
+                    kind != "exec.async",
+                )?;
             }
             _ => {
                 return Err(Diagnostic::new(

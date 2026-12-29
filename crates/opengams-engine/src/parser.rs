@@ -249,6 +249,34 @@ impl Parser<'_> {
             }
             "scalar" | "scalars" => self.declarations(SymbolKind::Param, "scalar"),
             "parameter" | "parameters" => self.declarations(SymbolKind::Param, ""),
+            "execute" => {
+                self.next();
+                let mut check = false;
+                let mut wait = true;
+                if self.peek().line == line && self.take(".") {
+                    let attr = self.name()?;
+                    match attr.text.to_ascii_lowercase().as_str() {
+                        "checkerrorlevel" => check = true,
+                        "async" => wait = false,
+                        _ => {
+                            return Err(
+                                attr.error(format!("Unsupported statement execute.{}", attr.text))
+                            );
+                        }
+                    }
+                }
+                if self.peek().kind != Kind::Text {
+                    return Err(self.peek().expected("a string"));
+                }
+                let command = self.next().text;
+                self.take(";");
+                Ok(Statement::Command {
+                    line,
+                    command,
+                    check,
+                    wait,
+                })
+            }
             "execute_load" | "execute_unload" | "execute_loaddc" | "execute_loadpoint" => {
                 self.exchange()
             }
