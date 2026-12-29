@@ -88,7 +88,7 @@ impl Directive<'_> {
 impl DataFiles {
     pub fn finish(&mut self, source: &Source, opts: &Options, line: usize) -> Result<()> {
         if let Some((filename, mut dataset)) = self.output.take() {
-            let program = parser::parse(source)?;
+            let program = parser::prefix(source)?;
             dataset.labels = program.labels.spelling;
             dataset.acronyms = program.acronyms;
             let compress = source
@@ -185,7 +185,7 @@ impl DataFiles {
             }
             return Ok(tail);
         }
-        let p = parser::parse(source)?;
+        let p = parser::prefix(source)?;
         let mut runtime = Runtime::new(&p, source, ctx.opts);
         runtime.install_declarations()?;
         if name == "unload" {
@@ -275,7 +275,7 @@ enum Records<'a> {
 /// The engine supplies the compile-time symbol store. The host can only
 /// propose writes, which pass the same domain and merge checks as a load.
 pub(super) fn embedded(ctx: &Directive<'_>, source: &mut Source, block: &Block) -> Result<()> {
-    let p = parser::parse(source)?;
+    let p = parser::prefix(source)?;
     let mut rt = Runtime::new(&p, source, ctx.opts);
     rt.install_declarations()?;
     let mut data = rt.hosted(block, &source.env).map_err(|mut e| {

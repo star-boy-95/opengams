@@ -65,7 +65,7 @@ fn compare(text: &str, line: usize, fold: bool) -> Result<(bool, &str)> {
 /// Resolve symbol predicates from the same declaration parser as ordinary
 /// statements. Executable assignments count as definitions, never as data.
 fn symbol(source: &Source, key: &str, name: &str) -> Result<Option<usize>> {
-    let p = crate::parser::parse(source)?;
+    let p = crate::parser::prefix(source)?;
     if matches!(key, "acrtype" | "declared") && p.acronyms.iter().any(|a| a == name) {
         return Ok(Some(0));
     }

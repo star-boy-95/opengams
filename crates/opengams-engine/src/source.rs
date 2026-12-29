@@ -426,6 +426,21 @@ fn directive(text: &str) -> Option<(String, &str, usize)> {
     Some((name, tail[n..].trim_start(), col))
 }
 
+struct Jump {
+    position: usize,
+    name: String,
+    branches: Vec<usize>,
+}
+fn end_block(name: &str) -> Option<&'static str> {
+    match name {
+        "ontext" => Some("offtext"),
+        "onecho" | "onechov" | "onechos" => Some("offecho"),
+        "onembeddedcode" | "onembeddedcodes" | "onembeddedcodev" => Some("offembeddedcode"),
+        "onput" | "onputs" | "onputv" => Some("offput"),
+        _ => None,
+    }
+}
+
 struct Frame {
     id: usize,
     path: PathBuf,
@@ -434,6 +449,7 @@ struct Frame {
     block: Option<usize>,
     skip: bool,
     branches: Vec<Branch>,
+    labels: std::cell::OnceCell<Vec<Jump>>,
     saved: Option<(Modes, Comments, Vars, Option<Vec<String>>)>,
     pending: Option<String>,
 }
@@ -460,6 +476,7 @@ impl Frame {
             block: None,
             skip: false,
             branches: Vec::new(),
+            labels: Default::default(),
             saved: None,
             pending: None,
         })
@@ -516,6 +533,68 @@ impl Frame {
             start,
             1,
             format!("${opener} without matching ${wanted}"),
+        ))
+    }
+    fn jump(&mut self, rest: &str, vars: &Variables, flat: usize) -> Result<()> {
+        let target = word(rest).0.to_lowercase();
+        let labels = self.labels.get_or_init(|| {
+            let mut labels = Vec::new();
+            let mut branches = Vec::new();
+            let mut block = None;
+            for (position, line) in self.lines.iter().enumerate() {
+                let Some((directive, rest, _)) = directive(line) else {
+                    continue;
+                };
+                let name = directive.split('.').next().unwrap_or_default();
+                if let Some(end) = block {
+                    if end == name {
+                        block = None;
+                    }
+                    continue;
+                }
+                match name {
+                    "label" => labels.push(Jump {
+                        position,
+                        name: rest.into(),
+                        branches: branches.clone(),
+                    }),
+                    "ifthen" | "iftheni" | "ifthene" => branches.push(position + 1),
+                    "endif" => {
+                        branches.pop();
+                    }
+                    _ => {
+                        block = end_block(name);
+                    }
+                }
+            }
+            labels
+        });
+        for candidate in labels {
+            let expanded = vars.expand(&candidate.name, self.pos, flat)?;
+            if word(&expanded).0.to_lowercase() != target {
+                continue;
+            }
+            if !self
+                .branches
+                .iter()
+                .take(candidate.branches.len())
+                .map(|b| b.line)
+                .eq(candidate.branches.iter().copied())
+            {
+                return Err(Diagnostic::lex(
+                    self.pos,
+                    1,
+                    format!("$goto {target} jumps into a $ifthen block"),
+                ));
+            }
+            self.branches.truncate(candidate.branches.len());
+            self.pos = candidate.position;
+            return Ok(());
+        }
+        Err(Diagnostic::lex(
+            self.pos,
+            1,
+            format!("$goto label {} not found in this file", quoted(&target)),
         ))
     }
     fn active(&self) -> bool {
@@ -593,6 +672,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
     }
     let mut datafiles = exchange::DataFiles::default();
     let mut frames = vec![Frame::new(0, path, &job.source)?];
+    let mut jumps = 0;
     let mut remaining = 128 * 1024 * 1024;
     'input: while let Some(frame) = frames.last_mut() {
         if frame.pos >= frame.lines.len() && frame.pending.is_none() {
@@ -649,10 +729,30 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             && directive(raw)
                 .is_some_and(|(k, _, _)| listed(BRANCHES, k.split('.').next().unwrap_or_default()));
         if !frame.active() && !branch {
-            if directive(raw).is_some_and(|(k, _, _)| k == "ontext") {
-                frame.block = Some(line);
-            }
             result.emit("", modes);
+            if let Some((name, _, _)) = directive(raw) {
+                let (kind, tag) = name.split_once('.').unwrap_or((&name, ""));
+                if let Some(end) = end_block(kind) {
+                    let wanted = if tag.is_empty() {
+                        end.to_owned()
+                    } else {
+                        format!("{end}.{tag}")
+                    };
+                    let mut found = false;
+                    while let Some(text) = frame.lines.get(frame.pos) {
+                        frame.pos += 1;
+                        result.current.1 = frame.pos;
+                        result.emit("", modes);
+                        if directive(text).is_some_and(|(k, _, _)| k == wanted) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(fail(&format!("${kind} without matching ${wanted}")));
+                    }
+                }
+            }
             continue;
         }
         let mut text = if branch {
@@ -936,6 +1036,14 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 "stitle" | "hidden" | "double" | "single" | "eject" | "lines" | "stars"
                 | "remark" | "show" | "showfiles" | "showmacros" | "showvariables" | "use999"
                 | "maxgoto" => {}
+                _ if kind == "label" => tail = word(rest).1,
+                _ if kind == "goto" => {
+                    frame.jump(rest, &vars, result.locations.len() + 1)?;
+                    jumps += 1;
+                    if jumps > 100_000 {
+                        return Err(fail("More than 100000 $goto jumps"));
+                    }
+                }
                 "ontext" => frame.block = Some(line),
                 "offtext" => return Err(fail("$offtext without matching $ontext")),
                 "comment" => {
@@ -1255,6 +1363,16 @@ mod tests {
             source: text.into(),
             ..Job::default()
         })
+    }
+    #[test]
+    fn jump_leaves_nested_branches_and_skips_block_labels() {
+        let src = "$set n 0\n$label next\n$eval n %n%+1\nx%n%\n$ifthen not %n% == 2\n$goto next\n$endif\n$goto finish\n$ontext\n$label finish\n$offtext\ny\n$label finish\nz";
+        let result = pp(src).unwrap();
+        assert_eq!(
+            result.text.split_whitespace().collect::<Vec<_>>(),
+            ["x1", "x2", "z"]
+        );
+        assert!(pp("$goto inner\n$ifthen 1==1\n$label inner\n$endif").is_err());
     }
     #[test]
     fn compile_value_uses_only_declaration_data() {

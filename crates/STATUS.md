@@ -118,8 +118,11 @@ Asynchronous commands and nested model execution remain unavailable.
 Options now support symbol and field clearing, checked numeric values,
 per-symbol display layouts and default solver resets. The first private
 step reaches a field assignment above the staging limit. A release
-profile attributes most time to indexed operations. The later private
-runs hit an unsupported label or an early parse of an unfinished block.
+profile attributes most time to indexed operations. The preprocessor now indexes jump targets per include and can inspect
+prior declarations while an execution block is still open. A focused
+private rerun moves two later steps on to a GDX dimension mismatch.
+Another reaches a large indexed assignment and times out. The table
+records the last full sweep. Repeat it after optimizing these walks.
 Steel reaches MCP and its pre-solve snapshot matches bit for bit. The engine executes if, while, repeat, for, loop, break,
 continue and abort. The second capture now includes host-wide loop budgets.
 Execution-time GDX load, loadpoint, loaddc and unload support aliases,

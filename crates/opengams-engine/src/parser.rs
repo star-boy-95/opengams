@@ -25,6 +25,16 @@ fn reserved(name: &str) -> bool {
 }
 
 pub fn parse(source: &Source) -> Result<Program> {
+    parse_program(source, false)
+}
+
+/// During preprocessing a condition can occur inside an open execution
+/// block. Only prior declarations can supply compile-time data. The final
+/// parse still checks the entire block, including all of its statements.
+pub(crate) fn prefix(source: &Source) -> Result<Program> {
+    parse_program(source, true)
+}
+fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
         source,
         tokens: lex(&source.text)?,
@@ -58,8 +68,12 @@ pub fn parse(source: &Source) -> Result<Program> {
         if p.take(";") {
             continue;
         }
-        let stmt = p.statement()?;
-        p.program.statements.push(stmt);
+        let control = partial && listed("if loop while repeat for", &p.peek().text);
+        match p.statement() {
+            Ok(stmt) => p.program.statements.push(stmt),
+            Err(_) if control && p.end() => break,
+            Err(e) => return Err(e),
+        }
     }
     Ok(p.program)
 }
@@ -654,7 +668,7 @@ pub(super) fn compile_value(text: &str, line: usize, source: &Source) -> Result<
     let program = if !needs_symbols {
         Program::default()
     } else {
-        parse(source)?
+        prefix(source)?
     };
     let mut parser = Parser {
         source,
