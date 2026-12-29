@@ -1,5 +1,5 @@
 //! Pointwise scaling of sparse levels. Walk stored keys in the same order
-//! as the Cartesian product. The ordinary field assignment still evaluates
+//! as a dense numeric assignment. The ordinary field assignment still evaluates
 //! the right-hand side, validates each value and stages the writes.
 use super::segment::compatible;
 use crate::arithmetic::Op;
@@ -86,7 +86,7 @@ impl Domain {
         visit: &mut dyn FnMut(&Env) -> Result<()>,
     ) -> Result<()> {
         let Some(levels) = self.scaled_levels(rt, target, value) else {
-            return self.walk(rt, env, visit);
+            return self.walk_assignment(rt, env, false, visit);
         };
         // Only direct reads are eligible. No guard or computed index can
         // collect another solve and introduce records during this walk.
@@ -95,12 +95,22 @@ impl Domain {
             frame.bind(axis, Vec::with_capacity(1), false);
         }
         // Explicit solver zeroes still need a write to remove the record.
-        for key in levels.keys() {
-            if key.len() == self.axes.len() && self.bind_tuple(rt, 0, key, &mut frame) {
+        let update = |key: &Key| -> Result<()> {
+            if self.bind_tuple(rt, 0, key, &mut frame) {
                 visit(&frame)?;
             }
+            Ok(())
+        };
+        let mut keys = levels.keys().filter(|key| key.len() == self.axes.len());
+        if let Some(order) = self.assignment_order(rt) {
+            let mut keys: Vec<_> = keys.collect();
+            keys.sort_unstable_by(|a, b| {
+                order.iter().map(|&j| a[j]).cmp(order.iter().map(|&j| b[j]))
+            });
+            keys.into_iter().try_for_each(update)
+        } else {
+            keys.try_for_each(update)
         }
-        Ok(())
     }
 }
 
@@ -114,6 +124,21 @@ mod tests {
         Job {
             source: source.into(),
             ..Job::default()
+        }
+    }
+
+    #[test]
+    fn sparse_and_dense_level_writes_report_the_same_first_overflow() {
+        for n in [3, 10] {
+            let out = run(&job(&format!(
+                "set i /n1*n{n}/, s(i) /n1,n2/; alias(i,j); variable x(i,j); scalar f /1e110/;
+                 x.l('n1','n2')=1e200; x.l('n2','n1')=-1e200;
+                 x.l(i,s)=x.l(i,s)*f;"
+            )));
+            assert_eq!(
+                out["error"]["message"], "Overflow in -1e+200 * 1e+110",
+                "{out}"
+            );
         }
     }
 

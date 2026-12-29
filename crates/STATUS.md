@@ -223,7 +223,10 @@ the original equations, which remain necessary for correctness.
   solver claims and the annual workflow.
 - The integer seed expansion, float construction and rejection sampling
   in `opengams-engine/src/random.rs` preserve the seeded Python stream.
-  Keep the ordering of draws stable if a simpler implementation replaces it.
+  In `index.rs`, unrestricted numeric assignments visit the shortest axis
+  first, keeping the written order for ties. This affects the key that
+  receives each draw and which diagnostic appears first. Set writes,
+  loops and sums still use the written order.
 - `parser.rs` keeps a separate spelling map when an alias or file
   declaration omits its semicolon. This preserves extra names seen by
   the reference's line scanner without letting them shadow built-ins.

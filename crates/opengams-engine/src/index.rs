@@ -125,6 +125,44 @@ impl Domain {
         body
     }
 
+    /// For an unrestricted numeric assignment the smallest index is
+    /// outermost. Ties keep their written order. The order is observable
+    /// through random draws and the first diagnostic, even though all
+    /// writes are staged. Filtered domains have their own join plans.
+    pub(crate) fn assignment_order(&self, rt: &Runtime<'_>) -> Option<Vec<usize>> {
+        if self.axes.len() < 2 || !self.filters.is_empty() || !self.implied.is_empty() {
+            return None;
+        }
+        let sizes = self
+            .axes
+            .iter()
+            .map(|name| Some(rt.set(name)?.elements.len()))
+            .collect::<Option<Vec<_>>>()?;
+        if sizes.is_sorted() {
+            return None;
+        }
+        let mut order: Vec<_> = (0..sizes.len()).collect();
+        order.sort_by_key(|&j| sizes[j]);
+        Some(order)
+    }
+
+    pub(crate) fn walk_assignment(
+        &self,
+        rt: &Runtime<'_>,
+        env: &Env,
+        is_set: bool,
+        visit: &mut dyn FnMut(&Env) -> Result<()>,
+    ) -> Result<()> {
+        if !is_set && let Some(order) = self.assignment_order(rt) {
+            let scan = Self {
+                axes: order.into_iter().map(|j| self.axes[j].clone()).collect(),
+                ..Self::default()
+            };
+            return scan.walk(rt, env, visit);
+        }
+        self.walk(rt, env, visit)
+    }
+
     pub fn walk(
         &self,
         rt: &Runtime<'_>,
@@ -704,6 +742,23 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn numeric_writes_consume_draws_by_cardinality_without_reordering_sums() {
+        let v = sample(
+            "set i /n1*n3/, s(i) /n1,n2/; alias(i,j);
+             parameter p(i,j), q(i,j), a(i,j) /n1.n1 1e16, n1.n2 1, n2.n1 -1e16/;
+             variable x(i,j); scalar mismatches, total;
+             execseed=17; p(i,s)=uniform(0,1);
+             execseed=17; q(s,i)=uniform(0,1);
+             execseed=17; x.l(i,s)=uniform(0,1);
+             mismatches=sum((i,s),(p(i,s)<>q(s,i))+(x.l(i,s)<>q(s,i)));
+             total=sum((i,s),a(i,s));",
+        );
+        for name in ["mismatches", "total"] {
+            assert_eq!(v["state"]["params"][name]["records"], json!([]), "{v}");
+        }
+    }
+
     #[test]
     fn multi_index_reads_size_an_empty_set_only_when_evaluated() {
         let v = sample(

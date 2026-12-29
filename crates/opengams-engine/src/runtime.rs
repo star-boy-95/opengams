@@ -466,7 +466,7 @@ impl<'a> Runtime<'a> {
         }
         let mut staged = Vec::new();
         let mut reduction = None;
-        plan.walk(self, env, &mut |scope| {
+        plan.walk_assignment(self, env, is_set, &mut |scope| {
             let Some(key) = self.key(&target.args, scope)? else {
                 return Ok(());
             };
