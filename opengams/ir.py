@@ -1067,6 +1067,7 @@ def _failures(
         if outside > 0.0:
             yield outside, f"{v.full_name} = {x[v.col]} is outside its bounds [{v.lower}, {v.upper}]"
     held: dict[int, tuple[float, float]] = {}  # bound and F of the variables that only a bound nearby holds in place
+    nonlinear: list[tuple[EquationIR, Mapping[int, float]]] = []
     for eq in problem.equations:
         grad = eq.eval_residual(x)[1]  # type: ignore[arg-type]
         low, high = residual_interval(eq, x)
@@ -1085,6 +1086,8 @@ def _failures(
             accepted = (
                 -max(allowed, tol / above if above > 0.0 else INF) if above <= near else -allowed,
                 max(allowed, tol / below if below > 0.0 else INF) if below <= near else allowed)
+        if eq.nl_node is not None or eq.nl_eval is not None:
+            nonlinear.append((eq, grad))
         verdict = _settle((low, high), accepted)
         if verdict:
             if var is not None and (high > allowed or low < -allowed):
@@ -1108,15 +1111,13 @@ def _failures(
     for col, (bound, _) in held.items():
         point[col] = bound
     bounds = {col: bound for col, (bound, _) in held.items()}
-    for eq in problem.equations:
-        if eq.pair_col >= 0 and problem.variables[eq.pair_col].lower == problem.variables[eq.pair_col].upper:
-            continue
-        if is_defined(eq, point):
+    for eq, grad in nonlinear:
+        if all(map(math.isfinite, residual_interval(eq, point))):  # not is_defined: floats may leave a rest of 1 - 1/3 - 2/3
             continue
         node = eq.exact() if eq.exact is not None else eq.nl_node
         if node is None or not has_limit(node, x, bounds):
-            col = next((col for col in eq.eval_residual(x)[1] if col in held), eq.pair_col)  # type: ignore[arg-type]
-            bound, amount = held.get(col, (0.0, 1.0))
+            col = next((col for col in grad if col in held), next(iter(held)))
+            bound, amount = held[col]
             yield amount, (
                 f"{problem.variables[col].full_name} = {x[col]:.6g} is close to its bound {bound:g}, "
                 f"but {eq.full_name} is undefined there")
