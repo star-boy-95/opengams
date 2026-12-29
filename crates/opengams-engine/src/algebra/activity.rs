@@ -51,6 +51,7 @@ fn forward(steps: &[Step], x: &[f64], line: usize, mut save: impl FnMut(&[f64]))
                     Op::Pow => a.powf(b),
                     Op::SignPow => a.abs().powf(b).copysign(a),
                     Op::Binomial => crate::special::binomial(a, b),
+                    Op::Smooth(f) => f.at(a, b)[0],
                     Op::Atan2 if a != 0. || b != 0. => (a + 0.).atan2(b + 0.),
                     _ => return Err(bad()),
                 }
@@ -159,6 +160,7 @@ pub(crate) fn gradient_with(
                     [adj * d, 0.]
                 }
                 Op::SignPow if a != 0. || b >= 1. => [adj * b * a.abs().powf(b - 1.), 0.],
+                Op::Smooth(f) => [adj * f.at(a, b)[1], 0.],
                 Op::Binomial => {
                     let [da, db] = Kernel::Binomial.at(a, b).first;
                     [adj * da, adj * db]

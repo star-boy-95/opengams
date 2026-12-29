@@ -231,7 +231,16 @@ impl Builder {
         factors.push((Op::Mul, first));
         let start = ops.len();
         for variable in [false, true] {
-            if variable && ops.len() > start && crate::proof::exactly_zero(&ops[start..]) {
+            // The collected coefficient and the original both need to
+            // vanish. Cancellation can turn an exact zero into a nonzero
+            // solver coefficient, including inside a smooth function.
+            if variable
+                && ops.len() > start
+                && crate::proof::exactly_zero(&ops[start..])
+                && (ops.len() == start + 1
+                    || algebra::collect(&ops[start..], line)?
+                        .is_some_and(|a| a.constant == 0. && a.terms.is_empty()))
+            {
                 // Still evaluate the constant parts of compound factors. They
                 // can contain a domain error or a zero denominator.
                 let cols = self.p.cols.len();
@@ -434,6 +443,23 @@ impl Builder {
                     ops.push(Step::Number(neutral));
                 }
                 return Ok(());
+            }
+            Expr::Call(name, args)
+                if let Some(f) = crate::arithmetic::Smoothing::from_name(name) =>
+            {
+                if !(1..=2).contains(&args.len()) {
+                    return Err(Diagnostic::eval(
+                        line,
+                        format!("{name}() expects 1 to 2 argument(s)"),
+                    ));
+                }
+                self.expr(rt, args[0], env, ops)?;
+                if let Some(&arg) = args.get(1) {
+                    self.expr(rt, arg, env, ops)?;
+                } else {
+                    ops.push(Step::Number(f.threshold()));
+                }
+                Step::Binary(Op::Smooth(f))
             }
             Expr::Call(name, args) if matches!(name.as_str(), "ncpvupow" | "ncpvusin") => {
                 if !(2..=3).contains(&args.len()) {
@@ -934,6 +960,29 @@ e..{expr};model m/e.x/;solve m using mcp;"
             }
         }
     }
+    #[test]
+    fn exact_zero_must_not_erase_a_nonzero_solver_coefficient() {
+        for factor in [
+            "(1e16+1-1e16-1)",
+            "ncpvupow(0.1875,0.1875,0.5+((1e16+0.5)-1e16))",
+        ] {
+            let out = run(&Job {
+                source: format!(
+                    "variables z,x; equation e;e..z=e=x*{factor};model m/all/;solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Options::default()
+                },
+            });
+            assert_eq!(
+                out["solves"][0]["columns"].as_array().map(Vec::len),
+                Some(2),
+                "{out}"
+            );
+        }
+    }
+
     #[test]
     fn zero_factors_do_not_reserve_column_positions() {
         for expr in ["0*x", "x*0", "x*2*0", "x/2*0", "0*(x+y)"] {

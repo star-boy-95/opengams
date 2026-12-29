@@ -217,6 +217,18 @@ impl Form {
     }
     fn combine(self, op: Op, other: Self, line: usize) -> Result<Self> {
         let step = Step::Binary(op);
+        if let Op::Smooth(f) = op {
+            let Some(s) = other.constant() else {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "{}() smoothing parameter must be constant inside an equation",
+                        f.name()
+                    ),
+                ));
+            };
+            f.check(s, line)?;
+        }
         if op == Op::SignPow && !other.constant().is_some_and(|p| p > 0.) {
             return Err(Diagnostic::eval(
                 line,

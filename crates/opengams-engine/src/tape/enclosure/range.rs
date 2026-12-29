@@ -163,6 +163,61 @@ impl Range {
         n.binary(B::Sub, &a)?.binary(B::Sub, &b)?.increasing(U::Exp)
     }
 
+    /// The continuations of log10 increase in both arguments and
+    /// those of 1/x decrease in both. Evaluate the matching corners
+    /// without rounding the location of the join to a double.
+    pub fn smooth(&self, f: crate::arithmetic::Smoothing, s: &Self) -> Option<Self> {
+        use crate::arithmetic::Smoothing::*;
+        if s.lo.compare(&Real::new(0., BITS)?) != Ordering::Greater {
+            return None;
+        }
+        let one = Self::number(1.)?;
+        let exact = |v: &Real| {
+            Some(Self {
+                lo: v.binary(B::Mul, &one.lo, Down)?,
+                hi: v.binary(B::Mul, &one.hi, Up)?,
+            })
+        };
+        let at = |x: &Real, w: &Real| {
+            if x.compare(w) != Ordering::Less {
+                return if f.logarithmic() {
+                    exact(x)?.increasing(U::Log10)
+                } else {
+                    one.binary(B::Div, &exact(x)?)
+                };
+            }
+            let w = exact(w)?;
+            let t = exact(x)?.binary(B::Sub, &w)?.binary(B::Div, &w)?;
+            let square = || t.binary(B::Pow, &Self::number(2.)?);
+            if f.logarithmic() {
+                let v = if f == QuadraticLog {
+                    t.binary(B::Sub, &square()?.scale(0.5)?)?
+                } else {
+                    t
+                };
+                w.increasing(U::Log)?
+                    .binary(B::Add, &v)?
+                    .binary(B::Div, &Self::number(10.)?.increasing(U::Log)?)
+            } else {
+                let mut v = one.binary(B::Sub, &t)?;
+                if f == QuadraticReciprocal {
+                    v = v.binary(B::Add, &square()?)?;
+                }
+                v.binary(B::Div, &w)
+            }
+        };
+        let a = at(&self.lo, &s.lo)?;
+        if self.point() && s.point() {
+            return Some(a);
+        }
+        let b = at(&self.hi, &s.hi)?;
+        let (low, high) = if f.logarithmic() { (a, b) } else { (b, a) };
+        Some(Self {
+            lo: low.lo,
+            hi: high.hi,
+        })
+    }
+
     pub fn sign_power(&self, exponent: &Self) -> Option<Self> {
         if exponent.lo.double(Down) <= 0. {
             return None;

@@ -8,7 +8,7 @@ use crate::arithmetic::Op;
 use opengams_native::precise::{Binary as B, Unary as U};
 pub(crate) use range::Range;
 
-fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
+pub(crate) fn smooth_min(sine: bool, x: &Range, y: &Range, mu: &Range) -> Option<Range> {
     let d = x.binary(B::Sub, y)?;
     let size = d.abs()?;
     let [l, h] = size.ends()?;
@@ -57,6 +57,7 @@ pub(crate) fn apply(k: Kernel, x: &Range, y: Option<&Range>) -> Option<Range> {
             .binary(B::Div, &Range::number(2.)?.increasing(U::Sqrt)?)?
             .decreasing(U::Erfc)?
             .scale(0.5),
+        Smooth(f, s) => x.smooth(f, &Range::number(s)?),
         SignPow(p) => x.sign_power(&Range::number(p)?),
         FixedPow(p) => x.binary(B::Pow, &Range::number(p)?),
         Min => x.binary(B::Min, y?),
@@ -97,6 +98,10 @@ pub fn original(ops: &[Step], x: &[f64]) -> Option<[f64; 2]> {
             Step::Binary(Op::Binomial) => {
                 let k = stack.pop()?;
                 stack.pop()?.binomial(&k)?
+            }
+            Step::Binary(Op::Smooth(f)) => {
+                let s = stack.pop()?;
+                stack.pop()?.smooth(f, &s)?
             }
             Step::Binary(Op::SignPow) => {
                 let b = stack.pop()?;
@@ -190,6 +195,31 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn continuations_use_the_threshold_as_written() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        use crate::arithmetic::Smoothing::*;
+        let ops = [
+            Number(0.),
+            Number(1e16),
+            Number(2.),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+            Number(1e16),
+            Binary(Op::Sub),
+            Binary(Op::Smooth(QuadraticReciprocal)),
+        ];
+        assert_eq!(original(&ops, &[]), Some([3., 3.]));
+        let op = Binary(Op::Smooth(LinearLog));
+        assert_eq!(
+            original(&[Number(10.), Number(1.), op], &[]),
+            Some([1., 1.])
+        );
+        assert!(original(&[Number(10.), Number(0.), op], &[]).is_none());
+    }
     #[test]
     fn gamma_and_probability_bounds_are_independent_of_scalar_roundoff() {
         if !opengams_native::precise::available() {

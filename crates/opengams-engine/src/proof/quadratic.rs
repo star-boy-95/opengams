@@ -185,6 +185,18 @@ impl Poly {
                             Self::scalar(a.constant()?.binary(B::Atan2, &b.constant()?)?)?
                         }
                         Op::Atan2 => atoms.take(Kernel::Atan2, &a, Some(&b))?,
+                        Op::Smooth(f) => {
+                            let width = b.constant()?;
+                            if a.is_constant() {
+                                Self::scalar(a.constant()?.smooth(f, &width)?)?
+                            } else {
+                                let [lo, hi] = width.ends()?;
+                                if lo != hi || lo <= 0. {
+                                    return None;
+                                }
+                                atoms.take(Kernel::Smooth(f, lo), &a, None)?
+                            }
+                        }
                         Op::SignPow => {
                             let exponent = b.constant()?;
                             if a.is_constant() {
@@ -240,13 +252,23 @@ impl Poly {
                     }
                 }
                 Step::SmoothMin(sine) => {
-                    let [mu, upper] = stack.pop()?.constant()?.ends()?;
-                    if mu != upper {
-                        return None;
-                    }
+                    let width = stack.pop()?.constant()?;
                     let b = stack.pop()?;
                     let a = stack.pop()?;
-                    atoms.take(Kernel::SmoothMin(sine, mu), &a, Some(&b))?
+                    if a.is_constant() && b.is_constant() {
+                        Self::scalar(crate::tape::enclosure::smooth_min(
+                            sine,
+                            &a.constant()?,
+                            &b.constant()?,
+                            &width,
+                        )?)?
+                    } else {
+                        let [mu, upper] = width.ends()?;
+                        if mu != upper {
+                            return None;
+                        }
+                        atoms.take(Kernel::SmoothMin(sine, mu), &a, Some(&b))?
+                    }
                 }
             };
             stack.push(value);

@@ -193,6 +193,7 @@ impl Builder {
             (Op::Mul, Number(c), p) | (Op::Mul, p, Number(c)) => self.scaled(p, c),
             (Op::Div, _, Number(c)) if c.abs() > 1e-300 => self.scaled(a, 1. / c),
             (Op::SignPow, _, Number(p)) if p > 0. => self.apply(Kernel::SignPow(p), a, None),
+            (Op::Smooth(f), _, Number(s)) if s > 0. => self.apply(Kernel::Smooth(f, s), a, None),
             (Op::Binomial, _, _) => self.apply(Kernel::Binomial, a, Some(b)),
             (Op::Atan2, _, _) => self.apply(Kernel::Atan2, a, Some(b)),
             (Op::Pow, _, Number(c)) => self.apply(Kernel::FixedPow(c), a, None),

@@ -32,6 +32,7 @@ pub(crate) enum Kernel {
     LogGamma,
     NormalCdf,
     SmoothMin(bool, f64),
+    Smooth(crate::arithmetic::Smoothing, f64),
     Min,
     Max,
     Square,
@@ -106,6 +107,10 @@ impl Kernel {
             second: [dd, 0., 0.],
         };
         match self {
+            Smooth(f, s) => {
+                let [v, d, dd] = f.at(x, s);
+                unary(v, d, dd)
+            }
             SmoothMin(sine, mu) => {
                 let (value, first, c) = crate::arithmetic::smooth_min(sine, x, y, mu);
                 Local {
@@ -308,6 +313,11 @@ mod tests {
             Pow,
             FixedPow(3.2),
             SignPow(2.5),
+            Smooth(crate::arithmetic::Smoothing::LinearLog, 1.),
+            Smooth(crate::arithmetic::Smoothing::QuadraticLog, 1.),
+            Smooth(crate::arithmetic::Smoothing::LinearReciprocal, 1.),
+            Smooth(crate::arithmetic::Smoothing::QuadraticReciprocal, 1.),
+            Smooth(crate::arithmetic::Smoothing::QuadraticReciprocal, 0.3),
             Binomial,
             Gamma,
             LogGamma,

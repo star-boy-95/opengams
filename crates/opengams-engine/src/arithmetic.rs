@@ -127,6 +127,9 @@ pub fn literal(text: &str, line: usize, modes: Modes, data: bool) -> Result<f64>
     }
 }
 
+mod smoothing;
+pub use smoothing::Smoothing;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Add,
@@ -137,6 +140,7 @@ pub enum Op {
     SignPow,
     Atan2,
     Binomial,
+    Smooth(Smoothing),
     Eq,
     Ne,
     Lt,
@@ -190,6 +194,7 @@ impl Op {
             SignPow => "signpower",
             Atan2 => "arctan2",
             Binomial => "binomial",
+            Smooth(f) => f.name(),
             Eq => "=",
             Ne => "<>",
             Lt => "<",
@@ -284,6 +289,7 @@ pub fn binary(op: Op, a: f64, b: f64, line: usize) -> Result<f64> {
         SignPow => return call("signpower", &[a, b], line),
         Atan2 => return call("arctan2", &[a, b], line),
         Binomial => return call("binomial", &[a, b], line),
+        Smooth(f) => return call(f.name(), &[a, b], line),
         Eq | Ne => {
             let equal = a == b || a.is_nan() && b.is_nan() && is_na(a) == is_na(b);
             return Ok(flag(equal == (op == Eq)));
@@ -391,7 +397,7 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         "poly" => (4, 22),
         "binomial" => (2, 2),
         "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
-        "round" | "slexp" | "sqexp" => (1, 2),
+        "round" | "slexp" | "sqexp" | "sllog10" | "sqlog10" | "slrec" | "sqrec" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
         | "arctan2" => (2, 2),
         "exp" | "log" | "log10" | "log2" | "sqrt" | "abs" | "sqr" | "sin" | "cos" | "tan"
@@ -473,6 +479,11 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         });
     }
     let y = match name {
+        name if let Some(f) = Smoothing::from_name(name) => {
+            let s = args.get(1).copied().unwrap_or_else(|| f.threshold());
+            f.check(s, line)?;
+            f.at(a, s)[0]
+        }
         "gamma" => crate::special::gamma(a),
         "fact" => crate::special::gamma(a + 1.),
         "loggamma" if a <= 0. => {
