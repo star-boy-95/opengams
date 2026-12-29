@@ -67,6 +67,9 @@ pub struct Problem {
     pub cols: Vec<Column>,
     pub rows: Vec<Row>,
     pub options: BTreeMap<String, f64>,
+    /// Presentation order for the free, unmatched MCP columns. The
+    /// search continues to use first-appearance order.
+    pub mcp_columns: Vec<usize>,
 }
 impl Problem {
     pub fn nonzeros(&self) -> usize {
@@ -706,7 +709,7 @@ impl Builder {
             let level_shift = if affine.is_some() {
                 0.
             } else {
-                algebra::activity::shift(&folded, rhs, line)?
+                algebra::activity::level_shift(&folded,rhs,line)?
             };
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
@@ -821,6 +824,23 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<(Problem, crate::proof::D
     }
     if s.kind == "mcp" {
         b.p.match_pairs(rt, s, &m.pairs)?;
+        let mut rank = HashMap::new();
+        for stmt in &rt.program.statements {
+            if let Statement::Declare(items) = stmt {
+                for item in items.iter().filter(|d| d.kind == SymbolKind::Var) {
+                    let i = rank.len();
+                    rank.entry(&item.name).or_insert(i);
+                }
+            }
+        }
+        let cols = &b.p.cols;
+        b.p.mcp_columns = (0..cols.len()).collect();
+        b.p.mcp_columns.sort_by_key(|&j| {
+            (
+                rank.get(&cols[j].name).copied().unwrap_or(usize::MAX),
+                &cols[j].key,
+            )
+        });
         if !rt.options.check_only {
             b.constants.check(&b.p, false);
         }

@@ -86,6 +86,7 @@ fn levels(p: &Problem, x: &[f64]) -> Vec<f64> {
 
 pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> Result<Solution> {
     let mut equations = Problem {
+        mcp_columns: Vec::new(),
         cols: p.cols.clone(),
         rows: p.rows.iter().filter(|r| r.sense == "e").cloned().collect(),
         options: p.options.clone(),
@@ -121,7 +122,7 @@ pub(crate) fn builtin(p: &Problem, s: &Solve, remaining: Option<(i32, f64)>) -> 
             Verdict::Solved => (16, 1),
             Verdict::Uncertain => (7, 4),
             Verdict::Violated => (5, 1),
-            Verdict::Undefined => (13, 5),
+            Verdict::Undefined => (12, 5),
         };
     }
     Ok(result)
@@ -136,13 +137,13 @@ pub(super) fn finish(
 ) -> Result<Solution> {
     let (model_status, solve_status) = match c.status {
         0 | 1 | 6 if check(p, &c.primal)? == Verdict::Solved => (16, 1),
-        -1 => (13, 2),
-        5 | -4 | -5 => (13, 3),
+        -1 => (12, 2),
+        5 | -4 | -5 => (12, 3),
         -10 => (14, 6),
-        -13 => (13, 5),
+        -13 => (12, 5),
         1 => (7, 4),
         2 => (5, 1),
-        _ => (13, 4),
+        _ => (12, 4),
     };
     let mut iterations = session.iterations;
     let left = session.limit.iterations.saturating_sub(iterations);
@@ -168,7 +169,7 @@ pub(super) fn finish(
         iterations,
         ..Default::default()
     };
-    if c.primal.iter().all(|v| v.is_finite()) {
+    if (solve_status != 5 || session.iterations != 0) && c.primal.iter().all(|v| v.is_finite()) {
         result.levels = levels(p, &c.primal);
         result.primal = c.primal;
     }

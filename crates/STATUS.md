@@ -1,6 +1,10 @@
 # Rust engine handoff
 
-The default interpreter and all Python packages are still OpenGAMS 0.6.3.
+The Rust engine now targets main at e1f53d87 (OpenGAMS 0.6.4). The Python
+package in this worktree remains at 0.6.3 and is unchanged. Set
+`OPENGAMS_REFERENCE_ROOT` to an unmodified git archive of e1f53d87 and
+`OPENGAMS_REFERENCE_COMMIT` to the full revision before running parity.
+The harness checks the pin and refuses to reuse a mismatched cache.
 This branch is experimental. The first complete source-to-results path
 matches all seven library programs, including both nonlinear examples. The engine owns its parser,
 interned labels, sparse records, indexed statements and generated rows.
@@ -8,8 +12,8 @@ HiGHS runs through a small native boundary. The harness compares all
 symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
-The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 12,892 currently match, of which 9,720 completed without a refusal.
+The previous 0.6.3 capture ran 2,136 tests with 58 skips and yielded 14,773 unique
+jobs. 12,892 matched, of which 9,720 completed without a refusal.
 1,431 opt-in fixtures have reference observations. 5 reference jobs timed out.
 The generated suite has 5,000 exact pre-solve states in 5,000 comparisons.
 4,932 match through termination, including 1,475 matching refusals.
@@ -38,7 +42,7 @@ rounding, cancellation, undefined functions and subnormal input.
 ## Build and test
 
 Use Rust stable with the wasm32-unknown-unknown target and Python 3.12
-with the 0.6.3 solver extras. Run from the repository root.
+with the solver extras. The native IPOPT library is unchanged between the two releases. Run from the repository root.
 
 ```sh
 cargo build --locked --release
@@ -370,6 +374,11 @@ Use separate work directories for each Python pin. Set
 fingerprint of the package, tests, tutorials and public runner and refuses
 a mismatched cache even with `--refresh`. Old unmarked captures belong to
 719404a. The new discovery ran 2,174 tests with 58 skips and yielded
-14,870 distinct jobs. Full recordings and the new integrated workflow are
-in progress. Keep diagnostic and numerical proof gaps visible in both
+14,870 distinct jobs. The new private recording completed in 420.49 s of measured Python time.
+The 0.6.4 comparisons need this recording. The older tables remain marked
+0.6.3 while the new corpus capture finishes. The GDX writer now emits the
+0.6.4 producer string. Scaled additive constants affect reported equation
+levels while the solver uses its original shift. MCP prices of unmatched
+columns follow declaration and label order. An undefined initial evaluation
+leaves no spurious iterate, and unknown errors now use status 12. Keep diagnostic and numerical proof gaps visible in both
 comparisons. Timing claims need an uncontended repeat.

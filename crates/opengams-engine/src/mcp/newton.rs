@@ -102,7 +102,7 @@ impl<'a> Newton<'a> {
             place[j] = Some(k);
         }
         let mut rows = vec![usize::MAX; n];
-        for (i, j) in matching(p)?.into_iter().enumerate() {
+        for (i, j) in matching(p, false)?.into_iter().enumerate() {
             if let Some(k) = place[j] {
                 rows[k] = i;
             }
