@@ -16,6 +16,8 @@ const STATEMENTS: &str = "set sets alias scalar scalars parameter parameters tab
 const FUNCTIONS: &str = "sum prod smin smax ncpvupow ncpvusin sigmoid exp log log10 log2 sqrt abs sqr power sin cos tan arcsin arccos arctan min max round floor ceil trunc mod sign ord card sameas diag ifthen mapval uniform uniformint normal randtriangle centropy entropy edist errorf frac fact div div0 sinh cosh tanh signpower vcpower rpower cvpower poly arctan2 gamma loggamma binomial slexp sqexp sllog10 sqlog10 slrec sqrec gyear gmonth gday ghour gminute gsecond bool_and bool_or bool_not bool_xor bool_imp bool_eqv jobstatus jobkill jobterminate sleep handlecollect handledelete handlestatus handlesubmit readycollect rel_eq rel_ne rel_gt rel_ge rel_lt rel_le";
 const NULLARY: &str = "timeelapsed timeexec timecomp timestart timeclose execerror errorlevel heapsize heapfree heaplimit jnow jstart execseed gamsrelease gamsversion jobhandle";
 
+const DECLARATIONS: &str = "set sets alias scalar scalars parameter parameters table variable variables free positive nonnegative negative nonpositive binary integer sos1 sos2 semicont semiint equation equations model models singleton acronym acronyms file files";
+
 fn listed(list: &str, s: &str) -> bool {
     list.split_ascii_whitespace()
         .any(|k| k.eq_ignore_ascii_case(s))
@@ -70,7 +72,30 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         }
         let control = partial && listed("if loop while repeat for", &p.peek().text);
         match p.statement() {
-            Ok(stmt) => p.program.statements.push(stmt),
+            Ok(stmt) => {
+                // In 0.6.3 the line-oriented declaration scanner runs
+                // independently of the parser. Without a closing semicolon
+                // it records the first executable keyword as a spelling,
+                // even though the keyword never becomes a data symbol.
+                if matches!(
+                    stmt,
+                    Statement::Declare(_)
+                        | Statement::Models(_)
+                        | Statement::Files(_, _)
+                        | Statement::Acronyms(_, _)
+                ) && !p.prev().is(";")
+                    && (p.prev().is("/") || p.prev().line != p.peek().line)
+                    && p.keyword()
+                    && !listed(DECLARATIONS, &p.peek().text)
+                {
+                    let word = p.peek().text.clone();
+                    p.program
+                        .names
+                        .entry(word.to_ascii_lowercase())
+                        .or_insert(word);
+                }
+                p.program.statements.push(stmt);
+            }
             Err(_) if control && p.end() => break,
             Err(e) => return Err(e),
         }
@@ -750,6 +775,20 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::{Job, source::preprocess};
+    #[test]
+    fn missing_terminator_preserves_scanner_spellings_only() {
+        let src = preprocess(&Job {
+            source: "scalar p /1/\n Display p; model m/all/\nIf(1,p=4); set i/a/\nparameter y(i);"
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let program = parse(&src).unwrap();
+        assert_eq!(program.names["display"], "Display");
+        assert_eq!(program.names["if"], "If");
+        assert!(!program.names.contains_key("parameter"));
+        assert_eq!(program.statements.len(), 6);
+    }
     #[test]
     fn statements_and_precedence() {
         let src = preprocess(&Job {
