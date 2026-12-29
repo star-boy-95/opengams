@@ -9,14 +9,17 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,827 currently match, of which 6,315 completed without a refusal.
+jobs. 8,875 currently match, of which 6,364 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 3,329 match through termination,
-including 1,464 matching refusals. The group has 58 differences.
-56 public programs ran through successfully, another 114 refusals matched,
+have identical pre-solve snapshots. 3,674 match through termination,
+including 1,464 matching refusals. The group has 250 differences. The
+latest test replay reached 6,210 matching pre-solve states in 6,210
+comparable programs. Tests still need replay after the IPOPT failure
+handling change.
+57 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
-can support a speed claim. The 56 matching public successes took 25.56 s
-in Python and 13.88 s in Rust. Replaying all public jobs took 1,413 s
+can support a speed claim. The 57 matching public successes took 25.56 s
+in Python and 13.11 s in Rust. Replaying all public jobs took 1,899 s
 including timed out jobs.
 
 The portable record and derivative scheduling kernels are from 3605439.
@@ -203,6 +206,9 @@ The first, third and fourth finished. None matches completely.
 
 Invocations 3 and 4 also differ in one indexed parameter before solving.
 Recheck those records, logs, file hashes and nonzero counts after
-recapturing generation and solver clocks. Prioritize failed-solve
-continuation, preservation of model defaults and confirmation of general
-nonlinear minima. Do not treat these times as end-to-end speedups.
+recapturing generation and solver clocks. The new handoff of interrupted
+IPOPT points now reports row and bound violations. A newer activity
+check declines the first CNS point of invocation 3 even when the exact
+source and folded expressions both pass. Check how the reference uses
+rounded activities for reporting. Follow with the 3,000 iteration cap on
+provably impossible linear rows of NLPs and general local minimum checks. Do not treat these times as end-to-end speedups.
