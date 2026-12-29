@@ -2,7 +2,7 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| tests | 14773 | 9077 | 970 | 4726 | 6210/6210 |
+| tests | 14773 | 9198 | 944 | 4631 | 6210/6210 |
 | library | 7 | 7 | 0 | 0 | 7/7 |
 | tutorials | 7 | 5 | 0 | 2 | 7/7 |
 | public | 304 | 177 | 58 | 69 | 125/130 |
@@ -24,6 +24,5 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
-MANAGE counts the source invocations of a complete workflow. Later steps
-consume Rust-generated files. The comparison supplies the same external
-clock and memory readings, scratch name and workbook clock to each side.
+MANAGE counts source invocations replayed with captured inputs. These are
+intermediate checks. An end-to-end run must produce its own inputs for later steps.

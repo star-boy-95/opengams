@@ -9,13 +9,13 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 9,077 currently match, of which 6,564 completed without a refusal.
+jobs. 9,198 currently match, of which 6,671 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 3,935 match through termination,
 including 1,464 matching refusals. The group has 176 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
-comparable programs. The 6,564 matching test successes took 54.43 s
-Python and 50.94 s Rust with local nonlinear optimality checks enabled.
+comparable programs. The 6,671 matching test successes took 60.66 s
+Python and 54.64 s Rust with native vector math and MCP start checks.
 63 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 63 matching public successes took 31.49 s
@@ -69,7 +69,7 @@ directed comparison of source and folded polynomials. Local checks use bounded f
 and two nearby starts. Scaled starts and failure statuses need more work.
 The native adapter can use an optional [vector math library](opengams-native/README.md)
 for float64 arrays. On this host set `OPENGAMS_SVML_DIR=$WORK/vector`
-before building to enable it. The public and test sweeps in this table still used scalar power.
+before building to enable it. The public sweep in this table still used scalar power.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
