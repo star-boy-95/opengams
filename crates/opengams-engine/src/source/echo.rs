@@ -95,6 +95,10 @@ impl<'a> Target<'a> {
         ))
     }
     pub fn write(&self, text: &str) -> Result<()> {
+        // Python opens echo output in text mode with platform newlines.
+        // Put output has its own newline policy.
+        #[cfg(windows)]
+        let text = text.replace('\n', "\r\n");
         std::fs::OpenOptions::new()
             .create(true)
             .write(true)

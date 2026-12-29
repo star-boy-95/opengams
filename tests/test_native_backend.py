@@ -131,6 +131,7 @@ class Native(unittest.TestCase):
                    "while(a<2, a=a+1); execute_unload 'data.gdx',a; a=0; execute_load 'data.gdx',a;"
                    "file f /out.txt/; put f 'hello'/; putclose;" + LP)
             ctx = opengams.run_gams(src, base_dir=folder)
+            self.assertEqual(Path(folder, "child.inc").read_bytes(), b"scalar a /0/;" + os.linesep.encode())
             self.assertEqual(ctx.params["a"].get(()), 2)
             self.assertEqual(ctx.solves[0].result.objective_value, 3)
             self.assertEqual(Path(folder, "out.txt").read_text().strip(), "hello")
