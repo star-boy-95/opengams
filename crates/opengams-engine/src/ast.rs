@@ -404,6 +404,7 @@ pub enum Statement {
     Put(Put),
     Files(usize, Vec<FileSpec>),
     Acronyms(usize, Vec<String>),
+    Functions(usize),
     Exchange(Exchange),
     Compile(usize, usize),
     Control(usize, Control),
@@ -431,7 +432,8 @@ impl Statement {
             Self::Put(s) => s.line,
             Self::Embedded(line) => *line,
             Self::Command { line, .. } | Self::Tool { line, .. } => *line,
-            Self::Acronyms(line, _)
+            Self::Functions(line)
+            | Self::Acronyms(line, _)
             | Self::Files(line, _)
             | Self::Control(line, _)
             | Self::Compile(line, _)

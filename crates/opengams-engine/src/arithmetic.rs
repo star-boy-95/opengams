@@ -440,6 +440,7 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
         "ncpvupow" | "ncpvusin" | "centropy" => (2, 3),
         "poly" => (4, 22),
         "binomial" => (2, 2),
+        "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => (3, 3),
         "gamma" | "loggamma" | "errorf" | "fact" => (1, 1),
         "round" | "slexp" | "sqexp" | "sllog10" | "sqlog10" | "slrec" | "sqrec" => (1, 2),
         "mod" | "power" | "div" | "div0" | "signpower" | "vcpower" | "rpower" | "cvpower"
@@ -527,6 +528,9 @@ pub fn call(name: &str, args: &[f64], line: usize) -> Result<f64> {
             let s = args.get(1).copied().unwrap_or_else(|| f.threshold());
             f.check(s, line)?;
             f.at(a, s)[0]
+        }
+        "stodclib.pdfnormal" | "stodclib.cdfnormal" | "stodclib.icdfnormal" => {
+            crate::special::normal::evaluate(name, a, b, args[2], line)?
         }
         "gamma" => crate::special::gamma(a),
         "fact" => crate::special::gamma(a + 1.),

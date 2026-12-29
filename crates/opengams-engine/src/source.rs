@@ -30,6 +30,9 @@ struct Input {
 
 #[derive(Default, Debug)]
 pub struct Source {
+    // Only the built-in stochastic library can be registered. No path is
+    // resolved and no caller-provided code is loaded.
+    pub(crate) libraries: std::collections::BTreeSet<String>,
     pub(crate) scratch: std::rc::Rc<files::Scratch>,
     // All directives and includes of a job share a stream. Runtime draws
     // use an independent generator with the same initial seed.
@@ -944,6 +947,25 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
             }
             let mut tail = "";
             match name.as_str() {
+                "funclibin" => {
+                    let (internal, rest) = word(rest);
+                    let (external, rest) = word(rest);
+                    if external.is_empty() {
+                        return Err(fail(
+                            "$funcLibIn needs an internal and an external library name",
+                        ));
+                    }
+                    if !external.eq_ignore_ascii_case("stodclib") {
+                        return Err(Diagnostic::new(
+                            "NotSupportedError",
+                            line,
+                            0,
+                            format!("Function library {} is not supported", quoted(external)),
+                        ));
+                    }
+                    result.libraries.insert(internal.to_ascii_lowercase());
+                    tail = rest;
+                }
                 "gdxin" | "gdxout" | "gdxload" | "declareandload" | "load" | "loaddc" | "loadm"
                 | "loadr" | "loaddcm" | "loaddcr" | "unload" | "clear" => {
                     let ctx = exchange::Directive {

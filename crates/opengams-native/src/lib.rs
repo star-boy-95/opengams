@@ -12,6 +12,24 @@ pub mod precise;
 pub mod vector_math;
 pub mod zlib;
 
+/// The library distribution uses erf, while errorf uses erfc. Subtracting
+/// one from the other would lose low bits, especially near zero.
+#[cfg(unix)]
+pub fn erf(x: f64) -> Option<f64> {
+    #[link(name = "m")]
+    unsafe extern "C" {
+        #[link_name = "erf"]
+        fn c_erf(x: f64) -> f64;
+    }
+    // SAFETY: C99 erf takes and returns a double by value, with no pointers.
+    Some(unsafe { c_erf(x) })
+}
+
+#[cfg(not(unix))]
+pub fn erf(_x: f64) -> Option<f64> {
+    None
+}
+
 /// Use the host math library for the scalar Gaussian CDF, just as
 /// the reference does. Directed verification has a separate MPFR path.
 #[cfg(unix)]

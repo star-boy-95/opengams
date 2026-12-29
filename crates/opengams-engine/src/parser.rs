@@ -3,6 +3,7 @@
 mod constant;
 mod control;
 mod exchange;
+mod functions;
 pub(crate) use exchange::load_items;
 mod model_list;
 mod optimization;
@@ -42,6 +43,7 @@ pub(crate) fn prefix(source: &Source) -> Result<Program> {
 }
 fn parse_program(source: &Source, partial: bool) -> Result<Program> {
     let mut p = Parser {
+        functions: Default::default(),
         compile_time: None,
         source,
         tokens: lex(&source.text)?,
@@ -123,6 +125,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
 }
 
 struct Parser<'s> {
+    functions: BTreeMap<String, String>,
     compile_time: Option<constant::Input<'s>>,
     source: &'s Source,
     tokens: Vec<Token>,
@@ -272,6 +275,16 @@ impl Parser<'_> {
                     return Err(kw.empty_declaration());
                 }
                 Ok(Statement::Acronyms(kw.line, names))
+            }
+            // These are also ordinary identifiers, including at the
+            // start of an assignment or within a list of declarations.
+            "function" | "functions"
+                if self
+                    .tokens
+                    .get(self.pos + 1)
+                    .is_some_and(|t| t.kind == Kind::Name) =>
+            {
+                self.function_declarations()
             }
             "model" | "models" => self.model(),
             "solve" => self.solve(),
@@ -946,6 +959,12 @@ impl Parser<'_> {
                         self.source.modes(line),
                         false,
                     )?)
+                } else if !declared
+                    && self.at("(")
+                    && let Some(alias) = self.functions.get(&name).cloned()
+                {
+                    self.pos += 1;
+                    Expr::Call(alias, self.args(depth)?)
                 } else if !declared && name == "pi" {
                     Expr::Number(std::f64::consts::PI)
                 } else if !declared
@@ -1092,6 +1111,7 @@ pub(super) fn compile_value(
         prefix(source)?
     };
     let mut parser = Parser {
+        functions: Default::default(),
         compile_time: Some(constant::Input::Directive(text)),
         source,
         tokens,
@@ -1136,6 +1156,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         body: &inner,
     };
     let mut parser = Parser {
+        functions: Default::default(),
         compile_time: Some(input),
         source,
         tokens,

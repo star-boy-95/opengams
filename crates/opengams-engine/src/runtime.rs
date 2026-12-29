@@ -338,7 +338,7 @@ impl<'a> Runtime<'a> {
         self.finish_set_reads(stmt.line())?;
         self.flush_expansions(stmt.line())?;
         match stmt {
-            Statement::Files(_, _) | Statement::Acronyms(_, _) => {}
+            Statement::Files(_, _) | Statement::Acronyms(_, _) | Statement::Functions(_) => {}
             Statement::Command {
                 line,
                 command,
