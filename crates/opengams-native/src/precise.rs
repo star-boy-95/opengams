@@ -1,10 +1,10 @@
 //! Finite numbers with explicit directed rounding. No global precision,
 //! exponent limits or rounding mode are changed. System MPFR is optional.
 //!
-//! The C ABI below is the standard LP64 build of MPFR 4 on Linux and macOS,
+//! The C ABI below is the 64-bit GMP limb build of MPFR 4 (LP64 or LLP64),
 //! with both mpfr_prec_t and mpfr_exp_t configured as signed long.
 use std::cmp::Ordering;
-use std::ffi::{CString, c_char, c_int, c_long, c_ulong};
+use std::ffi::{CString, c_char, c_int, c_long};
 use std::mem::MaybeUninit;
 use std::sync::OnceLock;
 
@@ -13,7 +13,7 @@ struct Raw {
     precision: c_long,
     sign: c_int,
     exponent: c_long,
-    limbs: *mut c_ulong,
+    limbs: *mut u64,
 }
 
 #[derive(Clone, Copy)]
@@ -31,6 +31,8 @@ type GetStr =
 type Pred = unsafe extern "C" fn(*const Raw) -> c_int;
 
 struct Api {
+    #[cfg(any(unix, windows))]
+    _library: libloading::Library,
     init: unsafe extern "C" fn(*mut Raw, c_long),
     clear: unsafe extern "C" fn(*mut Raw),
     get: unsafe extern "C" fn(*const Raw, c_int) -> f64,
@@ -50,7 +52,7 @@ macro_rules! operators {
         pub enum $name { $($op),+ }
         impl $name {
             const COUNT: usize = [$(Self::$op),+].len();
-            #[cfg(all(any(target_os="linux",target_os="macos"),target_pointer_width="64"))]
+            #[cfg(all(any(target_os="linux",target_os="macos",windows),target_pointer_width="64"))]
             const NAMES: [&'static std::ffi::CStr; Self::COUNT] = [$($symbol),+];
         }
     };
@@ -72,7 +74,7 @@ operators!(Binary,
 );
 
 #[cfg(not(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", windows),
     target_pointer_width = "64"
 )))]
 fn load() -> Option<Api> {
@@ -80,33 +82,28 @@ fn load() -> Option<Api> {
 }
 
 #[cfg(all(
-    any(target_os = "linux", target_os = "macos"),
+    any(target_os = "linux", target_os = "macos", windows),
     target_pointer_width = "64"
 ))]
 fn load() -> Option<Api> {
-    use std::ffi::c_void;
-    #[cfg(target_os = "linux")]
-    let library = c"libmpfr.so.6";
-    #[cfg(target_os = "macos")]
-    let library = c"/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib";
-    // SAFETY: use the system dynamic linker and a fixed, versioned SONAME.
-    // Keep a single handle alive as long as any function pointer can be used.
-    let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
-    if handle.is_null() {
+    let handle = if let Some(path) = BUNDLED.get() {
+        // SAFETY: configured by the host before the first MPFR operation.
+        unsafe { crate::library::open(path) }?
+    } else {
+        #[cfg(target_os = "linux")]
+        let library = "libmpfr.so.6";
+        #[cfg(target_os = "macos")]
+        let library = "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib";
+        #[cfg(windows)]
         return None;
-    }
+        #[cfg(unix)]
+        // SAFETY: fixed system library for standalone engine builds.
+        unsafe { libloading::Library::new(library) }.ok()?
+    };
     macro_rules! function {
         ($name:expr, $ty:ty) => {{
-            // SAFETY: load only the fixed MPFR C signatures specified above.
-            // No function pointer escapes if any symbol is missing.
-            unsafe {
-                let ptr = libc::dlsym(handle, $name.as_ptr());
-                if ptr.is_null() {
-                    libc::dlclose(handle);
-                    return None;
-                }
-                std::mem::transmute::<*mut c_void, $ty>(ptr)
-            }
+            // SAFETY: fixed MPFR C signatures. Api retains the handle.
+            *unsafe { handle.get::<$ty>($name.to_bytes_with_nul()) }.ok()?
         }};
     }
     let mut unary = [function!(Unary::NAMES[0], UnaryFn); Unary::COUNT];
@@ -138,7 +135,19 @@ fn load() -> Option<Api> {
         ),
         unary,
         binary,
+        _library: handle,
     })
+}
+
+static BUNDLED: OnceLock<std::path::PathBuf> = OnceLock::new();
+
+/// Select a specific MPFR library before first use. Never substitute a
+/// system copy if the requested library cannot be loaded.
+///
+/// # Safety
+/// The host must provide a trusted MPFR 4 library with the ABI above.
+pub unsafe fn configure(path: &std::path::Path) -> bool {
+    BUNDLED.get_or_init(|| path.to_owned()) == path && available()
 }
 
 static LIBRARY: OnceLock<Option<Api>> = OnceLock::new();
