@@ -58,6 +58,8 @@ pub struct Options {
     pub param_overrides: Option<Value>,
     /// Optional ordered measurements of time and process memory for deterministic replay.
     pub system_inputs: Option<Vec<(String, f64)>>,
+    /// Optional generation and solver clock readings, one pair per solve.
+    pub solve_times: Option<Vec<[f64; 2]>>,
 }
 
 impl Default for Options {
@@ -74,6 +76,7 @@ impl Default for Options {
             solver: None,
             param_overrides: None,
             system_inputs: None,
+            solve_times: None,
         }
     }
 }

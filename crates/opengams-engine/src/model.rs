@@ -257,10 +257,50 @@ impl Runtime<'_> {
             self.before = Some(self.snapshot());
         }
         self.system.check(stmt.line)?;
+        let start = self.system.elapsed();
         let p = crate::generate::generate(self, stmt)?;
-        if self.options.check_only {
-            return self.accept(stmt, &p, crate::results::Solution::checked_model());
+        let ready = self.system.elapsed();
+        let result = if self.options.check_only {
+            crate::results::Solution::checked_model()
+        } else {
+            self.candidate(stmt, &p)?
+        };
+        let observed = [ready - start, self.system.elapsed() - ready];
+        let [generated, solved] = if let Some(times) = &self.options.solve_times {
+            *times
+                .get(self.solves.len())
+                .filter(|pair| pair.iter().all(|x| x.is_finite() && *x >= 0.))
+                .ok_or_else(|| {
+                    Diagnostic::gap(stmt.line, "missing or invalid solve clock reading")
+                })?
+        } else if self.options.check_only {
+            [observed[0], 0.]
+        } else {
+            observed
+        };
+        self.accept(stmt, &p, result)?;
+        let model = self
+            .models
+            .list
+            .get_mut(&stmt.name)
+            .ok_or_else(|| Diagnostic::gap(stmt.line, "unknown result model"))?;
+        for (attr, v) in [
+            ("resgen", generated),
+            ("resusd", solved),
+            ("etsolver", solved),
+            ("etsolve", generated + solved),
+            ("etalg", solved),
+        ] {
+            model.results.insert(attr.into(), v);
         }
+        Ok(())
+    }
+
+    fn candidate(
+        &self,
+        stmt: &Solve,
+        p: &crate::generate::Problem,
+    ) -> Result<crate::results::Solution> {
         let requested = self
             .options
             .solver
@@ -278,8 +318,7 @@ impl Runtime<'_> {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            let result = crate::nonlinear::solve(&p, stmt)?;
-            return self.accept(stmt, &p, result);
+            return crate::nonlinear::solve(p, stmt);
         }
         if !matches!(requested, "highs" | "auto") {
             return Err(Diagnostic::gap(
@@ -287,7 +326,7 @@ impl Runtime<'_> {
                 format!("requested solver '{requested}'"),
             ));
         }
-        if crate::proof::infeasible_constant(&p)? {
+        if crate::proof::infeasible_constant(p)? {
             let result = crate::results::Solution {
                 model_status: 4,
                 solve_status: 1,
@@ -298,12 +337,11 @@ impl Runtime<'_> {
                 },
                 ..Default::default()
             };
-            return self.accept(stmt, &p, result);
+            return Ok(result);
         }
         #[cfg(feature = "native")]
         if matches!(stmt.kind.as_str(), "lp" | "mip" | "rmip") {
-            let result = crate::linear::solve(&p, stmt, requested == "auto")?;
-            return self.accept(stmt, &p, result);
+            return crate::linear::solve(p, stmt, requested == "auto");
         }
         Err(Diagnostic::gap(stmt.line, format!("{} solver", stmt.kind)))
     }
@@ -313,6 +351,32 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn solve_clocks_are_inputs_and_model_overrides_are_local() {
+        let mut job=Job{
+            source:"variable x; equation e; e..x=e=0; model m/all/; scalars a,b,c,d,r,t,h; a=m.optcr; b=m.optca; c=m.reslim; d=m.iterlim; solve m using cns; r=m.resgen; t=m.etsolve; m.resgen=7; h=m.resgen;".into(),
+            options:crate::Options{check_only:true,solve_times:Some(vec![[1.5,0.25]]),..Default::default()}
+        };
+        let out = run(&job);
+        for (name, value) in [
+            ("a", 1e-6),
+            ("b", 1e-9),
+            ("c", 60.),
+            ("d", 100000.),
+            ("r", 1.5),
+            ("t", 1.75),
+            ("h", 7.),
+        ] {
+            assert_eq!(
+                out["state"]["params"][name]["records"][0][1], value,
+                "{out}"
+            );
+        }
+        job.options.solve_times = Some(vec![]);
+        assert_eq!(run(&job)["unsupported"]["line"], 1);
+        job.options.solve_times = Some(vec![[0.; 2]; 2]);
+        assert_eq!(run(&job)["unsupported"]["line"], 1);
+    }
     #[test]
     fn model_lists_and_equation_replacements_take_effect_between_solves() {
         let src = "variable z; equation e; e.. z=e=1; model m/all/; m.limrow=2; solve m using lp min z;\n$onmultir\nequation b; b..z=l=3; e..z=g=0; model m /b/, later /all/; solve m using lp min z;";

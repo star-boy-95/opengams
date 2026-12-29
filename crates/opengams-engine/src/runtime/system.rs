@@ -29,6 +29,16 @@ impl Default for System {
 }
 
 impl System {
+    pub(crate) fn elapsed(&self) -> f64 {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.start.elapsed().as_secs_f64()
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            0.
+        }
+    }
     fn sample(&self, name: &str) -> Option<f64> {
         #[cfg(feature = "native")]
         use opengams_native::clock;
@@ -106,8 +116,16 @@ impl Runtime<'_> {
     }
     pub(super) fn finish_system(&self) -> Result<()> {
         self.system.check(0)?;
-        if let Some(inputs) = &self.options.system_inputs
-            && self.system.next.get() != inputs.len()
+        if self
+            .options
+            .system_inputs
+            .as_ref()
+            .is_some_and(|s| self.system.next.get() != s.len())
+            || self
+                .options
+                .solve_times
+                .as_ref()
+                .is_some_and(|s| self.solves.len() != s.len())
         {
             return Err(Diagnostic::gap(
                 self.program

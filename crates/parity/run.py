@@ -337,8 +337,9 @@ def replay(job, run, args, folder=None):
                     signal.setitimer(signal.ITIMER_REAL, 0)
         else:
             data["options"] = dict(data["options"], io_root=str(root))
-            if "system_inputs" in job:
-                data["options"]["system_inputs"] = job["system_inputs"]
+            for inputs in ("system_inputs", "solve_times"):
+                if inputs in job:
+                    data["options"][inputs] = job[inputs]
             trusted = bool(
                 folder
                 and args.work / "private" in folder.parents
@@ -368,7 +369,10 @@ def attempt(*args):
 
 
 def cache_key(job, name):
-    payload = json.dumps([job, name], sort_keys=True).encode()
+    tag = [job, name]
+    if re.search(r"(?i)\.\s*(?:resgen|resusd|etsolver|etsolve|etalg)\b", job["source"]):
+        tag.append("model-times")
+    payload = json.dumps(tag, sort_keys=True).encode()
     return hashlib.sha256(payload).hexdigest()
 
 
@@ -534,8 +538,9 @@ def main():
                     stats["failures" if "failure" in ref else "reference"] += 1
                     continue
                 if not private:
-                    if "system_inputs" in ref:
-                        job = dict(job, system_inputs=ref.pop("system_inputs"))
+                    for inputs in ("system_inputs", "solve_times"):
+                        if inputs in ref:
+                            job = dict(job, **{inputs: ref.pop(inputs)})
                     out, et = attempt(job, "rust", args, folder)
                 seconds[1] += et
                 status, why = classify(ref, out)

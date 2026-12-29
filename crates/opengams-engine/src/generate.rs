@@ -62,7 +62,7 @@ impl Problem {
                 if let Some(a) = &r.affine {
                     a.terms.len()
                 } else {
-                    r.expression
+                    r.folded
                         .iter()
                         .filter_map(|s| {
                             if let Step::Column(j) = s {

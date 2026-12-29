@@ -67,6 +67,7 @@ def capture(work, scenarios):
             ctx = super().run_source(source)
             duration = time.perf_counter() - start - self.observation - self.record_time
             job["system_inputs"] = self.system_inputs
+            job["solve_times"] = self.solve_times
             (folder / "job.json").write_text(json.dumps(job))
             output = {"solves": self.history, "state": state(ctx)}
             if self.before is not None:

@@ -113,6 +113,7 @@ class Oracle(opengams.GAMSRuntime):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         reads = self.system_inputs = []
+        self.solve_times = []
         lookup = self.system.function
 
         def measured(name):
@@ -130,6 +131,12 @@ class Oracle(opengams.GAMSRuntime):
 
         # Only record external readings, never symbol or expression results.
         self.system.function = measured
+
+    def _solve_results(self, job, result):
+        # Durations are external clock samples. The model still computes
+        # its own fields such as etSolve, including user overwrites.
+        self.solve_times.append([job.generated, result.solve_time])
+        return super()._solve_results(job, result)
 
     def _exec_solve(self, stmt):
         if self.before is None:
@@ -181,6 +188,8 @@ def observe(job, *, trusted=False):
         out["state"] = state(rt.ctx)
     if rt.system_inputs:
         out["system_inputs"] = rt.system_inputs
+    if rt.solve_times:
+        out["solve_times"] = rt.solve_times
     return out, elapsed
 
 

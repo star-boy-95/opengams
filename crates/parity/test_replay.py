@@ -66,6 +66,18 @@ class CompareTests(unittest.TestCase):
             out["system_inputs"][0][1], out["state"]["params"]["a"]["records"][0][1]
         )
 
+    def test_record_solve_times_without_model_values(self):
+        out, _ = observe(
+            {
+                "source": "variable x; equation e; e..x=e=0; model m/all/; solve m using cns; scalar a; a=m.resgen; m.resgen=7;",
+                "options": {"check_only": True},
+            }
+        )
+        [(generation, solver)] = out["solve_times"]
+        self.assertGreater(generation, 0)
+        self.assertEqual(solver, 0)
+        self.assertEqual(out["state"]["params"]["a"]["records"][0][1], generation)
+
     def test_reference_worker(self):
         data = {"source": "scalar x /2/; x=3;"}
         self.assertEqual(reference_worker(data, 10)[0], observe(data)[0])
