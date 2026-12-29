@@ -31,6 +31,38 @@ fn distinct<'a>(n: usize, keys: impl Iterator<Item = &'a Key>) -> Vec<usize> {
 }
 
 impl Planner {
+    /// A finite parameter factor can determine the join order even if
+    /// other filters prevent the simple sparse scan in filter_sum.
+    fn factors(&mut self, rt: &Runtime<'_>, axes: &[String], body: Id, atoms: &mut Vec<Atom>) {
+        let start = atoms.len();
+        let mut pending = vec![body];
+        while let Some(id) = pending.pop() {
+            match &rt.program.exprs[id].expr {
+                Expr::Binary(Op::Mul, a, b) => pending.extend([*b, *a]),
+                Expr::Binary(Op::Div, a, b) if matches!(rt.program.exprs[*b].expr,Expr::Number(c) if c.abs()>1e-300) => {
+                    pending.push(*a)
+                }
+                Expr::Number(x) if x.is_finite() => {}
+                Expr::Ref(r)
+                    if rt.vars.contains_key(&r.name)
+                        && matches!(r.attr.as_str(), "" | "l" | "m") => {}
+                Expr::Ref(r)
+                    if r.attr.is_empty()
+                        && (rt.set(&r.name).is_some()
+                            || rt.params.get(&r.name).is_some_and(|p| !p.special)) =>
+                {
+                    if let Some(atom) = self.atom(rt, axes, id) {
+                        atoms.push(atom);
+                    }
+                }
+                _ => {
+                    atoms.truncate(start);
+                    return;
+                }
+            }
+        }
+    }
+
     fn atom(&mut self, rt: &Runtime<'_>, axes: &[String], id: Id) -> Option<Atom> {
         let expr = |id| &rt.program.exprs[id].expr;
         let (args, count, widths) = match expr(id) {
@@ -84,7 +116,13 @@ impl Planner {
         })
     }
 
-    pub(super) fn arrange(&mut self, rt: &Runtime<'_>, id: Id, domain: &mut Domain) {
+    pub(super) fn arrange(
+        &mut self,
+        rt: &Runtime<'_>,
+        id: Id,
+        domain: &mut Domain,
+        sum: Option<Id>,
+    ) {
         if domain.axes.len() < 2 {
             return;
         }
@@ -112,6 +150,9 @@ impl Planner {
             if let Some(atom) = self.atom(rt, axes, item) {
                 atoms.push(atom);
             }
+        }
+        if let Some(body) = sum {
+            self.factors(rt, axes, body, &mut atoms);
         }
         let sizes = axes
             .iter()
@@ -198,6 +239,17 @@ mod tests {
     fn cheaper_relation_fixes_the_order_of_its_indices() {
         let result = columns(
             "set i /a,b,c,d,e/,j /p,q,r,s/, ok(i,j) /a.r, b.p/; variables z,x(i,j); equation cost; cost..z=e=sum((j,i)$ok(i,j),x(i,j)); model m /all/; solve m using lp minimizing z;",
+        );
+        assert_eq!(
+            result,
+            json!([["z", []], ["x", ["a", "r"]], ["x", ["b", "p"]]])
+        );
+    }
+
+    #[test]
+    fn coefficient_can_drive_a_sum_guarded_by_a_field() {
+        let result = columns(
+            "set i /a,b,c,d,e/,j /p,q,r,s/; parameter v(i,j) /a.r 1,b.p 2/; variables z,x(i,j); x.m(i,j)=1; equation cost; cost..z=e=sum((j,i)$x.m(i,j),x(i,j)*v(i,j)); model m /all/; solve m using lp minimizing z;",
         );
         assert_eq!(
             result,

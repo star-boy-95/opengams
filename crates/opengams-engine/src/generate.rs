@@ -233,7 +233,7 @@ impl Builder {
                 if self.varying[term] != variable {
                     continue;
                 }
-                if ops.len() == start && op == Op::Div {
+                if ops.len() == start && (variable || op == Op::Div) {
                     ops.push(Step::Number(1.));
                 }
                 let offset = ops.len();
@@ -342,7 +342,8 @@ impl Builder {
                     domain.filter_sum(rt, body, env, true);
                 }
                 if self.varying[id] {
-                    self.planner.arrange(rt, id, &mut domain);
+                    self.planner
+                        .arrange(rt, id, &mut domain, sum.then_some(body));
                 }
                 let mut empty = true;
                 domain.walk(rt, env, &mut |scope| {
