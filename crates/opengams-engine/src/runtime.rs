@@ -1,22 +1,24 @@
 //! Compile declarations once and execute statements against the same store.
 use crate::Options;
-use crate::arithmetic::{self, Op, flag, number, truth};
+use crate::arithmetic::{self, Op, flag, truth};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
-use crate::store::{Parameter, Set, records};
+use crate::store::{Parameter, Set};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 mod control;
+mod display;
 mod exchange;
 pub(crate) mod options;
 mod overrides;
 mod put;
 mod replacement;
 mod system;
+mod text;
 use control::Transfer;
 pub(crate) use system::System;
 
@@ -327,14 +329,7 @@ impl<'a> Runtime<'a> {
                 items,
             } => {
                 if self.test(*condition, env)? {
-                    for (n, &id) in items.iter().enumerate() {
-                        if let Expr::Ref(r) = &self.program.exprs[id].expr
-                            && r.args.is_empty()
-                        {
-                            self.expand_fields(&r.name, *line)?;
-                        }
-                        self.displays.push(self.display(*line, id, env, n > 0)?);
-                    }
+                    self.display_items(*line, items, env)?;
                 }
             }
         }
@@ -569,93 +564,6 @@ impl<'a> Runtime<'a> {
             return self.system.random.borrow_mut().draw(name, &values, line);
         }
         arithmetic::call(name, &values, line)
-    }
-    fn display(&self, line: usize, id: Id, env: &Env, follows: bool) -> Result<Value> {
-        let mut kind = "";
-        let mut label = "expr".to_owned();
-        let mut text = "";
-        let mut dim = 0;
-        let mut default = number(0.0);
-        let data = match &self.program.exprs[id].expr {
-            Expr::Text(s) => {
-                label.clear();
-                json!(s)
-            }
-            Expr::Ref(r) if self.models.list.contains_key(&r.name) => {
-                kind = "MODEL";
-                label = format!("{}.{}", r.name, r.attr);
-                number(self.model_value(r)?)
-            }
-            Expr::Ref(r) if r.args.is_empty() && self.field(&r.name).is_some() => {
-                let f = self
-                    .field(&r.name)
-                    .ok_or_else(|| Diagnostic::gap(line, "field display"))?;
-                let attr = if r.attr.is_empty() {
-                    "l"
-                } else {
-                    r.attr.as_str()
-                };
-                let n = f
-                    .which(&r.name, attr, line)?
-                    .ok_or_else(|| Diagnostic::gap(line, "display of derived field"))?;
-                kind = if f.equation { "EQUATION" } else { "VARIABLE" };
-                text = &f.description;
-                label = format!("{}.{attr}", r.name);
-                dim = self.dimension(&f.domain);
-                if dim == 0 {
-                    number(f.get(n, &[]))
-                } else {
-                    default = number(f.defaults[n]);
-                    Value::Array(records(&self.labels, &f.values[n]))
-                }
-            }
-            Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
-                let s = self
-                    .set(&r.name)
-                    .ok_or_else(|| Diagnostic::gap(line, "set display"))?;
-                kind = "SET";
-                text = &s.description;
-                label.clone_from(&r.name);
-                dim = s.dim;
-                json!(
-                    s.elements
-                        .keys()
-                        .map(|k| self.labels.key(k))
-                        .collect::<Vec<_>>()
-                )
-            }
-            Expr::Ref(r) if r.args.is_empty() => {
-                let p = self.parameter(r)?;
-                label.clone_from(&r.name);
-                if !r.attr.is_empty() {
-                    label.push('.');
-                    label.push_str(&r.attr);
-                }
-                kind = "PARAMETER";
-                text = &p.description;
-                dim = self.dimension(&p.domain);
-                if dim == 0 {
-                    number(p.get(&[]))
-                } else {
-                    Value::Array(records(&self.labels, &p.values))
-                }
-            }
-            _ => number(self.eval(id, env)?),
-        };
-        let format = self
-            .formats
-            .get(self.root(label.split('.').next().unwrap_or_default()))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let decimals = format
-            .first()
-            .copied()
-            .unwrap_or_else(|| self.settings.get("decimals").copied().unwrap_or(3.) as u32);
-        let width = self.settings.get("dispwidth").copied().unwrap_or(10.) as u32;
-        Ok(
-            json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":default,"decimals":decimals,"layout":format.get(1..).unwrap_or_default(),"width":width,"follows":follows}),
-        )
     }
 }
 

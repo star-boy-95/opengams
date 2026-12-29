@@ -1,5 +1,6 @@
 //! Evaluate put expressions against a frozen cursor, then apply their
 //! individual moves and writes to the selected file.
+use super::text::label;
 use super::{Env, Runtime};
 use crate::ast::{Expr, Id, Put, PutItem, Reference, Statement};
 use crate::error::{Diagnostic, Result, quoted};
@@ -7,13 +8,6 @@ use crate::put::{Action, Output, OutputValue};
 use crate::source::files;
 use std::path::{Path, PathBuf};
 
-fn label(s: &str) -> String {
-    if s.contains('\'') && !s.contains('"') {
-        format!("\"{s}\"")
-    } else {
-        format!("'{}'", s.replace('\'', "''"))
-    }
-}
 fn status(number: f64, model: bool) -> String {
     let desc = match (model, number as i32) {
         (true, 1) => "Optimal",
@@ -153,26 +147,6 @@ impl Runtime<'_> {
         }
         Ok(n as usize)
     }
-    pub(crate) fn symbol_text(&self, name: &str) -> Option<&str> {
-        self.set(name)
-            .map(|s| s.description.as_str())
-            .or_else(|| self.params.get(name).map(|p| p.description.as_str()))
-            .or_else(|| self.field(name).map(|f| f.description.as_str()))
-            .or_else(|| self.models.list.get(name).map(|m| m.description.as_str()))
-            .or_else(|| {
-                self.program.statements.iter().find_map(|s| {
-                    if let Statement::Files(_, files) = s {
-                        files
-                            .iter()
-                            .find(|f| f.name == name)
-                            .map(|f| f.description.as_str())
-                    } else {
-                        None
-                    }
-                })
-            })
-    }
-
     fn put_value<'i>(&'i self, id: Id, env: &Env, file: &Output) -> Result<(OutputValue, &'i str)> {
         let number = || -> Result<(OutputValue, &'static str)> {
             let value = self.eval(id, env)?;
@@ -202,15 +176,9 @@ impl Runtime<'_> {
             self.symbol_text(name)
                 .ok_or_else(|| Diagnostic::eval(line, format!("Undeclared symbol '{name}'")))
         };
-        let spelling = |key: &[u32]| {
-            key.iter()
-                .map(|&n| self.labels.spelling[n as usize].as_str())
-                .collect::<Vec<_>>()
-        };
         let text = match attr.as_str() {
             "page" if name == "system" => return Ok((OutputValue::Page, attr)),
-            _ if name == "system" => return Err(Diagnostic::gap(line, format!("system.{attr}"))),
-            "ts" => description()?.to_string(),
+            _ if let Some(text) = self.text_value(reference, env, file.attrs["tf"])? => text,
             "tn" => {
                 description()?;
                 let key = self.key(args, env)?.unwrap_or_default();
@@ -227,64 +195,13 @@ impl Runtime<'_> {
                 if key.is_empty() {
                     original.clone()
                 } else {
-                    let labels = spelling(&key)
+                    let labels = self
+                        .label_spellings(&key)
                         .into_iter()
                         .map(label)
                         .collect::<Vec<_>>()
                         .join(",");
                     format!("{original}({labels})")
-                }
-            }
-            "tl" | "te" => {
-                let Some(set) = self.set(name) else {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!("{name}.{attr}: '{name}' is not a set"),
-                    ));
-                };
-                let key = if args.is_empty() {
-                    self.bound(reference, env)
-                        .map_err(|_| {
-                            Diagnostic::eval(
-                                line,
-                                format!(
-                                    "{name}.{attr}: index '{name}' is not currently controlled"
-                                ),
-                            )
-                        })?
-                        .cloned()
-                } else {
-                    self.key(args, env)?
-                };
-                let Some(key) = key else {
-                    return Ok((OutputValue::Text(String::new()), attr));
-                };
-                let text = set.elements.get(&key);
-                let fill = file.attrs["tf"];
-                if attr == "tl" {
-                    spelling(&key).join(".")
-                } else if fill == 0
-                    || fill < 3 && text.is_some_and(|s| !s.is_empty())
-                    || fill == 1 && !args.is_empty() && text.is_none()
-                {
-                    text.cloned().unwrap_or_default()
-                } else if fill <= 3 {
-                    spelling(&key).join(".")
-                } else {
-                    let values = spelling(&key);
-                    if args.is_empty() {
-                        label(&values.join("."))
-                    } else {
-                        values
-                            .into_iter()
-                            .map(label)
-                            .collect::<Vec<_>>()
-                            .join(match fill {
-                                4 => ",",
-                                5 => ".",
-                                _ => " ",
-                            })
-                    }
                 }
             }
             "tmodstat" | "tsolstat" if self.models.list.contains_key(name) => {

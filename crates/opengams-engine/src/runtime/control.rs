@@ -49,16 +49,16 @@ impl Runtime<'_> {
                 }
                 let mut words = Vec::new();
                 let mut names = Vec::new();
-                if let Some(id) = message {
-                    if let Expr::Text(s) = &self.program.exprs[*id].expr {
-                        words.push(s.as_str());
-                    }
-                    if *normal {
-                        self.displays.push(self.display(line, *id, env, false)?);
+                if let Some(id) = message
+                    && let Expr::Text(s) = &self.program.exprs[*id].expr
+                {
+                    words.push(s.as_str());
+                    if *normal && !s.is_empty() {
+                        self.displays.push(super::display::message(line, s));
                     }
                 }
-                for (n, &id) in items.iter().enumerate() {
-                    self.displays.push(self.display(line, id, env, n > 0)?);
+                self.display_items(line, items, env)?;
+                for &id in items {
                     match &self.program.exprs[id].expr {
                         Expr::Text(s) => words.push(s.as_str()),
                         Expr::Ref(r) => names.push(r.name.as_str()),

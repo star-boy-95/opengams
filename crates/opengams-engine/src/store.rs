@@ -139,8 +139,11 @@ fn key_value(labels: &Labels, key: &Key) -> Value {
 pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
     values
         .iter()
-        .map(|(key, &x)| Value::Array(vec![key_value(labels, key), number(x)]))
+        .map(|(key, &x)| record(labels, key, x))
         .collect()
+}
+pub(crate) fn record(labels: &Labels, key: &Key, x: f64) -> Value {
+    Value::Array(vec![key_value(labels, key), number(x)])
 }
 
 #[cfg(test)]
