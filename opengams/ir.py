@@ -267,6 +267,15 @@ class OptimizationProblem:
     options: dict[str, object] = field(default_factory=dict)
     # Equations left out because all their variables are fixed, although it is not clear whether they hold
     undecided: list[str] = field(default_factory=list)
+    # Reporting order only. Solvers can pair the remaining free columns in any order.
+    mcp_columns: list[int] = field(default_factory=list)
+
+    def order_mcp_columns(self, symbols: Iterable[str], labels: Iterable[str]) -> None:
+        names = {name: n for n, name in enumerate(symbols)}
+        ranks = {label: n for n, label in enumerate(dict.fromkeys(labels))}
+        ordered = sorted(self.variables, key=lambda v: (
+            names[v.symbol], tuple(ranks.get(i, len(ranks)) for i in v.indices)))
+        self.mcp_columns = [v.col for v in ordered]
 
     @property
     def num_vars(self) -> int:

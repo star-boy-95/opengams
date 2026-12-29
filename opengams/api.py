@@ -967,6 +967,9 @@ class Model:
             equations=eq_irs,
             options=merged_options,
         )
+        if self.problem_type == ProblemType.MCP:
+            labels = (i for s in self.container.sets.values() for key in s for i in _norm_key(key))
+            prob.order_mcp_columns(self.container.variables, labels)
         validate_problem(prob)
         return prob
 

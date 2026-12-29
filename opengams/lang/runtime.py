@@ -2872,6 +2872,8 @@ class GAMSRuntime:
             options=merged_options,
             undecided=originals.undecided,
         )
+        if ptype == ProblemType.MCP:
+            problem.order_mcp_columns(self.ctx.vars, self._labels)
         validate_problem(problem)
         return problem
 

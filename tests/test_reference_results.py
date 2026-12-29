@@ -78,3 +78,20 @@ class NonlinearConstants(unittest.TestCase):
                 e = c.eqs["f"]
                 self.assertEqual((e.lower[()], e.upper[()]), (value, value))
                 self.assertAlmostEqual(e.level[()], value)
+
+
+class ComplementarityPrices(unittest.TestCase):
+    def test_declaration_and_label_order_after_matches(self):
+        c = run_gams("""
+            set i /west,east/;
+            variable flow(i),fee; positive variable supply;
+            equations balance(i), price, capacity;
+            balance(i).. fee+flow(i) =e= 2*ord(i);
+            price.. flow('east')+fee*2 =e= 5;
+            capacity.. supply =g= 7;
+            model p /balance,price,capacity.supply/; solve p using mcp;
+        """)
+        self.assertAlmostEqual(c.eqs["balance"].marginal[("west",)], 1)
+        self.assertAlmostEqual(c.eqs["balance"].marginal[("east",)], 3)
+        self.assertAlmostEqual(c.eqs["price"].marginal[()], 1)
+        self.assertAlmostEqual(c.eqs["capacity"].marginal[()], 7)

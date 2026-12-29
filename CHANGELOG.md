@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Unmatched MCP equations report marginals in variable declaration and label order.
 - Equation levels and bounds account for additive constants multiplied or divided by a constant.
 - Discrete models return marginals from a continuous solve with the integers fixed at the solution.
 - Checking solutions takes less time for equations with scaled terms.
