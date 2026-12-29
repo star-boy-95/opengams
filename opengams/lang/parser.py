@@ -1118,12 +1118,16 @@ class GAMSParser:
             if self.peek().kind == "EOF":
                 break
             items.append(self.parse_expr())
+            on_new_line = self.peek().kind == "NEWLINE"
             self.skip_newlines()
             if self.match("PUNCT", ","):
                 continue
-            if self.peek().kind in ("IDENT", "STRING") and not self._at_keyword() \
+            if on_new_line and self.peek().kind in ("IDENT", "STRING") and not self._at_keyword() \
                     and not self._starts_statement():
-                continue  # a blank or a line end separates items, too
+                continue  # a line end separates items, too
+            if (not on_new_line and self.peek().kind == "IDENT" and self.peek(1).value in (",", ";") and not self._at_keyword()
+                    and self.peek().value.lower() not in {*PUT_ACTIONS, *END_KEYWORDS}):
+                continue  # "display a b, c;": no statement is a name alone
             self.consume_optional_semicolon()
             break
         return ast.DisplayStmt(line=kw.line, items=items, cond=_all_of(conds))

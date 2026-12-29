@@ -347,11 +347,14 @@ class SecondRound(unittest.TestCase):
         c = run_gams("$setglobal off '*'\n%off%$include missing.gms\n%off%\nscalar a /1/;\n%off% a = 2;\n a = a %off% 3;\n"
                      "$setglobal on\n%on%a = a + 1;")
         self.assertEqual(c.params["a"].get(()), 4)
+        c = run_gams("$setglobal off '*'\n$oninline\nscalar a /1/;\n%off% /*\na=7;\n%off% */")
+        self.assertEqual(c.params["a"].get(()), 7)
 
     def test_display_without_commas(self):
-        c = run_gams("scalars a /1/, b /2/, c /3/; display a b, c 'text' a\nb; a = 5;")
-        self.assertEqual([d.label for d in c.displays], ["a", "b", "c", "", "a", "b"])
-        self.assertEqual(c.params["a"].get(()), 5)
+        c = run_gams("scalars a /1/, b /2/, c /3/; display a b, c\na; display a b\n=1; a = 5;")
+        self.assertEqual([d.label for d in c.displays], ["a", "b", "c", "a", "a"])
+        self.assertEqual((c.params["a"].get(()), c.params["b"].get(())), (5, 1))
+        self.assertEqual(len(run_gams("scalar a /1/; file f / '' /; put f; display a putclear; if(a, display a else display a);").displays), 2)
 
     def test_prices_after_a_search_that_used_up_iterlim(self):
         from opengams.solvers.external import HiGHSSolver

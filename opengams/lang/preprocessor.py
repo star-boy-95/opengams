@@ -531,6 +531,7 @@ class Preprocessor:
             open_before = self.inline_open is not None
             text = self._substitute(self._strip_comments(text))
             if not open_before and self._is_comment(text):  # "%off%$include x.gms", where off is "*"
+                self.inline_open = None
                 self._emit("")
             else:
                 self._statement(text)

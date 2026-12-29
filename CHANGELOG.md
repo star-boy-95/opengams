@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The shadow prices of a model with integer variables were `NA` if the search had used up `iterLim`, 100,000 iterations by default. The solve for the prices now has its own count.
 - A line that becomes a comment when a `%variable%` is replaced, as `%off%$include x.gms` with `off` set to `*`, stopped with "Unexpected '*'". It is left out now, as in GAMS.
-- `display a b;` stopped with an error. Commas between the items are optional now.
+- `display a b, c;`, with a comma missing between two names, stopped with an error.
 
 ## [0.6.4] - 2026-12-29
 
