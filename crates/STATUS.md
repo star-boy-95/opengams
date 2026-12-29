@@ -382,3 +382,26 @@ levels while the solver uses its original shift. MCP prices of unmatched
 columns follow declaration and label order. An undefined initial evaluation
 leaves no spurious iterate, and unknown errors now use status 12. Keep diagnostic and numerical proof gaps visible in both
 comparisons. Timing claims need an uncontended repeat.
+
+## Reference switch and nonlinear search
+
+The 0.6.4 capture ran 2,174 tests with 58 skips. It yielded 14,870
+distinct jobs. Replaying all 14,773 older inputs with the original
+cf37c7e binary isolates the reference change. Exact matches went from
+12,892 on 0.6.3 to 9,985 on 0.6.4. The new comparison counted 11,177
+user matches and one other verified optimum on this frozen binary.
+81 runs had a wrong claim. Most of these are old MCP and asynchronous
+failures corrected since cf37c7e. All 6,450 paired pre-solve states
+matched. Changes include unavailable objectives, GDX producer strings,
+unknown error status and fixed-integer pricing. Keep the two caches apart.
+
+Explicit auglag runs natively and verifies both expression trees.
+IPOPT confirmations preserve tiny bound distances. A tiny objective
+can supply a starting point for a separately scaled confirmation but
+cannot produce an optimum on its own. Of 299 captured explicit jobs,
+293 matched the original metric on 0.6.4 with no flagged solve claims.
+Automatic second attempts, independent nonlinear refinement, MINLP and
+the automatic pricing of fixed integer solutions still need integration.
+The first new tables are from the release built at 2acc0b6 and will
+be refreshed after those changes. The new random differences include
+393 jobs with changed prices or price availability.
