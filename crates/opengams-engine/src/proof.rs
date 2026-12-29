@@ -467,6 +467,40 @@ mod linear {
     /// A solver can prove the wrong linear model infeasible just as it can
     /// optimize the wrong model. Compare *coefficients* even without a point.
     pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        // Recognize a sum or difference of distinct literal multiples and
+        // one small literal offset. The affine reconstruction already
+        // checked the stack. Counting the variable occurrences against
+        // its distinct columns excludes repetitions and cancellation.
+        // A folded negative number may have come from unary arithmetic,
+        // so leave it to the ordinary interval guard.
+        fn literal_row(mut ops: &[Step], columns: usize) -> bool {
+            let mut terms = 0;
+            let mut offset = false;
+            while !ops.is_empty() {
+                ops = match ops {
+                    [
+                        Step::Number(k),
+                        Step::Column(_),
+                        Step::Binary(Op::Mul),
+                        rest @ ..,
+                    ] if *k > 0. && k.is_normal() => {
+                        terms += 1;
+                        rest
+                    }
+                    [Step::Column(_), rest @ ..] => {
+                        terms += 1;
+                        rest
+                    }
+                    [Step::Number(k), rest @ ..] if !offset && (0.0..=1e6).contains(k) => {
+                        offset = true;
+                        rest
+                    }
+                    [Step::Binary(Op::Add | Op::Sub), rest @ ..] => rest,
+                    _ => return false,
+                };
+            }
+            offset && terms == columns
+        }
         let mut origin = None;
         for row in &p.rows {
             if row.sense == "n" {
@@ -548,8 +582,15 @@ mod linear {
                         .map(|v| if v.lo == v.up { v.lo } else { 0. })
                         .collect::<Vec<_>>()
                 });
-                if let Some(ends) = crate::decimal::interval(&row.expression, x)
-                    && ends.into_iter().any(|v| (v - value).abs() > slack)
+                // Even a decimal interval much narrower than one ulp may
+                // straddle the exact binary offset. Try more digits before
+                // rejecting it, with the same slack and outward rounding.
+                let exceeds = |ends: [f64; 2]| ends.into_iter().any(|v| (v - value).abs() > slack);
+                if crate::decimal::interval(&row.expression, x).is_some_and(exceeds)
+                    && (original.offset != constant
+                        || !literal_row(&row.expression, original.coefficients.len())
+                        || p.cols.iter().any(|v| v.lo == v.up)
+                        || crate::decimal::refined_interval(&row.expression, x).is_none_or(exceeds))
                 {
                     return Ok(true);
                 }
