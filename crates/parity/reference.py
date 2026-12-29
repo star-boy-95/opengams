@@ -1,4 +1,7 @@
-"""Lossless observations of the unmodified OpenGAMS 0.6.3 interpreter."""
+"""Observe the checkout's 0.6.3 or a clean OPENGAMS_REFERENCE_ROOT archive.
+
+Set OPENGAMS_REFERENCE_COMMIT to require a specific full commit ID.
+"""
 
 from __future__ import annotations
 
@@ -7,10 +10,16 @@ import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT))
+if __name__ == "__main__":
+    # Isolated workers (-I) do not have the script directory on sys.path.
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-import opengams
+import reference_pin
+
+ROOT = reference_pin.ROOT
+REFERENCE = reference_pin.selected()
+opengams = REFERENCE.load()
+
 from opengams.errors import OpenGAMSError
 from opengams.gdx.model import FIELDS, is_eps, is_na
 
@@ -147,13 +156,6 @@ class Oracle(opengams.GAMSRuntime):
 
 
 def observe(job, *, trusted=False):
-    if (
-        opengams.__version__ != "0.6.3"
-        or Path(opengams.__file__).resolve().parent != ROOT / "opengams"
-    ):
-        raise RuntimeError(
-            "The reference must be the checkout's unmodified opengams 0.6.3"
-        )
     options = dict(job.get("options", {}))
     if options.get("allow_exec") and not trusted:
         raise ValueError("External execution requires a separate trusted host")
