@@ -29,6 +29,56 @@ pub(crate) fn compile<'a>(
         .ok_or_else(|| Diagnostic::gap(line, "nonlinear derivative schedule limit"))
 }
 
+/// Keep the first IPOPT attempt within its ordinary iteration budget
+/// when there is a second solver or when a linear row is out of reach.
+/// This test never establishes a solution status.
+fn unreachable(p: &Problem) -> bool {
+    let widen = |x: f64| 1e-5_f64.max(x.abs() * 1e-8);
+    let bounds: Vec<_> = p
+        .cols
+        .iter()
+        .map(|c| {
+            if c.lo == c.up {
+                [c.lo, c.up]
+            } else {
+                [c.lo - widen(c.lo), c.up + widen(c.up)]
+            }
+        })
+        .collect();
+    for r in &p.rows {
+        let Some(a) = r.affine.as_ref().filter(|_| r.sense != "n") else {
+            continue;
+        };
+        let mut size = r.rhs.abs().max(1.);
+        let (mut low, mut high) = (0., 0.);
+        for (j, c) in a.ordered() {
+            let [l, u] = bounds[j];
+            let (x, y) = (c * l, c * u);
+            low += x.min(y);
+            high += x.max(y);
+            size = size.max(x.abs().min(y.abs()));
+        }
+        low -= r.rhs;
+        high -= r.rhs;
+        let tol = TOL * size;
+        let gap = match r.sense {
+            "e" => low.max(-high),
+            "g" => -high,
+            "l" => low,
+            _ => continue,
+        };
+        if gap.is_finite() && gap > tol {
+            return r.expression.len() <= 1000
+                && crate::proof::affine_box(&r.expression, &bounds).is_some_and(|ends| {
+                    ends.into_iter()
+                        .zip([low, high])
+                        .all(|(a, b)| a == b || (a - b).abs() <= 0.1 * tol)
+                });
+        }
+    }
+    false
+}
+
 struct System {
     graph: Program,
     problem: ipopt::Problem,
@@ -307,7 +357,7 @@ impl System {
     }
 }
 
-pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
+pub fn solve(p: &Problem, s: &Solve, automatic: bool) -> Result<Solution> {
     if !ipopt::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -321,6 +371,12 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
         ));
     }
     let mut system = System::new(p, s)?;
+    let second = automatic && s.kind != "cns" && p.cols.len() <= 500 && p.rows.len() <= 500;
+    if system.limit.iterations > 3000
+        && (second || matches!(s.kind.as_str(), "nlp" | "dnlp") && unreachable(p))
+    {
+        system.limit.iterations = 3000;
+    }
     let start = p.cols.iter().map(|v| v.initial).collect::<Vec<_>>();
     let mut c = system.candidate(&start, false)?;
     let square = s.kind == "cns";
@@ -431,6 +487,42 @@ pub fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use super::*;
     use crate::{Job, run};
+    #[test]
+    fn impossible_linear_row_must_agree_with_the_source() {
+        use crate::algebra::{Step::*, fold};
+        use crate::arithmetic::Op;
+        let mut p = Problem::default();
+        p.cols.push(crate::generate::Column {
+            name: "x".into(),
+            key: vec![],
+            lo: 0.,
+            up: f64::INFINITY,
+            initial: 0.,
+            integer: false,
+        });
+        let expression = vec![Column(0), Number(2.), Binary(Op::Add)];
+        let (affine, folded) = fold(&expression, 1).unwrap();
+        p.rows.push(Row {
+            name: "e".into(),
+            key: vec![],
+            sense: "l",
+            expression,
+            folded,
+            affine,
+            rhs: -2.,
+            level_shift: 0.,
+            line: 1,
+            pair: None,
+        });
+        assert!(unreachable(&p));
+        p.rows[0].sense = "g";
+        assert!(!unreachable(&p));
+        p.rows[0].sense = "e";
+        p.rows[0].expression.extend([Number(1.), Binary(Op::Sub)]);
+        assert!(!unreachable(&p));
+        p.cols[0].lo = -3.;
+        assert!(!unreachable(&p));
+    }
     #[test]
     fn rounded_square_activity_does_not_replace_the_interval_verdict() {
         if !ipopt::available() || !opengams_native::precise::available() {

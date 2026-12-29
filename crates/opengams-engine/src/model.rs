@@ -393,7 +393,7 @@ impl Runtime<'_> {
             "nlp" | "dnlp" | "qcp" | "cns" | "rminlp" | "rmiqcp"
         ) && matches!(requested, "ipopt" | "auto")
         {
-            return crate::nonlinear::solve(p, stmt);
+            return crate::nonlinear::solve(p, stmt, requested == "auto");
         }
         if !matches!(requested, "highs" | "auto") {
             return Err(Diagnostic::gap(

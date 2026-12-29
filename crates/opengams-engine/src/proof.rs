@@ -211,6 +211,63 @@ impl Exact {
     }
 }
 
+/// Enclose an affine row over a box, treating each occurrence of a
+/// variable independently. Combining x - x here would silently change
+/// the interval of the original expression. The NLP iteration budget
+/// uses this as a check on the extrema of the collected row.
+#[cfg(feature = "native")]
+pub(crate) fn affine_box(steps: &[Step], bounds: &[[f64; 2]]) -> Option<[f64; 2]> {
+    let mut ops = steps.to_vec();
+    let mut columns = Vec::new();
+    for op in &mut ops {
+        match op {
+            Step::Column(j) => {
+                columns.push(*j);
+                *j = columns.len() - 1;
+            }
+            Step::Absent(_) => return None,
+            _ => (),
+        }
+    }
+    let written = Exact::rebuild(&ops)?;
+    let mut ends = [0.0_f64; 2];
+    for (i, end) in ends.iter_mut().enumerate() {
+        let mut v = written.offset.clone();
+        let outward = if i == 0 {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        };
+        for (&j, c) in &written.coefficients {
+            let at = i ^ usize::from(c.is_negative());
+            let x = bounds.get(*columns.get(j)?)?[at];
+            if x.is_infinite() {
+                if (c.is_negative() ^ x.is_sign_negative()) != outward.is_sign_negative() {
+                    return None;
+                }
+                *end = outward;
+                break;
+            }
+            v += c * rational(x)?;
+            if !small(&v) {
+                return None;
+            }
+        }
+        if !end.is_infinite() {
+            let approx = v.to_f64()?;
+            let round = rational(approx)?;
+            *end = if i == 0 && round > v {
+                approx.next_down()
+            } else if i == 1 && round < v {
+                approx.next_up()
+            } else {
+                approx
+            };
+        }
+    }
+    Some(ends)
+}
+
 /// A discarded column is arbitrary. It is safe to remove it only if
 /// its coefficient cancels over exact rationals in the original row.
 #[cfg(feature = "native")]
@@ -568,6 +625,18 @@ pub use linear::{changed, verify};
 mod tests {
     use super::*;
     use Step::*;
+    #[cfg(feature = "native")]
+    #[test]
+    fn box_extrema_keep_repeated_terms_and_infinite_endpoints() {
+        use Step::*;
+        let ops = [Column(0), Column(0), Binary(Op::Sub)];
+        assert_eq!(affine_box(&ops, &[[-2., 3.]]), Some([-5., 5.]));
+        assert_eq!(
+            affine_box(&[Column(0), Neg], &[[1., f64::INFINITY]]),
+            Some([f64::NEG_INFINITY, -1.])
+        );
+        assert_eq!(affine_box(&[Absent(0)], &[]), None);
+    }
     #[test]
     fn elimination_keeps_independent_unknowns_and_nonlinear_operands() {
         use Step::*;
