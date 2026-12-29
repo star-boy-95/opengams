@@ -338,3 +338,26 @@ class LinearVerification(unittest.TestCase):
         row.exact = lambda: NLBinOp("-", total, lost)
         row.rhs = 0
         self.assertTrue(_linear_row_differs(row, [], {}, [0, 0]))
+
+
+class SecondRound(unittest.TestCase):
+    """Published programs of GAMS that 0.6.4 refused, and prices that it lost."""
+
+    def test_variable_that_makes_a_line_a_comment(self):
+        c = run_gams("$setglobal off '*'\n%off%$include missing.gms\n%off%\nscalar a /1/;\n%off% a = 2;\n a = a %off% 3;\n"
+                     "$setglobal on\n%on%a = a + 1;")
+        self.assertEqual(c.params["a"].get(()), 4)
+
+    def test_display_without_commas(self):
+        c = run_gams("scalars a /1/, b /2/, c /3/; display a b, c 'text' a\nb; a = 5;")
+        self.assertEqual([d.label for d in c.displays], ["a", "b", "c", "", "a", "b"])
+        self.assertEqual(c.params["a"].get(()), 5)
+
+    def test_prices_after_a_search_that_used_up_iterlim(self):
+        from opengams.solvers.external import HiGHSSolver
+        if not HiGHSSolver().is_available():
+            self.skipTest("requires HiGHS")
+        c = run_gams("""option iterlim=1; set i /1*9/; binary variable b(i); variable z; equations cap, gain;
+            cap.. sum(i,ord(i)*b(i)) =l= 20; gain.. z =e= sum(i,mod(7*ord(i),11)*b(i));
+            model m /all/; solve m using mip maximizing z;""", solver="highs")
+        self.assertAlmostEqual(c.eqs["gain"].marginal[()], 1)

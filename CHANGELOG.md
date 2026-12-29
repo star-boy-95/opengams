@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The shadow prices of a model with integer variables were `NA` if the search had used up `iterLim`, 100,000 iterations by default. The solve for the prices now has its own count.
+- A line that becomes a comment when a `%variable%` is replaced, as `%off%$include x.gms` with `off` set to `*`, stopped with "Unexpected '*'". It is left out now, as in GAMS.
+- `display a b;` stopped with an error. Commas between the items are optional now.
+
 ## [0.6.4] - 2026-12-29
 
 This version corrects differences found by comparing OpenGAMS with published results of real GAMS for 70 public models. **Please rerun programs that use the shadow prices or reduced costs (`.m`) of models with integer or binary variables**: they were 0 in most cases, without a message. In a MANAGE run for Ghana to 2050, all results are the same as in 0.6.2; only the reported level of one emission equation has its constant on the other side. The solver library `opengams-ipopt` is the same as in 0.6.1.

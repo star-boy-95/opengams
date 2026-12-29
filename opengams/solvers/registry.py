@@ -1203,7 +1203,8 @@ class SolverRegistry:
                 v = replace(v, var_type=VarType.FREE, lower=value, upper=value)
             variables.append(replace(v, initial=value))
         kind = ProblemType.LP if problem.is_linear else ProblemType.NLP
-        rest = timer.remaining(replace(problem, variables=variables, problem_type=kind), result.iterations)
+        # The search may have used more than iterlim, which HiGHS does not count in the same way: this solve starts anew
+        rest = timer.remaining(replace(problem, variables=variables, problem_type=kind), 0)
         if rest is None:
             return None
         if kind == ProblemType.NLP:
