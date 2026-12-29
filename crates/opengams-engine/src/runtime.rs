@@ -6,7 +6,7 @@ use crate::error::{Diagnostic, Result, quoted};
 use crate::fields::Fields;
 use crate::index::Domain;
 use crate::source::Source;
-use crate::store::{Parameter, Set, records};
+use crate::store::{Parameter, Set, first_records};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -134,6 +134,24 @@ impl<'a> Runtime<'a> {
 
     pub fn snapshot(&self) -> Value {
         let p = self.program;
+        // Avoid duplicating large stores as a JSON tree on bounded hosts.
+        if let Some(limit) = self.options.display_limit {
+            let count = self
+                .params
+                .values()
+                .map(|p| p.values.len())
+                .chain(self.sets.values().map(|s| s.elements.len()))
+                .chain(
+                    self.vars
+                        .values()
+                        .chain(self.eqs.values())
+                        .flat_map(|f| f.values.iter().map(|v| v.len())),
+                )
+                .fold(0usize, usize::saturating_add);
+            if count > limit.saturating_mul(20) {
+                return json!({"title":self.source.title,"displays":self.displays,"log":self.log,"symbols_omitted":true});
+            }
+        }
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.
         let mut out = json!({"title":self.source.title,"labels":self.labels.visible(),"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
@@ -581,6 +599,8 @@ impl<'a> Runtime<'a> {
         arithmetic::call(name, &values, line)
     }
     fn display(&self, line: usize, id: Id, env: &Env, follows: bool) -> Result<Value> {
+        let limit = self.options.display_limit.unwrap_or(usize::MAX);
+        let mut count = 0;
         let mut kind = "";
         let mut label = "expr".to_owned();
         let mut text = "";
@@ -616,7 +636,8 @@ impl<'a> Runtime<'a> {
                     number(f.get(n, &[]))
                 } else {
                     default = number(f.defaults[n]);
-                    Value::Array(records(&self.labels, &f.values[n]))
+                    count = f.values[n].len();
+                    Value::Array(first_records(&self.labels, &f.values[n], limit))
                 }
             }
             Expr::Ref(r) if r.args.is_empty() && self.set(&r.name).is_some() => {
@@ -627,9 +648,11 @@ impl<'a> Runtime<'a> {
                 text = &s.description;
                 label.clone_from(&r.name);
                 dim = s.dim;
+                count = s.elements.len();
                 json!(
                     s.elements
                         .keys()
+                        .take(limit)
                         .map(|k| self.labels.key(k))
                         .collect::<Vec<_>>()
                 )
@@ -647,7 +670,8 @@ impl<'a> Runtime<'a> {
                 if dim == 0 {
                     number(p.get(&[]))
                 } else {
-                    Value::Array(records(&self.labels, &p.values))
+                    count = p.values.len();
+                    Value::Array(first_records(&self.labels, &p.values, limit))
                 }
             }
             _ => number(self.eval(id, env)?),
@@ -662,10 +686,12 @@ impl<'a> Runtime<'a> {
             .copied()
             .unwrap_or_else(|| self.settings.get("decimals").copied().unwrap_or(3.) as u32);
         let width = self.settings.get("dispwidth").copied().unwrap_or(10.) as u32;
-        Ok(
-            json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
-            "default":default,"decimals":decimals,"layout":format.get(1..).unwrap_or_default(),"width":width,"follows":follows}),
-        )
+        let mut display = json!({"line":line,"label":label,"kind":kind,"dim":dim,"text":text,"data":data,
+            "default":default,"decimals":decimals,"layout":format.get(1..).unwrap_or_default(),"width":width,"follows":follows});
+        if count > limit {
+            display["total_rows"] = json!(count)
+        }
+        Ok(display)
     }
 }
 

@@ -130,8 +130,16 @@ fn key_value(labels: &Labels, key: &Key) -> Value {
     )
 }
 pub fn records(labels: &Labels, values: &BTreeMap<Key, f64>) -> Vec<Value> {
+    first_records(labels, values, usize::MAX)
+}
+pub(crate) fn first_records(
+    labels: &Labels,
+    values: &BTreeMap<Key, f64>,
+    limit: usize,
+) -> Vec<Value> {
     values
         .iter()
+        .take(limit)
         .map(|(key, &x)| Value::Array(vec![key_value(labels, key), number(x)]))
         .collect()
 }

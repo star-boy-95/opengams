@@ -73,6 +73,9 @@ pub enum Output {
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
     pub output: Output,
+    /// Optional host limit on output materialization, never on evaluation.
+    #[serde(skip)]
+    pub display_limit: Option<usize>,
     pub filename: Option<String>,
     pub check_only: bool,
     pub max_passes: Option<usize>,
@@ -96,6 +99,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             output: Output::Full,
+            display_limit: None,
             filename: None,
             check_only: false,
             max_passes: None,
