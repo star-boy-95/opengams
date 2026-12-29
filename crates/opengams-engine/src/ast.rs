@@ -75,6 +75,29 @@ impl std::ops::Index<Id> for Expressions {
 }
 
 impl Expressions {
+    /// Topological order makes variable dependence a single linear pass.
+    /// Conditions and the domain of a reduction do not contribute a term.
+    pub(crate) fn varying(&self, variable: impl Fn(&str) -> bool) -> Vec<bool> {
+        let mut flags = Vec::with_capacity(self.0.len());
+        for node in &self.0 {
+            let flag = match &node.expr {
+                Expr::Ref(r) => r.attr.is_empty() && variable(&r.name),
+                Expr::Neg(a) | Expr::Not(a) | Expr::Binary(Op::When, a, _) => flags[*a],
+                Expr::Binary(_, a, b) => flags[*a] || flags[*b],
+                Expr::Call(name, args)
+                    if matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
+                        && args.len() == 2 =>
+                {
+                    flags[args[1]]
+                }
+                Expr::Call(_, args) => args.iter().any(|&a| flags[a]),
+                _ => false,
+            };
+            flags.push(flag);
+        }
+        flags
+    }
+
     pub fn add(&mut self, line: usize, expr: Expr) -> Result<Id> {
         let height = 1 + match &expr {
             Expr::Neg(x) | Expr::Not(x) => self[*x].height,

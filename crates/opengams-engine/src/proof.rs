@@ -165,6 +165,14 @@ impl Exact {
     }
 }
 
+/// A rounded zero must not erase a column from the original equation.
+pub fn exactly_zero(ops: &[Step]) -> bool {
+    if let [Step::Number(x)] = ops {
+        return *x == 0.;
+    }
+    Exact::rebuild(ops).is_some_and(|x| x.constant() && x.offset.is_zero())
+}
+
 fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
     match sense {
         "l" => v > tol,

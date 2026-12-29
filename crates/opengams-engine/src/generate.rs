@@ -136,6 +136,7 @@ struct Builder {
     lookup: HashMap<String, HashMap<Key, usize>>,
     hold: bool,
     instructions: usize,
+    varying: Vec<bool>,
 }
 impl Builder {
     fn column(
@@ -182,6 +183,57 @@ impl Builder {
         });
         Ok(Step::Column(j))
     }
+    /// Fold the constant factors of a product before allocating columns.
+    /// A zero coefficient must not reserve a place in the column order.
+    fn product(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
+        let line = rt.program.exprs[id].line;
+        let mut factors = Vec::new();
+        let mut first = id;
+        while let Expr::Binary(op @ (Op::Mul | Op::Div), a, b) = rt.program.exprs[first].expr {
+            factors.push((op, b));
+            first = a;
+        }
+        factors.push((Op::Mul, first));
+        let start = ops.len();
+        for variable in [false, true] {
+            if variable && ops.len() > start && crate::proof::exactly_zero(&ops[start..]) {
+                // Still evaluate the constant parts of compound factors. They
+                // can contain a domain error or a zero denominator.
+                let cols = self.p.cols.len();
+                for &(_, term) in factors.iter().rev() {
+                    if self.varying[term] && !matches!(rt.program.exprs[term].expr, Expr::Ref(_)) {
+                        let pos = ops.len();
+                        self.expr(rt, term, env, ops)?;
+                        algebra::collect(&ops[pos..], line)?;
+                        ops.truncate(pos);
+                    }
+                }
+                for v in self.p.cols.drain(cols..) {
+                    if let Some(keys) = self.lookup.get_mut(&v.name) {
+                        keys.remove(&v.key);
+                    }
+                }
+                ops.truncate(start);
+                ops.push(Step::Number(0.));
+                return Ok(());
+            }
+            for &(op, term) in factors.iter().rev() {
+                if self.varying[term] != variable {
+                    continue;
+                }
+                if ops.len() == start && op == Op::Div {
+                    ops.push(Step::Number(1.));
+                }
+                let combine = ops.len() != start;
+                self.expr(rt, term, env, ops)?;
+                if combine {
+                    ops.push(Step::Binary(op));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -209,6 +261,9 @@ impl Builder {
                     return self.expr(rt, *a, env, ops);
                 }
                 Step::Number(0.0)
+            }
+            Expr::Binary(Op::Mul | Op::Div, _, _) if self.varying[id] => {
+                return self.product(rt, id, env, ops);
             }
             Expr::Binary(op @ (Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Pow), a, b) => {
                 self.expr(rt, *a, env, ops)?;
@@ -412,7 +467,10 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
         .list
         .get(name)
         .ok_or_else(|| model_error(s, format!("Undeclared model '{name}'")))?;
-    let mut b = Builder::default();
+    let mut b = Builder {
+        varying: rt.program.exprs.varying(|name| rt.vars.contains_key(name)),
+        ..Builder::default()
+    };
     b.p.options.clone_from(&rt.settings);
     b.p.options.extend(m.options.clone());
     b.hold = b.p.options.get("holdfixed").is_some_and(|&v| v != 0.0);
@@ -603,5 +661,31 @@ impl Problem {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, run};
+    use serde_json::json;
+    #[test]
+    fn zero_factors_do_not_reserve_column_positions() {
+        for expr in ["0*x", "x*0", "x*2*0", "x/2*0", "0*(x+y)"] {
+            let job = Job {
+                source: format!(
+                    "variables z,x,y; equations a,b;a..z=e={expr}+y; b..x=g=1; model m/all/; solve m using lp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Options::default()
+                },
+            };
+            let out = run(&job);
+            assert_eq!(
+                out["solves"][0]["columns"],
+                json!([["z", []], ["y", []], ["x", []]]),
+                "{out}"
+            );
+        }
     }
 }

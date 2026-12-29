@@ -357,11 +357,12 @@ impl Certificate {
         // inequality a few ulps past its endpoint. Include it in the next
         // solve. Try again without fixing nearly active continuous bounds
         // when they are inconsistent with the exact equations.
-        self.face(&point, duals, true)
-            .or_else(|| self.face(&point, duals, false))
+        self.face(&point, duals, true, true)
+            .or_else(|| self.face(&point, duals, true, false))
+            .or_else(|| self.face(&point, duals, false, false))
     }
 
-    fn face(&self, point: &[Q], duals: &[f64], active: bool) -> Option<Vec<Q>> {
+    fn face(&self, point: &[Q], duals: &[f64], active: bool, tight: bool) -> Option<Vec<Q>> {
         let mut trial = point.to_vec();
         let mut rows = BTreeSet::new();
         let mut ends = Line::new();
@@ -374,6 +375,7 @@ impl Certificate {
             }
         }
         let max_change = rational(1e-6)?;
+        let threshold = rational(1e-9)?;
         for _ in 0..6 {
             for (j, (r, x)) in self.bounds.iter().zip(&trial).enumerate() {
                 if !r.contains(x) {
@@ -387,6 +389,7 @@ impl Certificate {
                 }
                 let residual = row.value(&trial)?;
                 if row.sense == "e"
+                    || tight && duals.is_empty() && residual.abs() <= threshold
                     || active && duals.get(i).is_some_and(|&y| y != 0.)
                     || violates(row.sense, &residual, &Q::zero())
                 {
