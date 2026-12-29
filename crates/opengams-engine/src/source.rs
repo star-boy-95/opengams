@@ -1325,6 +1325,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                     }
                     let source = files::read(&path, line, &mut remaining)?;
                     let shown = std::env::current_dir()
+                        .and_then(|p| p.canonicalize())
                         .ok()
                         .and_then(|p| path.strip_prefix(p).ok())
                         .unwrap_or(&path);

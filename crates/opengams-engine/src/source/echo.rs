@@ -49,7 +49,9 @@ impl<'a> Target<'a> {
         if name.is_empty() {
             return Err(bad());
         }
-        let cwd = std::env::current_dir().map_err(|why| fail(why.to_string()))?;
+        let cwd = std::env::current_dir()
+            .and_then(|p| p.canonicalize())
+            .map_err(|why| fail(why.to_string()))?;
         let path = cwd.join(name.replace('\\', "/"));
         let denied = || {
             fail(format!(
