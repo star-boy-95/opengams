@@ -1,6 +1,6 @@
 //! Slash data has its own grammar. In particular a minus sign or spaces can
 //! be part of a label and separators inside quotes or groups do not end a row.
-mod fields;
+pub(crate) mod fields;
 use crate::arithmetic::{self, EPS};
 use crate::ast::{Key, Labels, Record, SymbolKind, too_deep};
 use crate::error::{Diagnostic, Result, quoted};

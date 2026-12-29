@@ -20,7 +20,12 @@ impl Keys {
     }
 }
 
-fn attribute(kind: SymbolKind, labels: &Labels, key: &[Label], line: usize) -> Result<String> {
+pub(crate) fn attribute(
+    kind: SymbolKind,
+    labels: &Labels,
+    key: &[Label],
+    line: usize,
+) -> Result<String> {
     let attr = key
         .last()
         .map(|&x| labels.folded[x as usize].as_str())

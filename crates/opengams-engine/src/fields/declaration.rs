@@ -181,7 +181,7 @@ impl Runtime<'_> {
         if f.description.is_empty() {
             f.description.clone_from(&item.description);
         }
-        if !f.equation && item.subtype != "free" {
+        if !f.equation && !item.subtype.is_empty() {
             let was_discrete = f.discrete();
             f.set_type(&item.subtype);
             if f.discrete() && !was_discrete {

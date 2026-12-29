@@ -51,7 +51,11 @@ impl Fields {
             equation_data: Default::default(),
             loaded: Default::default(),
         };
-        f.set_type(&item.subtype);
+        f.set_type(if item.subtype.is_empty() {
+            "free"
+        } else {
+            &item.subtype
+        });
         f
     }
     pub fn set_type(&mut self, kind: &str) {

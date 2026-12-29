@@ -226,7 +226,7 @@ impl Parser<'_> {
             "model" | "models" => self.model(),
             "solve" => self.solve(),
             "option" | "options" => self.options(),
-            "table" => self.table(SymbolKind::Param),
+            "table" => self.table(SymbolKind::Param, ""),
             "set" | "sets" | "parameter" | "parameters"
                 if self.tokens.get(self.pos + 1).is_some_and(|t| t.is("table")) =>
             {
@@ -235,7 +235,7 @@ impl Parser<'_> {
                 } else {
                     SymbolKind::Param
                 };
-                self.table(kind)
+                self.table(kind, "")
             }
             "set" | "sets" => self.declarations(SymbolKind::Set, ""),
             "singleton" => {
@@ -271,7 +271,7 @@ impl Parser<'_> {
                 self.take(";");
                 Ok(Statement::Alias(line, groups))
             }
-            "variable" | "variables" => self.declarations(SymbolKind::Var, "free"),
+            "variable" | "variables" => self.declarations(SymbolKind::Var, ""),
             "equation" | "equations" => self.declarations(SymbolKind::Eq, "e"),
             kind @ ("positive" | "negative" | "binary" | "integer" | "free" | "nonnegative"
             | "nonpositive") => {
@@ -436,6 +436,9 @@ impl Parser<'_> {
     }
     fn declarations(&mut self, kind: SymbolKind, subtype: &str) -> Result<Statement> {
         let keyword = self.next();
+        if matches!(kind, SymbolKind::Var | SymbolKind::Eq) && self.at("table") {
+            return self.table(kind, subtype);
+        }
         let mut items = Vec::new();
         while !self.end() && !self.at(";") && (items.is_empty() || !self.keyword()) {
             if self.take(",") {
@@ -457,6 +460,18 @@ impl Parser<'_> {
             let description = self.description()?;
             let data = if self.take("/") {
                 let start = self.prev().clone();
+                if matches!(kind, SymbolKind::Var | SymbolKind::Eq)
+                    && self.source.modes(start.line).enabled("delim")
+                {
+                    return Err(Diagnostic::parse(
+                        line,
+                        0,
+                        format!(
+                            "Comma delimited data ($onDelim) are not supported for {}s",
+                            kind.name()
+                        ),
+                    ));
+                }
                 let mut depth = 0usize;
                 while !self.end() {
                     let tok = self.peek();

@@ -102,6 +102,7 @@ impl Parser<'_> {
         line: usize,
         what: &str,
         seen: &mut BTreeSet<Key>,
+        original: Option<&mut Labels>,
     ) -> Result<Vec<Key>> {
         let mut reader = Data {
             source: self.source,
@@ -118,6 +119,18 @@ impl Parser<'_> {
                 "Embedded values in table labels are not supported",
             ));
         }
+        if let Some(labels) = original {
+            // The final position of a column is an attribute, even if a
+            // later row also happens to be named "lo" or "l".
+            let skip = usize::from(what == "column");
+            let indices = keys
+                .iter()
+                .flat_map(|k| k.iter().take(k.len().saturating_sub(skip)).copied())
+                .collect::<BTreeSet<_>>();
+            for id in indices {
+                labels.intern(&self.program.labels.spelling[id as usize]);
+            }
+        }
         for key in &keys {
             if !seen.insert(key.clone()) && !self.source.modes(line).enabled("multi") {
                 return Err(Diagnostic::parse(
@@ -132,21 +145,26 @@ impl Parser<'_> {
         }
         Ok(keys)
     }
-    pub(super) fn table(&mut self, mut kind: SymbolKind) -> Result<Statement> {
+    pub(super) fn table(&mut self, mut kind: SymbolKind, subtype: &str) -> Result<Statement> {
         let kw = self.next();
         let token = self.peek().clone();
         let name = self.declare_name()?;
         let (domain, implicit) = self.domain()?;
-        for stmt in &self.program.statements {
-            if let Statement::Declare(items) = stmt
-                && let Some(old) = items.iter().find(|d| d.name == name)
-            {
-                kind = old.kind;
+        let inferred = kind == SymbolKind::Param;
+        let mut dimension = domain.len();
+        if inferred {
+            for stmt in &self.program.statements {
+                if let Statement::Declare(items) = stmt
+                    && let Some(old) = items.iter().find(|d| d.name == name)
+                {
+                    kind = old.kind;
+                    if dimension == 0 {
+                        dimension = old.domain.len();
+                    }
+                }
             }
         }
-        if !matches!(kind, SymbolKind::Param | SymbolKind::Set) {
-            return Err(Diagnostic::gap(kw.line, "field table"));
-        }
+        let field = matches!(kind, SymbolKind::Eq | SymbolKind::Var);
         let description = self.description()?;
         let mut start = self.prev().end;
         if !self.at(";") && self.peek().line == self.prev().line {
@@ -176,7 +194,31 @@ impl Parser<'_> {
         let data = if raw.trim().is_empty() {
             None
         } else {
-            Some(self.table_data(raw, token.line + 1, domain.len())?)
+            let first = token.line + 1;
+            if field {
+                let mut original = std::mem::take(&mut self.program.labels);
+                let dim = dimension + usize::from(dimension > 0);
+                let result = self.table_data(raw, first, dim, Some(&mut original));
+                let local = std::mem::replace(&mut self.program.labels, original);
+                let result = result.and_then(|mut data| {
+                    for rec in &mut data {
+                        rec.text =
+                            crate::data::fields::attribute(kind, &local, &rec.key, rec.line)?;
+                        rec.key.pop();
+                        for id in &mut rec.key {
+                            *id = self.program.labels.intern(&local.spelling[*id as usize]);
+                        }
+                    }
+                    Ok(data)
+                });
+                Some(result.map_err(|why|{
+                    if inferred&&why.kind=="ParseError"{
+                        Diagnostic::parse(why.line,0,format!("This is the table of a {}, since '{name}' is declared as one, so its last labels are attributes (l, m, lo, up, ...): {}",kind.name(),why.message))
+                    }else{why}
+                })?)
+            } else {
+                Some(self.table_data(raw, first, dimension, None)?)
+            }
         };
         Ok(Statement::Declare(vec![Declaration {
             line: kw.line,
@@ -185,12 +227,23 @@ impl Parser<'_> {
             kind,
             domain,
             implicit,
-            subtype: "table".into(),
+            subtype: match kind {
+                SymbolKind::Eq => "e",
+                SymbolKind::Var => subtype,
+                _ => "table",
+            }
+            .into(),
             data,
         }]))
     }
 
-    fn table_data(&mut self, body: &str, first: usize, dim: usize) -> Result<Vec<Record>> {
+    fn table_data(
+        &mut self,
+        body: &str,
+        first: usize,
+        dim: usize,
+        mut original: Option<&mut Labels>,
+    ) -> Result<Vec<Record>> {
         let mut columns: Vec<Header> = Vec::new();
         let mut seen_cols = BTreeSet::new();
         let mut seen_rows = BTreeSet::new();
@@ -240,7 +293,13 @@ impl Parser<'_> {
                     let keys = if cell.text.is_empty() {
                         Vec::new()
                     } else {
-                        self.table_keys(&cell.text, line, "column", &mut seen_cols)?
+                        self.table_keys(
+                            &cell.text,
+                            line,
+                            "column",
+                            &mut seen_cols,
+                            original.as_deref_mut(),
+                        )?
                     };
                     columns.push(Header {
                         keys,
@@ -268,7 +327,8 @@ impl Parser<'_> {
                 prefix = label;
                 continue;
             }
-            let rows = self.table_keys(&label, line, "row", &mut seen_rows)?;
+            let rows =
+                self.table_keys(&label, line, "row", &mut seen_rows, original.as_deref_mut())?;
             let values = &pieces[count..];
             let mut used = BTreeSet::new();
             for (pos, cell) in values.iter().enumerate() {
@@ -376,6 +436,30 @@ impl Parser<'_> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn fields_in_columns_do_not_create_labels() {
+        for head in [
+            "positive variable table X(*)",
+            "positive variable X(*); table x(*)",
+        ] {
+            let out = run(&Job {
+                source: format!("{head}\n    l  up\na   1   4\nl   5   9;"),
+                ..Default::default()
+            });
+            assert_eq!(out["state"]["labels"], json!(["a", "l"]), "{out}");
+            let f = &out["state"]["vars"]["x"];
+            assert_eq!(f["type"], "positive");
+            assert_eq!(f["upper"], json!([[["a"], 4.], [["l"], 9.]]));
+        }
+    }
+    #[test]
+    fn explicit_free_changes_an_existing_type() {
+        let a = run(&Job {
+            source: "positive variable x; variable x; free variable x;".into(),
+            ..Default::default()
+        });
+        assert_eq!(a["state"]["vars"]["x"]["type"], "free", "{a}");
+    }
     #[test]
     fn sparse_and_continuation_panels() {
         let v=run(&Job{source:"table p(*,*) description\n      one    two\n a            7\n b      4     1\n +    three\n a       8;".into(),..Job::default()});
