@@ -224,10 +224,29 @@ impl Builder {
                 if ops.len() == start && op == Op::Div {
                     ops.push(Step::Number(1.));
                 }
-                let combine = ops.len() != start;
+                let offset = ops.len();
                 self.expr(rt, term, env, ops)?;
-                if combine {
+                let possible_zero = variable
+                    && op == Op::Mul
+                    && match &ops[offset..] {
+                        [Step::Number(v)] => *v == 0.,
+                        [Step::Column(_)] => false,
+                        _ => matches!(ops.last(), Some(Step::Binary(Op::Sub | Op::Add))),
+                    };
+                if offset != start {
                     ops.push(Step::Binary(op));
+                    // A fixed variable or a false dollar filter can turn a
+                    // factor into zero only after column discovery. Preserve
+                    // first use in later rows, but drop this term when its
+                    // affine value is identically zero in both arithmetics.
+                    if possible_zero
+                        && algebra::collect(&ops[start..], line)?
+                            .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
+                        && crate::proof::exactly_zero(&ops[start..])
+                    {
+                        ops.truncate(start);
+                        ops.push(Step::Number(0.));
+                    }
                 }
             }
         }
@@ -716,6 +735,30 @@ impl Problem {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn zero_variable_products_disappear_inside_nonlinear_rows() {
+        for expr in ["x*y$t", "x*w", "x*(y-y)", "(x+y)*y$t", "x*y$t+v+x"] {
+            let job = Job {
+                source: format!(
+                    "scalar t/0/;variable x,y,z,v,w;w.fx=0;equation e;e..z=e=sqr(y)+{expr};model m/all/;m.holdfixed=1;solve m using nlp min z;"
+                ),
+                options: Options {
+                    check_only: true,
+                    ..Default::default()
+                },
+            };
+            let out = run(&job);
+            let mut expected = vec![("z", vec![] as Vec<String>), ("y", vec![])];
+            if expr.ends_with("+v+x") {
+                expected.extend([("x", vec![]), ("v", vec![])]);
+            }
+            assert_eq!(
+                out["solves"][0]["columns"],
+                json!(expected),
+                "{expr}: {out}"
+            );
+        }
+    }
     #[test]
     fn discontinuous_functions_must_be_exogenous() {
         for arg in ["p", "p+z"] {

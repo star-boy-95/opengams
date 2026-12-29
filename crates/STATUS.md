@@ -9,10 +9,10 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,689 currently match, of which 6,184 completed without a refusal.
+jobs. 8,761 currently match, of which 6,249 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
-have identical pre-solve snapshots. 2,859 match through termination,
-including 1,475 matching refusals, with no differences in that group.
+have identical pre-solve snapshots. 3,288 match through termination,
+including 1,475 matching refusals. The group has 60 differences.
 56 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 56 matching public successes took 25.56 s
@@ -58,8 +58,10 @@ absolute path to an ABI-compatible shared object with 32-bit indices and
 double numbers. The 3.14.20 wheel passes primal, multiplier and iteration
 limit checks. The C boundary returns unverified candidates. Square systems
 now run through IPOPT. Bounds, source and collected residuals, row norms
-and finite values are checked before returning solved status. Additional
-work includes scaled starts, failure statuses and minimum confirmation.
+and finite values are checked before returning solved status. Convex quadratic
+minima require a dual bound on objective improvement and a separate
+rational comparison of source and folded polynomials. Work remains on
+scaled starts, failure statuses and local descent checks.
 The verification paths now evaluate both source instructions and the
 collected graph with 448-bit directed rounding. A discarded variable must
 first cancel exactly, and an undefined interval cannot certify a point.
@@ -112,8 +114,8 @@ with only the independently proved bound. Like 0.6.3, the default tolerance
 allows reliance on the solver's closed MIP bound in a sufficiently small
 box. A change to a coefficient that matters within a
 variable's bounds downgrades even an infeasibility claim, as in 0.6.3.
-This is a first path. Full MIP confirmation, non-affine verification,
-nonlinear solvers, built-in backends, scaling edge cases and the remaining
+This is a first path. Full MIP confirmation, additional nonlinear functions,
+minimum checks, built-in backends, scaling edge cases and the remaining
 diagnostic differences still need work.
 
 The first run with stricter certificates removed the seven overconfident
@@ -144,7 +146,11 @@ prior declarations while an execution block is still open. All four Ghana
 invocations have reached their first solve. The first pre-solve snapshot
 matches bit for bit. The second has three premature model declarations
 and one parameter description difference. The third differs on a
-description and an indexed parameter record. Equation uses now establish variable
+description and an indexed parameter record. The first job now reaches the
+quadratic certificate, which currently declines its coefficients. In
+the third, all 9,197 row identities and their order matched before
+fixing an extra variable from a zero factor. Relation names now bind
+their current key. Recheck this case after rebuilding. Equation uses now establish variable
 domains before GDX reads. The latest capture recorded wall time, CPU,
 memory and date readings. These are replayed in order as external inputs. An unexpected function or missing reading is a gap and a
 successful run must consume the entire sequence. Clock-dependent
