@@ -146,7 +146,8 @@ An attribute `m.x` counts before the option `x`; assigning `NA` returns to the o
 | `integer1`–`integer5`, `real1`–`real5` | both | Stored |
 | `solveOpt` | both | Only `merge` (1) |
 | `intVarUp` | option | Only 0 |
-| `limRow`, `limCol`, `solPrint`, `sysOut`, `mcpRHoldFx`, `bRatio`, `reform`, `fdDelta`, `fdOpt`, `requestMarginals`, `workSpace`, `workFactor` | both | Checked and stored, without effect: they concern the listing, memory, or how other solvers start and compute derivatives |
+| `requestMarginals` | both | For MIP, MIQCP and MINLP with discrete variables, 0 skips the continuous solve with integers fixed. Otherwise OpenGAMS tries it within the remaining limits (at most 3,000 iterations for NLP). Skipped or unsuccessful, it leaves `.m` at `NA` and `marginals` at 0. Even with 2, the message reports missing prices without changing the original solve status. |
+| `limRow`, `limCol`, `solPrint`, `sysOut`, `mcpRHoldFx`, `bRatio`, `reform`, `fdDelta`, `fdOpt`, `workSpace`, `workFactor` | both | Checked and stored, without effect: they concern the listing, memory, or how other solvers start and compute derivatives |
 | `asyncSolLst`, `profile`, `profileTol`, `dualCheck`, `solSlack`, `maxGenericFiles`, `sparseRun`, `work`, `sys11`, `sys15`–`sys17`, `sys19`, `eject`, `measure`, `memoryStat`, `dmpOpt`, `dmpSym`, `dmpUserSym`, `subSystems` | option | The same |
 | `optFile`, `scaleOpt`, `cheat`, `cutOff`, `defPoint`, `priorOpt`, `tolInfeas`, `tolProj`, `tryInt` | attribute | Stored; the log says that they have no effect |
 | `tolInfRep`, `tolOpt`, `tryLinear`, `dictFile` | attribute | Stored, without effect |

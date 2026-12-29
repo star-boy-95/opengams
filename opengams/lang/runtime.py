@@ -3193,7 +3193,7 @@ class GAMSRuntime:
             "numdvar": float(problem.num_discrete_vars), "numnz": float(problem.num_nonzeros),
             "numinfes": count, "suminfes": total, "maxinfes": worst, "meaninfes": total / count if count else 0.0,
             "numnopt": 0.0 if result.is_optimal else NA, "numredef": float(redefined),
-            "marginals": float(bool(result.duals or result.reduced_costs)), "line": float(job.line),
+            "marginals": float(any(not is_na(x) for x in (result.duals or result.reduced_costs))), "line": float(job.line),
             "procused": float(MODEL_TYPE_NUMBERS[problem.problem_type.value]), "linkused": float(job.link),
             "number": float(job.number), "handle": job.handle,
             # no domain violations are counted, no bounds projected and no dependencies looked for

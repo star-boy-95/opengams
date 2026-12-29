@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from typing import Callable, Optional, cast
 
+from opengams.gdx.model import NA
 from opengams.errors import EvaluationError, SolverError
 from opengams.ir import (
     DISCRETE_TYPES,
@@ -22,6 +23,7 @@ from opengams.ir import (
     ProblemType,
     SolveResult,
     SolveStatus,
+    VarType,
     accurate_residual,
     check_constant_rows,
     constant_objective,
@@ -1034,7 +1036,7 @@ class SolverRegistry:
             last = backend is backends[-1]
             if not last:  # a solver that gets lost leaves half of the time to the next one
                 left = replace(left, options={**left.options, "reslim": 0.5 * float(left.options.get("reslim", 60.0))})  # type: ignore[arg-type]
-            result = self.solve(left, backend.name)
+            result = self._solve_model(left, backend.name)
             result.iterations += used
             result.solve_time = time.perf_counter() - timer.started
             interrupted = result.solve_status == SolveStatus.ITERATION_INTERRUPT or (
@@ -1048,6 +1050,62 @@ class SolverRegistry:
         return results[0]
 
     def solve(self, problem: OptimizationProblem, solver_name: Optional[str] = None) -> SolveResult:
+        timer = SolveTimer()
+        result = self._solve_model(problem, solver_name)
+        if problem.problem_type in DISCRETE_TYPES and result.has_feasible_solution and problem.has_discrete_vars:
+            try:
+                prices = self._fixed_prices(problem, result, timer)
+            except Exception:
+                logger.debug("Fixed solve failed", exc_info=True)
+                prices = None
+            if prices is None:
+                result.duals = [NA] * problem.num_eqs
+                result.reduced_costs = [NA] * problem.num_vars
+                result.message += "; fixed-model marginals unavailable"
+            else:
+                result.duals, result.reduced_costs = prices
+            result.solve_time = time.perf_counter() - timer.started
+        return result
+
+    def _fixed_prices(
+        self, problem: OptimizationProblem, result: SolveResult, timer: SolveTimer,
+    ) -> tuple[list[float], list[float]] | None:
+        """Price the incumbent without replacing it, even when the continuous optimum differs."""
+        if problem.options.get("requestmarginals") == 0:
+            return None
+        variables = []
+        fixed = set()
+        for v, value in zip(problem.variables, result.primal):
+            if v.var_type in (VarType.BINARY, VarType.INTEGER):
+                value = float(round(value))
+                if not v.lower <= value <= v.upper:
+                    return None
+                fixed.add(v.col)
+                v = replace(v, var_type=VarType.FREE, lower=value, upper=value)
+            variables.append(replace(v, initial=value))
+        kind = ProblemType.LP if problem.is_linear else ProblemType.NLP
+        rest = timer.remaining(replace(problem, variables=variables, problem_type=kind), result.iterations)
+        if rest is None:
+            return None
+        if kind == ProblemType.NLP:
+            rest = _refinement_limit(rest, "ipopt")
+        final = self._solve_model(rest)
+        if not final.is_optimal or len(final.duals) != problem.num_eqs or len(final.reduced_costs) != problem.num_vars:
+            return None
+        # Some NLP solvers eliminate fixed columns and report zero bound multipliers for them.
+        costs = final.reduced_costs.copy()
+        for j in fixed:
+            costs[j] = float(j == problem.objective_col)
+        for row, price in zip(problem.equations, final.duals):
+            if price:
+                for j, slope in row.all_slopes(final.primal).items():
+                    if j in fixed:
+                        costs[j] -= price * slope
+        if not all(map(math.isfinite, final.duals)) or not all(map(math.isfinite, costs)):
+            return None
+        return final.duals, costs
+
+    def _solve_model(self, problem: OptimizationProblem, solver_name: str | None = None) -> SolveResult:
         timer = SolveTimer()
         validate_problem(problem)
         broken, undecided, problem = check_constant_rows(problem)
@@ -1491,7 +1549,7 @@ class SolverRegistry:
                 )
             notice = f"Requested solver {solver_name!r} is not available; using 'ipopt' instead"
             logger.warning("%s", notice)
-            result = self.solve(problem, "ipopt")
+            result = self._solve_model(problem, "ipopt")
             result.message = f"{notice}; {result.message}"
             return result
         if (
@@ -1578,10 +1636,10 @@ class SolverRegistry:
             fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
             fb = self._solvers.get(fallback_name)
             if fb and fb.supports(problem.problem_type):
-                return self.solve(problem, solver_name=fallback_name)
+                return self._solve_model(problem, solver_name=fallback_name)
         # Where the tolerances of an external solver prove nothing, the built-in one may settle it in rational numbers
         if can_fallback and is_unproven(result) and problem.problem_type in (ProblemType.LP, ProblemType.RMIP, ProblemType.MIP):
-            settled = self.solve(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
+            settled = self._solve_model(problem, "bnb" if problem.problem_type == ProblemType.MIP else "simplex")
             return settled if settled.model_status in _DEFINITE else result
         if (
             result.is_optimal or result.model_status == ModelStatus.INTEGER_SOLUTION
@@ -1598,7 +1656,7 @@ class SolverRegistry:
                     fallback_name = "bnb" if problem.problem_type == ProblemType.MIP else "simplex"
                     fb = self._solvers.get(fallback_name)
                     if fb and fb.supports(problem.problem_type):
-                        return self.solve(problem, solver_name=fallback_name)
+                        return self._solve_model(problem, solver_name=fallback_name)
                 result.solve_status = SolveStatus.TERMINATED_BY_SOLVER
                 result.model_status = ModelStatus.ERROR_UNKNOWN
                 prefix = f"{result.message}; " if result.message else ""

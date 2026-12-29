@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from opengams import run_gams
+from opengams.gdx.model import NA
 from opengams.ir import (
     EqSense, EquationIR, ModelStatus, ObjSense, OptimizationProblem, ProblemType, SolveResult, SolveStatus, VariableIR, VarType,
 )
@@ -465,7 +466,7 @@ class IntegerSolutionTests(unittest.TestCase):
         for sense, demand in (("l", 1e-9), ("e", 1e-5)):
             text = ("Set i /1*251/; Positive Variables w(i),x,t; Binary Variable y; Variable z; Equations o,c,d;"
                     f"o.. z =e= 0.001*y+sum(i,w(i)); c.. x ={sense}= 1000*y; d.. t =g= {demand};"
-                    "Model m /all/; Solve m using mip minimizing z;")
+                    "Model m /all/; m.requestMarginals=0; Solve m using mip minimizing z;")
 
             def answer(self, part):
                 fixed = part.problem_type == ProblemType.LP
@@ -500,14 +501,14 @@ class IntegerSolutionTests(unittest.TestCase):
     @unittest.skipUnless(is_available("highs"), "needs HiGHS")
     def test_only_a_strict_improvement_counts(self):
         text = ("Integer Variable y; Positive Variable x; Variable z; Equations o,d; y.up=1e7; x.up=1e7;"
-                "o.. z =e= y; d.. y-1000*x =g= 3.0000005; Model m /all/; Solve m using mip minimizing z;")
+                "o.. z =e= y; d.. y-1000*x =g= 3.0000005; Model m /all/; m.requestMarginals=0; Solve m using mip minimizing z;")
         backend = type(DEFAULT_REGISTRY.get("highs"))
         for candidate in ([3.0, 3.0, -5e-10], [4.0, 4.0, 0.0001], [5.0, 5.0, 0.0], []):
             primary = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, 4.0, [4.0, 4.0, 0.0], best_bound=4.0,
                                   mip_gap=0.0, nodes=1, iterations=4, equation_levels=[0.0, 4.0], message="first")
             other = SolveResult("highs", SolveStatus.NORMAL_COMPLETION, OPTIMAL, candidate[0] if candidate else None,
                                 candidate, nodes=2, iterations=7)
-            expected = replace(primary)
+            expected = replace(primary, duals=[NA] * 2, reduced_costs=[NA] * 3, message="first; fixed-model marginals unavailable")
             with self.subTest(candidate=candidate), mock.patch.object(backend, "_solve", side_effect=[primary, other]):
                 result = run_gams(text, solver="highs").solves[-1].result
                 self.assertEqual(replace(result, solve_time=0.0), expected)
@@ -516,7 +517,7 @@ class IntegerSolutionTests(unittest.TestCase):
     def test_ordinary_knapsack_needs_one_solve(self):
         backend = DEFAULT_REGISTRY.get("highs")
         text = ("Set i /1*1000/; Binary Variables x(i),y; Variable z; Equations o,c;"
-                "o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= 50050; Model m /all/; Solve m using mip maximizing z;")
+                "o.. z =e= sum(i,x(i))+y; c.. 100*sum(i,x(i))+y =l= 50050; Model m /all/; m.requestMarginals=0; Solve m using mip maximizing z;")
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result
             self.assertEqual((result.model_status, result.objective_value), (OPTIMAL, 501.0))
@@ -535,7 +536,7 @@ class IntegerSolutionTests(unittest.TestCase):
                 "n.lo=-1e8; n.up=1e8; u.lo=-1e8; u.up=1e8; v1.lo=-1e8; v1.up=1e8; Equations o,r1,r2,d,e;"
                 "o.. z =e= sum(i,(a(i)+b(i)+c(i)/10000)*x(i))-sum(j,w(j));"
                 f"r1.. sum(i,a(i)*x(i)) =l= {sum(a)//2}; r2.. sum(i,b(i)*x(i)) =l= {sum(b)//2};"
-                "d.. u-v1 =e= n; e.. n =g= 5; Model m /all/; Solve m using mip maximizing z;")
+                "d.. u-v1 =e= n; e.. n =g= 5; Model m /all/; m.requestMarginals=0; Solve m using mip maximizing z;")
         backend = DEFAULT_REGISTRY.get("highs")
         with mock.patch.object(type(backend), "_solve", wraps=backend._solve) as solve:
             result = run_gams(text, solver="highs").solves[-1].result

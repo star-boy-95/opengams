@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Discrete models return marginals from a continuous solve with the integers fixed at the solution.
 - Checking solutions takes less time for equations with scaled terms.
 - The model status "Error Unknown" has the number 12, as in GAMS, not 13. Check programs that test for `modelStat = 13`.
 
