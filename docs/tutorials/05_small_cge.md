@@ -56,16 +56,16 @@ The `abort$` check stops the run immediately if any account's row total differs 
 Every share, tax rate, input-output coefficient and scale parameter is computed by the program from `SAM` and the chosen elasticities. No calibrated number is typed in by hand.
 
 1. **Base prices.** Domestic prices (`W0`, `PD0`, `PE0`, `PX0`, `PVA0`, `PQ0`), world prices (`pwm`, `pwe`) and the exchange rate (`ER0`) are normalized to `1`. Domestic import prices include the base tariff: `PM0(i) = ER0 * pwm(i) * (1 + tm0(i))`, so `PM0` is `1.10` for `agr`, `1.20` for `mfg` and `1.00` for `srv`. Measuring imports `M0(i)` at world prices makes the trade balance and real GDP formulas direct.
-2. **Base quantities and rates.** Sector output `X0(i)` is the sum of intermediate inputs and factor payments. Domestic sales are `D0(i) = (PX0(i)*X0(i) - PE0(i)*E0(i)) / PD0(i)`, and composite supply is `Q0(i) = (PD0(i)*D0(i) + PM0(i)*M0(i)) / PQ0(i)`. Tax rates come directly from the SAM: `tm0(i) = SAM('tm',i) / SAM('row',i)` and `ty0 = SAM('ty','hh') / YH0` (`0.15`).
-3. **Elasticities.** All CES and CET elasticities are chosen different from `1` (`sigma_va`: `0.6, 0.8, 0.8`; `sigma_m` and `sigma_e`: `2.0, 2.5, 1.5`) so that the exponents `rho_va = (sigma_va - 1)/sigma_va`, `rho_m = (sigma_m - 1)/sigma_m` and `rho_e = (sigma_e + 1)/sigma_e` are nonzero and the base equilibrium can be checked exactly.
+2. **Base quantities, active subsets and rates.** Sector output `X0(i)` is the sum of intermediate inputs and factor payments. Domestic sales are `D0(i) = (PX0(i)*X0(i) - PE0(i)*E0(i)) / PD0(i)`, and composite supply is `Q0(i) = (PD0(i)*D0(i) + PM0(i)*M0(i)) / PQ0(i)`. Five dynamic subsets (`has_m`, `has_e`, `has_f`, `has_c`, `has_inv`) mark which SAM cells are positive so that sectors without imports, exports, a factor, or household or investment demand do not divide by zero or raise zero to a negative power. Tax rates come directly from the SAM: `tm0(i)$has_m(i) = SAM('tm',i) / SAM('row',i)` and `ty0 = SAM('ty','hh') / YH0` (`0.15`).
+3. **Elasticities.** For the CES functions (`sigma_va`: `0.6, 0.8, 0.8`; `sigma_m`: `2.0, 2.5, 1.5`), each elasticity must be positive and different from `1`: at `1`, the CES exponent `rho = (sigma - 1)/sigma` is `0` and the formula divides by `rho` (the limit at `1` is Cobb-Douglas, which uses a different formula). For the CET export function (`sigma_e`: `2.0, 2.5, 1.5`), `rho_e = (sigma_e + 1)/sigma_e` equals `2` when `sigma_e = 1`, so `sigma_e = 1` works as long as `sigma_e > 0`.
 4. **Shares and scale parameters.** For each CES and CET function, the first-order condition at base prices and quantities gives the share parameter (`alpha_va`, `delta_m`, `delta_e`), and dividing the base quantity by the unscaled aggregate gives the scale parameter (`a_va`, `a_m`, `a_e`):
 
 <!-- tutorial: skip -->
 ```gams
-rho_m(i)   = (sigma_m(i) - 1) / sigma_m(i) ;
-delta_m(i) = (PM0(i) * M0(i)**(1 - rho_m(i)))
-           / (PM0(i) * M0(i)**(1 - rho_m(i)) + PD0(i) * D0(i)**(1 - rho_m(i))) ;
-a_m(i)     = Q0(i) / (delta_m(i) * M0(i)**rho_m(i) + (1 - delta_m(i)) * D0(i)**rho_m(i))**(1 / rho_m(i)) ;
+rho_m(i)            = (sigma_m(i) - 1) / sigma_m(i) ;
+delta_m(i)$has_m(i) = (PM0(i) * M0(i)**(1 - rho_m(i)))
+                    / (PM0(i) * M0(i)**(1 - rho_m(i)) + PD0(i) * D0(i)**(1 - rho_m(i))) ;
+a_m(i)$has_m(i)     = Q0(i) / (delta_m(i) * M0(i)**rho_m(i) + (1 - delta_m(i)) * D0(i)**rho_m(i))**(1 / rho_m(i)) ;
 ```
 
 Household consumption shares `beta_c(i)` and investment shares `beta_inv(i)` are the base expenditure shares. The consumer price index weights `cwts(i)` equal `beta_c(i)`.
@@ -74,53 +74,56 @@ Household consumption shares `beta_c(i)` and investment shares `beta_inv(i)` are
 
 ## 4. Equations and closure rules
 
-The model is a square system of 59 equations in 59 unfixed variables, solved as a constrained nonlinear system (`CNS`).
+The model is solved as a square constrained nonlinear system (`CNS`). For the three-sector SAM in section 2, where every sector trades and uses both factors, there are 59 equations in 59 unfixed variables. Whenever a SAM has a zero flow (`not has_m`, `not has_e`, `not has_f`, `not has_c` or `not has_inv`), the program fixes that variable at `0` and drops its matching equation so the system stays square.
 
 ### Production
 
-At the top level, gross output `X(i)` uses value added `VA(i)` and intermediate inputs `io(j,i) * X(i)` in fixed (Leontief) proportions. Inside value added, firms combine labor and capital with a CES function. Zero profit fixes the output price `PX(i)` to unit cost:
+At the top level, gross output `X(i)` uses value added `VA(i)` and intermediate inputs `io(j,i) * X(i)` in fixed (Leontief) proportions. Inside value added, firms combine the active factors `f$has_f(f,i)` with a CES function. Zero profit fixes the output price `PX(i)` to unit cost:
 
 <!-- tutorial: skip -->
 ```gams
 eq_va_leontief(i) .. VA(i) =e= io_va(i) * X(i) ;
-eq_va_ces(i) ..      VA(i) =e= a_va(i) * sum(f, alpha_va(f,i) * FD(f,i)**rho_va(i))**(1 / rho_va(i)) ;
+eq_va_ces(i) ..      VA(i) =e= a_va(i) * sum(f$has_f(f,i), alpha_va(f,i) * FD(f,i)**rho_va(i))**(1 / rho_va(i)) ;
 eq_px(i) ..          PX(i) =e= PVA(i) * io_va(i) + sum(j, PQ(j) * io(j,i)) ;
 ```
 
 ### Factor demand
 
-Cost minimization gives each sector's demand `FD(f,i)` for labor and capital as a function of value added and the ratio of value-added price `PVA(i)` to factor price `W(f)`:
+Cost minimization gives each sector's demand `FD(f,i)` for every factor it uses as a function of value added and the ratio of value-added price `PVA(i)` to factor price `W(f)`. Unused factor-sector pairs are fixed at `0`:
 
 <!-- tutorial: skip -->
 ```gams
-eq_fac_dem(f,i) ..   FD(f,i) =e= VA(i) * (a_va(i)**(sigma_va(i) - 1))
-                               * (alpha_va(f,i) * PVA(i) / W(f))**sigma_va(i) ;
+eq_fac_dem(f,i)$has_f(f,i) ..
+   FD(f,i) =e= VA(i) * (a_va(i)**(sigma_va(i) - 1))
+             * (alpha_va(f,i) * PVA(i) / W(f))**sigma_va(i) ;
 ```
 
 ### Armington imports
 
-Domestic buyers treat imports `M(i)` and domestic goods `D(i)` as imperfect substitutes (Armington CES) combined into a composite good `Q(i)`. The domestic import price `PM(i)` converts the fixed world price `pwm(i)` through the exchange rate `ER` and adds the tariff `tm(i)`. Zero profit pins down the composite price `PQ(i)`:
+Domestic buyers treat imports `M(i)` and domestic goods `D(i)` as imperfect substitutes (Armington CES) combined into a composite good `Q(i)`. The domestic import price `PM(i)` converts the fixed world price `pwm(i)` through the exchange rate `ER` and adds the tariff `tm(i)`. For a sector without imports (`not has_m(i)`), `M(i)` is fixed at `0`, `eq_m_ratio(i)` is omitted and `eq_no_m(i)` sets `Q(i) = D(i)`:
 
 <!-- tutorial: skip -->
 ```gams
-eq_pm(i) ..          PM(i) =e= ER * pwm(i) * (1 + tm(i)) ;
-eq_armington(i) ..   Q(i)  =e= a_m(i) * (delta_m(i) * M(i)**rho_m(i)
-                                       + (1 - delta_m(i)) * D(i)**rho_m(i))**(1 / rho_m(i)) ;
-eq_m_ratio(i) ..     M(i)  =e= D(i) * ((delta_m(i) / (1 - delta_m(i))) * (PD(i) / PM(i)))**sigma_m(i) ;
-eq_pq(i) ..          PQ(i) * Q(i) =e= PD(i) * D(i) + PM(i) * M(i) ;
+eq_pm(i) ..                 PM(i) =e= ER * pwm(i) * (1 + tm(i)) ;
+eq_armington(i)$has_m(i) .. Q(i)  =e= a_m(i) * (delta_m(i) * M(i)**rho_m(i)
+                                              + (1 - delta_m(i)) * D(i)**rho_m(i))**(1 / rho_m(i)) ;
+eq_no_m(i)$(not has_m(i)) .. Q(i) =e= D(i) ;
+eq_m_ratio(i)$has_m(i) ..   M(i)  =e= D(i) * ((delta_m(i) / (1 - delta_m(i))) * (PD(i) / PM(i)))**sigma_m(i) ;
+eq_pq(i) ..                 PQ(i) * Q(i) =e= PD(i) * D(i) + PM(i) * M(i) ;
 ```
 
 ### Exports (CET)
 
-Producers split gross output `X(i)` between domestic sales `D(i)` and exports `E(i)` along a constant elasticity of transformation (CET) frontier. When the export price `PE(i) = ER * pwe(i)` rises relative to `PD(i)`, output shifts toward exports:
+Producers split gross output `X(i)` between domestic sales `D(i)` and exports `E(i)` along a constant elasticity of transformation (CET) frontier. When the export price `PE(i) = ER * pwe(i)` rises relative to `PD(i)`, output shifts toward exports. For a sector without exports (`not has_e(i)`), `E(i)` is fixed at `0`, `eq_e_ratio(i)` is omitted and `eq_no_e(i)` sets `X(i) = D(i)`:
 
 <!-- tutorial: skip -->
 ```gams
-eq_pe(i) ..          PE(i) =e= ER * pwe(i) ;
-eq_cet(i) ..         X(i)  =e= a_e(i) * (delta_e(i) * E(i)**rho_e(i)
-                                       + (1 - delta_e(i)) * D(i)**rho_e(i))**(1 / rho_e(i)) ;
-eq_e_ratio(i) ..     E(i)  =e= D(i) * (((1 - delta_e(i)) / delta_e(i)) * (PE(i) / PD(i)))**sigma_e(i) ;
-eq_px_rev(i) ..      PX(i) * X(i) =e= PD(i) * D(i) + PE(i) * E(i) ;
+eq_pe(i) ..                 PE(i) =e= ER * pwe(i) ;
+eq_cet(i)$has_e(i) ..       X(i)  =e= a_e(i) * (delta_e(i) * E(i)**rho_e(i)
+                                              + (1 - delta_e(i)) * D(i)**rho_e(i))**(1 / rho_e(i)) ;
+eq_no_e(i)$(not has_e(i)) .. X(i) =e= D(i) ;
+eq_e_ratio(i)$has_e(i) ..   E(i)  =e= D(i) * (((1 - delta_e(i)) / delta_e(i)) * (PE(i) / PD(i)))**sigma_e(i) ;
+eq_px_rev(i) ..             PX(i) * X(i) =e= PD(i) * D(i) + PE(i) * E(i) ;
 ```
 
 ### Household
@@ -132,7 +135,7 @@ The household earns factor income `YH`, pays the income tax `ty * YH`, saves a f
 eq_yh ..             YH =e= sum(f, W(f) * FS(f)) ;
 eq_yd ..             YD =e= (1 - ty) * YH ;
 eq_sh ..             SH =e= mps * YD ;
-eq_c(i) ..           PQ(i) * C(i) =e= beta_c(i) * (YD - SH) ;
+eq_c(i)$has_c(i) ..  PQ(i) * C(i) =e= beta_c(i) * (YD - SH) ;
 ```
 
 ### Government
@@ -141,7 +144,7 @@ Government revenue `YG` is tariff collections plus income tax. Government saving
 
 <!-- tutorial: skip -->
 ```gams
-eq_yg ..             YG =e= sum(i, tm(i) * ER * pwm(i) * M(i)) + ty * YH ;
+eq_yg ..             YG =e= sum(i$has_m(i), tm(i) * ER * pwm(i) * M(i)) + ty * YH ;
 eq_sg ..             SG =e= YG - sum(i, PQ(i) * G(i)) ;
 ```
 
@@ -151,9 +154,9 @@ Total savings `S_TOT` sums household saving, government saving and foreign savin
 
 <!-- tutorial: skip -->
 ```gams
-eq_stot ..           S_TOT =e= SH + SG + ER * FSAV ;
-eq_si ..             I_TOT =e= S_TOT + WALRAS ;
-eq_inv(i) ..         PQ(i) * INV(i) =e= beta_inv(i) * I_TOT ;
+eq_stot ..               S_TOT =e= SH + SG + ER * FSAV ;
+eq_si ..                 I_TOT =e= S_TOT + WALRAS ;
+eq_inv(i)$has_inv(i) ..  PQ(i) * INV(i) =e= beta_inv(i) * I_TOT ;
 ```
 
 Adding `WALRAS` to `eq_si` keeps every economic equation in the model while making the square system nonsingular. By Walras' law, if all other markets and budget constraints hold, `WALRAS` must equal zero at every solution.
@@ -164,7 +167,7 @@ In foreign currency, imports equal exports plus foreign saving:
 
 <!-- tutorial: skip -->
 ```gams
-eq_bop ..            sum(i, pwm(i) * M(i)) =e= sum(i, pwe(i) * E(i)) + FSAV ;
+eq_bop ..            sum(i$has_m(i), pwm(i) * M(i)) =e= sum(i$has_e(i), pwe(i) * E(i)) + FSAV ;
 ```
 
 ### Market clearing
@@ -174,7 +177,7 @@ Composite supply meets intermediate, household, government and investment demand
 <!-- tutorial: skip -->
 ```gams
 eq_mkt_q(i) ..       Q(i) =e= sum(j, io(i,j) * X(j)) + C(i) + G(i) + INV(i) ;
-eq_mkt_f(f) ..       sum(i, FD(f,i)) =e= FS(f) ;
+eq_mkt_f(f) ..       sum(i$has_f(f,i), FD(f,i)) =e= FS(f) ;
 ```
 
 ### Price index as numeraire
@@ -197,7 +200,7 @@ A closure rule chooses which macroeconomic variables are held fixed and which ad
 | Savings-investment | Household saving rate `mps` | Investment `INV(i)` | Savings-driven (neoclassical) closure: any drop in savings crowds out investment |
 | Government budget | Real spending `G(i)` and either `SG` (`tar_tax`) or `ty` (`tar_sav`) | Income tax rate `ty` (`tar_tax`) or government saving `SG` (`tar_sav`) | Decides whether taxpayers or investment absorb the lost tariff revenue |
 
-Closures matter because they change the policy answer. In this model, keeping real government spending fixed while switching only the fiscal closure (`tar_tax` vs `tar_sav`) reverses the sign of household welfare and swings real investment by 20 percentage points.
+Closures matter because they change the policy answer. In this model, keeping real government spending fixed while switching only the fiscal closure (`tar_tax` vs `tar_sav`) reverses the sign of the change in household welfare and swings real investment by 20 percentage points.
 
 ---
 
@@ -224,15 +227,17 @@ Each pass of the loop checks that the model solved (`modelStat = 16`) and that W
 
 ---
 
-## 7. Results table and CSV output
+## 7. Results tables and CSV output
 
-For each scenario, the program records percentage changes relative to the base:
+Results are stored over the model's own sets `i`, `f` and `scen`, so adding or renaming sectors and factors requires no changes to the reporting code:
 
-- **Real GDP** at base market prices: `sum(i, PQ0(i)*(C + G + INV) + PE0(i)*E - ER0*pwm(i)*M)`.
-- **Welfare (equivalent variation, EV)** as a percentage of base household consumption. For Cobb-Douglas utility with shares `beta_c(i)`, the exact Hicksian equivalent variation divided by base consumption is `prod(i, (C.l(i) / C0(i))**beta_c(i)) - 1`.
-- **Sector output (`out_*`), imports (`imp_*`), exports (`exp_*`)**, **factor prices (`w_lab`, `w_cap`)**, **exchange rate (`er`)**, **government revenue (`gov_rev`)** and **real investment (`real_inv`)**.
+- **`macro_res(m_item,scen)`**: percentage changes to base in real GDP at base market prices (`sum(i, PQ0(i)*(C + G + INV) + PE0(i)*E - ER0*pwm(i)*M)`), welfare as equivalent variation (`100 * (prod(i$has_c(i), (C.l(i)/C0(i))**beta_c(i)) - 1)`, the exact Hicksian EV as a percentage of base household consumption for Cobb-Douglas preferences), the exchange rate (`er`), government revenue (`gov_rev`) and real investment (`real_inv`).
+- **`sec_res(i,s_item,scen)`**: percentage changes to base in sector `output`, `imports` (for sectors with `has_m(i)`) and `exports` (for sectors with `has_e(i)`).
+- **`fac_res(f,scen)`**: percentage changes to base in factor prices `W(f)`.
+- **`pq_res(i,scen)`**: composite commodity prices `PQ(i)` in each scenario (base `= 1`).
+- **`fiscal(scen,fcol)`**: levels of government revenue, government saving and the income tax rate (`%`).
 
-It also prints a small `fiscal` table with levels of government revenue, government saving and the income tax rate (`%`), displays everything with `Display`, and writes the percentage changes to `cge_results.csv` using `File` and `put`.
+The program prints all tables with `Display` and writes them to `cge_results.csv` using `File` and `put`.
 
 ### Complete program (`small_cge.gms`)
 
@@ -243,14 +248,19 @@ $title Small Open-Economy CGE Model
 
 * 1. Sets
 Sets
-   ac      all SAM accounts
-           / agr, mfg, srv, lab, cap, tm, ty, hh, gov, inv, row /
-   i(ac)   sectors and commodities
-           / agr, mfg, srv /
-   f(ac)   production factors
-           / lab, cap /
-   scen    policy scenarios
-           / tar_tax, tar_sav / ;
+   ac         all SAM accounts
+              / agr, mfg, srv, lab, cap, tm, ty, hh, gov, inv, row /
+   i(ac)      sectors and commodities
+              / agr, mfg, srv /
+   f(ac)      production factors
+              / lab, cap /
+   scen       policy scenarios
+              / tar_tax, tar_sav /
+   has_m(i)   sectors with positive imports
+   has_e(i)   sectors with positive exports
+   has_f(f,i) active factor-sector pairs
+   has_c(i)   sectors with positive household consumption
+   has_inv(i) sectors with positive investment demand ;
 
 Alias (ac, acp), (i, j), (f, fp) ;
 
@@ -280,7 +290,7 @@ col_tot(ac)  = sum(acp, SAM(acp,ac)) ;
 sam_diff(ac) = row_tot(ac) - col_tot(ac) ;
 abort$(smax(ac, abs(sam_diff(ac))) > 1e-9) 'SAM is not balanced', sam_diff ;
 
-* 3. Elasticities (all different from 1 so CES and CET calibration is exact)
+* 3. Elasticities (sigma_va and sigma_m must differ from 1 so rho <> 0)
 Parameters
    sigma_va(i)  elasticity of substitution between labor and capital
                 / agr 0.6, mfg 0.8, srv 0.8 /
@@ -354,21 +364,29 @@ PQ0(i)  = 1 ;
 pwm(i)  = 1 ;
 pwe(i)  = 1 ;
 
-* Base quantities and tax rates read directly from the SAM
-FD0(f,i) = SAM(f,i) / W0(f) ;
-FS0(f)   = sum(i, FD0(f,i)) ;
-VA0(i)   = sum(f, SAM(f,i)) / PVA0(i) ;
-X0(i)    = (sum(j, SAM(j,i)) + sum(f, SAM(f,i))) / PX0(i) ;
-M0(i)    = SAM('row',i) / (ER0 * pwm(i)) ;
-tm0(i)   = SAM('tm',i) / SAM('row',i) ;
-tm(i)    = tm0(i) ;
-PM0(i)   = ER0 * pwm(i) * (1 + tm0(i)) ;
-E0(i)    = SAM(i,'row') / PE0(i) ;
-D0(i)    = (PX0(i)*X0(i) - PE0(i)*E0(i)) / PD0(i) ;
-Q0(i)    = (PD0(i)*D0(i) + PM0(i)*M0(i)) / PQ0(i) ;
-C0(i)    = SAM(i,'hh') / PQ0(i) ;
-G0(i)    = SAM(i,'gov') / PQ0(i) ;
-INV0(i)  = SAM(i,'inv') / PQ0(i) ;
+* Base quantities and active subsets read directly from the SAM
+FD0(f,i)   = SAM(f,i) / W0(f) ;
+FS0(f)     = sum(i, FD0(f,i)) ;
+VA0(i)     = sum(f, SAM(f,i)) / PVA0(i) ;
+X0(i)      = (sum(j, SAM(j,i)) + sum(f, SAM(f,i))) / PX0(i) ;
+M0(i)      = SAM('row',i) / (ER0 * pwm(i)) ;
+E0(i)      = SAM(i,'row') / PE0(i) ;
+C0(i)      = SAM(i,'hh') / PQ0(i) ;
+G0(i)      = SAM(i,'gov') / PQ0(i) ;
+INV0(i)    = SAM(i,'inv') / PQ0(i) ;
+
+has_m(i)   = yes$(M0(i) > 0) ;
+has_e(i)   = yes$(E0(i) > 0) ;
+has_f(f,i) = yes$(FD0(f,i) > 0) ;
+has_c(i)   = yes$(C0(i) > 0) ;
+has_inv(i) = yes$(INV0(i) > 0) ;
+
+tm0(i)          = 0 ;
+tm0(i)$has_m(i) = SAM('tm',i) / SAM('row',i) ;
+tm(i)           = tm0(i) ;
+PM0(i)          = ER0 * pwm(i) * (1 + tm0(i)) ;
+D0(i)           = (PX0(i)*X0(i) - PE0(i)*E0(i)) / PD0(i) ;
+Q0(i)           = (PD0(i)*D0(i) + PM0(i)*M0(i)) / PQ0(i) ;
 
 YH0      = sum(f, SAM('hh',f)) ;
 ty0      = SAM('ty','hh') / YH0 ;
@@ -384,27 +402,27 @@ ITOT0    = sum(i, PQ0(i)*INV0(i)) ;
 GDP0     = sum(i, PQ0(i)*(C0(i) + G0(i) + INV0(i)) + PE0(i)*E0(i) - ER0*pwm(i)*M0(i)) ;
 
 * Technology, trade and demand share/scale parameters
-io(j,i)       = (SAM(j,i) / PQ0(j)) / X0(i) ;
-io_va(i)      = VA0(i) / X0(i) ;
+io(j,i)  = (SAM(j,i) / PQ0(j)) / X0(i) ;
+io_va(i) = VA0(i) / X0(i) ;
 
-rho_va(i)     = (sigma_va(i) - 1) / sigma_va(i) ;
-alpha_va(f,i) = (W0(f) * FD0(f,i)**(1 - rho_va(i)))
-              / sum(fp, W0(fp) * FD0(fp,i)**(1 - rho_va(i))) ;
-a_va(i)       = VA0(i) / sum(f, alpha_va(f,i) * FD0(f,i)**rho_va(i))**(1 / rho_va(i)) ;
+rho_va(i)                = (sigma_va(i) - 1) / sigma_va(i) ;
+alpha_va(f,i)$has_f(f,i) = (W0(f) * FD0(f,i)**(1 - rho_va(i)))
+                         / sum(fp$has_f(fp,i), W0(fp) * FD0(fp,i)**(1 - rho_va(i))) ;
+a_va(i)                  = VA0(i) / sum(f$has_f(f,i), alpha_va(f,i) * FD0(f,i)**rho_va(i))**(1 / rho_va(i)) ;
 
-rho_m(i)      = (sigma_m(i) - 1) / sigma_m(i) ;
-delta_m(i)    = (PM0(i) * M0(i)**(1 - rho_m(i)))
-              / (PM0(i) * M0(i)**(1 - rho_m(i)) + PD0(i) * D0(i)**(1 - rho_m(i))) ;
-a_m(i)        = Q0(i) / (delta_m(i) * M0(i)**rho_m(i) + (1 - delta_m(i)) * D0(i)**rho_m(i))**(1 / rho_m(i)) ;
+rho_m(i)            = (sigma_m(i) - 1) / sigma_m(i) ;
+delta_m(i)$has_m(i) = (PM0(i) * M0(i)**(1 - rho_m(i)))
+                    / (PM0(i) * M0(i)**(1 - rho_m(i)) + PD0(i) * D0(i)**(1 - rho_m(i))) ;
+a_m(i)$has_m(i)     = Q0(i) / (delta_m(i) * M0(i)**rho_m(i) + (1 - delta_m(i)) * D0(i)**rho_m(i))**(1 / rho_m(i)) ;
 
-rho_e(i)      = (sigma_e(i) + 1) / sigma_e(i) ;
-delta_e(i)    = (PE0(i) * E0(i)**(1 - rho_e(i)))
-              / (PE0(i) * E0(i)**(1 - rho_e(i)) + PD0(i) * D0(i)**(1 - rho_e(i))) ;
-a_e(i)        = X0(i) / (delta_e(i) * E0(i)**rho_e(i) + (1 - delta_e(i)) * D0(i)**rho_e(i))**(1 / rho_e(i)) ;
+rho_e(i)            = (sigma_e(i) + 1) / sigma_e(i) ;
+delta_e(i)$has_e(i) = (PE0(i) * E0(i)**(1 - rho_e(i)))
+                    / (PE0(i) * E0(i)**(1 - rho_e(i)) + PD0(i) * D0(i)**(1 - rho_e(i))) ;
+a_e(i)$has_e(i)     = X0(i) / (delta_e(i) * E0(i)**rho_e(i) + (1 - delta_e(i)) * D0(i)**rho_e(i))**(1 / rho_e(i)) ;
 
-beta_c(i)     = (PQ0(i) * C0(i)) / CTOT0 ;
-beta_inv(i)   = (PQ0(i) * INV0(i)) / ITOT0 ;
-cwts(i)       = beta_c(i) ;
+beta_c(i)   = (PQ0(i) * C0(i)) / CTOT0 ;
+beta_inv(i) = (PQ0(i) * INV0(i)) / ITOT0 ;
+cwts(i)     = beta_c(i) ;
 
 * 5. Variables
 Variables
@@ -447,10 +465,12 @@ Equations
    eq_fac_dem(f,i)    CES factor demand
    eq_pm(i)           domestic import price with tariff
    eq_armington(i)    Armington CES composite supply
+   eq_no_m(i)         composite supply without imports
    eq_m_ratio(i)      optimal import-to-domestic ratio
    eq_pq(i)           composite supply zero profit
    eq_pe(i)           domestic export price
    eq_cet(i)          CET export-domestic transformation
+   eq_no_e(i)         output equals domestic sales without exports
    eq_e_ratio(i)      optimal export-to-domestic ratio
    eq_px_rev(i)       producer revenue identity
    eq_yh              household factor income
@@ -469,48 +489,51 @@ Equations
 
 * Production
 eq_va_leontief(i) .. VA(i) =e= io_va(i) * X(i) ;
-eq_va_ces(i) ..      VA(i) =e= a_va(i) * sum(f, alpha_va(f,i) * FD(f,i)**rho_va(i))**(1 / rho_va(i)) ;
+eq_va_ces(i) ..      VA(i) =e= a_va(i) * sum(f$has_f(f,i), alpha_va(f,i) * FD(f,i)**rho_va(i))**(1 / rho_va(i)) ;
 eq_px(i) ..          PX(i) =e= PVA(i) * io_va(i) + sum(j, PQ(j) * io(j,i)) ;
 
 * Factor demand
-eq_fac_dem(f,i) ..   FD(f,i) =e= VA(i) * (a_va(i)**(sigma_va(i) - 1))
-                               * (alpha_va(f,i) * PVA(i) / W(f))**sigma_va(i) ;
+eq_fac_dem(f,i)$has_f(f,i) ..
+   FD(f,i) =e= VA(i) * (a_va(i)**(sigma_va(i) - 1))
+             * (alpha_va(f,i) * PVA(i) / W(f))**sigma_va(i) ;
 
 * Armington imports
-eq_pm(i) ..          PM(i) =e= ER * pwm(i) * (1 + tm(i)) ;
-eq_armington(i) ..   Q(i)  =e= a_m(i) * (delta_m(i) * M(i)**rho_m(i)
-                                       + (1 - delta_m(i)) * D(i)**rho_m(i))**(1 / rho_m(i)) ;
-eq_m_ratio(i) ..     M(i)  =e= D(i) * ((delta_m(i) / (1 - delta_m(i))) * (PD(i) / PM(i)))**sigma_m(i) ;
-eq_pq(i) ..          PQ(i) * Q(i) =e= PD(i) * D(i) + PM(i) * M(i) ;
+eq_pm(i) ..                 PM(i) =e= ER * pwm(i) * (1 + tm(i)) ;
+eq_armington(i)$has_m(i) .. Q(i)  =e= a_m(i) * (delta_m(i) * M(i)**rho_m(i)
+                                              + (1 - delta_m(i)) * D(i)**rho_m(i))**(1 / rho_m(i)) ;
+eq_no_m(i)$(not has_m(i)) .. Q(i) =e= D(i) ;
+eq_m_ratio(i)$has_m(i) ..   M(i)  =e= D(i) * ((delta_m(i) / (1 - delta_m(i))) * (PD(i) / PM(i)))**sigma_m(i) ;
+eq_pq(i) ..                 PQ(i) * Q(i) =e= PD(i) * D(i) + PM(i) * M(i) ;
 
 * Exports (CET)
-eq_pe(i) ..          PE(i) =e= ER * pwe(i) ;
-eq_cet(i) ..         X(i)  =e= a_e(i) * (delta_e(i) * E(i)**rho_e(i)
-                                       + (1 - delta_e(i)) * D(i)**rho_e(i))**(1 / rho_e(i)) ;
-eq_e_ratio(i) ..     E(i)  =e= D(i) * (((1 - delta_e(i)) / delta_e(i)) * (PE(i) / PD(i)))**sigma_e(i) ;
-eq_px_rev(i) ..      PX(i) * X(i) =e= PD(i) * D(i) + PE(i) * E(i) ;
+eq_pe(i) ..                 PE(i) =e= ER * pwe(i) ;
+eq_cet(i)$has_e(i) ..       X(i)  =e= a_e(i) * (delta_e(i) * E(i)**rho_e(i)
+                                              + (1 - delta_e(i)) * D(i)**rho_e(i))**(1 / rho_e(i)) ;
+eq_no_e(i)$(not has_e(i)) .. X(i) =e= D(i) ;
+eq_e_ratio(i)$has_e(i) ..   E(i)  =e= D(i) * (((1 - delta_e(i)) / delta_e(i)) * (PE(i) / PD(i)))**sigma_e(i) ;
+eq_px_rev(i) ..             PX(i) * X(i) =e= PD(i) * D(i) + PE(i) * E(i) ;
 
 * Household
 eq_yh ..             YH =e= sum(f, W(f) * FS(f)) ;
 eq_yd ..             YD =e= (1 - ty) * YH ;
 eq_sh ..             SH =e= mps * YD ;
-eq_c(i) ..           PQ(i) * C(i) =e= beta_c(i) * (YD - SH) ;
+eq_c(i)$has_c(i) ..  PQ(i) * C(i) =e= beta_c(i) * (YD - SH) ;
 
 * Government
-eq_yg ..             YG =e= sum(i, tm(i) * ER * pwm(i) * M(i)) + ty * YH ;
+eq_yg ..             YG =e= sum(i$has_m(i), tm(i) * ER * pwm(i) * M(i)) + ty * YH ;
 eq_sg ..             SG =e= YG - sum(i, PQ(i) * G(i)) ;
 
 * Investment and savings
-eq_stot ..           S_TOT =e= SH + SG + ER * FSAV ;
-eq_si ..             I_TOT =e= S_TOT + WALRAS ;
-eq_inv(i) ..         PQ(i) * INV(i) =e= beta_inv(i) * I_TOT ;
+eq_stot ..               S_TOT =e= SH + SG + ER * FSAV ;
+eq_si ..                 I_TOT =e= S_TOT + WALRAS ;
+eq_inv(i)$has_inv(i) ..  PQ(i) * INV(i) =e= beta_inv(i) * I_TOT ;
 
 * Trade balance
-eq_bop ..            sum(i, pwm(i) * M(i)) =e= sum(i, pwe(i) * E(i)) + FSAV ;
+eq_bop ..            sum(i$has_m(i), pwm(i) * M(i)) =e= sum(i$has_e(i), pwe(i) * E(i)) + FSAV ;
 
 * Market clearing
 eq_mkt_q(i) ..       Q(i) =e= sum(j, io(i,j) * X(j)) + C(i) + G(i) + INV(i) ;
-eq_mkt_f(f) ..       sum(i, FD(f,i)) =e= FS(f) ;
+eq_mkt_f(f) ..       sum(i$has_f(f,i), FD(f,i)) =e= FS(f) ;
 
 * Price index as numeraire
 eq_cpi ..            CPI =e= sum(i, cwts(i) * PQ(i)) ;
@@ -520,13 +543,8 @@ Model small_cge / all / ;
 * 7. Starting values, bounds and closure rules
 X.l(i)    = X0(i) ;     X.lo(i)    = 1e-6 ;
 VA.l(i)   = VA0(i) ;    VA.lo(i)   = 1e-6 ;
-FD.l(f,i) = FD0(f,i) ;  FD.lo(f,i) = 1e-6 ;
 D.l(i)    = D0(i) ;     D.lo(i)    = 1e-6 ;
-M.l(i)    = M0(i) ;     M.lo(i)    = 1e-6 ;
-E.l(i)    = E0(i) ;     E.lo(i)    = 1e-6 ;
 Q.l(i)    = Q0(i) ;     Q.lo(i)    = 1e-6 ;
-C.l(i)    = C0(i) ;     C.lo(i)    = 1e-6 ;
-INV.l(i)  = INV0(i) ;   INV.lo(i)  = 1e-6 ;
 PX.l(i)   = PX0(i) ;    PX.lo(i)   = 1e-6 ;
 PVA.l(i)  = PVA0(i) ;   PVA.lo(i)  = 1e-6 ;
 PD.l(i)   = PD0(i) ;    PD.lo(i)   = 1e-6 ;
@@ -535,6 +553,19 @@ PE.l(i)   = PE0(i) ;    PE.lo(i)   = 1e-6 ;
 PQ.l(i)   = PQ0(i) ;    PQ.lo(i)   = 1e-6 ;
 W.l(f)    = W0(f) ;     W.lo(f)    = 1e-6 ;
 ER.l      = ER0 ;       ER.lo      = 1e-6 ;
+
+* Active flows get positive lower bounds; zero flows are fixed at 0 to keep the system square
+FD.l(f,i)$has_f(f,i)       = FD0(f,i) ;  FD.lo(f,i)$has_f(f,i)       = 1e-6 ;
+FD.fx(f,i)$(not has_f(f,i)) = 0 ;
+M.l(i)$has_m(i)            = M0(i) ;     M.lo(i)$has_m(i)            = 1e-6 ;
+M.fx(i)$(not has_m(i))     = 0 ;
+E.l(i)$has_e(i)            = E0(i) ;     E.lo(i)$has_e(i)            = 1e-6 ;
+E.fx(i)$(not has_e(i))     = 0 ;
+C.l(i)$has_c(i)            = C0(i) ;     C.lo(i)$has_c(i)            = 1e-6 ;
+C.fx(i)$(not has_c(i))     = 0 ;
+INV.l(i)$has_inv(i)        = INV0(i) ;   INV.lo(i)$has_inv(i)        = 1e-6 ;
+INV.fx(i)$(not has_inv(i)) = 0 ;
+
 YH.l      = YH0 ;
 YD.l      = YD0 ;
 SH.l      = SH0 ;
@@ -624,21 +655,21 @@ SG.l     = SG0 ;     S_TOT.l  = STOT0 ;   I_TOT.l   = ITOT0 ;
 WALRAS.l = 0 ;
 
 * 9. Policy scenarios in a loop
-Set item reporting rows
-   / real_gdp, welfare_ev,
-     out_agr, out_mfg, out_srv,
-     imp_agr, imp_mfg, imp_srv,
-     exp_agr, exp_mfg, exp_srv,
-     w_lab, w_cap, er,
-     gov_rev, real_inv / ;
+Sets
+   m_item  macro indicators
+           / real_gdp, welfare_ev, er, gov_rev, real_inv /
+   s_item  sector indicators
+           / output, imports, exports /
+   fcol    fiscal summary columns
+           / gov_rev, gov_sav, ty_pct / ;
 
-Set fcol fiscal summary columns
-   / gov_rev, gov_sav, ty_pct / ;
-
-Parameter
-   results(item,scen)  percentage changes to base
-   fiscal(scen,fcol)   government budget levels in each scenario
-   walras_chk(scen)    Walras law residual in each scenario ;
+Parameters
+   macro_res(m_item,scen)  macro percentage changes to base
+   sec_res(i,s_item,scen)  sector percentage changes to base
+   fac_res(f,scen)         factor price percentage changes to base
+   pq_res(i,scen)          composite commodity prices (base = 1)
+   fiscal(scen,fcol)       government budget levels in each scenario
+   walras_chk(scen)        Walras law residual in each scenario ;
 
 Scalars rgdp, ev_pct, rinv, rinv0 ;
 rinv0 = sum(i, PQ0(i) * INV0(i)) ;
@@ -658,25 +689,21 @@ Loop(scen,
    abort$(abs(WALRAS.l) > 1e-7) 'Walras law failed in scenario', WALRAS.l ;
 
    rgdp   = sum(i, PQ0(i)*(C.l(i) + G.l(i) + INV.l(i)) + PE0(i)*E.l(i) - ER0*pwm(i)*M.l(i)) ;
-   ev_pct = 100 * (prod(i, (C.l(i) / C0(i))**beta_c(i)) - 1) ;
+   ev_pct = 100 * (prod(i$has_c(i), (C.l(i) / C0(i))**beta_c(i)) - 1) ;
    rinv   = sum(i, PQ0(i) * INV.l(i)) ;
 
-   results('real_gdp',   scen) = 100 * (rgdp / GDP0 - 1) ;
-   results('welfare_ev', scen) = ev_pct ;
-   results('out_agr',    scen) = 100 * (X.l('agr') / X0('agr') - 1) ;
-   results('out_mfg',    scen) = 100 * (X.l('mfg') / X0('mfg') - 1) ;
-   results('out_srv',    scen) = 100 * (X.l('srv') / X0('srv') - 1) ;
-   results('imp_agr',    scen) = 100 * (M.l('agr') / M0('agr') - 1) ;
-   results('imp_mfg',    scen) = 100 * (M.l('mfg') / M0('mfg') - 1) ;
-   results('imp_srv',    scen) = 100 * (M.l('srv') / M0('srv') - 1) ;
-   results('exp_agr',    scen) = 100 * (E.l('agr') / E0('agr') - 1) ;
-   results('exp_mfg',    scen) = 100 * (E.l('mfg') / E0('mfg') - 1) ;
-   results('exp_srv',    scen) = 100 * (E.l('srv') / E0('srv') - 1) ;
-   results('w_lab',      scen) = 100 * (W.l('lab') / W0('lab') - 1) ;
-   results('w_cap',      scen) = 100 * (W.l('cap') / W0('cap') - 1) ;
-   results('er',         scen) = 100 * (ER.l / ER0 - 1) ;
-   results('gov_rev',    scen) = 100 * (YG.l / YG0 - 1) ;
-   results('real_inv',   scen) = 100 * (rinv / rinv0 - 1) ;
+   macro_res('real_gdp',   scen) = 100 * (rgdp / GDP0 - 1) ;
+   macro_res('welfare_ev', scen) = ev_pct ;
+   macro_res('er',         scen) = 100 * (ER.l / ER0 - 1) ;
+   macro_res('gov_rev',    scen) = 100 * (YG.l / YG0 - 1) ;
+   macro_res('real_inv',   scen) = 100 * (rinv / rinv0 - 1) ;
+
+   sec_res(i, 'output',  scen)          = 100 * (X.l(i) / X0(i) - 1) ;
+   sec_res(i, 'imports', scen)$has_m(i) = 100 * (M.l(i) / M0(i) - 1) ;
+   sec_res(i, 'exports', scen)$has_e(i) = 100 * (E.l(i) / E0(i) - 1) ;
+
+   fac_res(f, scen) = 100 * (W.l(f) / W0(f) - 1) ;
+   pq_res(i, scen)  = PQ.l(i) ;
 
    fiscal(scen, 'gov_rev') = YG.l ;
    fiscal(scen, 'gov_sav') = SG.l ;
@@ -684,15 +711,27 @@ Loop(scen,
    walras_chk(scen)        = abs(WALRAS.l) ;
 ) ;
 
-option results:4, fiscal:4 ;
-Display base_err, walras_base, hom_price_err, hom_qty_err, results, fiscal, walras_chk ;
+option macro_res:4, sec_res:4, fac_res:4, pq_res:4, fiscal:4 ;
+Display base_err, walras_base, hom_price_err, hom_qty_err,
+        macro_res, sec_res, fac_res, pq_res, fiscal, walras_chk ;
 
 File csv / 'cge_results.csv' / ;
 csv.pc = 5 ;
 csv.nd = 6 ;
-put csv 'indicator', 'tar_tax', 'tar_sav' / ;
-Loop(item,
-   put csv item.tl, results(item,'tar_tax'), results(item,'tar_sav') / ;
+put csv 'group', 'name', 'indicator', 'tar_tax', 'tar_sav' / ;
+Loop(m_item,
+   put csv 'macro', '', m_item.tl, macro_res(m_item,'tar_tax'), macro_res(m_item,'tar_sav') / ;
+) ;
+Loop(f,
+   put csv 'factor', f.tl, 'price', fac_res(f,'tar_tax'), fac_res(f,'tar_sav') / ;
+) ;
+Loop((i,s_item)$(sameas(s_item,'output')
+                 or (sameas(s_item,'imports') and has_m(i))
+                 or (sameas(s_item,'exports') and has_e(i))),
+   put csv 'sector', i.tl, s_item.tl, sec_res(i,s_item,'tar_tax'), sec_res(i,s_item,'tar_sav') / ;
+) ;
+Loop(i,
+   put csv 'price_level', i.tl, 'pq', pq_res(i,'tar_tax'), pq_res(i,'tar_sav') / ;
 ) ;
 putclose csv ;
 ```
@@ -706,27 +745,53 @@ opengams run small_cge.gms
 At the end of the listing, `Display` prints the results tables (and writes `cge_results.csv` to the same folder):
 
 ```text
+----    469 PARAMETER macro_res  macro percentage changes to base
+
                tar_tax     tar_sav
 
 real_gdp        0.4609      0.3624
 welfare_ev     -0.3934      4.9245
-out_agr         5.7418      6.9678
-out_mfg        -2.5175     -5.4181
-out_srv        -0.3693      1.3902
-imp_agr         1.9274      4.5463
-imp_mfg        20.4934     17.4518
-imp_srv        -8.5653     -6.5233
-exp_agr        17.1482     17.8161
-exp_mfg        12.9469      9.2959
-exp_srv         6.6541      8.1487
-w_lab           5.4786      5.9868
-w_cap           4.0872      3.3872
 er              8.5111      8.2869
 gov_rev         1.2837    -21.3455
 real_inv        3.7920    -16.4573
 ```
 
 ```text
+----    469 PARAMETER sec_res  sector percentage changes to base
+
+                tar_tax     tar_sav
+
+agr.output       5.7418      6.9678
+agr.imports      1.9274      4.5463
+agr.exports     17.1482     17.8161
+mfg.output      -2.5175     -5.4181
+mfg.imports     20.4934     17.4518
+mfg.exports     12.9469      9.2959
+srv.output      -0.3693      1.3902
+srv.imports     -8.5653     -6.5233
+srv.exports      6.6541      8.1487
+```
+
+```text
+----    469 PARAMETER fac_res  factor price percentage changes to base
+
+        tar_tax     tar_sav
+
+lab      5.4786      5.9868
+cap      4.0872      3.3872
+
+
+----    469 PARAMETER pq_res  composite commodity prices ( base = 1 )
+
+        tar_tax     tar_sav
+
+agr      0.9954      0.9968
+mfg      0.9668      0.9657
+srv      1.0355      1.0359
+
+
+----    469 PARAMETER fiscal  government budget levels in each scenario
+
             gov_rev     gov_sav      ty_pct
 
 tar_tax    141.7972     20.0000     19.3138
@@ -741,12 +806,12 @@ Without optional packages, OpenGAMS solves `small_cge` with its built-in `mcp` s
 
 ### Economic mechanism
 
-- **Imports and the exchange rate.** Removing the `20%` manufacturing tariff cuts the domestic price of imported manufactures, so `imp_mfg` jumps (`+20.49%` in `tar_tax`, `+17.45%` in `tar_sav`). Because foreign saving `FSAV` is fixed, the extra imports must be paid for by higher exports: the exchange rate depreciates (`+8.51%` and `+8.29%`), raising export prices in domestic currency and lifting exports across all three sectors. Services had no tariff (`0%`), so depreciation makes imported services more expensive and `imp_srv` falls (`-8.57%` and `-6.52%`).
-- **Sector output and factor prices.** Manufacturing loses its protection and contracts (`-2.52%` and `-5.42%`), releasing capital and labor. Agriculture — which is labor-intensive and export-oriented — expands (`+5.74%` and `+6.97%`). Both factor prices rise relative to the CPI because eliminating tariffs lowers the consumer price of imported goods (`PQ('mfg')` falls from `1.000` to `0.967` in `tar_tax` and `0.966` in `tar_sav`). Wages (`+5.48%` and `+5.99%`) rise more than capital rentals (`+4.09%` and `+3.39%`) because the expanding sector is labor-intensive and the contracting sector is capital-intensive.
+- **Imports and the exchange rate.** Removing the `20%` manufacturing tariff cuts the domestic price of imported manufactures, so `mfg.imports` jumps (`+20.49%` in `tar_tax`, `+17.45%` in `tar_sav`). Because foreign saving `FSAV` is fixed, the extra imports must be paid for by higher exports: the exchange rate depreciates (`+8.51%` and `+8.29%`), raising export prices in domestic currency and lifting exports across all three sectors. Services had no tariff (`0%`), so depreciation makes imported services more expensive and `srv.imports` falls (`-8.57%` and `-6.52%`).
+- **Sector output and factor prices.** Manufacturing loses its protection and contracts (`-2.52%` and `-5.42%`), releasing capital and labor. Agriculture — which is labor-intensive and export-oriented — expands (`+5.74%` and `+6.97%`). Both factor prices rise relative to the CPI because eliminating tariffs lowers the consumer price of imported goods (`pq_res` for `mfg` falls from `1.0000` to `0.9668` in `tar_tax` and `0.9657` in `tar_sav`). Wages (`+5.48%` and `+5.99%`) rise more than capital rentals (`+4.09%` and `+3.39%`) because the expanding sector is labor-intensive and the contracting sector is capital-intensive.
 - **Real GDP.** Removing tariff distortions raises real GDP in both scenarios (`+0.46%` in `tar_tax`, `+0.36%` in `tar_sav`).
 - **Why welfare (EV) and investment move in opposite directions across closures.** Equivalent variation measures only current household consumption, not investment.
-  - In **`tar_tax`**, the income tax rate rises from `15.00%` to `19.31%` to keep government saving fixed at `20.00` and pay for fixed real government consumption (which is mostly services, whose composite price rises to `1.035`). Nominal government revenue rises `+1.28%` (`141.80`). Because investment consists largely of manufacturing (`120` of `135`), cheaper manufacturing goods allow roughly constant nominal savings to buy `+3.79%` more real investment. That shift of real resources into investment leaves current household consumption slightly lower (`welfare_ev = -0.39%`) even though real GDP rises.
-  - In **`tar_sav`**, the income tax rate stays at `15.00%`, government revenue falls `-21.35%` (to `110.12`) and government saving drops from `+20.00` to `-11.70` (a budget deficit). Under the savings-driven closure, lower total saving cuts real investment by `-16.46%` (hitting manufacturing even harder: `-5.42%`). Households keep the tax cut and spend it on current consumption, pushing `welfare_ev` up to `+4.92%`.
+  - In **`tar_tax`**, the income tax rate rises from `15.00%` to `19.31%` to keep government saving fixed at `20.00` and pay for fixed real government consumption (which is mostly services, whose composite price `pq_res` rises to `1.0355`). Nominal government revenue rises `+1.28%` (`141.80`). Because investment consists largely of manufacturing (`120` of `135`), cheaper manufacturing goods allow roughly constant nominal savings to buy `+3.79%` more real investment. That shift of real resources into investment leaves current household consumption slightly lower (`welfare_ev = -0.39%`) even though real GDP rises.
+  - In **`tar_sav`**, the income tax rate stays at `15.00%`, government revenue falls `-21.35%` (to `110.12`) and government saving drops from `+20.00` to `-11.70` (a budget deficit). Under the savings-driven closure, lower total saving cuts real investment by `-16.46%` (hitting manufacturing even harder: `-5.42%`). Households keep the tariff cut and spend it on current consumption, pushing `welfare_ev` up to `+4.92%`.
 
 ### What the model cannot say
 
@@ -761,26 +826,25 @@ Without optional packages, OpenGAMS solves `small_cge` with its built-in `mcp` s
 
 ### Replacing the SAM
 
-To run the model on your own country or dataset, change these parts of `small_cge.gms`:
+To run the model on your own country or dataset, change only these three parts of `small_cge.gms`:
 
 1. **Sets (`ac`, `i`, `f`)**: replace `agr, mfg, srv` with your sector names and `lab, cap` with your factor names (for example, `skilled`, `unskilled`, `cap`, `land`). Keep the macro account labels (`tm`, `ty`, `hh`, `gov`, `inv`, `row`), or update their names consistently wherever they appear in calibration.
 2. **Table `SAM(ac,acp)`**: paste your balanced SAM in the same layout (rows receive, columns pay). Keep the units readable (for example, millions or billions of currency units rather than raw single units) so prices and quantities stay within a few orders of magnitude.
-3. **Elasticities (`sigma_va`, `sigma_m`, `sigma_e`)**: supply one positive value different from `1` for every sector in `i`.
-4. **Reporting rows (`Set item` and the assignments in `Loop(scen, ...)`)**: update the `out_*`, `imp_*`, `exp_*` and `w_*` labels to match your sector and factor names.
+3. **Elasticities (`sigma_va`, `sigma_m`, `sigma_e`)**: supply positive values for every sector in `i`, with `sigma_va(i)` and `sigma_m(i)` different from `1` (because `rho = 0` at `1` in the CES formulas; `sigma_e(i) = 1` is fine).
 
-If your SAM has sectors with **zero imports** (`SAM('row',i) = 0`) or **zero exports** (`SAM(i,'row') = 0`), do not compute `tm0(i)`, Armington (`eq_armington`, `eq_m_ratio`) or CET (`eq_cet`, `eq_e_ratio`) for those sectors without guarding them with `$(M0(i) > 0)` and `$(E0(i) > 0)`; otherwise `Q(i) = D(i)` and `X(i) = D(i)` directly.
+Sectors with zero imports, zero exports, only one factor, or zero household, government or investment demand work without editing the equations or reporting block: the `has_*` subsets fix those zero flows at `0`, drop their matching equations to keep the system square, and omit zero-trade entries from `sec_res` and `cge_results.csv`.
 
 ### Common errors and what to do
 
 | Error or symptom | Cause | What to do |
 | --- | --- | --- |
 | `SAM is not balanced` (`abort$`) | A row sum does not match its column sum in `SAM` | Look at `sam_diff` in the listing to see which account is off; fix the table or balance the SAM before running |
-| Division by zero during calibration (`EvaluationError`) | An elasticity equals `1` (`rho = 0`), a sector has zero imports or exports, or a sector has zero output | Use elasticities different from `1` (e.g. `0.8` or `1.5`), and guard zero-trade sectors with `$(M0(i) > 0)` / `$(E0(i) > 0)` |
+| Division by zero during calibration (`EvaluationError`) | `sigma_va` or `sigma_m` equals `1` (making the CES exponent `rho = 0`), or a sector has zero total output or zero domestic sales (`D0 = 0`) | Keep `sigma_va` and `sigma_m` positive and different from `1` (e.g. `0.8` or `1.5`), and verify that every sector in `i` has positive value added and domestic sales |
 | `Base run failed to reproduce SAM` | A calibration formula does not match the corresponding equation, or a tax/transfer cell in the SAM was left out of an income equation | Check which variable differs in the listing (`X.l` vs `X0`, `YG.l` vs `YG0`) and compare its equation with the calibration formula |
 | `Walras law failed` (`WALRAS.l` far from zero) | A flow in the SAM is missing from one agent's budget constraint or counted twice | Sum the household, government, investment and trade-balance equations on paper; every tax, transfer and factor payment must appear once as an income and once as an outlay |
-| `Price homogeneity check failed` | A nominal variable was fixed (`SG.fx` in a test that scales `CPI`) or a constant number appears in a price equation | Check that every fixed quantity is real and every fixed external flow (`FSAV`) is multiplied by `ER` |
+| `Price homogeneity check failed` | A nominal variable was fixed (`SG.fx` in a test that scales `CPI`) or a constant number appears in a price equation. In `tar_tax`, `SG` is fixed in units of the CPI, which is the numeraire, so it is fixed in real terms there | Check that every fixed quantity in the homogeneity test is real and every fixed external flow (`FSAV`) is multiplied by `ER` |
 | Model not square (`CNS` error) | Too many or too few variables fixed with `.fx` | Count fixed variables: in a closure switch, every variable you fix (`.fx`) must be paired with one you free (`.lo = -inf; .up = inf;`) |
-| `Model did not solve` (`modelStat <> 16`) | Starting values too far from the solution, a variable hit `0` inside a fractional power, or a very large shock | Keep positive lower bounds (`1e-6`), scale SAM numbers to hundreds or thousands, or install IPOPT (`pip install "opengams[ipopt]"`) for larger models |
+| `Model did not solve` (`modelStat <> 16`) | Starting values too far from the solution, a variable hit `0` inside a fractional power, or a very large shock | Keep positive lower bounds (`1e-6`) on active flows, scale SAM numbers to hundreds or thousands, or install IPOPT (`pip install "opengams[ipopt]"`) for larger models |
 
 ---
 

@@ -329,7 +329,7 @@ Usually you need not choose. OpenGAMS takes the first solver in this table that 
 | `MCP` | `mcp`, then `ipopt`. Above 500 equations: `ipopt` | |
 | `MINLP`, `MIQCP` | `minlp`; linear models are solved as `MIP` | `scip`, `bonmin` |
 
-`simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models. For binary and integer variables, `.prior = inf` relaxes the variable to continuous, as in GAMS; finite priorities are stored and displayed but ignored by the solvers.
+`simplex`, `bnb`, `auglag`, `mcp` and `minlp` are built in. For very small linear models with extreme numbers, OpenGAMS uses `simplex` or `bnb` directly. Install IPOPT for CGE models.
 
 ### If a nonlinear model does not solve
 
