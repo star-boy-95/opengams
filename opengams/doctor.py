@@ -414,14 +414,15 @@ def _check_python() -> CheckResult:
 
 
 def _check_engine() -> CheckResult:
-    from opengams._backend import select
+    from opengams._backend import select, verification_limit
 
     try:
         mode, engine = select()
     except OpenGAMSError as exc:
         return CheckResult("engine", "fail", str(exc), "", "Set OPENGAMS_BACKEND=python")
     name = f"Rust {engine.__version__}" if engine else f"Python {__version__}"
-    return CheckResult("engine", "ok", f"Engine {name} ({mode})", "", "")
+    detail = verification_limit(engine) if engine else ""
+    return CheckResult("engine", "warn" if detail else "ok", f"Engine {name} ({mode})", detail, "")
 
 
 def _check_opengams() -> CheckResult:

@@ -39,6 +39,15 @@ _SINGLE_PASS = re.compile(
 )
 
 
+def verification_limit(engine):
+    if engine.HAS_MPFR:
+        return ""
+    if sys.platform == "win32":
+        return "Windows native IPOPT unavailable and no Windows directed MPFR adapter. Use OPENGAMS_BACKEND=python."
+    library = "/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib" if sys.platform == "darwin" else "libmpfr.so.6"
+    return f"Rust nonlinear verification needs MPFR 4 ({library} missing or incompatible). Use OPENGAMS_BACKEND=python."
+
+
 def invoke(engine, payload, directory):
     # -I avoids importing code from the model directory. Use the same packages
     # as the caller, including when running from a source checkout.
@@ -57,7 +66,7 @@ def invoke(engine, payload, directory):
         raise OpenGAMSError(f"Rust worker failed: {exc}") from exc
 
 
-def run(rt, source, *, manage_targets=None):
+def run(rt, source, *, manage_targets=None, on_report=None):
     mode, engine = select()
     if engine is None:
         return None
@@ -75,7 +84,7 @@ def run(rt, source, *, manage_targets=None):
         allow_file_io=io, allow_exec=io and rt.allow_exec, solver=rt.forced_solver,
         io_root=str(Path(rt.base_dir).resolve()) if io else None,
         max_passes=None if math.isinf(rt.max_passes) else int(rt.max_passes),
-        gams_args=dict(rt.gams_args or {}), output="detailed", ipopt_tolerances=manage_targets or {},
+        gams_args=dict(rt.gams_args or {}), output="summary" if on_report else "detailed", ipopt_tolerances=manage_targets or {},
         param_overrides={
             k: [[list(key) if isinstance(key, tuple) else key, x] for key, x in v.items()]
             if isinstance(v, dict) and any(isinstance(key, tuple) for key in v) else v
@@ -91,11 +100,21 @@ def run(rt, source, *, manage_targets=None):
     from opengams._native_results import context, diagnostic
 
     out = invoke(engine, payload, rt.base_dir if io else None)
+    if on_report:
+        for report in out["solves"]:
+            on_report(report)
     if "error" in out:
         raise diagnostic(out["error"])
     if "unsupported" in out:
         if mode == "auto":
             return None
-        raise diagnostic(out["unsupported"], unsupported=True)
-    rt.ctx = context(out, rt)
+        gap = out["unsupported"]
+        if gap["message"].startswith(("IPOPT unavailable", "nonlinear verification needs system MPFR")):
+            gap["message"] = verification_limit(engine) or gap["message"]
+        raise diagnostic(gap, unsupported=True)
+    if on_report:
+        rt.ctx.log = out["log"]
+        rt.ctx.values_read = out["values_read"]
+    else:
+        rt.ctx = context(out, rt)
     return rt.ctx

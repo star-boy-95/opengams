@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from opengams import errors
-from opengams.gdx.model import EPS, FIELDS, NA, UNDF
+from opengams.gdx.model import EPS, FIELDS, NA, UNDF, fold_label
 from opengams.ir import (
     EqSense,
     EquationIR,
@@ -130,7 +130,7 @@ def context(out, rt):
         page_width=int(rt._call_option(32767, 72, 32767, "pagewidth", "pw")),
         base_dir=rt.base_dir, source=out["source"], title=s["title"], names=s["names"],
         aliases=s["aliases"], acronyms=s["acronyms"], log=s["log"], values_read=out["values_read"],
-        labels={label.lower(): label for label in s["labels"]}, options=s["options"] | s["solvers"],
+        labels={fold_label(label): label for label in s["labels"]}, options=s["options"] | s["solvers"],
         display_formats={k: tuple(v) for k, v in s["formats"].items()},
     )
     for name, data in s["sets"].items():
@@ -154,7 +154,8 @@ def context(out, rt):
                 symbol = EqSymbol(name, data["domain"], data["description"], loaded_type=data["type"])
             for attr, field, default in zip(FIELDS, symbol.fields(), data["defaults"], strict=True):
                 field.cover(number(default), ())
-                field.update(records(data[attr]))
+                for key, value in data[attr]:
+                    field[tuple(key)] = number(value)
             target[name] = symbol
     for name, data in s["models"].items():
         pairs = {}

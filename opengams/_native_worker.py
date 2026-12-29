@@ -45,7 +45,7 @@ def main():
     with os.fdopen(os.dup(1), "wb") as result:
         os.dup2(2, 1)  # Keep solver and embedded output out of the result stream.
         payload = sys.stdin.buffer.read().decode()
-        if not os.environ.get("OPENGAMS_IPOPT_LIB"):
+        if opengams_fast.HAS_MPFR and not os.environ.get("OPENGAMS_IPOPT_LIB"):
             try:
                 import opengams_ipopt
                 opengams_ipopt.preload_dependencies()

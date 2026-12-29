@@ -212,10 +212,12 @@ def _cmd_export(args: argparse.Namespace) -> int:
         raise OpenGAMSError("export writes OGDX JSON, not binary GDX: use `opengams run --ogdx file.gdx`, or a .json name")
     overrides = _parse_param_overrides(args.param or [])
     options = _source_options(args, path)
-    program = parse_gams(read_source(str(path)), **options)
-
+    source = read_source(str(path))
     fmt = args.format.lower()
-    check_only = fmt != "json" and not _program_needs_full_execution(program)
+    # LP/MPS export inspects and executes the same parsed program. Never
+    # preprocess twice, as directives can already have performed writes.
+    program = None if fmt == "json" else parse_gams(source, **options)
+    check_only = program is not None and not _program_needs_full_execution(program)
 
     rt = GAMSRuntime(
         forced_solver=getattr(args, "solver", None),
@@ -223,7 +225,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         check_only=check_only,
         **options,
     )
-    ctx = rt.run_program(program)
+    ctx = rt.run_source(source) if program is None else rt.run_program(program)
     _validate_param_overrides(overrides, ctx)
 
     if fmt == "json":

@@ -43,6 +43,9 @@ can request symbols while servicing an embedded block. The worker owns
 the current directory, IPOPT environment and stdout redirection. MANAGE
 passes SAM convergence settings and delivers progress when the step
 returns. Custom solve callbacks and continuing runtimes require Python.
+CLI LP/MPS export uses Python's parsed program to determine whether it
+must solve first. It executes that same program to avoid repeating any
+preprocessor commands. CLI run, check and JSON export use the dispatcher.
 
 ## Building and verification
 
@@ -54,8 +57,9 @@ The CI targets are glibc 2.28 on x86-64 and AArch64, macOS 14 on ARM64,
 and Windows x64 with MSVC. A single cp310-abi3 wheel serves standard
 CPython 3.10 and later on each target.
 
-Linux loads system libmpfr.so.6. Apple Silicon uses Homebrew's
-/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib (`brew install mpfr`).
+Linux loads system libmpfr.so.6. Apple Silicon can use an existing
+/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib. The wheel does not install
+Homebrew. Without that library, use Python for nonlinear solves.
 Both have the LP64 layout expected by the native adapter. Windows has
 a different long width and no compatible adapter here. It can use the
 rational linear verifier, but must decline nonlinear solves requiring

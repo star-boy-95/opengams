@@ -42,9 +42,11 @@ from opengams.gdx.model import fold_label
 from opengams.ir import (
     NO_OBJECTIVE_TYPES,
     EqSense,
+    ModelStatus,
     OptimizationProblem,
     ProblemType,
     SolveResult,
+    SolveStatus,
     accurate_residual,
     constant_objective,
     verify_primal_feasibility,
@@ -1418,12 +1420,11 @@ def _execute_step(
                 subject = "On the last solve of this model, the solver"
         return f"{heading}\n{subject} {reports[id(solve)]}"
 
-    def _started(problem: OptimizationProblem) -> Optional[str]:
+    def _started(model: str, year: Optional[str]) -> None:
         nonlocal solve_counter, year_counter
         solve_counter += 1
         if threading.get_ident() != thread:
-            background.add(problem.model_name)
-        year = infer_solve_year(problem)
+            background.add(model)
         if year is not None and year not in seen_years:
             seen_years.add(year)
             year_counter += 1
@@ -1442,20 +1443,19 @@ def _execute_step(
                 step_index=step_index,
                 total_steps=total_steps,
                 year=year,
-                model_name=problem.model_name,
+                model_name=model,
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct,
-                message=f"[{step_name}] Solving {problem.model_name}" + (f" (year {year})" if year else ""),
+                message=f"[{step_name}] Solving {model}" + (f" (year {year})" if year else ""),
                 status="running",
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
         )
 
-        return year
-
     def _solve_hook(problem: OptimizationProblem, solver_pref: Optional[str]) -> SolveResult:
-        year = _started(problem)
+        year = infer_solve_year(problem)
+        _started(problem.model_name, year)
         is_sam_bal = _is_sam_balancing_problem(step_name, problem)
         effective_problem = (
             _with_tight_sam_options(
@@ -1521,10 +1521,10 @@ def _execute_step(
         if not _evaluate_record(summary)[0]:
             reports[id(summary)] = _solver_report(problem, other if other is not None else res, own_sam)
 
-        _completed(problem, res, year)
+        _completed(problem.model_name, res.model_status.name, year)
         return res
 
-    def _completed(problem: OptimizationProblem, res: SolveResult, year: Optional[str]) -> None:
+    def _completed(model: str, status: str, year: Optional[str]) -> None:
         done_frac = 0.5
         if expected_years and year_counter > 0:
             done_frac = min(0.99, year_counter / expected_years)
@@ -1538,19 +1538,36 @@ def _execute_step(
                 step_index=step_index,
                 total_steps=total_steps,
                 year=year,
-                model_name=problem.model_name,
+                model_name=model,
                 solve_index=solve_counter,
                 total_years=expected_years,
                 pct=pct_done,
                 message=(
-                    f"[{step_name}] Solved {problem.model_name}"
+                    f"[{step_name}] Solved {model}"
                     + (f" ({year})" if year else "")
-                    + f": {res.model_status.name}"
+                    + f": {status}"
                 ),
-                status=res.model_status.name,
+                status=status,
                 elapsed_seconds=time.perf_counter() - run_started_perf,
             ),
         )
+
+    def native_report(summary: dict[str, Any]) -> None:
+        # Keep the engine's residuals measured against the original rows.
+        model, year = summary["model_name"], summary["year"]
+        _started(model, year)
+        summary.update(
+            model_status=ModelStatus(summary["model_status_code"]).name,
+            solve_status=SolveStatus(summary["solve_status_code"]).name,
+            num_infes=summary["primal_violations"], step=step_name,
+            auxiliary=step_name != "data" and year is None and not model.lower().startswith("cge"),
+            message=summary.get("message", ""),
+        )
+        if not _evaluate_record(summary)[0]:
+            reports[id(summary)] = f"returned {summary['model_status']} ({summary['solve_status']})."
+        collected_solves.append(summary)
+        solve_summaries.append(summary)
+        _completed(model, summary["model_status"], year)
 
     def record_solve(rec: SolveRecord) -> None:
         # Async results can be collected out of order or left uncollected. Retain only summaries.
@@ -1584,18 +1601,12 @@ def _execute_step(
         ctx = None
         if custom_solve_wrapper is None and os.environ.get("OPENGAMS_BACKEND", "").strip().lower() == "rust":
             targets = ("*",) if step_name == "data" else ("hpd", "sam", "sambal", "sam_balance")
-            ctx = run(rt, source, manage_targets={
+            ctx = run(rt, source, on_report=native_report, manage_targets={
                 name: {"tol": project.sam_tol, "constr_viol_tol": project.sam_constr_viol_tol}
                 for name in targets
             })
         if ctx is None:
             ctx = rt.run_source(source)
-        else:
-            for rec in ctx.solves:
-                year = _started(rec.problem)
-                record_solve(rec)
-                _completed(rec.problem, rec.result, year)
-            ctx.solves.clear()
     except BaseException as exc:
         wall = time.perf_counter() - step_started
         if isinstance(exc, EvaluationError):

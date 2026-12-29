@@ -14,8 +14,9 @@ impl Host for Bridge {
     ) -> Result<Value, String> {
         let mut message = request.to_string();
         loop {
-            let response: String = Python::attach(|py| self.0.call1(py, (message,))?.extract::<String>(py))
-                .map_err(|e| e.to_string())?;
+            let response: String =
+                Python::attach(|py| self.0.call1(py, (message,))?.extract::<String>(py))
+                    .map_err(|e| e.to_string())?;
             let reply: Value = serde_json::from_str(&response).map_err(|e| e.to_string())?;
             let Some(name) = reply["get"].as_str() else {
                 return Ok(reply);

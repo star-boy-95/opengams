@@ -50,6 +50,18 @@ class Selection(unittest.TestCase):
                 with backend("rust"), self.assertRaisesRegex(OpenGAMSError, "incompatible"):
                     _backend.select()
 
+    def test_platform_verification_limits(self):
+        engine = SimpleNamespace(HAS_MPFR=False, __version__=opengams.__version__)
+        with patch.object(_backend, "select", return_value=("rust", engine)):
+            for system, missing in (("darwin", "libmpfr.6.dylib"), ("win32", "Windows native IPOPT"),
+                                    ("linux", "libmpfr.so.6")):
+                with patch.object(sys, "platform", system):
+                    self.assertIn(missing, _check_engine().detail)
+                    with patch.object(_backend, "invoke", return_value={
+                        "unsupported": dict(DIAGNOSTIC, message="IPOPT unavailable")
+                    }), self.assertRaisesRegex(NotSupportedError, "OPENGAMS_BACKEND=python"):
+                        opengams.run_gams(LP)
+
     def test_only_explicit_gap_can_retry(self):
         source = "scalar x /17/;"
         with patch.object(_backend, "select", return_value=("auto", object())), patch.object(_backend, "invoke") as call:
@@ -89,6 +101,46 @@ class Native(unittest.TestCase):
         mode = backend("rust")
         mode.start()
         self.addCleanup(mode.stop)
+
+    def test_auto_pure_job_uses_native(self):
+        with backend("auto"), patch("opengams.lang.runtime.parse_gams", side_effect=AssertionError):
+            ctx = opengams.run_gams("set i /One,Two/; parameter p(i); p(i)=ord(i); display i,p;")
+        self.assertEqual(ctx.spell(("one",)), ("One",))
+        self.assertEqual(ctx.displays[1].data, {("one",): 1, ("two",): 2})
+
+    def test_label_spelling_and_special_values(self):
+        ctx = opengams.run_gams("set i /'Ä','ä'/; variable x(i); x.l('Ä')=inf; display x.l;")
+        self.assertEqual(list(ctx.labels.values()), ["Ä", "ä"])
+        self.assertTrue(ctx.vars["x"].level.special)
+        self.assertEqual(ctx.displays[0].data[("Ä",)], float("inf"))
+
+    def test_manage_preserves_completed_reports_on_failure(self):
+        reports = []
+        rt = opengams.GAMSRuntime(allow_exec=True, record_solve=lambda _: self.fail("unexpected callback"))
+        with self.assertRaises(EvaluationError):
+            _backend.run(rt, LP + " abort 'stop';", manage_targets={}, on_report=reports.append)
+        self.assertEqual([r["objective_value"] for r in reports], [3])
+
+    def test_nonlinear_rows_and_indexed_overrides(self):
+        src = ("set i /a,b/; parameter p(i) /a 2,b 3/; variable x(i),z; equation cost;"
+               "cost.. z=e=sum(i,p(i)*sqr(x(i))); model m/all/; solve m using nlp min z;")
+        ctx = opengams.run_gams(src, param_overrides={"p": {("a",): 4}}, check_only=True)
+        row = ctx.solves[0].problem.equations[0]
+        self.assertFalse(row.is_linear)
+        self.assertEqual(row.eval_residual([7, 1, 1])[0], 0)
+        self.assertIn("sqr", opengams.generate_listing(ctx))
+
+    def test_cli_json_export_preprocesses_once(self):
+        from opengams.cli import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            model = root / "example.gms"
+            model.write_text("$echo once >> calls.txt\nscalar a /2/;")
+            with patch("opengams.cli.parse_gams", side_effect=AssertionError):
+                self.assertEqual(main(["export", str(model), "--format", "json", "-o", str(root / "out.json")]), 0)
+            self.assertEqual((root / "calls.txt").read_text().splitlines(), ["once"])
+            self.assertTrue(json.loads((root / "out.json").read_text()))
 
     def test_doctor_and_studio(self):
         self.assertIn(f"Rust {opengams.__version__}", _check_engine().summary)
