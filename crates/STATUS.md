@@ -15,7 +15,7 @@ have identical pre-solve snapshots. 3,765 match through termination,
 including 1,464 matching refusals. The group has 159 differences. The
 latest test replay reached 6,210 matching pre-solve states in 6,210
 comparable programs. The 6,491 matching test successes took 50.51 s
-Python and 45.81 s Rust after planning symbolic sums in join order.
+Python and 47.73 s Rust after planning symbolic sums in join order.
 63 public programs ran through successfully, another 114 refusals matched,
 and 22 reference jobs timed out. No elapsed time for declined programs
 can support a speed claim. The 63 matching public successes took 31.49 s
@@ -203,21 +203,20 @@ inputs do not affect the independent verifier's tolerances.
 
 The current reference includes observed solve clock readings. The four
 independent replays now match the complete state before the first solve.
-The third and fourth cover 37 solves apiece. The third matches in full.
+The third and fourth cover 37 solves apiece. The first and third match in full.
 
 | Invocation | Python s | Rust s | Outstanding comparisons |
 | --- | ---: | ---: | --- |
-| 1 | 8.90 | 16.34 | All solves and symbols now agree exactly. One log path and ZIP header times in two workbooks differ in the original capture. |
+| 1 | 8.67 | 16.73 | All solve vectors, all symbols, the log and all 16 files match, including two workbooks. |
 | 2 | 152.73 | 176.60 partial | Rust records the first failed NLP and the next optimum, then cannot enclose an original residual in the third attempt. |
 | 3 | 133.02 | 77.41 | Bitwise equal, including the 37 complete solve records, all symbols, displays, log and hashes of both compressed GDX files. |
 | 4 | 138.81 | 79.68 | All 37 solves run. 107 primal entries differ at relative tolerance, all by less than 1e-10 in absolute terms. Some final symbols differ. |
 
 These are separate replays of captured inputs, with clock readings treated
 as external inputs. They do not measure an integrated Rust workflow.
-Invocation 1 includes pairwise reductions and the tighter MANAGE tolerances. Invocations 3 and 4 include
+Invocation 1 uses the controlled scratch and archive inputs, pairwise reductions and the tighter MANAGE solver tolerances. It still runs slower than Python. Invocations 3 and 4 include
 single-use solver notices, zlib, per-job scratch and scanner ordering in
 the embedded host. Invocation 2 reached a third NLP candidate after the
-recorded replay. It now needs local optimality checks on weak curvature
-directions and two nearby starts. Refresh the private replays with the
+recorded replay. All three sets of solver residuals and derivatives match at the initial and final Python points. Local optimality checks are still needed on weak curvature directions and two nearby starts. Refresh the private replays with the
 controlled file inputs, compare the symbolic join order and continue built-in solver
 dispatch and the steel MCP.

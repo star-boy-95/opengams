@@ -8,7 +8,7 @@
 | public | 304 | 177 | 58 | 69 | 125/130 |
 | random | 5000 | 3765 | 159 | 1076 | 5000/5000 |
 | steel | 1 | 0 | 0 | 1 | 1/1 |
-| manage | 4 | 1 | 2 | 1 | 4/4 |
+| manage | 4 | 2 | 1 | 1 | 4/4 |
 
 The last column counts identical states immediately before the first
 solve, over jobs where both runs supplied that snapshot. It includes
