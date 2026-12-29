@@ -432,6 +432,8 @@ impl Runtime<'_> {
             }
             let mut dropped = 0;
             let mut kept = Vec::new();
+            let singleton = hosted && self.sets.get(&name).is_some_and(|s| s.singleton);
+            let mut candidates = Vec::new();
             for (key, value) in symbol.records {
                 let mut k = Vec::with_capacity(key.len());
                 let mut start = 0;
@@ -484,8 +486,21 @@ impl Runtime<'_> {
                     if hosted {
                         for (id, &foreign) in k.iter_mut().zip(&key) {
                             if *id == u32::MAX {
-                                *id = next_labels.to_mut().intern(&labels[foreign as usize]);
-                                map[foreign as usize] = Some(*id);
+                                // Rank new labels provisionally for singleton
+                                // selection. A losing key must not introduce
+                                // labels into the program or subsequent loads.
+                                let slot = &mut map[foreign as usize];
+                                *id = if let Some(known) = *slot {
+                                    known
+                                } else if singleton {
+                                    let rank = next_labels.spelling.len() + candidates.len();
+                                    candidates.push(foreign);
+                                    u32::try_from(rank)
+                                        .map_err(|_| err("Too many labels".into()))?
+                                } else {
+                                    next_labels.to_mut().intern(&labels[foreign as usize])
+                                };
+                                *slot = Some(*id);
                             }
                         }
                     }
@@ -527,6 +542,23 @@ impl Runtime<'_> {
                         kept.retain(|(k, _)| k == &first);
                         members.retain(|k| k == &first);
                         replace |= !kept.is_empty();
+                    }
+                }
+                if !candidates.is_empty() {
+                    for &foreign in &candidates {
+                        map[foreign as usize] = None;
+                    }
+                    let base = next_labels.spelling.len();
+                    for (key, _) in &mut kept {
+                        members.remove(key);
+                        for id in &mut *key {
+                            if let Some(index) = (*id as usize).checked_sub(base) {
+                                let foreign = candidates[index] as usize;
+                                *id = next_labels.to_mut().intern(&labels[foreign]);
+                                map[foreign] = Some(*id);
+                            }
+                        }
+                        members.insert(key.clone());
                     }
                 }
                 widths.stage(self, &name, arity).map_err(err)?;
@@ -612,6 +644,46 @@ impl Runtime<'_> {
 mod tests {
     use crate::{Job, Options, run};
     use serde_json::json;
+    #[test]
+    fn singleton_selection_only_interns_the_retained_labels() {
+        use super::{Input, Kind, Runtime, Symbol, Value};
+        use crate::host::{Reply, Write};
+
+        let job = Job {
+            source: "singleton set s(*,*); parameter p(s); option strictSingleton=0;".into(),
+            ..Default::default()
+        };
+        let src = crate::source::preprocess(&job).unwrap();
+        let program = crate::parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let mut s = Symbol::new("s", Kind::Set, vec!["*".into(); 2]);
+        s.records.push((vec![1, 1], Value::Text("keep".into())));
+        s.records.push((vec![0, 1], Value::Text("drop".into())));
+        let mut p = Symbol::new("p", Kind::Parameter, vec!["*".into(); 2]);
+        p.records.push((vec![0, 1], Value::Number(1.)));
+        p.records.push((vec![1, 1], Value::Number(2.)));
+        let write = |name: &str, symbol| Write {
+            name: name.into(),
+            symbol,
+            replace: None,
+            strict: None,
+        };
+        let mut reply = Reply {
+            labels: vec!["b".into(), "a".into()],
+            writes: vec![write("p", p), write("s", s)],
+            env: Default::default(),
+            log: Vec::new(),
+        };
+        let items = reply.items();
+        rt.apply(Input::Host(&mut reply), &items, 1, "embeddedCode", "")
+            .unwrap();
+        assert_eq!(rt.labels.spelling, ["a"]);
+        assert_eq!(rt.sets["s"].elements[&vec![0, 0]], "keep");
+        assert_eq!(rt.params["p"].get(&[0, 0]), 2.);
+        assert_eq!(rt.params["p"].values.len(), 1);
+    }
+
     #[test]
     fn a_missing_indirect_load_counts_until_execerror_is_reset() {
         let tmp = crate::source::files::Scratch::default();
