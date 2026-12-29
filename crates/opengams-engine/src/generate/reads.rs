@@ -1,12 +1,22 @@
-//! Resolve parameter references against this generation's immutable store.
+//! Resolve parameter and field keys against this generation's store.
+//! Read live field values, including any pending grid collection, at use.
 //! Unsupported keys and failed membership checks go back through eval so the
 //! original diagnostic, source mode and singleton handling stay in force.
-use super::{Domain, Env, Expr, HashMap, Id, Label, Op, Reference, Result, Runtime};
+use super::{Domain, Env, Expr, HashMap, Id, Key, Label, Op, Reference, Result, Runtime};
+use crate::fields::{Fields, LEVEL, MARGINAL};
 use crate::store::{Parameter, Set};
 
+enum Source<'a> {
+    Parameter(&'a Parameter),
+    Field(&'a str, &'a Fields, usize),
+}
+
 pub(super) struct Read<'a> {
-    source: &'a Parameter,
+    source: Source<'a>,
     parts: Vec<Part<'a>>,
+    // Storage only. Every position is filled from the current frame
+    // before consulting either table.
+    key: Key,
 }
 
 enum Part<'a> {
@@ -16,19 +26,32 @@ enum Part<'a> {
 
 impl<'a> Read<'a> {
     pub(super) fn resolve(rt: &'a Runtime<'_>, r: &'a Reference) -> Option<Self> {
-        let source = rt.params.get(&r.name)?;
-        if !r.attr.is_empty()
-            || source.domain.len() != r.args.len()
+        let (source, domains) = match r.attr.as_str() {
+            "" => {
+                let p = rt.params.get(&r.name)?;
+                if rt.field(&r.name).is_some()
+                    || rt.set(&r.name).is_some()
+                    || r.args.is_empty() && rt.program.acronyms.contains(&r.name)
+                {
+                    return None;
+                }
+                (Source::Parameter(p), &p.domain)
+            }
+            "l" | "m" if !rt.put.is_file(&r.name) => {
+                let f = rt.field(&r.name)?;
+                let n = if r.attr == "l" { LEVEL } else { MARGINAL };
+                (Source::Field(&r.name, f, n), &f.domain)
+            }
+            _ => return None,
+        };
+        if domains.len() != r.args.len()
             || r.args.len() > 20
             || rt.models.list.contains_key(&r.name)
-            || rt.field(&r.name).is_some()
-            || rt.set(&r.name).is_some()
-            || r.args.is_empty() && rt.program.acronyms.contains(&r.name)
         {
             return None;
         }
         let mut parts = Vec::with_capacity(r.args.len());
-        for (&id, name) in r.args.iter().zip(&source.domain) {
+        for (&id, name) in r.args.iter().zip(domains) {
             let domain = if rt.root(name) == "*" {
                 None
             } else {
@@ -52,15 +75,28 @@ impl<'a> Read<'a> {
                 _ => return None,
             })
         }
-        Some(Self { source, parts })
+        Some(Self {
+            source,
+            key: vec![0; parts.len()],
+            parts,
+        })
     }
 
-    pub(super) fn value(&self, env: &Env) -> Option<f64> {
-        let mut key = [0; 20];
-        for (slot, part) in key.iter_mut().zip(&self.parts) {
+    pub(super) fn field(&self) -> bool {
+        matches!(self.source, Source::Field(..))
+    }
+
+    pub(super) fn value(&mut self, rt: &Runtime<'_>, env: &Env) -> Option<f64> {
+        for (slot, part) in self.key.iter_mut().zip(&self.parts) {
             *slot = part.bound(env)?;
         }
-        Some(self.source.get(&key[..self.parts.len()]))
+        let key = &self.key;
+        Some(match self.source {
+            Source::Parameter(p) => p.get(key),
+            Source::Field(name, f, n) => rt
+                .pending_fields(name, f, key)
+                .map_or_else(|| f.get(n, key), |pending| pending[n]),
+        })
     }
 }
 
@@ -81,6 +117,9 @@ pub(super) fn select<'a>(
         return None;
     };
     let read = reads.get(guard)?;
+    let Source::Parameter(source) = read.source else {
+        return None;
+    };
     let control = match rt.program.exprs[control].expr {
         Expr::Binary(Op::When, base, _) => base,
         _ => control,
@@ -121,7 +160,6 @@ pub(super) fn select<'a>(
         }
     }
     let slot = slot?;
-    let source = read.source;
     // A literal in an otherwise fixed key may prevent the standard
     // walker from indexing this table. Avoid building a large secondary
     // index just to select a few labels.
@@ -213,10 +251,12 @@ mod tests {
     #[test]
     fn resolved_keys_and_fallbacks_emit_the_same_instructions() {
         let job = Job {
-            source: "set i /a,b,c/, s(i) /a,c/; alias(i,j);
+            source: "set i /a,b,c,d,e/, s(i) /a,c/; alias(i,j);
                 parameter p(i,i) /a.a 2, a.c 3, b.a eps, c.a -4/;
                 scalar w /2/; variables z,x(i); equation e;
-                e.. z=e=sum((j,s), (p(j,s) + p('a',s)*w + p(j-1,s))*sqr(x(j)));
+                x.l('b')=2; x.l('d')=1;
+                e.. z=e=sum((j,s), (p(j,s) + p('a',s)*w + p(j-1,s))*sqr(x(j)))
+                    + sum(j$p(j,'a'),w*x(j)) + sum(j$x.l(j),x.l(j)*x(j));
                 model m/all/;"
                 .into(),
             ..Job::default()
@@ -233,7 +273,7 @@ mod tests {
             };
             if resolve {
                 b.prepare(&rt, e).unwrap();
-                assert_eq!(b.reads.len(), 3);
+                assert_eq!(b.reads.len(), 7);
             }
             let mut ops = Vec::new();
             b.expr(&rt, e.right, &Env::new(), &mut ops).unwrap();
@@ -266,6 +306,42 @@ mod tests {
             out["error"]["message"],
             "Domain violation for 'p': 'a' is not a member of set 's'"
         );
+    }
+
+    #[test]
+    fn field_guards_read_levels_and_marginals_again_on_each_solve() {
+        let v = run(&Job {
+            source: "set i /n1*n5/; alias(i,j); variables z,x(i,i),y(i,i); equation e;
+                x.l('n3','n1')=3; x.l('n1','n4')=2; x.m('n1','n4')=-4;
+                e.. z=e=sum((i,j)$x.l(i,j), (x.l(i,j)+x.m(i,j))*y(i,j));
+                model m/all/; solve m using lp min z;
+                x.l('n3','n1')=0; x.l('n1','n3')=5; x.m('n1','n4')=-2;
+                solve m using lp min z;"
+                .into(),
+            options: Options {
+                check_only: true,
+                output: Output::Detailed,
+                ..Default::default()
+            },
+        });
+        let keys = |k: usize| {
+            v["solves"][k]["columns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .skip(1)
+                .map(|pair| pair[1].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(0),
+            [
+                serde_json::json!(["n1", "n4"]),
+                serde_json::json!(["n3", "n1"])
+            ],
+            "{v}"
+        );
+        assert_eq!(keys(1), [serde_json::json!(["n1", "n3"])], "{v}");
     }
 
     #[test]

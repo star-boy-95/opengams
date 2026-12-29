@@ -346,6 +346,13 @@ impl<'a> Builder<'a> {
         }
     }
 
+    fn numeric(&mut self, rt: &Runtime<'_>, id: Id, env: &Env) -> Result<f64> {
+        match self.reads.get_mut(&id).and_then(|read| read.value(rt, env)) {
+            Some(x) => Ok(x),
+            None => rt.eval(id, env),
+        }
+    }
+
     fn expr(&mut self, rt: &Runtime<'_>, id: Id, env: &Env, ops: &mut Vec<Step>) -> Result<()> {
         let node = &rt.program.exprs[id];
         let line = node.line;
@@ -383,12 +390,7 @@ impl<'a> Builder<'a> {
                 ops.extend([Step::Number(up), Step::Number(lo)]);
                 Step::Binary(Op::Sub)
             }
-            Expr::Ref(_) => {
-                Step::Number(match self.reads.get(&id).and_then(|read| read.value(env)) {
-                    Some(x) => x,
-                    None => rt.eval(id, env)?,
-                })
-            }
+            Expr::Ref(_) => Step::Number(self.numeric(rt, id, env)?),
             expression if conditions::boolean(expression) => {
                 Step::Number(crate::arithmetic::flag(self.decision(rt, id, env, ops)?))
             }
@@ -441,8 +443,22 @@ impl<'a> Builder<'a> {
                 }
                 let mut empty = true;
                 let mut first_add = true;
+                // A sole field predicate has no sparse parameter or set
+                // driver. Keep the entire walk and test the prepared key
+                // at the same point, after all implied bindings.
+                let field = match domain.filters.as_slice() {
+                    [id] if self.reads.get(id).is_some_and(reads::Read::field) => {
+                        domain.filters.pop()
+                    }
+                    _ => None,
+                };
                 let selected = reads::select(&self.reads, rt, env, args[0], &domain);
                 let mut visit = |scope: &Env| {
+                    if let Some(id) = field
+                        && !crate::arithmetic::truth(self.numeric(rt, id, scope)?)
+                    {
+                        return Ok(());
+                    }
                     for &cond in &checks {
                         if !self.decision(rt, cond, scope, ops)? {
                             return Ok(());

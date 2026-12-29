@@ -162,11 +162,21 @@ pub(super) fn walk(
             frame.bind(b.name, Vec::with_capacity(b.set.dim), b.implied);
         }
     }
+    let mut guard = eq
+        .condition
+        .and_then(|id| match &rt.program.exprs[id].expr {
+            Expr::Ref(r) => super::reads::Read::resolve(rt, r),
+            _ => None,
+        });
     expand(&groups, &mut frame, &mut |env| {
-        if let Some(id) = eq.condition
-            && !rt.condition(id, env)?
-        {
-            return Ok(());
+        if let Some(id) = eq.condition {
+            let take = match guard.as_mut().and_then(|r| r.value(rt, env)) {
+                Some(x) => crate::arithmetic::truth(x),
+                None => rt.condition(id, env)?,
+            };
+            if !take {
+                return Ok(());
+            }
         }
         visit(env)
     })

@@ -104,9 +104,14 @@ impl Builder<'_> {
             None => (Op::Ne, id, None),
         };
         let found = if let Some(b) = b {
-            truth(binary(op, rt.eval(a, env)?, rt.eval(b, env)?, node.line)?)
+            truth(binary(
+                op,
+                self.numeric(rt, a, env)?,
+                self.numeric(rt, b, env)?,
+                node.line,
+            )?)
         } else {
-            truth(rt.eval(a, env)?)
+            truth(self.numeric(rt, a, env)?)
         };
         if !computes(rt, a) && b.is_none_or(|b| !computes(rt, b)) {
             return Ok(found);
