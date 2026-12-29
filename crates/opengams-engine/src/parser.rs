@@ -13,6 +13,7 @@ use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::lexer::{Kind, Token, lex};
 use crate::source::Source;
+use std::collections::BTreeMap;
 
 const STATEMENTS: &str = "set sets alias scalar scalars parameter parameters table variable variables free positive nonnegative negative nonpositive binary integer sos1 sos2 semicont semiint equation equations model models solve display option options loop if while for abort execute_unload execute_load execute_loaddc execute_loadpoint execute_loadhandle execute singleton acronym acronyms file files repeat break continue put puttl puttitle puthd putheader putclose putpage putclear putfmcl put_utility put_utilities embeddedcode";
 const FUNCTIONS: &str = "sum prod smin smax ncpvupow ncpvusin sigmoid exp log log10 log2 sqrt abs sqr power sin cos tan arcsin arccos arctan min max round floor ceil trunc mod sign ord card sameas diag ifthen mapval uniform uniformint normal randtriangle centropy entropy edist errorf frac fact div div0 sinh cosh tanh signpower vcpower rpower cvpower poly arctan2 gamma loggamma binomial slexp sqexp sllog10 sqlog10 slrec sqrec gyear gmonth gday ghour gminute gsecond bool_and bool_or bool_not bool_xor bool_imp bool_eqv jobstatus jobkill jobterminate sleep handlecollect handledelete handlestatus handlesubmit readycollect rel_eq rel_ne rel_gt rel_ge rel_lt rel_le";
@@ -48,6 +49,12 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         program: Program::default(),
     };
     let mut batches = source.batches.iter().enumerate().peekable();
+    // The line-oriented declaration scanner can still be in a declaration
+    // after the parser has started a new statement. Keep any extra spellings
+    // separate during parsing so they cannot shadow built-in functions.
+    let mut extra_names = BTreeMap::new();
+    let mut alias_end = 0;
+    let mut open_declaration = false;
     loop {
         while let Some(&(id, batch)) = batches.peek() {
             if !p.end() && batch.line >= p.peek().line {
@@ -74,28 +81,51 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
             continue;
         }
         let control = partial && listed("if loop while repeat for", &p.peek().text);
+        let start = p.pos;
         match p.statement() {
             Ok(stmt) => {
-                // In 0.6.3 the line-oriented declaration scanner runs
-                // independently of the parser. Without a closing semicolon
-                // it records the first executable keyword as a spelling,
-                // even though the keyword never becomes a data symbol.
-                if matches!(
+                let mut remember = |token: &Token| {
+                    let name = token.text.to_ascii_lowercase();
+                    if !p.program.names.contains_key(&name) {
+                        extra_names
+                            .entry(name)
+                            .or_insert_with(|| token.text.clone());
+                    }
+                };
+                // Alias lists stay open through newlines and closing
+                // parentheses. Scan to the first semicolon only once.
+                if matches!(stmt, Statement::Alias(..)) && !p.prev().is(";") && p.pos >= alias_end {
+                    alias_end = p.pos;
+                    for token in p.tokens[p.pos..].iter().take_while(|t| !t.is(";")) {
+                        alias_end += 1;
+                        if token.kind == Kind::Name {
+                            remember(token);
+                        }
+                    }
+                }
+                // A put statement in an unterminated declaration looks
+                // like another name and optional /data/ to the scanner.
+                let declaration = matches!(
                     stmt,
                     Statement::Declare(_)
                         | Statement::Models(_)
                         | Statement::Files(_, _)
                         | Statement::Acronyms(_, _)
-                ) && !p.prev().is(";")
+                );
+                let continued = open_declaration
+                    && matches!(stmt, Statement::Put(_))
+                    && p.tokens[start..p.pos]
+                        .iter()
+                        .filter(|t| t.is("/"))
+                        .count()
+                        .is_multiple_of(2);
+                open_declaration = (declaration || continued)
+                    && !p.prev().is(";")
                     && (p.prev().is("/") || p.prev().line != p.peek().line)
                     && p.keyword()
-                    && !listed(DECLARATIONS, &p.peek().text)
-                {
-                    let word = p.peek().text.clone();
-                    p.program
-                        .names
-                        .entry(word.to_ascii_lowercase())
-                        .or_insert(word);
+                    && !listed(DECLARATIONS, &p.peek().text);
+                if open_declaration {
+                    remember(p.peek());
                 }
                 p.program.statements.push(stmt);
             }
@@ -103,6 +133,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
             Err(e) => return Err(e),
         }
     }
+    p.program.names.extend(extra_names);
     Ok(p.program)
 }
 
@@ -966,6 +997,56 @@ mod tests {
         assert!(!program.names.contains_key("parameter"));
         assert_eq!(program.statements.len(), 6);
     }
+    #[test]
+    fn alias_scanner_keeps_identifiers_until_the_first_semicolon() {
+        let src = preprocess(&Job {
+            source: "Set I /a,b/; Alias(i,j)\nALIAS(j,k)\nScalars n, q;
+                Alias(i,m)\nn=Sum(i,1); q=sum(k,2); Display q;"
+                .into(),
+            ..Default::default()
+        })
+        .unwrap();
+        let program = parse(&src).unwrap();
+        assert_eq!(program.names["i"], "I");
+        assert_eq!(program.names["alias"], "ALIAS");
+        assert_eq!(program.names["scalars"], "Scalars");
+        assert_eq!(program.names["sum"], "Sum");
+        assert!(!program.names.contains_key("display"));
+        for stmt in &program.statements[5..7] {
+            let Statement::Assign { value, .. } = stmt else {
+                panic!()
+            };
+            assert!(matches!(&program.exprs[*value].expr, Expr::Call(name, _) if name == "sum"));
+        }
+    }
+
+    #[test]
+    fn put_statements_continue_only_an_open_declaration() {
+        for (terminator, data, put, close) in [
+            ("", "/ 'first' /", true, true),
+            (";", "/ 'first' /", false, false),
+            ("", "'first' /", true, false),
+        ] {
+            let src = preprocess(&Job {
+                source: format!(
+                    "File f /out.txt/{terminator}
+                    PUT f {data}
+                    PutClose f; display 'done';"
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+            let program = parse(&src).unwrap();
+            assert_eq!(program.names.contains_key("put"), put);
+            assert_eq!(program.names.contains_key("putclose"), close);
+            assert!(!program.names.contains_key("display"));
+            if close {
+                assert_eq!(program.names["put"], "PUT");
+                assert_eq!(program.names["putclose"], "PutClose");
+            }
+        }
+    }
+
     #[test]
     fn statements_and_precedence() {
         let src = preprocess(&Job {
