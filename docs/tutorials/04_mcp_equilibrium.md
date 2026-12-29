@@ -8,7 +8,7 @@ A **mixed complementarity problem (MCP)** describes an equilibrium without an ob
 
 The type of the equation must fit the bounds of the variable:
 
-| Variable | Use | Example |
+| Variable | Equation type | Example |
 | --- | --- | --- |
 | Lower bound only (`Positive Variable`) | `=g=` | Zero profit: cost - price >= 0 with output >= 0. Market: supply - demand >= 0 with price >= 0 |
 | Upper bound only | `=l=` | |
@@ -336,3 +336,7 @@ except ModelError as exc:
 ## 4. Larger models
 
 The built-in solver `mcp` is meant for models of up to 500 equations. For larger ones, such as national CGE models, [install IPOPT](../GETTING_STARTED.md#1-installation). OpenGAMS then uses it without a change in the model and checks the solution in the same way.
+
+---
+
+Next: [Tutorial 5, a small open-economy CGE model](05_small_cge.md)

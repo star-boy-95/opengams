@@ -30,6 +30,7 @@ EXPECTED_TUTORIAL_FILES = [
     "02_opengamspy.md",
     "03_gdx_ogdx_connect.md",
     "04_mcp_equilibrium.md",
+    "05_small_cge.md",
 ]
 
 _FENCE_RE = re.compile(
@@ -296,6 +297,45 @@ class TutorialExecutionTests(unittest.TestCase):
             self.assertGreater(len(ns["bad"]), 0)
             self.assertIn("Caught expected sense/bound mismatch:", out)
             self.assertIn("Caught expected non-square MCP error:", out)
+
+    def test_tutorial_05_small_cge_numeric_results(self) -> None:
+        blocks = extract_code_blocks(TUTORIALS_DIR / "05_small_cge.md")
+        self.assertEqual([b.lang for b in blocks], ["gams"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = run_gams(blocks[0].code, base_dir=tmp)
+            self.assertEqual(len(ctx.solves), 4)
+            for solve in ctx.solves:
+                self.assertEqual(solve.result.model_status, ModelStatus.SOLVED)
+
+            self.assertLess(ctx.params["base_err"].get(()), 1e-7)
+            self.assertLess(ctx.params["walras_base"].get(()), 1e-7)
+            self.assertLess(ctx.params["hom_price_err"].get(()), 1e-6)
+            self.assertLess(ctx.params["hom_qty_err"].get(()), 1e-6)
+
+            res = ctx.params["results"]
+            self.assertAlmostEqual(res.get(("real_gdp", "tar_tax")), 0.460865, places=5)
+            self.assertAlmostEqual(res.get(("real_gdp", "tar_sav")), 0.362431, places=5)
+            self.assertAlmostEqual(res.get(("welfare_ev", "tar_tax")), -0.393426, places=5)
+            self.assertAlmostEqual(res.get(("welfare_ev", "tar_sav")), 4.924468, places=5)
+            self.assertAlmostEqual(res.get(("imp_mfg", "tar_tax")), 20.493431, places=5)
+            self.assertAlmostEqual(res.get(("gov_rev", "tar_sav")), -21.345508, places=5)
+            self.assertAlmostEqual(res.get(("w_lab", "tar_tax")), 5.478580, places=5)
+            self.assertAlmostEqual(res.get(("w_cap", "tar_tax")), 4.087167, places=5)
+
+            fiscal = ctx.params["fiscal"]
+            self.assertAlmostEqual(fiscal.get(("tar_tax", "gov_sav")), 20.0, places=5)
+            self.assertAlmostEqual(fiscal.get(("tar_tax", "ty_pct")), 19.313793, places=5)
+            self.assertAlmostEqual(fiscal.get(("tar_sav", "gov_sav")), -11.695759, places=5)
+
+            csv_path = Path(tmp) / "cge_results.csv"
+            self.assertTrue(csv_path.is_file())
+            with csv_path.open(encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(len(rows), 16)
+            by_ind = {r["indicator"].strip(): r for r in rows}
+            self.assertAlmostEqual(float(by_ind["real_gdp"]["tar_tax"]), 0.460865, places=5)
+            self.assertAlmostEqual(float(by_ind["welfare_ev"]["tar_sav"]), 4.924468, places=5)
 
 
 if __name__ == "__main__":

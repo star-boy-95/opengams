@@ -211,7 +211,7 @@ opengams manage run ./my-manage-project --country GHA --sam ./my-manage-project/
 
 To use the workbook in every run, set `sam_file = "inputs/my_country_sam.xlsx"` in `manage.toml`. `bridge_file` names a workbook in the folder `model/reg/GHA` instead; do not set both.
 
-**For other models:** outside a project, `sam-template` writes a small form with the sheets `Accounts`, `SAM` and `Macro Metadata`, for models that read the file name in `%samFile%`. MANAGE-WB cannot read it.
+**For other models:** outside a project, `sam-template` writes a small form with the sheets `Accounts`, `SAM` and `Macro Metadata`, for models that read the file name in `%samFile%`. MANAGE-WB cannot read it, and `sam-check` rejects it for that reason.
 
 ## 6. Use the browser instead
 
