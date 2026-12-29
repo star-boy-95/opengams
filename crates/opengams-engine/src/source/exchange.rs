@@ -684,6 +684,21 @@ mod tests {
             "set I /B,a,C/; parameter p(i) /B 2, a 4, C 6/; p(i)=99;\n$gdxout FILE\n$unload I p\n$gdxout",
         );
         assert!(v.get("state").is_some(), "{v}");
+        let v = execute("set k /First/, i\n$gdxin FILE\n$load i\n sub(i) /c/, last /Last/;");
+        assert_eq!(
+            v["state"]["labels"],
+            json!(["First", "B", "a", "C", "Last"]),
+            "{v}"
+        );
+        assert_eq!(v["state"]["sets"]["sub"]["records"][0][0], json!(["c"]));
+        let v = execute("set i\n$gdxin FILE\n$load i\n sub(i) /unknown/;");
+        assert_eq!(v["error"]["line"], 4, "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|s| s.contains("Domain violation")),
+            "{v}"
+        );
         let v = execute(
             "set known /a/; set i; parameter p(i);\n$gdxin FILE\n$load p i\n$gdxin\n$eval total sum(i,p(i))\nscalar t /%total%/;",
         );
