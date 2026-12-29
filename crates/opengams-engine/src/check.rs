@@ -12,7 +12,11 @@ struct Symbol {
     has_records: bool,
 }
 
-pub fn check(program: &Program, source: &Source) -> Result<()> {
+pub fn check(
+    program: &Program,
+    source: &Source,
+    provided: impl Iterator<Item = String> + Clone,
+) -> Result<()> {
     let mut c = Checker {
         program,
         source,
@@ -31,6 +35,8 @@ pub fn check(program: &Program, source: &Source) -> Result<()> {
         models: Default::default(),
         implicit_off: false,
     };
+    c.given.extend(provided.clone());
+    c.populated.extend(provided);
     c.body(&program.statements)
 }
 

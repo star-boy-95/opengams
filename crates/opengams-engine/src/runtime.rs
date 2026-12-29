@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 mod control;
 mod exchange;
 pub(crate) mod options;
+mod overrides;
 mod put;
 mod replacement;
 mod system;
@@ -129,7 +130,7 @@ impl<'a> Runtime<'a> {
         let p = self.program;
         // Move each table into the result. Serializing an already assembled
         // Value through json! would duplicate every record and label.
-        let mut out = json!({"title":self.source.title,"labels":self.labels.spelling,"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
+        let mut out = json!({"title":self.source.title,"labels":self.labels.visible(),"names":p.names,"aliases":self.aliases,"acronyms":p.acronyms,"displays":self.displays,"log":self.log});
         out["params"] = self
             .params
             .iter()
@@ -197,15 +198,23 @@ impl<'a> Runtime<'a> {
     }
 
     pub fn run(&mut self) -> Result<()> {
-        if self
+        let overrides = self
             .options
             .param_overrides
             .as_ref()
-            .is_some_and(|v| v.as_object().is_none_or(|m| !m.is_empty()))
-        {
-            return Err(Diagnostic::gap(1, "parameter overrides"));
-        }
-        crate::check::check(self.program, self.source)?;
+            .map(|v| {
+                v.as_object()
+                    .ok_or_else(|| Diagnostic::eval(1, "Parameter overrides must be an object"))
+            })
+            .transpose()?;
+        crate::check::check(
+            self.program,
+            self.source,
+            overrides
+                .into_iter()
+                .flat_map(|m| m.keys())
+                .map(|n| n.to_ascii_lowercase()),
+        )?;
         // First definitions take effect at compile time. Replacements
         // and model lists must wait for their own position in the run.
         for stmt in &self.program.statements {
@@ -218,6 +227,9 @@ impl<'a> Runtime<'a> {
         }
         let mut env = Env::new();
         self.install_declarations()?;
+        if let Some(values) = overrides {
+            self.apply_overrides(values)?;
+        }
         for (name, def) in &self.models.definitions {
             if let Some(eq) = self.eqs.get_mut(name) {
                 eq.define_equation(def.relation);

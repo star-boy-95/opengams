@@ -14,7 +14,9 @@ impl Runtime<'_> {
             return Some(self.universe.get_or_init(|| {
                 Set {
                     dim: 1,
-                    elements: (0..self.labels.spelling.len() as u32)
+                    elements: self
+                        .labels
+                        .universe()
                         .map(|id| (vec![id], String::new()))
                         .collect(),
                     ..Set::default()

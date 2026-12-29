@@ -201,7 +201,7 @@ impl Runtime<'_> {
                 s = Symbol::new(name, Kind::Alias, vec![]);
                 s.alias_of = Some(self.spelling(root));
                 if root == "*" {
-                    used.extend(0..self.labels.spelling.len() as u32);
+                    used.extend(self.labels.universe());
                 }
             } else if let Some(set) = self.sets.get(root) {
                 let dim = set.dim.max(1);

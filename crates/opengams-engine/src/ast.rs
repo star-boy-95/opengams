@@ -13,9 +13,34 @@ pub struct Labels {
     pub spelling: Vec<String>,
     pub folded: Vec<String>,
     ids: HashMap<String, Label>,
+    external: std::collections::BTreeSet<Label>,
 }
 
 impl Labels {
+    /// Override keys may identify records without adding new members to
+    /// the program's universal set.
+    pub fn detached(&mut self, text: &str) -> Label {
+        if let Some(id) = self.find(text) {
+            return id;
+        }
+        let id = self.intern(text);
+        self.external.insert(id);
+        id
+    }
+    pub fn universe(&self) -> impl Iterator<Item = Label> + '_ {
+        (0..self.spelling.len() as Label).filter(|id| !self.external.contains(id))
+    }
+    pub fn visible(&self) -> std::borrow::Cow<'_, [String]> {
+        if self.external.is_empty() {
+            std::borrow::Cow::Borrowed(&self.spelling)
+        } else {
+            std::borrow::Cow::Owned(
+                self.universe()
+                    .map(|id| self.spelling[id as usize].clone())
+                    .collect(),
+            )
+        }
+    }
     pub fn intern(&mut self, text: &str) -> Label {
         let text = text.trim_end();
         let key = text.to_ascii_lowercase();
