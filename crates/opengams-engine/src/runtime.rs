@@ -193,7 +193,8 @@ impl<'a> Runtime<'a> {
                             batch.line.saturating_sub(1),
                         )?;
                     }
-                    self.import_declaration(&entry.name, &entry.symbol, entry.replace, batch.clear);
+                    self.import_declaration(&entry.name, &entry.symbol, entry.replace, batch.clear)
+                        .map_err(|why| Diagnostic::eval(batch.line, why))?;
                 }
             }
             if let Statement::Define(e) = stmt {

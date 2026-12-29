@@ -1,6 +1,7 @@
 //! Translate between the program's interned keys and each file's own
 //! label order. Select and validate a whole statement before committing.
 mod order;
+mod widths;
 use super::Runtime;
 use crate::ast::{Exchange, LoadItem, Statement};
 use crate::error::{Diagnostic, Result, quoted};
@@ -372,7 +373,8 @@ impl Runtime<'_> {
             .map(|s| self.labels.find(s))
             .collect::<Vec<_>>();
         let mut next_labels = self.labels.clone();
-        let mut sets = std::collections::HashMap::<String, (usize, HashSet<Key>)>::new();
+        let mut sets = std::collections::HashMap::<String, HashSet<Key>>::new();
+        let mut widths = widths::Widths::default();
         let mut staged = Vec::new();
         let mut messages = Vec::new();
         for step in self.load_order(items, false).map_err(err)? {
@@ -384,10 +386,7 @@ impl Runtime<'_> {
                     quoted(&item.target)
                 )));
             };
-            let size = |n: &str| {
-                sets.get(self.root(n))
-                    .map_or_else(|| self.set(n).map_or(1, |s| s.dim.max(1)), |s| s.0)
-            };
+            let size = |n: &str| widths.get(self, n);
             let dim = if domain.is_empty() && kind == Kind::Set {
                 self.sets[&name].elements.keys().next().map(Vec::len)
             } else {
@@ -457,7 +456,7 @@ impl Runtime<'_> {
                                         .get(root)
                                         .is_none_or(|s| s.elements.contains_key(&k[start..end]))
                                 },
-                                |s| s.1.contains(&k[start..end]),
+                                |s| s.contains(&k[start..end]),
                             )
                     {
                         if strict {
@@ -514,10 +513,8 @@ impl Runtime<'_> {
                 let mut members = if replace {
                     HashSet::new()
                 } else {
-                    sets.get(&name).map_or_else(
-                        || original.elements.keys().cloned().collect(),
-                        |s| s.1.clone(),
-                    )
+                    sets.get(&name)
+                        .map_or_else(|| original.elements.keys().cloned().collect(), Clone::clone)
                 };
                 members.extend(kept.iter().map(|(k, _)| k.clone()));
                 if original.singleton && members.len() > 1 {
@@ -532,7 +529,8 @@ impl Runtime<'_> {
                         replace |= !kept.is_empty();
                     }
                 }
-                sets.insert(name.clone(), (arity, members));
+                widths.stage(self, &name, arity).map_err(err)?;
+                sets.insert(name.clone(), members);
             }
             symbol.records = kept;
             staged.push((name, symbol, replace));
@@ -544,6 +542,7 @@ impl Runtime<'_> {
         for (name, symbol, replace) in staged {
             self.import(&name, &symbol, replace, point);
         }
+        widths.apply(self);
         self.log.extend(messages);
         Ok(())
     }
@@ -555,10 +554,7 @@ impl Runtime<'_> {
             if replace {
                 s.elements.clear();
             }
-            if s.domain.is_empty() && dim > 1 {
-                s.domain = vec!["*".into(); dim];
-            }
-            s.dim = dim;
+            s.infer_dimension(dim);
             s.invalidate();
             for (key, v) in &symbol.records {
                 if let Value::Text(t) = v {

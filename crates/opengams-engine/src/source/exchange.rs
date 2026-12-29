@@ -226,7 +226,14 @@ impl DataFiles {
                         quoted(&item.target)
                     ))
                 })?;
-                let mut symbol = Symbol::new(&name, kind, domain.to_vec());
+                // Clearing a set drops the records but retains a known
+                // tuple width even if no explicit domain was declared.
+                let shape = if let Some(set) = runtime.sets.get(&name) {
+                    runtime.file_domain(domain, set.dim.max(1))
+                } else {
+                    domain.to_vec()
+                };
+                let mut symbol = Symbol::new(&name, kind, shape);
                 if let Some(f) = runtime.field(&name) {
                     symbol.subtype.clone_from(&f.kind);
                 }
@@ -590,7 +597,7 @@ impl Load<'_, '_> {
                 }
             }
             inserted.insert(name.clone());
-            self.store(rt, name, symbol, clear);
+            self.store(rt, name, symbol, clear).map_err(error)?;
         }
         Ok(())
     }
@@ -637,13 +644,20 @@ impl Load<'_, '_> {
         }
         Ok(())
     }
-    fn store(&mut self, rt: &mut Runtime<'_>, name: String, symbol: Symbol, replace: bool) {
-        rt.import_declaration(&name, &symbol, replace, false);
+    fn store(
+        &mut self,
+        rt: &mut Runtime<'_>,
+        name: String,
+        symbol: Symbol,
+        replace: bool,
+    ) -> gdx::FileResult<()> {
+        rt.import_declaration(&name, &symbol, replace, false)?;
         self.entries.push(Entry {
             name,
             symbol,
             replace,
         });
+        Ok(())
     }
 }
 
