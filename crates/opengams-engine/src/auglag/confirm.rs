@@ -110,12 +110,7 @@ impl Model<'_> {
             let other = if independent {
                 // Match the registry's independent confirmation step.
                 // No automatic solver selection, recursion or fallback.
-                // Near a bound the reference disables bound relaxation
-                // and sets the interior push and barrier to machine
-                // epsilon. The native interface here has only the default
-                // and local-polish settings. Neither can corroborate that
-                // warm start, so keep the original refusal.
-                if check
+                let near_bound = check
                     .p
                     .cols
                     .iter()
@@ -124,10 +119,7 @@ impl Model<'_> {
                         v.lo < v.up
                             && (cost != 0. || v.lo < v.initial && v.initial < v.up)
                             && (v.initial - v.lo).min(v.up - v.initial) < 0.01
-                    })
-                {
-                    return None;
-                }
+                    });
                 let seconds = clock.seconds - clock.started.elapsed().as_secs_f64();
                 if seconds <= 0. {
                     return None;
@@ -137,7 +129,7 @@ impl Model<'_> {
                     .options
                     .insert("iterlim".into(), f64::from(left.min(3000)));
                 check.p.options.insert("reslim".into(), seconds);
-                crate::nonlinear::solve(&check.p, s, false, None).ok()?
+                crate::nonlinear::solve_from(&check.p, s, false, None, near_bound).ok()?
             } else {
                 let mut m = check.solver(self)?;
                 let out = m.run(clock, left)?;

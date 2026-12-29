@@ -389,6 +389,18 @@ pub fn solve(
     automatic: bool,
     targets: Option<crate::IpoptTolerances>,
 ) -> Result<Solution> {
+    solve_from(p, s, automatic, targets, false)
+}
+
+/// An independent confirmation must start at the actual candidate, even
+/// when IPOPT's usual interior push would move it away from a bound.
+pub(crate) fn solve_from(
+    p: &Problem,
+    s: &Solve,
+    automatic: bool,
+    targets: Option<crate::IpoptTolerances>,
+    near_bound: bool,
+) -> Result<Solution> {
     if !ipopt::available() {
         return Err(Diagnostic::gap(
             s.line,
@@ -402,6 +414,10 @@ pub fn solve(
         ));
     }
     let mut system = System::new(p, s)?;
+    if near_bound {
+        system.limit.near_bound = true;
+        system.limit.bound_relax = 0.;
+    }
     if let Some(targets) = targets {
         system.limit.tol = targets.tol;
         system.limit.constr_viol_tol = targets.constr_viol_tol;

@@ -245,6 +245,7 @@ unsafe extern "C" fn progress(
 impl Instance {
     fn configure(&self, o: Options) -> Result<()> {
         let Self(a, h) = *self;
+        let push = if o.near_bound { f64::EPSILON } else { 1e-6 };
         // SAFETY: the instance is live and every option string is a static
         // nul-terminated C string. IPOPT receives no borrowed option buffers.
         let ok = unsafe {
@@ -258,10 +259,10 @@ impl Instance {
                 && (a.number)(h, c"bound_relax_factor".as_ptr(), o.bound_relax)
                 && (a.integer)(h, c"acceptable_iter".as_ptr(), 0)
                 && (a.string)(h, c"check_derivatives_for_naninf".as_ptr(), c"yes".as_ptr())
-                && (!o.local
-                    || (a.number)(h, c"mu_init".as_ptr(), 1e-6)
-                        && (a.number)(h, c"bound_push".as_ptr(), 1e-6)
-                        && (a.number)(h, c"bound_frac".as_ptr(), 1e-6))
+                && (!(o.local || o.near_bound)
+                    || (a.number)(h, c"mu_init".as_ptr(), push)
+                        && (a.number)(h, c"bound_push".as_ptr(), push)
+                        && (a.number)(h, c"bound_frac".as_ptr(), push))
                 && (a.integer)(h, c"max_iter".as_ptr(), o.iterations)
                 && (a.intermediate)(h, progress)
         };

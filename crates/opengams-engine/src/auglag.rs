@@ -917,7 +917,7 @@ mod tests {
     }
 
     #[test]
-    fn a_near_bound_retry_cannot_override_a_refusal_on_default_settings() {
+    fn inconclusive_near_bound_confirmation_keeps_the_refusal() {
         if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
             return;
         }
@@ -1002,5 +1002,21 @@ mod tests {
                 assert!(!verify::unchanged(&p, &x, local, 1).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn independent_confirmation_preserves_a_small_near_bound_allocation() {
+        if !opengams_native::precise::available() || !opengams_native::nonlinear::available() {
+            return;
+        }
+        let out = solve_source(
+            "positive variables x,y,d; variable z; equations o,b,p; o..z=e=1e6*(x+y+(sqr(x)+2*sqr(y))/0.0001); b..x+y=e=d; p..d=e=0.0001; x.lo=1e-8; y.lo=1e-8; x.l=4e-5; y.l=6e-5; option iterlim=250; model m/all/; solve m using nlp min z;",
+        );
+        let r = &out["solves"][0];
+        assert_eq!(r["model_status"], 2, "{out}");
+        assert!((r["objective"].as_f64().unwrap() - 500. / 3.).abs() < 1e-8);
+        assert!((r["primal"][1].as_f64().unwrap() - 2e-4 / 3.).abs() < 1e-11);
+        assert_eq!(r["primal"][3], 0.0001);
+        assert!((r["duals"][1].as_f64().unwrap() - 7e6 / 3.).abs() < 0.1);
     }
 }

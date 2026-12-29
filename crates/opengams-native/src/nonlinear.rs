@@ -27,6 +27,8 @@ pub struct Options {
     pub seconds: f64,
     pub bound_relax: f64,
     pub local: bool,
+    /// Preserve a near-bound point during independent confirmation.
+    pub near_bound: bool,
     pub tol: f64,
     pub constr_viol_tol: f64,
 }
@@ -37,6 +39,7 @@ impl Default for Options {
             seconds: 60.,
             bound_relax: 1e-10,
             local: false,
+            near_bound: false,
             tol: 1e-9,
             constr_viol_tol: 1e-7,
         }
