@@ -1,5 +1,6 @@
 //! Model result attributes and output records. Check-only runs leave all
 //! solution fields untouched while recording the generated model.
+mod report;
 use crate::arithmetic::{NA, number};
 use crate::ast::*;
 use crate::error::{Diagnostic, Result};
@@ -182,7 +183,7 @@ impl Solution {
     }
 }
 impl Runtime<'_> {
-    pub fn accept(&mut self, s: &Solve, p: &Problem, result: Solution) -> Result<()> {
+    pub fn accept(&mut self, s: &Solve, p: &Problem, result: Solution, elapsed: f64) -> Result<()> {
         if !self.options.check_only {
             for (j, col) in p.cols.iter().enumerate() {
                 let v = self
@@ -222,7 +223,17 @@ impl Runtime<'_> {
             .ok_or_else(|| Diagnostic::gap(s.line, "unknown result model"))?;
         let n = m.results.get("number").copied().unwrap_or(0.0) + 1.0;
         m.results = result.attrs(s, p, n);
-        self.solves.push(result.record(s, p, &self.labels));
+        use crate::Output;
+        let record = match self.options.output {
+            Output::Full => result.record(s, p, &self.labels),
+            Output::Summary => result.report(s, p, &self.labels, elapsed),
+            Output::Detailed => {
+                let mut record = result.record(s, p, &self.labels);
+                record["report"] = result.report(s, p, &self.labels, elapsed);
+                record
+            }
+        };
+        self.solves.push(record);
         Ok(())
     }
 }

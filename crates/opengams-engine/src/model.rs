@@ -314,7 +314,7 @@ impl Runtime<'_> {
     }
 
     pub fn solve(&mut self, stmt: &Solve) -> Result<()> {
-        if self.before.is_none() {
+        if self.before.is_none() && self.options.output != crate::Output::Summary {
             self.before = Some(self.snapshot());
         }
         self.system.check(stmt.line)?;
@@ -340,7 +340,7 @@ impl Runtime<'_> {
         } else {
             observed
         };
-        self.accept(stmt, &p, result)?;
+        self.accept(stmt, &p, result, solved)?;
         let model = self
             .models
             .list

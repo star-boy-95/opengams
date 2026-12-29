@@ -59,6 +59,7 @@ struct Input {
 pub struct Source {
     pub(crate) scratch: std::rc::Rc<files::Scratch>,
     pub title: String,
+    pub values_read: BTreeMap<String, Vec<String>>,
     pub(crate) blocks: BTreeMap<usize, crate::host::Block>,
     pub(crate) put_blocks: BTreeMap<usize, Vec<String>>,
     pub(crate) batches: Vec<exchange::Batch>,
@@ -113,6 +114,7 @@ type Vars = HashMap<String, String>;
 struct Variables {
     scratch: std::rc::Rc<files::Scratch>,
     io_root: Option<PathBuf>,
+    reads: Option<std::cell::RefCell<BTreeMap<String, Vec<String>>>>,
     local: Vars,
     scoped: Vars,
     global: Vars,
@@ -168,6 +170,15 @@ impl Variables {
             {
                 let key = name.to_lowercase();
                 if let Some(value) = self.get(&key) {
+                    if let Some(reads) = self.reads.as_ref()
+                        && !self.local.contains_key(&key)
+                    {
+                        let mut reads = reads.borrow_mut();
+                        let history = reads.entry(key).or_default();
+                        if history.last().is_none_or(|last| last != value) {
+                            history.push(value.into());
+                        }
+                    }
                     out.push_str(value);
                 } else if let Some((family, k)) = key.split_once('.') {
                     let require = || {
@@ -667,6 +678,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 .unwrap_or_else(|_| std::env::current_dir().unwrap_or_default().join(p))
         });
     let mut vars = Variables {
+        reads: (job.options.output != crate::Output::Full).then(Default::default),
         scratch: result.scratch.clone(),
         io_root: job.options.io_root.clone(),
         path: path.clone(),
@@ -1368,6 +1380,9 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                 )));
             }
         }
+    }
+    if let Some(reads) = vars.reads {
+        result.values_read = reads.into_inner();
     }
     datafiles.finish(result, &job.options, result.current.1)
 }

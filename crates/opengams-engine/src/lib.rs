@@ -51,9 +51,21 @@ pub struct IpoptTolerances {
     pub constr_viol_tol: f64,
 }
 
+/// Full observations are the default for the parity CLI. A host that
+/// needs just solve reports and files can skip materializing every symbol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Output {
+    #[default]
+    Full,
+    Detailed,
+    Summary,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    pub output: Output,
     pub filename: Option<String>,
     pub check_only: bool,
     pub max_passes: Option<usize>,
@@ -76,6 +88,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            output: Output::Full,
             filename: None,
             check_only: false,
             max_passes: None,
@@ -108,7 +121,14 @@ pub fn run(job: &Job) -> Value {
     let mut out = match rt.run() {
         Ok(()) => {
             let mut out = json!({});
-            out["state"] = rt.snapshot();
+            if job.options.output == Output::Summary {
+                out["log"] = json!(rt.log);
+            } else {
+                out["state"] = rt.snapshot();
+            }
+            if job.options.output != Output::Full {
+                out["values_read"] = json!(source.values_read);
+            }
             out["solves"] = Value::Array(std::mem::take(&mut rt.solves));
             out
         }
