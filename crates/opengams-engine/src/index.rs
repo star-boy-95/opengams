@@ -235,22 +235,44 @@ impl Domain {
                         self.step(rt, pos + 1, env, visit, plan)?;
                     }
                 }
-                Segment::Rows { set, prefix, width } => {
+                Segment::Rows {
+                    set,
+                    prefix,
+                    width,
+                    restrict,
+                } => {
                     let key = prefix
                         .iter()
                         .map(|n| env.get(n).and_then(|k| k.first()).copied())
                         .collect::<Option<Key>>()
                         .ok_or_else(|| Diagnostic::gap(1, "missing relation prefix"))?;
-                    for (tuple, _) in set.elements.range(key.clone()..) {
-                        let Some(tail) = tuple.strip_prefix(key.as_slice()) else {
-                            break;
-                        };
-                        if tail.len() != *width {
-                            return Err(Diagnostic::gap(1, "inconsistent relation arity"));
+                    let fixed = key.len();
+                    let mut scan = |start: &Key| -> Result<()> {
+                        for (tuple, _) in set.elements.range(start.clone()..) {
+                            if !tuple.starts_with(start) {
+                                break;
+                            }
+                            let tail = &tuple[fixed..];
+                            if tail.len() != *width {
+                                return Err(Diagnostic::gap(1, "inconsistent relation arity"));
+                            }
+                            if self.bind_tuple(rt, pos, tail, env) {
+                                self.step(rt, pos + width, env, visit, plan)?;
+                            }
                         }
-                        if self.bind_tuple(rt, pos, tail, env) {
-                            self.step(rt, pos + width, env, visit, plan)?;
+                        Ok(())
+                    };
+                    if let Some((filter, label)) = restrict
+                        && let Some(ids) = filter.reverse.remaining(&filter.elements, 0, &[*label])
+                    {
+                        let mut start = key;
+                        for id in ids {
+                            start.push(id);
+                            scan(&start)?;
+                            start.pop();
                         }
+                    } else {
+                        scan(&key)?;
                     }
                 }
             }

@@ -12,6 +12,9 @@ pub(crate) enum Segment<'a> {
         set: &'a Set,
         prefix: Vec<&'a str>,
         width: usize,
+        // A later relation can constrain the first free column with a
+        // key that is already bound by the caller of this reduction.
+        restrict: Option<(&'a Set, Label)>,
     },
     Same(&'a str),
 }
@@ -149,6 +152,21 @@ impl Domain {
             {
                 break;
             }
+            // In (ab(i,j),ac(i,k))$ad(i,outer), ad determines the
+            // candidate prefixes of ab. Its reverse index has the same
+            // UEL order as the first axis. Do this only for a plain,
+            // domain-checked lookup within the safe predicate prefix.
+            if let [axis,outer] = args.as_slice()
+                && pos(outer).is_none()
+                && let Some(&[fixed])=env.get(outer).map(Vec::as_slice)
+                && let Some(start)=pos(axis)
+                && let Some(Segment::Rows{restrict,width,..})=&mut plan[start]
+                && *width>1 && restrict.is_none()
+                && r.args.iter().all(|&id|matches!(&rt.program.exprs[id].expr,Expr::Ref(arg) if arg.args.is_empty()))
+            {
+                *restrict=Some((set,fixed));
+                continue;
+            }
             let offset = args
                 .iter()
                 .take_while(|&&n| pos(n).is_none() && env.get(n).is_some_and(|k| k.len() == 1))
@@ -172,6 +190,7 @@ impl Domain {
                     set,
                     prefix: args[..offset].to_vec(),
                     width: free.len(),
+                    restrict: None,
                 });
             }
         }

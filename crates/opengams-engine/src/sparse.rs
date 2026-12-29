@@ -492,6 +492,20 @@ mod tests {
         );
     }
     #[test]
+    fn bound_second_coordinate_selects_ordered_join_prefixes() {
+        let src="set i /i1*i20/; alias(i,j,k,m); sets ab(i,j) /i1.i3,i2.i4,i3.i5,i4.i6/,ac(i,k) /i1.i7,i2.i8,i3.i9,i4.i10/,ad(i,m) /i1.i10,i3.i10,i4.i10,i2.i2/;
+        parameter w(i) /i1 1e16,i3 -1e16,i4 1,i2 3/,x(m); x(m)=sum((ab(i,j),ac(i,k))$ad(i,m),w(i));";
+        let out = run(&Job {
+            source: src.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            out["state"]["params"]["x"]["records"],
+            json!([[["i2"], 3.0], [["i10"], 1.0]]),
+            "{out}"
+        );
+    }
+    #[test]
     fn conjuncts_can_constrain_independent_axes_without_masking_errors() {
         let src = "set i /i1*i100/, j /j1*j100/, k /k1*k10/, a(i,k) /i2.k3,i9.k3/, b(j,k) /j4.k3/; parameter y(k); y(k)=sum((i,j)$(a(i,k) and b(j,k)),ord(i)+ord(j));";
         let result = run(&Job {
