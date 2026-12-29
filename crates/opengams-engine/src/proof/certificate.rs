@@ -5,6 +5,7 @@
 mod cost;
 mod dual;
 mod projection;
+mod vertex;
 
 use super::decimal;
 use super::{Exact, Q, rational, small, violates};
@@ -574,7 +575,7 @@ impl Certificate {
         {
             return Some(bound);
         }
-        let x = self.snap(&out.primal, &out.duals)?;
+        let x = self.vertex_point(&point, &out.duals)?;
         let bound = self.lower_bound(&x, &out.duals)?;
         if &self.sign * x.first()? - &bound > self.tolerance {
             return None;
