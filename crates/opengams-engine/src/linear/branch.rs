@@ -128,7 +128,9 @@ impl<'a> Search<'a> {
                 if lo > up {
                     return None;
                 }
-                bounds.push((lo, up));
+                // Integer rounding produces an ordinary zero. Negative
+                // floating zero would be exported as the GAMS value EPS.
+                bounds.push((lo + 0., up + 0.));
             } else if v.lo > v.up + 1e-7 {
                 return None;
             }
@@ -224,7 +226,7 @@ impl<'a> Search<'a> {
         let mut largest = 0f64;
         for (&j, b) in self.integers.iter().zip(&mut fixed) {
             let a = point[j];
-            let k = a.round_ties_even().max(b.0).min(b.1);
+            let k = a.round_ties_even().max(b.0).min(b.1) + 0.;
             largest = largest.max((a - a.round_ties_even()).abs());
             point[j] = k;
             *b = (k, k);
@@ -465,6 +467,16 @@ pub(super) fn solve(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn rounded_binary_lower_bound_is_not_eps() {
+        let source = "binary variable b; variable z; equation e; e.. z=e=b; model m/all/; option mip=bnb; solve m using mip min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["primal"], json!([0., 0.]), "{out}");
+    }
+
     #[test]
     fn best_bound_and_node_limit() {
         for (limit, ms, ss, nodes) in [("", 1, 1, 3.), ("m.nodlim=1;", 14, 3, 1.)] {

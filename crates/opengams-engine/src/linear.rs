@@ -310,6 +310,19 @@ mod tests {
     use crate::{Job, run};
     use serde_json::json;
     #[test]
+    fn narrow_external_ray_checks_all_rows() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        let source = "set i /1*300/; positive variables x,y; variable z; equations o,e,g(i); o..z=e=x+y; e..x-y=l=3;g(i)..x=g=-ord(i); model m/all/; option lp=highs; solve m using lp max z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        assert_eq!(out["solves"][0]["model_status"], 3);
+    }
+
+    #[test]
     fn external_claims_need_exact_proofs() {
         if !opengams_native::HAS_HIGHS {
             return;

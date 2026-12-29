@@ -132,15 +132,8 @@ pub(super) fn feasible(p: &Problem, x: &[f64], tolerance: f64, integer: bool) ->
         }
         let a = r.affine.as_ref()?;
         let mut residual = a.value(x)?;
-        let mut peak = r.rhs.abs();
-        let mut norm = 0f64;
-        let mut largest = 1f64;
-        for (j, g) in a.ordered() {
-            peak = peak.max((g * x[j]).abs());
-            largest = largest.max(x[j].abs());
-            norm = norm.max(g.abs());
-        }
-        if 1e-13 * peak > tolerance {
+        let size = crate::proof::RowSlack::new(p, r, x, integer)?;
+        if 1e-13 * size.peak > tolerance {
             let [lo, hi] = r.interval(x)?;
             residual = if r.sense == "g" || r.sense == "e" && -lo > hi {
                 lo
@@ -156,26 +149,7 @@ pub(super) fn feasible(p: &Problem, x: &[f64], tolerance: f64, integer: bool) ->
             "l" => residual,
             _ => residual.abs(),
         };
-        if violation <= 0. {
-            continue;
-        }
-        let mut room = 0.;
-        for (j, g) in a.ordered() {
-            let v = &p.cols[j];
-            if !(integer && v.integer) {
-                let distance = if (g > 0.) == (residual > 0.) {
-                    x[j] - v.lo
-                } else {
-                    v.up - x[j]
-                };
-                room += g.abs() * distance.max(0.).min(1e-9 * x[j].abs());
-            }
-        }
-        if violation > tolerance.max(room.min(1e-9 * peak))
-            || norm > 0.
-                && norm < 1.
-                && violation / norm > tolerance.max((room / norm).min(1e-9 * largest))
-        {
+        if violation > size.allowed(tolerance, residual > 0.) {
             return Some(false);
         }
     }
@@ -317,6 +291,11 @@ pub(super) fn search(p: &Problem, s: &Solve) -> Result<Solution> {
 /// feasible base and a direction checked on every original row.
 fn settle(p: &Problem, s: &Solve, out: &Solution, seconds: f64) -> Option<Solution> {
     use crate::proof::exact_lp::{self, Verdict};
+    // A built-in retry has a tighter row limit than checking the
+    // direction of an external solver's ray in a narrow problem.
+    if p.rows.len() > 250 {
+        return None;
+    }
     let exact = exact_lp::solve(p, s.maximize, seconds)?;
     let mut result = match exact.verdict {
         Verdict::Infeasible if out.model_status == 4 => exit(Stop::Infeasible, true, 0),
@@ -388,6 +367,18 @@ pub(super) fn verified(p: &Problem, s: &Solve) -> Result<Solution> {
 mod tests {
     use crate::{Job, run};
     use serde_json::json;
+    #[test]
+    fn exact_intersection_far_along_two_nearly_parallel_rows() {
+        let source = "positive variables x,y; variable z; equations o,e,f; o..z=e=0; e..x=e=y; f..1000*x-1000.0000000001*y=e=-1; model m/all/; option lp=simplex; solve m using lp min z;";
+        let out = run(&Job {
+            source: source.into(),
+            ..Default::default()
+        });
+        let record = &out["solves"][0];
+        assert_eq!(record["model_status"], 1, "{out}");
+        assert_eq!(record["primal"], json!([0., 1e10, 1e10]));
+    }
+
     #[test]
     fn small_slope_exposes_rounding_in_the_equation_offset() {
         let src = "variables x,z; x.lo=-2;x.up=2; equations a,b; a..1e-16*x=e=-0.8430026786836033; b..z=e=x; model m/all/; option lp=simplex; solve m using lp min z;";

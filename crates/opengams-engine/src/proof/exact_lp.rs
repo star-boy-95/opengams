@@ -70,7 +70,7 @@ fn subtract(target: &mut Line, source: &Line, factor: Q) -> Option<()> {
 
 impl Pivot {
     fn new(p: &Problem, seconds: f64) -> Option<Self> {
-        if p.cols.len() > 250 || p.rows.len() > 250 || p.cols.is_empty() || seconds <= 0. {
+        if !super::certificate::small_problem(p) || p.cols.is_empty() || seconds <= 0. {
             return None;
         }
         let mut this = Self {

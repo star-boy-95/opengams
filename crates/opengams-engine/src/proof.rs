@@ -546,8 +546,66 @@ mod linear {
         Ok(false)
     }
 
-    // These absolute tolerances are deliberately stricter than the Python
-    // feasibility check. A borderline solution stays unverified.
+    /// Relative roundoff is local to one row and one direction. For a
+    /// positive residual only a change that lowers it can count. A fixed
+    /// column, an integer or a constant offset can never create room.
+    pub(crate) struct RowSlack {
+        pub peak: f64,
+        norm: f64,
+        largest: f64,
+        room: [f64; 2],
+    }
+
+    impl RowSlack {
+        pub(crate) fn new(
+            p: &Problem,
+            row: &crate::generate::Row,
+            x: &[f64],
+            integer: bool,
+        ) -> Option<Self> {
+            let mut size = Self {
+                peak: row.rhs.abs(),
+                norm: 0.,
+                largest: 1.,
+                room: [0.; 2],
+            };
+            for (j, g) in row.affine.as_ref()?.ordered() {
+                let v = p.cols.get(j)?;
+                let a = *x.get(j)?;
+                let term = (g * a).abs();
+                if !term.is_finite() {
+                    return None;
+                }
+                size.peak = size.peak.max(term);
+                size.largest = size.largest.max(a.abs());
+                size.norm = size.norm.max(g.abs());
+                if (integer && v.integer) || v.lo == v.up {
+                    continue;
+                }
+                let radius = 1e-9 * a.abs();
+                let down = (a - v.lo).max(0.).min(radius);
+                let up = (v.up - a).max(0.).min(radius);
+                let sign = usize::from(g > 0.);
+                size.room[sign] += g.abs() * down;
+                size.room[1 - sign] += g.abs() * up;
+            }
+            Some(size)
+        }
+
+        pub(crate) fn allowed(&self, base: f64, positive: bool) -> f64 {
+            let room = self.room[usize::from(positive)];
+            let absolute = base.max(room.min(1e-9 * self.peak));
+            if self.norm > 0. && self.norm < 1. {
+                let scaled = base.max((room / self.norm).min(1e-9 * self.largest));
+                absolute.min(scaled * self.norm)
+            } else {
+                absolute
+            }
+        }
+    }
+
+    // Test both the original and the generated equation in exact binary
+    // arithmetic. Each residual gets only its own directional allowance.
     pub fn verify(p: &Problem, result: &Solution, maximize: bool, line: usize) -> Result<()> {
         let gap = |why: &str| {
             Diagnostic::gap(line, format!("linear solution failed verification: {why}"))
@@ -589,7 +647,10 @@ mod linear {
             let residual = source
                 .value(|j| x.get(j).cloned())
                 .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
-            if violates(row.sense, &residual, &tol) {
+            let size = RowSlack::new(p, row, &result.primal, integer)
+                .ok_or_else(|| gap("invalid coefficient or point"))?;
+            let allowed = |v: &Q| q(size.allowed(1e-7, v.is_positive()));
+            if violates(row.sense, &residual, &allowed(&residual)?) {
                 return Err(gap("original equation"));
             }
             let generated = row.affine.as_ref().ok_or_else(|| gap("nonlinear term"))?;
@@ -597,7 +658,7 @@ mod linear {
             for (&j, &a) in &generated.terms {
                 folded += q(a)? * &x[j];
             }
-            if violates(row.sense, &folded, &tol) {
+            if violates(row.sense, &folded, &allowed(&folded)?) {
                 return Err(gap("generated equation"));
             }
             if integer {
@@ -663,7 +724,7 @@ mod linear {
     }
 }
 #[cfg(feature = "native")]
-pub use linear::{changed, verify};
+pub(crate) use linear::{RowSlack, changed, verify};
 
 #[cfg(test)]
 mod tests {
