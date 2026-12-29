@@ -660,6 +660,8 @@ def main():
             continue
         path = args.work / (group + ".jsonl")
         stats = Counter()
+        users = Counter()
+        audited = wrong = 0
         start = time.perf_counter()
         seconds = [0.0, 0.0]
         print(group, len(items), "jobs", flush=True)
@@ -746,6 +748,10 @@ def main():
                         entry["before_difference"] = "different"
                     why = ""
                 claims = entry["claims"]
+                users[entry["user"]] += 1
+                if claims is not None:
+                    audited += 1
+                    wrong += bool(claims["wrong"])
                 if private and claims is not None:
                     entry["claims"] = {k: len(v) for k, v in claims.items()}
                 if claims and any(claims.values()):
@@ -753,9 +759,19 @@ def main():
                 print(json.dumps(entry), file=log, flush=True)
                 if args.verbose and (status != "equal" or args.verbose > 1):
                     print(name, status, why, flush=True)
+                if args.verbose and not private and entry["user"] == "different":
+                    print(name, "user difference", entry["user_reason"], flush=True)
                 if args.verbose > 1 and not private:
                     print(job["source"], "\nPython", ref, "\nRust", out)
                 del ref, out
+        if users:
+            print(
+                group,
+                "user",
+                dict(users),
+                f"wrong claims {wrong}/{audited}",
+                flush=True,
+            )
         print(
             group,
             dict(stats),
