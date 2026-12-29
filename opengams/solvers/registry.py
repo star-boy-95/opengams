@@ -877,7 +877,7 @@ def _is_true_root(problem: OptimizationProblem, x: list[float]) -> bool:
     free = [v for v in problem.variables if v.lower != v.upper]
     rows = [eq for eq in problem.equations if eq.sense == EqSense.EQ]
     size = np.array([max(1.0, abs(x[v.col])) for v in free])
-    point = list(x)
+    point, rounding = list(x), 16 * math.ulp(1.0)
     try:
         for _ in range(4):
             slopes, residuals = np.zeros((len(rows), len(free))), np.zeros(len(rows))
@@ -887,7 +887,7 @@ def _is_true_root(problem: OptimizationProblem, x: list[float]) -> bool:
                 for col, slope in grad.items():
                     if col in place:
                         slopes[n, place[col]] = slope * size[place[col]]
-            if np.all(np.abs(residuals) <= 1e-13 * np.abs(slopes).sum(axis=1)):  # a flat row has to be exactly 0
+            if np.all(np.abs(residuals) <= rounding * np.abs(slopes).sum(axis=1)):  # a flat row has to be exactly 0
                 break
             steps = np.linalg.lstsq(slopes, residuals, rcond=1e-12)[0]
             for n, v in enumerate(free):
@@ -895,6 +895,14 @@ def _is_true_root(problem: OptimizationProblem, x: list[float]) -> bool:
             if not all(abs(point[v.col] - x[v.col]) <= 1e-5 * size[n] for n, v in enumerate(free)):
                 return False
         else:
+            return False
+        for eq in problem.equations:
+            if eq.sense in (EqSense.LE, EqSense.GE):
+                residual, grad = accurate_residual(eq, point)
+                excess = residual if eq.sense == EqSense.LE else -residual
+                if excess > rounding * sum(abs(slope) * max(1.0, abs(point[col])) for col, slope in grad.items()):
+                    return False
+        if any(max(v.lower - point[v.col], point[v.col] - v.upper) > rounding * size[n] for n, v in enumerate(free)):
             return False
         box: list[Union[float, tuple[float, float]]] = list(point)
         for n, v in enumerate(free):

@@ -224,6 +224,10 @@ class NothingElseChanges(unittest.TestCase):
                        square.format(-1, "f", "f.. 1e-10*(sqr(x-1)+1) =e= 0;"), square.format(-1, "f", "f.. sqr(x-1)+1e-10 =e= 0;"),
                        "variables x,y,z; x.l=1; equations e,f,cost; e.. x =e= 1; f.. y =e= (x-1)*log(sqr(x-1)); cost.. z =g= 0; "
                        "model p /all/; p.iterlim=500; solve p using nlp minimizing z;",
+                       "variables x,y; x.l=-1; equations e,f; e.. y =e= 1; f.. 1e6*(y-1)+sqr(log(x))+1e-8 =e= 0; "
+                       "model p /all/; p.iterlim=500; solve p using cns;",
+                       square.format("-1; x.up=1", "e,g", "e.. x =e= 1+1e-7; g.. log(x) =l= 5;"),
+                       square.format(-1, "e,f,g", "e.. x =e= 1; f.. sqr(x-1)+1e-7 =l= 0; g.. log(x) =l= 5;"),
                        "variables x,z; x.l=-1; equations f,cost; f.. sqr(x-1)+1e-10 =e= 0; cost.. z =g= 0; "
                        "model p /all/; p.iterlim=500; solve p using nlp minimizing z;"):
             with self.subTest(source):
