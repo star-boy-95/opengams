@@ -46,6 +46,7 @@ fn parse_program(source: &Source, partial: bool) -> Result<Program> {
         tokens: lex(&source.text)?,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program: Program::default(),
     };
@@ -126,6 +127,7 @@ struct Parser<'s> {
     tokens: Vec<Token>,
     pos: usize,
     nesting: usize,
+    peeled: usize,
     next_batch: usize,
     program: Program,
 }
@@ -707,7 +709,10 @@ impl Parser<'_> {
     // Every operator is left associative, including power. Unary signs bind
     // less tightly than power, except on the right hand side of a power.
     fn expr(&mut self, min: u8, depth: usize) -> Result<Id> {
-        if depth >= 96 {
+        // The native stack and the reference parser have separate
+        // budgets. Leave room for statement and function frames near
+        // the reference limit, which depends on the invoking host.
+        if depth >= 96 || self.peeled * 10 + depth * 12 >= 9_800 {
             return Err(too_deep(self.peek().line));
         }
         let line = self.peek().line;
@@ -723,7 +728,9 @@ impl Parser<'_> {
             let x = self.expr(3, depth + 1)?;
             self.program.exprs.add(line, Expr::Not(x))?
         } else {
-            self.primary(depth + 1)?
+            // The recursive call in args, an aggregate or a subscript
+            // counts the next level. Entering a primary adds none.
+            self.primary(depth)?
         };
         loop {
             let tok = self.peek();
@@ -803,6 +810,52 @@ impl Parser<'_> {
         }
         Ok(args)
     }
+    /// Peel a sequence of redundant parentheses as one group. Only the
+    /// innermost pair may contain operators, commas or other parentheses.
+    /// A sibling operand after one of the closers requires normal parsing.
+    fn group(&mut self, line: usize, depth: usize) -> Result<Vec<Id>> {
+        let tokens = &self.tokens[self.pos..];
+        let extra = tokens.iter().take_while(|t| t.is("(")).count();
+        if extra == 0 {
+            return self.args(depth);
+        }
+        // The reference has a 10,000-frame parser budget and uses at
+        // least ten frames per parenthesized expression. Even when the
+        // groups can be peeled in a loop, reject excessive nesting.
+        if extra >= 999 {
+            return Err(Diagnostic::parse(line, 0, crate::ast::NESTING_ERROR));
+        }
+        let mut open = extra + 1;
+        let mut peel = extra;
+        for token in &tokens[extra..] {
+            if token.is(")") {
+                open -= 1;
+                if open == 0 {
+                    self.pos += peel;
+                    self.peeled += peel;
+                    let args = self.args(depth);
+                    self.peeled -= peel;
+                    let args = args?;
+                    for _ in 0..peel {
+                        self.expect(")")?;
+                    }
+                    return Ok(args);
+                }
+            } else {
+                // In ((a)+(b)) the inner closers do not belong to
+                // the same pair. Only peel levels above every operand.
+                peel = peel.min(open - 1);
+                if peel == 0 || token.is(";") {
+                    break;
+                }
+                if token.is("(") {
+                    open += 1;
+                }
+            }
+        }
+        self.args(depth)
+    }
+
     fn primary(&mut self, depth: usize) -> Result<Id> {
         let token = self.next();
         let line = token.line;
@@ -866,7 +919,7 @@ impl Parser<'_> {
                 }
             }
             Kind::Op if token.is("(") => {
-                let args = self.args(depth)?;
+                let args = self.group(line, depth)?;
                 if args.len() == 1 {
                     return Ok(args[0]);
                 }
@@ -984,6 +1037,7 @@ pub(super) fn compile_value(
         tokens,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program,
     };
@@ -1027,6 +1081,7 @@ pub fn constant(text: &str, line: usize, source: &Source) -> Result<f64> {
         tokens,
         pos: 0,
         nesting: 0,
+        peeled: 0,
         next_batch: 0,
         program: Program::default(),
     };
@@ -1240,12 +1295,43 @@ mod tests {
 
     #[test]
     fn limits_untrusted_nesting() {
-        let src = preprocess(&Job {
-            source: format!("display {}1{};", "(".repeat(5000), ")".repeat(5000)),
+        let out = crate::run(&Job {
+            source: format!("scalar p;\np={}1{};", "(".repeat(50000), ")".repeat(50000)),
             ..Job::default()
-        })
-        .unwrap();
-        assert!(parse(&src).is_err());
+        });
+        assert_eq!(out["error"]["kind"], "ParseError");
+        assert_eq!(out["error"]["line"], 2);
+        assert_eq!(out["error"]["col"], 0);
+    }
+
+    #[test]
+    fn nested_groups_track_the_total_across_separate_runs() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar p; p={0}2*{0}1{1}{1};",
+                "(".repeat(600),
+                ")".repeat(600)
+            ),
+            ..Job::default()
+        });
+        assert_eq!(out["unsupported"]["line"], 1, "{out}");
+    }
+
+    #[test]
+    fn nested_calls_and_groups_preserve_the_enclosing_expression() {
+        let out = crate::run(&Job {
+            source: format!(
+                "scalar r,p; r={}((3+4)*2-15){};p=({}-2{} + 1)*4;",
+                "(".repeat(700),
+                ")".repeat(700),
+                "abs(".repeat(80),
+                ")".repeat(80)
+            ),
+            ..Job::default()
+        });
+        let scalars = &out["state"]["params"];
+        assert_eq!(scalars["r"]["records"][0][1], -1., "{out}");
+        assert_eq!(scalars["p"]["records"][0][1], 12., "{out}");
     }
 
     #[test]

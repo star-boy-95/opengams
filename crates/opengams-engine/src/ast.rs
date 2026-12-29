@@ -180,11 +180,11 @@ impl Expressions {
         Ok(id)
     }
 }
+pub const NESTING_ERROR: &str =
+    "This statement is nested too deeply. Split it into several statements";
+
 pub fn too_deep(line: usize) -> Diagnostic {
-    Diagnostic::gap(
-        line,
-        "This statement is nested too deeply. Split it into several statements",
-    )
+    Diagnostic::gap(line, NESTING_ERROR)
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
