@@ -10,6 +10,7 @@ import gzip
 import hashlib
 import json
 import math
+import os
 import re
 import shutil
 import signal
@@ -25,9 +26,12 @@ import steel
 from claims import audit
 from controlled import scratch
 from random_models import program
-from reference import ROOT, observe
+from reference import REFERENCE, ROOT, observe
 
 from scripts import corpus_sweep as corpus
+
+if corpus.ROOT != REFERENCE.root:
+    raise RuntimeError("The corpus script must come from the selected reference")
 
 GROUPS = ("tests", "library", "tutorials", "public", "random", "steel", "manage")
 STEEL = "eunseong-park/mm2004-replication"
@@ -60,13 +64,20 @@ def cases(group, args):
             job = json.loads(path.read_text())
             yield job.pop("test") + "." + path.stem[:12], job, None
     elif group == "library":
-        for path in sorted((ROOT / "opengams/models").glob("*.gms")):
+        for path in sorted((REFERENCE.root / "opengams/models").glob("*.gms")):
             yield path.stem, {"source": path.read_text()}, None
     elif group == "tutorials":
-        sys.path.insert(0, str(ROOT / "tests"))
-        from test_tutorials import extract_code_blocks
+        sys.path.insert(0, str(REFERENCE.root / "tests"))
+        try:
+            from test_tutorials import REPO_ROOT, extract_code_blocks
+        finally:
+            sys.path.pop(0)
+        if REPO_ROOT != REFERENCE.root:
+            raise RuntimeError(
+                "The tutorial reader must come from the selected reference"
+            )
 
-        for path in sorted((ROOT / "docs/tutorials").glob("*.md")):
+        for path in sorted((REFERENCE.root / "docs/tutorials").glob("*.md")):
             for block in extract_code_blocks(path):
                 if block.lang == "gams":
                     yield (
@@ -304,6 +315,11 @@ def reference_worker(data, timeout, *, trusted=False):
                 ROOT / "crates/parity/reference.py",
                 *(["--trusted"] if trusted else []),
             ],
+            env={
+                **os.environ,
+                "OPENGAMS_REFERENCE_ROOT": str(REFERENCE.root),
+                "OPENGAMS_REFERENCE_COMMIT": REFERENCE.commit,
+            },
             input=json.dumps(data).encode(),
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -391,6 +407,7 @@ def cache_key(job, name):
 
 
 def reference(job, name, args, folder):
+    REFERENCE.check_cache(args.work)
     trusted = (
         not folder and args.trust_fixtures and job.get("options", {}).get("allow_exec")
     )
@@ -475,7 +492,7 @@ def report(work):
             row = [group, "—", "—", "—", "—", "—"]
         rows.append("| " + " | ".join(map(str, row)) + " |")
     (ROOT / "crates/PARITY.md").write_text(
-        """# Engine parity against OpenGAMS 0.6.3
+        f"""# Engine parity against OpenGAMS {REFERENCE.version}
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured | Exact before solve |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -532,9 +549,12 @@ def main():
     args = parser.parse_args()
     args.bin = args.bin.resolve()
     args.work = args.work.resolve()
-    if args.work == ROOT or ROOT in args.work.parents:
-        parser.error("keep inputs and observations outside the checkout")
-    (args.work / "oracle").mkdir(parents=True, exist_ok=True)
+    if any(args.work.is_relative_to(root) for root in (ROOT, REFERENCE.root)):
+        parser.error("keep inputs and observations outside the checkout and reference")
+    try:
+        REFERENCE.check_cache(args.work)
+    except ValueError as exc:
+        parser.error(str(exc))
     for group in args.groups:
         items = list(cases(group, args))
         if not items:
