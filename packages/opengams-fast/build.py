@@ -12,6 +12,7 @@ import tarfile
 import tempfile
 import urllib.request
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -117,6 +118,30 @@ def bundle(work):
                 (dest / file).write_bytes(wheel.read(name))
 
 
+@contextmanager
+def wheel_metadata():
+    # Only the Windows archive carries winpthreads and libgcc_s. Maturin
+    # reads the SPDX expression from the adjacent project file.
+    if sys.platform != "win32":
+        yield
+        return
+    project = HERE / "pyproject.toml"
+    original = project.read_bytes()
+    marker = b'LGPL-3.0-or-later"'
+    if original.count(marker) != 1:
+        raise ValueError("Missing common wheel license expression")
+    try:
+        project.write_bytes(
+            original.replace(
+                marker,
+                b'LGPL-3.0-or-later AND BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"',
+            )
+        )
+        yield
+    finally:
+        project.write_bytes(original)
+
+
 def main():
     for name in ("LICENSE", "THIRD_PARTY_LICENSES"):
         shutil.copyfile(ROOT / name, HERE / name)
@@ -124,19 +149,20 @@ def main():
         bundle(Path(tmp))
         highs(Path(tmp))
         os.environ["OPENGAMS_HIGHS_DIR"] = tmp
-        run(
-            "maturin",
-            "build",
-            "--release",
-            "--locked",
-            "-j",
-            "2",
-            "-m",
-            HERE / "Cargo.toml",
-            "-o",
-            ROOT / "dist",
-            *sys.argv[1:],
-        )
+        with wheel_metadata():
+            run(
+                "maturin",
+                "build",
+                "--release",
+                "--locked",
+                "-j",
+                "2",
+                "-m",
+                HERE / "Cargo.toml",
+                "-o",
+                ROOT / "dist",
+                *sys.argv[1:],
+            )
 
 
 if __name__ == "__main__":

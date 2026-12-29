@@ -1,5 +1,6 @@
 """Run with -I in a clean environment, after installing both wheels."""
 
+import email
 import json
 import os
 import statistics
@@ -37,10 +38,20 @@ if sys.platform == "win32":
 (wheel,) = (ROOT / "dist").glob("opengams_fast-*.whl")
 assert f"-cp310-abi3-{sys.argv[1]}" in wheel.name, wheel
 with zipfile.ZipFile(wheel) as archive:
-    assert any(
-        p.endswith(".dist-info/licenses/THIRD_PARTY_LICENSES")
-        for p in archive.namelist()
-    )
+    (metadata,) = [p for p in archive.namelist() if p.endswith(".dist-info/METADATA")]
+    fields = email.message_from_bytes(archive.read(metadata))
+    expression = "MIT AND ISC AND Zlib AND LGPL-3.0-or-later"
+    if sys.platform == "win32":
+        expression += " AND BSD-3-Clause AND (GPL-3.0-or-later WITH GCC-exception-3.1)"
+    assert fields["License-Expression"] == expression
+    folder = metadata.removesuffix("METADATA") + "licenses/"
+    texts = {Path(p).name: archive.read(folder + p) for p in fields.get_all("License-File")}
+    for name in ("LICENSE", "THIRD_PARTY_LICENSES", "GCC-EXCEPTION.txt", "winpthreads.txt"):
+        assert texts[name]
+    for name in ("COPYING", "COPYING.LESSER"):
+        assert texts[name] == (libs / name).read_bytes()
+    for crate in (b"cfg-if", b"portable-atomic", b"windows-link"):
+        assert crate in texts["THIRD_PARTY_LICENSES"]
 print(wheel.name, wheel.stat().st_size, "bytes", flush=True)
 
 def previous_invoke(engine, payload, directory, **kwargs):
