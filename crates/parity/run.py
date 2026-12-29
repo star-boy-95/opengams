@@ -28,7 +28,7 @@ import output_files
 import steel
 from claims import audit
 from controlled import scratch
-from random_models import program
+from random_models import check_cancellation, program, review
 from reference import REFERENCE, ROOT, observe
 
 from scripts import corpus_sweep as corpus
@@ -36,7 +36,16 @@ from scripts import corpus_sweep as corpus
 if corpus.ROOT != REFERENCE.root:
     raise RuntimeError("The corpus script must come from the selected reference")
 
-GROUPS = ("tests", "library", "tutorials", "public", "random", "steel", "manage")
+GROUPS = (
+    "tests",
+    "library",
+    "tutorials",
+    "public",
+    "random",
+    "random-review",
+    "steel",
+    "manage",
+)
 STEEL = "eunseong-park/mm2004-replication"
 
 
@@ -113,6 +122,10 @@ def cases(group, args):
         for n, folder in enumerate(sorted(root.glob("job-*")), 1):
             job = json.loads((folder / "job.json").read_text())
             yield f"step-{n:03}", job, folder / "inputs"
+    elif group == "random-review":
+        for seed in range(args.start, args.start + args.count):
+            name, job = review(seed)
+            yield name, job, None
     elif group == "random":
         for seed in range(args.start, args.start + args.count):
             yield (
@@ -560,12 +573,24 @@ def report(work):
         groups.insert(groups.index("public") + 1, "public recheck")
     public_run = []
     public_note = ""
+    review_note = ""
     for group in groups:
         path = work / (group.replace(" ", "-") + ".jsonl")
         if path.exists():
             with path.open() as stream:
                 data = list(map(json.loads, stream))
                 row = summary_row(group, data)
+                if group == "random-review":
+                    checks = [r["analytic"] for r in data if "analytic" in r]
+                    review_note = (
+                        "The separate random-review series covers changing domains, $onUni,\n"
+                        "tuple filters, text, control flow, cancellation, circular shifts and\n"
+                        "computed subscripts. For the cancellation cases the exact maximum\n"
+                        "is known from the sign of a perturbation. The independent check\n"
+                        f"found {sum(c['python'] == 'wrong' for c in checks)} incorrect Python and "
+                        f"{sum(c['rust'] == 'wrong' for c in checks)} incorrect Rust verdicts in {len(checks)} cases.\n"
+                        "Withholding a Python verdict still counts as a comparison difference.\n"
+                    )
                 if group == "public":
                     public_run = data
                 if group == "public recheck":
@@ -587,6 +612,7 @@ def report(work):
                     key = {
                         "tests": r["name"].rsplit(".", 1)[-1],
                         "random": r["name"],
+                        "random-review": r["name"],
                         "manage": "private invocation",
                     }.get(group, r.get("key", "")[:12])
                     for k, label in [
@@ -644,6 +670,7 @@ runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
 """
         + public_note
+        + review_note
         + comparison
         + manage_note
         + gaps.note(fallback)
@@ -774,6 +801,16 @@ def main():
                     "oracle_failure": ref.get("failure"),
                 }
                 metrics(ref, out, entry, args.work)
+                if group == "random-review" and (
+                    analytic := check_cancellation(name, ref, out)
+                ):
+                    entry["analytic"] = analytic
+                    if (
+                        analytic["rust"] == "wrong"
+                        and entry["claims"] is not None
+                        and 1 not in entry["claims"]["wrong"]
+                    ):
+                        entry["claims"]["wrong"].append(1)
                 if not private and entry["user_reason"] == "output bytes unavailable":
                     # Legacy caches store just hashes. Replay without
                     # replacing the original observation or timings.

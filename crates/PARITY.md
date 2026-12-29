@@ -8,6 +8,7 @@
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
 | public recheck | 272 | 252 | 17 | 3 | 262 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
+| random-review | 5000 | 4852 | 148 | 0 | 4852 | 0 | 0/5000 | 1250/1250 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
 
@@ -44,6 +45,12 @@ The public recheck covers a selected subset.
 On these same 272 inputs the full public run had 236 original
 matches and 249 user matches. Fallback counts use the full run
 and exclude the overlapping recheck.
+The separate random-review series covers changing domains, $onUni,
+tuple filters, text, control flow, cancellation, circular shifts and
+computed subscripts. For the cancellation cases the exact maximum
+is known from the sign of a perturbation. The independent check
+found 122 incorrect Python and 0 incorrect Rust verdicts in 625 cases.
+Withholding a Python verdict still counts as a comparison difference.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.

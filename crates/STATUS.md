@@ -137,7 +137,7 @@ with the solver extras. The native IPOPT library is unchanged between the two re
 ```sh
 cargo build --locked --release
 sh crates/check.sh
-python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random public steel --trust-fixtures --timeout 180 --report
+python crates/parity/run.py --work "$WORK/current" --cache "$CACHE" library tutorials tests random random-review public steel --public-recheck crates/parity/public-recheck.txt --trust-fixtures --timeout 180 --report
 ```
 
 On the development host use `WORK=/data/workspace/engine`,
@@ -226,10 +226,21 @@ fixtures, observations or MANAGE data.
   Without MPFR the solver returns `unsupported`. The no-default-features
   WebAssembly build does not yet include this solver.
 
+## Independent language checks
+
+The separate `random-review` series uses 5,000 distinct inputs starting
+at seed 0. The original 5,000 seeds are unchanged. Each of seven language
+groups matches Python 0.6.4 in all 625 cases at b79f22c. These cover
+changes in dynamic sets and $onUni records (254a26f), tuple subsets
+(f483314), text functions (a04629c), random draws in scalar conditions
+(edfaf61), circular shifts (b79f22c) and computed subscripts skipped by
+zero coefficients (9a5d3e1). Commit 2b0a907 adds regression tests for
+the two findings which had already been corrected before review.
+
 ## Intentional verification differences
 
 The independent review found three classes of false confirmations shared
-with Python 0.6.4. They are separate from the recorded parity inputs.
+with Python 0.6.4. Their individual examples are separate from the repository tests.
 All three now stop with model/solve status 7/4. The retained point is
 unconfirmed. The parity comparison itself still requires identical statuses.
 
@@ -238,7 +249,9 @@ unconfirmed. The parity comparison itself still requires identical statuses.
   `x` gives 1 mathematically. Python confirms 0, including for binary
   `x`. Multiplying the coefficient by 1e9 and setting `x.lo=0.8` also
   produces a false infeasibility claim. Rust checks the sign separately
-  from the activity tolerance.
+  from the activity tolerance. Commit 696fba6 also checks the bound or
+  exclusion of feasible points on an outward relaxation of the source
+  rows, including the effect of small offsets on other columns.
 - **Unbounded direction** (cd62c08). The inequalities
   `2.0000000000000004*x <= y <= sqrt(2)*sqrt(2)*x` force nonnegative
   `x` to zero. Python reports an unbounded maximum. The Rust check
@@ -254,6 +267,19 @@ unconfirmed. The parity comparison itself still requires identical statuses.
 The linear checks retained all previous user matches across 2,023
 focused jobs. The curvature check gained one match across 709 jobs
 without losing any. Neither comparison flagged a wrong solve claim.
+
+The eighth random-review group includes 625 linear and mixed-integer
+models with a known maximum. In real arithmetic the square of a square
+root cancels the integer exactly. The sign of the remaining term sets
+the largest feasible x to either zero or one. Python incorrectly confirmed
+122 optima, 77 from simplex and 45 from branch and bound. Rust at 17638fc
+shared 119 of these. At b79f22c Rust withholds all 122 and confirms all
+454 correct reference optima. In 49 cases neither engine confirms an
+optimum. Of these, 26 differ in the unconfirmed objective or bound.
+The table therefore shows 4,852 matches and 148 differences, including
+122 intentional refusals. The mathematical audit runs even when Python
+and Rust agree. Reproduce one case with `--only '^cancellation[.]69$'`
+and the `random-review` group.
 
 ## Path to a single engine
 
