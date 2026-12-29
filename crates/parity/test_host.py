@@ -10,16 +10,16 @@ class CommandTests(unittest.TestCase):
     def command(self, text):
         return Session(None).handle({"command": text, "compile": False, "env": {}})
 
-    @patch("crates.host.run_command", side_effect=AssertionError)
-    @patch("crates.host.find_file", return_value=None)
+    @patch("opengams._native_host.run_command", side_effect=AssertionError)
+    @patch("opengams._native_host.find_file", return_value=None)
     def test_missing_model_never_reaches_a_shell(self, _find, _run):
         for text in ("gams absent.gms", "=GAMS.EXE absent.gms > result.txt"):
             reply = self.command(text)
             self.assertEqual(reply["error"], "gams: file not found: absent.gms")
             self.assertEqual(reply["offset"], 0)
 
-    @patch("crates.host.run_command", side_effect=AssertionError)
-    @patch("crates.host.find_file", return_value="child.gms")
+    @patch("opengams._native_host.run_command", side_effect=AssertionError)
+    @patch("opengams._native_host.find_file", return_value="child.gms")
     def test_valid_model_requires_a_worker_even_with_redirection(self, _find, _run):
         reply = self.command('gams child.gms --arg=42 > "run log"')
         self.assertIn("nested model", reply["unsupported"])
