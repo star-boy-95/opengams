@@ -1,0 +1,247 @@
+//! Expand independent relation controls in equation heads in label order.
+//! Bind a tuple, its nested subsets and its indices together, then evaluate
+//! the original row condition in the completed frame.
+use super::{Diagnostic, Domain, Env, Equation, Expr, HashSet, Id, Result, Runtime};
+use crate::sparse::Segment;
+use crate::store::Set;
+use std::ops::Range;
+
+struct Binding<'a> {
+    name: &'a str,
+    set: &'a Set,
+    positions: Range<usize>,
+    implied: bool,
+}
+
+struct Block<'a> {
+    driver: Binding<'a>,
+    members: Vec<Binding<'a>>,
+}
+
+// In arc(active(i),j), each arc record gives the pair arc, the subset
+// active, and the two indices i,j. Only the latter control nested sums.
+fn binding<'a>(
+    rt: &'a Runtime<'_>,
+    id: Id,
+    names: &mut HashSet<&'a str>,
+    axes: &mut Vec<&'a Set>,
+    members: &mut Vec<Binding<'a>>,
+) -> Option<Binding<'a>> {
+    let Expr::Ref(r) = &rt.program.exprs[id].expr else {
+        return None;
+    };
+    if !r.attr.is_empty() || !names.insert(&r.name) {
+        return None;
+    }
+    let set = rt.set(&r.name)?;
+    let start = axes.len();
+    let implied = !r.args.is_empty();
+    if implied {
+        if rt.models.list.contains_key(&r.name) || rt.field(&r.name).is_some() {
+            return None;
+        }
+        for &arg in &r.args {
+            let item = binding(rt, arg, names, axes, members)?;
+            members.push(item);
+        }
+        // The general walk may test membership on absent tuples. Prove
+        // every such lookup valid, even if a parent has lost members.
+        // Leave open and multidimensional declarations to set_key.
+        if set.domain.len() != axes.len() - start {
+            return None;
+        }
+        for (domain, active) in set.domain.iter().zip(&axes[start..]) {
+            if rt.root(domain) == "*" {
+                continue;
+            }
+            let parent = rt.set(domain)?;
+            if parent.dim != 1
+                || !std::ptr::eq(parent, *active)
+                    && (active.elements.len() > parent.elements.len()
+                        || !active
+                            .elements
+                            .keys()
+                            .all(|key| parent.elements.contains_key(key)))
+            {
+                return None;
+            }
+        }
+    } else {
+        axes.push(set);
+    }
+    if set.dim != axes.len() - start {
+        return None;
+    }
+    Some(Binding {
+        name: &r.name,
+        set,
+        positions: start..axes.len(),
+        implied,
+    })
+}
+
+fn blocks<'a>(rt: &'a Runtime<'_>, eq: &Equation, plan: &Domain) -> Option<Vec<Block<'a>>> {
+    if eq.head.args.len() < 2 || plan.filters.len() <= usize::from(eq.condition.is_some()) {
+        return None;
+    }
+    let mut names = HashSet::new();
+    let mut groups = Vec::new();
+    let segments = plan.segments(rt, &Env::new());
+    let mut start = 0;
+    let mut count = 1_usize;
+    for &arg in &eq.head.args {
+        let mut members = Vec::new();
+        let driver = binding(rt, arg, &mut names, &mut Vec::new(), &mut members)?;
+        // Use the same drivers as the general walk. Leave joins, fixed
+        // prefixes, and tighter plans from the row guard alone.
+        match (driver.implied, segments.get(start)?.as_ref()) {
+            (false, None) => {}
+            (
+                true,
+                Some(Segment::Rows {
+                    set,
+                    prefix,
+                    width,
+                    restrict: None,
+                }),
+            ) if std::ptr::eq(driver.set, *set)
+                && prefix.is_empty()
+                && *width == driver.set.dim => {}
+            _ => return None,
+        }
+        start += driver.set.dim;
+        count = count.saturating_mul(driver.set.elements.len());
+        groups.push(Block { driver, members });
+    }
+    // Stay below the general walker's visit limit.
+    (16..=1_000_000).contains(&count).then_some(groups)
+}
+
+fn expand(
+    groups: &[Block<'_>],
+    frame: &mut Env,
+    visit: &mut dyn FnMut(&Env) -> Result<()>,
+) -> Result<()> {
+    let Some((group, rest)) = groups.split_first() else {
+        return visit(frame);
+    };
+    'tuple: for key in group.driver.set.elements.keys() {
+        if key.len() != group.driver.set.dim {
+            return Err(Diagnostic::gap(1, "inconsistent relation arity"));
+        }
+        for part in &group.members {
+            let slice = &key[part.positions.clone()];
+            if !part.set.elements.contains_key(slice) {
+                continue 'tuple;
+            }
+            if let Some(slot) = frame.get_mut(part.name) {
+                slot.clear();
+                slot.extend_from_slice(slice);
+            }
+        }
+        if let Some(slot) = frame.get_mut(group.driver.name) {
+            slot.clone_from(key);
+        }
+        expand(rest, frame, visit)?;
+    }
+    Ok(())
+}
+
+pub(super) fn walk(
+    rt: &Runtime<'_>,
+    eq: &Equation,
+    plan: &Domain,
+    visit: &mut dyn FnMut(&Env) -> Result<()>,
+) -> Result<()> {
+    let Some(groups) = blocks(rt, eq, plan) else {
+        return plan.walk(rt, &Env::new(), visit);
+    };
+    let mut frame = Env::new();
+    for group in &groups {
+        for b in group.members.iter().chain([&group.driver]) {
+            frame.bind(b.name, Vec::with_capacity(b.set.dim), b.implied);
+        }
+    }
+    expand(&groups, &mut frame, &mut |env| {
+        if let Some(id) = eq.condition
+            && !rt.condition(id, env)?
+        {
+            return Ok(());
+        }
+        visit(env)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Job, parser, source};
+
+    #[test]
+    fn nested_and_plain_indices_have_the_same_values_and_control_status() {
+        let job = Job {
+            source: "set i /n1*n10/, a(i) /n1,n3,n5,n7/, t(i) /n8,n1,n5,n6/,
+                r(i,i) /n3.n6,n7.n2,n2.n4,n9.n1,n1.n4,n3.n8/;
+                alias(i,j,k); variables x(i,i,i); equations e(i,i,i),f(i,i,i);
+                e(r(a(i),j),t(k))$(ord(k)<>ord(j)).. x(r,t)=e=1;
+                f(r(i,j),k).. x(i,j,k)=e=2; model m/all/;"
+                .into(),
+            ..Default::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        for name in ["e", "f"] {
+            let eq = rt.models.definitions[name];
+            let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+            domain.filters.extend(eq.condition);
+            assert!(blocks(&rt, eq, &domain).is_some());
+            let tuples = |fast| {
+                let mut result = Vec::new();
+                let mut record = |env: &Env| {
+                    result.push(
+                        ["i", "j", "k", "r", "a", "t"]
+                            .map(|n| (env.get(n).cloned(), env.controls(n))),
+                    );
+                    Ok(())
+                };
+                if fast {
+                    walk(&rt, eq, &domain, &mut record)
+                } else {
+                    domain.walk(&rt, &Env::new(), &mut record)
+                }
+                .unwrap();
+                result
+            };
+            let expected = tuples(false);
+            assert!(!expected.is_empty());
+            assert_eq!(tuples(true), expected);
+        }
+    }
+
+    #[test]
+    fn stale_parent_is_checked_even_when_a_later_guard_is_false() {
+        let job = Job {
+            source: "set i /n1*n10/, parent(i) /n1*n10/, s(parent) /n1*n10/,
+                a(parent) /n1*n4/, t(i) /n1*n6/; alias(i,j);
+                variables x(i,i); equations e(i,i);
+                e(a(s),t(j))$0.. x(s,j)=e=1; model m/all/; parent('n5')=no;"
+                .into(),
+            ..Default::default()
+        };
+        let src = source::preprocess(&job).unwrap();
+        let program = parser::parse(&src).unwrap();
+        let mut rt = Runtime::new(&program, &src, &job.options);
+        rt.run().unwrap();
+        let eq = rt.models.definitions["e"];
+        let mut domain = Domain::build(&rt, &eq.head.args, &Env::new(), false).unwrap();
+        domain.filters.extend(eq.condition);
+        assert!(blocks(&rt, eq, &domain).is_none());
+        let err = walk(&rt, eq, &domain, &mut |_| panic!("unexpected row")).unwrap_err();
+        assert_eq!(
+            err.message,
+            "Domain violation for 'a': 'n5' is not a member of set 'parent'"
+        );
+    }
+}

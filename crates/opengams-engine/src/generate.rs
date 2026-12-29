@@ -1,6 +1,7 @@
 //! Expand equation domains into ordered rows and assign columns at first
 //! use. The objective, when present, is column zero.
 mod conditions;
+mod heads;
 mod matching;
 mod order;
 mod reads;
@@ -631,7 +632,7 @@ impl<'a> Builder<'a> {
         plan.filters.extend(eq.condition);
         self.prepare(rt, eq)?;
         let mut seen = HashSet::new();
-        plan.walk(rt, &outer, &mut |env| {
+        heads::walk(rt, eq, &plan, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
                 return Ok(());
             };
@@ -656,12 +657,15 @@ impl<'a> Builder<'a> {
                 _ => None,
             };
             let mut side = |id: Id, other: Id, limit: Option<f64>, ops: &mut Vec<Step>| {
-                if let Some(inf) = limit && !self.varying[id] && self.varying[other]
+                if let Some(inf) = limit
+                    && !self.varying[id]
+                    && self.varying[other]
                     && rt.eval(id, env)? == inf
                 {
                     if matched {
                         return Err(Diagnostic::eval(
-                            line, "An infinite side is not possible in an equation that is matched with a variable"
+                            line,
+                            "An infinite side is not possible in an equation that is matched with a variable",
                         ));
                     }
                     ops.push(Step::Number(0.));
@@ -674,13 +678,15 @@ impl<'a> Builder<'a> {
             side(eq.left, eq.right, limit.map(|x| -x), &mut expression)?;
             let split = expression.len();
             side(eq.right, eq.left, limit, &mut expression)?;
-            let rhs=match &expression[split..] {
-                [Step::Number(n)]=>*n,
-                ops if !self.varying[eq.right] || self.vanished.from(split)
-                    && !ops.iter().any(|op| matches!(op, Step::Column(_))) => {
-                    algebra::activity::value(ops,&[],line)?
+            let rhs = match &expression[split..] {
+                [Step::Number(n)] => *n,
+                ops if !self.varying[eq.right]
+                    || self.vanished.from(split)
+                        && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                {
+                    algebra::activity::value(ops, &[], line)?
                 }
-                _=>0.,
+                _ => 0.,
             };
             if flip {
                 sense = match sense {
@@ -715,12 +721,7 @@ impl<'a> Builder<'a> {
                     if sense == "n" {
                         return Ok(());
                     }
-                    return self.eliminated(
-                        expression,
-                        sense,
-                        line,
-                        &full(&rt.labels, name, &key),
-                    );
+                    return self.eliminated(expression, sense, line, &full(&rt.labels, name, &key));
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {
@@ -731,7 +732,7 @@ impl<'a> Builder<'a> {
             let level_shift = if affine.is_some() {
                 0.
             } else {
-                algebra::activity::level_shift(&folded,rhs,line)?
+                algebra::activity::level_shift(&folded, rhs, line)?
             };
             if self.p.rows.len() >= 2_000_000 {
                 return Err(Diagnostic::gap(line, "row count limit"));
