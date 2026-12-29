@@ -1,7 +1,9 @@
 //! Sparse Gaussian elimination for Newton systems. A row is an ordered
 //! list, so fill-ins are appended without changing back-substitution order.
 use super::{Budget, Stop};
-use std::collections::{BTreeMap, BTreeSet};
+mod members;
+use members::Members;
+use std::collections::BTreeMap;
 
 pub(super) type Row = Vec<(usize, f64)>;
 
@@ -26,17 +28,17 @@ pub(super) fn sum(values: impl Iterator<Item = f64>) -> f64 {
 
 fn choose(
     rows: &[Row],
-    columns: &[BTreeSet<usize>],
-    lengths: &BTreeMap<usize, BTreeSet<usize>>,
+    columns: &[Members],
+    lengths: &BTreeMap<usize, Members>,
 ) -> Option<(usize, usize)> {
     // Markowitz fill estimate over up to six short rows. Reject small
     // pivots relative to the row norm before comparing prospective fill.
     let mut best = None;
-    for &i in lengths
+    for i in lengths
         .values()
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.len() > 0)
         .take(3)
-        .flatten()
+        .flat_map(Members::iter)
         .take(6)
     {
         let max = rows[i].iter().map(|(_, a)| a.abs()).fold(0., f64::max);
@@ -60,8 +62,8 @@ pub(super) fn solve(
     budget: &Budget,
 ) -> Result<Option<Vec<f64>>, Stop> {
     let n = rows.len();
-    let mut columns = vec![BTreeSet::new(); n];
-    let mut lengths = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let mut columns = vec![Members::default(); n];
+    let mut lengths = BTreeMap::<usize, Members>::new();
     if rhs.len() != n {
         return Ok(None);
     }
@@ -83,18 +85,18 @@ pub(super) fn solve(
             return Ok(None);
         };
         let row = std::mem::take(&mut rows[i]);
-        lengths.entry(row.len()).or_default().remove(&i);
+        lengths.entry(row.len()).or_default().remove(i);
         let mut pivot = 0.;
         for &(j, a) in &row {
-            columns[j].remove(&i);
+            columns[j].remove(i);
             if j == col {
                 pivot = a;
             }
         }
         let targets = std::mem::take(&mut columns[col]);
-        for k in targets {
+        for k in targets.iter() {
             let other = &mut rows[k];
-            lengths.entry(other.len()).or_default().remove(&k);
+            lengths.entry(other.len()).or_default().remove(k);
             let Some(at) = other.iter().position(|&(j, _)| j == col) else {
                 return Ok(None);
             };
