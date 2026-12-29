@@ -209,6 +209,41 @@ impl Runtime<'_> {
         if self.options.check_only {
             return self.accept(stmt, &p, crate::results::Solution::checked_model());
         }
+        let requested = self
+            .options
+            .solver
+            .as_deref()
+            .or_else(|| {
+                self.solver_names
+                    .get(&stmt.kind)
+                    .or_else(|| self.solver_names.get("solver"))
+                    .map(String::as_str)
+            })
+            .unwrap_or("auto");
+        if !matches!(requested, "highs" | "auto") {
+            return Err(Diagnostic::gap(
+                stmt.line,
+                format!("requested solver '{requested}'"),
+            ));
+        }
+        if crate::proof::infeasible_constant(&p)? {
+            let result = crate::results::Solution {
+                model_status: 4,
+                solve_status: 1,
+                solver: if requested == "highs" {
+                    "highs"
+                } else {
+                    "auto"
+                },
+                ..Default::default()
+            };
+            return self.accept(stmt, &p, result);
+        }
+        #[cfg(feature = "native")]
+        if matches!(stmt.kind.as_str(), "lp" | "mip" | "rmip") {
+            let result = crate::linear::solve(&p, stmt, requested == "auto")?;
+            return self.accept(stmt, &p, result);
+        }
         Err(Diagnostic::gap(stmt.line, format!("{} solver", stmt.kind)))
     }
 }

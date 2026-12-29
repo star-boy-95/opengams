@@ -1,0 +1,437 @@
+//! Rebuild affine expressions over exact rationals from the saved source
+//! operations. No rounded coefficient, collected constant or solver activity
+//! participates in deciding whether the equation as written holds.
+use crate::algebra::Step;
+use crate::arithmetic::Op;
+use crate::error::{Diagnostic, Result};
+use crate::generate::Problem;
+use num_rational::BigRational as Q;
+use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::collections::BTreeMap;
+
+const MAX_BITS: u64 = 32_768;
+fn rational(x: f64) -> Option<Q> {
+    Q::from_float(x)
+}
+fn small(x: &Q) -> bool {
+    x.numer().bits().max(x.denom().bits()) <= MAX_BITS
+}
+
+#[derive(Default, Debug)]
+struct Exact {
+    offset: Q,
+    coefficients: BTreeMap<usize, Q>,
+}
+impl Exact {
+    fn number(x: Q) -> Self {
+        Self {
+            offset: x,
+            ..Self::default()
+        }
+    }
+    fn column(j: usize) -> Self {
+        Self {
+            offset: Q::zero(),
+            coefficients: BTreeMap::from([(j, Q::one())]),
+        }
+    }
+    fn constant(&self) -> bool {
+        self.coefficients.is_empty()
+    }
+    fn scale(mut self, factor: &Q) -> Option<Self> {
+        if factor.is_zero() {
+            return Some(Self::default());
+        }
+        self.offset *= factor;
+        if !small(&self.offset) {
+            return None;
+        }
+        for x in self.coefficients.values_mut() {
+            *x *= factor;
+            if !small(x) {
+                return None;
+            }
+        }
+        Some(self)
+    }
+    fn add(mut self, other: Self, subtract: bool) -> Option<Self> {
+        if subtract {
+            self.offset -= other.offset;
+        } else {
+            self.offset += other.offset;
+        }
+        if !small(&self.offset) {
+            return None;
+        }
+        for (j, a) in other.coefficients {
+            let value = self.coefficients.entry(j).or_default();
+            if subtract {
+                *value -= a;
+            } else {
+                *value += a;
+            }
+            if !small(value) {
+                return None;
+            }
+            if value.is_zero() {
+                self.coefficients.remove(&j);
+            }
+        }
+        Some(self)
+    }
+    fn operation(self, op: Op, b: Self) -> Option<Self> {
+        match op {
+            Op::Add | Op::Sub => self.add(b, op == Op::Sub),
+            Op::Mul if b.constant() => self.scale(&b.offset),
+            Op::Mul if self.constant() => b.scale(&self.offset),
+            Op::Div if b.constant() && !b.offset.is_zero() => self.scale(&b.offset.recip()),
+            Op::Pow if b.constant() && b.offset.is_one() => Some(self),
+            Op::Pow if b.constant() && b.offset.is_zero() => Some(Self::number(Q::one())),
+            Op::Pow if b.constant() && self.constant() && b.offset.is_integer() => {
+                let power = b.offset.to_integer().to_i32()?;
+                if !(-32..=32).contains(&power) || power < 0 && self.offset.is_zero() {
+                    return None;
+                }
+                let x = self.offset.pow(power);
+                small(&x).then(|| Self::number(x))
+            }
+            _ => None,
+        }
+    }
+    fn rebuild(ops: &[Step]) -> Option<Self> {
+        let mut stack: Vec<Self> = Vec::new();
+        for &op in ops {
+            let x = match op {
+                Step::Number(x) => Self::number(rational(x)?),
+                Step::Column(j) => Self::column(j),
+                // Dropped columns still have separate identities. Unless
+                // their terms really cancel, verification must not pass.
+                Step::Absent(j) => Self::column(usize::MAX - j),
+                Step::Neg => stack.pop()?.scale(&-Q::one())?,
+                Step::Binary(op) => {
+                    let b = stack.pop()?;
+                    stack.pop()?.operation(op, b)?
+                }
+                Step::Extremum(minimum) => {
+                    let b = stack.pop()?;
+                    let a = stack.pop()?;
+                    if !a.constant() || !b.constant() {
+                        return None;
+                    }
+                    if (a.offset < b.offset) == minimum {
+                        a
+                    } else {
+                        b
+                    }
+                }
+                Step::Function(name) => {
+                    let a = stack.pop()?;
+                    if !a.constant() {
+                        return None;
+                    }
+                    let value = match name {
+                        "abs" => a.offset.abs(),
+                        "sqr" => a.offset.pow(2),
+                        _ => return None,
+                    };
+                    if !small(&value) {
+                        return None;
+                    }
+                    Self::number(value)
+                }
+            };
+            stack.push(x);
+        }
+        if stack.len() != 1 {
+            return None;
+        }
+        stack.pop()
+    }
+    fn value(&self, mut read: impl FnMut(usize) -> Option<Q>) -> Option<Q> {
+        let mut value = self.offset.clone();
+        for (&j, coeff) in &self.coefficients {
+            value += coeff * read(j)?;
+            if !small(&value) {
+                return None;
+            }
+        }
+        Some(value)
+    }
+}
+
+fn violates(sense: &str, v: &Q, tol: &Q) -> bool {
+    match sense {
+        "l" => v > tol,
+        "g" => v < &-tol,
+        "e" => v.abs() > *tol,
+        _ => false,
+    }
+}
+
+pub fn eliminated(ops: &[Step], sense: &str, line: usize, name: &str) -> Result<()> {
+    let Some(eq) = Exact::rebuild(ops).filter(Exact::constant) else {
+        return Err(Diagnostic::gap(
+            line,
+            "cannot certify a row eliminated by holdfixed",
+        ));
+    };
+    let tol = rational(1e-6).ok_or_else(|| Diagnostic::gap(line, "invalid tolerance"))?;
+    if violates(sense, &eq.offset, &tol) {
+        let size = eq
+            .offset
+            .abs()
+            .to_f64()
+            .ok_or_else(|| Diagnostic::gap(line, "row residual too large"))?;
+        return Err(Diagnostic::eval(
+            line,
+            format!(
+                "Equation {name} has only fixed variables or terms that cancel and is infeasible by {size}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn infeasible_constant(p: &Problem) -> Result<bool> {
+    for row in &p.rows {
+        if row.sense == "n" || row.pair.is_some() {
+            continue;
+        }
+        let Some(a) = &row.affine else {
+            continue;
+        };
+        if a.terms.keys().any(|&j| p.cols[j].lo != p.cols[j].up) {
+            continue;
+        }
+        let Some(value) = Exact::rebuild(&row.expression).and_then(|f| {
+            f.value(|j| {
+                let v = p.cols.get(j)?;
+                if v.lo == v.up { rational(v.lo) } else { None }
+            })
+        }) else {
+            continue;
+        };
+        let tol = rational(1e-6).ok_or_else(|| Diagnostic::gap(row.line, "invalid tolerance"))?;
+        if violates(row.sense, &value, &tol) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(feature = "native")]
+mod linear {
+    use super::*;
+    use crate::results::Solution;
+
+    /// A solver can prove the wrong linear model infeasible just as it can
+    /// optimize the wrong model. Compare *coefficients* even without a point.
+    pub fn changed(p: &Problem, primal: &[f64]) -> Result<bool> {
+        for row in &p.rows {
+            if row.sense == "n" {
+                continue;
+            }
+            let uncertain =
+                || Diagnostic::gap(row.line, "cannot bound rounding in the original equation");
+            let mut original = Exact::rebuild(&row.expression).ok_or_else(uncertain)?;
+            let a = row.affine.as_ref().ok_or_else(uncertain)?;
+            let mut constant = rational(a.constant).ok_or_else(uncertain)?;
+            let mut largest = a.constant.abs();
+            let mut norm = 0.0_f64;
+            let mut extent = 0.0_f64;
+            for (&j, &coef) in &a.terms {
+                let col = &p.cols[j];
+                let start = if col.initial == 0.0 { 1.0 } else { col.initial };
+                let x = primal
+                    .get(j)
+                    .copied()
+                    .unwrap_or(start.max(col.lo).min(col.up));
+                largest = largest.max((x * coef).abs());
+                norm = norm.max(coef.abs());
+                extent = extent.max(x.abs());
+                if col.lo == col.up {
+                    constant += rational(coef).ok_or_else(uncertain)?
+                        * rational(col.lo).ok_or_else(uncertain)?;
+                }
+            }
+            let mut slack = 1e-6_f64.max(1e-9 * largest);
+            if norm > 0.0 && norm < 1.0 {
+                slack = slack.min(norm * 1e-6_f64.max(1e-9 * extent));
+            }
+            for (&j, wanted) in &original.coefficients {
+                let Some(col) = p.cols.get(j) else {
+                    return Ok(true);
+                };
+                if col.lo == col.up {
+                    original.offset += wanted * rational(col.lo).ok_or_else(uncertain)?;
+                    continue;
+                }
+                let have = a.terms.get(&j).copied().unwrap_or(0.0);
+                let error = (wanted - rational(have).ok_or_else(uncertain)?)
+                    .abs()
+                    .to_f64()
+                    .ok_or_else(uncertain)?;
+                if error > 1e-12 * have.abs() && error * col.lo.abs().max(col.up.abs()) > slack {
+                    return Ok(true);
+                }
+            }
+            for (&j, coef) in &a.terms {
+                let col = &p.cols[j];
+                if col.lo != col.up
+                    && !original.coefficients.contains_key(&j)
+                    && coef.abs() * col.lo.abs().max(col.up.abs()) > slack
+                {
+                    return Ok(true);
+                }
+            }
+            if (original.offset - constant).abs() > rational(slack).ok_or_else(uncertain)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    // These absolute tolerances are deliberately stricter than the Python
+    // feasibility check. A borderline solution stays unverified.
+    pub fn verify(p: &Problem, result: &Solution, maximize: bool, line: usize) -> Result<()> {
+        let gap = |why: &str| {
+            Diagnostic::gap(line, format!("linear solution failed verification: {why}"))
+        };
+        let q = |x| rational(x).ok_or_else(|| gap("non-finite value"));
+        let tol = q(1e-7)?;
+        let integer = p.cols.iter().any(|v| v.integer);
+        if p.cols.len() != result.primal.len()
+            || result.levels.len() != p.rows.len()
+            || p.cols.is_empty()
+        {
+            return Err(gap("incomplete primal vector"));
+        }
+        let x = result
+            .primal
+            .iter()
+            .map(|&v| q(v))
+            .collect::<Result<Vec<_>>>()?;
+        let objective = q(result.objective.ok_or_else(|| gap("missing objective"))?)?;
+        if objective != x[0] {
+            return Err(gap("objective column"));
+        }
+        for (v, value) in p.cols.iter().zip(&x) {
+            if (v.lo.is_finite() && value < &(q(v.lo)? - &tol))
+                || (v.up.is_finite() && value > &(q(v.up)? + &tol))
+            {
+                return Err(gap("column bound"));
+            }
+            if v.integer && (value - value.round()).abs() > tol {
+                return Err(gap("integrality"));
+            }
+        }
+        let mut gradient = vec![Q::zero(); p.cols.len()];
+        gradient[0] = Q::one();
+        let mut dual_value = Q::zero();
+        for (i, row) in p.rows.iter().enumerate() {
+            let source = Exact::rebuild(&row.expression)
+                .ok_or_else(|| gap("cannot reconstruct original row"))?;
+            let residual = source
+                .value(|j| x.get(j).cloned())
+                .ok_or_else(|| gap("a dropped column survives in the original equation"))?;
+            if violates(row.sense, &residual, &tol) {
+                return Err(gap("original equation"));
+            }
+            let generated = row.affine.as_ref().ok_or_else(|| gap("nonlinear term"))?;
+            let mut folded = q(generated.constant)?;
+            for (&j, &a) in &generated.terms {
+                folded += q(a)? * &x[j];
+            }
+            if violates(row.sense, &folded, &tol) {
+                return Err(gap("generated equation"));
+            }
+            if integer {
+                continue;
+            }
+            let y = q(*result.duals.get(i).ok_or_else(|| gap("missing dual"))?)?;
+            let signed = if maximize { -&y } else { y.clone() };
+            if (row.sense == "l" && signed > tol)
+                || (row.sense == "g" && signed < -&tol)
+                || (row.sense == "n" && !signed.is_zero())
+            {
+                return Err(gap("multiplier sign"));
+            }
+            if (&y * &residual).abs() > tol {
+                return Err(gap("row complementarity"));
+            }
+            for (j, a) in source.coefficients {
+                gradient[j] -= a * &y;
+                if !small(&gradient[j]) {
+                    return Err(gap("stationarity precision budget"));
+                }
+            }
+            dual_value -= y * source.offset;
+            if !small(&dual_value) {
+                return Err(gap("dual precision budget"));
+            }
+        }
+        if integer {
+            let bound = q(result.bound.ok_or_else(|| gap("no integer bound"))?)?;
+            if (bound - objective).abs() > tol {
+                return Err(gap("open integer gap"));
+            }
+            return Ok(());
+        }
+        for (j, (v, g)) in p.cols.iter().zip(gradient).enumerate() {
+            let rc = q(*result
+                .reduced
+                .get(j)
+                .ok_or_else(|| gap("missing reduced cost"))?)?;
+            if (g - &rc).abs() > tol {
+                return Err(gap("stationarity"));
+            }
+            if rc.is_zero() {
+                continue;
+            }
+            let bound = q(if rc.is_positive() != maximize {
+                v.lo
+            } else {
+                v.up
+            })?;
+            if (&rc * (&x[j] - &bound)).abs() > tol {
+                return Err(gap("bound complementarity"));
+            }
+            dual_value += rc * bound;
+        }
+        if (dual_value - objective).abs() > tol {
+            return Err(gap("primal-dual gap"));
+        }
+        Ok(())
+    }
+}
+#[cfg(feature = "native")]
+pub use linear::{changed, verify};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Step::*;
+    #[test]
+    fn exact_before_collection() {
+        let ops = [
+            Number(1e16),
+            Number(1.0),
+            Binary(Op::Add),
+            Number(1e16),
+            Binary(Op::Sub),
+        ];
+        assert_eq!(
+            crate::algebra::collect(&ops, 1).unwrap().unwrap().constant,
+            0.0
+        );
+        assert!(eliminated(&ops, "e", 1, "e").is_err());
+        assert!(eliminated(&ops, "g", 1, "e").is_ok());
+    }
+    #[test]
+    fn absent_columns_are_distinct() {
+        let same = [Absent(0), Absent(0), Binary(Op::Sub)];
+        assert!(eliminated(&same, "e", 1, "e").is_ok());
+        let other = [Absent(0), Absent(1), Binary(Op::Sub)];
+        assert!(eliminated(&other, "e", 1, "e").is_err());
+    }
+}

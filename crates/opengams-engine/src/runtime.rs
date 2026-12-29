@@ -111,7 +111,15 @@ impl<'a> Runtime<'a> {
             if let Some(eq) = self.eqs.get_mut(name) {
                 eq.set_type(def.relation);
                 if eq.domain.is_empty() && !def.head.args.is_empty() && !eq.scalar {
-                    eq.domain = vec!["*".into(); def.head.args.len()];
+                    eq.domain = def
+                        .head
+                        .args
+                        .iter()
+                        .map(|&id| match &self.program.exprs[id].expr {
+                            Expr::Ref(r) if r.args.is_empty() => r.name.clone(),
+                            _ => "*".into(),
+                        })
+                        .collect();
                 }
                 eq.scalar = eq.domain.is_empty();
             }

@@ -6,6 +6,8 @@ edition = "2024"
 publish = false
 
 [dependencies]
+num-rational = "0.4.2"
+num-traits = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 

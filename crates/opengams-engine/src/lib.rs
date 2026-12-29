@@ -12,10 +12,15 @@ pub mod gdx;
 mod generate;
 mod index;
 pub mod lexer;
+#[cfg(feature = "native")]
+mod linear;
 mod model;
 pub mod parser;
+mod proof;
 mod results;
 mod runtime;
+#[cfg(feature = "native")]
+mod scaling;
 pub mod source;
 mod sparse;
 pub mod store;

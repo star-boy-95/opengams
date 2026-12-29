@@ -4,6 +4,8 @@
 #[cfg(has_highs)]
 mod highs;
 
+pub const HAS_HIGHS: bool = cfg!(has_highs);
+
 #[derive(Default, Debug)]
 pub struct Linear {
     pub maximize: bool,
@@ -38,6 +40,7 @@ pub struct Candidate {
     pub duals: Vec<f64>,
     pub objective: f64,
     pub bound: Option<f64>,
+    pub gap: Option<f64>,
     pub iterations: i32,
     pub nodes: i64,
 }

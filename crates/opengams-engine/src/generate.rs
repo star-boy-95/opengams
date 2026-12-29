@@ -112,7 +112,7 @@ impl Problem {
             }
             for step in &mut r.expression {
                 if let Step::Column(j) = step {
-                    *step = place[*j].map_or(Step::Absent, Step::Column);
+                    *step = place[*j].map_or(Step::Absent(*j), Step::Column);
                 }
             }
         }
@@ -267,6 +267,15 @@ impl Builder {
                 self.expr(rt, args[0], env, ops)?;
                 Step::Function(fun)
             }
+            Expr::Call(name, args)
+                if !args.is_empty()
+                    && !matches!(name.as_str(), "ord" | "card" | "sameas" | "diag") =>
+            {
+                return Err(Diagnostic::gap(
+                    line,
+                    format!("unfolded equation function {name}"),
+                ));
+            }
             _ => Step::Number(rt.eval(id, env)?),
         };
         ops.push(step);
@@ -357,10 +366,12 @@ impl Builder {
                     if vacuous || sense == "n" {
                         return Ok(());
                     }
-                    return Err(Diagnostic::gap(
+                    return crate::proof::eliminated(
+                        &expression,
+                        sense,
                         line,
-                        "exact check of a row eliminated by holdfixed",
-                    ));
+                        &full(&rt.program.labels, name, &key),
+                    );
                 }
                 if a.constant == 0.0 { 0.0 } else { -a.constant }
             } else if flip {

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 pub enum Step {
     Number(f64),
     Column(usize),
-    Absent,
+    Absent(usize),
     Neg,
     Extremum(bool),
     Binary(Op),
@@ -118,7 +118,7 @@ pub fn collect(ops: &[Step], line: usize) -> Result<Option<Affine>> {
                 }
             }
             Step::Column(j) => Some(Affine::column(j)),
-            Step::Absent => return Err(bad()),
+            Step::Absent(_) => return Err(bad()),
             Step::Neg => stack.pop().ok_or_else(bad)?.map(|x| x.scaled(-1.0)),
             Step::Function(name) => match stack.pop().ok_or_else(bad)? {
                 Some(expr) if expr.terms.is_empty() => {

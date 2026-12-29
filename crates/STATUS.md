@@ -1,22 +1,22 @@
 # Rust engine handoff
 
 The default interpreter and all Python packages are still OpenGAMS 0.6.3.
-This branch is experimental. Programs now reach sets, aliases, range and tuple expansion, sparse parameter storage, extended arithmetic,
-lazy dollar conditions, assignments and display records. The expression
-parser keeps nodes in one arena. The reference capture ran all 2,136 tests
-(58 skipped) and produced 14,772 unique jobs including inputs and options.
-The checker tracks visibility and data in source order. The generation sweep matches 4,226 jobs including refusals, with 776
-differences. Equation definition and mixed-domain checks dominate them.
-The harness separately records the first pre-solve difference. Of 5,846
-paired snapshots from tests, 5,837 matched bit for bit. All 5,000 random
-pre-solve snapshots match. 1,475 generated jobs now match at model generation (all refusals), with
-3,525 solves still unsupported. Aggregates, filters, subscript shifts and simultaneous writes
-now share a domain walk. Ordered prefix scans reduced the two slowest
-walks to 0.021 s in one run. Full replacements have a separate proof
-that skipped entries are zero. Nonfinite factors still visit every tuple. Reference execution for 1,430 jobs needs external code and
-nine timed out. Of 304 public programs, 3 succeeded identically, 32 had
-matching refusals and 269 are unsupported or unmeasured, including 22
-reference timeouts. Steel needs includes.
+This branch is experimental. The first complete source-to-results path
+matches production (LP) and knapsack (MIP). The engine owns its parser,
+interned labels, sparse records, indexed statements and generated rows.
+HiGHS runs through a small native boundary. The harness compares all
+symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
+for full counts, including gaps and unsuccessful comparisons.
+
+The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
+jobs. 4,889 currently match, of which 3,999 completed without a refusal.
+1,430 need external code and nine timed out. The 5,000 generated programs
+have identical pre-solve snapshots. 2,859 match through termination,
+including 1,475 matching refusals, with no differences in that group.
+15 public programs ran through successfully, another 32 refusals matched,
+and 22 reference jobs timed out. No elapsed time for declined programs
+can support a speed claim.
+
 The portable record and derivative scheduling kernels are from 3605439.
 They have unit tests but are not yet wired to statements or solvers.
 
@@ -75,14 +75,19 @@ programs parsed without run_source and child interpreters are outside this
 recorder. The public group excludes model library copies as in corpus_sweep.
 Do not interpret the elapsed time of refusals as a speedup.
 
-## Next
+## Verification and next steps
 
-Fields, equation definitions, model lists and solve clauses reach the point
-of generation. The row builder retains the source operations separately
-from the collected coefficients. Check-only runs emit model attributes
-and ordered columns and rows. Next verify a small LP. The private Python
-Ghana baseline and none scenario completed in 241.67 seconds (one run).
-Public references now run in a worker with a hard timeout. The C bridge in opengams-native has LP and
-MIP tests. It returns an unverified candidate. Keep exact verification independent of folded rows.
-The PyO3 sparse prototype is only a design reference. The engine needs
-resident labels and records with no conversion at a statement boundary.
+The model generator preserves source operations separately from collected
+coefficients. The linear verifier rebuilds supported expressions over exact
+rationals, checks the original and generated equations, bounds, integrality,
+and LP stationarity, complementarity and gap. For integer solves it checks
+a closed native bound. A change to a coefficient that matters within a
+variable's bounds downgrades even an infeasibility claim, as in 0.6.3.
+This is a first path. Full MIP confirmation, non-affine verification,
+nonlinear solvers, built-in backends, scaling edge cases and the remaining
+diagnostic differences still need work.
+
+Next add tables for three more LP/MIP library cases, then broaden
+preprocessing, control flow, GDX and nonlinear generation. The private
+Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
+Use the private project copy and keep fixtures and observations outside git.

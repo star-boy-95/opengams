@@ -128,6 +128,7 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
     let mut duals = vec![0.0; m];
     let mut iterations = 0;
     let mut nodes = 0;
+    let mut gap = f64::NAN;
     let mut bound = 0.0;
     let mut feasible = 0;
     // SAFETY: each output buffer is distinct, initialized, and sized to the
@@ -159,6 +160,7 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
             &mut iterations,
         ))?;
         if mip {
+            ok(Highs_getDoubleInfoValue(ptr, c"mip_gap".as_ptr(), &mut gap))?;
             ok(Highs_getInt64InfoValue(
                 ptr,
                 c"mip_node_count".as_ptr(),
@@ -180,6 +182,7 @@ pub(super) fn run(p: &Linear, limits: &Limits) -> Result<Candidate> {
         duals,
         objective,
         bound: (mip && bound.is_finite()).then_some(bound),
+        gap: gap.is_finite().then_some(gap.max(0.0)),
         iterations,
         nodes,
     })

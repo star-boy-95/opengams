@@ -58,7 +58,10 @@ impl Solution {
             0.0
         };
         let optimal = matches!(self.model_status, 1 | 2);
-        let valid = if optimal || self.model_status == 16 {
+        let valid = if optimal
+            || self.model_status == 16
+            || self.model_status == 7 && !self.primal.is_empty()
+        {
             0.0
         } else {
             NA
