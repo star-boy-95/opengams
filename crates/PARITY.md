@@ -2,13 +2,13 @@
 
 | Source | Programs | Equal | Different | Unsupported or unmeasured |
 | --- | ---: | ---: | ---: | ---: |
-| tests | 14772 | 4970 | 919 | 8883 |
+| tests | 14772 | 4986 | 903 | 8883 |
 | library | 7 | 5 | 0 | 2 |
 | tutorials | 7 | 1 | 0 | 6 |
-| public | 304 | 60 | 20 | 224 |
+| public | 304 | 60 | 19 | 225 |
 | random | 5000 | 2859 | 0 | 2141 |
 | steel | 1 | 0 | 0 | 1 |
-| manage | — | — | — | — |
+| manage | 4 | 0 | 0 | 4 |
 
 A dash means no completed sweep. An equal refusal matches the diagnostic,
 including its class, message, original position and include chain. A Rust

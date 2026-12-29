@@ -15,7 +15,7 @@ pub enum Step {
     Function(&'static str),
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Affine {
     pub constant: f64,
     pub terms: BTreeMap<usize, f64>,

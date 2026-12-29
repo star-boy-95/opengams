@@ -9,6 +9,9 @@ use num_rational::BigRational as Q;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::collections::BTreeMap;
 
+#[cfg(feature = "native")]
+pub mod certificate;
+
 const MAX_BITS: u64 = 32_768;
 fn rational(x: f64) -> Option<Q> {
     Q::from_float(x)
@@ -99,10 +102,13 @@ impl Exact {
         }
     }
     fn rebuild(ops: &[Step]) -> Option<Self> {
+        Self::with_numbers(ops, rational)
+    }
+    fn with_numbers(ops: &[Step], read: fn(f64) -> Option<Q>) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
         for &op in ops {
             let x = match op {
-                Step::Number(x) => Self::number(rational(x)?),
+                Step::Number(x) => Self::number(read(x)?),
                 Step::Column(j) => Self::column(j),
                 // Dropped columns still have separate identities. Unless
                 // their terms really cancel, verification must not pass.
@@ -369,6 +375,9 @@ mod linear {
             if !small(&dual_value) {
                 return Err(gap("dual precision budget"));
             }
+        }
+        if integer && result.model_status == 8 {
+            return Ok(());
         }
         if integer {
             let bound = q(result.bound.ok_or_else(|| gap("no integer bound"))?)?;

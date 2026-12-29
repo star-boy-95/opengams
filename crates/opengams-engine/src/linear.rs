@@ -3,8 +3,10 @@
 use crate::ast::Solve;
 use crate::error::{Diagnostic, Result};
 use crate::generate::Problem;
+use crate::proof::certificate::Certificate;
 use crate::results::Solution;
 use crate::scaling;
+use num_traits::ToPrimitive;
 use opengams_native::{Limits, Linear};
 
 fn clean(x: f64, tol: f64) -> f64 {
@@ -12,6 +14,51 @@ fn clean(x: f64, tol: f64) -> f64 {
 }
 
 pub fn solve(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
+    let mut out = raw(p, s, auto)?;
+    if out.model_status != 1 {
+        return Ok(out);
+    }
+    let gap = |why: &str| Diagnostic::gap(s.line, why);
+    let z = out.objective.ok_or_else(|| gap("missing objective"))?;
+    let proof = Certificate::new(p, s.maximize, z)
+        .ok_or_else(|| gap("cannot reconstruct optimality certificate"))?;
+    let confirmed = if p.cols.iter().any(|v| v.integer) {
+        proof
+            .mip(p, &mut out, |fixed| {
+                let mut lp = p.clone();
+                for (j, v) in lp.cols.iter_mut().enumerate() {
+                    if v.integer
+                        && let Some(x) = fixed
+                    {
+                        let val = x.get(j)?.round().to_f64()?;
+                        v.lo = val;
+                        v.up = val;
+                    }
+                    v.integer = false;
+                }
+                let mut candidate = raw(&lp, s, false).ok()?;
+                if candidate.model_status != 1 {
+                    return None;
+                }
+                Certificate::new(&lp, s.maximize, candidate.objective?)?.lp(&lp, &mut candidate)
+            })
+            .is_some()
+    } else {
+        proof.lp(p, &mut out).is_some()
+    };
+    if !confirmed {
+        out.model_status = 7;
+        out.solve_status = 4;
+        out.bound = None;
+        out.gap = None;
+    } else {
+        // Recheck the exported binary values after snapping to the exact face.
+        crate::proof::verify(p, &out, s.maximize, s.line)?;
+    }
+    Ok(out)
+}
+
+fn raw(p: &Problem, s: &Solve, auto: bool) -> Result<Solution> {
     let gap = |why: &str| Diagnostic::gap(s.line, why);
     let integer = p.cols.iter().any(|v| v.integer);
     if p.cols.is_empty() {

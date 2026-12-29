@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,772 unique
-jobs. 4,970 currently match, of which 4,061 completed without a refusal.
+jobs. 4,986 currently match, of which 4,077 completed without a refusal.
 1,430 need external code and nine timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -80,16 +80,23 @@ Do not interpret the elapsed time of refusals as a speedup.
 The model generator preserves source operations separately from collected
 coefficients. The linear verifier rebuilds supported expressions over exact
 rationals, checks the original and generated equations, bounds, integrality,
-and LP stationarity, complementarity and gap. For integer solves it checks
-a closed native bound. A change to a coefficient that matters within a
+and LP stationarity, complementarity and gap. Optimality is also checked
+over the shortest decimal inputs using rational elimination, bound
+propagation and a checked LP relaxation. Strict MIP requests require a
+feasible exact point. An unclosed strict gap yields integer-solution status
+with only the independently proved bound. Like 0.6.3, the default tolerance
+allows reliance on the solver's closed MIP bound in a sufficiently small
+box. A change to a coefficient that matters within a
 variable's bounds downgrades even an infeasibility claim, as in 0.6.3.
 This is a first path. Full MIP confirmation, non-affine verification,
 nonlinear solvers, built-in backends, scaling edge cases and the remaining
 diagnostic differences still need work.
 
-Tables work in the three additional library cases. Seven public MIP
-verdicts are too confident. Tighten this check first, then broaden
-preprocessing, control flow, GDX and nonlinear generation. The private
+The first run with stricter certificates removed the seven overconfident
+public MIP verdicts. Some were too conservative. The follow-up handles
+additional constraints that become active during exact reconstruction.
+Check the new sweep for remaining status and column-order differences.
+Next broaden preprocessing, control flow, GDX and nonlinear generation. The private
 Python Ghana 2015–2050 baseline with scenario none completed in 241.67 s.
 Use the private project copy and keep fixtures and observations outside git.
 
@@ -102,7 +109,8 @@ uses the unchanged reference, recording the inputs to each invocation,
 its first pre-solve snapshot, all solve records, final symbols and hashes
 of changed files. Reuse these observations with
 `python crates/parity/run.py --work "$WORK" manage --report`. The private
-group redacts diagnostics in verbose mode and keeps only aggregate counts
+group currently contains four unsupported source runs (510.01 s reference
+execution in all). The runner redacts diagnostics in verbose mode and keeps only aggregate counts
 in git. Its Python times exclude writing the snapshots. This step measures
 replay with reference inputs. A full Rust integration still has to build
 the next step's inputs and compare the final artifacts.

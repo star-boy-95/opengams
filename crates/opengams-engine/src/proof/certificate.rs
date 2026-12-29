@@ -1,0 +1,765 @@
+//! Rational optimality certificates for linear programs. The feasibility
+//! check in the parent module uses the actual binary inputs. The separate
+//! optimality check interprets each input as its shortest round-trip decimal,
+//! as in the reference linear backends. Solver floats only suggest a basis.
+use super::{Exact, Q, rational, small, violates};
+use crate::generate::Problem;
+use crate::results::Solution;
+use num_traits::{One, Signed, ToPrimitive, Zero};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+type Line = BTreeMap<usize, Q>;
+
+fn decimal(value: f64) -> Option<Q> {
+    if !value.is_finite() {
+        return None;
+    }
+    if value.fract() == 0.0 && value.abs() <= 9_007_199_254_740_992.0 {
+        return rational(value);
+    }
+    let text = serde_json::to_string(&value).ok()?;
+    let (mantissa, exponent) = text.split_once(['e', 'E']).unwrap_or((&text, "0"));
+    let digits = mantissa.split_once('.').map_or(0, |(_, s)| s.len() as i32);
+    let power = exponent.parse::<i32>().ok()? - digits;
+    let n: i64 = mantissa.replace('.', "").parse().ok()?;
+    Some(Q::from_integer(n.into()) * Q::from_integer(10.into()).pow(power))
+}
+
+/// Find one exact solution using sparse elimination. Missing unknowns are
+/// zero. A fill or precision budget stops proof attempts on pathological
+/// matrices. No partial result may be used as a certificate.
+fn solve(mut equations: Vec<(Line, Q)>) -> Option<Line> {
+    let mut users = BTreeMap::<usize, BTreeSet<usize>>::new();
+    let mut queue = BinaryHeap::new();
+    let mut work = 0usize;
+    for (i, (row, _)) in equations.iter().enumerate() {
+        for &j in row.keys() {
+            users.entry(j).or_default().insert(i);
+        }
+        queue.push(Reverse((row.len(), i)));
+    }
+    let mut pivots = Vec::new();
+    let mut used = vec![false; equations.len()];
+    while let Some(Reverse((count, i))) = queue.pop() {
+        if used[i] || count != equations[i].0.len() {
+            continue;
+        }
+        used[i] = true;
+        let (mut row, mut rhs) = std::mem::take(&mut equations[i]);
+        if row.is_empty() {
+            if !rhs.is_zero() {
+                return None;
+            }
+            continue;
+        }
+        let pivot = *row
+            .keys()
+            .min_by_key(|j| users.get(j).map_or(0, |s| s.len()))?;
+        for j in row.keys() {
+            users.get_mut(j)?.remove(&i);
+        }
+        let scale = row.remove(&pivot)?;
+        if scale.is_zero() {
+            return None;
+        }
+        rhs /= &scale;
+        if !small(&rhs) {
+            return None;
+        }
+        for a in row.values_mut() {
+            *a /= &scale;
+            if !small(a) {
+                return None;
+            }
+        }
+        for k in users.remove(&pivot)? {
+            work = work.saturating_add(1 + row.len());
+            if work > 1_000_000 {
+                return None;
+            }
+            let (target, value) = &mut equations[k];
+            let factor = target.remove(&pivot)?;
+            *value -= &factor * &rhs;
+            if !small(value) {
+                return None;
+            }
+            for (&j, a) in &row {
+                let b = target.entry(j).or_default();
+                *b -= &factor * a;
+                if !small(b) {
+                    return None;
+                }
+                if b.is_zero() {
+                    target.remove(&j);
+                    users.get_mut(&j)?.remove(&k);
+                } else {
+                    users.get_mut(&j)?.insert(k);
+                }
+            }
+            queue.push(Reverse((target.len(), k)));
+        }
+        pivots.push((pivot, row, rhs));
+    }
+    let mut result = Line::new();
+    for (j, row, mut value) in pivots.into_iter().rev() {
+        for (k, a) in row {
+            if let Some(v) = result.get(&k) {
+                value -= a * v;
+                if !small(&value) {
+                    return None;
+                }
+            }
+        }
+        if !value.is_zero() {
+            result.insert(j, value);
+        }
+    }
+    Some(result)
+}
+
+#[derive(Clone, Debug, Default)]
+struct Range {
+    lower: Option<Q>,
+    upper: Option<Q>,
+    integer: bool,
+}
+impl Range {
+    fn end(&self, upper: bool) -> Option<&Q> {
+        if upper {
+            self.upper.as_ref()
+        } else {
+            self.lower.as_ref()
+        }
+    }
+    fn fixed(&self) -> bool {
+        self.lower.is_some() && self.lower == self.upper
+    }
+    fn contains(&self, x: &Q) -> bool {
+        self.lower.as_ref().is_none_or(|v| v <= x)
+            && self.upper.as_ref().is_none_or(|v| v >= x)
+            && (!self.integer || x.is_integer())
+    }
+    fn restrict(&mut self, upper: bool, x: Q) -> bool {
+        if !small(&x) {
+            return false;
+        }
+        let x = if !self.integer {
+            x
+        } else if upper {
+            x.floor()
+        } else {
+            x.ceil()
+        };
+        let end = if upper {
+            &mut self.upper
+        } else {
+            &mut self.lower
+        };
+        if end
+            .as_ref()
+            .is_none_or(|v| if upper { x < *v } else { x > *v })
+        {
+            *end = Some(x);
+            true
+        } else {
+            false
+        }
+    }
+    fn empty(&self) -> bool {
+        self.lower
+            .as_ref()
+            .zip(self.upper.as_ref())
+            .is_some_and(|(lo, up)| lo > up)
+    }
+}
+
+struct Cut {
+    sense: &'static str,
+    form: Exact,
+}
+
+impl Cut {
+    fn value(&self, point: &[Q]) -> Option<Q> {
+        self.form.value(|j| point.get(j).cloned())
+    }
+
+    /// The range of the other terms bounds a single column. Compute the
+    /// common sum once, retaining at most one missing (infinite) endpoint.
+    fn propagate(&self, limits: &mut [Range], ge: bool) -> Option<bool> {
+        let mut sum = self.form.offset.clone();
+        let mut missing = None;
+        for (&j, a) in &self.form.coefficients {
+            if let Some(v) = limits.get(j)?.end(a.is_positive() == ge) {
+                sum += v * a;
+                if !small(&sum) {
+                    return Some(false);
+                }
+            } else if missing.replace(j).is_some() {
+                return Some(false);
+            }
+        }
+        if missing.is_none()
+            && if ge {
+                sum.is_negative()
+            } else {
+                sum.is_positive()
+            }
+        {
+            return None;
+        }
+        let mut changed = false;
+        for (&j, a) in &self.form.coefficients {
+            if missing.is_some_and(|k| k != j) {
+                continue;
+            }
+            let col = limits.get_mut(j)?;
+            let upper = a.is_positive() != ge;
+            let rest = if let Some(end) = col.end(!upper) {
+                a * end - &sum
+            } else {
+                -&sum
+            };
+            changed |= col.restrict(upper, rest / a);
+            if col.empty() {
+                return None;
+            }
+        }
+        Some(changed)
+    }
+}
+
+pub struct Certificate {
+    rows: Vec<Cut>,
+    bounds: Vec<Range>,
+    sign: Q,
+    strict: bool,
+    tolerance: Q,
+    small_problem: bool,
+}
+impl Certificate {
+    pub fn new(p: &Problem, maximize: bool, objective: f64) -> Option<Self> {
+        let mut rows = Vec::with_capacity(p.rows.len());
+        let mut offset = None;
+        let mut obj_rows = 0;
+        for row in &p.rows {
+            let form = Exact::with_numbers(&row.expression, decimal)?;
+            if form.coefficients.keys().any(|&j| j >= p.cols.len()) {
+                return None;
+            }
+            if row.sense != "n"
+                && let Some(coef) = row.affine.as_ref()?.terms.get(&0)
+            {
+                obj_rows += 1;
+                if row.sense == "e" {
+                    offset = Some(row.rhs / coef);
+                }
+            }
+            rows.push(Cut {
+                sense: row.sense,
+                form,
+            });
+        }
+        let mut bounds = Vec::with_capacity(p.cols.len());
+        for v in &p.cols {
+            if v.lo.is_nan() || v.up.is_nan() || v.lo == f64::INFINITY || v.up == f64::NEG_INFINITY
+            {
+                return None;
+            }
+            let mut r = Range {
+                integer: v.integer,
+                ..Range::default()
+            };
+            if v.lo.is_finite() {
+                r.restrict(false, decimal(v.lo)?);
+            }
+            if v.up.is_finite() {
+                r.restrict(true, decimal(v.up)?);
+            }
+            bounds.push(r);
+        }
+        let abs = p.options.get("optca").copied().unwrap_or(1e-9);
+        let rel = p.options.get("optcr").copied().unwrap_or(1e-6);
+        let adjusted = if obj_rows == 1 {
+            objective - offset.unwrap_or(0.0)
+        } else {
+            objective
+        };
+        let tol = abs
+            .max(rel * objective.abs())
+            .min(1e-6 * adjusted.abs().max(1.0));
+        Some(Self {
+            rows,
+            bounds,
+            sign: if maximize { -Q::one() } else { Q::one() },
+            strict: abs < 1e-9 || rel < 1e-6,
+            tolerance: rational(tol)?,
+            small_problem: p.cols.len() <= 250
+                && (p.rows.len() <= 250 || p.cols.len() <= 50 && p.rows.len() <= 1000),
+        })
+    }
+
+    fn tighten(&self, bounds: &mut [Range], passes: usize) -> Option<()> {
+        if bounds.iter().any(Range::empty) {
+            return None;
+        }
+        for _ in 0..passes {
+            let mut changed = false;
+            for row in &self.rows {
+                if matches!(row.sense, "l" | "e") {
+                    changed |= row.propagate(bounds, false)?;
+                }
+                if matches!(row.sense, "g" | "e") {
+                    changed |= row.propagate(bounds, true)?;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Some(())
+    }
+
+    fn feasible(&self, point: &[Q]) -> bool {
+        self.bounds.len() == point.len()
+            && self.bounds.iter().zip(point).all(|(r, x)| r.contains(x))
+            && self.rows.iter().all(|row| {
+                row.sense == "n"
+                    || row
+                        .value(point)
+                        .is_some_and(|v| !violates(row.sense, &v, &Q::zero()))
+            })
+    }
+
+    /// Reconstruct the nearest active face, with integer coordinates fixed.
+    /// The final exact substitution is authoritative, even for dependent rows.
+    fn snap(&self, primal: &[f64], duals: &[f64]) -> Option<Vec<Q>> {
+        if primal.len() != self.bounds.len() {
+            return None;
+        }
+        let mut point = Vec::with_capacity(primal.len());
+        for (r, &v) in self.bounds.iter().zip(primal) {
+            let mut x = decimal(if r.integer { v.round_ties_even() } else { v })?;
+            for end in [&r.lower, &r.upper].into_iter().flatten() {
+                if (&x - end).abs() <= rational(1e-10)? {
+                    x = end.clone();
+                }
+            }
+            if r.integer && !r.contains(&x) {
+                return None;
+            }
+            point.push(x);
+        }
+        if self.feasible(&point) {
+            return Some(point);
+        }
+        // A correction to an equality can move a previously inactive
+        // inequality a few ulps past its endpoint. Include it in the next
+        // solve. Try again without fixing nearly active continuous bounds
+        // when they are inconsistent with the exact equations.
+        self.face(&point, duals, true)
+            .or_else(|| self.face(&point, duals, false))
+    }
+
+    fn face(&self, point: &[Q], duals: &[f64], active: bool) -> Option<Vec<Q>> {
+        let mut trial = point.to_vec();
+        let mut rows = BTreeSet::new();
+        let mut ends = Line::new();
+        for (j, (r, x)) in self.bounds.iter().zip(point).enumerate() {
+            if r.integer
+                || r.fixed()
+                || active && (r.lower.as_ref() == Some(x) || r.upper.as_ref() == Some(x))
+            {
+                ends.insert(j, Q::zero());
+            }
+        }
+        let max_change = rational(1e-6)?;
+        for _ in 0..6 {
+            for (j, (r, x)) in self.bounds.iter().zip(&trial).enumerate() {
+                if !r.contains(x) {
+                    let end = r.end(r.upper.as_ref().is_some_and(|up| x > up))?;
+                    ends.insert(j, end - &point[j]);
+                }
+            }
+            for (i, row) in self.rows.iter().enumerate() {
+                if row.sense == "n" || rows.contains(&i) {
+                    continue;
+                }
+                let residual = row.value(&trial)?;
+                if row.sense == "e"
+                    || active && duals.get(i).is_some_and(|&y| y != 0.)
+                    || violates(row.sense, &residual, &Q::zero())
+                {
+                    rows.insert(i);
+                }
+            }
+            let mut equations = Vec::with_capacity(rows.len() + ends.len());
+            for (&j, delta) in &ends {
+                equations.push((Line::from([(j, Q::one())]), delta.clone()));
+            }
+            for &i in &rows {
+                let row = &self.rows[i];
+                equations.push((row.form.coefficients.clone(), -row.value(point)?));
+            }
+            trial.clone_from_slice(point);
+            for (j, delta) in solve(equations)? {
+                let x = trial.get_mut(j)?;
+                if delta.abs() > &max_change * x.abs().max(Q::one()) {
+                    return None;
+                }
+                *x += delta;
+            }
+            if self.feasible(&trial) {
+                return Some(trial);
+            }
+        }
+        None
+    }
+
+    fn weights(&self, duals: &[f64]) -> Option<Line> {
+        if self.rows.len() != duals.len() {
+            return None;
+        }
+        let mut y = Line::new();
+        for (i, (row, &d)) in self.rows.iter().zip(duals).enumerate() {
+            if d == 0. || row.sense == "n" {
+                continue;
+            }
+            let w = -&self.sign * rational(d)?;
+            if row.sense == "e" || w.is_positive() == (row.sense == "l") {
+                y.insert(i, w);
+            }
+        }
+        Some(y)
+    }
+
+    /// sign*z + sum(y_i * row_i) is a lower bound on sign*z at every
+    /// feasible point. Minimize this affine function over the column box.
+    fn cost(&self, y: &Line) -> Option<Exact> {
+        let mut form = Exact::column(0).scale(&self.sign)?;
+        for (&i, w) in y {
+            let row = self.rows.get(i)?;
+            if row.sense != "e" && (row.sense == "n" || w.is_positive() != (row.sense == "l")) {
+                return None;
+            }
+            form.offset += w * &row.form.offset;
+            if !small(&form.offset) {
+                return None;
+            }
+            for (&j, a) in &row.form.coefficients {
+                let c = form.coefficients.entry(j).or_default();
+                *c += a * w;
+                if !small(c) {
+                    return None;
+                }
+                if c.is_zero() {
+                    form.coefficients.remove(&j);
+                }
+            }
+        }
+        Some(form)
+    }
+
+    /// Try to remove slope noise exactly in the free columns of the
+    /// proposed basis. Always check signs and the resulting cost anew.
+    fn correct(&self, y: &Line, slope: &Line, point: &[Q]) -> Option<Line> {
+        let mut system = BTreeMap::new();
+        for (j, (r, x)) in self.bounds.iter().zip(point).enumerate() {
+            if r.fixed() {
+                continue;
+            }
+            if r.lower.as_ref() != Some(x) && r.upper.as_ref() != Some(x)
+                || slope
+                    .get(&j)
+                    .is_some_and(|s| r.end(s.is_negative()).is_none())
+            {
+                system.insert(
+                    j,
+                    (Line::new(), -slope.get(&j).cloned().unwrap_or_default()),
+                );
+            }
+        }
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.sense != "e" && !y.contains_key(&i) {
+                continue;
+            }
+            for (&j, c) in &row.form.coefficients {
+                if let Some((line, _)) = system.get_mut(&j) {
+                    line.insert(i, c.clone());
+                }
+            }
+        }
+        let mut next = y.clone();
+        for (i, v) in solve(system.into_values().collect())? {
+            let w = next.entry(i).or_default();
+            *w += v;
+            if w.is_zero() {
+                next.remove(&i);
+            }
+        }
+        Some(next)
+    }
+
+    fn lower_bound(&self, point: &[Q], duals: &[f64]) -> Option<Q> {
+        let y = self.weights(duals)?;
+        let form = self.cost(&y)?;
+        let bound = |f: &Exact| {
+            f.value(|j| {
+                let c = f.coefficients.get(&j)?;
+                self.bounds.get(j)?.end(c.is_negative()).cloned()
+            })
+        };
+        let initial = bound(&form);
+        let value = &self.sign * point.first()?;
+        if initial
+            .as_ref()
+            .is_some_and(|b| &value - b <= self.tolerance)
+        {
+            return initial;
+        }
+        let corrected = self
+            .correct(&y, &form.coefficients, point)
+            .and_then(|weights| self.cost(&weights))
+            .and_then(|f| bound(&f));
+        initial.max(corrected)
+    }
+
+    fn apply(&self, p: &Problem, out: &mut Solution, x: &[Q]) -> Option<()> {
+        let z = x.first()?.to_f64()?;
+        if out.bound == out.objective {
+            out.bound = Some(z);
+        }
+        out.objective = Some(z);
+        out.primal = x.iter().map(|q| q.to_f64()).collect::<Option<_>>()?;
+        for ((r, row), level) in p.rows.iter().zip(&self.rows).zip(&mut out.levels) {
+            if r.sense != "n" {
+                *level = (row.value(x)? + decimal(r.rhs)?).to_f64()?;
+            }
+        }
+        Some(())
+    }
+
+    pub fn lp(&self, p: &Problem, out: &mut Solution) -> Option<Q> {
+        let point: Vec<Q> = out
+            .primal
+            .iter()
+            .map(|&v| rational(v))
+            .collect::<Option<_>>()?;
+        if !self.strict
+            && let Some(bound) = self.lower_bound(&point, &out.duals)
+            && &self.sign * point.first()? - &bound <= self.tolerance
+        {
+            return Some(bound);
+        }
+        let x = self.snap(&out.primal, &out.duals)?;
+        let bound = self.lower_bound(&x, &out.duals)?;
+        if &self.sign * x.first()? - &bound > self.tolerance {
+            return None;
+        }
+        self.apply(p, out, &x)?;
+        Some(bound)
+    }
+
+    /// Search only boxes capable of a better objective. Every cut and
+    /// integer split here is exact, including the two ends of each branch.
+    fn excludes_better(&self, initial: Vec<Range>, target: &Q) -> bool {
+        let mut open = vec![initial];
+        let budget = 2_000usize.min(100_000 / self.rows.len().max(1));
+        for _ in 0..budget {
+            let Some(mut bounds) = open.pop() else {
+                return true;
+            };
+            if self.tighten(&mut bounds, 8).is_none() {
+                continue;
+            }
+            if bounds[0]
+                .end(self.sign.is_negative())
+                .is_some_and(|v| &self.sign * v >= *target)
+            {
+                continue;
+            }
+            let Some((j, mid)) = bounds
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.integer && !r.fixed())
+                .find_map(|(j, r)| {
+                    r.lower
+                        .as_ref()
+                        .zip(r.upper.as_ref())
+                        .map(|(a, b)| (j, ((a + b) / Q::from_integer(2.into())).floor()))
+                })
+            else {
+                return false;
+            };
+            let mut other = bounds.clone();
+            if !bounds[j].restrict(true, mid.clone()) || !other[j].restrict(false, mid + Q::one()) {
+                return false;
+            }
+            open.push(other);
+            open.push(bounds);
+        }
+        open.is_empty()
+    }
+
+    pub fn mip(
+        &self,
+        p: &Problem,
+        out: &mut Solution,
+        mut relaxation: impl FnMut(Option<&[Q]>) -> Option<Q>,
+    ) -> Option<()> {
+        let value = &self.sign * rational(out.objective?)?;
+        let mut bounds = self.bounds.clone();
+        bounds.first_mut()?.restrict(
+            self.sign.is_positive(),
+            &self.sign * (&value + &self.tolerance),
+        );
+        if self.tighten(&mut bounds, 5).is_none() {
+            return Some(());
+        }
+        let near = Q::from_integer(10_000.into());
+        if !self.strict
+            && bounds.iter().all(|r| {
+                r.lower.as_ref().is_some_and(|v| v >= &-&near)
+                    && r.upper.as_ref().is_some_and(|v| v <= &near)
+            })
+        {
+            return Some(());
+        }
+        let point = self.snap(&out.primal, &[]);
+        if self.strict && point.is_none() {
+            return None;
+        }
+        let x = match point {
+            Some(x) => {
+                self.apply(p, out, &x)?;
+                x
+            }
+            None => out
+                .primal
+                .iter()
+                .map(|&v| rational(v))
+                .collect::<Option<Vec<_>>>()?,
+        };
+        let value = &self.sign * x.first()?;
+        let bound = relaxation(None);
+        let target = &value - &self.tolerance;
+        if bound.as_ref().is_some_and(|b| b >= &target) {
+            return Some(());
+        }
+        if self.small_problem {
+            let mut domain = self.bounds.clone();
+            domain
+                .first_mut()?
+                .restrict(self.sign.is_positive(), &self.sign * &target);
+            if self.excludes_better(domain, &target) {
+                return Some(());
+            }
+        }
+        if self.strict {
+            out.model_status = 8;
+            out.bound = bound.and_then(|b| (&self.sign * b).to_f64());
+            out.gap = out
+                .bound
+                .zip(out.objective)
+                .map(|(b, x)| (b - x).abs() / x.abs().max(1.));
+            return Some(());
+        }
+        if bound.is_none()
+            && !bounds
+                .iter()
+                .all(|r| !r.integer || r.lower.is_some() && r.upper.is_some())
+        {
+            return None;
+        }
+        let fixed = relaxation(Some(&x))?;
+        (fixed >= target - &self.tolerance).then_some(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn q(n: i64) -> Q {
+        Q::from_integer(n.into())
+    }
+    #[test]
+    fn decimals_follow_the_printed_value() {
+        assert_eq!(
+            decimal(0.1).unwrap() + decimal(0.2).unwrap(),
+            decimal(0.3).unwrap()
+        );
+        assert_ne!(decimal(0.1), rational(0.1));
+        for x in [
+            0.1,
+            1e-60,
+            1.34e299,
+            -1e-300,
+            3.456789012345679e-5,
+            f64::MAX,
+            f64::from_bits(1),
+        ] {
+            assert_eq!(decimal(x).unwrap().to_f64(), Some(x));
+        }
+    }
+    #[test]
+    fn dependent_rows_and_inconsistent_rows() {
+        let a = Line::from([(0, q(1)), (2, q(3))]);
+        let b = Line::from([(0, q(2)), (2, q(6))]);
+        assert!(solve(vec![(a.clone(), q(1)), (b.clone(), q(1))]).is_none());
+        let x = solve(vec![(a, q(1)), (b, q(2))]).unwrap();
+        assert_eq!(x[&0], q(1));
+    }
+    #[test]
+    fn odd_halfspaces_round_inward_for_integer_columns() {
+        let mut bounds = vec![
+            Range {
+                integer: true,
+                ..Range::default()
+            },
+            Range {
+                lower: Some(q(1)),
+                ..Range::default()
+            },
+        ];
+        let row = Cut {
+            sense: "l",
+            form: Exact {
+                offset: q(-4),
+                coefficients: Line::from([(0, q(2)), (1, q(1))]),
+            },
+        };
+        assert_eq!(row.propagate(&mut bounds, false), Some(true));
+        assert_eq!(bounds[0].upper, Some(q(1)));
+        bounds[0].lower = Some(q(2));
+        assert_eq!(row.propagate(&mut bounds, false), None);
+    }
+    #[test]
+    fn snapping_an_equality_can_make_another_row_active() {
+        let cert = Certificate {
+            rows: vec![
+                Cut {
+                    sense: "e",
+                    form: Exact {
+                        offset: q(-1),
+                        coefficients: Line::from([(0, q(1)), (1, q(1))]),
+                    },
+                },
+                Cut {
+                    sense: "l",
+                    form: Exact {
+                        offset: -decimal(0.49999999999999994).unwrap(),
+                        coefficients: Line::from([(0, q(1))]),
+                    },
+                },
+            ],
+            bounds: vec![Range::default(); 2],
+            sign: Q::one(),
+            strict: true,
+            tolerance: Q::zero(),
+            small_problem: true,
+        };
+        let point = cert.snap(&[0.4999999999999999, 0.5], &[]).unwrap();
+        assert_eq!(point[0], decimal(0.49999999999999994).unwrap());
+        assert_eq!(&point[0] + &point[1], Q::one());
+    }
+}

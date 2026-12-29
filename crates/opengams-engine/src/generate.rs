@@ -9,7 +9,7 @@ use crate::index::Domain;
 use crate::runtime::{Env, Runtime};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Column {
     pub name: String,
     pub key: Key,
@@ -19,7 +19,7 @@ pub struct Column {
     pub integer: bool,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Row {
     pub name: String,
     pub key: Key,
@@ -46,7 +46,7 @@ impl Row {
         )
     }
 }
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 pub struct Problem {
     pub cols: Vec<Column>,
     pub rows: Vec<Row>,
