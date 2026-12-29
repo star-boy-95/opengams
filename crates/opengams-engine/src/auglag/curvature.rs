@@ -183,6 +183,49 @@ fn positive(h: &[f64], n: usize, tangent: &[f64], eps: f64) -> Option<bool> {
 }
 
 impl Model<'_> {
+    /// Once the objective definition is eliminated, a box minimum must
+    /// have nonnegative curvature on its free face. Check joint directions
+    /// even when the search did not have a budget for pairwise probes.
+    /// This path uses the sparse derivative schedule and requires no LAPACK.
+    pub(super) fn box_curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {
+        let Some(i) = self.obj.row else {
+            return Some(true);
+        };
+        let row = &self.p.rows[i];
+        if !self.constraints.is_empty() || row.affine.is_some() {
+            return Some(true);
+        }
+        if x.len() != self.p.cols.len() || clock.expired() {
+            return None;
+        }
+        let gradient = self.objective(x)?.g;
+        let mut free = vec![false; x.len()];
+        for &j in &self.bounds.free {
+            let v = &self.p.cols[j];
+            // A strict first-order cost for leaving an active bound
+            // removes that coordinate from the critical directions.
+            free[j] = !(x[j] == v.lo && gradient[j] > 0. || x[j] == v.up && gradient[j] < 0.);
+        }
+        let mut graph = crate::nonlinear::compile(x.len(), [row], line).ok()?;
+        let mut values = vec![0.; graph.hessian_pattern().len()];
+        // The magnitude of the objective coefficient is a positive
+        // scale. Dividing by it here could underflow a nonzero entry.
+        let weight = -self.sign * self.obj.coefficient.signum();
+        if !graph.hessian(x, &[weight], &mut values) {
+            return None;
+        }
+        let mut entries = Vec::new();
+        for (&[a, b], value) in graph.hessian_pattern().iter().zip(values) {
+            let (j, k) = (a as usize, b as usize);
+            if value != 0. && *free.get(j)? && *free.get(k)? {
+                entries.push(([j, k], num_rational::BigRational::from_float(value)?));
+            }
+        }
+        Some(crate::proof::curvature::nonnegative(entries, || {
+            clock.expired()
+        }))
+    }
+
     pub(super) fn curvature(&self, x: &[f64], clock: &Clock, line: usize) -> Option<bool> {
         if self.p.rows.iter().all(|r| r.affine.is_some()) {
             return Some(true);

@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 #[cfg(feature = "native")]
 pub mod certificate;
 #[cfg(feature = "native")]
+pub(crate) mod curvature;
+#[cfg(feature = "native")]
 pub(crate) mod exact_lp;
 #[cfg(feature = "native")]
 mod feasibility;

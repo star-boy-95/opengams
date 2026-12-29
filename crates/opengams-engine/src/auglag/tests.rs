@@ -281,6 +281,34 @@ fn joint_moves_restore_a_linked_balance() {
 }
 
 #[test]
+fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    for (n, term, accepted) in [
+        (17, "3*x('i1')*x('i2')", false),
+        (34, "3*x('i33')*x('i34')", false),
+        (
+            17,
+            "1.5*(x('i1')*x('i2') + x('i2')*x('i3') + x('i1')*x('i3'))",
+            false,
+        ),
+        (17, "2*x('i1')*x('i2')", true),
+        (64, "x('i1')*x('i2')", true),
+    ] {
+        let out = solve_source(&format!(
+            "set i/i1*i{n}/; variables z,x(i);
+            x.lo(i)=-1; x.up(i)=1; equation f;
+            f.. z=e=sum(i,sqr(x(i)))-{term}; model m/all/;
+            solve m using nlp minimizing z;"
+        ));
+        let s = &out["solves"][0];
+        assert_eq!(s["model_status"] == 2, accepted, "{s}");
+        assert_eq!(s["solve_status"], if accepted { 1 } else { 4 }, "{s}");
+    }
+}
+
+#[test]
 fn curvature_rules_out_saddles_and_unpriced_flat_axes() {
     if !opengams_native::precise::available()
         || opengams_native::dense::symmetric(vec![1.], 1).is_err()
