@@ -143,7 +143,17 @@ pub(crate) fn original_with(
     x: &[f64],
     uncertainty: impl FnMut(Step, &[Range]) -> Option<Option<Range>>,
 ) -> Option<[f64; 2]> {
-    evaluate(ops, x, true, uncertainty)
+    evaluate(ops, x, None, true, uncertainty)
+}
+
+/// Evaluate the written expression for every possible value of a column
+/// removed by the collector. Reject missing, empty and unbounded boxes.
+pub(crate) fn original_in_box(
+    ops: &[Step],
+    x: &[f64],
+    omitted: &std::collections::BTreeMap<usize, [f64; 2]>,
+) -> Option<[f64; 2]> {
+    evaluate(ops, x, Some(omitted), true, |_, _| Some(None))
 }
 
 /// Disagreement at one point rules out an unchanged equation. For this
@@ -151,7 +161,7 @@ pub(crate) fn original_with(
 /// form. The hull with the rounded step could mask a lost branch. The
 /// narrower interval must never be used to confirm a candidate.
 pub(crate) fn disagrees(ops: &[Step], folded: &[Step], x: &[f64], tolerance: f64) -> bool {
-    let Some([a, b]) = evaluate(ops, x, false, |_, _| Some(None))
+    let Some([a, b]) = evaluate(ops, x, None, false, |_, _| Some(None))
         .or_else(|| crate::proof::affine_enclosure(ops, x))
     else {
         return false;
@@ -167,6 +177,7 @@ pub(crate) fn include_observed(value: Range, ops: &[Step], budget: &mut usize) -
 fn evaluate(
     ops: &[Step],
     x: &[f64],
+    omitted: Option<&std::collections::BTreeMap<usize, [f64; 2]>>,
     include_steps: bool,
     mut uncertainty: impl FnMut(Step, &[Range]) -> Option<Option<Range>>,
 ) -> Option<[f64; 2]> {
@@ -178,7 +189,16 @@ fn evaluate(
         let v = match step {
             Step::Number(x) => Range::number(x)?,
             Step::Column(j) => Range::number(*x.get(j)?)?,
-            Step::Absent(_) => return crate::proof::affine_enclosure(ops, x),
+            Step::Absent(j) => {
+                let Some(boxes) = omitted else {
+                    return crate::proof::affine_enclosure(ops, x);
+                };
+                let &[lo, hi] = boxes.get(&j)?;
+                if lo > hi || !lo.is_finite() || !hi.is_finite() {
+                    return None;
+                }
+                Range::number(lo)?.hull(Range::number(hi)?)
+            }
             Step::Neg => stack.pop()?.neg()?,
             Step::Binary(Op::Data(f)) => {
                 let b = stack.pop()?;
@@ -320,6 +340,29 @@ mod tests {
     use super::super::Builder;
     use super::*;
     use Step::*;
+    #[test]
+    fn a_missing_base_ranges_over_the_declared_box() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let ops = [
+            Column(0),
+            Absent(8),
+            Number(2.),
+            Binary(Op::Pow),
+            Binary(Op::Mul),
+        ];
+        let mut boxes = std::collections::BTreeMap::new();
+        let interval = |b: &_| original_in_box(&ops, &[-2.], b);
+        assert!(interval(&boxes).is_none());
+        for bounds in [[2., 1.], [1., f64::INFINITY]] {
+            boxes.insert(8, bounds);
+            assert!(interval(&boxes).is_none());
+        }
+        boxes.insert(8, [2., 4.]);
+        assert_eq!(interval(&boxes), Some([-32., -8.]));
+    }
+
     #[test]
     fn a_rounded_step_encloses_both_sides_before_outer_arithmetic() {
         if !opengams_native::precise::available() {

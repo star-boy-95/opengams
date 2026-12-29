@@ -8,7 +8,7 @@ mod points;
 mod repeated;
 use crate::algebra::Step;
 use crate::arithmetic::Op;
-use crate::generate::{Column as Variable, Problem};
+use crate::generate::Problem;
 use crate::tape::enclosure::{Range, apply};
 use crate::tape::{Program, compile::Action, kernel::Kernel};
 use opengams_native::precise::Binary as B;
@@ -60,25 +60,32 @@ impl Atoms {
         self.pair(k, a, b, None)
     }
 
-    fn power(&mut self, a: Poly, exponent: Range, columns: &[Variable]) -> Option<Poly> {
+    fn power(&mut self, a: Poly, exponent: Range, p: &Problem) -> Option<Poly> {
         // The affine collector can turn x^p into 1 or x when p rounds
         // to zero or one. Factor out that integer power and enclose the
         // remaining x^(p-n) over the whole positive finite box. The
         // resulting interval coefficient must pass the full loss bound.
         if self.pending.is_empty() && a.terms.len() == 1 {
             let (&[j, k], coefficient) = a.terms.first_key_value()?;
-            let variable = columns.get(j)?;
             let [lo, hi] = exponent.ends()?;
             let n = lo.round();
+            // A zero exponent may have removed the base from the
+            // solver altogether. Its declared box still constrains the
+            // original power. Never substitute the starting value.
+            let [lower, upper] = match p.cols.get(j) {
+                Some(col) => [col.lo, col.up],
+                None if n == 0. => *p.omitted.get(&(ONE - 1).checked_sub(j)?)?,
+                None => return None,
+            };
             if k == ONE
                 && coefficient.same_point(&Range::number(1.)?)
-                && variable.lo > 0.
-                && variable.lo <= variable.up
-                && variable.up.is_finite()
+                && lower > 0.
+                && lower <= upper
+                && upper.is_finite()
                 && n == hi.round()
                 && matches!(n, 0. | 1.)
             {
-                let base = Range::number(variable.lo)?.hull(Range::number(variable.up)?);
+                let base = Range::number(lower)?.hull(Range::number(upper)?);
                 let factor = base.binary(B::Pow, &exponent.binary(B::Sub, &Range::number(n)?)?)?;
                 self.elided_power = true;
                 if n == 0. {
@@ -318,12 +325,7 @@ impl Poly {
         }
         Some(out)
     }
-    fn original(
-        ops: &[Step],
-        columns: &[Variable],
-        budget: &mut usize,
-        atoms: &mut Atoms,
-    ) -> Option<Self> {
+    fn original(ops: &[Step], p: &Problem, budget: &mut usize, atoms: &mut Atoms) -> Option<Self> {
         let mut stack: Vec<Self> = Vec::new();
         for (i, &op) in ops.iter().enumerate() {
             let value = match op {
@@ -390,7 +392,7 @@ impl Poly {
                                 [0., 0.] => Self::number(1.)?,
                                 [1., 1.] => a,
                                 [2., 2.] if a.expand_square() => a.times(&a, budget)?,
-                                _ if !a.is_constant() => atoms.power(a, c, columns)?,
+                                _ if !a.is_constant() => atoms.power(a, c, p)?,
                                 _ => Self::scalar(a.constant()?.binary(B::Pow, &c)?)?,
                             }
                         }
@@ -472,8 +474,8 @@ pub(crate) fn affine_agreement(
     tolerance: f64,
 ) -> Option<bool> {
     let mut budget = LIMIT;
-    let mut original =
-        Poly::original(&row.expression, &p.cols, &mut budget, &mut Atoms::default())?;
+    let mut atoms = Atoms::default();
+    let mut original = Poly::original(&row.expression, p, &mut budget, &mut atoms)?;
     if original.terms.keys().any(|k| k[1] != ONE) {
         return None;
     }
@@ -498,7 +500,10 @@ pub(crate) fn affine_agreement(
         let have = affine.terms.get(&j).copied().unwrap_or(0.);
         let [lo, hi] = c.binary(B::Sub, &Range::number(have)?)?.ends()?;
         let error = lo.abs().max(hi.abs());
-        if error <= 1e-12 * have.abs() || lo <= 0. && hi >= 0. && error <= 1e-60 {
+        if error == 0.
+            || !atoms.elided_power
+                && (error <= 1e-12 * have.abs() || lo <= 0. && hi >= 0. && error <= 1e-60)
+        {
             continue;
         }
         if error * col.lo.abs().max(col.up.abs()) > tolerance {
@@ -530,7 +535,7 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
             atoms.used = 0;
             atoms.elided_power = false;
             atoms.changes.clear();
-            let Some(original) = Poly::original(ops, &p.cols, &mut budget, &mut atoms) else {
+            let Some(original) = Poly::original(ops, p, &mut budget, &mut atoms) else {
                 return tol
                     .refuted_at_bound(p, r, x, atoms.missing)
                     .then_some(false);
@@ -554,6 +559,7 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::generate::Column as Variable;
     fn single_row(expression: Vec<Step>, upper: f64) -> (Problem, Program) {
         let (affine, folded) = crate::algebra::fold(&expression, 1).unwrap();
         let problem = Problem {
@@ -770,6 +776,35 @@ mod tests {
         p.rows[0].expression[3] = Number(1.);
         p.rows[0].folded[3] = Number(0.);
         assert_ne!(check(&p), Some(true));
+    }
+
+    #[test]
+    fn a_base_removed_by_rounding_keeps_its_original_bounds() {
+        use Step::*;
+        if !opengams_native::precise::available() {
+            return;
+        }
+        let (mut p, _) = single_row(vec![Column(0)], 9.);
+        p.rows[0].expression.extend([
+            Absent(3),
+            Number(1.),
+            Number(1e-16),
+            Binary(Op::Add),
+            Number(1.),
+            Binary(Op::Sub),
+            Binary(Op::Pow),
+            Binary(Op::Mul),
+        ]);
+        let agrees = |p: &Problem| affine_agreement(p, &p.rows[0], 0., 1e-6);
+        assert_ne!(agrees(&p), Some(true));
+        for bounds in [[0., 1.], [1., f64::INFINITY], [-1., 0.5]] {
+            p.omitted.insert(3, bounds);
+            assert_ne!(agrees(&p), Some(true));
+        }
+        p.omitted.insert(3, [0.1, 100.]);
+        assert_eq!(agrees(&p), Some(true));
+        p.cols[0].up = 1e12;
+        assert_eq!(agrees(&p), Some(false));
     }
 
     #[test]
@@ -1041,7 +1076,8 @@ mod tests {
                 Binary(Op::Add),
             ]);
         }
-        let a = Poly::original(&ops, &[], &mut 5000, &mut Atoms::default()).unwrap();
+        let a =
+            Poly::original(&ops, &Problem::default(), &mut 5000, &mut Atoms::default()).unwrap();
         let [lo, hi] = a.terms[&[0, 0]].ends().unwrap();
         assert!(lo > 798. && hi < 801. && hi - lo < 1e-10);
     }
@@ -1062,7 +1098,13 @@ mod tests {
             Binary(Op::Mul),
         ];
         let mut budget = 10;
-        let q = Poly::original(&ops, &[], &mut budget, &mut Atoms::default()).unwrap();
+        let q = Poly::original(
+            &ops,
+            &Problem::default(),
+            &mut budget,
+            &mut Atoms::default(),
+        )
+        .unwrap();
         assert_eq!(q.terms[&[0, 0]].ends(), Some([1., 1.]));
         let p = Problem {
             cols: vec![Variable {

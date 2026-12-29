@@ -365,7 +365,9 @@ pub(crate) fn written_range(
     {
         return row.interval(x);
     }
-    let original = Exact::rebuild(&row.expression)?;
+    let Some(original) = Exact::rebuild(&row.expression) else {
+        return crate::tape::enclosure::original_in_box(&row.expression, x, &p.omitted);
+    };
     interval_of(&original, |j| {
         if j < p.cols.len() {
             Some([*x.get(j)?; 2])
