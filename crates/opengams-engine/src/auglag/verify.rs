@@ -257,6 +257,15 @@ pub(super) fn unchanged(p: &Problem, x: &[f64], local: bool, line: usize) -> Res
                 tol = tol.min(allowed);
             }
         }
+        for ops in
+            std::iter::once(&r.expression).chain((r.expression != r.folded).then_some(&r.folded))
+        {
+            if !super::identity::retained(p.cols.len(), ops).ok_or_else(|| {
+                Diagnostic::gap(r.line, "cannot confirm repeated auglag coefficients")
+            })? {
+                return Ok(false);
+            }
+        }
         if !super::rounding::retained(&r.folded, tol).unwrap_or(false) {
             return Ok(false);
         }

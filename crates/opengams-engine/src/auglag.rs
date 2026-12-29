@@ -1057,4 +1057,29 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn repeated_nonlinear_coefficients_must_survive_collection() {
+        if !opengams_native::precise::available() {
+            return;
+        }
+        for expr in [
+            "1e16*sqr(x)+sqr(x)-1e16*sqr(x)",
+            "1e16*sqr(x)+x*x-1e16*sqr(x)",
+            "1e16*sqr(x)+sqr(2*x)/4-1e16*sqr(x)",
+            "1e16*(x*x)+power(x,2)-1e16*(x*x)",
+            "sqr(1e16*sin(x)+sin(x)-1e16*sin(x))",
+            "sqr(1e-5*x)*(1e16+1-1e16)",
+        ] {
+            let out = solve_source(&format!(
+                "variables x,z; equation f; f..z=e={expr}; x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;"
+            ));
+            assert_eq!(out["solves"][0]["model_status"], 7, "{out}");
+            assert_eq!(out["solves"][0]["solve_status"], 4);
+        }
+        let out = solve_source(
+            "variables x,z; equation f; f.. z=e=1e16*sqr(x)-1e16*sqr(x)+sqr(x); x.lo=-1e-4; x.up=1e-4; model m/all/; solve m using nlp min z;",
+        );
+        assert_eq!(out["solves"][0]["model_status"], 2, "{out}");
+    }
 }

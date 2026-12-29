@@ -20,6 +20,58 @@ impl Argument {
         }
     }
 
+    /// Split k*x into x and the expression for k. Only a single column
+    /// and literal scales qualify. In particular (x+1) is indivisible.
+    fn extract_factor(&mut self) -> Option<Vec<Step>> {
+        if self.scalar || self.ops.len() == 1 {
+            return None;
+        }
+        let mut column = None;
+        for &s in &self.ops {
+            match s {
+                Step::Column(_) if column.is_none() => column = Some(s),
+                Step::Number(_) | Step::Neg | Step::Binary(Op::Mul | Op::Div) => (),
+                _ => return None,
+            }
+        }
+        let mut k = std::mem::replace(&mut self.ops, vec![column?]);
+        for s in &mut k {
+            if matches!(s, Step::Column(_)) {
+                *s = Step::Number(1.);
+            }
+        }
+        Some(k)
+    }
+
+    /// Repeated nonlinear terms share a symbolic column. The true
+    /// coefficient of a + 1 - a can be one even though collection
+    /// rounds it away. A zero value and gradient at x do not detect it.
+    fn coefficients_intact(&self, cols: usize) -> Option<bool> {
+        if self.ops.len() <= 1
+            || !self
+                .ops
+                .iter()
+                .any(|s| matches!(s, Step::Column(j) if *j>=cols))
+        {
+            return Some(true);
+        }
+        let mut have = crate::algebra::collect(&self.ops, 0).ok()??.terms;
+        for (j, want) in proof::slopes(&self.ops)? {
+            let got = have.remove(&j).unwrap_or(0.);
+            let error = (want - got).abs();
+            if !error.is_finite()
+                || want == 0.
+                || error > 1e-12 * want.abs() && (j >= cols || error > 1e-15)
+            {
+                return Some(false);
+            }
+        }
+        Some(
+            have.into_iter()
+                .all(|(j, a)| a == 0. || j < cols && a.abs() <= 1e-15),
+        )
+    }
+
     fn same(&self, other: &Self, budget: &mut usize) -> Option<bool> {
         *budget = budget.checked_sub(self.ops.len() + other.ops.len())?;
         if self.ops == other.ops {
@@ -41,28 +93,82 @@ struct Symbols {
     cols: usize,
     calls: Vec<Call>,
     budget: usize,
+    collect_products: bool,
 }
 
 impl Symbols {
+    fn new(cols: usize, collect_products: bool) -> Self {
+        Self {
+            cols,
+            calls: Vec::new(),
+            budget: 100_000,
+            collect_products,
+        }
+    }
+
+    /// The reference collects a square and a product of two equal
+    /// factors under one name. Keep the two scales separate until the
+    /// surrounding sum can compare their exact and rounded totals.
+    fn product(&mut self, op: Step, mut args: Vec<Argument>) -> Option<Argument> {
+        let square = op == Step::Function("sqr") || op == Step::Binary(Op::Pow);
+        if square {
+            args.truncate(1);
+            let a = args.first()?;
+            self.budget = self.budget.checked_sub(a.ops.len())?;
+            args.push(Argument {
+                ops: a.ops.clone(),
+                scalar: a.scalar,
+            });
+        }
+        let [a, b] = args.as_mut_slice() else {
+            return None;
+        };
+        let left = a.extract_factor();
+        let right = b.extract_factor();
+        let divide = op == Step::Binary(Op::Div);
+        let operation = if divide { Op::Div } else { Op::Mul };
+        let mut term = self.call(Step::Binary(operation), args)?;
+        for (k, operation) in [(left, Op::Mul), (right, operation)] {
+            if let Some(scale) = k {
+                term.ops.extend(scale);
+                term.ops.push(Step::Binary(operation));
+            }
+        }
+        Some(term)
+    }
+
     fn call(&mut self, op: Step, args: Vec<Argument>) -> Option<Argument> {
-        'next: for (i, call) in self.calls.iter().enumerate() {
+        for (i, call) in self.calls.iter().enumerate() {
             self.budget = self.budget.checked_sub(1)?;
-            if call.op != op {
+            if call.op != op || call.args.len() != args.len() {
                 continue;
             }
+            let mut same = true;
             for (a, b) in call.args.iter().zip(&args) {
                 if !a.same(b, &mut self.budget)? {
-                    continue 'next;
+                    same = false;
+                    break;
                 }
             }
-            return Some(Argument::one(Step::Column(self.cols + i)));
+            if same
+                || self.collect_products
+                    && op == Step::Binary(Op::Mul)
+                    && call.args[0].same(&args[1], &mut self.budget)?
+                    && call.args[1].same(&args[0], &mut self.budget)?
+            {
+                return Some(Argument::one(Step::Column(self.cols + i)));
+            }
         }
         let j = self.cols.checked_add(self.calls.len())?;
         self.calls.push(Call { op, args });
         Some(Argument::one(Step::Column(j)))
     }
 
-    fn parse(&mut self, ops: &[Step]) -> Option<Argument> {
+    fn parse(
+        &mut self,
+        ops: &[Step],
+        mut visit: impl FnMut(&Argument) -> Option<()>,
+    ) -> Option<Argument> {
         let mut stack: Vec<Argument> = Vec::new();
         for &op in ops {
             if matches!(op, Step::Absent(_))
@@ -110,25 +216,51 @@ impl Symbols {
                     continue;
                 }
             }
-            stack.push(self.call(op, args)?);
+            for a in &args {
+                visit(a)?;
+            }
+            let product = matches!(op, Step::Function("sqr") | Step::Binary(Op::Mul | Op::Div))
+                || op == Step::Binary(Op::Pow)
+                    && matches!(args[1].ops.as_slice(), [Step::Number(2.)]);
+            stack.push(if self.collect_products && product {
+                self.product(op, args)?
+            } else {
+                self.call(op, args)?
+            });
         }
         if stack.len() != 1 {
             return None;
         }
-        stack.pop()
+        let result = stack.pop()?;
+        visit(&result)?;
+        Some(result)
     }
+}
+
+pub(super) fn retained(cols: usize, ops: &[Step]) -> Option<bool> {
+    if ops.len() > 8192 {
+        return None;
+    }
+    let mut symbols = Symbols::new(cols, true);
+    let mut kept = true;
+    symbols.parse(ops, |a| {
+        if kept {
+            kept = a.coefficients_intact(cols)?;
+        }
+        Some(())
+    })?;
+    Some(kept)
 }
 
 pub(super) fn identical(cols: usize, original: &[Step], folded: &[Step]) -> bool {
     if original.len() + folded.len() > 8192 {
         return false;
     }
-    let mut symbols = Symbols {
-        cols,
-        calls: Vec::new(),
-        budget: 100_000,
-    };
-    let (Some(a), Some(b)) = (symbols.parse(original), symbols.parse(folded)) else {
+    let mut symbols = Symbols::new(cols, false);
+    let (Some(a), Some(b)) = (
+        symbols.parse(original, |_| Some(())),
+        symbols.parse(folded, |_| Some(())),
+    ) else {
         return false;
     };
     a.same(&b, &mut symbols.budget) == Some(true)
