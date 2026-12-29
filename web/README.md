@@ -24,9 +24,12 @@ old tabs before switching versions. Clearing site data or browser storage
 eviction removes the offline copy.
 
 Wait for “Available offline” and “Ready”. Paste a program or load a UTF-8
-file. Supply includes by their base names. Each run gets a new in-memory
+file. Supply includes by their base names. For a multi-file project, select
+the project folder and choose the main program from its list. Only select
+a directory whose contents you intend to make available to the model.
+Paths are relative to the main program's directory. Each run gets a new in-memory
 directory. Only explicitly selected files and pasted content are visible.
-The results JSON includes the engine observation. Newly created top-level
+The results JSON includes the engine observation. Newly created working-directory
 files have separate downloads. Edits to input files and nested output paths
 are not exported. A run ends on Stop or after 60 seconds. Keep your own copy
 of edits and results before refreshing.

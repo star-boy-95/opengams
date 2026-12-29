@@ -1,13 +1,46 @@
-import {WASI, OpenFile, File, PreopenDirectory} from './wasi/index.js';
+import {WASI, OpenFile, File, Directory, PreopenDirectory} from './wasi/index.js';
 // WASI calls are synchronous. If the engine actually asks for HiGHS,
 // restart in a fresh private filesystem after the asynchronous import.
 // No external writes or messages can escape the first attempt.
 const needsHighs = Symbol();
 function requestHighs() { throw needsHighs; }
 
-async function run({source, files, modules}, solver) {
-  const inputs = files.map(([name, data]) => [name, new File(new Uint8Array(data))]);
-  const root = new PreopenDirectory('.', inputs);
+// Keep the project root as the WASI boundary. Resolve relative paths
+// from the selected main file's directory, including sibling folders.
+function project(files, cwd) {
+  const root = new PreopenDirectory('.', []);
+  for (const [name, data] of files) {
+    const parts = name.split('/');
+    if (parts.some(p => !p || p === '.' || p === '..')) throw Error('Invalid project path');
+    const leaf = parts.pop();
+    let dir = root.dir;
+    for (const p of parts) {
+      if (!dir.contents.has(p)) dir.contents.set(p, new Directory([]));
+      dir = dir.contents.get(p);
+    }
+    if (dir.contents.has(leaf)) throw Error('Duplicate project file');
+    dir.contents.set(leaf, new File(new Uint8Array(data)));
+  }
+  if (cwd) {
+    // path_create_directory delegates to path_open in the pinned shim.
+    for (const key of ['path_filestat_get','path_open','path_lookup','path_link',
+                       'path_unlink','path_unlink_file','path_remove_directory']) {
+      const original = root[key].bind(root);
+      const index = key === 'path_filestat_get' || key === 'path_open' ? 1 : 0;
+      root[key] = (...args) => {
+        args[index] = cwd + '/' + args[index];
+        return original(...args);
+      };
+    }
+  }
+  return root;
+}
+
+async function run({source, files, modules, main = ''}, solver) {
+  const path = main.split('/');
+  const filename = path.pop();
+  const cwd = path.join('/');
+  const root = project(files, cwd);
   const wasi = new WASI([], [], [
     ...[0,1,2].map(() => new OpenFile(new File([]))),
     root
@@ -21,7 +54,7 @@ async function run({source, files, modules}, solver) {
   instance = new WebAssembly.Instance(modules[0], {env, wasi_snapshot_preview1: wasi.wasiImport});
   wasi.initialize(instance);
   const e = instance.exports;
-  const data = new TextEncoder().encode(JSON.stringify({source}));
+  const data = new TextEncoder().encode(JSON.stringify({source, options:{filename:filename || null}}));
   const start = e.reserve(data.length);
   new Uint8Array(e.memory.buffer, start, data.length).set(data);
   const ptr = e.execute();
@@ -37,8 +70,10 @@ async function run({source, files, modules}, solver) {
     }
   }
   const outputs = [];
-  for (const [name, file] of root.dir.contents) {
-    if (file instanceof File && !inputs.some(([key]) => key === name)) outputs.push([name,file.data]);
+  const dir = path.reduce((d, p) => d.contents.get(p), root.dir);
+  const inputs = new Set(files.map(([key]) => key));
+  for (const [name, file] of dir.contents) {
+    if (file instanceof File && !inputs.has(cwd ? cwd+'/'+name : name)) outputs.push([name,file.data]);
   }
   return {result, files:outputs};
 }

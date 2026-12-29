@@ -64,14 +64,34 @@ function finish(message) {
   worker = null;
   run.disabled = !modules;
   stop.disabled = true;
+  for (const field of document.querySelectorAll('input,select,textarea')) field.disabled = false;
   status.textContent = message;
 }
 stop.onclick = () => finish('Stopped');
-byId('program').onchange = async event => {
-  const file = event.target.files[0];
+const main = byId('main');
+const folder = byId('folder');
+const relative = f => f.webkitRelativePath.split('/').slice(1).join('/');
+folder.onchange = () => {
+  main.replaceChildren(new Option('Use editor', ''));
+  for (const file of folder.files) {
+    if (/\.gms$/i.test(file.name)) main.add(new Option(relative(file),relative(file)));
+  }
+};
+main.onchange = () => loadProgram([...folder.files].find(f => relative(f) === main.value));
+byId('program').onchange = event => {
+  main.value = '';
+  loadProgram(event.target.files[0]);
+};
+let generation = 0;
+async function loadProgram(file) {
   if (!file) return;
   run.disabled = true;
-  try { source.value = await file.text(); }
+  const request = ++generation;
+  try {
+    const text = await file.text();
+    if (request !== generation) return;
+    source.value = text;
+  }
   catch { finish('Cannot read program'); return; }
   finish('Ready');
 };
@@ -80,6 +100,7 @@ run.onclick = async () => {
   urls.splice(0).forEach(url => URL.revokeObjectURL(url));
   run.disabled = true;
   stop.disabled = false;
+  for (const field of document.querySelectorAll('input,select,textarea')) field.disabled = true;
   status.textContent = 'Running…';
   let current;
   try {
@@ -91,6 +112,7 @@ run.onclick = async () => {
       finish('');
       report(data.result, data.files);
     };
+    const program = source.value, entry = main.value;
     const selected = [...byId('includes').files];
     for (const block of byId('pasted').children) {
       const name = block.querySelector('input').value.trim();
@@ -99,7 +121,12 @@ run.onclick = async () => {
     }
     if (new Set(selected.map(f => f.name)).size !== selected.length) throw Error('Duplicate file name');
     const files = await Promise.all(selected.map(async f => [f.name, await f.arrayBuffer()]));
-    if (current === worker) current.postMessage({source:source.value, files, modules});
+    for (const f of [...folder.files]) {
+      if (current !== worker) return;
+      files.push([relative(f),await f.arrayBuffer()]);
+    }
+    if (current === worker) current.postMessage({source:program, files, modules, main:entry},
+      files.map(([,buffer]) => buffer));
   } catch (e) { if (!current || current === worker) finish(e.message); }
 };
 

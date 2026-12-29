@@ -54,7 +54,7 @@ try {
   const download = page.waitForEvent('download');
   await page.getByText('results.json').click();
   assert.equal(JSON.parse(readFileSync(await (await download).path())).solves[0].objective,3);
-  await page.click('summary');
+  await page.getByText('Paste include files').click();
   await page.click('#add');
   await page.fill('#pasted input','cost.inc');
   await page.fill('#pasted textarea','scalar limit /8.5/;');
@@ -84,6 +84,35 @@ try {
   const large = await solve();
   assert.match(large, /Showing 500 of 10500/);
   assert.match(large, /Large symbol tables omitted/);
+  const fs = await import('node:fs/promises');
+  const os = await import('node:os');
+  const dir = await fs.mkdtemp(os.tmpdir() + '/og-project-');
+  try {
+    await fs.mkdir(dir+'/model');
+    await fs.mkdir(dir+'/data');
+    await fs.writeFile(dir+'/data/value.inc','scalar z /123/;');
+    await fs.writeFile(dir+'/model/test.gms','$include ../data/value.inc\ndisplay z;');
+    await page.getByText('Open a project folder').click();
+    await page.setInputFiles('#folder',dir);
+    await page.selectOption('#main','model/test.gms');
+    assert.match(await solve(), /123/);
+  } finally { await fs.rm(dir,{recursive:true}); }
+  const trap = await page.evaluate(async () => {
+    // (module (func (export "reserve") unreachable))
+    const module = new WebAssembly.Module(new Uint8Array([
+      0,97,115,109,1,0,0,0,1,4,1,96,0,0,3,2,1,0,
+      7,11,1,7,114,101,115,101,114,118,101,0,0,10,5,1,3,0,0,11
+    ]));
+    const worker = new Worker('./worker.js', {type:'module'});
+    try {
+      return await new Promise((resolve,reject) => {
+        worker.onmessage = e => resolve(e.data.result.error.message);
+        worker.onerror = reject;
+        worker.postMessage({source:'',files:[],modules:[module]});
+      });
+    } finally { worker.terminate(); }
+  });
+  assert.match(trap, /No results were accepted/);
   assert.equal(requests.length,count);
   console.log('Offline run, include, download, output, error, refusal, cancellation and restart passed');
 } finally {
