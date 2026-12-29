@@ -387,7 +387,9 @@ pub(crate) fn unchanged(p: &Problem, t: &mut Program, x: &[f64], claim: Claim<'_
             .chain((!r.folded.is_empty() && r.expression != r.folded).then_some(&r.folded))
         {
             atoms.used = 0;
-            let original = Poly::original(ops, &mut budget, &mut atoms)?;
+            let Some(original) = Poly::original(ops, &mut budget, &mut atoms) else {
+                return tol.refuted_at_bound(p, r, x).then_some(false);
+            };
             if atoms.used != atoms.pending.len() {
                 return None;
             }

@@ -265,6 +265,15 @@ impl System {
     }
 
     fn primal(&mut self, p: &Problem, x: &[f64]) -> Result<Primal> {
+        let (at, written) = self.inspect(p, x)?;
+        written?;
+        Ok(at)
+    }
+
+    // A solver-feasible point can fail the written equations. Keep the
+    // reason separate so a coefficient dispute can retain the iterate
+    // without ever treating it as feasible during local searches.
+    fn inspect(&mut self, p: &Problem, x: &[f64]) -> Result<(Primal, Result<()>)> {
         if x.len() != p.cols.len()
             || p.cols
                 .iter()
@@ -292,12 +301,14 @@ impl System {
         let mut tolerances = Vec::with_capacity(values.len());
         let mut levels = Vec::with_capacity(p.rows.len());
         let mut i = 0;
+        let mut written = Ok(());
         for r in &p.rows {
             let original = enclosure::original(&r.expression, x).ok_or_else(|| {
                 Diagnostic::gap(r.line, "cannot enclose original nonlinear residual")
-            })?;
+            });
             let residual = r.residual(x)?;
             if r.sense == "n" {
+                original?;
                 let mut free = compile(x.len(), [r], r.line)?;
                 let mut v = [0.];
                 if !free.constraints(x, &mut v) || !v[0].is_finite() || free.enclosures(x).is_none()
@@ -315,12 +326,16 @@ impl System {
             let holds = |[lo, hi]: [f64; 2]| {
                 (r.sense == "l" || lo >= -tol) && (r.sense == "g" || hi <= tol)
             };
-            if !holds(original) {
-                return Err(Diagnostic::gap(
-                    r.line,
-                    "original equation does not certify the nonlinear point",
-                ));
-            }
+            written = written.and_then(|()| {
+                if holds(original?) {
+                    Ok(())
+                } else {
+                    Err(Diagnostic::gap(
+                        r.line,
+                        "original equation does not certify the nonlinear point",
+                    ))
+                }
+            });
             if !holds(folded[i])
                 || !holds([values[i]; 2])
                 || !holds([residual; 2])
@@ -337,13 +352,16 @@ impl System {
         if levels.iter().any(|v| !v.is_finite()) {
             return Err(Diagnostic::gap(self.line, "non-finite equation level"));
         }
-        Ok(Primal {
-            levels,
-            tolerances,
-            values,
-            jac,
-            norms,
-        })
+        Ok((
+            Primal {
+                levels,
+                tolerances,
+                values,
+                jac,
+                norms,
+            },
+            written,
+        ))
     }
 
     /// A local infeasibility verdict makes no claim to a neighborhood
@@ -366,7 +384,7 @@ impl System {
         // A better point reached from a nearby start must pass every
         // feasibility and coefficient check again in the original units.
         for _ in 0..5 {
-            let at = self.primal(p, &c.primal)?;
+            let (at, written) = self.inspect(p, &c.primal)?;
             if self.leak(c)? > self.allowed_leak(c) {
                 return Err(Diagnostic::gap(
                     self.line,
@@ -382,6 +400,11 @@ impl System {
             .ok_or_else(|| {
                 Diagnostic::gap(self.line, "cannot confirm original nonlinear coefficients")
             })?;
+            // The search can still disprove a disputed point. No point
+            // can be accepted unless it passes both checks independently.
+            if unchanged {
+                written?;
+            }
             if !self
                 .dual_bound(c, &at.values, &at.jac)
                 .is_some_and(|gap| gap <= TOL)
@@ -698,7 +721,11 @@ mod tests {
         if !ipopt::available() || !opengams_native::precise::available() {
             return;
         }
-        for (rhs, ms, ss) in [("2", 5, 1), ("2 - (10 + 1e-16 - 10)*sqr(y)", 7, 4)] {
+        for (rhs, ms, ss) in [
+            ("2", 5, 1),
+            ("2 - (10 + 1e-16 - 10)*sqr(y)", 7, 4),
+            ("2 - (1e16 + 1 - 1e16)*10*sqr(max(0, 0.5 - x))", 7, 4),
+        ] {
             let out = run(&Job {
                 source: format!(
                     "positive variables x,y; x.up=1; y.up=1e9; equation e; e.. sqr(x)=g={rhs}; model m/all/; option nlp=ipopt; solve m using nlp min x;"

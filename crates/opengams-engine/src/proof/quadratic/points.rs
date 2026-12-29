@@ -1,7 +1,8 @@
 //! Check the activities in the solver and in both expression trees at
 //! the start and at the returned point. This can refute agreement. It
 //! cannot replace checking the coefficients away from those points.
-use crate::generate::Problem;
+use crate::algebra::Step;
+use crate::generate::{Problem, Row};
 use crate::tape::{Program, enclosure};
 
 const TOL: f64 = 1e-6;
@@ -19,7 +20,7 @@ pub(super) struct Limits {
 }
 
 pub(super) enum Activities {
-    Changed,
+    Disputed,
     Checked(Vec<Limits>),
 }
 
@@ -55,7 +56,20 @@ impl Claim<'_> {
             let compiled = t.enclosures(point)?;
             for (i, row) in p.rows.iter().filter(|r| r.sense != "n").enumerate() {
                 let at = row.evaluate(point)?;
-                let written = row.interval(point)?;
+                let written = match row.interval(point) {
+                    Some(ends) => ends,
+                    // A vanished column has no coordinate in the iterate.
+                    // Unless it cancels exactly, evaluating it as zero
+                    // would certify a different equation.
+                    None if row
+                        .expression
+                        .iter()
+                        .any(|op| matches!(op, Step::Absent(_))) =>
+                    {
+                        return Some(Activities::Disputed);
+                    }
+                    None => return None,
+                };
                 let folded = if row.affine.is_some() {
                     compiled[i]
                 } else if row.expression == row.folded {
@@ -85,7 +99,7 @@ impl Claim<'_> {
                         .flatten()
                         .any(|end| (end - v).abs() > allowed)
                     {
-                        return Some(Activities::Changed);
+                        return Some(Activities::Disputed);
                     }
                 }
                 let bound = &mut limits[i];
@@ -100,5 +114,34 @@ impl Claim<'_> {
             bound.lost = 1e-3 * bound.lost.min(bound.rounded);
         }
         Some(Activities::Checked(limits))
+    }
+}
+
+impl Limits {
+    /// An entire nonlinear branch may have disappeared from the folded
+    /// form. A disjoint pair of outward enclosures anywhere in the box
+    /// refutes full-box agreement. Overlap never establishes agreement.
+    pub(super) fn refuted_at_bound(&self, p: &Problem, row: &Row, x: &[f64]) -> bool {
+        if self.local || row.folded.is_empty() || row.expression == row.folded {
+            return false;
+        }
+        let mut point = x.to_vec();
+        for lower in [true, false] {
+            for ((v, y), &at) in p.cols.iter().zip(&mut point).zip(x) {
+                let bound = if lower { v.lo } else { v.up };
+                *y = if bound.is_finite() {
+                    bound
+                } else {
+                    at.max(v.lo).min(v.up)
+                };
+            }
+            if let Some([a, b]) = row.interval(&point)
+                && let Some([c, d]) = enclosure::original(&row.folded, &point)
+                && (a - d).max(c - b).next_down() > self.rounded
+            {
+                return true;
+            }
+        }
+        false
     }
 }

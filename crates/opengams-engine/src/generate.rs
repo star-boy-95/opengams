@@ -3,6 +3,7 @@
 mod matching;
 mod order;
 pub(crate) mod residual;
+mod vanished;
 use crate::algebra::{self, Affine, Step};
 use crate::arithmetic::{Op, truth};
 use crate::ast::*;
@@ -165,10 +166,12 @@ struct Builder {
     varying: Vec<bool>,
     planner: order::Planner,
     sums: Vec<(usize, bool)>,
+    vanished: vanished::Vanished,
 }
 impl Builder {
     fn truncate(&mut self, ops: &mut Vec<Step>, n: usize) {
         ops.truncate(n);
+        self.vanished.truncate(n);
         self.sums
             .truncate(self.sums.partition_point(|&(i, _)| i < n));
     }
@@ -228,8 +231,16 @@ impl Builder {
         }
         factors.push((Op::Mul, first));
         let start = ops.len();
+        let mut omitted = None;
         for variable in [false, true] {
-            if variable && ops.len() > start && crate::proof::exactly_zero(&ops[start..]) {
+            let zero = variable
+                && match &ops[start..] {
+                    [] => false,
+                    [Step::Number(value)] => *value == 0.,
+                    fixed => algebra::collect(fixed, line)?
+                        .is_some_and(|a| a.constant == 0. && a.terms.is_empty()),
+                };
+            if zero && crate::proof::exactly_zero(&ops[start..]) {
                 // Still evaluate the constant parts of compound factors. They
                 // can contain a domain error or a zero denominator.
                 let cols = self.p.cols.len();
@@ -249,6 +260,11 @@ impl Builder {
                 self.truncate(ops, start);
                 ops.push(Step::Number(0.));
                 return Ok(());
+            }
+            // The solver's coefficient may vanish even when the exact
+            // coefficient does not. In that case build both forms.
+            if zero {
+                omitted = Some(self.p.cols.len());
             }
             for &(op, term) in factors.iter().rev() {
                 if self.varying[term] != variable {
@@ -273,6 +289,7 @@ impl Builder {
                     // first use in later rows, but drop this term when its
                     // affine value is identically zero in both arithmetics.
                     if possible_zero
+                        && !self.vanished.from(start)
                         && algebra::collect(&ops[start..], line)?
                             .is_some_and(|a| a.constant == 0. && a.terms.is_empty())
                         && crate::proof::exactly_zero(&ops[start..])
@@ -282,6 +299,11 @@ impl Builder {
                     }
                 }
             }
+        }
+        if let Some(columns) = omitted {
+            // Validate constant subexpressions even on an omitted term.
+            algebra::collect(&ops[start..], line)?;
+            self.omit_product(ops, start, columns, line)?;
         }
         Ok(())
     }
@@ -498,7 +520,12 @@ impl Builder {
             let mut sense = eq.relation;
             let rhs = match &expression[split..] {
                 [Step::Number(n)] => *n,
-                ops if !self.varying[eq.right] => algebra::activity::value(ops, &[], line)?,
+                ops if !self.varying[eq.right]
+                    || self.vanished.from(split)
+                        && !ops.iter().any(|op| matches!(op, Step::Column(_))) =>
+                {
+                    algebra::activity::value(ops, &[], line)?
+                }
                 _ => 0.,
             };
             let mut vacuous = false;
@@ -525,6 +552,11 @@ impl Builder {
                     s => s,
                 };
                 expression.insert(split, Step::Neg);
+                for (pos, _) in &mut self.vanished.replacements {
+                    if *pos >= split {
+                        *pos += 1;
+                    }
+                }
                 for (pos, _) in &mut self.sums {
                     if *pos >= split {
                         *pos += 1;
@@ -534,6 +566,7 @@ impl Builder {
             }
             expression.push(Step::Binary(Op::Sub));
             let (affine, folded) = algebra::fold_sums(&expression, line, &self.sums)?;
+            let expression = self.vanished.restore(expression, 0);
             let rhs = if let Some(a) = &affine {
                 if !a.constant.is_finite() || a.terms.values().any(|x| !x.is_finite()) {
                     return Err(Diagnostic::eval(
@@ -662,6 +695,7 @@ pub fn generate(rt: &Runtime<'_>, s: &Solve) -> Result<Problem> {
             pair.is_some(),
         )?;
     }
+    b.restore_columns(s.line)?;
     b.p.drop_unused(!s.objective.is_empty());
     if matches!(s.kind.as_str(), "rmip" | "rminlp" | "rmiqcp") {
         for col in &mut b.p.cols {
