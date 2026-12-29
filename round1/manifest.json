@@ -1,0 +1,498 @@
+[
+  {
+    "id": "electricity__ex_oligopoly",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly.lst"
+  },
+  {
+    "id": "electricity__ex_monopoly",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly.lst"
+  },
+  {
+    "id": "electricity__ex_monopoly_pc",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_pc.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_pc.lst"
+  },
+  {
+    "id": "electricity__ex_monopoly_tech",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_tech.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_tech.lst"
+  },
+  {
+    "id": "electricity__ex_oligopoly_dyn",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly_dyn.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly_dyn.lst"
+  },
+  {
+    "id": "electricity__ex_oligopoly_dyn_tech",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly_dyn_tech.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_oligopoly_dyn_tech.lst"
+  },
+  {
+    "id": "electricity__ex_monopoly_dyn_stoch_3stages",
+    "source": "r-forge/electricity",
+    "license": "GPL",
+    "gms": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_dyn_stoch_3stages.gms",
+    "lst": "sources/r-forge__electricity/models/dynamicmcp/ex_monopoly_dyn_stoch_3stages.lst"
+  },
+  {
+    "id": "dwrh__SimpleCGE",
+    "source": "dwrh/Modeling_Dashboard",
+    "license": "None specified",
+    "gms": "sources/dwrh__Modeling_Dashboard/htdocs/CARMA2016/Resources/Models/Basic_Models/simple_cge/SimpleCGE.gms",
+    "lst": "sources/dwrh__Modeling_Dashboard/htdocs/CARMA2016/Resources/Models/Basic_Models/simple_cge/SimpleCGE.lst"
+  },
+  {
+    "id": "AEAEE_Steel__trade",
+    "source": "TonyDql/AEAEE-WS2025-FinalProject",
+    "license": "None specified",
+    "gms": "sources/TonyDql__AEAEE-WS2025-FinalProject/trade.gms",
+    "lst": "sources/TonyDql__AEAEE-WS2025-FinalProject/trade.lst"
+  },
+  {
+    "id": "AEAEE_Steel__simple_steel",
+    "source": "TonyDql/AEAEE-WS2025-FinalProject",
+    "license": "None specified",
+    "gms": "sources/TonyDql__AEAEE-WS2025-FinalProject/simple_steel.gms",
+    "lst": "sources/TonyDql__AEAEE-WS2025-FinalProject/simple_steel.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "OilMarket__selfMadeOilMarket",
+    "source": "MrGreenPepper/selfMadeOilMarket",
+    "license": "None specified",
+    "gms": "sources/MrGreenPepper__selfMadeOilMarket/selfMadeOilMarket.gms",
+    "lst": "sources/MrGreenPepper__selfMadeOilMarket/selfMadeOilMarket.lst"
+  },
+  {
+    "id": "OilMarket__Merged",
+    "source": "MrGreenPepper/selfMadeOilMarket",
+    "license": "None specified",
+    "gms": "sources/MrGreenPepper__selfMadeOilMarket/Merged.gms",
+    "lst": "sources/MrGreenPepper__selfMadeOilMarket/Merged.lst"
+  },
+  {
+    "id": "aopt__SpatialEquilibrium",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/SpatialEquilibrium/SpatialEquilibrium.gms",
+    "lst": "sources/aopt__OptimizationModels/SpatialEquilibrium/SpatialEquilibrium.lst"
+  },
+  {
+    "id": "aopt__LinearComplementarity",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/LinearComplementarity/LinearComplementarity.gms",
+    "lst": "sources/aopt__OptimizationModels/LinearComplementarity/LinearComplementarity.lst"
+  },
+  {
+    "id": "aopt__HuberLCP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/HuberRegression/HuberLCP.gms",
+    "lst": "sources/aopt__OptimizationModels/HuberRegression/HuberLCP.lst"
+  },
+  {
+    "id": "julia_cge__multiregion",
+    "source": "mivanic/julia-cge",
+    "license": "None specified",
+    "gms": "sources/mivanic__julia-cge/multiregion.gms",
+    "lst": "sources/mivanic__julia-cge/multiregion.lst"
+  },
+  {
+    "id": "julia_cge__largemodel",
+    "source": "mivanic/julia-cge",
+    "license": "None specified",
+    "gms": "sources/mivanic__julia-cge/largemodel.gms",
+    "lst": "sources/mivanic__julia-cge/largemodel.lst"
+  },
+  {
+    "id": "PyDICE2023__eta1p50",
+    "source": "Mo-in-ul/PyDICE-2023",
+    "license": "MIT",
+    "gms": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta1p50.gms",
+    "lst": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta1p50.lst"
+  },
+  {
+    "id": "PyDICE2023__eta0p95",
+    "source": "Mo-in-ul/PyDICE-2023",
+    "license": "MIT",
+    "gms": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta0p95.gms",
+    "lst": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta0p95.lst"
+  },
+  {
+    "id": "PyDICE2023__eta1p30",
+    "source": "Mo-in-ul/PyDICE-2023",
+    "license": "MIT",
+    "gms": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta1p30.gms",
+    "lst": "sources/Mo-in-ul__PyDICE-2023/replication/eta_letter/gams_check/dice2023_eta1p30.lst"
+  },
+  {
+    "id": "GAMSwebDICE__dice_main",
+    "source": "matthewgee/GAMSwebDICE",
+    "license": "None specified",
+    "gms": "sources/matthewgee__GAMSwebDICE/dice_main.gms",
+    "lst": "sources/matthewgee__GAMSwebDICE/dice_main.lst"
+  },
+  {
+    "id": "PhDenergymodels__GETstart_tc2010",
+    "source": "niclasmattsson/PhDenergymodels",
+    "license": "MIT",
+    "gms": "sources/niclasmattsson__PhDenergymodels/GET-Climate/GETstart_tc2010.gms",
+    "lst": "sources/niclasmattsson__PhDenergymodels/GET-Climate/GETstart_tc2010.lst"
+  },
+  {
+    "id": "aopt__ramsey",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Ramsey Growth Model/ramsey.gms",
+    "lst": "sources/aopt__OptimizationModels/Ramsey Growth Model/ramsey.lst"
+  },
+  {
+    "id": "aopt__RASvsEntropy",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/RASvsEntropy/RASvsEntropy.gms",
+    "lst": "sources/aopt__OptimizationModels/RASvsEntropy/RASvsEntropy.lst"
+  },
+  {
+    "id": "aopt__MatrixBalancing",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/MatrixBalancing/MatrixBalancing.gms",
+    "lst": "sources/aopt__OptimizationModels/MatrixBalancing/MatrixBalancing.lst"
+  },
+  {
+    "id": "aopt__HuberNLP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/HuberRegression/HuberNLP.gms",
+    "lst": "sources/aopt__OptimizationModels/HuberRegression/HuberNLP.lst"
+  },
+  {
+    "id": "aopt__MedianNLP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/QuantileRegression/MedianNLP.gms",
+    "lst": "sources/aopt__OptimizationModels/QuantileRegression/MedianNLP.lst"
+  },
+  {
+    "id": "aopt__SmallestEllipseNLP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Smallest Enclosing Ellipse/SmallestEllipseNLP.gms",
+    "lst": "sources/aopt__OptimizationModels/Smallest Enclosing Ellipse/SmallestEllipseNLP.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "HubSpoke__cvx",
+    "source": "frealr/HubSpokeNetworkDesign",
+    "license": "None specified",
+    "gms": "sources/frealr__HubSpokeNetworkDesign/6node_spain/cvx.gms",
+    "lst": "sources/frealr__HubSpokeNetworkDesign/6node_spain/cvx.lst"
+  },
+  {
+    "id": "CEE6410__Ex8-4-1",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex8-4-1.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex8-4-1.lst"
+  },
+  {
+    "id": "CEE6410__ExChevyFunction",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/ExChevyFunction.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/ExChevyFunction.lst"
+  },
+  {
+    "id": "aopt__portfolio",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Portfolio/portfolio.gms",
+    "lst": "sources/aopt__OptimizationModels/Portfolio/portfolio.lst"
+  },
+  {
+    "id": "aopt__HuberQP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/HuberRegression/HuberQP.gms",
+    "lst": "sources/aopt__OptimizationModels/HuberRegression/HuberQP.lst"
+  },
+  {
+    "id": "aopt__SmallestCircle",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Smallest Enclosing Ellipse/SmallestCircle.gms",
+    "lst": "sources/aopt__OptimizationModels/Smallest Enclosing Ellipse/SmallestCircle.lst"
+  },
+  {
+    "id": "aopt__MaxStdev",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/MaxStdev/MaxStdev.gms",
+    "lst": "sources/aopt__OptimizationModels/MaxStdev/MaxStdev.lst"
+  },
+  {
+    "id": "aopt__convexhull",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Convex Hull/convexhull.gms",
+    "lst": "sources/aopt__OptimizationModels/Convex Hull/convexhull.lst"
+  },
+  {
+    "id": "aopt__TotalLeastSquares",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/TotalLeastSquares/TotalLeastSquares.gms",
+    "lst": "sources/aopt__OptimizationModels/TotalLeastSquares/TotalLeastSquares.lst"
+  },
+  {
+    "id": "aopt__kmeans",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Clustering/kmeans.gms",
+    "lst": "sources/aopt__OptimizationModels/Clustering/kmeans.lst"
+  },
+  {
+    "id": "MPC_Scheduling__model",
+    "source": "cltorrealba/MPC_Scheduling",
+    "license": "None specified",
+    "gms": "sources/cltorrealba__MPC_Scheduling/gamsfiles/model.gms",
+    "lst": "sources/cltorrealba__MPC_Scheduling/gamsfiles/output.lst"
+  },
+  {
+    "id": "mepo__DemoCapPlan",
+    "source": "bpalmintier/mepo",
+    "license": "BSD-3-Clause",
+    "gms": "sources/bpalmintier__mepo/models/capplan/DemoCapPlan.gms",
+    "lst": "sources/bpalmintier__mepo/models/capplan/DemoCapPlan.lst"
+  },
+  {
+    "id": "mepo__StaticCapPlan",
+    "source": "bpalmintier/mepo",
+    "license": "BSD-3-Clause",
+    "gms": "sources/bpalmintier__mepo/models/capplan/StaticCapPlan.gms",
+    "lst": "sources/bpalmintier__mepo/models/capplan/StaticCapPlan.lst"
+  },
+  {
+    "id": "gem__dispatchModel",
+    "source": "LBNL-UCB-STI/gem",
+    "license": "BSD-3-Clause-LBNL",
+    "gms": "sources/LBNL-UCB-STI__gem/src/toyModel/dispatchModel.gms",
+    "lst": "sources/LBNL-UCB-STI__gem/src/toyModel/dispatchModel.lst"
+  },
+  {
+    "id": "PhDenergymodels__GET_7",
+    "source": "niclasmattsson/PhDenergymodels",
+    "license": "MIT",
+    "gms": "sources/niclasmattsson__PhDenergymodels/GET - resource slices/GET_7.gms",
+    "lst": "sources/niclasmattsson__PhDenergymodels/GET - resource slices/GET_7.lst"
+  },
+  {
+    "id": "HubSpoke__mip",
+    "source": "frealr/HubSpokeNetworkDesign",
+    "license": "None specified",
+    "gms": "sources/frealr__HubSpokeNetworkDesign/6node_spain/mip.gms",
+    "lst": "sources/frealr__HubSpokeNetworkDesign/6node_spain/mip.lst"
+  },
+  {
+    "id": "CEE6410__Ex2-1",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1.lst"
+  },
+  {
+    "id": "CEE6410__Ex2-1-parametric",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1-parametric.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1-parametric.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "CEE6410__Ex2-1Dual",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1Dual.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex2-1Dual.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "CEE6410__Ex6-3-integer",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex6-3-integer.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex6-3-integer.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "CEE6410__Ex6-3-relaxed",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex6-3-relaxed.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex6-3-relaxed.lst"
+  },
+  {
+    "id": "CEE6410__Ex19-5",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex19-5.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/Ex19-5.lst"
+  },
+  {
+    "id": "CEE6410__MIP-SpecialEvent",
+    "source": "dzeke/CEE-6410-Rosenberg",
+    "license": "BSD-3-Clause",
+    "gms": "sources/dzeke__CEE-6410-Rosenberg/Lectures/MIP-SpecialEventPlanning.gms",
+    "lst": "sources/dzeke__CEE-6410-Rosenberg/Lectures/MIP-SpecialEventPlanning.lst",
+    "allow_exec": true
+  },
+  {
+    "id": "aopt__MedianLP",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/QuantileRegression/MedianLP.gms",
+    "lst": "sources/aopt__OptimizationModels/QuantileRegression/MedianLP.lst"
+  },
+  {
+    "id": "aopt__Queens",
+    "source": "aopt/OptimizationModels",
+    "license": "None specified",
+    "gms": "sources/aopt__OptimizationModels/Queens/Queens.gms",
+    "lst": "sources/aopt__OptimizationModels/Queens/Queens.lst"
+  },
+  {
+    "id": "mso_lab02__exercise1",
+    "source": "modeling-simulation-and-optimization/laboratory-02",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-02/exercise1.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-02/exercise1.lst"
+  },
+  {
+    "id": "mso_lab02__exercise2",
+    "source": "modeling-simulation-and-optimization/laboratory-02",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-02/exercise2.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-02/exercise2.lst"
+  },
+  {
+    "id": "mso_lab02__exercise3",
+    "source": "modeling-simulation-and-optimization/laboratory-02",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-02/exercise3.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-02/exercise3.lst"
+  },
+  {
+    "id": "mso_lab02__exercise4",
+    "source": "modeling-simulation-and-optimization/laboratory-02",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-02/exercise4.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-02/exercise4.lst"
+  },
+  {
+    "id": "mso_lab03__Exercise1",
+    "source": "modeling-simulation-and-optimization/laboratory-03",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise1.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise1.lst"
+  },
+  {
+    "id": "mso_lab03__Exercise2",
+    "source": "modeling-simulation-and-optimization/laboratory-03",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise2.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise2.lst"
+  },
+  {
+    "id": "mso_lab03__Exercise3",
+    "source": "modeling-simulation-and-optimization/laboratory-03",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise3.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise3.lst"
+  },
+  {
+    "id": "mso_lab03__Exercise4",
+    "source": "modeling-simulation-and-optimization/laboratory-03",
+    "license": "MIT",
+    "gms": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise4.gms",
+    "lst": "sources/modeling-simulation-and-optimization__laboratory-03/Exercise4.lst"
+  },
+  {
+    "id": "isye524__hw9-1",
+    "source": "tynernies1/isye524",
+    "license": "None specified",
+    "gms": "sources/tynernies1__isye524/hw/hw9/hw9-1.gms",
+    "lst": "sources/tynernies1__isye524/hw/hw9/hw9-1.lst"
+  },
+  {
+    "id": "isye524__hw9-2",
+    "source": "tynernies1/isye524",
+    "license": "None specified",
+    "gms": "sources/tynernies1__isye524/hw/hw9/hw9-2.gms",
+    "lst": "sources/tynernies1__isye524/hw/hw9/hw9-2.lst"
+  },
+  {
+    "id": "isye524__hw10-1",
+    "source": "tynernies1/isye524",
+    "license": "None specified",
+    "gms": "sources/tynernies1__isye524/hw/hw10/hw10-1.gms",
+    "lst": "sources/tynernies1__isye524/hw/hw10/hw10-1.lst"
+  },
+  {
+    "id": "isye524__hw10-2",
+    "source": "tynernies1/isye524",
+    "license": "None specified",
+    "gms": "sources/tynernies1__isye524/hw/hw10/hw10-2.gms",
+    "lst": "sources/tynernies1__isye524/hw/hw10/hw10-2.lst"
+  },
+  {
+    "id": "isye524__hw10-3",
+    "source": "tynernies1/isye524",
+    "license": "None specified",
+    "gms": "sources/tynernies1__isye524/hw/hw10/hw10-3.gms",
+    "lst": "sources/tynernies1__isye524/hw/hw10/hw10-3.lst"
+  },
+  {
+    "id": "CS524__hw8-1",
+    "source": "rogersjeffreyl/CS524",
+    "license": "None specified",
+    "gms": "sources/rogersjeffreyl__CS524/HW8/hw8-1.gms",
+    "lst": "sources/rogersjeffreyl__CS524/HW8/hw8-1.lst"
+  },
+  {
+    "id": "CS524__hw8-3",
+    "source": "rogersjeffreyl/CS524",
+    "license": "None specified",
+    "gms": "sources/rogersjeffreyl__CS524/HW8/hw8-3.gms",
+    "lst": "sources/rogersjeffreyl__CS524/HW8/hw8-3.lst"
+  },
+  {
+    "id": "apso__bw1971_exp",
+    "source": "rileyjmurray/apso",
+    "license": "None specified",
+    "gms": "sources/rileyjmurray__apso/scripts/bw1971/apr6_exp.gams",
+    "lst": "sources/rileyjmurray__apso/scripts/bw1971/exp_lindo.lst"
+  },
+  {
+    "id": "apso__bw1971_geo",
+    "source": "rileyjmurray/apso",
+    "license": "None specified",
+    "gms": "sources/rileyjmurray__apso/scripts/bw1971/apr6_geo.gams",
+    "lst": "sources/rileyjmurray__apso/scripts/bw1971/geo_lindo.lst"
+  }
+]

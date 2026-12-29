@@ -1,0 +1,1 @@
+Set i /a,b/; alias(i,j); variables x(i,j),z; equations sym(i,j),cost; sym(i,j).. x(i,j)=e=x(j,i); cost.. z=e=0; model m /all/; solve m using lp minimizing z; display m.numequ;

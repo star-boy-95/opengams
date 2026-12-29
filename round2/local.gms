@@ -1,0 +1,1 @@
+variables x,z; equations cap,cost; cap.. x=l=8; cost.. z=e=x; model m /all/; solve m using dnlp maximizing z;

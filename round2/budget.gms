@@ -1,0 +1,1 @@
+option iterlim=1; binary variable b; positive variable x; variable z; equations cap,cost; cap.. x=l=2*b; cost..z=e=x; model m /all/; solve m using mip maximizing z; display cap.m;
