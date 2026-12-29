@@ -458,6 +458,36 @@ mod tests {
     }
 
     #[test]
+    fn strict_integer_incumbents_expose_only_outward_relaxation_bounds() {
+        if !opengams_native::HAS_HIGHS {
+            return;
+        }
+        // Too large for the independent integer search. Neither LP
+        // optimum is representable, and rounding to nearest is inward.
+        for (sense, limit, objective, bound) in [
+            ("min", "g=1", 1., 0.1f64.next_down()),
+            ("max", "l=3", 0., 0.3f64.next_up()),
+        ] {
+            let sign = if sense == "min" { "+" } else { "-" };
+            let source = format!(
+                "set i /1*251/; positive variable w(i); integer variable n; variable z;
+                 equations o,c; o..z=e=n{sign}sum(i,w(i)); c..10*n={limit};
+                 model m/all/; m.optca=0; m.optcr=0; option mip=highs; solve m using mip {sense} z;"
+            );
+            let out = run(&Job {
+                source,
+                ..Job::default()
+            });
+            let r = &out["solves"][0];
+            assert_eq!(r["model_status"], 8, "{r}");
+            assert_eq!(r["solve_status"], 1);
+            assert_eq!(r["objective"], objective);
+            assert_eq!(r["best_bound"], bound);
+            assert_eq!(r["mip_gap"], (objective - bound).abs());
+        }
+    }
+
+    #[test]
     fn strict_integer_point_precedes_objective_cutoff() {
         if !opengams_native::HAS_HIGHS {
             return;
