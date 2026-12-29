@@ -1324,7 +1324,7 @@ fn process(job: &Job, result: &mut Source) -> Result<()> {
                         return Err(fail(&format!("${name} nested deeper than 40 files")));
                     }
                     let source = files::read(&path, line, &mut remaining)?;
-                    let shown = std::env::current_dir()
+                    let shown = files::working_directory()
                         .ok()
                         .and_then(|p| path.strip_prefix(p).ok())
                         .unwrap_or(&path);

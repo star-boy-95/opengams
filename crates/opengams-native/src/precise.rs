@@ -1,7 +1,7 @@
 //! Finite numbers with explicit directed rounding. No global precision,
 //! exponent limits or rounding mode are changed. System MPFR is optional.
 //!
-//! The C ABI below is the standard LP64 build of libmpfr.so.6 on Linux,
+//! The C ABI below is the standard LP64 build of MPFR 4 on Linux and macOS,
 //! with both mpfr_prec_t and mpfr_exp_t configured as signed long.
 use std::cmp::Ordering;
 use std::ffi::{CString, c_char, c_int, c_long, c_ulong};
@@ -50,7 +50,7 @@ macro_rules! operators {
         pub enum $name { $($op),+ }
         impl $name {
             const COUNT: usize = [$(Self::$op),+].len();
-            #[cfg(all(target_os="linux",target_pointer_width="64"))]
+            #[cfg(all(any(target_os="linux",target_os="macos"),target_pointer_width="64"))]
             const NAMES: [&'static std::ffi::CStr; Self::COUNT] = [$($symbol),+];
         }
     };
@@ -71,18 +71,27 @@ operators!(Binary,
     Atan2 => c"mpfr_atan2", Pow => c"mpfr_pow", Min => c"mpfr_min", Max => c"mpfr_max",
 );
 
-#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+#[cfg(not(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+)))]
 fn load() -> Option<Api> {
     None
 }
 
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    target_pointer_width = "64"
+))]
 fn load() -> Option<Api> {
     use std::ffi::c_void;
+    #[cfg(target_os = "linux")]
+    let library = c"libmpfr.so.6";
+    #[cfg(target_os = "macos")]
+    let library = c"/opt/homebrew/opt/mpfr/lib/libmpfr.6.dylib";
     // SAFETY: use the system dynamic linker and a fixed, versioned SONAME.
     // Keep a single handle alive as long as any function pointer can be used.
-    let handle =
-        unsafe { libc::dlopen(c"libmpfr.so.6".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    let handle = unsafe { libc::dlopen(library.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
         return None;
     }

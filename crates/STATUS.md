@@ -98,8 +98,11 @@ fixtures, observations or MANAGE data.
   Enforce a separate wall timeout in the host. `system_inputs` and
   `solve_times` are ordered measurements for deterministic replay.
 - The default `full` output contains `state` and `solves`, plus `before`
-  when the program reached a solve. `detailed` adds per-solve reports
-  and `values_read`. `summary` omits symbol tables and returns reports,
+  when the program reached a solve. `replay` adds per-solve reports
+  and `values_read`. `detailed` also includes preprocessed `source`,
+  `initial_params`, the effective options, formats and solver names, and
+  each solve's generated `problem` and `nodes`. Row expressions use flat
+  postfix instructions. `summary` omits symbol tables and returns reports,
   `log` and `values_read`. Files remain in the job directory.
 - `error` is a language or solver diagnostic. `unsupported` denotes a
   gap. Each diagnostic carries `kind`, `message`, `line`, `col`, `file`
@@ -343,14 +346,30 @@ original and collected operations to the compiled graph. It checks losses
 over the full bounds, limits ordinary rounding to the neighborhood only
 for a local solution, and tracks separate copies of the same term.
 A focused replay gained 457 matches out of 2,364 cases without losses.
-The complete replay at cf37c7e gained 489 matches and lost 29. All
-losses involve eliminated constant rows under holdFixed. Preserve the
-bounds of columns which occur only in a rounded-away coefficient.
-The 156 focused MCP matching jobs pass, including alternative variables.
-The new steel replay still matches every scenario and both files.
+The complete replay at cf37c7e gained 489 matches and lost 29.
+b8f6b71 recovered those 29 eliminated constant rows under holdFixed.
+The asynchronous engine snapshots each generated problem on submission,
+executes bounded jobs, projects collections into active expressions and
+joins outstanding workers at exit. Completion order and clock reads can
+differ for independent solves. A focused 922-job replay gained 91
+matches with no losses. The integrated cf37c7e Ghana rerun matched
+all four invocations and 114 solves including output hashes, with
+321.58 s of engine time and 422.15 s of Python time on the shared host.
 
-First audit claims of success that Python refuses, and resolve the
-holdFixed regressions. The reference capture for main at e1f53d87 is
-now in progress in a separate directory. Keep both sets of comparisons.
-The public refresh and a second measure for user-visible results are
-in progress. Reserve timing claims until the host is quiet.
+At 808492a a directed sign check precedes removal of a numeric condition
+and preserves arithmetic in variable ranges. All 60 MCP overclaims in
+the previous audit disappeared. The 921-job replay gained 30 exact
+matches with no losses. Remaining known test overclaims concern
+unbounded descent and interrupted local searches. The new archive at
+e1f53d87 changes a public RMINLP refusal to a confirmed optimum.
+The third solve there is still unsupported.
+
+Use separate work directories for each Python pin. Set
+`OPENGAMS_REFERENCE_ROOT` to a clean git archive of the reference and
+`OPENGAMS_REFERENCE_COMMIT` to its full commit ID. The harness verifies a
+fingerprint of the package, tests, tutorials and public runner and refuses
+a mismatched cache even with `--refresh`. Old unmarked captures belong to
+719404a. The new discovery ran 2,174 tests with 58 skips and yielded
+14,870 distinct jobs. Full recordings and the new integrated workflow are
+in progress. Keep diagnostic and numerical proof gaps visible in both
+comparisons. Timing claims need an uncontended repeat.

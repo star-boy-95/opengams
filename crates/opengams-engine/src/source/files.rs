@@ -5,6 +5,15 @@ use crate::error::{Diagnostic, Result};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
+// A WASI worker has its own directory and no process ID. The counters
+// and create_new still prevent reusing names inside that directory.
+#[cfg(target_os = "wasi")]
+fn process_id() -> u32 {
+    0
+}
+#[cfg(not(target_os = "wasi"))]
+use std::process::id as process_id;
+
 /// A run owns its implicit scratch directory from the first expansion
 /// through the last executable statement. An explicit scrdir is always
 /// caller-owned. Never reuse a directory that already existed.
@@ -40,7 +49,7 @@ impl Scratch {
         };
         for _ in 0..128 {
             let serial = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = base.join(format!("opengams-{}-{serial}", std::process::id()));
+            let dir = base.join(format!("opengams-{}-{serial}", process_id()));
             match builder.create(&dir) {
                 Ok(()) => {
                     let _ = self.0.set(dir.clone());
@@ -60,6 +69,16 @@ impl Drop for Scratch {
             let _ = std::fs::remove_dir_all(path);
         }
     }
+}
+
+/// Windows canonical paths use a verbatim prefix. Match that spelling
+/// when comparing against canonical file names, without requiring
+/// realpath from WASI hosts that only supply a preopened directory.
+pub(crate) fn working_directory() -> std::io::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    #[cfg(windows)]
+    let cwd = cwd.canonicalize()?;
+    Ok(cwd)
 }
 
 pub(crate) fn permitted(path: &Path, opts: &Options) -> bool {
@@ -157,6 +176,11 @@ pub(super) fn find_with_extension(
                 path.is_file()
             };
             if ok && permitted(&path, opts) {
+                // WASI preview 1 has no realpath. The preopened directory
+                // confines access, and permitted already checked any explicit root.
+                #[cfg(target_os = "wasi")]
+                return Some(path);
+                #[cfg(not(target_os = "wasi"))]
                 return path.canonicalize().ok();
             }
         }
@@ -241,7 +265,7 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let id = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(".opengams-{}-{id}.tmp", std::process::id()));
+    let tmp = path.with_file_name(format!(".opengams-{}-{id}.tmp", process_id()));
     let mut file = std::fs::File::create_new(&tmp)?;
     let result = file.write_all(bytes).and_then(|_| {
         drop(file);

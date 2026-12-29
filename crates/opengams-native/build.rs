@@ -41,17 +41,31 @@ fn main() {
             "the HiGHS C bridge requires HiGHS 1.x with 32-bit HighsInt"
         );
         println!("cargo:rustc-link-search=native={}", path.display());
+        let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
         for lib in ["highs", "highs_extras"] {
-            let file = path.join(format!("lib{lib}.a"));
+            let file = path.join(if msvc {
+                format!("{lib}.lib")
+            } else {
+                format!("lib{lib}.a")
+            });
             if file.exists() {
                 println!("cargo:rerun-if-changed={}", file.display());
                 println!("cargo:rustc-link-lib=static={lib}");
             } else if lib == "highs" {
-                panic!("OPENGAMS_HIGHS_DIR must contain libhighs.a");
+                panic!("OPENGAMS_HIGHS_DIR must contain the static highs library");
             }
         }
-        println!("cargo:rustc-link-lib=stdc++");
-        println!("cargo:rustc-link-lib=z");
+        match env::var("CARGO_CFG_TARGET_OS").as_deref() {
+            Ok("macos") => println!("cargo:rustc-link-lib=c++"),
+            Ok("windows") if msvc => (),
+            _ => println!("cargo:rustc-link-lib=stdc++"),
+        }
+        if header
+            .lines()
+            .any(|line| line.trim().starts_with("#define ZLIB_FOUND"))
+        {
+            println!("cargo:rustc-link-lib=z");
+        }
         println!("cargo:rustc-cfg=has_highs");
     }
 }

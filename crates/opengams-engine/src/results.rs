@@ -310,8 +310,12 @@ impl Runtime<'_> {
         let record = match self.options.output {
             Output::Full => result.record(s, p, &self.labels),
             Output::Summary => result.report(s, p, &self.labels, elapsed),
-            Output::Detailed => {
+            Output::Detailed | Output::Replay => {
                 let mut record = result.record(s, p, &self.labels);
+                if self.options.output == Output::Detailed {
+                    record["problem"] = report::problem(self, s, p);
+                    record["nodes"] = json!(result.nodes);
+                }
                 record["report"] = result.report(s, p, &self.labels, elapsed);
                 record
             }
