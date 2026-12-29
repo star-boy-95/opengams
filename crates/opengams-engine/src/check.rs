@@ -260,6 +260,7 @@ impl<'a> Checker<'a> {
                                 if op == ">=" { source } else { key }.clone()
                             }
                             Setting::Match(groups) => {
+                                self.visible(key, *line)?;
                                 for name in groups.iter().flatten() {
                                     if name != "*" {
                                         self.visible(name, *line)?;

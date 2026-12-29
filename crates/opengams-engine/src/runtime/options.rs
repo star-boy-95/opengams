@@ -1,7 +1,10 @@
 //! Run options affect following statements, in the order written.
+mod matching;
+
 use super::Runtime;
-use crate::ast::Setting;
+use crate::ast::{Key, Setting};
 use crate::error::{Diagnostic, Result, quoted};
+use std::collections::BTreeMap;
 
 pub(crate) fn limits(key: &str) -> Option<(bool, f64, f64)> {
     let inf = f64::INFINITY;
@@ -76,7 +79,10 @@ impl Runtime<'_> {
                     continue;
                 }
                 Setting::Project { .. } => return Err(Diagnostic::gap(line, "option projection")),
-                Setting::Match(_) => return Err(Diagnostic::gap(line, "option matching")),
+                Setting::Match(groups) => {
+                    self.match_indices(key, groups, line)?;
+                    continue;
+                }
                 _ => (),
             }
             match key.as_str() {
@@ -142,6 +148,42 @@ impl Runtime<'_> {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Replace the whole set after validation. The first key in the map
+    /// is the first in label order, even after reordering coordinates.
+    pub(super) fn replace_members(
+        &mut self,
+        name: &str,
+        mut members: BTreeMap<Key, String>,
+        inferred_dim: Option<usize>,
+        line: usize,
+    ) -> Result<()> {
+        let set = self
+            .sets
+            .get_mut(name)
+            .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
+        if set.singleton && members.len() > 1 {
+            if self.settings.get("strictsingleton").copied() != Some(0.) {
+                return Err(Diagnostic::eval(
+                    line,
+                    format!(
+                        "Multiple assignment to singleton set '{name}' not allowed (see option strictSingleton)"
+                    ),
+                ));
+            }
+            members = members.pop_first().into_iter().collect();
+        }
+        if let Some(dim) = inferred_dim {
+            set.dim = dim;
+            if set.domain.is_empty() && dim > 1 {
+                set.domain = vec!["*".into(); dim];
+            }
+        }
+        set.invalidate();
+        set.elements = members;
+        set.unordered = false;
         Ok(())
     }
 

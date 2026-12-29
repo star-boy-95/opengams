@@ -20,6 +20,8 @@ mod system;
 use control::Transfer;
 pub(crate) use system::System;
 
+const ASSIGNMENT_LIMIT: usize = 5_000_000;
+
 /// A relation filter R(i,j) also binds R to the pair (i,j). A nested
 /// reduction may control R afresh. A loop-body assignment inherits it.
 #[derive(Clone, Default)]
@@ -405,7 +407,7 @@ impl<'a> Runtime<'a> {
                 let p = self.parameter(target)?;
                 self.validate_key(name, &p.domain, &key, line, !p.inferred)?;
             }
-            if staged.len() >= 5_000_000 {
+            if staged.len() >= ASSIGNMENT_LIMIT {
                 return Err(Diagnostic::gap(line, "assignment record limit"));
             }
             staged.push((key, self.eval(value, scope)?));
@@ -413,22 +415,19 @@ impl<'a> Runtime<'a> {
         })?;
         if is_set {
             let root = self.root(name).to_owned();
+            if self.sets.get(&root).is_some_and(|s| s.singleton) {
+                let members = staged
+                    .into_iter()
+                    .filter(|(_, x)| truth(*x))
+                    .map(|(key, _)| (key, String::new()))
+                    .collect();
+                return self.replace_members(&root, members, None, line);
+            }
             let set = self
                 .sets
                 .get_mut(&root)
                 .ok_or_else(|| Diagnostic::gap(line, "assignment to universe"))?;
             set.invalidate();
-            if set.singleton {
-                set.elements.clear();
-                if staged.iter().filter(|(_, x)| truth(*x)).take(2).count() > 1 {
-                    return Err(Diagnostic::eval(
-                        line,
-                        format!(
-                            "Multiple assignment to singleton set '{root}' not allowed (see option strictSingleton)"
-                        ),
-                    ));
-                }
-            }
             for (key, x) in staged {
                 if truth(x) {
                     set.elements.entry(key).or_default();
