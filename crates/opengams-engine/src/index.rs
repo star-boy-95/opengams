@@ -43,10 +43,13 @@ impl Domain {
             Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) if !strict => {
                 self.collect(rt, *base, env, strict, top)?;
             }
-            Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
+            Expr::Ref(r) if r.args.is_empty() && matches!(r.attr.as_str(), "" | "local") => {
                 let name = &r.name;
                 let known = self.axes.contains(name);
-                if known || env.controls(name) || !strict && env.contains_key(name) {
+                // .local shadows an outer binding in the new frame. It
+                // cannot bind an axis twice in a single domain.
+                let outer = env.controls(name) || !strict && env.contains_key(name);
+                if known || outer && r.attr != "local" {
                     if strict && top {
                         let why = if known {
                             ""
@@ -750,6 +753,26 @@ mod tests {
             ..Job::default()
         })
     }
+    #[test]
+    fn local_rebinds_only_the_outer_index() {
+        let out = sample(
+            "set i/a,b/; parameter v(i)/a 1,b 2/,r(i),t(i);
+             t(i)=0; r(i)=sum(i.local,v(i))+v(i);
+             loop(i, loop(i.local, t(i)=t(i)+1); t(i)=10*t(i));",
+        );
+        let params = &out["state"]["params"];
+        assert_eq!(
+            params["r"]["records"],
+            json!([[["a"], 4.], [["b"], 5.]]),
+            "{out}"
+        );
+        assert_eq!(params["t"]["records"], json!([[["a"], 11.], [["b"], 20.]]));
+        for indices in ["i,i.local", "i.local,i.local"] {
+            let out = sample(&format!("set i/a,b/;scalar s;s=sum(({indices}),1);"));
+            assert_eq!(out["error"]["message"], "Duplicate controlling index 'i'");
+        }
+    }
+
     #[test]
     fn numeric_writes_consume_draws_by_cardinality_without_reordering_sums() {
         let v = sample(
