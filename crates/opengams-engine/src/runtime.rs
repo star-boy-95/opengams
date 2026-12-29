@@ -72,6 +72,7 @@ pub struct Runtime<'a> {
     pub vars: BTreeMap<String, Fields>,
     pub eqs: BTreeMap<String, Fields>,
     pub models: crate::model::Models<'a>,
+    pub(crate) symbolic_orders: crate::generate::Orders,
     pub settings: BTreeMap<String, f64>,
     formats: BTreeMap<String, Vec<u32>>,
     pub solver_names: BTreeMap<String, String>,
@@ -108,6 +109,7 @@ impl<'a> Runtime<'a> {
             vars: BTreeMap::new(),
             eqs: BTreeMap::new(),
             models: Default::default(),
+            symbolic_orders: Default::default(),
             settings: BTreeMap::from([
                 ("decimals".into(), 3.),
                 ("optcr".into(), 1e-6),
@@ -289,6 +291,7 @@ impl<'a> Runtime<'a> {
         for stmt in &self.program.statements {
             match stmt {
                 Statement::Declare(items) => {
+                    self.symbolic_orders.invalidate();
                     for item in items {
                         if item.kind == SymbolKind::Eq && !self.models.order.contains(&item.name) {
                             self.models.order.push(item.name.clone());

@@ -4,6 +4,7 @@ mod conditions;
 mod heads;
 mod matching;
 mod order;
+pub(crate) use order::Orders;
 mod reads;
 pub(crate) mod residual;
 mod rewrites;
@@ -445,10 +446,8 @@ impl<'a> Builder<'a> {
                 if sum && checks.is_empty() {
                     domain.filter_sum(rt, body, env, true);
                 }
-                if self.varying[id] {
-                    self.planner
-                        .arrange(rt, id, &mut domain, sum.then_some(body));
-                }
+                let start = ops.len();
+                let mut original = self.planner.arrange(id, &mut domain);
                 let mut empty = true;
                 let mut first_add = true;
                 // A sole field predicate has no sparse parameter or set
@@ -480,6 +479,10 @@ impl<'a> Builder<'a> {
                         self.truncate(ops, offset);
                         return Ok(());
                     }
+                    if let Some(original) = &mut original {
+                        let term = self.vanished.restore(ops[offset..].to_vec(), offset);
+                        original.term(scope, term);
+                    }
                     if !empty {
                         if sum && self.varying[id] {
                             self.reductions.push((ops.len(), Reduction::Sum(first_add)));
@@ -494,6 +497,9 @@ impl<'a> Builder<'a> {
                     selection.walk(env, &mut visit)?;
                 } else {
                     domain.walk(rt, env, &mut visit)?;
+                }
+                if let Some(original) = original {
+                    original.finish(&mut self.vanished, start, ops.len(), op);
                 }
                 if empty {
                     if neutral.is_infinite() && self.varying[id] {
@@ -619,10 +625,22 @@ impl<'a> Builder<'a> {
     }
     /// The reference compiles both sides before visiting a single row.
     /// A refused literal is a compilation error even under a false guard.
-    fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<()> {
+    fn prepare(&mut self, rt: &'a Runtime<'_>, eq: &Equation) -> Result<Domain> {
+        let mut head = Domain::build(rt, &eq.head.args, &Env::new(), false)?;
+        head.filters.extend(eq.condition);
         self.reads.clear();
-        let mut todo = vec![eq.right, eq.left];
-        while let Some(id) = todo.pop() {
+        // Only explicit controls prevent a nested relation from binding
+        // the same name. Planning needs their names, never actual labels.
+        let scope = |outer: &Env, domain: &Domain| {
+            let mut env = outer.clone();
+            for name in &domain.axes {
+                env.bind(name, Vec::new(), false);
+            }
+            env
+        };
+        let mut scopes = vec![scope(&Env::new(), &head)];
+        let mut todo = vec![(eq.right, 0), (eq.left, 0)];
+        while let Some((id, frame)) = todo.pop() {
             let node = &rt.program.exprs[id];
             match &node.expr {
                 Expr::Call(name, _) if name == "$undf" => {
@@ -632,15 +650,28 @@ impl<'a> Builder<'a> {
                     if let Some(read) = reads::Read::resolve(rt, r) {
                         self.reads.insert(id, read);
                     }
-                    todo.extend(r.args.iter().rev())
+                    todo.extend(r.args.iter().rev().map(|&a| (a, frame)));
                 }
-                Expr::Tuple(args) | Expr::Call(_, args) => todo.extend(args.iter().rev()),
-                Expr::Neg(a) | Expr::Not(a) => todo.push(*a),
-                Expr::Binary(_, a, b) => todo.extend([*b, *a]),
+                Expr::Call(name, args)
+                    if self.varying[id]
+                        && args.len() == 2
+                        && matches!(name.as_str(), "sum" | "prod" | "smin" | "smax")
+                        && let Ok(domain) = Domain::build(rt, &[args[0]], &scopes[frame], true) =>
+                {
+                    let child = scopes.len();
+                    scopes.push(scope(&scopes[frame], &domain));
+                    self.planner.prepare(rt, id, name, domain, args[1]);
+                    todo.extend(args.iter().rev().map(|&a| (a, child)));
+                }
+                Expr::Tuple(args) | Expr::Call(_, args) => {
+                    todo.extend(args.iter().rev().map(|&a| (a, frame)))
+                }
+                Expr::Neg(a) | Expr::Not(a) => todo.push((*a, frame)),
+                Expr::Binary(_, a, b) => todo.extend([(*b, frame), (*a, frame)]),
                 _ => (),
             }
         }
-        Ok(())
+        Ok(head)
     }
 
     fn equation(
@@ -657,10 +688,7 @@ impl<'a> Builder<'a> {
             .eqs
             .get(name)
             .ok_or_else(|| Diagnostic::gap(line, "missing equation"))?;
-        let outer = Env::new();
-        let mut plan = Domain::build(rt, &head.args, &outer, false)?;
-        plan.filters.extend(eq.condition);
-        self.prepare(rt, eq)?;
+        let plan = self.prepare(rt, eq)?;
         let mut seen = HashSet::new();
         heads::walk(rt, eq, &plan, &mut |env| {
             let Some(key) = rt.key(&head.args, env)? else {
@@ -725,11 +753,7 @@ impl<'a> Builder<'a> {
                     s => s,
                 };
                 expression.insert(split, Step::Neg);
-                for (pos, _) in &mut self.vanished.replacements {
-                    if *pos >= split {
-                        *pos += 1;
-                    }
-                }
+                self.vanished.insert_negation(split);
                 for (pos, _) in &mut self.reductions {
                     if *pos >= split {
                         *pos += 1;

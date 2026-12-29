@@ -356,14 +356,17 @@ mod tests {
         let mut rt = Runtime::new(&program, &src, &job.options);
         rt.run().unwrap();
         let e = rt.models.definitions["e"];
-        let evaluate = |resolve| {
+        let evaluate = |resolve: bool| {
             let mut b = Builder {
                 varying: program.exprs.varying(|name| rt.vars.contains_key(name)),
                 ..Builder::default()
             };
-            if resolve {
-                b.prepare(&rt, e).unwrap();
-                assert_eq!(b.reads.len(), 7);
+            // Both paths use the equation's symbolic join order. Disable
+            // only the prepared reads when testing the ordinary evaluator.
+            b.prepare(&rt, e).unwrap();
+            assert_eq!(b.reads.len(), 7);
+            if !resolve {
+                b.reads.clear();
             }
             let mut ops = Vec::new();
             b.expr(&rt, e.right, &Env::new(), &mut ops).unwrap();

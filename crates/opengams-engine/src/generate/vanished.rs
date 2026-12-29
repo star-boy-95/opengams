@@ -1,22 +1,35 @@
-//! A product whose constant coefficient is zero only in binary64.
-//! The solver omits it before visiting the variable factors. Keep the
-//! original operations and identities for independent verification.
+//! Preserve subexpressions that differ between generation and verification.
+//! A product can vanish only in binary64, and the original terms of an
+//! indexed operation can be visited in a different order on a later solve.
 use super::{Builder, Column, Diagnostic, Result, Step};
 
 #[derive(Default)]
 pub(super) struct Vanished {
-    pub replacements: Vec<(usize, Vec<Step>)>,
+    replacements: Vec<(usize, usize, Vec<Step>)>,
     columns: Vec<Column>,
 }
 
 impl Vanished {
+    pub fn replace(&mut self, start: usize, end: usize, written: Vec<Step>) {
+        self.replacements.push((start, end, written));
+    }
+
+    pub fn insert_negation(&mut self, split: usize) {
+        for (start, end, _) in &mut self.replacements {
+            if *start >= split {
+                *start += 1;
+                *end += 1;
+            }
+        }
+    }
+
     pub fn from(&self, n: usize) -> bool {
-        self.replacements.last().is_some_and(|(i, _)| *i >= n)
+        self.replacements.last().is_some_and(|(i, _, _)| *i >= n)
     }
 
     pub fn truncate(&mut self, n: usize) {
         self.replacements
-            .truncate(self.replacements.partition_point(|(i, _)| *i < n));
+            .truncate(self.replacements.partition_point(|(i, _, _)| *i < n));
     }
 
     // Undo just the changes inside this subtree. A product can itself
@@ -25,13 +38,13 @@ impl Vanished {
         if !self.from(start) {
             return ops;
         }
-        let first = self.replacements.partition_point(|(i, _)| *i < start);
+        let first = self.replacements.partition_point(|(i, _, _)| *i < start);
         let mut out = Vec::new();
         let mut next = 0;
-        for (i, subtree) in self.replacements.drain(first..) {
+        for (i, end, subtree) in self.replacements.drain(first..) {
             out.extend_from_slice(&ops[next..i - start]);
             out.extend(subtree);
-            next = i - start + 1;
+            next = end - start;
         }
         out.extend_from_slice(&ops[next..]);
         out
@@ -67,7 +80,7 @@ impl Builder<'_> {
                 *step = Step::Absent(base + j - columns);
             }
         }
-        self.vanished.replacements.push((start, written));
+        self.vanished.replace(start, start + 1, written);
         ops.push(Step::Number(0.));
         Ok(())
     }
