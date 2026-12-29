@@ -14,10 +14,19 @@ impl Runtime<'_> {
         keep: Option<HashSet<&str>>,
         line: usize,
     ) -> Result<()> {
+        let new = symbol.records.iter().map(|(k, _)| k).collect();
+        self.retain_domain(name, new, keep, line)
+    }
+    pub(crate) fn retain_domain(
+        &mut self,
+        name: &str,
+        new: HashSet<&Key>,
+        keep: Option<HashSet<&str>>,
+        line: usize,
+    ) -> Result<()> {
         let Some(set) = self.sets.get(name).filter(|s| !s.singleton) else {
             return Ok(());
         };
-        let new: HashSet<_> = symbol.records.iter().map(|(k, _)| k).collect();
         let removed: HashSet<Key> = set
             .elements
             .keys()
@@ -111,9 +120,7 @@ impl Runtime<'_> {
                     p.values.retain(|k, _| !gone.contains(k));
                 } else if let Some(f) = self.vars.get_mut(other).or_else(|| self.eqs.get_mut(other))
                 {
-                    for values in &mut f.values {
-                        values.retain(|k, _| !gone.contains(k));
-                    }
+                    f.drop_keys(&gone);
                 }
             }
         }

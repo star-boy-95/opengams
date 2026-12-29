@@ -6,6 +6,14 @@ use crate::error::{Diagnostic, Result};
 use crate::runtime::Runtime;
 
 impl Fields {
+    pub(crate) fn drop_keys(&mut self, keys: &std::collections::HashSet<crate::ast::Key>) {
+        for field in &mut self.values {
+            field.retain(|k, _| !keys.contains(k));
+        }
+        self.equation_data.retain(|k, _| !keys.contains(k));
+        self.loaded.retain(|k| !keys.contains(k));
+        self.explicit_bounds.retain(|(_, k)| !keys.contains(k));
+    }
     pub fn define_equation(&mut self, relation: &str) {
         for (index, key) in std::mem::take(&mut self.explicit_bounds) {
             self.values[index].entry(key).or_insert(0.);

@@ -1,4 +1,5 @@
 //! Domain sets, alias resolution and the declarations pass.
+mod implicit;
 use crate::ast::*;
 use crate::error::{Diagnostic, Result, quoted};
 use crate::runtime::Runtime;
@@ -233,24 +234,10 @@ impl Runtime<'_> {
                     vec!["*".into(); data.iter().map(|r| r.key.len()).max().unwrap_or(0)]
                 });
         }
-        for (n, d) in domain.iter().enumerate() {
+        self.implicit_data(item, &domain, data)?;
+        for d in &domain {
             if self.root(d) == "*" {
                 continue;
-            }
-            if item.implicit.contains(&n) {
-                let key = self.root(d).to_owned();
-                let set = self.sets.entry(key).or_insert_with(|| Set {
-                    dim: 1,
-                    ..Set::default()
-                });
-                if set.dim > 1 {
-                    return Err(Diagnostic::gap(line, "multi-dimensional implicit set"));
-                }
-                for row in data {
-                    if let Some(&v) = row.key.get(n) {
-                        set.elements.entry(vec![v]).or_default();
-                    }
-                }
             }
             if self.set(d).is_none() {
                 return Err(Diagnostic::eval(line, format!("Unknown domain set '{d}'")));
@@ -328,12 +315,23 @@ impl Runtime<'_> {
                 }
             }
             SymbolKind::Set => {
+                if item.data.is_some() && replace {
+                    let keys = data
+                        .iter()
+                        .filter(|r| item.subtype != "table" || crate::arithmetic::truth(r.value))
+                        .map(|r| &r.key)
+                        .collect();
+                    self.retain_domain(name, keys, None, line)?;
+                }
                 let s = self.sets.entry(name.clone()).or_default();
                 if !domain.is_empty() {
                     s.domain = domain;
                 }
                 if !item.description.is_empty() {
                     s.description.clone_from(&item.description);
+                }
+                if item.data.is_some() {
+                    s.invalidate();
                 }
                 if item.data.is_some() && replace {
                     s.elements.clear();
@@ -364,19 +362,11 @@ impl Runtime<'_> {
                         value.clone_from(&rec.text);
                     }
                 }
-                if s.singleton && s.elements.len() > 1 {
-                    if self.source.modes(line).enabled("strictsingleton") {
-                        return Err(Diagnostic::eval(
-                            line,
-                            format!(
-                                "Singleton set '{name}' with more than one element (see $onStrictSingleton)"
-                            ),
-                        ));
-                    }
-                    while s.elements.len() > 1 {
-                        s.elements.pop_last();
-                    }
-                }
+                s.limit_singleton(
+                    name,
+                    self.source.modes(line).enabled("strictsingleton"),
+                    line,
+                )?;
             }
             SymbolKind::Var | SymbolKind::Eq => return self.declare_field(item, data, replace),
         }

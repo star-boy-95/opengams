@@ -22,6 +22,7 @@ pub fn check(
         source,
         symbols: HashMap::new(),
         declared: Vec::new(),
+        fills: HashMap::new(),
         populated: HashSet::new(),
         controls: Vec::new(),
         aliases: HashMap::new(),
@@ -45,6 +46,7 @@ struct Checker<'a> {
     source: &'a Source,
     symbols: HashMap<String, Symbol>,
     declared: Vec<&'a Declaration>,
+    fills: HashMap<String, Vec<String>>,
     populated: HashSet<String>,
     aliases: HashMap<String, String>,
     files: HashSet<String>,
@@ -171,8 +173,19 @@ impl<'a> Checker<'a> {
                     for item in &e.items {
                         let name = item.target.to_ascii_lowercase();
                         self.populated.insert(self.root(&name).to_owned());
-                        if let Some(domain) =
-                            item.implicit.first().and_then(|&n| item.domain.get(n))
+                        if let Some(domain) = item
+                            .implicit
+                            .first()
+                            .and_then(|&n| item.domain.get(n))
+                            .or_else(|| {
+                                self.fills.get(&name)?.iter().find(|d| {
+                                    !self.given.contains(*d)
+                                        && !e
+                                            .items
+                                            .iter()
+                                            .any(|other| other.target.eq_ignore_ascii_case(d))
+                                })
+                            })
                         {
                             return Err(Diagnostic::eval(
                                 e.line,
@@ -323,19 +336,49 @@ impl<'a> Checker<'a> {
                 Statement::Declare(items) => {
                     for (n, item) in items.iter().enumerate() {
                         self.free(&item.name, item.kind.name(), item.line)?;
-                        self.declared.push(item);
-                        for &k in &item.implicit {
-                            let name = &item.domain[k];
-                            self.symbols.entry(name.clone()).or_insert(Symbol {
-                                kind: SymbolKind::Set,
-                                comma: false,
-                                has_records: false,
-                            });
-                            if item.data.is_some() {
-                                self.given.insert(name.clone());
-                            }
-                        }
                         let name = &item.name;
+                        if !item.implicit.is_empty() {
+                            if !self.fills.contains_key(name)
+                                && let Some(old) = self
+                                    .declared
+                                    .iter()
+                                    .find(|d| d.name == *name && !d.domain.is_empty())
+                                && old.domain.iter().any(|d| d != "*")
+                            {
+                                let suggested = item
+                                    .domain
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, d)| {
+                                        if item.implicit.contains(&i) {
+                                            format!("{d}<")
+                                        } else {
+                                            d.clone()
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(",");
+                                return Err(Diagnostic::eval(
+                                    item.line,
+                                    format!(
+                                        "'{name}' is already declared over ({}); a second declaration cannot add '<'. Write {name}({suggested}) in the first one",
+                                        old.domain.join(",")
+                                    ),
+                                ));
+                            }
+                            let fills = item
+                                .implicit
+                                .iter()
+                                .filter_map(|&n| item.domain.get(n))
+                                .map(|d| self.root(d).to_owned())
+                                .collect();
+                            self.fills.insert(name.clone(), fills);
+                        }
+                        self.declared.push(item);
+                        if item.data.is_some() || self.given.contains(name) {
+                            self.given
+                                .extend(self.fills.get(name).into_iter().flatten().cloned());
+                        }
                         if item.kind == SymbolKind::Eq && !self.models.order.contains(name) {
                             self.models.order.push(name.clone());
                         }
