@@ -66,41 +66,6 @@ impl Solution {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::{Job, Options, Output, run};
-    use serde_json::json;
-    #[test]
-    fn detailed_keeps_each_generated_problem() {
-        let out = run(&Job {
-            source: "scalar a /2/; variable z; equation e; e.. z=g=a; model m/all/; solve m using lp min z; a=4; solve m using lp min z;".into(),
-            options:Options{check_only:true,output:Output::Detailed,..Default::default()}
-        });
-        assert_eq!(out["initial_params"]["a"]["records"][0][1], 2., "{out}");
-        assert_eq!(out["solves"][0]["problem"]["rows"][0]["rhs"], 2.);
-        assert_eq!(out["solves"][1]["problem"]["rows"][0]["rhs"], 4.);
-    }
-    #[test]
-    fn report_only_skips_snapshots_and_matches_detailed_observation() {
-        let mut job=Job{
-            source:"$set q 3\nset i /2015/; variables z, x(i); equations e(i); e(i)..x(i)+%q%=e=z+%q%; model m/all/; solve m using lp min z;".into(),
-            options:Options{check_only:true,solve_times:Some(vec![[0.,0.]]),output:Output::Detailed,..Default::default()}
-        };
-        let full = run(&job);
-        assert!(full.get("before").is_some(), "{full}");
-        job.options.output = Output::Summary;
-        let summary = run(&job);
-        assert!(summary.get("before").is_none() && summary.get("state").is_none());
-        assert_eq!(summary["values_read"], json!({"q":["3"]}));
-        let report = &summary["solves"][0];
-        assert_eq!(report, &full["solves"][0]["report"]);
-        assert_eq!(report["year"], "2015");
-        assert_eq!(report["model_status_code"], 14);
-        assert_eq!(report["num_vars"], 2);
-        assert!(report["max_residual"].is_null());
-    }
-}
-
 /// Snapshot generated rows here, before a later solve changes symbols.
 /// Flat postfix instructions keep deeply nested expressions out of JSON recursion.
 pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) -> Value {
@@ -148,4 +113,39 @@ pub(super) fn problem(rt: &crate::runtime::Runtime<'_>, s: &Solve, p: &Problem) 
         .collect::<Vec<_>>();
     json!({"objective":s.objective,"maximize":s.maximize,"options":p.options,
         "columns":columns,"rows":rows})
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Job, Options, Output, run};
+    use serde_json::json;
+    #[test]
+    fn detailed_keeps_each_generated_problem() {
+        let out = run(&Job {
+            source: "scalar a /2/; variable z; equation e; e.. z=g=a; model m/all/; solve m using lp min z; a=4; solve m using lp min z;".into(),
+            options:Options{check_only:true,output:Output::Detailed,..Default::default()}
+        });
+        assert_eq!(out["initial_params"]["a"]["records"][0][1], 2., "{out}");
+        assert_eq!(out["solves"][0]["problem"]["rows"][0]["rhs"], 2.);
+        assert_eq!(out["solves"][1]["problem"]["rows"][0]["rhs"], 4.);
+    }
+    #[test]
+    fn report_only_skips_snapshots_and_matches_detailed_observation() {
+        let mut job=Job{
+            source:"$set q 3\nset i /2015/; variables z, x(i); equations e(i); e(i)..x(i)+%q%=e=z+%q%; model m/all/; solve m using lp min z;".into(),
+            options:Options{check_only:true,solve_times:Some(vec![[0.,0.]]),output:Output::Detailed,..Default::default()}
+        };
+        let full = run(&job);
+        assert!(full.get("before").is_some(), "{full}");
+        job.options.output = Output::Summary;
+        let summary = run(&job);
+        assert!(summary.get("before").is_none() && summary.get("state").is_none());
+        assert_eq!(summary["values_read"], json!({"q":["3"]}));
+        let report = &summary["solves"][0];
+        assert_eq!(report, &full["solves"][0]["report"]);
+        assert_eq!(report["year"], "2015");
+        assert_eq!(report["model_status_code"], 14);
+        assert_eq!(report["num_vars"], 2);
+        assert!(report["max_residual"].is_null());
+    }
 }
