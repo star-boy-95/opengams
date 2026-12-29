@@ -58,7 +58,12 @@ impl Parser<'_> {
             if token.kind != Kind::Name {
                 return Err(token.error(format!("Invalid index argument: {}", token.describe())));
             }
-            let args = self.index_arguments(depth)?;
+            // A literal in the built-in sameas is a comparison value.
+            // Unlike a declared symbol's subscript, it cannot introduce
+            // a new universe element for a later execute_load.
+            let name = token.text.to_ascii_lowercase();
+            let builtin = name == "sameas" && !self.program.names.contains_key(&name);
+            let args = self.index_arguments(depth, !builtin)?;
             if matches!(self.peek().text.as_str(), "+" | "-" | "++" | "--") {
                 return Err(invalid());
             }
@@ -68,12 +73,7 @@ impl Parser<'_> {
             } else {
                 String::new()
             };
-            let name = token.text.to_ascii_lowercase();
-            // sameas is also the built-in set of equal label pairs.
-            let item = if name == "sameas"
-                && !args.is_empty()
-                && !self.program.names.contains_key(&name)
-            {
+            let item = if builtin && !args.is_empty() {
                 Expr::Call(name, args)
             } else {
                 Expr::Ref(Reference {
@@ -403,6 +403,23 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use crate::{Job, run};
+
+    #[test]
+    fn comparison_literals_in_domains_do_not_add_universe_elements() {
+        let v = run(&Job {
+            source: "set i /One,Two/; scalar n; n=sum(sameas(i,'absent-a'),1);
+                     loop(sameas('absent-b',i),n=n+10;);
+                     n=n+sum(sameas(i,'ONE'),1);"
+                .into(),
+            ..Job::default()
+        });
+        assert_eq!(
+            v["state"]["labels"],
+            serde_json::json!(["One", "Two"]),
+            "{v}"
+        );
+        assert_eq!(v["state"]["params"]["n"]["records"][0][1], 1.);
+    }
 
     #[test]
     fn loop_and_aggregate_domains_require_controlling_indices() {

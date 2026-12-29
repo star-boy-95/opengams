@@ -517,3 +517,16 @@ remaining limits. The combined check passed 483 engine, 12 native and 40
 harness tests. A targeted replay matched 804 of 881 jobs exactly with 73
 differences, four gaps and no flagged claims. The full public and test
 rows still precede these changes.
+
+## Scenario label regression
+
+Literals in a built-in `sameas` used as a loop or aggregate domain are
+comparisons. Interning them during parsing let a subsequent `execute_load`
+accept wildcard records outside the program universe. The parser now
+distinguishes those calls from declared symbols. Both scenario pre-solve
+snapshots match in isolated probes that stop before any results are
+accepted. These probes are diagnostic only. The table still records the
+last complete integrated workflow until the fresh four-step run finishes.
+The targeted replay passed 3,394 of 3,418 exactly with 22 differences,
+two feature gaps and no flagged claims. The workspace passed 489 engine,
+12 native and 40 harness tests.
