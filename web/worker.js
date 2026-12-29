@@ -65,8 +65,12 @@ async function run({source, files, modules, main = ''}, solver) {
     return {result:{error}, files:[]};
   }
   for (const s of result.solves || []) {
-    if (!['lp','mip','rmip','mcp','cns'].includes(s.type) || s.model_status !== (s.type === 'cns' ? 16 : 1) || s.solve_status !== 1) {
-      return {result:{unsupported: {line:s.line, message:'This solve could not be confirmed in the browser.'}}, files:[]};
+    const nonlinear = s.type === 'nlp' || s.type === 'qcp';
+    const confirmed = nonlinear
+      ? s.solver === 'auglag' && s.model_status === 2
+      : ['lp','mip','rmip','mcp','cns'].includes(s.type) && s.model_status === (s.type === 'cns' ? 16 : 1);
+    if (!confirmed || s.solve_status !== 1) {
+      return {result:{unsupported: {line:s.line, message:'Could not confirm ' + s.type.toUpperCase() + ' solution (model ' + s.model_status + ', solve ' + s.solve_status + ').'}}, files:[]};
     }
   }
   const outputs = [];

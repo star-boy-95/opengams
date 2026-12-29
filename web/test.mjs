@@ -72,7 +72,13 @@ try {
   assert.match(await solve(), /Model status 16/);
   await page.fill('#source','positive variable x; equation e; e.. x=g=2; model m/e.x/; solve m using mcp;');
   assert.match(await solve(), /Model status 1/);
-  await page.fill('#source','variable x; equation e; e.. sqr(x)=l=4; model m/all/; solve m using nlp max x;');
+  for (const kind of ['nlp','qcp']) {
+    await page.fill('#source',`positive variable x; equation e; e.. sqr(x)=l=4; x.l=1; model m/all/; solve m using ${kind} max x;`);
+    assert.match(await solve(), /Locally optimal/);
+  }
+  await page.fill('#source','scalar t; t=timeelapsed; display t;');
+  await solve();
+  await page.fill('#source','variable x; equation e; e.. sqr(x)=l=-4; model m/all/; solve m using nlp max x;');
   await page.click('#run');
   await page.getByText('Declined').waitFor();
   await page.fill('#source','scalar i; while(1, i=i+1;);');
