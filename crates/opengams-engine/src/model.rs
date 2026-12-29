@@ -465,14 +465,18 @@ impl Solver {
         #[cfg(not(feature = "native"))]
         let _ = (p, self.targets);
         #[cfg(feature = "native")]
-        if requested == "auglag" {
+        if requested == "auglag"
+            || cfg!(target_os = "wasi")
+                && requested == "auto"
+                && matches!(stmt.kind.as_str(), "nlp" | "qcp")
+        {
             return crate::auglag::solve(p, stmt);
         }
         #[cfg(feature = "native")]
         if stmt.kind == "cns"
             && (requested == "mcp"
                 || requested == "auto"
-                    && p.rows.len() <= 500
+                    && (cfg!(target_os = "wasi") || p.rows.len() <= 500)
                     && !opengams_native::nonlinear::available())
         {
             return crate::nonlinear::square::builtin(p, stmt, None);
