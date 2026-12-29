@@ -12,6 +12,7 @@ const MAX_VISITS: usize = 50_000_000;
 pub struct Domain {
     pub axes: Vec<String>,
     pub filters: Vec<Id>,
+    implied: Vec<Id>,
 }
 
 impl Domain {
@@ -33,8 +34,8 @@ impl Domain {
                 }
             }
             Expr::Binary(Op::When, base, cond) => {
-                self.filters.push(*cond);
                 self.collect(rt, *base, env, strict, top)?;
+                self.filters.push(*cond);
             }
             Expr::Binary(Op::Add | Op::Sub | Op::Lag | Op::Lead, base, _) if !strict => {
                 self.collect(rt, *base, env, strict, top)?;
@@ -42,7 +43,7 @@ impl Domain {
             Expr::Ref(r) if r.args.is_empty() && r.attr.is_empty() => {
                 let name = &r.name;
                 let known = self.axes.contains(name);
-                if env.contains_key(name) || known {
+                if known || env.controls(name) || !strict && env.contains_key(name) {
                     if strict && top {
                         let why = if known {
                             ""
@@ -76,6 +77,11 @@ impl Domain {
                     self.collect(rt, arg, env, strict, false)?;
                 }
                 self.filters.push(id);
+                if let Expr::Ref(r) = &node.expr
+                    && !env.controls(&r.name)
+                {
+                    self.implied.push(id);
+                }
             }
             _ => return Err(Diagnostic::gap(line, "index domain expression")),
         }
@@ -88,7 +94,17 @@ impl Domain {
         }
         Ok(d)
     }
-    pub fn accepts(&self, rt: &Runtime<'_>, env: &Env) -> Result<bool> {
+    pub fn accepts(&self, rt: &Runtime<'_>, env: &mut Env) -> Result<bool> {
+        for &id in &self.implied {
+            if let Expr::Ref(r) = &rt.program.exprs[id].expr
+                && !self.axes.contains(&r.name)
+            {
+                let Some(key) = rt.key(&r.args, env)? else {
+                    return Ok(false);
+                };
+                env.bind(&r.name, key, true);
+            }
+        }
         for &cond in &self.filters {
             if !rt.condition(cond, env)? {
                 return Ok(false);
@@ -109,7 +125,7 @@ impl Domain {
                 .set(name)
                 .ok_or_else(|| Diagnostic::gap(1, "missing domain"))?;
             size = size.saturating_mul(set.elements.len());
-            frame.insert(name.clone(), Vec::with_capacity(set.dim));
+            frame.bind(name, Vec::with_capacity(set.dim), false);
         }
         if size > 128
             && let Some(pairs) = self.joined_pairs(rt, env)
@@ -147,7 +163,7 @@ impl Domain {
                         slot.push(label);
                     }
                 }
-                if present && self.accepts(rt, &frame)? {
+                if present && self.accepts(rt, &mut frame)? {
                     visit(&frame)?;
                 }
             }
@@ -519,6 +535,17 @@ mod tests {
             source: source.into(),
             ..Job::default()
         })
+    }
+    #[test]
+    fn relation_names_bind_their_key_and_allow_fresh_control() {
+        let v = sample(
+            "set i/a,b,c/,t(i)/a,c/; parameter v(i)/a 1,b 2,c 3/,p(i),r(i),u(i); p(t(i))=v(t);scalar q; q=sum(t(i),v(t));loop(t(i),r(t)=v(i););u(t(i))=sum(t,v(t));",
+        );
+        let p = &v["state"]["params"];
+        assert_eq!(p["p"]["records"], json!([[["a"], 1.], [["c"], 3.]]), "{v}");
+        assert_eq!(p["r"], p["p"]);
+        assert_eq!(p["q"]["records"], json!([[[], 4.]]));
+        assert_eq!(p["u"]["records"], json!([[["a"], 4.], [["c"], 4.]]));
     }
     #[test]
     fn shift_and_stage() {

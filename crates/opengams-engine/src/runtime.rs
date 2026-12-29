@@ -19,7 +19,44 @@ mod system;
 use control::Transfer;
 pub(crate) use system::System;
 
-pub type Env = HashMap<String, Key>;
+/// A relation filter R(i,j) also binds R to the pair (i,j). A nested
+/// reduction may control R afresh. A loop-body assignment inherits it.
+#[derive(Clone, Default)]
+pub struct Env {
+    values: HashMap<String, Key>,
+    implied: Vec<String>,
+}
+impl Env {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn controls(&self, name: &str) -> bool {
+        self.values.contains_key(name) && !self.implied.iter().any(|a| a == name)
+    }
+    pub fn bind(&mut self, name: &str, key: Key, implied: bool) {
+        if implied {
+            if !self.implied.iter().any(|a| a == name) {
+                self.implied.push(name.into());
+            }
+        } else {
+            self.implied.retain(|a| a != name);
+        }
+        if let Some(slot) = self.values.get_mut(name) {
+            *slot = key;
+        } else {
+            self.values.insert(name.into(), key);
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<&Key> {
+        self.values.get(name)
+    }
+    pub fn get_mut(&mut self, name: &str) -> Option<&mut Key> {
+        self.values.get_mut(name)
+    }
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.values.contains_key(name)
+    }
+}
 
 pub struct Runtime<'a> {
     pub program: &'a Program,

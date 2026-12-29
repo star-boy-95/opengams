@@ -176,6 +176,7 @@ impl Runtime<'_> {
                         .set(axis)
                         .ok_or_else(|| Diagnostic::gap(line, "loop set"))?;
                     size = size.saturating_mul(set.elements.len());
+                    scope.bind(axis, Vec::with_capacity(set.dim), false);
                     values.push(set.elements.keys().cloned().collect::<Vec<Key>>());
                 }
                 if size > 16
@@ -203,9 +204,11 @@ impl Runtime<'_> {
                             continue;
                         }
                         for (axis, &x) in domain.axes.iter().zip(key) {
-                            scope.insert(axis.clone(), vec![x]);
+                            scope.bind(axis, vec![x], false);
                         }
-                        if domain.accepts(self, &scope)? && !self.pass(line, body, &mut scope)? {
+                        if domain.accepts(self, &mut scope)?
+                            && !self.pass(line, body, &mut scope)?
+                        {
                             break;
                         }
                     }
@@ -217,12 +220,11 @@ impl Runtime<'_> {
                 let mut positions = vec![0; domain.axes.len()];
                 for _ in 0..size {
                     for (n, axis) in domain.axes.iter().enumerate() {
-                        scope
-                            .entry(axis.clone())
-                            .or_default()
-                            .clone_from(&values[n][positions[n]]);
+                        if let Some(slot) = scope.get_mut(axis) {
+                            slot.clone_from(&values[n][positions[n]]);
+                        }
                     }
-                    if domain.accepts(self, &scope)? && !self.pass(line, body, &mut scope)? {
+                    if domain.accepts(self, &mut scope)? && !self.pass(line, body, &mut scope)? {
                         break;
                     }
                     for (n, k) in positions.iter_mut().enumerate().rev() {

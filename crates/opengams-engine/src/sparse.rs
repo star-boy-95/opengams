@@ -90,7 +90,7 @@ impl Domain {
                 if self.axes[pos + 1..].iter().any(|a| a == name) {
                     return None;
                 }
-                let &[label] = env.get(*name)?.as_slice() else {
+                let &[label] = env.get(name)?.as_slice() else {
                     return None;
                 };
                 fixed.push(label);
