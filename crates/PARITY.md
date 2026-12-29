@@ -6,6 +6,7 @@
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
 | public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
+| public recheck | 272 | 238 | 31 | 3 | 254 | 0 | 0/269 | 133/133 |
 | random | 5000 | 5000 | 0 | 0 | 5000 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -39,6 +40,10 @@ unmeasured. See [STATUS.md](STATUS.md) for reproduction and coverage limits.
 Tests are distinct source jobs recorded during discovery. Tutorials count
 runnable GAMS blocks. The steel row repeats one program from the public
 corpus, with 29 scenarios in that job. Random cases use seeds starting at 0.
+The public recheck covers a selected subset.
+On these same 272 inputs the full public run had 236 original
+matches and 249 user matches. Fallback counts use the full run
+and exclude the overlapping recheck.
 Of 175 published steel percentages, 58 are within half a unit of the last
 printed digit and 0 are missing. The largest absolute deviation is
 2.509196 percentage points. Both engines produced identical results CSV files.
@@ -77,3 +82,4 @@ confirmation, over jobs with observations on both sides. A timeout can hide
 earlier results. The list also flags stronger claims and new incumbents.
 
 - tests `519c88670770` unconfirmed incumbent at solve 1
+- public recheck `6958bcef882b` unconfirmed incumbent at solve 2

@@ -57,6 +57,17 @@ and writes `public-recheck.jsonl` without replacing `public.jsonl`. Those
 same inputs had 236 original and 249 user matches in the complete run.
 The other 32 programs have only the earlier measurement.
 
+At 5f066fb the 272-program recheck matched 238 on the original measure
+and 254 for users. Five user matches were added and none lost. Three
+reference timeouts stayed unmeasured, 15 user comparisons differed and
+133 paired pre-solve states matched. There were no wrong claims in 269
+audits. The second solve of one time-limited job found a new incumbent.
+Engine times were 534.31 s Rust and 1,118.39 s Python. The 139 successful
+user matches alone took 103.70 s and 339.81 s. Wall time of 1,791.14 s
+includes waiting for other replays on the shared machine. All seven power
+and CSV differences targeted after this run matched on both measures
+at c56b1c0. They need a fresh sweep to enter the table.
+
 The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
 Among the 143 successful user matches, the times were 326.63 s and
 486.68 s respectively. The Rust sweep took 1,635.61 s including timeouts
