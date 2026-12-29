@@ -281,6 +281,37 @@ fn joint_moves_restore_a_linked_balance() {
 }
 
 #[test]
+fn a_step_ending_one_float_short_can_reach_a_strictly_active_corner() {
+    if !opengams_native::precise::available() {
+        return;
+    }
+    let out = solve_source(
+        "variables x,y,z; equation f;
+        f.. z=e=sqr(x)+sqr(y)-max(0,4*x*y);
+        x.lo=-1; y.lo=-1; x.up=1; y.up=1;
+        model m/all/; solve m using dnlp minimizing z;",
+    );
+    let s = &out["solves"][0];
+    assert_eq!(s["model_status"], 2, "{s}");
+    assert_eq!(s["objective"], -2.0, "{s}");
+    assert_eq!(s["primal"][1].as_f64().unwrap().abs(), 1.0, "{s}");
+    assert_eq!(s["primal"][2], s["primal"][1], "{s}");
+}
+
+#[test]
+fn a_nearby_bound_is_not_active_when_descent_leads_away() {
+    let mut p = problem(vec![Column(0), Column(1), Function("sqr"), Binary(Op::Sub)]);
+    p.cols[1].lo = -1.;
+    p.cols[1].up = 1.;
+    let mut x = [0., (-1.0f64).next_up(), 0.];
+    let before = x;
+    Model::new(&p, false).finish_box_step(&mut x);
+    assert_eq!(x, before);
+    Model::new(&p, true).finish_box_step(&mut x);
+    assert_eq!(x[1], -1.);
+}
+
+#[test]
 fn a_mixed_saddle_above_the_pair_search_limit_is_not_a_minimum() {
     if !opengams_native::precise::available() {
         return;
