@@ -4,6 +4,9 @@
 pub mod clock;
 #[cfg(has_highs)]
 mod highs;
+#[cfg(unix)]
+mod ipopt;
+pub mod nonlinear;
 
 pub const HAS_HIGHS: bool = cfg!(has_highs);
 

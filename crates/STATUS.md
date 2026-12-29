@@ -9,7 +9,7 @@ symbols, diagnostics, solve records and displays. See [PARITY.md](PARITY.md)
 for full counts, including gaps and unsuccessful comparisons.
 
 The reference capture ran 2,136 tests with 58 skips and yielded 14,773 unique
-jobs. 8,661 currently match, of which 6,175 completed without a refusal.
+jobs. 8,662 currently match, of which 6,178 completed without a refusal.
 1,431 opt-in fixtures now have reference observations. Five others timed out. The 5,000 generated programs
 have identical pre-solve snapshots. 2,859 match through termination,
 including 1,475 matching refusals, with no differences in that group.
@@ -44,8 +44,15 @@ library from the upstream 1.16.1 x86_64 Linux static MIT archive (SHA256
 unpacked with one leading directory removed). This is the same ae2dc9e
 revision as the reference highspy. It uses 32-bit HighsInt, libstdc++
 and zlib. Omitting the variable builds a solver-unavailable adapter.
+To enable the native IPOPT tests on this host also export
+`OPENGAMS_IPOPT_LIB=$WORK/venv/lib/python3.12/site-packages/opengams_ipopt/_libs/libipopt.so.3`.
+The native Unix bridge opens this library only on demand. Supply an
+absolute path to an ABI-compatible shared object with 32-bit indices and
+double numbers. The 3.14.20 wheel passes primal, multiplier and iteration
+limit checks. The C boundary returns unverified candidates. Integrating
+the sparse callbacks with equation generation and verification is next.
 The portable engine builds with `--no-default-features`.
- To start elsewhere, make a private
+To start elsewhere, make a private
 work directory, run the library, tutorial and random groups without a
 cache, and use the pinned cache of scripts/corpus_sweep.py for public and
 steel. To record tests, export the absolute path of this checkout as
