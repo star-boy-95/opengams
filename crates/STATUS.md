@@ -29,12 +29,23 @@ outcomes and resource-limited searches. A single unsuccessful conic
 solver fallback took 35.23 s in Rust versus 0.68 s for Python. Resolve
 these cases before inferring a general speedup.
 
-The public row at f3c3d1e matched 246/304 exactly,
-253/304 for users. All 224 earlier user matches were preserved, all 141
-paired pre-solve states agreed and 287 audits found no false claims.
-With `--skip-uncaptured` a missing observation remains in
-the denominator as unmeasured, without writing a failed observation or
-competing with an ongoing Python capture.
+The complete public replay at ad13407 matched 252/304 on the original
+measure and 267/304 for users. The 14 new user matches preserved all 253
+previous matches. All 143 paired pre-solve states matched exactly. No
+wrong claims in the 289 audits. Of the 37 remaining jobs, 12 Python
+runs timed out, three Rust jobs hit the 220 s limit, one stopped on
+different host clock reads, and 21 had other differences. Four reference
+timeouts were still pending when this sweep started. A missing reference
+stays unmeasured with `--skip-uncaptured`.
+
+The 289 audited jobs took 950.27 s in Rust and 1,416.44 s in Python.
+Among the 143 successful user matches, the times were 326.63 s and
+486.68 s respectively. The Rust sweep took 1,635.61 s including timeouts
+and comparison. This shared-host observation does not establish a speed
+ratio for the whole corpus. A separate experiment on three mismatching
+integer models made both engines use one HiGHS thread. All three then
+agreed on primal values and prices, independently of coefficient order.
+The official replay still uses the original Python solver settings.
 
 For comparison, 0.6.3 had 12,892 matches on 14,773 jobs, including
 9,720 successful runs at cf37c7e. Those successes took 97.98 s for

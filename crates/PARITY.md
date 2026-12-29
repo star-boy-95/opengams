@@ -5,7 +5,7 @@
 | tests | 14870 | 13952 | 742 | 176 | 14373 | 1 | 0/14870 | 6513/6513 |
 | library | 7 | 7 | 0 | 0 | 7 | 0 | 0/7 | 7/7 |
 | tutorials | 7 | 6 | 1 | 0 | 7 | 0 | 0/7 | 7/7 |
-| public | 304 | 246 | 26 | 32 | 253 | 0 | 0/287 | 141/141 |
+| public | 304 | 252 | 39 | 13 | 267 | 0 | 0/289 | 143/143 |
 | random | 5000 | 4996 | 2 | 2 | 4996 | 0 | 0/5000 | 5000/5000 |
 | steel | 1 | 1 | 0 | 0 | 1 | 0 | 0/1 | 1/1 |
 | manage | 4 | 4 | 0 | 0 | 4 | 0 | 0/4 | 4/4 |
@@ -53,9 +53,8 @@ engine failures remain separate from this list.
 
 - **Nonlinear feasibility or coefficient evidence** — 93 (random 2, tests 91). Keep both checks and report a failed verification when it is conclusive.
 - **Equation functions** — 20 (tests 20). Support the existing functions in generation, differentiation and verification together.
-- **Missing Python observation** — 17 (public 17). Measure separately before attributing a Rust gap.
-- **Local descent or independent retry** — 15 (public 13, tests 2). Complete the search within the existing limits.
 - **Parser nesting** — 15 (tests 15). Distinguish accepted deep inputs from deliberate recursion limits.
+- **Missing Python observation** — 12 (public 12). Measure separately before attributing a Rust gap.
 - **Nonfinite data or invalid bounds** — 12 (tests 12). Match the reference refusal or evaluation status.
 - **Host input replay** — 8 (public 1, tests 7). Reconcile the order of clock and memory reads.
 - **Other engine gaps** — 6 (tests 6). Review the first unsupported operation in each replay.
@@ -63,8 +62,9 @@ engine failures remain separate from this list.
 - **Host job management** — 5 (tests 5). Implement only through an explicitly enabled host.
 - **External function directives** — 4 (tests 4). Match declarations and refusals without loading untrusted code.
 - **Solver routing or unavailable backend** — 4 (tests 4). Match supported routes and preserve explicit failures.
-- **IPOPT termination** — 2 (public 1, tests 1). Return the verified status and retain the last iterate.
+- **Local descent or independent retry** — 2 (tests 2). Complete the search within the existing limits.
 - **Set attributes** — 2 (tests 2). Complete the supported attribute semantics.
+- **IPOPT termination** — 1 (tests 1). Return the verified status and retain the last iterate.
 - **Objective units** — 1 (tests 1). Retry in scaled units and verify after restoring the original model.
 
 ## Solve claims
